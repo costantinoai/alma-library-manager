@@ -36,7 +36,7 @@ from typing import Any
 from alma.application.author_signal import build_discovery_author_affinity
 from alma.application.signal_projection import (
     ProjectedPaperSignals,
-    load_projected_paper_signals,
+    cached_projected_paper_signals,
 )
 from alma.core import topics
 from alma.core.author_names import parse_author_names
@@ -432,7 +432,7 @@ def compute_preference_profile(
     # centroid. Explicit negative preference stays in the structured
     # projection; visibility-only dismissals never enter either path.
     feedback_pos_centroid, feedback_neg_centroid = _incorporate_feedback(conn, settings)
-    projected_feedback = load_projected_paper_signals(conn)
+    projected_feedback = cached_projected_paper_signals(conn)
 
     return {
         "topic_weights": topic_weights,

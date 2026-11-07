@@ -13,8 +13,11 @@ from __future__ import annotations
 
 import heapq
 import logging
+import os
 import re
 import sqlite3
+import threading
+import time
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -419,12 +422,91 @@ def _bind_topic_cache(provider) -> None:
 
     Vectors of two models differ in size and meaning, so a term cached under
     the previous provider must never reach a matrix built under the next one.
+    Binding a model also loads the vectors a previous process saved for it.
     """
     global _topic_cache_model
     model = getattr(provider, "model_name", None)
     if model != _topic_cache_model:
         _topic_embedding_cache.clear()
         _topic_cache_model = model
+        if model:
+            _load_topic_store(model)
+
+
+# -- Topic vectors that survive a restart (task 100) -------------------------
+# The cache above lives in memory, so after every restart the first searches
+# and lens refreshes embedded their topic terms again with local SPECTER2. The
+# vectors are saved to one file per model under `<DATA_DIR>/cache/`, float16
+# (cosine thresholds of 0.6 do not notice), at most every few minutes and only
+# after enough new terms. A file, not a table: a cache must never take the
+# database writer, and deleting the file only costs the next warm-up.
+_TOPIC_STORE_MIN_NEW_TERMS = 256
+_TOPIC_STORE_MIN_INTERVAL_S = 600.0
+_topic_store_lock = threading.Lock()
+_topic_store_unsaved = 0
+_topic_store_saved_at = 0.0
+
+
+def _topic_store_path(model: str):
+    from alma.config import get_data_dir
+
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", model).strip("_") or "model"
+    return get_data_dir() / "cache" / f"topic-embeddings-{slug}.npz"
+
+
+def _load_topic_store(model: str) -> None:
+    """Fill the in-memory cache from the saved file, if one exists."""
+    try:
+        path = _topic_store_path(model)
+        if not path.is_file():
+            return
+        with np.load(path, allow_pickle=False) as data:
+            terms = data["terms"].tolist()
+            vectors = data["vectors"]
+        room = _TOPIC_CACHE_MAX_SIZE - len(_topic_embedding_cache)
+        for term, vector in list(zip(terms, vectors))[: max(0, room)]:
+            _topic_embedding_cache.setdefault(str(term), vector.astype(np.float32))
+        logger.info("Loaded %d saved topic vectors for %s", min(len(terms), max(0, room)), model)
+    except Exception:
+        logger.warning("Saved topic vectors for %s are unreadable; ignoring them", model, exc_info=True)
+
+
+def _note_new_topic_vectors(count: int) -> None:
+    """Save the cache when enough new vectors arrived and the last save is old."""
+    global _topic_store_unsaved, _topic_store_saved_at
+    model = _topic_cache_model
+    if count <= 0 or not model:
+        return
+    with _topic_store_lock:
+        _topic_store_unsaved += count
+        now = time.monotonic()
+        if (
+            _topic_store_unsaved < _TOPIC_STORE_MIN_NEW_TERMS
+            or now - _topic_store_saved_at < _TOPIC_STORE_MIN_INTERVAL_S
+        ):
+            return
+        _topic_store_unsaved = 0
+        _topic_store_saved_at = now
+    _save_topic_store(model)
+
+
+def _save_topic_store(model: str) -> None:
+    """Write the cached vectors of ``model`` atomically (temp file + rename)."""
+    snapshot = [(term, vec) for term, vec in list(_topic_embedding_cache.items()) if vec is not None]
+    if not snapshot:
+        return
+    try:
+        path = _topic_store_path(model)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp.npz")
+        np.savez(
+            tmp,
+            terms=np.array([term for term, _ in snapshot], dtype=str),
+            vectors=np.stack([vec for _, vec in snapshot]).astype(np.float16),
+        )
+        os.replace(tmp, path)
+    except Exception:
+        logger.warning("Could not save topic vectors for %s", model, exc_info=True)
 
 
 def _get_topic_embedding(provider, term: str) -> numpy.ndarray | None:
@@ -443,6 +525,7 @@ def _get_topic_embedding(provider, term: str) -> numpy.ndarray | None:
         if embeddings and embeddings[0]:
             emb = np.array(embeddings[0], dtype=np.float32)
             _topic_embedding_cache[term] = emb
+            _note_new_topic_vectors(1)
             return emb
     except Exception:
         pass
@@ -493,14 +576,17 @@ def _batch_warm_topic_embeddings(provider, terms: list[str]) -> None:
             for term in chunk:
                 _topic_embedding_cache[term] = None
             continue
+        added = 0
         for term, vec in zip(chunk, embeddings):
             if vec:
                 try:
                     _topic_embedding_cache[term] = np.array(vec, dtype=np.float32)
+                    added += 1
                 except Exception:
                     _topic_embedding_cache[term] = None
             else:
                 _topic_embedding_cache[term] = None
+        _note_new_topic_vectors(added)
 
 
 class SpecterEmbedder:
@@ -539,7 +625,15 @@ class SpecterEmbedder:
         adapter_name: str = "allenai/specter2",
         adapter_key: str = "specter2",
     ) -> SpecterEmbedder:
-        """Return the singleton SpecterEmbedder, recreating if config changed."""
+        """Return the singleton SpecterEmbedder, recreating if config changed.
+
+        Refuses in light mode: every path into local SPECTER2 passes here, so
+        no caller can run AI with light mode on by forgetting a gate.
+        """
+        from alma.core.compute_profile import LightModeError, is_light
+
+        if is_light():
+            raise LightModeError("Local SPECTER2 does not run in light mode")
         if (
             cls._instance is None
             or cls._instance._model_name != model_name

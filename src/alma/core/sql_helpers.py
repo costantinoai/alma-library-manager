@@ -130,6 +130,71 @@ def taste_paper_sql(alias: str = "p") -> str:
     )
 
 
+def taste_papers_cte(name: str = "taste_papers", *, where: str = "", columns: str = "") -> str:
+    """A ``WITH`` entry holding the standalone taste papers, built FIRST.
+
+    ``name AS MATERIALIZED (SELECT p.id AS id[, columns] FROM papers p WHERE
+    taste AND standalone [AND where])``. Join it to the references with
+    ``FROM name CROSS JOIN publication_references pr ON pr.paper_id = name.id``.
+
+    Why: SQLite cannot estimate the ``OR`` in :func:`taste_paper_sql`, so a
+    plain ``publication_references JOIN papers`` scanned every reference
+    (510k rows on the owner's corpus) and probed ``papers`` once per row.
+    Materializing the few hundred taste papers and forcing them to the outer
+    loop (``CROSS JOIN`` fixes the order) probes the references by primary key:
+    0.88 s → 0.07 s for the same rows (task 100). ``ANALYZE`` does not help:
+    the predicate stays unestimable.
+    """
+    selected = "p.id AS id" + (f", {columns}" if columns else "")
+    extra = f" AND ({where})" if where else ""
+    return (
+        f"{name} AS MATERIALIZED (SELECT {selected} FROM papers p "
+        f"WHERE {taste_paper_sql('p')} AND {standalone_paper_sql('p')}{extra})"
+    )
+
+
+#: One cheap read per source of "what you told ALMa", each guarded on its own.
+#: Rowid and rating sums, not timestamps: a save, removal or rating moves them
+#: whether or not its writer stamped `updated_at`. The weighted sums tell WHICH
+#: row changed, so swapping one rating for another does not cancel out.
+_TASTE_FINGERPRINT_QUERIES = (
+    f"SELECT COUNT(*), TOTAL(rowid), TOTAL(COALESCE(rating, 0)), "
+    f"TOTAL(rowid * COALESCE(rating, 0)) FROM papers p "
+    f"WHERE {taste_paper_sql('p')} OR COALESCE(p.rating, 0) > 0",
+    "SELECT COUNT(*), MAX(rowid) FROM feedback_events",
+    "SELECT COUNT(*), TOTAL(rowid), TOTAL(rowid * length(user_action)) "
+    "FROM recommendations WHERE user_action IS NOT NULL",
+    "SELECT MAX(action_at) FROM recommendations",
+    "SELECT COUNT(*), MAX(rowid) FROM missing_author_feedback",
+    "SELECT COUNT(*), MAX(rowid) FROM followed_authors",
+    "SELECT value FROM discovery_settings WHERE key = 'embedding_model'",
+)
+
+
+#: How long a cache of a taste-derived value may lag what the fingerprint does
+#: not see: background corpus growth (new co-authors, references, vectors) and
+#: the time decay of feedback. Taste changes invalidate at once.
+TASTE_CACHE_TTL_S = 15 * 60
+
+
+def taste_state_fingerprint(conn: sqlite3.Connection) -> tuple:
+    """A cheap fingerprint of the user's taste state, for caches derived from it.
+
+    The ONE definition of "your ratings, Library, feedback and follows changed",
+    so every cache of a taste-derived value (the author-signal context, the
+    projected feedback signals) invalidates on the same events. It does not
+    cover background corpus growth or time decay: a cache pairs it with a TTL.
+    A table that does not exist yet reads as ``None``.
+    """
+    parts: list[object] = []
+    for sql in _TASTE_FINGERPRINT_QUERIES:
+        try:
+            parts.append(tuple(conn.execute(sql).fetchone() or ()))
+        except sqlite3.OperationalError:
+            parts.append(None)
+    return tuple(parts)
+
+
 def unjudged_candidate_sql(alias: str = "p") -> str:
     """SQL predicate for papers Discovery may still propose.
 

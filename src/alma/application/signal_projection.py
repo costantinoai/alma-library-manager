@@ -340,6 +340,25 @@ _RATING_SIGNAL_WEIGHT = 0.6
 _RECOMMENDATION_SIGNAL_WEIGHT = 0.5
 
 
+def cached_projected_paper_signals(db: sqlite3.Connection) -> ProjectedPaperSignals:
+    """The full projection, built once per taste state and shared.
+
+    Every preference profile (search, feed scoring, lens refresh) and the
+    author signal read the same projection; each used to rebuild it per call
+    (task 100). It is rebuilt when :func:`taste_state_fingerprint` moves or
+    after ``TASTE_CACHE_TTL_S``. Callers must treat the result as read-only.
+    """
+    from alma.core.derived_cache import DERIVED, database_key
+    from alma.core.sql_helpers import TASTE_CACHE_TTL_S, taste_state_fingerprint
+
+    return DERIVED.get(
+        ("projected_paper_signals", database_key(db)),
+        fingerprint=lambda: taste_state_fingerprint(db),
+        build=lambda: load_projected_paper_signals(db),
+        ttl_s=TASTE_CACHE_TTL_S,
+    )
+
+
 def _add_rating_signals(
     db: sqlite3.Connection,
     paper_events: dict[str, float],

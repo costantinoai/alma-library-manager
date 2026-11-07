@@ -350,16 +350,28 @@ def _from_envelope(envelope: dict[str, Any] | None) -> ScoringCalibration:
 
 def load_calibration(conn: sqlite3.Connection) -> ScoringCalibration:
     """The stored calibration, or the uncalibrated fallback. Pure row read —
-    safe on any request path; never builds."""
+    safe on any request path; never builds.
 
-    return _from_envelope(mv.get_stored(conn, CALIBRATION_VIEW_KEY))
+    It does not ask whether a rebuild is running: scoring never reads that
+    flag, and answering it took the scheduler's job lock and opened a second
+    connection on every call, once per scored candidate (task 100)."""
+
+    return _from_envelope(mv.get_stored(conn, CALIBRATION_VIEW_KEY, include_rebuilding=False))
 
 
 def ensure_calibration(conn: sqlite3.Connection) -> ScoringCalibration:
     """For background jobs: the fresh calibration, built now if it has never
     been, refreshed in the background if its inputs moved (the previous one is
-    served meanwhile)."""
+    served meanwhile).
 
+    Light mode serves the stored calibration only: building one scores a
+    corpus sample and fits a model, which runs on its own (slow) timer there,
+    never inline in a feed or lens refresh.
+    """
+    from alma.core.compute_profile import is_light
+
+    if is_light(conn):
+        return load_calibration(conn)
     try:
         return _from_envelope(mv.get(conn, CALIBRATION_VIEW_KEY))
     except Exception as exc:  # noqa: BLE001 — scoring must not die on a calibration hiccup

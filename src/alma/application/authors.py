@@ -25,7 +25,7 @@ from alma.application.followed_authors import (
 )
 from alma.application.signal_projection import (
     ProjectedPaperSignals,
-    load_projected_paper_signals,
+    cached_projected_paper_signals,
 )
 from alma.core.keywords import parse_keywords
 from alma.core.operations.batch_outcome import batch_outcome
@@ -35,7 +35,12 @@ from alma.core.scoring_math import (
 from alma.core.scoring_math import (
     log_prevalence_weights,
 )
-from alma.core.sql_helpers import paper_date_sort_expr, standalone_paper_sql, taste_paper_sql
+from alma.core.sql_helpers import (
+    paper_date_sort_expr,
+    standalone_paper_sql,
+    taste_paper_sql,
+    taste_papers_cte,
+)
 from alma.core.time import utcnow
 from alma.core.utils import normalize_orcid
 from alma.openalex.client import _normalize_openalex_author_id as _normalize_oaid
@@ -2046,16 +2051,14 @@ def _cited_by_high_signal_candidates(
             -- without forcing a function wrapper on the indexed
             -- ``papers.openalex_id`` column. Probe on user's DB:
             -- **1878ms → sub-100ms** after this style of optimization.
-            WITH rated_library AS (
-                SELECT p.id AS library_paper_id,
-                       COALESCE(p.rating, 0) AS citing_rating
-                FROM papers p
-                WHERE {taste_paper_sql('p')} AND COALESCE(p.rating, 0) >= ?
-                  AND {standalone_paper_sql('p')}
-            ),
+            WITH {taste_papers_cte(
+                "rated_library",
+                where="COALESCE(p.rating, 0) >= ?",
+                columns="COALESCE(p.rating, 0) AS citing_rating",
+            )},
             cited_works AS (
                 SELECT DISTINCT
-                    rl.library_paper_id AS library_paper_id,
+                    rl.id AS library_paper_id,
                     rl.citing_rating AS citing_rating,
                     cited.id AS cited_paper_id,
                     COALESCE(NULLIF((
@@ -2064,7 +2067,7 @@ def _cited_by_high_signal_candidates(
                           AND COALESCE(TRIM(pa2.openalex_id), '') <> ''
                     ), 0), 1) AS cited_author_count
                 FROM rated_library rl
-                JOIN publication_references pr ON pr.paper_id = rl.library_paper_id
+                CROSS JOIN publication_references pr ON pr.paper_id = rl.id
                 JOIN papers cited
                   ON cited.openalex_id = ('W' || pr.referenced_work_id)
             )
@@ -2301,8 +2304,53 @@ def _record_consensus(
             return
 
 
-@_with_schema_table_cache
+def _suggestion_inputs_stamp(db: sqlite3.Connection) -> tuple:
+    """What the suggestion rails read beyond the taste state: authors and the
+    network caches (`author_suggestion_cache`). Rowid and timestamp maxima."""
+    parts: list[object] = []
+    for sql in (
+        "SELECT COUNT(*), MAX(rowid) FROM authors",
+        "SELECT COUNT(*), MAX(computed_at) FROM author_suggestion_cache",
+    ):
+        try:
+            parts.append(tuple(db.execute(sql).fetchone() or ()))
+        except sqlite3.OperationalError:
+            parts.append(None)
+    return tuple(parts)
+
+
 def list_author_suggestions(
+    db: sqlite3.Connection,
+    *,
+    limit: int = 8,
+) -> list[dict]:
+    """The author suggestion rails, built once per taste and author state.
+
+    Opening the Authors page used to build every rail live: 2 s of corpus
+    queries on a laptop, far more on a Pi, and Health counted them again on
+    every rebuild (task 100). The rails are cached per ``limit`` and rebuilt
+    when the taste fingerprint, the authors or the network caches move, or
+    after ``TASTE_CACHE_TTL_S``; the periodic suggestion job warms them so a
+    page open normally reads a ready list. One build at a time.
+
+    Callers get their own copy: the cached list is never handed out to mutate.
+    """
+    import copy
+
+    from alma.core.derived_cache import DERIVED, database_key
+    from alma.core.sql_helpers import TASTE_CACHE_TTL_S, taste_state_fingerprint
+
+    cached = DERIVED.get(
+        ("author_suggestions", int(limit), database_key(db)),
+        fingerprint=lambda: (taste_state_fingerprint(db), _suggestion_inputs_stamp(db)),
+        build=lambda: _compute_author_suggestions(db, limit=limit),
+        ttl_s=TASTE_CACHE_TTL_S,
+    )
+    return copy.deepcopy(cached)
+
+
+@_with_schema_table_cache
+def _compute_author_suggestions(
     db: sqlite3.Connection,
     *,
     limit: int = 8,
@@ -2399,7 +2447,7 @@ def list_author_suggestions(
     # neighbours, topics, venues, keywords, tags, and citations (~10 s on the
     # current corpus) and then discards those maps. Keep the hot suggestion GET
     # on the purpose-built author-only path; discovery refresh owns the full fanout.
-    projected_paper_signals = load_projected_paper_signals(db, author_only=True)
+    projected_paper_signals = cached_projected_paper_signals(db)
 
     # Dismissal cluster signature — recently dismissed authors'
     # topic / venue / coauthor / institution profiles. Candidates
@@ -2662,12 +2710,11 @@ def list_author_suggestions(
                 # after this fix.
                 rows = db.execute(
                     f"""
-                    WITH library_refs AS (
+                    WITH {taste_papers_cte()},
+                    library_refs AS (
                         SELECT DISTINCT pr.paper_id AS seed_paper_id, pr.referenced_work_id
-                        FROM publication_references pr
-                        JOIN papers p ON p.id = pr.paper_id
-                        WHERE {taste_paper_sql('p')}
-                          AND {standalone_paper_sql('p')}
+                        FROM taste_papers tp
+                        CROSS JOIN publication_references pr ON pr.paper_id = tp.id
                     ),
                     referenced_local AS (
                         SELECT lr.seed_paper_id, rp.id AS referenced_paper_id

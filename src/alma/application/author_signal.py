@@ -44,11 +44,11 @@ import logging
 import math
 import sqlite3
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
-from alma.application.signal_projection import load_projected_paper_signals
+from alma.application.signal_projection import cached_projected_paper_signals
 from alma.core.scoring_math import clamp as _clamp
-from alma.core.sql_helpers import standalone_paper_sql, taste_paper_sql
+from alma.core.sql_helpers import standalone_paper_sql, taste_paper_sql, taste_papers_cte
 
 logger = logging.getLogger(__name__)
 
@@ -622,13 +622,12 @@ def _load_neighborhood(db: sqlite3.Connection) -> dict[str, float]:
     try:
         rows = db.execute(
             f"""
-            WITH lib_refs AS (
+            WITH {taste_papers_cte()},
+            lib_refs AS (
                 SELECT DISTINCT pr.referenced_work_id AS wid
-                FROM publication_references pr
-                JOIN papers p ON p.id = pr.paper_id
-                WHERE {taste_paper_sql('p')}
-                  AND pr.referenced_work_id IS NOT NULL
-                  AND {standalone_paper_sql('p')}
+                FROM taste_papers tp
+                CROSS JOIN publication_references pr ON pr.paper_id = tp.id
+                WHERE pr.referenced_work_id IS NOT NULL
             )
             SELECT lower(pa.openalex_id) AS oid,
                    COUNT(DISTINCT pa.paper_id) AS papers
@@ -675,11 +674,10 @@ def build_author_signal_context(db: sqlite3.Connection) -> AuthorSignalContext:
     if model:
         centroid, lib_dim = library_centroid(db, model)
 
-    # Author signal consumes only the author + author-name projections, so skip
-    # the paper-level fan-out (topics / venues / tags / semantic + citation
-    # neighbours) — its semantic-neighbour pass is a ~0.7s numpy loop we'd
-    # otherwise compute and discard.
-    projected = load_projected_paper_signals(db, author_only=True)
+    # The author + author-name maps come from the shared, cached projection
+    # that every preference profile reads too: computing an author-only copy
+    # here as well did the author fan-out twice per profile (task 100).
+    projected = cached_projected_paper_signals(db)
     stats_by_oid, stats_by_name, names_by_oid = _load_paper_stats(db)
     # Largest Library footprint across every known author — the denominator
     # that makes the "Saved" component a relative 0..1 (1.0 = the author on the
@@ -709,6 +707,39 @@ def build_author_signal_context(db: sqlite3.Connection) -> AuthorSignalContext:
     )
 
 
+def cached_author_signal_context(db: sqlite3.Connection) -> AuthorSignalContext:
+    """The author-signal context, built once per taste state and shared.
+
+    Search, feed scoring, lens refresh and the Authors page each built this
+    context per request, and the neighbourhood pass alone is a full-corpus
+    graph query (seconds on a laptop, minutes on a Pi, task 100). The cached
+    context is complete: the neighbourhood and the centroids of every author
+    in the corpus are loaded before it is stored. It is rebuilt when
+    :func:`taste_state_fingerprint` moves or after ``TASTE_CACHE_TTL_S``.
+
+    The caller gets a copy bound to its own connection, so ``load_centroids``
+    can still fetch an author the corpus does not hold; what it fetches is
+    added to the shared maps.
+    """
+    from alma.core.derived_cache import DERIVED, database_key
+    from alma.core.sql_helpers import TASTE_CACHE_TTL_S, taste_state_fingerprint
+
+    def _build() -> AuthorSignalContext:
+        ctx = build_author_signal_context(db)
+        ctx.load_centroids(list(ctx.names_by_oid.keys()))
+        ctx.ensure_neighborhood()
+        ctx._db = None  # the stored copy must not keep a request's connection
+        return ctx
+
+    shared = DERIVED.get(
+        ("author_signal_context", database_key(db)),
+        fingerprint=lambda: taste_state_fingerprint(db),
+        build=_build,
+        ttl_s=TASTE_CACHE_TTL_S,
+    )
+    return replace(shared, _db=db)
+
+
 # ---------------------------------------------------------------------------
 # Public entry points
 # ---------------------------------------------------------------------------
@@ -729,7 +760,7 @@ def compute_author_signal(
     legacy helper but the signal keys off ``openalex_id`` / ``author_name``.
     """
     if ctx is None:
-        ctx = build_author_signal_context(db)
+        ctx = cached_author_signal_context(db)
     if openalex_id:
         ctx.load_centroids([openalex_id])
     ctx.ensure_neighborhood()
@@ -750,7 +781,7 @@ def compute_author_signals(
     and one centroid query, not N.
     """
     if ctx is None:
-        ctx = build_author_signal_context(db)
+        ctx = cached_author_signal_context(db)
     ctx.load_centroids(
         [a.get("openalex_id") for a in authors if a.get("openalex_id")]
     )
@@ -779,12 +810,27 @@ def build_discovery_author_affinity(
 
     The ranker looks authors up by :func:`author_affinity_keys` (normalized
     name), so we register every known author's signed ``affinity`` under those
-    keys. Built once per preference-profile computation.
+    keys. Without an explicit ``ctx`` the map is cached per taste state, on
+    the same fingerprint and TTL as :func:`cached_author_signal_context`.
     """
+    if ctx is not None:
+        return _affinity_from_context(ctx)
+
+    from alma.core.derived_cache import DERIVED, database_key
+    from alma.core.sql_helpers import TASTE_CACHE_TTL_S, taste_state_fingerprint
+
+    return DERIVED.get(
+        ("discovery_author_affinity", database_key(db)),
+        fingerprint=lambda: taste_state_fingerprint(db),
+        build=lambda: _affinity_from_context(cached_author_signal_context(db)),
+        ttl_s=TASTE_CACHE_TTL_S,
+    )
+
+
+def _affinity_from_context(ctx: AuthorSignalContext) -> dict[str, float]:
+    """The author affinity map of one context (see ``build_discovery_author_affinity``)."""
     from alma.discovery.scoring import author_affinity_keys
 
-    if ctx is None:
-        ctx = build_author_signal_context(db)
     # Similarity matters most for authors with little direct signal, so load
     # centroids for every author we know about (one query, amortized once).
     ctx.load_centroids(list(ctx.names_by_oid.keys()))

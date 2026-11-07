@@ -1467,6 +1467,35 @@ def score_feed_items(db: sqlite3.Connection, *, ctx=None) -> int:
     # holding a stale txn here would serialise them behind every other
     # writer.
     _commit_if_pending(db)
+
+    # ── Fetch unscored feed items FIRST: no work, no preamble ──
+    try:
+        feed_rows = db.execute(
+            """SELECT fi.id AS feed_item_id, fi.author_id, fi.monitor_type, fi.monitor_id, fi.monitor_label,
+                      p.id, p.title, p.authors, p.year, p.journal,
+                      p.abstract, p.doi, p.url, p.publication_date,
+                      p.cited_by_count, p.influential_citation_count,
+                      -- How many DISTINCT monitors surfaced this paper. Feed's
+                      -- analogue of Discovery's cross-channel agreement: two
+                      -- monitors independently matching one paper is the same
+                      -- kind of evidence as two retrieval channels doing so.
+                      (SELECT COUNT(DISTINCT sib.author_id) FROM feed_items sib
+                        WHERE sib.paper_id = fi.paper_id) AS monitor_match_count
+               FROM feed_items fi
+               LEFT JOIN papers p ON p.id = fi.paper_id
+               WHERE fi.signal_value = 0 AND fi.status = 'new'
+                 AND p.title IS NOT NULL"""
+        ).fetchall()
+    except Exception:
+        logger.warning("Feed scoring could not read the unscored items; nothing scored", exc_info=True)
+        return 0
+
+    if not feed_rows:
+        # Nothing new: skip the whole preamble (preference profile, calibration,
+        # centroids, similarity texts). A refresh with 0 new items used to pay
+        # all of it (~124 s CPU on a prod copy, session 9a py-spy, 2026-11-07).
+        return 0
+
     settings = load_scoring_settings(db)
 
     # ── Gather positive / negative library papers ──
@@ -1506,30 +1535,6 @@ def score_feed_items(db: sqlite3.Connection, *, ctx=None) -> int:
     positive_texts = [text for text in positive_texts if text] or None
     negative_texts = [sim_module.build_similarity_text(p, conn=db) for p in negative_pubs]
     negative_texts = [text for text in negative_texts if text] or None
-
-    # ── Fetch unscored feed items ──
-    try:
-        feed_rows = db.execute(
-            """SELECT fi.id AS feed_item_id, fi.author_id, fi.monitor_type, fi.monitor_id, fi.monitor_label,
-                      p.id, p.title, p.authors, p.year, p.journal,
-                      p.abstract, p.doi, p.url, p.publication_date,
-                      p.cited_by_count, p.influential_citation_count,
-                      -- How many DISTINCT monitors surfaced this paper. Feed's
-                      -- analogue of Discovery's cross-channel agreement: two
-                      -- monitors independently matching one paper is the same
-                      -- kind of evidence as two retrieval channels doing so.
-                      (SELECT COUNT(DISTINCT sib.author_id) FROM feed_items sib
-                        WHERE sib.paper_id = fi.paper_id) AS monitor_match_count
-               FROM feed_items fi
-               LEFT JOIN papers p ON p.id = fi.paper_id
-               WHERE fi.signal_value = 0 AND fi.status = 'new'
-                 AND p.title IS NOT NULL"""
-        ).fetchall()
-    except Exception:
-        return 0
-
-    if not feed_rows:
-        return 0
 
     # ── Pre-load followed author IDs for source_relevance ──
     # Pure read of the followed set for source_relevance. Legacy-row
