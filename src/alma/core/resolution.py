@@ -20,6 +20,7 @@ from difflib import SequenceMatcher
 from typing import Any
 
 from alma.core.author_names import parse_author_names
+from alma.core.fetch_outcome import SourceRequestError
 from alma.core.identifier_resolution import (
     normalize_orcid,
     resolve_scholar_candidates_from_sources,
@@ -28,7 +29,6 @@ from alma.core.utils import normalize_doi
 from alma.core.utils import normalize_text as _normalize_text
 from alma.discovery.semantic_scholar import search_papers as search_semantic_papers
 from alma.openalex.client import (
-    _WORKS_SELECT_FIELDS,
     _normalize_openalex_author_id,
     _normalize_work,
     batch_fetch_works_by_dois,
@@ -39,6 +39,7 @@ from alma.openalex.client import (
     get_author_name_by_id,
     resolve_openalex_candidates_from_metadata,
     resolve_openalex_candidates_from_scholar,
+    search_works_by_title,
 )
 from alma.openalex.http import get_client
 
@@ -860,26 +861,6 @@ def _score_openalex_work_candidate(candidate: dict[str, Any], pub: dict[str, Any
     return round(title_score + year_score + doi_score + author_score, 3)
 
 
-def _search_openalex_work_candidates(title_query: str, *, per_page: int = 10) -> list[dict[str, Any]]:
-    if not (title_query or "").strip():
-        return []
-    try:
-        response = get_client().get(
-            "/works",
-            params={
-                "search": title_query.strip(),
-                "per-page": max(1, min(int(per_page or 10), 25)),
-                "select": _WORKS_SELECT_FIELDS,
-            },
-            timeout=20,
-        )
-        response.raise_for_status()
-        return (response.json() or {}).get("results") or []
-    except Exception as exc:
-        logger.debug("OpenAlex paper search failed for '%s': %s", title_query[:80], exc)
-        return []
-
-
 def _score_semantic_candidate(candidate: dict[str, Any], pub: dict[str, Any]) -> float:
     title = str(candidate.get("title") or "").strip()
     input_title = str(pub.get("title") or "").strip()
@@ -985,11 +966,21 @@ def resolve_paper_openalex_work(
     # enrich-all) run OpenAlex-first while the daily budget is healthy — the
     # user is waiting — and flip to free-S2-first when credits run low.
     top_semantic: dict[str, Any] | None = None
+    # A title search that failed (outage, 429) is kept apart from "searched,
+    # nothing matched": the result is then `source_unavailable`, never
+    # `not_found`, and the miss is not cached (ledger 106 step 2c).
+    source_errors: list[SourceRequestError] = []
 
     def _try_semantic_bridge() -> PaperResolutionResult | None:
         """Free path: S2 title search, then bridge to OpenAlex via DOI."""
         nonlocal top_semantic
-        semantic_candidates = search_semantic_papers(title, limit=8) if title else []
+        try:
+            semantic_candidates = (
+                search_semantic_papers(title, limit=8, raise_on_rate_limit=True) if title else []
+            )
+        except SourceRequestError as exc:
+            source_errors.append(exc)
+            return None
         for candidate in semantic_candidates:
             candidate["score"] = _score_semantic_candidate(candidate, pub)
         semantic_candidates.sort(key=lambda item: float(item.get("score") or 0.0), reverse=True)
@@ -1036,7 +1027,12 @@ def resolve_paper_openalex_work(
         """Paid path: OpenAlex title-variant searches, scored + margin-gated."""
         openalex_candidates: dict[str, dict[str, Any]] = {}
         for query in _title_variants(title):
-            for candidate in _search_openalex_work_candidates(query, per_page=10):
+            try:
+                found = search_works_by_title(query, per_page=10)
+            except SourceRequestError as exc:
+                source_errors.append(exc)
+                return None  # one failed variant: OpenAlex did not answer this title
+            for candidate in found:
                 candidate_id = str(candidate.get("id") or "").strip()
                 if candidate_id:
                     openalex_candidates[candidate_id] = candidate
@@ -1090,7 +1086,22 @@ def resolve_paper_openalex_work(
         if resolved is not None:
             return resolved
 
-    if title_search_cache is not None and title_key:
+    if source_errors and not top_semantic:
+        evidence.append(
+            ResolutionEvidence(
+                "title_search_unavailable",
+                "; ".join(str(exc)[:120] for exc in source_errors),
+                0.0,
+            )
+        )
+        return PaperResolutionResult(
+            work=None,
+            source=None,
+            reason="source_unavailable",
+            confidence=0.0,
+            evidence=evidence,
+        )
+    if title_search_cache is not None and title_key and not source_errors:
         title_search_cache[title_key] = None
     if top_semantic:
         # Neither the S2 DOI bridge nor the OpenAlex title search produced an

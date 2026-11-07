@@ -13,8 +13,6 @@ import re
 import sqlite3
 import time
 
-import requests
-
 from alma.config import get_api_call_delay
 from alma.core.author_identity import canonical_author_oid, merged_author_redirects
 from alma.core.author_names import first_last_name as _canonical_author_name
@@ -31,7 +29,6 @@ from alma.core.resolution import (
 from alma.core.utils import normalize_doi, normalize_orcid
 from alma.core.utils import normalize_text as _normalize_text
 from alma.openalex.client import (
-    _WORKS_SELECT_FIELDS,
     _ensure_schema,
     _normalize_openalex_author_id,
     _upsert_institutions,
@@ -156,26 +153,6 @@ def _author_tokens(authors_raw: str) -> set[str]:
         if len(parts) > 1:
             tokens.add(parts[0].lower())
     return tokens
-
-
-def _search_work_candidates(title_query: str, per_page: int = 10) -> list[dict]:
-    try:
-        client = get_client()
-        resp = client.get(
-            "/works",
-            params={
-                "search": title_query,
-                "per-page": max(1, min(per_page, 25)),
-                "select": _WORKS_SELECT_FIELDS,
-            },
-            timeout=20,
-        )
-        resp.raise_for_status()
-        return (resp.json() or {}).get("results") or []
-    except requests.exceptions.RequestException:
-        return []
-    except Exception:
-        return []
 
 
 def _resolve_work(
@@ -521,7 +498,10 @@ def enrich_all_unenriched(
                 if work is not None:
                     _title_search_cache[tnk] = work
                     title_resolve_count += 1
-                else:
+                elif fail_reason not in {"source_unavailable", "pre_resolve_error"}:
+                    # Cache only a real miss. A failed lookup stays uncached so
+                    # the per-paper pass asks again instead of reading it as
+                    # "not found" (ledger 106 step 2c).
                     _title_search_cache[tnk] = None
         logger.info(
             "Title parallel pre-resolve: %d/%d resolved",

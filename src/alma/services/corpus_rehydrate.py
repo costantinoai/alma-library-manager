@@ -18,6 +18,7 @@ from typing import Any
 
 from alma.application.paper_metadata import merge_openalex_work_metadata
 from alma.core.db_write import write_section
+from alma.core.fetch_outcome import SourceRequestError
 from alma.core.fetch_pipeline import FetchError, run_fetch_write_pipeline
 from alma.core.paper_groups import is_standalone_paper
 from alma.core.sql_helpers import standalone_paper_sql
@@ -37,11 +38,13 @@ from alma.openalex.client import (
     _WORKS_SELECT_FIELDS,
     _normalize_openalex_work_id,
     _normalize_work,
+    search_works_by_title,
 )
 from alma.openalex.http import get_client
 from alma.services.retry_policy import (
     TRANSIENT_RETRY_AFTER,
     UNCHANGED_RECHECK_AFTER,
+    source_error_retry,
 )
 
 logger = logging.getLogger(__name__)
@@ -2735,16 +2738,16 @@ def _resolve_identifiers_via_title(
     #    `core.http_sources._POLICIES["openalex"]`) gives the largest
     #    rate budget and the most consistent latency, and OpenAlex
     #    indexes a much larger long tail than S2 for non-STEM venues.
+    # A failed request is kept (never read as "no candidates"): it makes the
+    # outcome retryable below instead of a sticky terminal_no_match.
+    source_error: SourceRequestError | None = None
     try:
-        from alma.library.enrichment import _search_work_candidates
-
-        oa_candidates = _search_work_candidates(
+        oa_candidates = search_works_by_title(
             query_text, per_page=TITLE_RESOLUTION_MAX_RESULTS
         )
-    except Exception as exc:
-        logger.debug(
-            "title-resolution: OpenAlex search failed for %s: %s", paper_id, exc
-        )
+    except SourceRequestError as exc:
+        logger.info("title-resolution: OpenAlex search failed for %s: %s", paper_id, exc)
+        source_error = exc
         oa_candidates = []
 
     best_oa = None
@@ -2803,7 +2806,6 @@ def _resolve_identifiers_via_title(
     #    Skipping when OpenAlex already handed us identifiers saves a
     #    1-RPS budget call we'd rather spend on the title-search rescue
     #    inside the vector backfill (which has no OpenAlex equivalent).
-    s2_rate_limited = False
     if not _has_any_identifier(
         conn.execute(
             "SELECT openalex_id, doi, semantic_scholar_id FROM papers WHERE id = ?",
@@ -2824,19 +2826,9 @@ def _resolve_identifiers_via_title(
                 if _s2_row
                 else []
             )
-        except semantic_scholar.SemanticScholarBatchError as exc:
-            if getattr(exc, "status_code", None) == 429:
-                s2_rate_limited = True
-                s2_candidates = []
-            else:
-                logger.debug(
-                    "title-resolution: S2 search error for %s: %s", paper_id, exc
-                )
-                s2_candidates = []
-        except Exception as exc:
-            logger.debug(
-                "title-resolution: S2 search failed for %s: %s", paper_id, exc
-            )
+        except SourceRequestError as exc:
+            logger.info("title-resolution: S2 title match failed for %s: %s", paper_id, exc)
+            source_error = source_error or exc
             s2_candidates = []
 
         best_s2 = None
@@ -2892,10 +2884,10 @@ def _resolve_identifiers_via_title(
         status_value = "unchanged"
         reason = "title_match_no_new_ids"
         retry = UNCHANGED_RETRY_AFTER
-    elif s2_rate_limited:
+    elif source_error is not None:
+        # A source never answered: retry with a clock, never terminal.
         status_value = RETRYABLE_STATUS
-        reason = "s2_rate_limited"
-        retry = timedelta(minutes=10)
+        reason, retry = source_error_retry(source_error)
     else:
         status_value = "terminal_no_match"
         reason = "title_search_no_candidates_above_threshold"

@@ -15,10 +15,12 @@ import sqlite3
 from collections.abc import Callable, Iterable
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 from alma.core.components import resolve_component
 from alma.core.db_write import write_section
+from alma.core.fetch_outcome import IdentifierFetchOutcome, SourceRequestError
+from alma.core.network_policy import ExternalAccessError
 from alma.core.paper_groups import (
     classify_preprint_source,
     is_component_row,
@@ -1418,31 +1420,208 @@ def batch_fetch_recent_works_for_authors(
     return result
 
 
+def search_works_by_title(query: str, *, per_page: int = 10) -> list[dict]:
+    """OpenAlex ``/works?search=`` for a title: raw works, the ONE title search.
+
+    An empty list means OpenAlex answered and found nothing. Every failed
+    request (transport error, timeout, any non-200 status, an answer without a
+    ``results`` list) raises `SourceRequestError` (``status_code`` 429 when
+    rate-limited), so no caller can stamp "no match" because of an outage
+    (ledger 106 step 2c). Network-off and quota refusals propagate unchanged.
+    Asks for the full ``_WORKS_SELECT_FIELDS`` projection, so a hit carries
+    everything the writers read. This is a PAID call (search credits): callers
+    budget it.
+    """
+    text = (query or "").strip()
+    if not text:
+        return []
+    try:
+        resp = get_client().get(
+            "/works",
+            params={
+                "search": text,
+                "per-page": max(1, min(int(per_page or 10), 25)),
+                "select": _WORKS_SELECT_FIELDS,
+            },
+            timeout=20,
+        )
+    except ExternalAccessError:
+        raise  # network off / quota: stop the operation, not a per-paper outcome
+    except Exception as exc:
+        # The client's retry ladder ends in an HTTPError that carries the last
+        # response: keep its status so a 429 still reads as rate-limited.
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        raise SourceRequestError(
+            f"OpenAlex title search failed for {text[:60]!r}: {exc}",
+            source="openalex",
+            status_code=status,
+        ) from exc
+    if resp.status_code != 200:
+        raise SourceRequestError(
+            f"OpenAlex title search HTTP {resp.status_code} for {text[:60]!r}",
+            source="openalex",
+            status_code=resp.status_code,
+        )
+    try:
+        payload = resp.json()
+    except ValueError as exc:
+        raise SourceRequestError(
+            f"OpenAlex title search sent malformed JSON for {text[:60]!r}", source="openalex"
+        ) from exc
+    results = payload.get("results") if isinstance(payload, dict) else None
+    if not isinstance(results, list):
+        raise SourceRequestError(
+            f"OpenAlex title search answer has no results list for {text[:60]!r}",
+            source="openalex",
+        )
+    return [work for work in results if isinstance(work, dict)]
+
+
 # Flip known-ID batch fetchers to the free singleton path once the
 # server-reported remaining daily credits fall to this reserve.
 _SINGLETON_FALLBACK_RESERVE = 25
 
 
-def _iter_singleton_works(client, path_ids, *, label: str):
-    """Yield works fetched one-by-one via free singleton GETs.
+def fetch_works_outcome(
+    ids: list[str],
+    *,
+    by: Literal["doi", "openalex_id"],
+    batch_size: int = 50,
+    max_workers: int = 4,
+    rescue_misses: bool = False,
+) -> IdentifierFetchOutcome:
+    """Fetch works by DOI or OpenAlex id and say, per requested id, what happened.
 
-    Fallback for the known-ID batch fetchers when the daily credit budget is
-    drained: ``/works/{id}`` and ``/works/doi:{doi}`` cost $0 under the
-    Feb-2026 pricing, so known-ID hydration keeps moving instead of stalling
-    until the midnight-UTC budget reset. Slower (one request per work) but
-    free; misses (404) are skipped like batch misses.
+    THE OpenAlex known-id batch primitive (ledger 106 step 2). Each requested id
+    ends in exactly one bucket, keyed by the string the caller passed:
+
+    - found (``rows_by_requested_id``): the raw work, even when OpenAlex answered
+      under another id (a merged/redirected work found by ``rescue_misses``);
+    - not found: a valid, complete answer did not contain it;
+    - terminal: OpenAlex rejected the id itself (400/414 on a single id);
+    - retryable: the request failed (429, 5xx, 403, transport error, malformed
+      answer). Never a miss: collapsing the two is what turned outages into
+      permanent ``terminal_no_match`` stamps.
+
+    ``GET /works?filter=doi:a|b`` or ``filter=openalex_id:...`` with the full
+    projection, up to 50 ids per call (100 for DOIs is accepted but not assumed
+    safe for URL length). With a drained credit budget or one or two ids, the
+    free singleton path is used. ``rescue_misses`` re-asks each miss of a valid
+    batch once as a singleton, which follows OpenAlex redirects.
     """
-    count = 0
-    for path_id in path_ids:
-        try:
-            work = client.get_singleton(path_id, select=_WORKS_SELECT_FIELDS, timeout=20)
-        except Exception as exc:
-            logger.debug("%s: singleton fallback failed for %s: %s", label, path_id, exc)
-            continue
-        if work:
-            count += 1
-            yield work
-    logger.info("%s: served %d works via the free singleton path", label, count)
+    from alma.core.utils import normalize_doi as _norm_doi
+
+    def key_of(value: str) -> str:
+        if by == "doi":
+            return (_norm_doi(value) or "").lower()
+        return _normalize_openalex_work_id(str(value or "")).upper()
+
+    requested: dict[str, str] = {}  # normalised key -> the caller's own string
+    for raw in ids:
+        key = key_of(raw or "")
+        if key and key not in requested:
+            requested[key] = raw
+
+    def path_of(key: str) -> str:
+        return f"doi:{key}" if by == "doi" else key
+
+    def returned_key(work: dict) -> str:
+        return key_of(work.get("doi") or "") if by == "doi" else key_of(work.get("id") or "")
+
+    found: dict[str, dict] = {}
+    missing: set[str] = set()
+    rejected: set[str] = set()
+    failed: set[str] = set()
+    calls: list[int] = []  # one entry per HTTP call (list.append is thread-safe)
+    if not requested:
+        return IdentifierFetchOutcome({}, frozenset(), frozenset(), 0)
+
+    client = get_client()
+
+    def singleton(keys: Iterable[str]) -> None:
+        for key in keys:
+            calls.append(1)
+            try:
+                work = client.get_singleton(path_of(key), select=_WORKS_SELECT_FIELDS, timeout=20)
+            except Exception as exc:  # 429, 5xx, transport: retry later, never a miss
+                logger.warning("OpenAlex singleton %s failed (left retryable): %s", path_of(key), exc)
+                failed.add(key)
+                continue
+            if work:
+                found[key] = work
+                missing.discard(key)
+            else:
+                missing.add(key)
+
+    keys = list(requested)
+    if client.budget_drained(_SINGLETON_FALLBACK_RESERVE) or len(keys) <= 2:
+        singleton(keys)
+    else:
+        size = max(1, min(int(batch_size or 50), 100 if by == "doi" else 50))
+        chunks = [keys[i : i + size] for i in range(0, len(keys), size)]
+        prefix = "doi:" if by == "doi" else "openalex_id:"
+
+        def request(chunk: list[str]) -> dict[str, tuple[str, dict | None]]:
+            calls.append(1)
+            values = chunk if by == "doi" else [f"https://openalex.org/{k}" for k in chunk]
+            try:
+                resp = client.get(
+                    "/works",
+                    params={"filter": prefix + "|".join(values), "per-page": len(chunk), "select": _WORKS_SELECT_FIELDS},
+                    timeout=30,
+                )
+            except Exception as exc:
+                logger.warning("OpenAlex batch (%s, %d ids) failed, left retryable: %s", by, len(chunk), exc)
+                return {k: ("retryable", None) for k in chunk}
+            if resp.status_code in {400, 414}:
+                if len(chunk) == 1:
+                    return {chunk[0]: ("terminal", None)}
+                mid = len(chunk) // 2
+                return {**request(chunk[:mid]), **request(chunk[mid:])}
+            if resp.status_code != 200:
+                logger.warning(
+                    "OpenAlex batch (%s, %d ids) returned %d, left retryable", by, len(chunk), resp.status_code
+                )
+                return {k: ("retryable", None) for k in chunk}
+            try:
+                results = (resp.json() or {}).get("results")
+            except Exception:
+                results = None
+            if not isinstance(results, list):
+                logger.warning("OpenAlex batch (%s, %d ids): malformed answer, left retryable", by, len(chunk))
+                return {k: ("retryable", None) for k in chunk}
+            op_stats = getattr(client, "_op_stats", None)
+            if op_stats is not None:
+                op_stats.batch_requests += 1
+                op_stats.batch_items += len(chunk)
+            got = {returned_key(w): w for w in results if isinstance(w, dict)}
+            return {k: ("found", got[k]) if k in got else ("not_found", None) for k in chunk}
+
+        merged = _run_chunked_parallel(chunks, max_workers, lambda _i, chunk: request(chunk), label=f"OpenAlex {by} batch")
+        for key in keys:
+            state, work = merged.get(key, ("retryable", None))  # a chunk that raised is retryable
+            if state == "found":
+                found[key] = work
+            elif state == "not_found":
+                missing.add(key)
+            elif state == "terminal":
+                rejected.add(key)
+            else:
+                failed.add(key)
+        if rescue_misses and missing:
+            singleton(sorted(missing))
+
+    logger.info(
+        "OpenAlex %s fetch: %d asked, %d found, %d not found, %d rejected, %d retryable, %d calls",
+        by, len(keys), len(found), len(missing), len(rejected), len(failed), len(calls),
+    )
+    return IdentifierFetchOutcome(
+        rows_by_requested_id={requested[k]: w for k, w in found.items()},
+        terminal_ids=frozenset(requested[k] for k in missing | rejected),
+        retryable_ids=frozenset(requested[k] for k in failed),
+        request_count=len(calls),
+        not_found_ids=frozenset(requested[k] for k in missing),
+    )
 
 
 def batch_fetch_works_by_dois(
@@ -1450,104 +1629,16 @@ def batch_fetch_works_by_dois(
     batch_size: int = 100,
     max_workers: int = 4,
 ) -> dict[str, dict]:
-    """Fetch multiple works by DOI in batched pipe-filter requests.
+    """Works by DOI, keyed by lower-case bare DOI (found ones only).
 
-    Uses ``GET /works?filter=doi:D1|D2|...|D100`` to resolve up to 100 DOIs
-    per request (1 credit each) instead of individual singleton lookups
-    (which would also be 0-credit each but incur per-request latency).
-    When the daily credit budget is drained, flips to the free singleton
-    path so known-ID hydration keeps working at $0.
-
-    Args:
-        dois: List of DOI strings (bare or URL form).
-        batch_size: Max DOIs per request (capped at 100 by OpenAlex).
-
-    Returns:
-        Dict mapping normalized DOI -> raw OpenAlex work dict.
+    Thin wrapper over :func:`fetch_works_outcome` for callers that only need
+    the hits. Callers that stamp a "no match" must use the outcome instead: a
+    failed request is not a miss.
     """
     from alma.core.utils import normalize_doi as _norm_doi
 
-    clean_dois = []
-    seen: set[str] = set()
-    for d in dois:
-        nd = _norm_doi(d) or (d or "").strip()
-        if nd and nd.lower() not in seen:
-            seen.add(nd.lower())
-            clean_dois.append(nd)
-
-    if not clean_dois:
-        return {}
-
-    client = get_client()
-    # Singleton path when the budget is drained (list+filter would 429) OR the
-    # input is tiny — 1-2 singleton GETs are free where a batch call costs a
-    # credit for the same latency.
-    if client.budget_drained(_SINGLETON_FALLBACK_RESERVE) or len(clean_dois) <= 2:
-        out: dict[str, dict] = {}
-        for work in _iter_singleton_works(
-            client, (f"doi:{nd}" for nd in clean_dois), label="Batch DOI fetch"
-        ):
-            work_doi = _norm_doi(work.get("doi") or "")
-            if work_doi:
-                out[work_doi.lower()] = work
-        return out
-    batch_size = max(1, min(batch_size, 100))
-    max_workers = max(1, int(max_workers or 1))
-    chunks = [clean_dois[i : i + batch_size] for i in range(0, len(clean_dois), batch_size)]
-
-    def _fetch_chunk(chunk_idx: int, chunk_dois: list[str]) -> dict[str, dict]:
-        def _request(ids: list[str]) -> dict[str, dict]:
-            pipe_filter = "doi:" + "|".join(ids)
-            resp = client.get(
-                "/works",
-                params={
-                    "filter": pipe_filter,
-                    "per-page": len(ids),
-                    "select": _WORKS_SELECT_FIELDS,
-                },
-                timeout=30,
-            )
-            if resp.status_code == 200:
-                op_stats = getattr(client, "_op_stats", None)
-                if op_stats is not None:
-                    op_stats.batch_requests += 1
-                    op_stats.batch_items += len(ids)
-                out: dict[str, dict] = {}
-                for work in (resp.json() or {}).get("results") or []:
-                    work_doi = _norm_doi(work.get("doi") or "")
-                    if work_doi:
-                        out[work_doi.lower()] = work
-                return out
-            if resp.status_code in {400, 414} and len(ids) > 1:
-                mid = len(ids) // 2
-                left = _request(ids[:mid])
-                right = _request(ids[mid:])
-                left.update(right)
-                return left
-            logger.warning(
-                "Batch DOI fetch returned %d for chunk %d (size=%d)",
-                resp.status_code,
-                chunk_idx,
-                len(ids),
-            )
-            return {}
-
-        return _request(chunk_dois)
-
-    result = _run_chunked_parallel(
-        chunks,
-        max_workers,
-        _fetch_chunk,
-        label="Batch DOI fetch",
-    )
-
-    logger.info(
-        "Batch DOI fetch: resolved %d/%d DOIs in %d batches",
-        len(result),
-        len(clean_dois),
-        (len(clean_dois) + batch_size - 1) // batch_size,
-    )
-    return result
+    outcome = fetch_works_outcome(dois, by="doi", batch_size=batch_size, max_workers=max_workers)
+    return {(_norm_doi(k) or k).lower(): w for k, w in outcome.rows_by_requested_id.items()}
 
 
 def batch_fetch_works_by_openalex_ids(
@@ -1555,95 +1646,13 @@ def batch_fetch_works_by_openalex_ids(
     batch_size: int = 50,
     max_workers: int = 4,
 ) -> dict[str, dict]:
-    """Fetch multiple works by OpenAlex IDs using piped list filters.
+    """Works by OpenAlex id, keyed by bare work id ``W…`` (found ones only).
 
-    When the daily credit budget is drained, flips to the free singleton
-    path so known-ID hydration keeps working at $0."""
-    clean_ids: list[str] = []
-    seen: set[str] = set()
-    for wid in work_ids:
-        raw = (wid or "").strip()
-        if not raw:
-            continue
-        val = raw.rstrip("/")
-        if "openalex.org/" in val.lower():
-            val = val.split("/")[-1]
-        key = val.lower()
-        if not val or key in seen:
-            continue
-        seen.add(key)
-        clean_ids.append(val)
-    if not clean_ids:
-        return {}
-
-    client = get_client()
-    # Singleton path when the budget is drained OR the input is tiny — 1-2
-    # singleton GETs are free where a batch call costs a credit.
-    if client.budget_drained(_SINGLETON_FALLBACK_RESERVE) or len(clean_ids) <= 2:
-        out: dict[str, dict] = {}
-        for work in _iter_singleton_works(client, clean_ids, label="Batch work-id fetch"):
-            work_id = (work.get("id") or "").rstrip("/").split("/")[-1]
-            if work_id:
-                out[work_id] = work
-        return out
-    batch_size = max(1, min(batch_size, 50))
-    max_workers = max(1, int(max_workers or 1))
-    chunks = [clean_ids[i : i + batch_size] for i in range(0, len(clean_ids), batch_size)]
-
-    def _fetch_chunk(chunk_idx: int, chunk_ids: list[str]) -> dict[str, dict]:
-        def _request(ids: list[str]) -> dict[str, dict]:
-            pipe_filter = "openalex_id:" + "|".join(
-                f"https://openalex.org/{wid}" for wid in ids
-            )
-            resp = client.get(
-                "/works",
-                params={
-                    "filter": pipe_filter,
-                    "per-page": len(ids),
-                    "select": _WORKS_SELECT_FIELDS,
-                },
-                timeout=30,
-            )
-            if resp.status_code == 200:
-                op_stats = getattr(client, "_op_stats", None)
-                if op_stats is not None:
-                    op_stats.batch_requests += 1
-                    op_stats.batch_items += len(ids)
-                out: dict[str, dict] = {}
-                for work in (resp.json() or {}).get("results") or []:
-                    work_id = (work.get("id") or "").rstrip("/").split("/")[-1]
-                    if work_id:
-                        out[work_id] = work
-                return out
-            if resp.status_code in {400, 414} and len(ids) > 1:
-                mid = len(ids) // 2
-                left = _request(ids[:mid])
-                right = _request(ids[mid:])
-                left.update(right)
-                return left
-            logger.warning(
-                "Batch work-id fetch returned %d for chunk %d (size=%d)",
-                resp.status_code,
-                chunk_idx,
-                len(ids),
-            )
-            return {}
-
-        return _request(chunk_ids)
-
-    result = _run_chunked_parallel(
-        chunks,
-        max_workers,
-        _fetch_chunk,
-        label="Batch work-id fetch",
-    )
-    logger.info(
-        "Batch work-id fetch: resolved %d/%d works in %d batches",
-        len(result),
-        len(clean_ids),
-        (len(clean_ids) + batch_size - 1) // batch_size,
-    )
-    return result
+    Thin wrapper over :func:`fetch_works_outcome`; see its docstring for the
+    outcome callers that record a "no match" must use.
+    """
+    outcome = fetch_works_outcome(work_ids, by="openalex_id", batch_size=batch_size, max_workers=max_workers)
+    return {_normalize_openalex_work_id(k).upper(): w for k, w in outcome.rows_by_requested_id.items()}
 
 
 def batch_fetch_referenced_works_for_openalex_ids(

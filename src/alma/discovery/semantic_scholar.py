@@ -9,7 +9,12 @@ from dataclasses import dataclass
 from typing import Any
 
 from alma.ai.embedding_sources import EMBEDDING_SOURCE_SEMANTIC_SCHOLAR
+from alma.core.fetch_outcome import (
+    IdentifierFetchOutcome,  # re-exported: callers import it from here
+    SourceRequestError,
+)
 from alma.core.http_sources import get_source_http_client
+from alma.core.network_policy import ExternalAccessError
 from alma.core.scoring_math import query_match_score, query_tokens, rank_score
 from alma.core.time import utcnow
 from alma.core.utils import normalize_doi
@@ -161,12 +166,11 @@ def log_contract_error(endpoint: str, resp: Any, *, context: str = "") -> None:
     )
 
 
-class SemanticScholarBatchError(RuntimeError):
-    """Raised when a strict Semantic Scholar batch request fails."""
+class SemanticScholarBatchError(SourceRequestError):
+    """Raised when a strict Semantic Scholar request fails (retryable, never a miss)."""
 
     def __init__(self, message: str, *, status_code: int | None = None) -> None:
-        super().__init__(message)
-        self.status_code = status_code
+        super().__init__(message, source="semantic_scholar", status_code=status_code)
 
 
 # --- Payload + identifier budgeting (task 61 F7) -----------------------------
@@ -255,25 +259,6 @@ def plan_paper_batch(
         bytes_per_row=per_row,
         limited_by=limited_by,
     )
-
-
-@dataclass(frozen=True)
-class IdentifierFetchOutcome:
-    """Result of a batched lookup, keyed by the id the CALLER asked for.
-
-    `terminal_ids` include rejected ids and successful lookups with no match.
-    `not_found_ids` identifies the latter so callers need not report normal
-    coverage gaps as transport failures. `retryable_ids` hit provider/authentication
-    failures or congestion and MUST stay
-    eligible; collapsing the two is what turned transient rate limits into
-    permanent `terminal_no_match` stamps.
-    """
-
-    rows_by_requested_id: dict[str, dict]
-    terminal_ids: frozenset[str]
-    retryable_ids: frozenset[str]
-    request_count: int
-    not_found_ids: frozenset[str] = frozenset()
 
 
 def _chunked(items: list[str], size: int) -> list[list[str]]:
@@ -657,9 +642,13 @@ def match_paper_by_title(title: str, *, fields: str | None = None) -> dict | Non
     * a miss is **HTTP 404** with ``{"error": "Title match not found"}``, which
       is a normal outcome here and deliberately not logged as a contract error.
 
-    Raises `SemanticScholarBatchError(status_code=429)` when rate-limited, so a
-    caller cannot mistake congestion for "no such paper" and stamp a permanent
-    `terminal_no_match` on a paper that simply was not asked for yet.
+    ``None`` means S2 answered and has no such paper: the documented 404, or a
+    valid answer with no row. Every other outcome raises
+    `SemanticScholarBatchError` (a `SourceRequestError`; ``status_code`` 429 when
+    rate-limited, the HTTP status on other errors, ``None`` for a transport
+    error or a malformed answer), so a caller cannot mistake an outage for "no
+    such paper" and stamp a permanent `terminal_no_match` (ledger 106 step 2c).
+    Network-off and quota refusals propagate unchanged.
     """
     query = (title or "").strip()
     if not query:
@@ -671,9 +660,12 @@ def match_paper_by_title(title: str, *, fields: str | None = None) -> dict | Non
             params={"query": query, "fields": projected},
             timeout=15,
         )
+    except ExternalAccessError:
+        raise  # network off / quota: stop the operation, not a per-paper outcome
     except Exception as exc:
-        logger.debug("Semantic Scholar title match failed for %r: %s", query[:60], exc)
-        return None
+        raise SemanticScholarBatchError(
+            f"Semantic Scholar /paper/search/match failed for {query[:60]!r}: {exc}"
+        ) from exc
 
     if resp.status_code == 429:
         raise SemanticScholarBatchError(
@@ -684,15 +676,22 @@ def match_paper_by_title(title: str, *, fields: str | None = None) -> dict | Non
         return None  # documented miss, not an error
     if resp.status_code != 200:
         log_contract_error("/paper/search/match", resp, context=f"query={query[:60]!r}")
-        return None
+        raise SemanticScholarBatchError(
+            f"Semantic Scholar /paper/search/match HTTP {resp.status_code} for {query[:60]!r}",
+            status_code=resp.status_code,
+        )
     try:
-        payload = resp.json() or {}
-    except Exception:
-        return None
+        payload = resp.json()
+    except ValueError as exc:
+        raise SemanticScholarBatchError(
+            f"Semantic Scholar /paper/search/match sent malformed JSON for {query[:60]!r}"
+        ) from exc
     rows = payload.get("data") if isinstance(payload, dict) else None
-    if not isinstance(rows, list) or not rows:
-        return None
-    row = rows[0]
+    if not isinstance(rows, list):
+        raise SemanticScholarBatchError(
+            f"Semantic Scholar /paper/search/match answer has no data list for {query[:60]!r}"
+        )
+    row = rows[0] if rows else None
     return row if isinstance(row, dict) else None
 
 
