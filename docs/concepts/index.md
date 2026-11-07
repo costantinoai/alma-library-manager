@@ -72,4 +72,10 @@ else assumes you've read it.
 
     What's opt-in, what isn't, and which providers do what.
 
+-   :material-feather:{ .lg .middle } **[Light mode](light-mode.md)**
+
+    ---
+
+    No AI and no heavy computation on a small machine: what stays, what goes, what it costs.
+
 </div>

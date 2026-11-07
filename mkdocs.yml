@@ -134,6 +134,7 @@ nav:
       - Alerts: concepts/alerts.md
       - External integrations: concepts/channels.md
       - AI capabilities: concepts/ai.md
+      - Light mode: concepts/light-mode.md
   - User guide:
       - user-guide/index.md
       - Saving papers: user-guide/saving-papers.md
@@ -179,8 +180,10 @@ nav:
       - Building an integration: development/integrations.md
       - Frontend: development/frontend.md
       - Testing: development/testing.md
+      - Evaluating settings: development/evaluating-settings.md
       - Contributing: development/contributing.md
   - Releases:
+      - v0.25.2: releases/v0.25.2.md
       - v0.25.1: releases/v0.25.1.md
       - v0.25.0: releases/v0.25.0.md
       - v0.24.2: releases/v0.24.2.md

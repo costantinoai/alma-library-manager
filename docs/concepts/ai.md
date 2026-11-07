@@ -57,6 +57,11 @@ on a torch box). S2 alone tops out around the mid-50%s on a broad tracked
 corpus; adding the local fill lifts it into the low-80%s within the same
 768-dim SPECTER2 space (measured 55% → 82% on a 4,174-paper corpus).
 
+**Light mode overrides all of this.** In [light mode](light-mode.md) (and always
+on the `-lite` image) there is no active local provider whatever `ai.provider`
+says: `torch` is never imported, no vector is computed, and the AI settings card
+is hidden. Semantic Scholar's vectors are still fetched and used.
+
 ### 1. Semantic Scholar pre-computed vectors
 
 Semantic Scholar exposes pre-computed `specter_v2` vectors via

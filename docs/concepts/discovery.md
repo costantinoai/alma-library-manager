@@ -474,6 +474,19 @@ A lens refresh now runs in the background job pool: the refresh
 shows while the job runs and self-clears when it finishes. You can
 keep reading the current cards while the new set is being built.
 
+## Find & add — how results arrive
+
+A paper search asks every enabled source at once and shows each source's
+results as soon as it answers. A source that has not answered within 15 seconds
+is marked as timed out instead of spinning; one that answered in time is never
+lost because another was slow. The list first appears ranked by how well each
+result matches your query (header: "ranking…"). Then your personal fit (how a
+result scores against your Library: authors, topics, words, citations and
+stored vectors) is added in one pass ("personal fit…"); the **Personal fit**
+sort uses it. If that step fails, the query-ranked list stays and the header
+says "personal fit unavailable". Results you already have are recognised in one
+batch, by OpenAlex id, DOI, or year and title.
+
 ## Find & add — in-page author search
 
 The **Find & add** panel at the top of the Discovery page also

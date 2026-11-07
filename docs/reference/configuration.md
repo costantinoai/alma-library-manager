@@ -94,14 +94,26 @@ port 465.
 | `ALMA_SCHEDULER_WORKERS` | `5` | Max background jobs running at once (1–16). Lower it on a small host (a Raspberry Pi is happy at `1`–`2`) if the app feels sluggish or logs `database is locked`; raise it only if you have spare CPU/GPU. |
 | `ALMA_UNATTENDED_NETWORK` | on for the `prod` profile, off otherwise | May the scheduler start work that calls external services on its own (feed / discovery / suggestion / citation-graph refreshes, the hydration drain's sweeps, Health auto-repair tasks that fetch). Every profile shares one provider key, so a dev or worktree copy seeded from prod would otherwise spend the same daily quota again. `1` turns it on for a copy, `0` holds it in prod. Runs you start by hand are never affected. |
 | `ALERT_CHECK_INTERVAL_HOURS` | `1` | How often the alert dispatcher runs. |
-| `INBOX_SWEEP_INTERVAL_MINUTES` | `5` | How often ALMa polls your [Inbox](../concepts/inbox.md) capture channels. Minutes, not hours — this is the phone→ALMa loop, so latency is the experience. `0` disables the sweep. Costs one API call per configured channel per sweep, and returns immediately when no channel is set up. |
+| `INBOX_SWEEP_INTERVAL_MINUTES` | `5` (light: `15`) | How often ALMa polls your [Inbox](../concepts/inbox.md) capture channels. Minutes, not hours — this is the phone→ALMa loop, so latency is the experience. `0` disables the sweep. Costs one API call per configured channel per sweep, and returns immediately when no channel is set up. |
 | `ALMA_DEEP_REFRESH_WORKERS` | `4` | Concurrency for the per-author deep-refresh fan-out (clamped 1–16). |
 | `SCHOLAR_RETRY_DELAYS` | `20,40,60` | Comma-separated retry backoff (seconds) for external fetches. |
-| `ALMA_AUTHOR_SUGGESTION_REFRESH_INTERVAL_HOURS` | `6` | How often suggested authors are recomputed in the background. |
-| `ALMA_HYDRATION_DRAIN_INTERVAL_MINUTES` | `15` | How often the pending-hydration ledger is drained (the sweep that fills missing metadata, abstracts and identifiers). |
-| `ALMA_IDLE_MAINTENANCE_INTERVAL_HOURS` | `1` | How often idle-time maintenance (vacuum, checkpoint, reconciliation) may run. |
+| `ALMA_AUTHOR_SUGGESTION_REFRESH_INTERVAL_HOURS` | `6` (light: `24`) | How often suggested authors are recomputed in the background. |
+| `ALMA_HYDRATION_DRAIN_INTERVAL_MINUTES` | `15` (light: `360`) | How often the pending-hydration ledger is drained (the sweep that fills missing metadata, abstracts and identifiers). |
+| `ALMA_IDLE_MAINTENANCE_INTERVAL_HOURS` | `1` (light: `6`) | How often idle-time maintenance (vacuum, checkpoint, reconciliation) may run. |
+| `ALMA_HEALTH_SNAPSHOT_INTERVAL_MINUTES` | `30` (light: `120`) | How often Health rebuilds every snapshot whatever its fingerprint says (minimum 5). Changes refresh it sooner anyway: a save or a finished job asks for one refresh, at most one a minute, and only views whose inputs moved are rebuilt. |
 | `ALMA_OPERATION_LOG_RETENTION_DAYS` | unset | Trim `operation_logs` older than N days during maintenance. Unset keeps everything. |
 | `ALMA_BACKUP_RETAIN` | `5` | How many automatic database backups to keep before the oldest is pruned. |
+
+### Compute profile and network path
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `ALMA_COMPUTE_PROFILE` | unset | `light` or `full`. Wins over **Settings → Light mode**, which then shows that the server decides. The `-lite` image is always light and ignores it. Light runs no AI and no heavy computation and runs background jobs less often: [Light mode](../concepts/light-mode.md). |
+| `ALMA_TRUSTED_EGRESS_PROXY` | unset | `http(s)://host:port` of an egress proxy that resolves names itself and blocks private addresses (Squid with an ACL). Set, fetches of untrusted URLs (PDFs, publisher pages) go through it without a local DNS lookup; literal private IPs are still refused. A malformed value stops the server at startup. [Docker: hosts whose only way out is a proxy](../getting-started/docker.md#hosts-whose-only-way-out-is-a-proxy). |
+
+Every scheduler interval above is taken as given when its variable is set. In
+light mode a value stored in Settings may slow a job or turn it off, but never
+runs it more often than the light interval.
 
 ### Paths and profile
 

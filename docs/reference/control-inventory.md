@@ -125,6 +125,7 @@ Read on every refresh, so they apply to existing monitors as well as new ones.
 | `schedule.feed_refresh_enabled` | `src/alma/discovery/defaults.py` | `false` | `setup_scheduler`, `get_feed_settings`, `update_feed_settings` | Turns on periodic Feed refresh. | Home Connections rail. | Feed page, Tune monitors | live |
 | `schedule.feed_refresh_interval_hours` | `src/alma/discovery/defaults.py` | `6` | `setup_scheduler`, `get_feed_settings`, `update_feed_settings` | Hours between periodic Feed refreshes. | Quota readout against Feed refresh result; lengthen if credits run short. | Feed page, Tune monitors | live |
 | `schedule.graph_maintenance_interval_hours` | `src/alma/discovery/defaults.py` | `24` | `setup_scheduler`, `update_discovery_settings` | Hours between reference backfill and frontier rebuild. 0 stops the job, and with it new frontier leads. | Job result: frontier sizes and spend; Refresh summary `frontier_size`. | Settings: Discovery Settings, Refresh & Cache | live |
+| `compute.profile` | `src/alma/discovery/defaults.py` | `full` | `core.compute_profile.compute_profile` | `light` turns off every AI computation (no local SPECTER2, no torch import) and heavy optional compute (branch clustering, vector lane, inline model fits), and slows background jobs (`background_cadence`). `ALMA_COMPUTE_PROFILE` wins over it. | Idle CPU and RAM; search time on a small machine. | Settings: Light mode | live |
 | `cache.similarity_ttl_hours` | `src/alma/discovery/defaults.py` | `24` | `routes.discovery._write_similarity_cache` | How long Discover Similar results stay cached. | no measure | Settings: Discovery Settings, Refresh & Cache | live |
 | `embedding_model` | `src/alma/discovery/defaults.py` | `allenai/specter2_base` | `similarity.get_active_embedding_model`, `calibration.build_scoring_calibration`, `features.build_feature_snapshot`, `ai_status` | Which stored vectors count as active everywhere. `ai_configure` derives it from the provider, and with no provider it is SPECTER2. `PUT /discovery/settings` also accepts any string. A value no vector carries silently empties semantic retrieval. | Health embedding coverage; must equal the active provider's model. | Settings: AI, by choosing a provider | live |
 
@@ -164,7 +165,8 @@ These live in the same table but not in `DISCOVERY_SETTINGS_DEFAULTS`. The last 
 |---|---|---|---|---|---|---|---|
 | `addon.<id>.schema_version` | `src/alma/core/addons.py` | unset until first enable | `addons.ensure_schema` | Schema version of one add-on's tables. A value above the build's own blocks that add-on alone. Not for tuning; Remove deletes it. | no measure | nowhere | dynamic |
 | `branches.resolution` | `src/alma/application/discovery/seed_profile.py` | unset, then `1.0` | `_resolve_branch_resolution` | Global cluster detail when a lens has no override. Not in the defaults, and no route writes it. | Branch panel. | nowhere | live |
-| `schedule.scoring_calibration_interval_hours` | `src/alma/api/scheduler.py` | unset, then 12 | `setup_scheduler` | Hours between scoring calibration checks. 0 stops the job. Not in the defaults, and no route writes it. | Job result. | nowhere | live |
+| `schedule.scoring_calibration_interval_hours` | `src/alma/services/background_cadence.py` | unset, then 12 (light 168; a stored value never runs faster than that in light) | `interval_for` | Hours between scoring calibration checks. 0 stops the job. Not in the defaults, and no route writes it. | Job result. | nowhere | live |
+| `schedule.health_snapshot_interval_minutes` | `src/alma/services/background_cadence.py` | unset, then 30 (light: 120) | `interval_for` | Minutes between forced full rebuilds of the Health snapshots. 0 stops the timer; changes still refresh them, coalesced to one per minute. `ALMA_HEALTH_SNAPSHOT_INTERVAL_MINUTES` wins over it. | Staleness on Health; CPU when idle. | API only | dynamic |
 | `ai.provider` | `src/alma/api/deps.py` | `local` when the AI packages import, else `none` | `get_active_provider`, `ai_configure` | Who computes missing embeddings: `local` or `none`. | Health embedding coverage. | Settings: AI | live |
 | `ai.local_model` | `src/alma/ai/providers.py` | `specter2-base` | `get_active_provider` | Which local embedding model runs. | Health embedding coverage. | Settings: AI | live |
 | `ai.python_env_type` | `src/alma/api/deps.py` | detected at startup | `get_dependency_environment` | Kind of Python environment to import AI packages from. | AI status `dependency_environment`. | Settings: AI | live |
@@ -335,6 +337,8 @@ Names and purposes only. They live in the secret store and can also come from th
 | Control | Defined in | Default | Read by | Controls | Calibrate | Exposed | Status |
 |---|---|---|---|---|---|---|---|
 | `ALMA_DISABLE_NETWORK` | `src/alma/core/network_policy.py` | unset | `_env_disables_network` | Forces all outbound traffic off. Cannot force it on. | no measure | env | live |
+| `ALMA_TRUSTED_EGRESS_PROXY` | `src/alma/core/http_sources.py` | unset | `trusted_egress_proxy` | An http(s) proxy URL for guarded fetches (PDF and shadow-library sources) on a host whose only egress is a proxy that resolves names and blocks private addresses. Set: those requests go through it without local DNS, IP pin or peer check; literal private IPs are still refused. Unset: every guard runs. A malformed value stops startup. | Guarded fetches fail with a proxy error. | env | live |
+| `ALMA_COMPUTE_PROFILE` | `src/alma/core/compute_profile.py` | unset | `compute_profile` | `full` or `light`; wins over the Settings choice both ways, and the Settings toggle then says the server decides. Ignored (with a warning) on the -lite image, which is always light (`ALMA_VARIANT=lite`). | Idle CPU and RAM. | env | live |
 | `ALMA_UNATTENDED_NETWORK` | `src/alma/core/network_policy.py` | on for prod, off otherwise | `unattended_network_enabled` | Whether the scheduler may start network work on its own. | Quota readout: every profile shares one key. | env | live |
 | `ALMA_ALLOWED_ORIGINS` | `src/alma/api/origin_guard.py` | empty | `allowed_origins` | Addresses beyond localhost and IPs the app answers on. A malformed entry stops startup. | Refused-address message in the browser. | env; `.env` | live |
 | `FRONTEND_URL` | `src/alma/api/origin_guard.py` | unset | `allowed_origins` | One more allowed address. | Refused-address message. | env | live |
@@ -345,11 +349,12 @@ Names and purposes only. They live in the secret store and can also come from th
 | `SCHEDULER_ENABLED` | `src/alma/api/scheduler.py` | `true` | `_scheduler_enabled` | Off registers no periodic job at all. | no measure | env | live |
 | `ALMA_SCHEDULER_WORKERS` | `src/alma/api/scheduler.py` | `5` | `_scheduler_max_workers`, clamped 1 to 16 | Background jobs running at once. | Writes failing with lock errors means lower; queues that never drain mean raise. | env | live |
 | `ALERT_CHECK_INTERVAL_HOURS` | `src/alma/addons/alerts/jobs.py` | `1` | `alert_check_interval_minutes` | Hours between alert evaluations. | Alert history lateness. | env | live |
-| `INBOX_SWEEP_INTERVAL_MINUTES` | `src/alma/api/scheduler.py` | `5` | `_inbox_sweep_interval_minutes` | Minutes between Inbox capture polls. 0 disables. | Inbox ledger latency. | env; `.env` | live |
-| `ALMA_AUTHOR_SUGGESTION_REFRESH_INTERVAL_HOURS` | `src/alma/api/scheduler.py` | `6` | `setup_scheduler` | Hours between checks for stale suggestion caches. | Job result. | env | live |
-| `ALMA_IDLE_MAINTENANCE_INTERVAL_HOURS` | `src/alma/api/scheduler.py` | `1` | `setup_scheduler` | Hours between idle healer ticks. | Health page backlog. | env | live |
+| `INBOX_SWEEP_INTERVAL_MINUTES` | `src/alma/services/background_cadence.py` | `5` (light 15) | `interval_for` | Minutes between Inbox capture polls. 0 disables. | Inbox ledger latency. | env; `.env` | live |
+| `ALMA_AUTHOR_SUGGESTION_REFRESH_INTERVAL_HOURS` | `src/alma/services/background_cadence.py` | `6` (light 24) | `interval_for` | Hours between checks for stale suggestion caches. | Job result. | env | live |
+| `ALMA_IDLE_MAINTENANCE_INTERVAL_HOURS` | `src/alma/services/background_cadence.py` | `1` (light 6) | `interval_for` | Hours between idle healer ticks. | Health page backlog. | env | live |
 | `ALMA_DISABLE_IDLE_MAINTENANCE` | `src/alma/services/maintenance.py` | unset | `maintenance_repair_periodic` | Hard kill of the idle healer. | no measure | env | live |
-| `ALMA_HYDRATION_DRAIN_INTERVAL_MINUTES` | `src/alma/api/scheduler.py` | `15` | `setup_scheduler` | Minutes between checks for pending hydration. | Health page backlog. | env | live |
+| `ALMA_HYDRATION_DRAIN_INTERVAL_MINUTES` | `src/alma/services/background_cadence.py` | `15` (light 360) | `interval_for` | Minutes between checks for pending hydration. | Health page backlog. | env | live |
+| `ALMA_HEALTH_SNAPSHOT_INTERVAL_MINUTES` | `src/alma/services/background_cadence.py` | unset (30; light 120) | `interval_for` | Minutes between forced full rebuilds of the Health snapshots; wins over the setting. 0 stops the timer. Floor 5. | Idle CPU on small machines; staleness on Health. | env | live |
 | `ALMA_OPERATION_LOG_RETENTION_DAYS` | `src/alma/api/scheduler.py` | `30` | `_operation_log_retention_days` | Days of `operation_logs` kept. | Database size. | env | live |
 | `ALMA_BACKUP_RETAIN` | `src/alma/api/routes/library_mgmt.py` | `5` | `_backup_retain_count` | Backups kept on disk. | no measure | env | live |
 | `ALMA_DEEP_REFRESH_WORKERS` | `src/alma/api/routes/authors.py` | `4` | deep-refresh worker count, clamped 1 to 16 | Parallel authors in a deep refresh. | Job result: lock errors mean lower. | env | live |
@@ -392,7 +397,7 @@ Read by Docker Compose or the image build, not by Python.
 | `BIND_ADDR` | `docker-compose.yml` | `127.0.0.1` | Compose `ports` | Host address of the port. ALMa has no login, keep it private. | no measure | `.env` | live |
 | `ALMA_CPUS` | `docker-compose.yml` | `0` | Compose `deploy.resources` | CPU ceiling. 0 means none. | Host load during a refresh. | `.env` | live |
 | `ALMA_MEMORY` | `docker-compose.yml` | `4G` | Compose `deploy.resources` | Memory ceiling. | Container restarts while embedding. | `.env` | live |
-| `ALMA_VARIANT` | `docker-compose.build.yml` | `normal` | Compose build arg | Image variant for a local build. | no measure | `.env` | live |
+| `ALMA_VARIANT` | `docker-compose.build.yml` | `normal` | Compose build arg; set in the image | Image variant for a local build. Inside the `-lite` image it is `lite`, and `core/compute_profile.py` then makes the compute profile light whatever `ALMA_COMPUTE_PROFILE` says. | no measure | `.env` | live |
 | `ALMA_TORCH_VARIANT` | `docker-compose.build.yml` | `cpu` | Compose build arg | Torch build for a local build. | no measure | `.env` | live |
 | `VARIANT` | `Dockerfile` | `normal` | Build stage | Same, seen by the Dockerfile. | no measure | build arg | live |
 | `TORCH_VARIANT` | `Dockerfile` | `cpu` | Build stage | Same, seen by the Dockerfile. | no measure | build arg | live |
@@ -428,18 +433,19 @@ Registered in `setup_scheduler`. Network jobs also pass `scheduled_network_refus
 <!-- inventory: job -->
 | Control | Defined in | Default | Read by | Controls | Calibrate | Exposed | Status |
 |---|---|---|---|---|---|---|---|
-| `health_snapshot_periodic` | `src/alma/api/scheduler.py` | every 5 min | `rebuild_health_snapshots` | Rebuilds stored Health payloads. | Staleness on Health. | nowhere | live |
+| `health_snapshot_periodic` | `src/alma/api/scheduler.py` | every 30 min (light 120), `ALMA_HEALTH_SNAPSHOT_INTERVAL_MINUTES` | `rebuild_all_forced` | Forces a full rebuild of the stored Health payloads. Changes in between refresh only the views whose fingerprint moved, at most once a minute. | Staleness on Health. | env | live |
 | `reap_orphan_jobs` | `src/alma/api/scheduler.py` | every `_ORPHAN_REAP_INTERVAL_MINUTES` | `reap_orphan_jobs` | Closes Activity rows whose worker died. | Ghost rows in Activity. | nowhere | live |
 | `evaluate_alerts` | `src/alma/addons/alerts/__init__.py` | hourly, `ALERT_CHECK_INTERVAL_HOURS` | `evaluate_scheduled_alerts` | Checks non-manual alerts. | Alert history lateness. | env | live |
-| `refresh_author_suggestions` | `src/alma/api/scheduler.py` | 6 h, `ALMA_AUTHOR_SUGGESTION_REFRESH_INTERVAL_HOURS` | `refresh_author_suggestions_periodic` | Refreshes stale suggestion caches while idle. | Job result; Quota readout. | env | live |
+| `refresh_author_suggestions` | `src/alma/api/scheduler.py` | 6 h (light 24 h), `ALMA_AUTHOR_SUGGESTION_REFRESH_INTERVAL_HOURS` | `refresh_author_suggestions_periodic` | Refreshes stale suggestion caches while idle. | Job result; Quota readout. | env | live |
+| `warm_author_suggestions` | `src/alma/api/scheduler.py` | once, 90 s after start | `warm_author_suggestions_once` | Builds the cached author-suggestion list so the first Authors visit after a start reads it. | First Authors load after a restart. | nowhere | live |
 | `refresh_recommendations` | `src/alma/api/scheduler.py` | off, 6 h when on | `refresh_recommendations_periodic` | Refreshes active lenses. | Home Connections rail. | Discovery page; Settings | live |
 | `refresh_feed_inbox` | `src/alma/api/scheduler.py` | off, 6 h when on | `refresh_feed_inbox_periodic` | Refreshes the Feed. | Feed refresh result. | Feed page | live |
-| `inbox_capture_sweep` | `src/alma/api/scheduler.py` | every 5 min, `INBOX_SWEEP_INTERVAL_MINUTES` | `inbox_capture_sweep_periodic` | Polls capture channels. | Inbox ledger. | env | live |
-| `scoring_calibration_refresh` | `src/alma/api/scheduler.py` | 12 h | `scoring_calibration_refresh_periodic` | Rebuilds scoring calibration when inputs moved, and asks for the outcome evaluation. | `calibration` in a score explanation. | nowhere | live |
-| `maintain_citation_graph` | `src/alma/api/scheduler.py` | 24 h, `schedule.graph_maintenance_interval_hours` | `maintain_citation_graph_periodic` | Backfills 500 references, then runs the frontier passes. | Job result. | Settings | live |
+| `inbox_capture_sweep` | `src/alma/api/scheduler.py` | every 5 min (light 15), `INBOX_SWEEP_INTERVAL_MINUTES` | `inbox_capture_sweep_periodic` | Polls capture channels. | Inbox ledger. | env | live |
+| `scoring_calibration_refresh` | `src/alma/api/scheduler.py` | 12 h (light 168 h), `schedule.scoring_calibration_interval_hours` | `scoring_calibration_refresh_periodic` | Rebuilds scoring calibration when inputs moved, and asks for the outcome evaluation. | `calibration` in a score explanation. | nowhere | live |
+| `maintain_citation_graph` | `src/alma/api/scheduler.py` | 24 h (light 72 h), `schedule.graph_maintenance_interval_hours` | `maintain_citation_graph_periodic` | Backfills 500 references, then runs the frontier passes. | Job result. | Settings | live |
 | `db_maintenance` | `src/alma/api/scheduler.py` | cron 04:30 UTC | `db_maintenance_periodic` | Vacuum and log retention. | Database size. | nowhere | live |
-| `maintenance_repair` | `src/alma/api/scheduler.py` | hourly, `ALMA_IDLE_MAINTENANCE_INTERVAL_HOURS` | `maintenance_repair_periodic` | The idle healer. | Health page. | env; Health page | live |
-| `hydration_drain` | `src/alma/api/scheduler.py` | every 15 min, `ALMA_HYDRATION_DRAIN_INTERVAL_MINUTES` | `drain_pending_hydration_periodic` | Resumes hydration work left pending. | Health page. | env | live |
+| `maintenance_repair` | `src/alma/api/scheduler.py` | hourly (light 6 h), `ALMA_IDLE_MAINTENANCE_INTERVAL_HOURS` | `maintenance_repair_periodic` | The idle healer. | Health page. | env; Health page | live |
+| `hydration_drain` | `src/alma/api/scheduler.py` | every 15 min (light 6 h), `ALMA_HYDRATION_DRAIN_INTERVAL_MINUTES` | `drain_pending_hydration_periodic` | Resumes hydration work left pending. | Health page. | env | live |
 
 ## Hard-coded constants
 

@@ -225,9 +225,9 @@ construction, not by bookkeeping.
 |---|---|
 | Author deep-refresh | Per-author manual; deep-refresh-all bulk. (There is no nightly author refresh: new works from followed authors arrive through the Feed's author monitors.) |
 | Feed refresh | Manual + scheduler (every few hours). |
-| Lens refresh | Manual per-lens. Default `LENS_REFRESH_LIMIT = 50` (post-filter target — the backend oversamples internally so 50 actually land); runs four retrieval lanes (lexical, vector, graph, external), each emitted as a **child Activity row** under the parent `lens_refresh_<id>` so per-lane status / duration / failure is visible in the Activity panel. The parent's log carries `lane.{name}.start` and `lane.{name}.completed` markers linking to the subtask via `subtask_job_id`. After retrieval the parent merges by candidate identity (so cross-lane hits accumulate `consensus_count`), measures every candidate then ranks with the one family prior (`ranker.apply_repaired_prior`), applies the diversity pass (per-author cap = 2, per-source-key cap ≈ 25 %), then stages survivors. Branches are rebuilt on every refresh and go through the auto-lifecycle pass (rotate when `auto_weight ≤ 0.65`, auto-mute when `≤ 0.55`) before the external lane fans out. |
+| Lens refresh | Manual per-lens. Default `LENS_REFRESH_LIMIT = 50` (post-filter target — the backend oversamples internally so 50 actually land); runs four retrieval lanes (lexical, vector, graph, external; three in light mode, where the vector lane is off), each emitted as a **child Activity row** under the parent `lens_refresh_<id>` so per-lane status / duration / failure is visible in the Activity panel. The parent's log carries `lane.{name}.start` and `lane.{name}.completed` markers linking to the subtask via `subtask_job_id`. After retrieval the parent merges by candidate identity (so cross-lane hits accumulate `consensus_count`), measures every candidate then ranks with the one family prior (`ranker.apply_repaired_prior`), applies the diversity pass (per-author cap = 2, per-source-key cap ≈ 25 %), then stages survivors. Branches are rebuilt on every refresh and go through the auto-lifecycle pass (rotate when `auto_weight ≤ 0.65`, auto-mute when `≤ 0.55`) before the external lane fans out. |
 | Discovery refresh (legacy global) | Manual. |
-| Inbox capture sweep | Scheduler every `INBOX_SWEEP_INTERVAL_MINUTES` (default 5; `0` disables), plus manual via `POST /api/v1/inbox/sweep` or Settings → Plugins → "Check capture now". Polls every active, configured receive integration, resolves each new message and parks the paper at `status='inbox'`. **Self-gating**: returns immediately when no adapter is available, so a token-less install does no work and logs nothing. **Idempotent**: messages are keyed `(channel, external_id)` in `inbox_messages`, so at-least-once delivery — a re-poll, or a crash mid-batch — cannot capture the same paper twice. Network I/O happens strictly outside the write window; the paper row and its ledger row commit together in one `write_section`. Job policy namespace `inbox` (NOTIFICATION, `max_concurrency=1`, `fanout_budget=1`) — overlapping sweeps would re-fetch the same window. |
+| Inbox capture sweep | Scheduler every `INBOX_SWEEP_INTERVAL_MINUTES` (default 5, light 15; `0` disables), plus manual via `POST /api/v1/inbox/sweep` or Settings → Plugins → "Check capture now". Polls every active, configured receive integration, resolves each new message and parks the paper at `status='inbox'`. **Self-gating**: returns immediately when no adapter is available, so a token-less install does no work and logs nothing. **Idempotent**: messages are keyed `(channel, external_id)` in `inbox_messages`, so at-least-once delivery — a re-poll, or a crash mid-batch — cannot capture the same paper twice. Network I/O happens strictly outside the write window; the paper row and its ledger row commit together in one `write_section`. Job policy namespace `inbox` (NOTIFICATION, `max_concurrency=1`, `fanout_budget=1`) — overlapping sweeps would re-fetch the same window. |
 | Fetch missing S2 vectors | Health → repair cards. |
 | Resolve missing identity (title resolution) | Health → repair cards. Title-only papers with no usable identifier are resolved via OpenAlex `/works?search` first, then an S2 `/paper/search` fallback (≤50/run). Runs through the **decoupled multi-source pipeline** (`run_staged_fetch_pipeline`): OpenAlex and the S2 fallback are **two independent stages**, each on its own rate-limited pool, with OpenAlex misses flowing into the S2 stage's queue — so the sources fetch concurrently and an OpenAlex 429 never stalls the S2 stage or the single batched writer. **Time-boxed per outer run** and self-rescheduling, so one click drains an arbitrary backlog in short chunks that survive a `--reload`. Every attempt is ledger-stamped (resolved / sticky `terminal_no_match` / TTL'd retryable) so dead-end titles leave the pool. |
 | Compute embeddings (local SPECTER2) | Health → repair cards. |
@@ -273,7 +273,32 @@ Some jobs run on a schedule, not just on demand:
 |---|---|---|
 | Alert evaluation | every hour (default) | `ALERT_CHECK_INTERVAL_HOURS` |
 | Feed refresh (per-monitor) | per-monitor interval | UI |
-| Inbox capture sweep | every 5 minutes | `INBOX_SWEEP_INTERVAL_MINUTES` |
+| Inbox capture sweep | every 5 min (light: 15 min) | `INBOX_SWEEP_INTERVAL_MINUTES` |
+| Health snapshots, forced rebuild | every 30 min (light: 2 h) | `ALMA_HEALTH_SNAPSHOT_INTERVAL_MINUTES` |
+| Pending hydration drain | every 15 min (light: 6 h) | `ALMA_HYDRATION_DRAIN_INTERVAL_MINUTES` |
+| Author suggestion refresh check | every 6 h (light: 24 h) | `ALMA_AUTHOR_SUGGESTION_REFRESH_INTERVAL_HOURS` |
+| Idle maintenance healer | every hour (light: 6 h) | `ALMA_IDLE_MAINTENANCE_INTERVAL_HOURS` |
+| Scoring calibration | every 12 h (light: 7 days) | Settings `schedule.scoring_calibration_interval_hours` |
+| Citation graph maintenance | every 24 h (light: 3 days) | Settings `schedule.graph_maintenance_interval_hours` |
+| Author suggestions warm-up | once, 90 s after start | none (an Activity row `authors.suggestions_warm`) |
+
+The intervals come from one table, `services/background_cadence.py`, applied
+when a job registers and again when the [compute profile](../concepts/light-mode.md)
+changes (that change is an Activity row listing the intervals it applied).
+
+Every run of a scheduled job is an Activity row while it runs:
+`periodic_<job>_<id>`, operation `scheduler.periodic.<job>`, trigger
+`scheduler`. It ends `completed` when the job did work, `noop` when it found
+nothing to do and `failed` when the job raised or something it started failed.
+The operations the job writes during the run name the run as their parent, so
+Activity nests them under it. The Activity panel folds `noop` runs behind
+"N idle runs". ALMa keeps the newest 20 `noop` rows per job and prunes older
+ones. `GET /api/v1/activity?status=running` lists runs in progress. Each Health
+rebuild also writes its own row (`materialize.health.rebuild`; your Refresh keeps
+`materialize.health.snapshots`, so it is never handed an automatic rebuild). These rows
+record ALMa's own bookkeeping, so they never trigger a Health refresh, never
+make Health stale, and never count as work for the idle gate
+(`scheduler.BOOKKEEPING_OPERATION_PREFIXES`).
 
 Whether the scheduler is alive is the `scheduler` field of `GET /api/v1/health`
 (`running`, `disabled` or `failed`), and the Automation line on Home. Nothing

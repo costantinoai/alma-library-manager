@@ -288,24 +288,59 @@ one-off `docker run --rm -u 0 -v "$PWD/data":/d alpine chown -R 10001:10001 /d`.
 
 ## Three image flavors
 
-ALMa publishes three flavors; all of them run every feature in the
-app — only the bundled embedding stack differs.
+ALMa publishes three flavors. The two `normal` flavors run everything; `lite`
+always runs in [light mode](../concepts/light-mode.md): no AI and no heavy
+computation, with the core (Feed, Library, imports, search, Discovery,
+Authors, alerts, Health) intact.
 
 | | `normal` CPU (default) | `normal` GPU | `lite` |
 |---|---|---|---|
-| Tag | `:stable`, `:0.20.1` | `:stable-gpu`, `:0.20.1-gpu` | `:stable-lite`, `:0.20.1-lite` |
-| Compressed image | ~1.4 GB | ~3.2 GB | ~1.2 GB |
-| Peak runtime memory | ~2 GB | ~3 GB (more on GPU init) | ~1 GB |
-| Local SPECTER2 encoder | yes (CPU) | yes (CUDA when host GPU is exposed; CPU otherwise) | no |
+| Tag | `:stable`, `:0.25.2` | `:stable-gpu`, `:0.25.2-gpu` | `:stable-lite`, `:0.25.2-lite` |
+| Compute profile | full (light mode is a Settings switch) | full (same) | always light |
+| Local SPECTER2 encoder | yes (CPU) | yes (CUDA when the host GPU is exposed; CPU otherwise) | no |
 | Semantic Scholar pre-computed vectors | yes | yes | yes |
-| Discovery / Insights graph / clustering | yes | yes | yes |
+| Discovery branch clustering (HDBSCAN/UMAP) | yes | yes | no: branches from words |
+| Discovery vector lane | yes | yes | no |
 | BibTeX / Zotero import | yes | yes | yes |
 | Architectures | amd64 + arm64 | amd64 only | amd64 + arm64 |
 
-The CPU flavor is the default so users without a GPU only
-download the small image. GPU users explicitly opt in via the `-gpu`
-suffix (or let `setup.sh` autodetect — see below). Pick `lite` on a
-Raspberry Pi or any host where 1.5 GB of `torch` on disk is precious.
+The CPU flavor is the default so users without a GPU only download the small
+image. GPU users opt in with the `-gpu` suffix (or let `setup.sh` autodetect,
+see below). Pick `lite` on a Raspberry Pi or any small host: it ships no
+`torch`, `transformers`, `hdbscan` or `umap` and keeps the CPU quiet.
+
+### Light mode on any image
+
+Light mode is one switch: **Settings → Light mode**, or `ALMA_COMPUTE_PROFILE`
+in the container environment (`light` or `full`; the environment wins and the
+Settings switch then says the server decides). The lite image needs neither:
+it is light by construction. What light turns off and what keeps working:
+[Light mode](../concepts/light-mode.md).
+
+### Serving under a sub-path
+
+The same image works at `/` and under any prefix that a reverse proxy strips
+before forwarding, such as Caddy's `handle_path /alma/* { reverse_proxy alma:8000 }`
+plus `redir /alma /alma/ 308`. No build flag or setting is needed: the
+frontend's URLs are all relative.
+
+### Hosts whose only way out is a proxy
+
+On a host where ALMa may reach the internet only through an egress proxy that
+resolves names itself and blocks private addresses (Squid with an ACL, for
+example), set:
+
+```bash
+HTTP_PROXY=http://proxy:3128
+HTTPS_PROXY=http://proxy:3128
+ALMA_TRUSTED_EGRESS_PROXY=http://proxy:3128
+```
+
+`HTTP(S)_PROXY` covers the API clients. `ALMA_TRUSTED_EGRESS_PROXY` covers the
+guarded fetches (PDF and shadow-library sources): they then go through the
+proxy without a local DNS lookup, IP pin or peer check, because the proxy does
+those; literal private IP addresses are still refused. Unset, every guard runs
+as usual. A malformed value stops startup.
 
 ### GPU acceleration
 

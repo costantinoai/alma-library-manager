@@ -16,7 +16,8 @@ something is fixable, Settings points you here.
 A **persistent band** at the top — the vitals ribbon, the system-status chips,
 and the API budget — answers "is everything OK?" without making you pick a tab.
 The page reads durable snapshots prepared at startup, after relevant mutations
-and completed jobs, and every five minutes. Opening Health never runs the
+and completed jobs (at most one refresh a minute, rebuilding only what changed),
+and in full every 30 minutes (2 hours in light mode). Opening Health never runs the
 corpus-wide assessment; **Re-assess** queues that work in Activity and replaces
 the stored snapshot when it finishes.
 Two tabs below carry the work, most actionable first:
@@ -240,6 +241,18 @@ Everything is served from the fingerprint-keyed materialised-view cache (see
 [Performance](../operations/performance.md)): a GET returns the last snapshot in
 <10 ms and rebuilds in the background when the data changes. The header shows
 when the snapshot was last assessed.
+
+- **After a change.** A save, an import or a finished job asks for one refresh.
+  Requests arriving within a minute of the last refresh join one pending refresh,
+  and only the views whose inputs moved are rebuilt; two rebuilds never run at
+  once (a caller waits for the one in flight).
+- **On a clock.** Every 30 minutes (2 hours in light mode,
+  `ALMA_HEALTH_SNAPSHOT_INTERVAL_MINUTES`) every view is rebuilt whatever its
+  fingerprint says, so an input no fingerprint sees is picked up within that time.
+  **Re-assess** does the same at once.
+- **After an image or profile switch.** The views key on the compute profile in
+  force, so the first refresh after switching to or from the `-lite` image
+  rebuilds them; light mode's Health never lists local-embedding checks or repairs.
 
 ## API
 

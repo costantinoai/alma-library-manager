@@ -80,6 +80,49 @@ DevTools Network panel open and read both the per-source timing in
 slow refreshes resolve to a single misbehaving channel; the per-
 source breakdown points at it directly.
 
+### Profiling the backend with py-spy
+
+[py-spy](https://github.com/benfred/py-spy) samples a running Python process
+without changing it, so it shows where the backend spends its time, which thread
+waits on what, and whether a write is held across a network call. Install it
+once, for your user, outside any project environment:
+
+```bash
+pipx install py-spy==0.4.1        # → ~/.local/bin/py-spy
+```
+
+**Record from start (no privileges needed).** Make py-spy the parent of the
+backend, drive the slow operation through the app or the API, then stop py-spy
+with `SIGINT` so it writes the profile:
+
+```bash
+py-spy record --idle --threads --rate 25 --format raw --output profile.txt -- \
+  .venv/bin/python -m uvicorn alma.api.app:app --host 127.0.0.1 --port 8021
+# ... drive the work ...
+kill -INT <py-spy pid>
+```
+
+`--format raw` writes one line per distinct stack with its sample count (25 per
+second), easy to grep; `--format speedscope` gives a file for
+[speedscope.app](https://www.speedscope.app). `--idle` keeps waiting threads,
+which is where lock waits show.
+
+**Attach to a process already running.** `py-spy dump --pid <pid>` (one snapshot
+of every thread) and `py-spy record --pid <pid>` need permission to trace another
+process. On Ubuntu (`/proc/sys/kernel/yama/ptrace_scope` = 1) that means `sudo`;
+in a Docker container, run py-spy inside it with `--cap-add SYS_PTRACE`.
+
+What to look for in ALMa: a stack inside `write_section` or `run_write_unit`
+that is also inside `requests`, `urllib3`, `httpx` or a socket is a write held
+across network I/O and breaks the first golden rule; threads whose innermost
+frame is `_writer_gate` are waiting for the writer. `scripts/pyspy_check.py`
+counts both from a raw profile, plus samples per thread and the hot frames of one
+operation:
+
+```bash
+.venv/bin/python -I scripts/pyspy_check.py profile.txt refresh_lens_recommendations
+```
+
 ## When something is slow
 
 Step 1: **read the Activity logs.** A slow operation almost always
