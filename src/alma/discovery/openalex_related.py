@@ -143,7 +143,7 @@ def _work_to_result(work: dict, score: float) -> dict | None:
     if not title:
         return None
 
-    return {
+    result = {
         "openalex_id": (str(normalized.get("openalex_id") or "").rstrip("/").split("/")[-1] if normalized.get("openalex_id") else ""),
         "title": title,
         "authors": str(normalized.get("authors") or "").strip(),
@@ -164,11 +164,15 @@ def _work_to_result(work: dict, score: float) -> dict | None:
         "fwci": normalized.get("fwci"),
         "cited_by_percentile": normalized.get("cited_by_percentile") or {},
         "open_access": normalized.get("open_access") or {},
-        "is_retracted": bool(normalized.get("is_retracted")),
         "language": normalized.get("language"),
         "type": normalized.get("type"),
         "counts_by_year": normalized.get("counts_by_year") or [],
     }
+    # Only a stated retraction flag is a feature: the ranker's `available`
+    # test is key presence (`features.py`), so "unknown" leaves the key out.
+    if normalized.get("is_retracted") is not None:
+        result["is_retracted"] = bool(normalized["is_retracted"])
+    return result
 
 
 def fetch_related_works(

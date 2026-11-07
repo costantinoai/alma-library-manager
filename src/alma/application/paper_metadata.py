@@ -168,7 +168,16 @@ def merge_openalex_work_metadata(
         set_if_diff("is_oa", 1 if open_access.get("is_oa") else 0)
         set_if_diff("oa_status", _text(open_access.get("oa_status")))
         set_if_diff("oa_url", _text(open_access.get("oa_url")))
-    set_if_diff("is_retracted", 1 if work.get("is_retracted") else 0)
+    # Retraction (owner decisions 2026-11-07): a missing field (None) says
+    # nothing and never clears a stored retraction, so an outage cannot wipe
+    # it. An explicit, newer "not retracted" from the source does clear it, and
+    # is reported as `retraction_cleared` so the run's field counts in Activity
+    # show every reversal.
+    retracted = work.get("is_retracted")
+    if retracted is True:
+        set_if_diff("is_retracted", 1)
+    elif retracted is False:
+        set_if_diff("is_retracted", 0, "retraction_cleared" if current("is_retracted") else None)
     fwci = _as_float(work.get("fwci"))
     if fwci is not None:
         set_if_diff("fwci", fwci)

@@ -298,7 +298,8 @@ def enrich_publication(
         always_fields["language"] = lang
 
     oa_info = work.get("open_access") or {}
-    if isinstance(oa_info, dict):
+    # Only an answered block is evidence: an empty one means "unknown", not closed.
+    if isinstance(oa_info, dict) and "is_oa" in oa_info:
         always_fields["is_oa"] = 1 if oa_info.get("is_oa") else 0
         if (oa_status := (oa_info.get("oa_status") or "").strip()):
             always_fields["oa_status"] = oa_status

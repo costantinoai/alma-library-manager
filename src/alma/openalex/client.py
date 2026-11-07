@@ -2222,13 +2222,14 @@ def _normalize_work(w: dict) -> dict:
             ],
         })
 
-    # Open access info
-    oa_raw = (w or {}).get("open_access") or {}
+    # Open access info. Absent stays absent ({}): an unrequested or missing
+    # block is "unknown", never "closed" (writers skip an empty dict).
+    oa_raw = (w or {}).get("open_access")
     open_access = {
         "is_oa": bool(oa_raw.get("is_oa")),
-        "oa_status": (oa_raw.get("oa_status") or "closed").strip(),
+        "oa_status": (oa_raw.get("oa_status") or "").strip(),
         "oa_url": (oa_raw.get("oa_url") or "").strip(),
-    } if isinstance(oa_raw, dict) else {"is_oa": False, "oa_status": "closed", "oa_url": ""}
+    } if isinstance(oa_raw, dict) and "is_oa" in oa_raw else {}
 
     # Biblio (volume, issue, pages)
     biblio_raw = (w or {}).get("biblio") or {}
@@ -2271,7 +2272,14 @@ def _normalize_work(w: dict) -> dict:
         "type": (w or {}).get("type") or "",
         "language": (w or {}).get("language") or "",
         "open_access": open_access,
-        "is_retracted": bool((w or {}).get("is_retracted")),
+        # None = OpenAlex did not say (field not requested or missing); only an
+        # explicit value is evidence. Writers must never clear a stored
+        # retraction from a missing field.
+        "is_retracted": (
+            bool((w or {}).get("is_retracted"))
+            if (w or {}).get("is_retracted") is not None
+            else None
+        ),
         "fwci": (w or {}).get("fwci"),
         "cited_by_percentile": cited_by_percentile,
         "counts_by_year": (w or {}).get("counts_by_year") or [],
