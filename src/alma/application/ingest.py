@@ -101,6 +101,19 @@ class Vector:
     model: str
 
 
+@dataclass(frozen=True)
+class OpenAccess:
+    """A source's open-access statement: stated flag, status and link.
+
+    ``status`` uses OpenAlex's words (gold, green, hybrid, bronze, diamond,
+    closed; "" when not given); ``url`` is the best open copy ("" when none).
+    """
+
+    is_oa: bool
+    status: str = ""
+    url: str = ""
+
+
 @dataclass
 class PaperRecord:
     """What one source said about one paper, field by field.
@@ -123,8 +136,11 @@ class PaperRecord:
     references: Field[tuple[str, ...]] = field(default_factory=Field)
     reference_count: Field[int] = field(default_factory=Field)
     citations: Field[int] = field(default_factory=Field)
-    open_access: Field[bool] = field(default_factory=Field)
+    influential_citations: Field[int] = field(default_factory=Field)
+    open_access: Field[OpenAccess] = field(default_factory=Field)
     retracted: Field[bool] = field(default_factory=Field)
+    tldr: Field[str] = field(default_factory=Field)
+    url: Field[str] = field(default_factory=Field)
     vector: Field[Vector] = field(default_factory=Field)
 
 
@@ -310,7 +326,15 @@ def paper_from_openalex(
     oa = raw.get("open_access")
     if "open_access" in asked:
         rec.open_access = (
-            Field(Presence.PRESENT, bool(oa["is_oa"]), prov)
+            Field(
+                Presence.PRESENT,
+                OpenAccess(
+                    is_oa=bool(oa["is_oa"]),
+                    status=str(oa.get("oa_status") or "").strip().lower(),
+                    url=str(oa.get("oa_url") or "").strip(),
+                ),
+                prov,
+            )
             if isinstance(oa, dict) and oa.get("is_oa") is not None
             else Field(Presence.ABSENT, None, prov)
         )
@@ -326,6 +350,18 @@ def paper_from_openalex(
 
 # ── Semantic Scholar ──────────────────────────────────────────────────────────
 #: S2 `externalIds` keys → ALMa id namespaces.
+#: Every top-level field of S2 `FIELDS` that `paper_from_s2` reads. The guard
+#: test fails when a field is added to the projection without a reader, which
+#: is how inserts threw away payload fields before (audit C3).
+S2_READ = frozenset(
+    {
+        "paperId", "corpusId", "externalIds", "title", "year", "publicationDate", "abstract",
+        "authors", "journal", "venue", "publicationVenue", "publicationTypes", "s2FieldsOfStudy",
+        "referenceCount", "citationCount", "influentialCitationCount", "tldr", "url",
+        "openAccessPdf", "embedding",
+    }
+)
+
 _S2_ID_NAMESPACES = {
     "DOI": "doi",
     "ArXiv": "arxiv",
@@ -392,9 +428,12 @@ def paper_from_s2(
         rec.authorships = _field(True, tuple(people), prov)
 
     journal = row.get("journal") if isinstance(row.get("journal"), dict) else {}
+    # `publicationVenue` is an object on batch/search/match but a bare id string
+    # on /recommendations/forpaper (live 2026-11-07): only an object has a name.
+    venue_obj = row.get("publicationVenue") if isinstance(row.get("publicationVenue"), dict) else {}
     rec.venue = _field(
-        "journal" in asked or "venue" in asked,
-        (journal.get("name") or row.get("venue") or "").strip(),
+        bool({"journal", "venue", "publicationVenue"} & asked),
+        (venue_obj.get("name") or journal.get("name") or row.get("venue") or "").strip(),
         prov,
     )
     types = row.get("publicationTypes") if isinstance(row.get("publicationTypes"), list) else []
@@ -412,8 +451,25 @@ def paper_from_s2(
         rec.reference_count = Field(Presence.PRESENT, row["referenceCount"], prov)
     if "citationCount" in asked and isinstance(row.get("citationCount"), int):
         rec.citations = Field(Presence.PRESENT, row["citationCount"], prov)
-    if "isOpenAccess" in asked and row.get("isOpenAccess") is not None:
-        rec.open_access = Field(Presence.PRESENT, bool(row["isOpenAccess"]), prov)
+    if "influentialCitationCount" in asked and isinstance(row.get("influentialCitationCount"), int):
+        rec.influential_citations = Field(Presence.PRESENT, row["influentialCitationCount"], prov)
+    tldr = row.get("tldr") if isinstance(row.get("tldr"), dict) else {}
+    rec.tldr = _field("tldr" in asked, str(tldr.get("text") or "").strip(), prov)
+    rec.url = _field("url" in asked, str(row.get("url") or "").strip(), prov)
+    # Open access: a link is a statement; an empty link or "CLOSED" only says S2
+    # has no open copy, which is not a "closed" claim (ledger 106 step 1 rule).
+    if "openAccessPdf" in asked:
+        pdf = row.get("openAccessPdf") if isinstance(row.get("openAccessPdf"), dict) else {}
+        link = str(pdf.get("url") or "").strip()
+        rec.open_access = (
+            Field(
+                Presence.PRESENT,
+                OpenAccess(is_oa=True, status=str(pdf.get("status") or "").strip().lower(), url=link),
+                prov,
+            )
+            if link
+            else Field(Presence.ABSENT, None, prov)
+        )
 
     # Vector: a missing one is a late field (S2 adds vectors months after
     # publication), recorded ABSENT with its time so the group-2 flag is due later.

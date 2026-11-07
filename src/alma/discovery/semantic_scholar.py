@@ -27,7 +27,14 @@ S2_SPECTER2_MODEL = "allenai/specter2_base"
 FIELDS = (
     "paperId,corpusId,title,authors,year,journal,externalIds,citationCount,"
     "influentialCitationCount,tldr,"
-    "abstract,url,publicationDate,embedding.specter_v2"
+    "abstract,url,publicationDate,embedding.specter_v2,"
+    # Ledger 106 step 4: one /paper/batch call carries the metadata a paper
+    # without OpenAlex needs (+~680 B/row, ~3.6% with the vector; measured live
+    # 2026-11-07 on 40 Library papers). All six verified live on batch, search,
+    # match, bulk and both recommendation endpoints. NOT `textAvailability`:
+    # bulk and both recommendation endpoints answer 400 for it, and nothing
+    # reads it (S2's empty abstract is already final for S2 in the record).
+    "openAccessPdf,publicationTypes,venue,publicationVenue,s2FieldsOfStudy,referenceCount"
 )
 # No `aliases`: S2 removed that author field in May 2024 and answers any request
 # that names it with HTTP 400 "Unrecognized or unsupported fields: [aliases]"
@@ -54,6 +61,10 @@ AUTHOR_FIELDS = "authorId,name,affiliations,homepage,url,externalIds,paperCount,
 #   GET  /paper/search/bulk               tldr|embedding      -> 400
 #   POST /recommendations/v1/papers       tldr|embedding      -> 400, reduced -> 200
 #   GET  /recommendations/.../forpaper/*  tldr|embedding      -> 400, reduced -> 200
+# Re-verified 2026-11-07 (ledger 106 step 4) for the six fields added to FIELDS:
+# 200 with values on all six endpoints above. `textAvailability` -> 400 on bulk
+# and both recommendation endpoints (kept out of FIELDS). forpaper returns
+# `publicationVenue` as a bare id string, the others as an object.
 #
 # TRAP, and the reason this needs a registry rather than a probe: the field
 # error only fires when the query actually MATCHES something. `GET /forpaper`
@@ -201,6 +212,13 @@ _FIELD_BYTE_COST = {
     "authors": 700,
     "externalIds": 200,
     "journal": 120,
+    # measured 2026-11-07, 40 Library papers (mean, rounded up)
+    "publicationVenue": 300,
+    "s2FieldsOfStudy": 200,
+    "openAccessPdf": 120,
+    "publicationTypes": 50,
+    "venue": 40,
+    "referenceCount": 25,
 }
 _BASE_ROW_BYTES = 400
 
