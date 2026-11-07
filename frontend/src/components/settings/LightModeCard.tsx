@@ -27,7 +27,9 @@ export function LightModeCard() {
     mutationFn: (light: boolean) => updateComputeProfile(light ? 'light' : 'full'),
     onSuccess: (next) => {
       queryClient.setQueryData(['compute-profile'], next)
-      void invalidateQueries(queryClient, ['ai-status'], ['home-brief'])
+      // `useLightMode` reads the bootstrap payload: refetch it now, or the AI
+      // surfaces stay shown (or hidden) until its next poll, minutes later.
+      void invalidateQueries(queryClient, ['bootstrap'], ['ai-status'], ['home-brief'])
       toast({
         title: next.profile === 'light' ? 'Light mode on' : 'Light mode off',
         description:
