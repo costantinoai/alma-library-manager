@@ -240,7 +240,7 @@ def fetch_works_page_for_author(
     data = resp.json() or {}
 
     batch = data.get("results", []) or []
-    results: list[dict] = []
+    kept: list[dict] = []
     for w in batch:
         title = (w or {}).get("display_name") or ""
         if _looks_like_file_title(title):
@@ -252,7 +252,9 @@ def fetch_works_page_for_author(
         }
         if wtype and wtype not in allowed_types:
             continue
-        results.append(_normalize_work(w))
+        kept.append(w)
+    # A listed author list stops at 100: complete it before anyone reads it.
+    results = [_normalize_work(w) for w in complete_capped_authorships(kept)]
 
     meta = data.get("meta") or {}
     next_cursor = meta.get("next_cursor")
@@ -1283,18 +1285,9 @@ def batch_fetch_recent_works_for_authors(
     # Collect all works keyed by author
     author_works: dict[str, list[dict]] = {aid: [] for aid in clean_ids}
 
-    # Include fields the Paper details popup surfaces (abstract, topics,
-    # keywords, concepts, OA, language, type, fwci). Without these the feed
-    # upsert only persists minimal metadata and "No abstract available" shows
-    # up on every feed card. Adding these fields stays within OpenAlex's
-    # free tier — it just widens the select on the same request.
-    discovery_select = (
-        "id,doi,display_name,authorships,primary_location,"
-        "publication_year,publication_date,cited_by_count,"
-        "abstract_inverted_index,topics,concepts,keywords,"
-        "type,language,open_access,fwci,referenced_works_count,"
-        "is_retracted"
-    )
+    # The ONE works projection (`_WORKS_SELECT_FIELDS`, ledger 106 step 3): a
+    # Feed paper arrives as complete as any other path (references, counts,
+    # biblio included), so nothing re-fetches it later. Same request, same cost.
 
     for chunk_ids in chunks:
         chunk_by_lower = {aid.lower(): aid for aid in chunk_ids}
@@ -1318,7 +1311,7 @@ def batch_fetch_recent_works_for_authors(
                     "sort": "publication_date:desc",
                     "per-page": 100,
                     "cursor": cursor,
-                    "select": discovery_select,
+                    "select": _WORKS_SELECT_FIELDS,
                 },
                 timeout=30,
             )
@@ -1330,7 +1323,9 @@ def batch_fetch_recent_works_for_authors(
                 op_stats.batch_items += len(chunk_ids)
 
             data = resp.json() or {}
-            results = data.get("results") or []
+            # Complete capped author lists BEFORE matching works to authors: the
+            # filter matched the full list, the answer shows only 100 of it.
+            results = complete_capped_authorships(data.get("results") or [])
 
             if not results:
                 break
@@ -1394,7 +1389,7 @@ def batch_fetch_recent_works_for_authors(
                             "sort": "publication_date:desc",
                             "per-page": min(100, per_author_limit - len(recent)),
                             "cursor": author_cursor,
-                            "select": discovery_select,
+                            "select": _WORKS_SELECT_FIELDS,
                         },
                         timeout=30,
                     )
@@ -1404,7 +1399,7 @@ def batch_fetch_recent_works_for_authors(
                         op_stats.batch_requests += 1
                         op_stats.batch_items += 1
                     data = resp.json() or {}
-                    recent.extend(data.get("results") or [])
+                    recent.extend(complete_capped_authorships(data.get("results") or []))
                     author_cursor = (data.get("meta") or {}).get("next_cursor")
                     if not author_cursor or len(recent) >= per_author_limit:
                         break
@@ -1474,7 +1469,7 @@ def search_works_by_title(query: str, *, per_page: int = 10) -> list[dict]:
             f"OpenAlex title search answer has no results list for {text[:60]!r}",
             source="openalex",
         )
-    return [work for work in results if isinstance(work, dict)]
+    return complete_capped_authorships([work for work in results if isinstance(work, dict)])
 
 
 # Flip known-ID batch fetchers to the free singleton path once the
@@ -1594,7 +1589,8 @@ def fetch_works_outcome(
             if op_stats is not None:
                 op_stats.batch_requests += 1
                 op_stats.batch_items += len(chunk)
-            got = {returned_key(w): w for w in results if isinstance(w, dict)}
+            works = complete_capped_authorships([w for w in results if isinstance(w, dict)])
+            got = {returned_key(w): w for w in works}
             return {k: ("found", got[k]) if k in got else ("not_found", None) for k in chunk}
 
         merged = _run_chunked_parallel(chunks, max_workers, lambda _i, chunk: request(chunk), label=f"OpenAlex {by} batch")
@@ -2057,6 +2053,67 @@ _WORKS_SCORING_SELECT = ",".join([
     "authorships", "cited_by_count",
 ])
 
+#: OpenAlex LIST answers (``/works?filter=`` / ``?search=``) carry at most this
+#: many authorships per work; a single-work answer carries them all. Verified
+#: live 2026-11-07 (ledger 106 step 3): one paper had 2,932 authorships alone
+#: and 100 in a list answer. OpenAlex serves no flag or count for this
+#: (``is_authors_truncated`` is accepted in ``select`` and never returned).
+OPENALEX_LIST_AUTHORSHIP_CAP = 100
+#: Set on a listed work whose capped author list could not be completed. The
+#: ingest reader turns it into authorships INCOMPLETE (retry), never "complete".
+AUTHORSHIPS_CAPPED_KEY = "_alma_authorships_capped"
+
+
+def complete_capped_authorships(works: list[dict]) -> list[dict]:
+    """Return ``works`` with every capped author list completed by a single fetch.
+
+    THE rule for the list-answer cap, applied by every works-list fetcher whose
+    works can be stored as papers: a work listed with
+    ``OPENALEX_LIST_AUTHORSHIP_CAP`` authorships may have more, so it is fetched
+    alone (``/works/{id}``, full projection, 0 credits) and replaced by that
+    answer. Without this, a followed author past position 100 never matches the
+    work and the stored author list is cut.
+
+    Network only: call it in the fetch phase, before any write unit opens. A
+    failed or empty single fetch keeps the listed work and marks it with
+    ``AUTHORSHIPS_CAPPED_KEY``; network-off and quota refusals propagate. Order
+    and length of ``works`` are kept.
+    """
+    capped = [
+        index
+        for index, work in enumerate(works)
+        if isinstance(work, dict)
+        and len(work.get("authorships") or []) >= OPENALEX_LIST_AUTHORSHIP_CAP
+    ]
+    if not capped:
+        return works
+    client = get_client()
+    completed = list(works)
+    still_capped = 0
+    for index in capped:
+        listed = works[index]
+        work_id = _normalize_openalex_work_id(str(listed.get("id") or ""))
+        full: dict | None = None
+        if work_id:
+            try:
+                full = client.get_singleton(work_id, select=_WORKS_SELECT_FIELDS, timeout=30)
+            except ExternalAccessError:
+                raise
+            except Exception as exc:
+                logger.warning("OpenAlex author-list completion failed for %s: %s", work_id, exc)
+        if isinstance(full, dict) and full.get("authorships"):
+            completed[index] = full
+        else:
+            completed[index] = {**listed, AUTHORSHIPS_CAPPED_KEY: True}
+            still_capped += 1
+    logger.info(
+        "OpenAlex author lists: %d capped in a list answer, %d completed, %d left capped",
+        len(capped),
+        len(capped) - still_capped,
+        still_capped,
+    )
+    return completed
+
 
 def fetch_citing_works_for_openalex_id(
     work_id: str,
@@ -2101,7 +2158,7 @@ def fetch_citing_works_for_openalex_id(
             "OpenAlex cites:%s returned %d", normalized, resp.status_code
         )
         return []
-    return list((resp.json() or {}).get("results") or [])
+    return complete_capped_authorships(list((resp.json() or {}).get("results") or []))
 
 
 def fetch_referenced_works_for_openalex_id(

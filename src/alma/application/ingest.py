@@ -204,6 +204,7 @@ def paper_from_openalex(
     is ``NOT_REQUESTED``, never "missing".
     """
     from alma.openalex.client import (
+        AUTHORSHIPS_CAPPED_KEY,
         _decode_abstract,
         _normalize_openalex_author_id,
         _normalize_openalex_work_id,
@@ -258,7 +259,12 @@ def paper_from_openalex(
                     ),
                 )
             )
-        rec.authorships = _field(True, tuple(people), prov)
+        if raw.get(AUTHORSHIPS_CAPPED_KEY):
+            # A list answer stopped at 100 authors and the single fetch that
+            # completes it failed (`complete_capped_authorships`): partial, retry.
+            rec.authorships = Field(Presence.INCOMPLETE, tuple(people), prov)
+        else:
+            rec.authorships = _field(True, tuple(people), prov)
 
     source = (
         ((raw.get("primary_location") or {}).get("source") or {})

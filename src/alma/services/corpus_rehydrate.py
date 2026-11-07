@@ -38,6 +38,7 @@ from alma.openalex.client import (
     _WORKS_SELECT_FIELDS,
     _normalize_openalex_work_id,
     _normalize_work,
+    complete_capped_authorships,
     search_works_by_title,
 )
 from alma.openalex.http import get_client
@@ -553,7 +554,9 @@ def _fetch_openalex_chunk(chunk_ids: list[str]) -> tuple[dict[str, dict], dict[s
 
         if resp.status_code == 200:
             out: dict[str, dict] = {}
-            for work in (resp.json() or {}).get("results") or []:
+            # Listed author lists stop at 100; completed here (network phase) so
+            # the merge writes the full list and repairs rows stored cut.
+            for work in complete_capped_authorships((resp.json() or {}).get("results") or []):
                 work_id = _openalex_work_id(str(work.get("id") or ""))
                 if work_id:
                     out[work_id.lower()] = work
