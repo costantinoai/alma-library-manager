@@ -125,6 +125,9 @@ scripts/*
 !scripts/test_groups.toml
 !scripts/addon_smoke.py
 !scripts/discovery_evidence_audit.py
+!scripts/eval_settings.py
+!scripts/eval_settings.example.toml
+!scripts/pyspy_check.py
 
 # Local docker-compose override (e.g. to use a published image instead of local build)
 docker-compose.override.yml
