@@ -138,11 +138,14 @@ def is_ready(conn: sqlite3.Connection) -> bool:
 def build_missing(
     conn: sqlite3.Connection,
     *,
-    chunk: int = 2000,
+    chunk: int = 500,
     on_chunk: Callable[[int, int], None] | None = None,
     should_stop: Callable[[], bool] | None = None,
 ) -> int:
     """Index every paper not yet mapped, ``chunk`` papers per short gated write.
+
+    500 papers hold the writer about 0.15 s in a 2-CPU container (69k papers
+    took 20 s in 2,000-paper chunks): short enough for a Pi's other writers.
 
     Resumable and idempotent: each chunk maps papers that have no map row yet and
     indexes exactly those docs, so a crash or restart continues where it stopped
