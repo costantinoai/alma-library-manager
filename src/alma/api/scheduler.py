@@ -2694,13 +2694,25 @@ def maintain_citation_graph_periodic() -> None:
             # backfill_missing_publication_references self-gates its upsert window
             # (write_section); this flushes any residual on this own connection.
             commit_with_retry(conn, label="citation graph reference backfill")
+            # Golden rule 3: each stage leaves a step log with its counts, so a
+            # run that did nothing is visibly a run that did nothing.
+            add_job_log(
+                job_id,
+                "Reference backfill finished",
+                step="references_backfilled",
+                data=references if isinstance(references, dict) else {"result": references},
+            )
 
             # The three frontier phases and the commit between each network
             # phase live in ONE place, shared with the manual rebuild button.
-            result = {
-                "references": references,
-                **run_frontier_maintenance(conn, job_id=job_id),
-            }
+            frontier = run_frontier_maintenance(conn, job_id=job_id)
+            add_job_log(
+                job_id,
+                "Offline frontier rebuilt",
+                step="frontier_maintained",
+                data=frontier if isinstance(frontier, dict) else {"result": frontier},
+            )
+            result = {"references": references, **frontier}
             set_job_status(
                 job_id,
                 status="completed",
@@ -2906,6 +2918,16 @@ def drain_pending_hydration_periodic() -> dict | None:
             reconcile_satisfied_pending(conn)
         except Exception:
             logger.exception("pending-ledger reconcile failed")
+        # The author ledger's twin: retire rows no source serves, retry the
+        # broken-contract S2 stamps once (ledger 104, Codex review).
+        try:
+            from alma.services.author_hydrate import reconcile_author_ledger
+
+            author_fix = reconcile_author_ledger(conn)
+            if any(author_fix.values()):
+                logger.info("author-ledger reconcile: %s", author_fix)
+        except Exception:
+            logger.exception("author-ledger reconcile failed")
 
         papers_pending = _pending("paper_enrichment_status")
         authors_pending = _pending("author_enrichment_status")

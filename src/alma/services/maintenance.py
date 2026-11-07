@@ -30,6 +30,7 @@ and then deleted; forward code reads only the four current keys.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -37,7 +38,7 @@ import sqlite3
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -481,6 +482,8 @@ def _run_corpus_backfill_stale(job_id: str, cap: int, target_paper_ids=None, par
             updated_at=started,
             operation_key=op_key,
             trigger_source="auto:maintenance",
+            # Golden rule 3: Activity nests this author's refresh under the run.
+            parent_job_id=job_id,
             current_author=author_id,
             message=f"Historical backfill for {name} ({cand.get('state')})",
         )
@@ -1269,6 +1272,9 @@ REGISTRY: dict[str, MaintenanceTask] = {
             default_auto_daily_cap=100,
             auto_chunk_size=25,
             destructive=False,
+            # An enrichment lookup, not a defect: its backlog is pipeline work.
+            # Without this it read "2,550 structural issue(s)" (prod, 2026-11-01).
+            routine=True,
         ),
         MaintenanceTask(
             key="collapse_duplicate_identity",
@@ -1474,6 +1480,26 @@ REGISTRY: dict[str, MaintenanceTask] = {
     )
 }
 REGISTRY = dict(sorted(REGISTRY.items(), key=lambda item: item[1].order))
+
+
+def registry_contract_digest() -> str:
+    """Digest of every task's declared contract: all fields except the callables.
+
+    The stored Health operations plan includes this in its fingerprint, so a
+    reclassified, relabelled or re-ordered task reaches the page on the next read.
+    Before, the plan was keyed on a hand-bumped version literal: reclassifying
+    the relation lookup as routine left "2,550 structural issue(s)" on screen
+    until unrelated data moved (ledger 104, 2026-11-07).
+    """
+    contract = [
+        tuple(
+            (f.name, repr(getattr(task, f.name)))
+            for f in fields(task)
+            if not callable(getattr(task, f.name))
+        )
+        for task in REGISTRY.values()
+    ]
+    return hashlib.sha1(repr(contract).encode("utf-8")).hexdigest()[:16]
 
 
 # --------------------------------------------------------------------------
