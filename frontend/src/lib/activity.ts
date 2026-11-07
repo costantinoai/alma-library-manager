@@ -38,6 +38,16 @@ export function runDisplayStatus(status: string, batch?: unknown): string {
   return partial ? 'partial' : status
 }
 
+/**
+ * A background run that found nothing to do (`noop`): every periodic job leaves
+ * one such row per tick (task 113), so they fold away unless asked for. They
+ * stay in the data: `GET /api/v1/activity?status=running` and the status
+ * filter still see every run.
+ */
+export function isIdleBackgroundRun(op: { status?: string | null; trigger_source?: string | null }): boolean {
+  return op.status === 'noop' && isBackgroundTriggerSource(op.trigger_source)
+}
+
 export function isBackgroundTriggerSource(src?: string | null): boolean {
   if (!src) return false // null/unknown → treat as foreground (user-meaningful)
   return (

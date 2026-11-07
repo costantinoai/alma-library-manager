@@ -24,7 +24,7 @@ import { SubPanel } from '@/components/ui/sub-panel'
 import { SIDEBAR_DOCK_INSET, sidebarInset } from '@/components/layout/sidebarMetrics'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { invalidateQueries } from '@/lib/queryHelpers'
-import { isBackgroundTriggerSource, runDisplayStatus } from '@/lib/activity'
+import { isBackgroundTriggerSource, isIdleBackgroundRun, runDisplayStatus } from '@/lib/activity'
 import { formatDayTime } from '@/lib/format'
 import { parseAlmaTimestamp } from '@/lib/utils'
 import { cn } from '@/lib/utils'
@@ -298,6 +298,7 @@ function OperationsView({
 }) {
   const [expandedParents, setExpandedParents] = useState<Record<string, boolean>>({})
   const [showBackground, setShowBackground] = useState(false)
+  const [showIdle, setShowIdle] = useState(false)
 
   const byId = useMemo(() => {
     const map = new Map<string, JobStatus>()
@@ -354,14 +355,17 @@ function OperationsView({
   // sweeps — see isBackgroundTriggerSource). The latter is collapsed and
   // dimmed into a single "Background activity" group so one user action reads
   // as one entry instead of being buried under dozens of auto jobs.
-  const { primaryParents, backgroundParents } = useMemo(() => {
+  // Background runs that found nothing to do fold further, behind their own toggle.
+  const { primaryParents, backgroundParents, idleParents } = useMemo(() => {
     const primary: JobStatus[] = []
     const background: JobStatus[] = []
+    const idle: JobStatus[] = []
     for (const op of parents) {
-      if (isBackgroundTriggerSource(op.trigger_source)) background.push(op)
+      if (isIdleBackgroundRun(op)) idle.push(op)
+      else if (isBackgroundTriggerSource(op.trigger_source)) background.push(op)
       else primary.push(op)
     }
-    return { primaryParents: primary, backgroundParents: background }
+    return { primaryParents: primary, backgroundParents: background, idleParents: idle }
   }, [parents])
 
   const childrenByParent = useMemo(() => {
@@ -629,7 +633,7 @@ function OperationsView({
     )
   }
 
-  if (primaryParents.length === 0 && backgroundParents.length === 0) {
+  if (primaryParents.length === 0 && backgroundParents.length === 0 && idleParents.length === 0) {
     return (
       <div className="flex items-center justify-center py-12 text-sm text-slate-400">
         No recent operations
@@ -644,7 +648,7 @@ function OperationsView({
       {/* Background activity — cache materialization, hydration, scheduled
           sweeps. Collapsed and dimmed so it never competes with the
           operations the user actually started. */}
-      {backgroundParents.length > 0 && (
+      {backgroundParents.length + idleParents.length > 0 && (
         <div className="bg-surface-cool-1">
           <RowButton
             onClick={() => setShowBackground((v) => !v)}
@@ -654,13 +658,28 @@ function OperationsView({
             {showBackground ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
             <span className="shrink-0">Background activity</span>
             <span className="shrink-0 rounded-full bg-surface-cool-3 px-1.5 py-0.5 tabular-nums text-slate-500">
-              {backgroundParents.length}
+              {backgroundParents.length + idleParents.length}
             </span>
             <span className="ml-1 min-w-0 truncate font-normal text-slate-400">cache &amp; maintenance — runs on its own</span>
           </RowButton>
           {showBackground && (
             <div className="divide-y divide-slate-100 opacity-60">
               {backgroundParents.map(renderParentBlock)}
+              {idleParents.length > 0 && (
+                <RowButton
+                  onClick={() => setShowIdle((v) => !v)}
+                  className="min-w-0 px-4 py-2 text-xs text-slate-400 hover:bg-surface-cool-2 hover:text-slate-600"
+                  title={showIdle ? 'Hide idle runs' : 'Show idle runs'}
+                  data-testid="activity-idle-runs-toggle"
+                >
+                  {showIdle ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                  <span className="shrink-0">
+                    {idleParents.length} idle run{idleParents.length === 1 ? '' : 's'}
+                  </span>
+                  <span className="ml-1 min-w-0 truncate">periodic checks that found nothing to do</span>
+                </RowButton>
+              )}
+              {showIdle && idleParents.map(renderParentBlock)}
             </div>
           )}
         </div>

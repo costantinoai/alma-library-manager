@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { describeJobLaunch, runDisplayStatus } from '@/lib/activity'
+import { describeJobLaunch, isIdleBackgroundRun, runDisplayStatus } from '@/lib/activity'
 
 describe('describeJobLaunch', () => {
   it('names a started job and points at Activity', () => {
@@ -33,5 +33,18 @@ describe('describeJobLaunch', () => {
   it('reports a noop as nothing to run, with the backend reason', () => {
     const m = describeJobLaunch({ status: 'noop', message: 'Everything is resolved.' }, 'OpenAlex resolution')
     expect(m).toEqual({ title: 'Nothing to run', description: 'Everything is resolved.' })
+  })
+})
+
+describe('isIdleBackgroundRun (task 113: periodic runs fold when they did nothing)', () => {
+  it('folds a background run that found nothing to do', () => {
+    expect(isIdleBackgroundRun({ status: 'noop', trigger_source: 'scheduler' })).toBe(true)
+    expect(isIdleBackgroundRun({ status: 'noop', trigger_source: 'auto' })).toBe(true)
+  })
+  it('keeps running, completed and failed runs, and anything the user started', () => {
+    expect(isIdleBackgroundRun({ status: 'running', trigger_source: 'scheduler' })).toBe(false)
+    expect(isIdleBackgroundRun({ status: 'completed', trigger_source: 'scheduler' })).toBe(false)
+    expect(isIdleBackgroundRun({ status: 'failed', trigger_source: 'scheduler' })).toBe(false)
+    expect(isIdleBackgroundRun({ status: 'noop', trigger_source: 'user' })).toBe(false)
   })
 })

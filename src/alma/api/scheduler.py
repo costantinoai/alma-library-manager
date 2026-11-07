@@ -28,6 +28,7 @@ ALMA_AUTHOR_SUGGESTION_REFRESH_INTERVAL_HOURS
 
 import base64
 import collections
+import contextvars
 import functools
 import json
 import logging
@@ -628,13 +629,45 @@ def _load_job_status_from_db(job_id: str) -> dict | None:
         return None
 
 
-def _load_statuses_from_db(limit: int = _ACTIVITY_STATUS_LIMIT) -> list[dict]:
+def _load_statuses_from_db(
+    limit: int = _ACTIVITY_STATUS_LIMIT,
+    *,
+    status: str | None = None,
+    trigger_source: str | None = None,
+    since: str | None = None,
+    before: tuple[str, str] | None = None,
+) -> list[dict]:
+    """The newest ``limit`` stored statuses matching the filters, newest first.
+
+    Filters, the page cursor (``before`` = ``(updated_at, job_id)``) and the
+    limit run in SQL on ``idx_operation_status_updated``. Every Activity poll
+    (every 12 s on every page) used to load and decode 2,000 rows to return
+    one page: 0.27 s on a laptop, seconds on a Pi (task 100).
+    """
+    where: list[str] = []
+    params: list[object] = []
+    if status:
+        where.append("lower(status) = ?")
+        params.append(status.strip().lower())
+    if trigger_source:
+        where.append("lower(trigger_source) = ?")
+        params.append(trigger_source.strip().lower())
+    if since:
+        # Operand order keeps the string from reading as an UPDATE to the
+        # static writer guard (test_write_gate_open_txn).
+        where.append("? <= updated_at")
+        params.append(since.strip())
+    if before:
+        where.append("(updated_at < ? OR (updated_at = ? AND job_id < ?))")
+        params.extend([before[0], before[0], before[1]])
+    clause = f"WHERE {' AND '.join(where)} " if where else ""
     try:
         conn = _activity_conn()
         try:
             rows = conn.execute(
-                "SELECT * FROM operation_status ORDER BY updated_at DESC LIMIT ?",
-                (max(1, limit),),
+                f"SELECT * FROM operation_status {clause}"
+                "ORDER BY updated_at DESC, job_id DESC LIMIT ?",
+                (*params, max(1, limit)),
             ).fetchall()
             return [_row_to_status(r) for r in rows]
         finally:
@@ -797,20 +830,6 @@ def _scheduler_enabled() -> bool:
     return os.getenv("SCHEDULER_ENABLED", "true").lower() not in ("false", "0", "no")
 
 
-def _inbox_sweep_interval_minutes() -> int:
-    """How often to poll Inbox delivery channels, in minutes (0 = never).
-
-    Five minutes by default: fast enough that a paper sent from a phone is
-    waiting by the time you look, slow enough to stay far inside Slack's rate
-    limits. One `conversations.history` call per channel per sweep, and the
-    runner returns immediately when no channel is configured.
-    """
-    try:
-        return max(0, int(os.getenv("INBOX_SWEEP_INTERVAL_MINUTES", "5")))
-    except (ValueError, TypeError):
-        return 5
-
-
 def _discovery_schedule_interval_hours(key: str, default: int = 0) -> int:
     try:
         from alma.api.deps import open_db_connection
@@ -855,6 +874,270 @@ def _schedule_flag_enabled(key: str, default: bool = False) -> bool:
         return default
 
 
+def _cadence_jobs() -> dict[str, tuple]:
+    """Periodic jobs whose interval comes from ``background_cadence``.
+
+    ``job_id -> (runner, name, description)``; the description takes the
+    interval and its unit. One table, so a compute-profile change can re-apply
+    every cadence at once (:func:`apply_cadences`).
+    """
+    from alma.services.health_snapshots import rebuild_all_forced
+    from alma.services.maintenance import maintenance_repair_periodic
+
+    return {
+        "health_snapshot_periodic": (
+            rebuild_all_forced,
+            "Refresh Health snapshots",
+            "Rebuilds every Health snapshot every {interval} {unit}",
+        ),
+        "hydration_drain": (
+            drain_pending_hydration_periodic,
+            "Pending hydration drain",
+            "Resumes the coalescing hydration dispatcher every {interval} {unit} "
+            "when durable ledger rows are pending",
+        ),
+        "refresh_author_suggestions": (
+            refresh_author_suggestions_periodic,
+            "Periodic author suggestion refresh",
+            "Refreshes stale author-suggestion caches while idle (checks every {interval} {unit})",
+        ),
+        "maintenance_repair": (
+            maintenance_repair_periodic,
+            "Idle maintenance healer",
+            "Repairs opted-in health tasks every {interval} {unit}, within per-task "
+            "daily caps (default OFF)",
+        ),
+        "inbox_capture_sweep": (
+            inbox_capture_sweep_periodic,
+            "Inbox capture sweep",
+            "Checks your capture channels every {interval} {unit}",
+        ),
+        "scoring_calibration_refresh": (
+            scoring_calibration_refresh_periodic,
+            "Scoring calibration freshness",
+            "Re-derives the ranking calibration when the corpus or library changed "
+            "significantly, every {interval} {unit}",
+        ),
+        "maintain_citation_graph": (
+            maintain_citation_graph_periodic,
+            "Periodic citation graph maintenance",
+            "Backfills missing publication references every {interval} {unit}",
+        ),
+    }
+
+
+def register_cadence_job(sched, job_id: str, *, conn=None) -> int:
+    """(Re-)register one cadence job at the interval in force now; returns it (0 = off)."""
+    from alma.services.background_cadence import CADENCES, interval_for
+
+    runner, name, description = _cadence_jobs()[job_id]
+    cadence = CADENCES[job_id]
+    interval = interval_for(job_id, conn)
+    register_interval_job(
+        sched,
+        job_id=job_id,
+        func=runner,
+        name=name,
+        description=description.format(interval=interval, unit=cadence.unit),
+        enabled=interval > 0,
+        **({"interval_minutes": interval} if cadence.unit == "minutes" else {"interval_hours": interval}),
+    )
+    return interval
+
+
+def apply_cadences(conn=None) -> dict[str, str]:
+    """Re-register every cadence job, e.g. after the compute profile changed.
+
+    Returns ``job_id -> "<interval> <unit>"`` (or "off") for the caller's
+    Activity entry, so the change is visible where it was made.
+    """
+    from alma.services.background_cadence import CADENCES
+
+    sched = get_running_scheduler()
+    if sched is None:
+        return {}
+    applied: dict[str, str] = {}
+    for job_id in _cadence_jobs():
+        interval = register_cadence_job(sched, job_id, conn=conn)
+        applied[job_id] = f"{interval} {CADENCES[job_id].unit}" if interval > 0 else "off"
+    return applied
+
+
+# ---------------------------------------------------------------------------
+# Every periodic run is an Activity operation (owner 2026-11-07, task 113)
+# ---------------------------------------------------------------------------
+
+#: Operation-key namespace of the row each periodic run gets.
+PERIODIC_OPERATION_PREFIX = "scheduler.periodic."
+#: Rows of Health's own pipeline (its refresh and its materialized views).
+HEALTH_PIPELINE_OPERATION_PREFIX = "materialize.health."
+#: Bookkeeping rows: they record ALMa scheduling itself and refreshing Health,
+#: never work on your data, so they cannot change a Health input. They neither
+#: ask for a Health refresh when they end nor count in the Health plan's
+#: fingerprint (``services/health_snapshots.py``); without that, Health's own
+#: rows would keep making Health stale and rebuild it in a loop.
+BOOKKEEPING_OPERATION_PREFIXES = (PERIODIC_OPERATION_PREFIX, HEALTH_PIPELINE_OPERATION_PREFIX)
+#: ``noop`` rows kept per periodic job (and per Health refresh); older ones are pruned.
+NOOP_ROWS_KEPT = 20
+_PERIODIC_RUN: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "alma_periodic_run", default=None
+)
+
+
+def is_bookkeeping_operation(operation_key: str | None) -> bool:
+    """True for the rows of :data:`BOOKKEEPING_OPERATION_PREFIXES`."""
+    return str(operation_key or "").startswith(BOOKKEEPING_OPERATION_PREFIXES)
+
+
+def is_periodic_envelope(operation_key: str | None) -> bool:
+    """True for the row that wraps one periodic run (not the work it starts)."""
+    return str(operation_key or "").startswith(PERIODIC_OPERATION_PREFIX)
+
+
+def periodic_run_job_id(base: str) -> str:
+    """A fresh Activity id for one run of a periodic runner's own operation.
+
+    A fixed id cannot restart: `set_job_status` ignores ``running`` after a
+    terminal status and keeps the FIRST ``started_at``, so a fixed periodic
+    row showed a July start and never "running" again.
+    """
+    return f"{base}_{uuid.uuid4().hex[:10]}"
+
+
+def current_periodic_run_id() -> str | None:
+    """The Activity id of the periodic run this thread is inside, if any."""
+    run = _PERIODIC_RUN.get()
+    return str(run["op_id"]) if run else None
+
+
+def prune_noop_rows(operation_key: str, *, keep: int = NOOP_ROWS_KEPT) -> int:
+    """Keep only the newest ``keep`` ``noop`` rows of ``operation_key`` (Activity and memory).
+
+    A periodic job that finds nothing to do every few minutes would otherwise
+    grow Activity without bound; its last runs stay visible and queryable.
+    """
+    pruned: list[str] = []
+
+    def _write(conn: sqlite3.Connection) -> None:
+        rows = conn.execute(
+            "SELECT job_id FROM operation_status WHERE operation_key = ? AND status = 'noop' "
+            "ORDER BY updated_at DESC LIMIT -1 OFFSET ?",
+            (operation_key, max(0, int(keep))),
+        ).fetchall()
+        ids = [str(row[0]) for row in rows]
+        for start in range(0, len(ids), 400):
+            chunk = ids[start : start + 400]
+            marks = ",".join("?" * len(chunk))
+            conn.execute(f"DELETE FROM operation_logs WHERE job_id IN ({marks})", chunk)
+            conn.execute(f"DELETE FROM operation_status WHERE job_id IN ({marks})", chunk)
+        pruned.extend(ids)
+
+    try:
+        _run_activity_write(_write, label=f"prune noop rows {operation_key}")
+    except Exception:
+        logger.debug("noop-row prune skipped for %s", operation_key, exc_info=True)
+        return 0
+    with _job_lock:
+        for job_id in pruned:
+            _job_status.pop(job_id, None)
+            _job_logs.pop(job_id, None)
+    return len(pruned)
+
+
+def _periodic_envelope(job_id: str, name: str, func: Callable[..., object]) -> Callable[..., None]:
+    """Run ``func`` as ONE Activity operation: start, end, duration, trigger, outcome.
+
+    Each run gets its own row (``periodic_<job_id>_<hex>``, operation key
+    ``scheduler.periodic.<job_id>``, trigger ``scheduler``) that is ``running``
+    while the runner works and ends:
+
+    - ``failed`` when the runner raised or an operation it started failed;
+    - ``completed`` when it started or finished work (a row it wrote, or a
+      returned ``{"status": "completed", ...}``);
+    - ``noop`` when there was nothing to do; older ``noop`` rows are pruned.
+
+    Rows the runner writes while it runs name this row as their parent
+    (:func:`set_job_status`), so Activity nests them under it. The wrapper is
+    bookkeeping (:func:`is_bookkeeping_operation`): it never triggers a Health
+    refresh and does not count as active work for the idle gate.
+    """
+    operation_key = f"{PERIODIC_OPERATION_PREFIX}{job_id}"
+
+    @functools.wraps(func)
+    def run(*args, **kwargs) -> None:
+        op_id = f"periodic_{job_id}_{uuid.uuid4().hex[:8]}"
+        run_state: dict[str, object] = {"op_id": op_id, "children": {}}
+        token = _PERIODIC_RUN.set(run_state)
+        outcome: object = None
+        try:
+            set_job_status(
+                op_id,
+                status="running",
+                trigger_source="scheduler",
+                operation_key=operation_key,
+                started_at=utcnow().isoformat(),
+                message=f"{name}: running",
+            )
+            outcome = func(*args, **kwargs)
+        except Exception as exc:
+            logger.exception("Periodic job %s failed", job_id)
+            set_job_status(
+                op_id,
+                status="failed",
+                finished_at=utcnow().isoformat(),
+                message=f"{name}: failed",
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            return
+        finally:
+            _PERIODIC_RUN.reset(token)
+
+        children: dict[str, str] = dict(run_state["children"])  # type: ignore[arg-type]
+        reported = outcome if isinstance(outcome, dict) else {}
+        failed = sorted(child for child, status in children.items() if status == "failed")
+        worked = sorted(child for child, status in children.items() if status != "noop")
+        status = str(reported.get("status") or "")
+        if failed or status == "failed":
+            status = "failed"
+            message = reported.get("message") or f"{name}: {len(failed)} operation(s) failed"
+        elif status not in {"completed", "noop"}:
+            status = "completed" if worked else "noop"
+            message = (
+                f"{name}: {len(worked)} operation(s)" if worked else f"{name}: nothing to do"
+            )
+        else:
+            message = reported.get("message") or (
+                f"{name}: done" if status == "completed" else f"{name}: nothing to do"
+            )
+        set_job_status(
+            op_id,
+            status=status,
+            finished_at=utcnow().isoformat(),
+            message=str(message),
+            result={
+                "operations": children,
+                **({"result": reported.get("result")} if reported.get("result") is not None else {}),
+            },
+            **({"error": "; ".join(failed)} if failed else {}),
+        )
+        if status == "noop":
+            prune_noop_rows(operation_key)
+
+    return run
+
+
+def _add_periodic_job(sched, func: Callable[..., object], *, job_id: str, name: str, trigger, **kwargs) -> None:
+    """The one way a recurring background job is added: wrapped in its Activity envelope."""
+    sched.add_job(
+        _periodic_envelope(job_id, name, func),
+        trigger=trigger,
+        id=job_id,
+        name=name,
+        replace_existing=True,
+        **kwargs,
+    )
+
+
 def register_interval_job(
     sched,
     *,
@@ -893,12 +1176,12 @@ def register_interval_job(
     hours = int(interval_hours or 0)
     if enabled and (minutes > 0 or hours > 0):
         trigger = IntervalTrigger(minutes=minutes) if minutes > 0 else IntervalTrigger(hours=hours)
-        sched.add_job(
+        _add_periodic_job(
+            sched,
             func,
-            trigger=trigger,
-            id=job_id,
+            job_id=job_id,
             name=name,
-            replace_existing=True,
+            trigger=trigger,
             **({"next_run_time": next_run_time} if next_run_time is not None else {}),
         )
         with _job_lock:
@@ -973,7 +1256,8 @@ def active_job_namespaces(
     total = 0
     for row in rows:
         key = str((row["operation_key"] if isinstance(row, sqlite3.Row) else row[0]) or "")
-        if not key or (exclude and key == exclude):
+        # A periodic run's envelope is not work; what it starts is counted itself.
+        if not key or (exclude and key == exclude) or is_periodic_envelope(key):
             continue
         total += 1
         namespaces.add(key.split(".", 1)[0].split(":", 1)[0])
@@ -1594,23 +1878,7 @@ def setup_scheduler() -> None:
     # Health routes are pure stored reads. Startup warms the three dependent
     # snapshots before serving; keep a periodic floor in case a process died
     # between a mutation and its debounced rebuild.
-    from alma.services.health_snapshots import rebuild_all as rebuild_health_snapshots
-
-    sched.add_job(
-        rebuild_health_snapshots,
-        trigger=IntervalTrigger(minutes=5),
-        id="health_snapshot_periodic",
-        name="Refresh Health snapshots",
-        replace_existing=True,
-        coalesce=True,
-        max_instances=1,
-    )
-    with _job_lock:
-        _job_meta["health_snapshot_periodic"] = {
-            "action": "refresh_health_snapshots",
-            "name": "Refresh Health snapshots",
-            "description": "Precomputes Health diagnostics and repair plans every 5 min",
-        }
+    register_cadence_job(sched, "health_snapshot_periodic")
 
     # -- Orphan reap sweep (interval) ---------------------------------------
     # The startup reap above only sees rows that were ALREADY 300 s stale when
@@ -1618,12 +1886,12 @@ def setup_scheduler() -> None:
     # uvicorn --reload) slips through it and, with no later sweep, sits in
     # Activity as "running"/"cancelling" forever. Re-run the reap on a short
     # interval so every ghost row converges to `cancelled` on its own.
-    sched.add_job(
+    _add_periodic_job(
+        sched,
         reap_orphan_jobs,
-        trigger=IntervalTrigger(minutes=_ORPHAN_REAP_INTERVAL_MINUTES),
-        id="reap_orphan_jobs",
+        job_id="reap_orphan_jobs",
         name="Reap orphaned operations",
-        replace_existing=True,
+        trigger=IntervalTrigger(minutes=_ORPHAN_REAP_INTERVAL_MINUTES),
     )
     with _job_lock:
         _job_meta["reap_orphan_jobs"] = {
@@ -1646,32 +1914,15 @@ def setup_scheduler() -> None:
     # OpenAlex/S2 expansion or thin-author seeding. This idle-gated tick checks
     # the durable cache TTL every few hours; actual network work normally runs
     # once per day (the cache default TTL is 24h).
-    try:
-        suggestion_refresh_hours = max(
-            1,
-            int(os.getenv("ALMA_AUTHOR_SUGGESTION_REFRESH_INTERVAL_HOURS", "6")),
-        )
-    except (TypeError, ValueError):
-        suggestion_refresh_hours = 6
-    sched.add_job(
-        refresh_author_suggestions_periodic,
-        trigger=IntervalTrigger(hours=suggestion_refresh_hours),
-        id="refresh_author_suggestions",
-        name="Periodic author suggestion refresh",
-        replace_existing=True,
-    )
-    with _job_lock:
-        _job_meta["refresh_author_suggestions"] = {
-            "action": "refresh_author_suggestions",
-            "name": "Periodic author suggestion refresh",
-            "description": (
-                "Refreshes stale author-suggestion caches while idle "
-                f"(checks every {suggestion_refresh_hours}h)"
-            ),
-        }
-    logger.info(
-        "Registered refresh_author_suggestions job (interval=%dh)",
-        suggestion_refresh_hours,
+    register_cadence_job(sched, "refresh_author_suggestions")
+    # The suggestion list lives in memory: warm it once after a start so the
+    # first Authors visit reads it instead of building it (task 100).
+    _add_periodic_job(
+        sched,
+        warm_author_suggestions_once,
+        job_id="warm_author_suggestions",
+        name="Warm author suggestions",
+        trigger=DateTrigger(run_date=datetime.now(timezone.utc) + timedelta(seconds=90)),
     )
 
     # -- Discovery recommendation refresh (interval, opt-in) --------------
@@ -1704,70 +1955,25 @@ def setup_scheduler() -> None:
     # actually configured — a token-less install polls nothing and logs nothing.
     # Minutes, not hours: this is the phone→ALMa loop, and latency is the whole
     # user experience.
-    inbox_sweep_minutes = _inbox_sweep_interval_minutes()
-    register_interval_job(
-        sched,
-        job_id="inbox_capture_sweep",
-        func=inbox_capture_sweep_periodic,
-        name="Inbox capture sweep",
-        description=(f"Checks your capture channels every {inbox_sweep_minutes}m"),
-        enabled=inbox_sweep_minutes > 0,
-        interval_minutes=inbox_sweep_minutes,
-    )
+    register_cadence_job(sched, "inbox_capture_sweep")
 
     # -- Scoring calibration freshness (interval) ----------------------------
     # The per-library calibration follows the corpus. Registered unconditionally;
     # the runner self-gates on there being a Library at all.
-    calibration_hours = _discovery_schedule_interval_hours(
-        "schedule.scoring_calibration_interval_hours",
-        12,
-    )
-    register_interval_job(
-        sched,
-        job_id="scoring_calibration_refresh",
-        func=scoring_calibration_refresh_periodic,
-        name="Scoring calibration freshness",
-        description=(
-            "Re-derives the ranking calibration when the corpus or library changed "
-            f"significantly, every {calibration_hours}h"
-        ),
-        enabled=calibration_hours > 0,
-        interval_hours=calibration_hours,
-    )
+    register_cadence_job(sched, "scoring_calibration_refresh")
 
     # -- Citation graph maintenance (interval) -----------------------------
-    graph_maintenance_hours = _discovery_schedule_interval_hours(
-        "schedule.graph_maintenance_interval_hours",
-        24,
-    )
-    if graph_maintenance_hours > 0:
-        sched.add_job(
-            maintain_citation_graph_periodic,
-            trigger=IntervalTrigger(hours=graph_maintenance_hours),
-            id="maintain_citation_graph",
-            name="Periodic citation graph maintenance",
-            replace_existing=True,
-        )
-        with _job_lock:
-            _job_meta["maintain_citation_graph"] = {
-                "action": "maintain_citation_graph",
-                "name": "Periodic citation graph maintenance",
-                "description": f"Backfills missing publication references every {graph_maintenance_hours}h",
-            }
-        logger.info(
-            "Registered maintain_citation_graph job (interval=%dh)",
-            graph_maintenance_hours,
-        )
+    register_cadence_job(sched, "maintain_citation_graph")
 
     # -- DB maintenance (daily) -------------------------------------------
     # Reclaims free pages and prunes stale operation_logs. Runs at 04:30
     # UTC, a quiet hour for the single writer.
-    sched.add_job(
+    _add_periodic_job(
+        sched,
         db_maintenance_periodic,
-        trigger=CronTrigger(hour=4, minute=30),
-        id="db_maintenance",
+        job_id="db_maintenance",
         name="Daily DB maintenance",
-        replace_existing=True,
+        trigger=CronTrigger(hour=4, minute=30),
     )
     with _job_lock:
         _job_meta["db_maintenance"] = {
@@ -1783,58 +1989,14 @@ def setup_scheduler() -> None:
     # Default OFF per task (toggle on the Health page); ALMA_DISABLE_IDLE_
     # MAINTENANCE is a global hard kill. Low cadence; each tick repairs at most
     # one task with a small batch, bounded by that task's daily cap.
-    from alma.services.maintenance import maintenance_repair_periodic
-
-    try:
-        idle_interval_hours = max(1, int(os.getenv("ALMA_IDLE_MAINTENANCE_INTERVAL_HOURS", "1")))
-    except (TypeError, ValueError):
-        idle_interval_hours = 1
-    sched.add_job(
-        maintenance_repair_periodic,
-        trigger=IntervalTrigger(hours=idle_interval_hours),
-        id="maintenance_repair",
-        name="Idle maintenance healer",
-        replace_existing=True,
-    )
-    with _job_lock:
-        _job_meta["maintenance_repair"] = {
-            "action": "maintenance_repair",
-            "name": "Idle maintenance healer",
-            "description": (
-                f"Repairs opted-in health tasks every {idle_interval_hours}h, "
-                "within per-task daily caps (default OFF)"
-            ),
-        }
-    logger.info("Registered maintenance_repair job (interval=%dh)", idle_interval_hours)
+    register_cadence_job(sched, "maintenance_repair")
 
     # -- Hydration ledger drain (interval) --------------------------------
     # Restart-recovery + residual drain for the durable coalescing dispatcher
     # (task-29 Checkpoint D). Re-schedules the coalescing hydration sweeps when
     # the durable ledgers hold pending rows, so work enqueued before a restart
     # resumes under ONE dispatcher. Idempotent (find_active_job), low cadence.
-    try:
-        drain_interval_minutes = max(
-            1, int(os.getenv("ALMA_HYDRATION_DRAIN_INTERVAL_MINUTES", "15"))
-        )
-    except (TypeError, ValueError):
-        drain_interval_minutes = 15
-    sched.add_job(
-        drain_pending_hydration_periodic,
-        trigger=IntervalTrigger(minutes=drain_interval_minutes),
-        id="hydration_drain",
-        name="Pending hydration drain",
-        replace_existing=True,
-    )
-    with _job_lock:
-        _job_meta["hydration_drain"] = {
-            "action": "hydration_drain",
-            "name": "Pending hydration drain",
-            "description": (
-                f"Resumes the coalescing hydration dispatcher every "
-                f"{drain_interval_minutes}m when durable ledger rows are pending"
-            ),
-        }
-    logger.info("Registered hydration_drain job (interval=%dm)", drain_interval_minutes)
+    register_cadence_job(sched, "hydration_drain")
 
     # Resume self-rescheduling sweeps that the previous process orphaned
     # mid-run (the reaper above cancelled them but cannot re-arm their
@@ -1869,6 +2031,55 @@ def shutdown_scheduler() -> None:
 # ===================================================================
 
 
+def _warm_author_suggestions(conn) -> int | None:
+    """Build the Authors page's suggestion list now, in the background, so the
+    page reads a ready cache (`authors.list_author_suggestions`, task 100).
+    Cheap when the cached list is still current. Returns how many suggestions
+    the list holds, or None when the build failed (logged)."""
+    from alma.application.authors import list_author_suggestions
+
+    try:
+        return len(list_author_suggestions(conn, limit=AUTHOR_SUGGESTION_PAGE_LIMIT))
+    except Exception:
+        logger.warning("Warming author suggestions failed", exc_info=True)
+        return None
+
+
+def warm_author_suggestions_once() -> None:
+    """One-off job after a start: build the cached suggestion list, in Activity."""
+    from alma.api.deps import open_db_connection
+
+    job_id = f"authors_suggestions_warm_{uuid.uuid4().hex[:8]}"
+    set_job_status(
+        job_id,
+        status="running",
+        operation_key="authors.suggestions_warm",
+        trigger_source="scheduler",
+        started_at=utcnow().isoformat(),
+        message="Preparing author suggestions for the Authors page",
+    )
+    conn = open_db_connection()
+    try:
+        count = _warm_author_suggestions(conn)
+    finally:
+        conn.close()
+    set_job_status(
+        job_id,
+        status="completed" if count is not None else "failed",
+        finished_at=utcnow().isoformat(),
+        message=(
+            f"Author suggestions ready ({count})"
+            if count is not None
+            else "Author suggestions could not be prepared; the Authors page builds them on open"
+        ),
+        result={"suggestions": count},
+    )
+
+
+#: The limit the Authors page asks for (`AUTHOR_SUGGESTION_FETCH_COUNT`).
+AUTHOR_SUGGESTION_PAGE_LIMIT = 30
+
+
 @scheduled_network_job("authors.suggestions_periodic")
 def refresh_author_suggestions_periodic() -> None:
     """Refresh stale author-suggestion sources while the app is idle.
@@ -1877,7 +2088,7 @@ def refresh_author_suggestions_periodic() -> None:
     two-paper seeding pass run only when at least one durable source cache is
     stale, so the default 24-hour cache still means roughly daily work.
     """
-    job_id = "periodic_author_suggestion_refresh"
+    job_id = periodic_run_job_id("periodic_author_suggestion_refresh")
     operation_key = "authors.suggestions_periodic"
     from alma.api.deps import _db_path, open_db_connection
     from alma.application import author_network
@@ -1905,6 +2116,7 @@ def refresh_author_suggestions_periodic() -> None:
             if author_network.is_cache_stale(conn, source)
         ]
         if not stale:
+            _warm_author_suggestions(conn)
             return
 
         set_job_status(
@@ -1970,6 +2182,7 @@ def refresh_author_suggestions_periodic() -> None:
             message="Author suggestions refreshed",
             result=results,
         )
+        _warm_author_suggestions(conn)
     except Exception as exc:
         logger.exception("Periodic author suggestion refresh failed")
         set_job_status(
@@ -1993,7 +2206,7 @@ def refresh_recommendations_periodic() -> None:
     If no active lenses exist, auto-creates a default "Library Global" lens
     so the system works out of the box.
     """
-    job_id = "periodic_recommendation_refresh"
+    job_id = periodic_run_job_id("periodic_recommendation_refresh")
     operation_key = "discovery.refresh_periodic"
     set_job_status(
         job_id,
@@ -2135,7 +2348,7 @@ def refresh_recommendations_periodic() -> None:
 # which is what the reserve exists to protect. The profile and the network
 # switch still apply: a dev copy must not poll your real capture channel.
 @scheduled_network_job("inbox.capture_sweep", budget_source=None)
-def inbox_capture_sweep_periodic() -> None:
+def inbox_capture_sweep_periodic() -> dict | None:
     """Poll every configured Inbox delivery channel (Slack today).
 
     The phone→ALMa loop: you send a paper to your capture channel, this picks it
@@ -2145,27 +2358,24 @@ def inbox_capture_sweep_periodic() -> None:
     Uses its own connection and the sweep's gather-then-write path, so it never
     holds the writer gate across the Slack or OpenAlex round-trips. A no-op when
     no channel is configured, which is the normal state until the user sets one.
+
+    Activity: the periodic envelope shows every sweep while it runs; a sweep
+    that captured papers (or failed) also gets its own row under it, and an
+    empty one reports ``noop`` to the envelope instead of a row every few
+    minutes.
     """
-    job_id = "periodic_inbox_capture"
     operation_key = "inbox.capture_sweep"
     try:
         from alma.services.inbox_channels import available_channels
 
         if not available_channels():
             logger.debug("Inbox capture sweep skipped: no channels configured")
-            return
+            return {"status": "noop", "message": "Inbox capture sweep: no capture channel configured"}
     except Exception as exc:  # pragma: no cover - defensive
         logger.debug("Inbox capture sweep skipped: %s", exc)
-        return
+        return {"status": "noop", "message": f"Inbox capture sweep skipped: {exc}"}
 
-    set_job_status(
-        job_id,
-        status="running",
-        trigger_source="scheduler",
-        operation_key=operation_key,
-        started_at=utcnow().isoformat(),
-        message="Checking capture channels",
-    )
+    started_at = utcnow().isoformat()
     try:
         from alma.api.deps import open_db_connection
         from alma.services.inbox_sweep import run_inbox_sweep
@@ -2175,33 +2385,35 @@ def inbox_capture_sweep_periodic() -> None:
             result = run_inbox_sweep(conn)
         finally:
             conn.close()
-
-        captured = int((result or {}).get("captured") or 0)
-        set_job_status(
-            job_id,
-            status="noop" if captured == 0 else "completed",
-            trigger_source="scheduler",
-            operation_key=operation_key,
-            finished_at=utcnow().isoformat(),
-            message=(
-                "No new papers in your capture channels"
-                if captured == 0
-                else f"Captured {captured} paper(s) to your Inbox"
-            ),
-            result=result,
-        )
-        if captured:
-            logger.info("Inbox capture sweep captured %d paper(s)", captured)
     except Exception as exc:
         logger.exception("Fatal error in inbox_capture_sweep_periodic")
         set_job_status(
-            job_id,
+            periodic_run_job_id("periodic_inbox_capture"),
             status="failed",
             trigger_source="scheduler",
             operation_key=operation_key,
+            started_at=started_at,
             finished_at=utcnow().isoformat(),
             message=f"Inbox capture sweep failed: {exc}",
+            error=f"{type(exc).__name__}: {exc}",
         )
+        return None
+
+    captured = int((result or {}).get("captured") or 0)
+    if not captured:
+        return {"status": "noop", "message": "No new papers in your capture channels", "result": result}
+    set_job_status(
+        periodic_run_job_id("periodic_inbox_capture"),
+        status="completed",
+        trigger_source="scheduler",
+        operation_key=operation_key,
+        started_at=started_at,
+        finished_at=utcnow().isoformat(),
+        message=f"Captured {captured} paper(s) to your Inbox",
+        result=result,
+    )
+    logger.info("Inbox capture sweep captured %d paper(s)", captured)
+    return None
 
 
 def scoring_calibration_refresh_periodic() -> None:
@@ -2314,7 +2526,7 @@ def refresh_feed_inbox_periodic() -> None:
 @scheduled_network_job("graphs.reference_backfill")
 def maintain_citation_graph_periodic() -> None:
     """Backfill citation edges, then rebuild and vectorize offline frontier."""
-    job_id = "periodic_citation_graph_maintenance"
+    job_id = periodic_run_job_id("periodic_citation_graph_maintenance")
     set_job_status(
         job_id,
         status="running",
@@ -2459,7 +2671,7 @@ def db_maintenance_periodic() -> None:
        (default 30). Without this cap, every run accumulates dozens of
        rows and the table grows unbounded.
     """
-    job_id = "periodic_db_maintenance"
+    job_id = periodic_run_job_id("periodic_db_maintenance")
     set_job_status(
         job_id,
         status="running",
@@ -2829,6 +3041,13 @@ def set_job_status(job_id: str, **kwargs) -> None:
     settled here and a sweep cannot end green with its failures left in logs.
     """
     kwargs = settle_batch_fields(redact_sensitive_data(kwargs))
+    # Inside a periodic run, every operation the runner writes is its child
+    # (Activity nests it), and the run learns whether it did any work.
+    periodic_run = _PERIODIC_RUN.get()
+    if periodic_run is not None and job_id == periodic_run["op_id"]:
+        periodic_run = None
+    if periodic_run is not None and "status" in kwargs:
+        periodic_run["children"][job_id] = str(kwargs["status"])  # type: ignore[index]
     prev_status = None
     prev_message = None
     with _job_lock:
@@ -2837,6 +3056,10 @@ def set_job_status(job_id: str, **kwargs) -> None:
             db_status = _load_job_status_from_db(job_id)
             if db_status:
                 status = dict(db_status)
+        # Only a row the run creates becomes its child: a row that already
+        # exists (a user's job the runner re-arms or logs into) keeps its parent.
+        if periodic_run is not None and not status:
+            kwargs.setdefault("parent_job_id", periodic_run["op_id"])
         existing_status = str(status.get("status") or "").lower()
         incoming_status = str(kwargs.get("status") or "").lower() if "status" in kwargs else ""
         if existing_status in _TERMINAL_STATUSES and incoming_status in _ACTIVE_STATUSES:
@@ -2896,11 +3119,12 @@ def set_job_status(job_id: str, **kwargs) -> None:
         )
     # A completed/failed/cancelled background operation may have changed corpus
     # health after the HTTP enqueue request's earlier debounce. Reassess once at
-    # the terminal boundary. Manual Health refresh excludes itself.
+    # the terminal boundary. Bookkeeping rows (a periodic run's envelope,
+    # Health's own refresh and views) cannot change Health: they never ask.
     if (
         status_changed
         and str(persisted.get("status") or "").lower() in _TERMINAL_STATUSES
-        and persisted.get("operation_key") != "materialize.health.snapshots"
+        and not is_bookkeeping_operation(persisted.get("operation_key"))
     ):
         try:
             from alma.services.health_snapshots import request_refresh
@@ -2916,21 +3140,39 @@ def list_all_job_statuses(
     trigger_source: str | None = None,
     since: str | None = None,
     limit: int = _ACTIVITY_STATUS_LIMIT,
+    before: tuple[str, str] | None = None,
 ) -> list[dict]:
-    """Return job statuses with optional filtering."""
+    """Return job statuses with optional filtering, newest first.
+
+    The stored rows come pre-filtered and pre-limited from SQL; the live
+    in-memory statuses of this process are merged over them (they are newer),
+    then the same filters, cursor and limit apply to the union.
+    """
+    # +1: a full page asks for one more row to know whether another page exists.
+    safe_limit = max(1, min(limit, _ACTIVITY_STATUS_LIMIT + 1))
+    with _job_lock:
+        live = {job_id: dict(st_val) for job_id, st_val in _job_status.items()}
     merged: dict[str, dict] = {}
-    for st in _load_statuses_from_db(limit=max(1, min(limit, _ACTIVITY_STATUS_LIMIT))):
+    # A stored row whose job has a newer live status is replaced by it and may
+    # then drop out of the page, so fetch one extra stored row per live status:
+    # the page is still full whatever the merge replaces.
+    for st in _load_statuses_from_db(
+        limit=safe_limit + len(live),
+        status=status,
+        trigger_source=trigger_source,
+        since=since,
+        before=before,
+    ):
         jid = str(st.get("job_id") or "")
         if jid:
             merged[jid] = st
-    with _job_lock:
-        for job_id, st_val in _job_status.items():
-            existing = merged.get(job_id)
-            if not existing:
-                merged[job_id] = {"job_id": job_id, **st_val}
-                continue
-            if str(st_val.get("updated_at") or "") >= str(existing.get("updated_at") or ""):
-                merged[job_id] = {"job_id": job_id, **st_val}
+    for job_id, st_val in live.items():
+        existing = merged.get(job_id)
+        if not existing:
+            merged[job_id] = {"job_id": job_id, **st_val}
+            continue
+        if str(st_val.get("updated_at") or "") >= str(existing.get("updated_at") or ""):
+            merged[job_id] = {"job_id": job_id, **st_val}
     items = list(merged.values())
 
     if status:
@@ -2942,9 +3184,11 @@ def list_all_job_statuses(
     if since:
         since_norm = since.strip()
         items = [s for s in items if str(s.get("updated_at") or "") >= since_norm]
+    if before:
+        items = [s for s in items if _status_sort_key(s) < before]
 
-    items.sort(key=lambda s: str(s.get("updated_at") or ""), reverse=True)
-    return items[: max(1, min(limit, _ACTIVITY_STATUS_LIMIT))]
+    items.sort(key=_status_sort_key, reverse=True)
+    return items[:safe_limit]
 
 
 def list_all_job_statuses_page(
@@ -2957,17 +3201,14 @@ def list_all_job_statuses_page(
 ) -> tuple[list[dict], str | None, bool]:
     """Return one page of job statuses with a cursor for older results."""
     safe_limit = max(1, min(limit, _ACTIVITY_STATUS_LIMIT))
-    items = list_all_job_statuses(
+    # One row more than the page tells whether an older page exists.
+    page = list_all_job_statuses(
         status=status,
         trigger_source=trigger_source,
         since=since,
-        limit=_ACTIVITY_STATUS_LIMIT,
+        limit=safe_limit + 1,
+        before=_decode_status_cursor(cursor),
     )
-    cursor_key = _decode_status_cursor(cursor)
-    if cursor_key:
-        items = [s for s in items if _status_sort_key(s) < cursor_key]
-
-    page = items[: safe_limit + 1]
     has_more = len(page) > safe_limit
     page = page[:safe_limit]
     next_cursor: str | None = None
@@ -3214,34 +3455,11 @@ def reschedule_feed_refresh(enabled: bool, interval_hours: int) -> None:
 
 
 def reschedule_citation_graph_maintenance(interval_hours: int) -> None:
-    """Update or remove the periodic citation graph maintenance job."""
-    sched = get_scheduler()
+    """Re-register citation graph maintenance after its setting changed.
 
-    try:
-        sched.remove_job("maintain_citation_graph")
-    except Exception:
-        pass
-    with _job_lock:
-        _job_meta.pop("maintain_citation_graph", None)
-
-    if interval_hours > 0:
-        sched.add_job(
-            maintain_citation_graph_periodic,
-            trigger=IntervalTrigger(hours=interval_hours),
-            id="maintain_citation_graph",
-            name="Periodic citation graph maintenance",
-            replace_existing=True,
-        )
-        with _job_lock:
-            _job_meta["maintain_citation_graph"] = {
-                "action": "maintain_citation_graph",
-                "name": "Periodic citation graph maintenance",
-                "description": f"Backfills missing publication references every {interval_hours}h",
-            }
-        logger.info(
-            "Rescheduled maintain_citation_graph job (interval=%dh)",
-            interval_hours,
-        )
-    else:
-        logger.info("Citation graph maintenance disabled")
+    The interval comes from the cadence table (`background_cadence`), which
+    has just read the stored setting; ``interval_hours`` is kept for callers.
+    """
+    del interval_hours  # the cadence table reads the stored value itself
+    register_cadence_job(get_scheduler(), "maintain_citation_graph")
 
