@@ -17,9 +17,6 @@ from alma.core.time import utcnow
 from alma.core.utils import (
     is_doi_shaped,
     normalize_doi,
-    resolve_existing_paper_id,
-    resolve_existing_paper_ids,
-    sqlite_lower,
 )
 from alma.discovery import similarity as sim_module
 from alma.discovery.engine import (
@@ -526,25 +523,13 @@ def _find_existing_paper(
 ) -> sqlite3.Row | None:
     """Locate an existing paper row for search-result decoration.
 
-    Tries the canonical triple (openalex_id → doi → year+normalized_title).
-    When year is missing, falls back to a case-insensitive exact title
-    match so decorated search results still surface duplicates for
-    query-by-title flows.
+    The save path's own answer (`library.find_existing_paper_ids`), so a result
+    called new is never saved onto an existing paper (owner's release rule: one
+    owner per concept).
     """
-    paper_id = resolve_existing_paper_id(
-        db,
-        openalex_id=openalex_id,
-        doi=doi,
-        title=title,
-        year=year,
+    [paper_id] = library_app.find_existing_paper_ids(
+        db, [{"openalex_id": openalex_id, "doi": doi, "title": title, "year": year}]
     )
-    if paper_id is None and year is None and title:
-        row = db.execute(
-            "SELECT id FROM papers WHERE lower(title) = lower(?) LIMIT 1",
-            (title,),
-        ).fetchone()
-        if row:
-            paper_id = row["id"] if isinstance(row, sqlite3.Row) else row[0]
     if paper_id is None:
         return None
     return db.execute(
@@ -730,11 +715,11 @@ def _decorate_candidates(db: sqlite3.Connection, candidates: list[dict]) -> list
     already-merged ``source_apis`` list from all sources that returned the
     paper.
 
-    The Library lookup is the same as ``_find_existing_paper`` (the canonical
-    triple, then a case-insensitive exact title when the year is missing), but
-    for the whole batch at once: a constant number of queries, never one per
-    candidate. Per candidate it cost ~1.5 s on a Pi and stalled the stream
-    (task 100).
+    The Library lookup is the save path's own answer
+    (`library.find_existing_paper_ids`: the canonical triple, the Semantic
+    Scholar id, then the exact title when the year is missing), for the whole
+    batch at once: a constant number of queries, never one per candidate. Per
+    candidate it cost ~1.5 s on a Pi and stalled the stream (task 100).
     """
     probes = []
     for candidate in candidates:
@@ -746,31 +731,13 @@ def _decorate_candidates(db: sqlite3.Connection, candidates: list[dict]) -> list
                 "year": _candidate_year(candidate),
             }
         )
-    paper_ids = resolve_existing_paper_ids(db, probes)
-
-    # Year-less candidates: case-insensitive exact title, oldest row first.
-    loose_titles = sorted(
-        {
-            probe["title"]
-            for probe, paper_id in zip(probes, paper_ids)
-            if paper_id is None and probe["year"] is None and probe["title"]
-        }
+    paper_ids = library_app.find_existing_paper_ids(
+        db,
+        [
+            {**probe, "semantic_scholar_id": str(candidate.get("semantic_scholar_id") or "").strip()}
+            for probe, candidate in zip(probes, candidates)
+        ],
     )
-    if loose_titles:
-        by_title: dict[str, str] = {}
-        rows = db.execute(
-            f"SELECT id, lower(title) FROM papers WHERE lower(title) IN "
-            f"({','.join(['lower(?)'] * len(loose_titles))}) ORDER BY rowid",
-            loose_titles,
-        ).fetchall()
-        for row in rows:
-            by_title.setdefault(str(row[1]), str(row[0]))
-        paper_ids = [
-            paper_id
-            if paper_id is not None or probe["year"] is not None or not probe["title"]
-            else by_title.get(sqlite_lower(probe["title"]))
-            for probe, paper_id in zip(probes, paper_ids)
-        ]
 
     found = sorted({paper_id for paper_id in paper_ids if paper_id})
     status_by_id: dict[str, str] = {}
