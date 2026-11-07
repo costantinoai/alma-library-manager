@@ -28,6 +28,7 @@ ALMA_AUTHOR_SUGGESTION_REFRESH_INTERVAL_HOURS
 
 import base64
 import collections
+import contextlib
 import contextvars
 import functools
 import json
@@ -136,6 +137,23 @@ def _unregister_running_thread(job_id: str) -> None:
         return
     with _job_lock:
         _job_threads.pop(job_id, None)
+
+
+@contextlib.contextmanager
+def owns_job_thread(job_id: str):
+    """Mark the calling thread as the worker of ``job_id`` for the duration of the block.
+
+    `schedule_immediate` does this for the jobs it runs. Anything else that keeps
+    an Activity row ``running`` on its own thread (a periodic run's envelope, a
+    Health rebuild) must too: without it the orphan sweep and the in-flight
+    checks see a row whose worker is quietly busy for over 300 s as ownerless,
+    and close it while the work goes on (Codex review of ledger 113).
+    """
+    _register_running_thread(job_id)
+    try:
+        yield
+    finally:
+        _unregister_running_thread(job_id)
 
 
 def has_running_thread(job_id: str) -> bool:
@@ -1066,6 +1084,11 @@ def _periodic_envelope(job_id: str, name: str, func: Callable[..., object]) -> C
     @functools.wraps(func)
     def run(*args, **kwargs) -> None:
         op_id = f"periodic_{job_id}_{uuid.uuid4().hex[:8]}"
+        # This thread is the run's worker for as long as its row can be active.
+        with owns_job_thread(op_id):
+            _run_once(op_id, args, kwargs)
+
+    def _run_once(op_id: str, args: tuple, kwargs: dict) -> None:
         run_state: dict[str, object] = {"op_id": op_id, "children": {}}
         token = _PERIODIC_RUN.set(run_state)
         outcome: object = None
@@ -1079,6 +1102,14 @@ def _periodic_envelope(job_id: str, name: str, func: Callable[..., object]) -> C
                 message=f"{name}: running",
             )
             outcome = func(*args, **kwargs)
+        except JobCancelledError:
+            set_job_status(
+                op_id,
+                status="cancelled",
+                finished_at=utcnow().isoformat(),
+                message=f"{name}: stopped",
+            )
+            return
         except Exception as exc:
             logger.exception("Periodic job %s failed", job_id)
             set_job_status(
@@ -2933,8 +2964,9 @@ def has_active_job_in_memory(operation_key: str) -> bool:
         return any(
             st.get("operation_key") == operation_key
             and st.get("status") in _ACTIVE_STATUSES
-            and not _is_stale_active_status(st)
-            for st in _job_status.values()
+            # A quiet row is still active while its worker runs (a long rebuild).
+            and (not _is_stale_active_status(st) or job_id in _job_threads)
+            for job_id, st in _job_status.items()
         )
 
 

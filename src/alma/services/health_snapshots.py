@@ -8,6 +8,7 @@ all converge on the same coordinator.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import sqlite3
 import threading
@@ -15,7 +16,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from alma.api.scheduler import BOOKKEEPING_OPERATION_PREFIXES
+from alma.api.scheduler import BOOKKEEPING_OPERATION_PREFIXES, owns_job_thread
 from alma.application import materialized_views as mv
 from alma.core.compute_profile import profile_fingerprint
 from alma.core.time import utcnow
@@ -237,7 +238,10 @@ def rebuild_all(
             _rebuild_running = True
         job_id = _start_rebuild_row(force=force, trigger_source=trigger_source) if record else None
         try:
-            result = _rebuild_snapshots(force=force)
+            # The row's worker is this thread: a rebuild quiet for minutes stays
+            # visibly running, never "orphaned" by the sweep.
+            with owns_job_thread(job_id) if job_id else contextlib.nullcontext():
+                result = _rebuild_snapshots(force=force)
         except Exception as exc:
             _finish_rebuild_row(job_id, error=exc)
             raise
