@@ -37,6 +37,7 @@ from typing import Any
 
 from alma.ai.graph_versions import with_version
 from alma.application import materialized_views as mv
+from alma.core.compute_profile import profile_fingerprint
 from alma.core.paper_groups import PAPER_GROUP_DEFECT_KEYS
 from alma.core.sql_helpers import standalone_paper_sql
 
@@ -1148,33 +1149,40 @@ def assess_corpus(conn: sqlite3.Connection) -> dict[str, Any]:
             if unc > 0:
                 cov_reason += f" {unc} are uncoverable (no abstract + Semantic Scholar has no vector)."
             cov_exhausted = unc or None
-    dims.append(
-        _dimension(
-            key="embeddings.coverage",
-            entity="embedding",
-            label="Embedding coverage",
-            count=coverage["embeddings_count"] if cov_measured else None,
-            total=coverage["papers_count"] if cov_measured else None,
-            coverage_pct=coverage["coverage_pct"],
-            exhausted=cov_exhausted,
-            queued=cov_queued,
-            state=cov_state,
-            severity=cov_sev,
-            severity_reason=cov_reason,
-            impact_tier="high",
-            explanation=(
-                f"{coverage['coverage_pct']}% of papers have a vector for the active "
-                f"model. Ready at ≥{int(EMBEDDINGS_READY_THRESHOLD)}%."
-                if cov_measured
-                else cov_reason
-            ),
-            impact="Discovery similarity depends on embedding coverage.",
-            # Coverage itself isn't a single runner; it improves by fetching S2
-            # vectors and computing local ones, so it carries both as actions.
-            repair_task=None,
-            extra_actions=_REPAIR_ACTIONS["s2_vector"] + _REPAIR_ACTIONS["embedding"],
+    # Light mode runs no local AI: embedding coverage and local compute are
+    # not checked there at all (owner, 2026-11-06: not shown, not checked, not
+    # fixed). Fetching Semantic Scholar vectors is network work and stays.
+    from alma.core.compute_profile import is_light
+
+    light = is_light(conn)
+    if not light:
+        dims.append(
+            _dimension(
+                key="embeddings.coverage",
+                entity="embedding",
+                label="Embedding coverage",
+                count=coverage["embeddings_count"] if cov_measured else None,
+                total=coverage["papers_count"] if cov_measured else None,
+                coverage_pct=coverage["coverage_pct"],
+                exhausted=cov_exhausted,
+                queued=cov_queued,
+                state=cov_state,
+                severity=cov_sev,
+                severity_reason=cov_reason,
+                impact_tier="high",
+                explanation=(
+                    f"{coverage['coverage_pct']}% of papers have a vector for the active "
+                    f"model. Ready at ≥{int(EMBEDDINGS_READY_THRESHOLD)}%."
+                    if cov_measured
+                    else cov_reason
+                ),
+                impact="Discovery similarity depends on embedding coverage.",
+                # Coverage itself isn't a single runner; it improves by fetching S2
+                # vectors and computing local ones, so it carries both as actions.
+                repair_task=None,
+                extra_actions=_REPAIR_ACTIONS["s2_vector"] + _REPAIR_ACTIONS["embedding"],
+            )
         )
-    )
     # Medium impact: fetched vectors improve coverage but local compute is a
     # fallback, so a backlog degrades rather than blocks.
     s2_sev, s2_state, s2_reason = _gap_dim_args_queued(
@@ -1219,31 +1227,32 @@ def assess_corpus(conn: sqlite3.Connection) -> dict[str, Any]:
         what="Papers that can be embedded locally",
         queued=local_queued,
     )
-    dims.append(
-        _dimension(
-            key="embeddings.local_computable",
-            entity="embedding",
-            label="Locally computable embeddings",
-            count=local_computable if local_ok else None,
-            total=papers_total,
-            queued=local_queued if local_ok else None,
-            state=local_state,
-            severity=local_sev,
-            severity_reason=local_reason,
-            impact_tier="medium",
-            explanation=(
-                f"{local_computable} papers have a title + abstract and can be embedded "
-                "locally with SPECTER2 — this is the only fix for papers Semantic Scholar "
-                "has no vector for. Papers missing a title or abstract can't be embedded "
-                "at all; fix those via metadata rehydration first (see the missing-abstract "
-                "/ missing-title gaps above)."
-                if local_ok
-                else unmeasured_reason(local_ok, what="Papers that can be embedded locally")
-            ),
-            impact="Covers papers Semantic Scholar can't supply a vector for.",
-            repair_task="embedding",
+    if not light:
+        dims.append(
+            _dimension(
+                key="embeddings.local_computable",
+                entity="embedding",
+                label="Locally computable embeddings",
+                count=local_computable if local_ok else None,
+                total=papers_total,
+                queued=local_queued if local_ok else None,
+                state=local_state,
+                severity=local_sev,
+                severity_reason=local_reason,
+                impact_tier="medium",
+                explanation=(
+                    f"{local_computable} papers have a title + abstract and can be embedded "
+                    "locally with SPECTER2 — this is the only fix for papers Semantic Scholar "
+                    "has no vector for. Papers missing a title or abstract can't be embedded "
+                    "at all; fix those via metadata rehydration first (see the missing-abstract "
+                    "/ missing-title gaps above)."
+                    if local_ok
+                    else unmeasured_reason(local_ok, what="Papers that can be embedded locally")
+                ),
+                impact="Covers papers Semantic Scholar can't supply a vector for.",
+                repair_task="embedding",
+            )
         )
-    )
 
     # --- Ledger health (informational; the retry clock working as intended)
     if retryable_waiting:
@@ -1313,7 +1322,7 @@ def assess_corpus(conn: sqlite3.Connection) -> dict[str, Any]:
 # v13→v14: dimensions expose backend-owned drilldown capability.
 _HEALTH_CORPUS_FINGERPRINT_SQL = f"""
     SELECT
-      'health-logic-v14',
+      'health-logic-v15',
       (SELECT COUNT(*) FROM papers p WHERE {standalone_paper_sql('p')}),
       (SELECT COALESCE(MAX(updated_at),'') FROM papers),
       (SELECT COUNT(*) FROM paper_enrichment_status),
@@ -1329,6 +1338,8 @@ mv.register(
     mv.View(
         key=HEALTH_CORPUS_VIEW_KEY,
         fingerprint_sql=_HEALTH_CORPUS_FINGERPRINT_SQL,
+        # Light mode drops the local-embedding dimensions: key on the profile in force.
+        fingerprint_extra=profile_fingerprint,
         build_fn=assess_corpus,
         operation_key="materialize.health.corpus",
     )

@@ -617,6 +617,34 @@ def _embedding_source_counts(conn: sqlite3.Connection, model: str) -> dict[str, 
 # ---------------------------------------------------------------------------
 
 
+#: How long a computed AI status may be served while nothing it counts moved.
+AI_STATUS_TTL_S = 60
+
+
+def _ai_status_fingerprint(db: sqlite3.Connection) -> tuple:
+    """Moves when the AI settings change or vectors / papers are added."""
+    parts: list[object] = []
+    for sql in (
+        "SELECT GROUP_CONCAT(key || '=' || value, '|') FROM "
+        "(SELECT key, value FROM discovery_settings "
+        " WHERE key LIKE 'ai.%' OR key IN ('embedding_model', 'compute.profile') ORDER BY key)",
+        "SELECT MAX(rowid) FROM publication_embeddings",
+        "SELECT COUNT(*), MAX(rowid) FROM papers",
+        "SELECT MAX(rowid) FROM publication_embedding_fetch_status",
+    ):
+        try:
+            parts.append(tuple(db.execute(sql).fetchone() or ()))
+        except sqlite3.OperationalError:
+            parts.append(None)
+    return tuple(parts)
+
+
+def _ai_status_key(db: sqlite3.Connection) -> tuple:
+    from alma.core.derived_cache import database_key
+
+    return ("ai_status", database_key(db))
+
+
 @router.get("/status")
 def ai_status(
     db: sqlite3.Connection = Depends(get_db),
@@ -625,8 +653,26 @@ def ai_status(
     """Return the current AI/ML system status.
 
     Includes embedding provider info, embedding coverage statistics, and
-    dependency availability.
+    dependency availability. Pages poll this (Library analytics every 30 s),
+    and its coverage counts scan the corpus, so the payload is cached until
+    the AI settings change, vectors or papers are added, or a minute passes
+    (task 100). Settings → Recheck forgets it.
     """
+    import copy
+
+    from alma.core.derived_cache import DERIVED
+
+    payload = DERIVED.get(
+        _ai_status_key(db),
+        fingerprint=lambda: _ai_status_fingerprint(db),
+        build=lambda: _compute_ai_status(db),
+        ttl_s=AI_STATUS_TTL_S,
+    )
+    return copy.deepcopy(payload)
+
+
+def _compute_ai_status(db: sqlite3.Connection) -> dict:
+    """Build the AI status payload (see ``ai_status``)."""
     from alma.ai.providers import (
         DEFAULT_LOCAL_MODEL,
         configured_provider_name,
@@ -893,7 +939,12 @@ def ai_status(
         active_provider_available=active_provider is not None,
     )
 
+    from alma.core.compute_profile import compute_profile_status
+
     return {
+        # Light mode turns AI off whatever provider is selected; the AI card
+        # says so instead of offering actions that will not run.
+        "compute_profile": compute_profile_status(db).to_wire(),
         "providers": providers_info,
         "embeddings": embeddings_info,
         "capability_tiers": {
@@ -1017,6 +1068,11 @@ def recheck_environment(
     """Refresh dependency import caches and return current AI status."""
     import importlib
 
+    from alma.ai.environment import clear_environment_caches
+    from alma.core.derived_cache import DERIVED
+
+    clear_environment_caches()
+    DERIVED.invalidate(_ai_status_key(db))
     activate_dependency_environment(db)
     importlib.invalidate_caches()
     return ai_status(db=db, _user=_user)
@@ -1045,10 +1101,14 @@ def compute_embeddings(
     if normalized_scope not in {"missing", "stale", "missing_stale", "all"}:
         raise HTTPException(status_code=400, detail="Invalid embedding scope")
     if active_provider is None:
+        from alma.ai.providers import light_mode_reason
+
         configured_provider = _read_setting(db, "ai.provider", "none").strip().lower()
         local_model = _read_setting(db, "ai.local_model", "").strip().lower()
         message = "No embedding provider is active. Configure one via POST /configure first."
-        if configured_provider == "local" and local_model == "specter2-base":
+        if light_mode_reason(db):
+            message = light_mode_reason(db)
+        elif configured_provider == "local" and local_model == "specter2-base":
             message = (
                 "Local SPECTER2 is selected but unavailable. Install `adapters`, "
                 "`transformers`, `torch`, and `numpy` in the selected AI environment."

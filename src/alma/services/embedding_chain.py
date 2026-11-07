@@ -423,10 +423,12 @@ def schedule_post_s2_chain(
     local_limit = None if limit is None else max(1, int(limit))
 
     if not _has_local_specter2_provider(conn):
+        from alma.core.compute_profile import is_light
+
         return {
             "chain_id": chain_id,
             "scheduled_jobs": scheduled,
-            "skipped": "no_local_specter2",
+            "skipped": "light_mode" if is_light(conn) else "no_local_specter2",
             "target_paper_ids": target_ids,
         }
 

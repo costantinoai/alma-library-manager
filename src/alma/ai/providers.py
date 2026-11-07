@@ -142,12 +142,20 @@ def sync_embedding_model(conn: sqlite3.Connection) -> None:
 
 
 def get_active_provider(conn: sqlite3.Connection) -> LocalEmbeddingProvider | None:
-    """Return the local provider when it is selected and can run, else None."""
-    # Keep optional imports aligned with the dependency env selected in Settings.
-    activate_dependency_environment(conn)
+    """Return the local provider when it is selected and can run, else None.
 
+    With no local provider selected this is one settings read: it activates no
+    dependency environment and imports nothing (task 100). Callers on hot paths
+    (scoring, Health) reach it once per candidate or per rebuild.
+    """
     if configured_provider_name(conn) != "local":
         return None
+    from alma.core.compute_profile import is_light
+
+    if is_light(conn):
+        return None  # light profile: no AI computation, whatever is selected
+    # Keep optional imports aligned with the dependency env selected in Settings.
+    activate_dependency_environment(conn)
 
     provider = LocalEmbeddingProvider(
         model_key=_read_setting(conn, "ai.local_model", DEFAULT_LOCAL_MODEL)
@@ -156,6 +164,22 @@ def get_active_provider(conn: sqlite3.Connection) -> LocalEmbeddingProvider | No
         logger.warning("Embedding provider 'local' is configured but not available")
         return None
     return provider
+
+
+def light_mode_reason(conn: sqlite3.Connection) -> str | None:
+    """In words for the user, why no AI computation runs: light mode, or None.
+
+    The ONE message every refused AI action shows (compute vectors, semantic
+    search, the Health task), so the reason reads the same everywhere.
+    """
+    from alma.core.compute_profile import compute_profile_status
+
+    status = compute_profile_status(conn)
+    if status.profile != "light":
+        return None
+    if status.forced_by_env:
+        return "AI is off: this server runs in light mode (set by its operator)."
+    return "AI is off: light mode is on. Turn it off in Settings to compute vectors locally."
 
 
 def list_available_providers(
@@ -188,8 +212,16 @@ def list_available_providers(
     # Match SpecterEmbedder._resolve_device() exactly: prefer CUDA when
     # torch sees an available GPU, otherwise CPU. Done with a small
     # try/except so missing torch (lite variant) just reports None.
+    # Only when local AI is the active provider: importing torch maps ~1 GB
+    # of libraries into the server, which a status read with AI off must not
+    # do (task 100: libtorch stayed mapped on a Pi with ai.provider = none).
     local_device: str | None = None
-    if local_available:
+    if (
+        local_available
+        and conn is not None
+        and configured_provider_name(conn) == "local"
+        and get_active_provider(conn) is not None
+    ):
         try:
             import torch  # type: ignore
 

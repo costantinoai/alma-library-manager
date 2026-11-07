@@ -109,6 +109,9 @@ DISCOVERY_SETTINGS_DEFAULTS: dict[str, str] = {
     "schedule.feed_refresh_enabled": "false",
     "schedule.feed_refresh_interval_hours": "6",
     "schedule.graph_maintenance_interval_hours": "24",
+    # `full` or `light` (no AI, no heavy compute, slower background cadence).
+    # Read ONLY through `alma.core.compute_profile`; ALMA_COMPUTE_PROFILE wins.
+    "compute.profile": "full",
     "cache.similarity_ttl_hours": "24",
     "recommendation_mode": "balanced",
     # D12 paper-signal composite (blends rating + topic + embedding +

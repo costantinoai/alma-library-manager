@@ -21,6 +21,8 @@ import { PluginsSection } from '@/components/settings/PluginsSection'
 import { UserProfileCard } from '@/components/settings/UserProfileCard'
 import { DiscoveryWeightsCard } from '@/components/settings/DiscoveryWeightsCard'
 import { AIConfigCard } from '@/components/settings/AIConfigCard'
+import { LightModeCard } from '@/components/settings/LightModeCard'
+import { useLightMode } from '@/hooks/useLightMode'
 import { DataManagementCard } from '@/components/settings/DataManagementCard'
 import { LibraryManagementCard } from '@/components/settings/LibraryManagementCard'
 import { CorpusExplorerCard } from '@/components/settings/CorpusExplorerCard'
@@ -66,6 +68,7 @@ type AnchorId =
   | 'feed-monitors'
   | 'feed-auto-refresh'
   | 'ai-config'
+  | 'light-mode'
   | 'background-ops'
   | 'data-management'
   | 'library-management'
@@ -98,6 +101,7 @@ const TOC: TocEntry[] = [
   { id: 'feed-monitors', label: 'Feed monitor terms', section: 'intelligence' },
   { id: 'feed-auto-refresh', label: 'Feed auto-refresh', section: 'intelligence' },
   { id: 'ai-config', label: 'AI provider', section: 'intelligence' },
+  { id: 'light-mode', label: 'Light mode', section: 'intelligence' },
   { id: 'background-ops', label: 'Background operations', section: 'system' },
   { id: 'data-management', label: 'Data management', section: 'system' },
   { id: 'library-management', label: 'Library maintenance', section: 'system' },
@@ -168,15 +172,18 @@ export function SettingsPage() {
     return () => observer.disconnect()
   }, [settingsQuery.data])
 
+  // Light mode: no AI runs, so the AI provider card is not offered at all.
+  const lightMode = useLightMode()
   const tocBySection = useMemo(() => {
     const map = new Map<SectionId, TocEntry[]>()
     for (const entry of TOC) {
+      if (lightMode && entry.id === 'ai-config') continue
       const list = map.get(entry.section) ?? []
       list.push(entry)
       map.set(entry.section, list)
     }
     return map
-  }, [])
+  }, [lightMode])
 
   function handleSave(): void {
     saveMutation.mutate(formData)
@@ -351,11 +358,12 @@ export function SettingsPage() {
           </SettingsSection>
 
           {/* -- Intelligence -- */}
-          <SettingsSection id="intelligence" title="Intelligence" caption="Discovery weights, monitor terms, and AI provider. Each card has its own Save.">
+          <SettingsSection id="intelligence" title="Intelligence" caption="Discovery weights, monitor terms, AI provider and light mode. Each card has its own Save.">
             <Anchor id="discovery-weights"><DiscoveryWeightsCard /></Anchor>
             <Anchor id="feed-monitors"><Button variant="outline" className="h-auto whitespace-normal py-2" onClick={() => navigateTo('feed', { tune: 'monitors' })}>Tune Feed monitors — add, edit, or remove sources</Button></Anchor>
             <Anchor id="feed-auto-refresh"><Button variant="outline" onClick={() => navigateTo('feed', { tune: 'monitors' })}>Set the Feed refresh schedule</Button></Anchor>
-            <Anchor id="ai-config"><AIConfigCard /></Anchor>
+            {!lightMode && <Anchor id="ai-config"><AIConfigCard /></Anchor>}
+            <Anchor id="light-mode"><LightModeCard /></Anchor>
           </SettingsSection>
 
           {/* -- Data & system -- */}

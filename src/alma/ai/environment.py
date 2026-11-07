@@ -33,6 +33,28 @@ _VENV_TYPES = {"venv", "uv"}
 _CONDA_TYPES = {"conda", "miniconda", "miniforge"}
 _ACTIVE_SITE_PACKAGES: list[str] = []
 
+# Interpreter probes start a Python subprocess (8–12 s timeouts). They ran on
+# every `get_active_provider` call, once per scored candidate and once per
+# Health rebuild, and up to four times per `/ai/status` poll (task 100). What a
+# given interpreter file reports does not change while that file does not, so
+# the answers are kept per (executable, mtime); `clear_environment_caches`
+# (the Settings "Recheck" action, a changed environment) forgets them.
+_PROBE_CACHE: dict[tuple, tuple[dict | None, str | None]] = {}
+_PACKAGE_CHECK_CACHE: dict[tuple, tuple[dict[str, dict] | None, str | None]] = {}
+
+
+def _interpreter_stamp(python_executable: str) -> tuple:
+    try:
+        return (python_executable, Path(python_executable).stat().st_mtime_ns)
+    except OSError:
+        return (python_executable, None)
+
+
+def clear_environment_caches() -> None:
+    """Forget cached interpreter probes and package checks (explicit recheck)."""
+    _PROBE_CACHE.clear()
+    _PACKAGE_CHECK_CACHE.clear()
+
 _PYTHON_PROBE_SCRIPT = """
 import json
 import site
@@ -215,7 +237,18 @@ def _find_python_executable(env_dir: Path) -> Path | None:
 
 
 def _probe_python_environment(python_executable: str) -> tuple[dict | None, str | None]:
-    """Query interpreter metadata from a python executable."""
+    """Query interpreter metadata from a python executable (cached per file)."""
+    key = _interpreter_stamp(python_executable)
+    cached = _PROBE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    result = _run_python_probe(python_executable)
+    if result[0] is not None:  # a failure is retried next time, not remembered
+        _PROBE_CACHE[key] = result
+    return result
+
+
+def _run_python_probe(python_executable: str) -> tuple[dict | None, str | None]:
     try:
         proc = subprocess.run(
             [python_executable, "-c", _PYTHON_PROBE_SCRIPT],
@@ -506,7 +539,26 @@ def _check_packages_via_subprocess(
     package_map: dict[str, str],
     dist_name_map: dict[str, str],
 ) -> tuple[dict[str, dict] | None, str | None]:
-    """Run dependency checks in a target python interpreter."""
+    """Run dependency checks in a target python interpreter (cached per file)."""
+    key = (
+        _interpreter_stamp(python_executable),
+        json.dumps(package_map, sort_keys=True),
+        json.dumps(dist_name_map, sort_keys=True),
+    )
+    cached = _PACKAGE_CHECK_CACHE.get(key)
+    if cached is not None:
+        return cached
+    result = _run_package_check(python_executable, package_map, dist_name_map)
+    if result[0] is not None:
+        _PACKAGE_CHECK_CACHE[key] = result
+    return result
+
+
+def _run_package_check(
+    python_executable: str,
+    package_map: dict[str, str],
+    dist_name_map: dict[str, str],
+) -> tuple[dict[str, dict] | None, str | None]:
     try:
         proc = subprocess.run(
             [

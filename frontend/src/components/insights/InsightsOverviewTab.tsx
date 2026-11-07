@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react'
+import { useLightMode } from '@/hooks/useLightMode'
 import {
   BarChart3,
   BookOpen,
@@ -105,6 +106,7 @@ export function InsightsOverviewTab({
   colors,
   tooltipStyle,
 }: InsightsOverviewTabProps) {
+  const lightMode = useLightMode()
   const {
     summary,
     publications_by_year,
@@ -556,6 +558,8 @@ export function InsightsOverviewTab({
               </div>
             </div>
 
+            {/* Light mode computes no vectors: no vector statistics. */}
+            {!lightMode && (
             <div className="space-y-3">
               <h4 className="font-brand text-sm font-semibold text-alma-800">Vector Embeddings</h4>
               <SubPanel variant="flat" padded={false}  className="p-4 shadow-paper-sm">
@@ -599,6 +603,7 @@ export function InsightsOverviewTab({
                 </div>
               </SubPanel>
             </div>
+            )}
           </CardContent>
         </Card>
       </div>

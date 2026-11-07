@@ -51,3 +51,6 @@
 torch>=2.2,<3.0
 transformers~=4.51.3
 adapters>=1.0.0
+# Heavy compute light mode never runs: HDBSCAN/UMAP branch clustering (task 101).
+hdbscan>=0.8.33
+umap-learn>=0.5.5

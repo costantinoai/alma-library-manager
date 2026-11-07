@@ -1201,8 +1201,14 @@ def _cluster_seeds(
     max_clusters: int,
     resolution: float,
 ) -> list[dict[str, Any]]:
-    """The one partition step a build runs: vectors when four exist, else terms."""
-    if len(vectors) >= 4:
+    """The one partition step a build runs: vectors when four exist, else terms.
+
+    Light mode always uses terms: the vector path runs UMAP + HDBSCAN (numba
+    JIT, minutes on a Pi) and is heavy optional compute.
+    """
+    from alma.core.compute_profile import is_light
+
+    if len(vectors) >= 4 and not is_light():
         return _cluster_seed_papers_vector(seeds, vectors, max_clusters, resolution=resolution)
     return _cluster_seed_papers_lexical(seeds, max_clusters)
 

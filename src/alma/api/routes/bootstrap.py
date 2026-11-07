@@ -9,6 +9,7 @@ from alma.api.deps import get_current_user, get_db
 from alma.application import discovery as discovery_app
 from alma.application import feed as feed_app
 from alma.core import addons
+from alma.core.compute_profile import compute_profile_status
 from alma.core.sql_helpers import standalone_paper_sql
 from alma.version import get_app_version
 
@@ -136,4 +137,7 @@ def get_bootstrap(
         "onboarding": {
             "has_owner": has_owner,
         },
+        # Every page reads this to hide AI and heavy-compute surfaces in light
+        # mode (task 101): one source, no per-page AI status polling.
+        "compute": compute_profile_status(db).to_wire(),
     }

@@ -324,6 +324,11 @@ def semantic_paper_search(
         set_job_status,
     )
 
+    from alma.ai.providers import light_mode_reason
+
+    light = light_mode_reason(db)
+    if light:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=light)
     query = " ".join(str(body.query or "").strip().split())
     if not query:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="query is required")

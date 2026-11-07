@@ -8,8 +8,9 @@
 #
 # Variants — choose with the ALMA_VARIANT env var:
 #   ALMA_VARIANT=normal (default)  full AI stack (~2 GB image after build)
-#   ALMA_VARIANT=lite              core only, no torch / sklearn (~300 MB),
-#                                  for Raspberry Pi and other low-memory hosts.
+#   ALMA_VARIANT=lite              no torch / transformers / hdbscan / umap,
+#                                  always in light mode (no AI, no heavy
+#                                  compute); for Raspberry Pi and small hosts.
 # =============================================================================
 services:
   alma:
