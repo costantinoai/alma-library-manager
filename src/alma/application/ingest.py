@@ -417,3 +417,288 @@ def paper_from_s2(
             Field(Presence.PRESENT, vector, prov) if vector else Field(Presence.ABSENT, None, prov)
         )
     return rec
+
+
+# ── resolve: the identity bridges (step 2) ────────────────────────────────────
+@dataclass
+class PaperIntent:
+    """What a caller knows before resolving: exact ids (namespaced) and its own handle.
+
+    ``key`` is the caller's handle (a Feed item, an import row, a candidate),
+    returned untouched. ``ids`` uses the record's namespaces: ``doi``,
+    ``openalex``, ``s2``, ``arxiv``, ``pmid``, ``pmcid``, ``corpus_id``.
+    ``title`` / ``year`` feed the title step only, for what no id resolved.
+    """
+
+    key: str
+    ids: dict[str, str] = field(default_factory=dict)
+    title: str = ""
+    year: int | None = None
+
+
+@dataclass
+class Resolution:
+    """Everything the bridges learned about one intent, step by step.
+
+    ``steps`` lists ``(step, outcome)`` in order, outcome one of ``found``,
+    ``not_found``, ``rejected``, ``retryable``. A branch that ends ``not_found``
+    or ``rejected`` stops (no guessing); ``retryable`` keeps the intent eligible.
+    """
+
+    intent: PaperIntent
+    records: list[PaperRecord] = field(default_factory=list)
+    steps: list[tuple[str, str]] = field(default_factory=list)
+
+    @property
+    def status(self) -> str:
+        """``found`` with any record, else ``retryable`` if any step failed, else ``not_found``."""
+        if self.records:
+            return "found"
+        return "retryable" if any(o == "retryable" for _, o in self.steps) else "not_found"
+
+
+#: S2 lookup forms in preference order (the S2 id first when known).
+_S2_LOOKUPS = (
+    ("s2", ""),
+    ("doi", "DOI:"),
+    ("arxiv", "ARXIV:"),
+    ("pmid", "PMID:"),
+    ("pmcid", "PMCID:"),
+    ("corpus_id", "CorpusId:"),
+)
+
+
+def _outcome_of(requested: str, outcome) -> str:
+    if requested in outcome.rows_by_requested_id:
+        return "found"
+    if requested in outcome.retryable_ids:
+        return "retryable"
+    if requested in outcome.not_found_ids:
+        return "not_found"
+    return "rejected" if requested in outcome.terminal_ids else "retryable"
+
+
+def _title_candidate(
+    intent: PaperIntent, title: str, year, doi: str | None
+) -> tuple[str, float]:
+    """Judge one title-search candidate: ``found``, ``not_found`` or ``rejected``.
+
+    Acceptance is the title resolvers' one rule (`_accept_match`: token Jaccard
+    ≥ 0.92, |Δyear| ≤ 1). An accepted candidate whose DOI contradicts a DOI the
+    intent already had is ``rejected``: the ids already looked and missed, so a
+    look-alike title with another DOI is a different paper, not a bridge.
+    """
+    from alma.services.title_resolution import _accept_match
+
+    try:
+        cand_year = int(year) if year is not None else None
+    except (TypeError, ValueError):
+        cand_year = None
+    accepted, score = _accept_match(intent.title, intent.year, title or "", cand_year)
+    if not accepted:
+        return "not_found", score
+    known = normalize_doi(intent.ids.get("doi") or "")
+    offered = normalize_doi(doi or "")
+    if known and offered and known.lower() != offered.lower():
+        return "rejected", score
+    return "found", score
+
+
+def resolve_identities(
+    intents: list[PaperIntent], *, observed_at: str, title_search_budget: int = 0
+) -> list[Resolution]:
+    """Resolve intents through the identity bridges, network only (no DB).
+
+    Order (fail-safe, each step's outcome recorded):
+
+    1. OpenAlex by DOI (``filter=doi:``, misses re-asked once alone for redirects);
+    2. OpenAlex by OpenAlex id for intents step 1 did not find;
+    3. Semantic Scholar ``/paper/batch`` (full projection incl. the SPECTER2
+       vector), by the best known id, then by the next alternate id only for an
+       explicit miss;
+    4. the return edge: a DOI that S2 revealed and OpenAlex was not asked for
+       goes to OpenAlex once (a visited set prevents cycles);
+    5. title, last, only for an intent with a title that the id steps left with
+       no record AND no failed step (an id lookup that failed for now is
+       retried, never replaced by a weaker title guess): S2
+       ``/paper/search/match`` (free), then, while ``title_search_budget`` lasts,
+       OpenAlex ``/works?search`` (paid; 0 = the caller does not pay for it, the
+       step is skipped). A spent budget or a failed request is ``retryable``.
+       An S2 title hit then takes the return edge like step 4.
+    """
+    from alma.discovery.semantic_scholar import FIELDS as S2_FIELDS
+    from alma.discovery.semantic_scholar import (
+        fetch_vectors_for_identifiers,
+        match_paper_by_title,
+        project_fields,
+    )
+    from alma.openalex.client import (
+        _WORKS_SELECT_FIELDS,
+        fetch_works_outcome,
+        search_works_by_title,
+    )
+
+    oa_projection = _WORKS_SELECT_FIELDS.split(",")
+    s2_projection = S2_FIELDS.split(",")
+    results = [Resolution(intent) for intent in intents]
+    asked_oa_doi: set[str] = set()  # the visited set for the return edge
+
+    def has(res: Resolution, source: str) -> bool:
+        return any(r.source == source for r in res.records)
+
+    def openalex_step(by: str, pairs: list[tuple[Resolution, str]], step: str) -> None:
+        """Ask OpenAlex once for every (intent, id) pair; intents sharing an id share the answer."""
+        if not pairs:
+            return
+
+        def norm(value: str) -> str:
+            return str(normalize_doi(value) or value).lower() if by == "doi" else str(value).upper()
+
+        sent: dict[str, str] = {}  # normalised id -> the spelling sent
+        for _, value in pairs:
+            sent.setdefault(norm(value), value)
+        if by == "doi":
+            asked_oa_doi.update(sent)
+        outcome = fetch_works_outcome(list(sent.values()), by=by, rescue_misses=True)
+        for res, value in pairs:
+            requested = sent[norm(value)]
+            res.steps.append((step, _outcome_of(requested, outcome)))
+            if requested in outcome.rows_by_requested_id:
+                res.records.append(
+                    paper_from_openalex(
+                        outcome.rows_by_requested_id[requested],
+                        projection=oa_projection,
+                        observed_at=observed_at,
+                    )
+                )
+
+    # 1-2: OpenAlex by DOI, then by OpenAlex id for what step 1 did not find.
+    openalex_step(
+        "doi",
+        [(r, r.intent.ids["doi"]) for r in results if r.intent.ids.get("doi")],
+        "openalex:doi",
+    )
+    openalex_step(
+        "openalex_id",
+        [
+            (r, r.intent.ids["openalex"])
+            for r in results
+            if r.intent.ids.get("openalex") and not has(r, "openalex")
+        ],
+        "openalex:id",
+    )
+
+    # 3: S2, best id first; the next alternate only after an explicit miss.
+    tried: dict[int, int] = {}  # result index -> position in _S2_LOOKUPS already tried
+    pending = list(range(len(results)))
+    while pending:
+        asks: dict[str, list[int]] = {}
+        for idx in pending:
+            ids = results[idx].intent.ids
+            for pos in range(tried.get(idx, -1) + 1, len(_S2_LOOKUPS)):
+                namespace, prefix = _S2_LOOKUPS[pos]
+                if ids.get(namespace):
+                    asks.setdefault(f"{prefix}{ids[namespace]}", []).append(idx)
+                    tried[idx] = pos
+                    break
+        if not asks:
+            break
+        outcome = fetch_vectors_for_identifiers(list(asks), fields=S2_FIELDS)
+        pending = []
+        for requested, indexes in asks.items():
+            state = _outcome_of(requested, outcome)
+            step = f"s2:{requested.split(':', 1)[0] if ':' in requested else 'paperId'}"
+            for idx in indexes:
+                results[idx].steps.append((step, state))
+                if state == "found":
+                    results[idx].records.append(
+                        paper_from_s2(
+                            outcome.rows_by_requested_id[requested],
+                            projection=s2_projection,
+                            observed_at=observed_at,
+                        )
+                    )
+                elif state in ("not_found", "rejected"):
+                    pending.append(idx)  # an explicit miss may try the next known id
+
+    def return_edge(candidates: list[Resolution]) -> None:
+        """A DOI S2 revealed that OpenAlex was never asked for goes there once."""
+        edge: list[tuple[Resolution, str]] = []
+        for res in candidates:
+            if has(res, "openalex"):
+                continue
+            s2_doi = next(
+                (
+                    r.ids["doi"]
+                    for r in res.records
+                    if r.source == "semantic_scholar" and r.ids.get("doi")
+                ),
+                None,
+            )
+            if s2_doi and str(normalize_doi(s2_doi) or s2_doi).lower() not in asked_oa_doi:
+                edge.append((res, s2_doi))
+        openalex_step("doi", edge, "openalex:doi_from_s2")
+
+    # 4: the return edge for what the S2 id lookups found.
+    return_edge(results)
+
+    # 5: title, last, one request per intent (no batch endpoint exists).
+    from alma.core.fetch_outcome import SourceRequestError
+
+    s2_match_projection = project_fields("paper.search.match").split(",")
+    budget = max(0, int(title_search_budget))
+    by_title = [
+        r for r in results
+        if r.intent.title.strip() and not r.records
+        and not any(outcome == "retryable" for _, outcome in r.steps)
+    ]
+    for res in by_title:
+        try:
+            row = match_paper_by_title(res.intent.title)
+            s2_state = "not_found"
+        except SourceRequestError:
+            row, s2_state = None, "retryable"
+        if row is not None:
+            doi = (row.get("externalIds") or {}).get("DOI")
+            s2_state, _ = _title_candidate(res.intent, row.get("title"), row.get("year"), doi)
+        res.steps.append(("s2:title", s2_state))
+        if s2_state == "found":
+            res.records.append(
+                paper_from_s2(row, projection=s2_match_projection, observed_at=observed_at)
+            )
+            continue
+        if title_search_budget <= 0:
+            continue  # the caller does not pay for OpenAlex title search
+        if budget == 0:
+            res.steps.append(("openalex:title", "retryable"))  # budget spent: never asked
+            continue
+        budget -= 1
+        try:
+            works = search_works_by_title(res.intent.title, per_page=5)
+        except SourceRequestError as exc:
+            res.steps.append(("openalex:title", "retryable"))
+            if exc.rate_limited:
+                budget = 0  # stop paying into 429s for the rest of this call
+            continue
+        judged = [
+            (*_title_candidate(
+                res.intent,
+                work.get("display_name"),
+                work.get("publication_year"),
+                work.get("doi"),
+            ), work)
+            for work in works
+        ]
+        found = [(score, work) for state, score, work in judged if state == "found"]
+        if found:
+            best = max(found, key=lambda pair: pair[0])[1]
+            res.steps.append(("openalex:title", "found"))
+            res.records.append(
+                paper_from_openalex(best, projection=oa_projection, observed_at=observed_at)
+            )
+        elif any(state == "rejected" for state, _, _ in judged):
+            res.steps.append(("openalex:title", "rejected"))
+        else:
+            res.steps.append(("openalex:title", "not_found"))
+    return_edge(by_title)
+    return results
