@@ -29,7 +29,13 @@ from alma.config import (
     get_crossref_mailto,
     get_semantic_scholar_api_key,
 )
-from alma.core.http_deadline import deadline_sleep, release_socket, remaining_timeout, watch_socket
+from alma.core.http_deadline import (
+    HttpDeadlineExceededError,
+    deadline_sleep,
+    release_socket,
+    remaining_timeout,
+    watch_socket,
+)
 from alma.core.redaction import redact_sensitive_text
 from alma.core.url_safety import VettedUrl, clean_remote_text
 
@@ -784,11 +790,19 @@ class SourceHttpClient:
         someone else's pacing with no deadline of its own: the next request,
         and Find & Add's cooldown check before it asks any source (py-spy,
         2026-11-07: a search sat ~8 s behind a background lens refresh).
+
+        A caller whose budget ends before its slot comes takes no slot: it gets
+        the deadline error at once and the queue does not move. A reservation it
+        could never use would delay every later caller by one interval without a
+        request being sent (Codex review of ledger 113).
         """
         interval = self._current_min_interval()
         with self._rate_lock:
             now = time.monotonic()
             slot = max(now, self._next_request_at)
+            budget = remaining_timeout()  # None without a deadline; raises once it has passed
+            if budget is not None and slot - now >= budget:
+                raise HttpDeadlineExceededError("HTTP deadline ends before this source's next request slot")
             self._next_request_at = slot + interval
         wait = slot - time.monotonic()
         if wait > 0:
