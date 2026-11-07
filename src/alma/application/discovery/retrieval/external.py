@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import sqlite3
 from collections import Counter, defaultdict, deque
-from itertools import chain, zip_longest
+from itertools import chain, islice, zip_longest
 from typing import Any
 
 from alma.core.settings_helpers import setting_int
 
 from ..frontier import (
-    build_frontier_search_index,
+    build_lean_frontier_index,
     frontier_rank_key,
-    load_live_frontier,
+    read_back_frontier_hits,
     search_frontier,
 )
 from ..lens_crud import (
@@ -160,8 +160,10 @@ def _retrieve_external_channel(
         },
     }
 
-    frontier = load_live_frontier(db)
-    if not frontier:
+    # Lean: prepared text and a few fields per lead; the hits are read back
+    # in full before merging.
+    frontier_search = build_lean_frontier_index(db)
+    if not frontier_search:
         return [], {
             "external_lanes": {},
             "lane_runs": [],
@@ -169,7 +171,6 @@ def _retrieve_external_channel(
             "frontier_size": 0,
             **taste_summary,
         }
-    frontier_search = build_frontier_search_index(frontier)
 
     settings = read_settings(db)
     controls = _resolve_lens_branch_controls(lens)
@@ -259,25 +260,41 @@ def _retrieve_external_channel(
 
     for author, _weight in preferred_authors:
         author_key = " ".join(author.lower().split())
-        matched = [
-            {**candidate, "score": 1.0}
-            for candidate in frontier
-            if author_key
-            and author_key
-            in " ".join(str(candidate.get("authors") or "").lower().split())
-        ][: max(8, limit // 2)]
+        matched = list(
+            islice(
+                (
+                    {**row.candidate, "score": 1.0}
+                    for row in frontier_search
+                    if author_key
+                    and author_key
+                    in " ".join(str(row.candidate.get("authors") or "").lower().split())
+                ),
+                max(8, limit // 2),
+            )
+        )
         runs.append(("taste_author", author, matched, {}))
 
     for venue, _weight in preferred_venues:
         venue_key = " ".join(venue.lower().split())
-        matched = [
-            {**candidate, "score": 1.0}
-            for candidate in frontier
-            if venue_key
-            and venue_key
-            in " ".join(str(candidate.get("journal") or "").lower().split())
-        ][: max(8, limit // 2)]
+        matched = list(
+            islice(
+                (
+                    {**row.candidate, "score": 1.0}
+                    for row in frontier_search
+                    if venue_key
+                    and venue_key
+                    in " ".join(str(row.candidate.get("journal") or "").lower().split())
+                ),
+                max(8, limit // 2),
+            )
+        )
         runs.append(("taste_venue", venue, matched, {}))
+
+    full_hits = read_back_frontier_hits(db, [hits for _type, _query, hits, _meta in runs])
+    runs = [
+        (lane_type, query, hits, metadata)
+        for (lane_type, query, _lean, metadata), hits in zip(runs, full_hits)
+    ]
 
     merged: dict[str, dict] = {}
     lane_runs: list[dict[str, Any]] = []
@@ -344,6 +361,6 @@ def _retrieve_external_channel(
         "external_lanes": dict(lane_counts),
         "lane_runs": lane_runs,
         "network_calls": 0,
-        "frontier_size": len(frontier),
+        "frontier_size": len(frontier_search),
         **taste_summary,
     }

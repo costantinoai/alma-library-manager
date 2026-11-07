@@ -385,6 +385,7 @@ SCHEDULING_MODULES: frozenset[str] = frozenset(
         "services/embedding_chain.py",
         "services/health_snapshots.py",
         "services/maintenance.py",
+        "core/text_index.py",
     }
 )
 

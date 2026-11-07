@@ -417,6 +417,10 @@ def init_db_schema() -> None:
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_papers_openalex_id ON papers(openalex_id) WHERE openalex_id IS NOT NULL",
                 "CREATE INDEX IF NOT EXISTS idx_papers_semantic_scholar_id ON papers(semantic_scholar_id)",
                 "CREATE INDEX IF NOT EXISTS idx_papers_doi ON papers(doi)",
+                # Duplicate lookup matches DOIs case-insensitively
+                # (`core.utils.resolve_existing_paper_ids`); without this
+                # expression index every lookup scanned the whole table.
+                "CREATE INDEX IF NOT EXISTS idx_papers_doi_lower ON papers(lower(doi))",
                 "CREATE INDEX IF NOT EXISTS idx_papers_year ON papers(year DESC)",
                 "CREATE INDEX IF NOT EXISTS idx_papers_title ON papers(title)",
                 "CREATE INDEX IF NOT EXISTS idx_papers_added_at ON papers(added_at DESC)",
@@ -928,6 +932,13 @@ def init_db_schema() -> None:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_discovery_frontier_coupling ON discovery_frontier(coupling_count DESC, first_seen_at)"
             )
+            # The citation-graph job asks, per reference of a taste paper, whether
+            # the work is already a live frontier row (frontier.coupling_candidates).
+            # Without this each lookup scanned the whole frontier: 132 s on the
+            # 2026-11-01 prod copy (about 2 h before the taste-first rewrite), 0.25 s with it.
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_discovery_frontier_openalex ON discovery_frontier(openalex_id)"
+            )
             conn.execute(
                 """CREATE TABLE IF NOT EXISTS discovery_frontier_edges (
                     id TEXT PRIMARY KEY,
@@ -1197,6 +1208,14 @@ def init_db_schema() -> None:
                 END
                 """
             )
+
+            # Full-text index of title, authors and abstract for Discovery's
+            # lexical lane, kept by triggers on every papers write
+            # (`core/text_index.py`; existing papers are indexed once by a
+            # background operation queued at start).
+            from alma.core.text_index import install as install_text_index
+
+            install_text_index(conn)
 
             conn.execute(
                 """CREATE TABLE IF NOT EXISTS paper_enrichment_status (

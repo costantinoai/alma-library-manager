@@ -13,6 +13,7 @@ from threading import Event, Lock
 from time import perf_counter
 from typing import Any
 
+from alma.core import text_index
 from alma.core.components import classify_component
 from alma.core.concurrency import bounded_thread_pool
 from alma.core.db_retry import commit_with_retry
@@ -21,7 +22,6 @@ from alma.core.paper_groups import is_component_row, resolve_paper_root_id
 from alma.core.settings_helpers import setting_float
 from alma.core.sql_helpers import POSITIVE_RATING, standalone_paper_sql
 from alma.core.time import utcnow
-from alma.core.utils import resolve_existing_paper_id
 from alma.discovery import similarity as sim_module
 from alma.discovery.scoring import (
     compute_preference_profile,
@@ -90,10 +90,10 @@ from .lens_crud import (
     list_lenses,
     mark_lens_seen,
     mark_recommendation_action,
-    undo_recommendation_dismiss,
     read_settings,
     reorder_lenses,
     reset_settings_to_defaults,
+    undo_recommendation_dismiss,
     update_lens,
     upsert_setting,
 )
@@ -146,9 +146,9 @@ from .seed_profile import (
     _tokenize_for_keywords,
     _top_preferred_authors,
     _top_profile_terms,
+    lens_branch_cap,
     load_library_preference_inputs,
     preview_lens_branches,
-    lens_branch_cap,
     resolve_lens_branches,
     split_preference_pubs,
 )
@@ -581,6 +581,14 @@ def _refresh_lens_recommendations(
              positive_pubs=positive_pubs,
              resolved_branches=resolved_branches)),
     )
+    # Light mode: the vector lane (a kNN over every stored vector, plus k-means
+    # per branch) is heavy optional compute and does not run. Stored vectors
+    # still count in scoring; only this retrieval lane is off.
+    from alma.core.compute_profile import is_light
+
+    if is_light(db):
+        lane_specs = tuple(spec for spec in lane_specs if spec[0] != "vector")
+        logger.info("Lens %s refresh: vector lane off (light mode)", lens.get("id"))
     # A running Future cannot be cancelled. Once the parent has abandoned a
     # lane, keep that terminal decision explicit so the late worker cannot
     # overwrite its failed Activity row as "completed".
@@ -689,6 +697,17 @@ def _refresh_lens_recommendations(
     finally:
         lane_pool.shutdown(wait=False)
 
+    # Every lane lost: there is nothing to build a deck from, and writing one
+    # would empty the lens, because the deck write deletes the unactioned
+    # recommendations first. Fail the refresh and keep the previous deck. On a
+    # Pi (2026-11-07) all three lanes missed the deadline and the Library deck
+    # was replaced by an empty one (task 111).
+    if len(lost_lanes) == len(lane_specs):
+        reasons = "; ".join(f"{entry['label']}: {entry['reason']}" for entry in lost_lanes)
+        raise RuntimeError(
+            f"Lens '{lens_name}': every retrieval lane failed, so the previous deck is kept ({reasons})"
+        )
+
     lexical = lane_results.get("lexical") or []
     vector = lane_results.get("vector") or []
     _graph_pair = lane_results.get("graph") or ([], {})
@@ -708,6 +727,9 @@ def _refresh_lens_recommendations(
             },
             "graph_cache": graph_summary,
             "external_lanes": external_summary.get("external_lanes") or {},
+            # Which papers the lexical lane scored: the full-text index's
+            # candidates, or every paper while the one-time index build runs.
+            "lexical_source": "text index" if text_index.is_ready(db) else "scan",
         },
     )
     if not int(external_summary.get("frontier_size") or 0):
@@ -1410,19 +1432,7 @@ def _refresh_lens_recommendations(
     )
 
     phase_started = perf_counter()
-    staged_candidates: list[tuple[int, dict, str | None]] = []
-    for idx, candidate in enumerate(ranked, start=1):
-        paper_id = resolve_existing_paper_id(
-            db,
-            openalex_id=candidate.get("openalex_id"),
-            doi=candidate.get("doi"),
-            title=candidate.get("title"),
-            year=candidate.get("year"),
-        )
-        if paper_id:
-            paper_id = resolve_paper_root_id(db, paper_id, strict=False)
-            candidate["paper_id"] = paper_id
-        staged_candidates.append((idx, candidate, paper_id))
+    staged_candidates = _resolve_candidate_papers(db, ranked)
     timings_ms["paper_identity_resolution"] = int(
         round((perf_counter() - phase_started) * 1000)
     )
@@ -1585,7 +1595,7 @@ def _refresh_lens_recommendations(
     # to rely on a bare helper-level commit after the loop, leaving this
     # long-lived refresh connection outside the centralized writer gate.
     with write_section(db, label=f"lens refresh materialize: {lens_id}"):
-        materialized_slate, staged_paper_ids = _materialize_slate(db, slate)
+        materialized_slate, staged_paper_ids, skipped_duplicate_at_save = _materialize_slate(db, slate)
     slate = materialized_slate
     timings_ms["paper_upsert"] = int(
         round((perf_counter() - phase_started) * 1000)
@@ -1642,6 +1652,7 @@ def _refresh_lens_recommendations(
         "skipped_library_or_sunk": skipped_library,
         "skipped_previously_actioned": skipped_actioned,
         "skipped_duplicate_paper": skipped_duplicate_paper,
+        "skipped_duplicate_at_save": skipped_duplicate_at_save,
         "skipped_low_score": skipped_low_score,
         "skipped_component": skipped_component,
         "min_score": min_score,
@@ -1730,15 +1741,45 @@ def _refresh_lens_recommendations(
     }
 
 
+def _resolve_candidate_papers(
+    db: sqlite3.Connection,
+    ranked: list[dict],
+) -> list[tuple[int, dict, str | None]]:
+    """Which ranked candidates are already papers here, by their group root. Read-only.
+
+    Asks the save path's own question (``library.find_existing_paper_ids``), so
+    a candidate called new here cannot be saved onto a paper already chosen.
+    Returns ``(rank, candidate, root paper id or None)`` in rank order, and sets
+    ``candidate["paper_id"]`` for the ones found.
+    """
+    staged: list[tuple[int, dict, str | None]] = []
+    found = library_app.find_existing_paper_ids(db, ranked)
+    for idx, (candidate, paper_id) in enumerate(zip(ranked, found), start=1):
+        if paper_id:
+            paper_id = resolve_paper_root_id(db, paper_id, strict=False)
+            candidate["paper_id"] = paper_id
+        staged.append((idx, candidate, paper_id))
+    return staged
+
+
 def _materialize_slate(
     db: sqlite3.Connection,
     slate: list[dict],
-) -> tuple[list[dict], list[str]]:
-    """Persist selected candidates inside the caller's writer-gated section."""
+) -> tuple[list[dict], list[str], int]:
+    """Persist selected candidates inside the caller's writer-gated section.
+
+    Returns the kept candidates, their paper ids, and how many NEW candidates
+    turned out, while being saved, to be a paper already kept (a twin the save
+    attached to a group whose root is in the slate): those are skipped and
+    counted. A duplicate that arrived with its id is a selection bug and fails.
+    """
     materialized_slate: list[dict] = []
     staged_paper_ids: list[str] = []
+    staged_from: dict[str, str] = {}
+    skipped_at_save = 0
     for candidate in slate:
-        paper_id = str(candidate.get("paper_id") or "").strip()
+        incoming_id = str(candidate.get("paper_id") or "").strip()
+        paper_id = incoming_id
         if not paper_id:
             paper_id = library_app.upsert_paper(
                 db,
@@ -1766,16 +1807,29 @@ def _materialize_slate(
                 added_from="discovery",
             )
         paper_id = resolve_paper_root_id(db, paper_id, strict=False)
+        # Name both sides, so an occurrence carries its own diagnosis: was the
+        # second a new candidate the upsert matched to a staged paper (no
+        # incoming id), or a group member whose root was already staged?
+        described = (
+            f"key={_candidate_key(candidate)!r} incoming_id={incoming_id or None!r} root={paper_id!r}"
+        )
+        if paper_id in staged_paper_ids and not incoming_id:
+            skipped_at_save += 1
+            logger.info("lens slate: skipped a new candidate saved onto a kept paper (%s; kept: %s)",
+                        described, staged_from[paper_id])
+            continue
         if paper_id in staged_paper_ids:
             raise RuntimeError(
                 "Two ranked candidate keys resolved to one canonical paper; "
-                "retrieval identity merge must deduplicate before slate selection"
+                "retrieval identity merge must deduplicate before slate selection "
+                f"(first: {staged_from[paper_id]}; second: {described})"
             )
+        staged_from[paper_id] = described
         candidate["paper_id"] = paper_id
         upsert_specter2_embedding(db, paper_id, candidate)
         staged_paper_ids.append(paper_id)
         materialized_slate.append(candidate)
-    return materialized_slate, staged_paper_ids
+    return materialized_slate, staged_paper_ids, skipped_at_save
 
 
 def _persist_refresh(

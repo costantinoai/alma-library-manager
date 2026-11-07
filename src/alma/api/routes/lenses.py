@@ -9,7 +9,7 @@ import uuid
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from alma.api.deps import get_current_user, get_db
-from alma.api.helpers import raise_internal
+from alma.api.helpers import ActivityJobContext, raise_internal
 from alma.api.models import (
     LensBranchPreviewResponse,
     LensCreate,
@@ -360,30 +360,11 @@ def refresh_lens(
         # pattern" point 4).
         runner_conn = open_db_connection()
         try:
-            class _LogCtx:
-                """Minimal `ctx` shim that forwards `log_step` to operation_status.
-
-                Exposes `job_id` so the application layer can spawn
-                Activity sub-jobs under this parent (e.g. per-lane
-                retrieval subtasks in `refresh_lens_recommendations`).
-                Matches the ActivityJobContext public surface in
-                ``api/helpers.py``.
-                """
-
-                def __init__(self, parent_job_id: str):
-                    self.job_id = parent_job_id
-
-                def log_step(self, step: str, message: str, **kwargs):  # noqa: ARG002
-                    processed = kwargs.get("processed")
-                    total = kwargs.get("total")
-                    fields: dict = {"message": message}
-                    if processed is not None:
-                        fields["processed"] = int(processed)
-                    if total is not None:
-                        fields["total"] = int(total)
-                    set_job_status(self.job_id, status="running", **fields)
-
-            ctx = _LogCtx(job_id)
+            # The shared scheduler-backed context: `job_id` lets the lanes nest
+            # under this job, and every step keeps its `data` in Activity (a
+            # local shim here dropped it: lane channels, graph cache, external
+            # lanes and the lexical source never reached the log; ledger 113).
+            ctx = ActivityJobContext(job_id)
             ctx.log_step(
                 "load_lens",
                 f"Lens refresh ({lens_label}): loading lens and seed papers",

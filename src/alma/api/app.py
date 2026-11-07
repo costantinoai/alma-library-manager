@@ -122,6 +122,10 @@ async def lifespan(app: FastAPI):
     # subsystem can read activation/configuration.
     migrate_settings_schema()
     validate_settings_schema()
+    # A malformed egress proxy must stop startup, not route around the proxy.
+    from alma.core.http_sources import trusted_egress_proxy
+
+    trusted_egress_proxy()
 
     # Initialise database schema ONCE (all DDL, seeds).
     # This keeps per-request get_db() lightweight and avoids lock contention.
@@ -164,6 +168,15 @@ async def lifespan(app: FastAPI):
         request_refresh(delay_seconds=0)
     except Exception as e:
         logger.warning(f"Failed to queue the Health snapshot refresh: {e}")
+
+    # One-time fill of the full-text index for papers that predate it (a
+    # background operation in Activity; the triggers keep it current after).
+    try:
+        from alma.core.text_index import schedule_build_if_needed
+
+        schedule_build_if_needed()
+    except Exception as e:
+        logger.warning(f"Failed to queue the text index build: {e}")
 
     yield
 

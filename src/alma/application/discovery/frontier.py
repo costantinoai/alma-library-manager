@@ -6,10 +6,11 @@ the background builder; Discovery refreshes read these tables locally.
 
 from __future__ import annotations
 
+import heapq
 import json
 import logging
 import sqlite3
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import as_completed
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -18,7 +19,7 @@ from typing import Any
 from alma.core.concurrency import bounded_thread_pool
 from alma.core.http_sources import source_diagnostics_scope
 from alma.core.rotation import RotationWindow, load_cursor, save_cursors, take_window
-from alma.core.sql_helpers import standalone_paper_sql, taste_paper_sql
+from alma.core.sql_helpers import standalone_paper_sql, taste_paper_sql, taste_papers_cte
 from alma.core.time import utcnow
 from alma.core.utils import candidate_dedup_key
 from alma.core.vector_blob import decode_vector, encode_vector
@@ -75,6 +76,8 @@ class FrontierSearchRow:
 
 def build_frontier_search_index(
     candidates: Iterable[dict[str, Any]],
+    *,
+    keep: tuple[str, ...] | None = None,
 ) -> list[FrontierSearchRow]:
     """Prepare frontier text once before a refresh's many branch queries.
 
@@ -82,6 +85,9 @@ def build_frontier_search_index(
     Normalising title/authors/abstract inside every query made this O(queries ×
     frontier text); the index keeps comparisons identical while making text
     normalisation O(frontier text).
+
+    ``keep`` names the only fields a row keeps of its candidate (a lean index,
+    see `build_lean_frontier_index`); ``None`` keeps the candidate itself.
     """
     from alma.core.scoring_math import prepare_query_match_candidate
 
@@ -92,7 +98,11 @@ def build_frontier_search_index(
         )
         indexed.append(
             FrontierSearchRow(
-                candidate=candidate,
+                candidate=(
+                    candidate
+                    if keep is None
+                    else {name: candidate[name] for name in keep if name in candidate}
+                ),
                 title_norm=title,
                 strong_tokens=strong,
                 abstract_norm=abstract,
@@ -179,13 +189,12 @@ def coupling_candidates(
 
     rows = db.execute(
         f"""
+        WITH {taste_papers_cte()}
         SELECT CAST(pr.referenced_work_id AS TEXT) AS rid,
                COUNT(DISTINCT pr.paper_id) AS overlap
-        FROM publication_references pr
-        JOIN papers p ON p.id = pr.paper_id
-        WHERE {taste_paper_sql('p')}
-          AND {standalone_paper_sql('p')}
-          AND NOT EXISTS (
+        FROM taste_papers tp
+        CROSS JOIN publication_references pr ON pr.paper_id = tp.id
+        WHERE NOT EXISTS (
               SELECT 1 FROM papers q
               WHERE q.openalex_id = 'W' || pr.referenced_work_id
           )
@@ -274,12 +283,11 @@ def build_frontier(
         placeholders = ",".join("?" for _ in bare_ids)
         edge_rows = db.execute(
             f"""
+            WITH {taste_papers_cte()}
             SELECT pr.paper_id, CAST(pr.referenced_work_id AS TEXT) AS rid
-            FROM publication_references pr
-            JOIN papers p ON p.id = pr.paper_id
-            WHERE {taste_paper_sql('p')}
-              AND {standalone_paper_sql('p')}
-              AND CAST(pr.referenced_work_id AS TEXT) IN ({placeholders})
+            FROM taste_papers tp
+            CROSS JOIN publication_references pr ON pr.paper_id = tp.id
+            WHERE CAST(pr.referenced_work_id AS TEXT) IN ({placeholders})
             """,
             bare_ids,
         ).fetchall()
@@ -824,14 +832,18 @@ def load_frontier_vectors(
     return out
 
 
-def load_frontier_candidates(
+def iter_frontier_candidates(
     db: sqlite3.Connection,
     frontier_keys: Iterable[str],
-) -> dict[str, dict[str, Any]]:
-    """Load rich candidate rows by canonical key in bounded SQL chunks."""
+) -> Iterator[dict[str, Any]]:
+    """Rich live candidate rows by canonical key, one at a time, in bounded SQL chunks.
+
+    A generator so a reader that only scores leads (the lexical lane) never
+    holds the decoded frontier: one lead's metadata is ~6 KB of JSON and
+    ~30 KB once decoded, ~280 MB for 9k live leads (task 111).
+    """
 
     keys = list(dict.fromkeys(str(key) for key in frontier_keys if str(key)))
-    out: dict[str, dict[str, Any]] = {}
     for offset in range(0, len(keys), 400):
         chunk = keys[offset : offset + 400]
         placeholders = ",".join("?" for _ in chunk)
@@ -879,14 +891,25 @@ def load_frontier_candidates(
                     ),
                 }
             )
-            out[str(row["frontier_key"])] = candidate
-    return out
+            yield candidate
 
 
-def load_live_frontier(db: sqlite3.Connection) -> list[dict[str, Any]]:
-    """Load every non-expired lead through the canonical frontier reader."""
+def load_frontier_candidates(
+    db: sqlite3.Connection,
+    frontier_keys: Iterable[str],
+) -> dict[str, dict[str, Any]]:
+    """Load rich candidate rows by canonical key in bounded SQL chunks."""
 
-    keys = [
+    return {
+        str(candidate["frontier_key"]): candidate
+        for candidate in iter_frontier_candidates(db, frontier_keys)
+    }
+
+
+def live_frontier_keys(db: sqlite3.Connection) -> list[str]:
+    """Every non-expired lead's key, in the frontier's own order."""
+
+    return [
         str(row["frontier_key"])
         for row in db.execute(
             """
@@ -899,7 +922,47 @@ def load_live_frontier(db: sqlite3.Connection) -> list[dict[str, Any]]:
             (utcnow().isoformat(),),
         ).fetchall()
     ]
-    return list(load_frontier_candidates(db, keys).values())
+
+
+# What a lean index row keeps of its lead: the key to read it back, and what
+# the external lane reads before that (rank-key year, author and venue match).
+LEAN_LEAD_FIELDS = ("frontier_key", "authors", "journal", "year")
+
+
+def build_lean_frontier_index(db: sqlite3.Connection) -> list[FrontierSearchRow]:
+    """Every live lead's prepared text and `LEAN_LEAD_FIELDS`, never the decoded lead.
+
+    Leads are decoded one at a time; `read_back_frontier_hits` turns the few
+    that a search returns into full leads again. Holding every decoded lead
+    plus its index cost the external lane +366 MB on a 9k-lead frontier
+    (task 111).
+    """
+
+    return build_frontier_search_index(
+        iter_frontier_candidates(db, live_frontier_keys(db)),
+        keep=LEAN_LEAD_FIELDS,
+    )
+
+
+def read_back_frontier_hits(
+    db: sqlite3.Connection, hit_lists: list[list[dict[str, Any]]]
+) -> list[list[dict[str, Any]]]:
+    """Each lean hit as its full lead, with what the search set on top of it.
+
+    One read for every hit in every list. A lead that left the frontier since
+    the index was built (expired, made terminal) drops out of its list.
+    """
+
+    keys = sorted({str(hit["frontier_key"]) for hits in hit_lists for hit in hits})
+    full = load_frontier_candidates(db, keys)
+    return [
+        [
+            {**full[key], **hit}
+            for hit in hits
+            if (key := str(hit["frontier_key"])) in full
+        ]
+        for hits in hit_lists
+    ]
 
 
 def frontier_rank_key(score: float, candidate: dict[str, Any]) -> tuple[float, int]:
@@ -927,7 +990,7 @@ def search_frontier(
     )
 
     normalized, tokens = query_tokens(query)
-    ranked: list[dict[str, Any]] = []
+    matches: list[tuple[float, FrontierSearchRow]] = []
     for item in candidates:
         if isinstance(item, FrontierSearchRow):
             row = item
@@ -944,17 +1007,25 @@ def search_frontier(
         )
         if score <= 0.0:
             continue
-        ranked.append(
-            {
-                **row.candidate,
-                "score": score,
-                "source_type": "frontier_search",
-                "source_api": "local",
-                "source_key": query,
-            }
-        )
-    ranked.sort(key=lambda candidate: frontier_rank_key(candidate["score"], candidate))
-    return ranked[: max(1, int(limit))]
+        matches.append((score, row))
+    # `heapq.nsmallest` equals `sorted(...)[:limit]` (ties keep frontier order).
+    # Only the winners are copied: a copy of every match, for each of a
+    # refresh's 20-30 queries, was most of this lane's memory (task 111).
+    top = heapq.nsmallest(
+        max(1, int(limit)),
+        matches,
+        key=lambda match: frontier_rank_key(match[0], match[1].candidate),
+    )
+    return [
+        {
+            **row.candidate,
+            "score": score,
+            "source_type": "frontier_search",
+            "source_api": "local",
+            "source_key": query,
+        }
+        for score, row in top
+    ]
 
 
 def _s2_seed_pools(db: sqlite3.Connection) -> tuple[list[str], list[str]]:
