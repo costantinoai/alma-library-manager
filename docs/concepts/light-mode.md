@@ -70,11 +70,14 @@ lane 42.7 s → 10.9–12.1 s) and its memory peak from 1,220 MiB to 775–915 M
 On the Pi itself the keyword lane still took 97 s, past its 60 s limit, so the
 deck was built from the other two lanes. A refresh never empties your
 suggestions: when every lane fails it stops and keeps the previous deck.
-From v0.25.2 the keyword lane takes its candidates from a full-text index of
-titles, authors and abstracts, built once in the background after the upgrade:
-3.4 s instead of 11–12 s for the same 69,000 papers on the laptop, the same
-scores, and ties among equally scored papers broken by relevance instead of
-age. <!-- 113: Pi run 3 numbers -->
+From v0.25.2 the keyword lane looks each topic word up in an index of titles
+and authors, built once in the background after the upgrade, and scores only
+the papers it finds. Its answer is the same as reading every paper: a paper
+with no topic word in its title or authors cannot outscore the ones the index
+finds, and when a topic has too few of those the lane reads every paper, as
+before, and says so in Activity. For the same 69,000 papers on the laptop the
+lane took 0.4–0.5 s instead of 6.7–6.8 s, with the same 50 candidates for each
+of three lenses. <!-- 113: Pi run 3 numbers -->
 
 Ranking quality, from the outcome evaluation (your past verdicts replayed on a
 temporal holdout; AUC, where 0.5 is a coin flip; 95% interval in brackets):

@@ -169,14 +169,14 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"Failed to queue the Health snapshot refresh: {e}")
 
-    # One-time fill of the full-text index for papers that predate it (a
+    # One-time fill of the title index for papers that predate it (a
     # background operation in Activity; the triggers keep it current after).
     try:
         from alma.core.text_index import schedule_build_if_needed
 
         schedule_build_if_needed()
     except Exception as e:
-        logger.warning(f"Failed to queue the text index build: {e}")
+        logger.warning(f"Failed to queue the title index build: {e}")
 
     yield
 

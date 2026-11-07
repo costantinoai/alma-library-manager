@@ -1209,7 +1209,7 @@ def init_db_schema() -> None:
                 """
             )
 
-            # Full-text index of title, authors and abstract for Discovery's
+            # Substring (trigram) index of titles and authors for Discovery's
             # lexical lane, kept by triggers on every papers write
             # (`core/text_index.py`; existing papers are indexed once by a
             # background operation queued at start).

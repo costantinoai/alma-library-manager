@@ -13,7 +13,6 @@ from threading import Event, Lock
 from time import perf_counter
 from typing import Any
 
-from alma.core import text_index
 from alma.core.components import classify_component
 from alma.core.concurrency import bounded_thread_pool
 from alma.core.db_retry import commit_with_retry
@@ -531,8 +530,8 @@ def _refresh_lens_recommendations(
         from alma.api.scheduler import add_job_log as _add_job_log
         from alma.api.scheduler import set_job_status as _set_job_status
 
-        # `result` may be a list (lexical / vector) or a (list, summary)
-        # tuple (graph / external). Count the candidates in either case.
+        # `result` may be a list (vector) or a (list, summary) tuple
+        # (lexical / graph / external). Count the candidates in either case.
         if isinstance(result, tuple) and result and isinstance(result[0], list):
             count = len(result[0])
         elif isinstance(result, list):
@@ -672,7 +671,7 @@ def _refresh_lens_recommendations(
         for name, _label, _fn in lane_specs:
             lane_computed[name].wait(timeout=max(0.0, deadline - perf_counter()))
         for name, _label, _fn in lane_specs:
-            empty_result = ([], {}) if name in ("graph", "external") else []
+            empty_result = ([], {}) if name in ("lexical", "graph", "external") else []
             if name in lane_errors:
                 exc = lane_errors[name]
                 _fail_lane_subtask(name, f"{type(exc).__name__}: {exc}")
@@ -708,7 +707,8 @@ def _refresh_lens_recommendations(
             f"Lens '{lens_name}': every retrieval lane failed, so the previous deck is kept ({reasons})"
         )
 
-    lexical = lane_results.get("lexical") or []
+    _lexical_pair = lane_results.get("lexical") or ([], {})
+    lexical, lexical_summary = _lexical_pair if isinstance(_lexical_pair, tuple) else (_lexical_pair, {})
     vector = lane_results.get("vector") or []
     _graph_pair = lane_results.get("graph") or ([], {})
     graph, graph_summary = _graph_pair if isinstance(_graph_pair, tuple) else (_graph_pair, {})
@@ -727,9 +727,9 @@ def _refresh_lens_recommendations(
             },
             "graph_cache": graph_summary,
             "external_lanes": external_summary.get("external_lanes") or {},
-            # Which papers the lexical lane scored: the full-text index's
-            # candidates, or every paper while the one-time index build runs.
-            "lexical_source": "text index" if text_index.is_ready(db) else "scan",
+            # Which papers the lexical lane scored: the title index's matches,
+            # or every paper ("scan: <why>"); both give the same answer.
+            "lexical_source": lexical_summary.get("source"),
         },
     )
     if not int(external_summary.get("frontier_size") or 0):
