@@ -61,6 +61,7 @@ from alma.application.materialized_views import MaterializedViewReadError
 from alma.config import get_db_path
 from alma.core import addons
 from alma.core.logging import setup_logging
+from alma.core.fetch_outcome import SourceRequestError
 from alma.core.network_policy import ExternalAccessError
 from alma.core.sql_helpers import standalone_paper_sql
 from alma.version import get_app_version
@@ -469,6 +470,30 @@ async def external_access_exception_handler(request: Request, exc: ExternalAcces
         content={
             "error": type(exc).__name__,
             "message": str(exc),
+            "detail": str(exc),
+        },
+    )
+
+
+@app.exception_handler(SourceRequestError)
+async def source_request_exception_handler(request: Request, exc: SourceRequestError):
+    """A provider request failed (outage, rate limit, malformed answer): 502.
+
+    One handler instead of a try/except per route (ledger 106 step 6a). The
+    lookups raise instead of answering "not found", so a route asking OpenAlex,
+    ORCID, Semantic Scholar or Crossref in the request says the provider failed
+    and names it. 502, not 503: the frontend retries every 503 at once (that is
+    the SQLite lock contract), and hammering a provider that just said "slow
+    down" makes it worse. Nothing was written, so the user can simply try again.
+    """
+    logger.warning(f"Provider request failed on {request.method} {request.url.path}: {exc}")
+    headers = {"Retry-After": "600"} if exc.rate_limited else None
+    return JSONResponse(
+        status_code=status.HTTP_502_BAD_GATEWAY,
+        headers=headers,
+        content={
+            "error": "SourceUnavailable",
+            "message": f"{exc.source} is unavailable right now. Nothing was changed, try again later.",
             "detail": str(exc),
         },
     )

@@ -6,6 +6,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
+from alma.core.fetch_outcome import SourceRequestError, request_json
 from alma.core.http_sources import get_source_http_client
 from alma.core.utils import normalize_orcid
 
@@ -150,26 +151,26 @@ def parse_orcid_record(orcid: str, payload: dict[str, Any]) -> ORCIDRecord:
 
 
 def fetch_record_by_orcid(orcid: str) -> ORCIDRecord | None:
-    """Fetch and parse one public ORCID record."""
+    """Fetch and parse one public ORCID record.
+
+    None when the ORCID is malformed or ORCID has no such record (404). A
+    failed request (transport error, any other status, a body that is not a
+    JSON object) raises `SourceRequestError` (ledger 106 step 6a): author
+    hydration used to stamp an outage `orcid_record_not_found`.
+    """
     normalized = normalize_orcid(orcid or "")
     if not normalized:
         return None
-    try:
-        resp = get_source_http_client("orcid").get(f"/{normalized}/record", timeout=25)
-    except Exception as exc:
-        logger.warning("ORCID record fetch failed for %s: %s", normalized, exc)
-        return None
-    if resp.status_code == 404:
-        return None
-    if resp.status_code != 200:
-        logger.warning("ORCID record fetch returned HTTP %d for %s", resp.status_code, normalized)
-        return None
-    try:
-        payload = resp.json() or {}
-    except Exception as exc:
-        logger.warning("ORCID record JSON decode failed for %s: %s", normalized, exc)
+    payload = request_json(
+        get_source_http_client("orcid"),
+        f"/{normalized}/record",
+        source="orcid",
+        what=f"ORCID record {normalized}",
+        timeout=25,
+    )
+    if payload is None:
         return None
     if not isinstance(payload, dict):
-        return None
+        raise SourceRequestError(f"ORCID record {normalized}: answer is not an object", source="orcid")
     return parse_orcid_record(normalized, payload)
 

@@ -17,6 +17,7 @@ from difflib import SequenceMatcher
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from alma.core.fetch_outcome import SourceRequestError, request_json
 from alma.core.http_sources import get_source_http_client
 from alma.core.utils import (  # noqa: F401  (normalize_orcid re-exported for back-compat)
     normalize_orcid,
@@ -192,27 +193,23 @@ def resolve_scholar_candidates_from_semantic_scholar(
         "fields": project_fields("author.search"),
     }
 
-    try:
-        response = get_source_http_client("semantic_scholar").get(
-            "/author/search",
-            params=params,
-            timeout=timeout_seconds,
+    # A failed search raises `SourceRequestError` (ledger 106 step 6a): the
+    # resolver records it, so an outage never reads as "S2 has nobody".
+    payload = request_json(
+        get_source_http_client("semantic_scholar"),
+        "/author/search",
+        source="semantic_scholar",
+        what=f"Semantic Scholar author search for {name[:60]!r}",
+        params=params,
+        timeout=timeout_seconds,
+        miss_statuses=(),
+        on_error_response=lambda resp: log_contract_error("/author/search", resp, context=f"query={name[:60]!r}"),
+    )
+    rows = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        raise SourceRequestError(
+            f"Semantic Scholar author search for {name[:60]!r}: no data list", source="semantic_scholar"
         )
-    except Exception as exc:
-        logger.warning("Semantic Scholar author search failed for '%s': %s", name, exc)
-        return []
-    if response.status_code != 200:
-        # A 4xx is logged as a contract error (ERROR when S2 names a field);
-        # congestion and outages are logged here. Either way: no candidates now.
-        log_contract_error("/author/search", response, context=f"query={name[:60]!r}")
-        if response.status_code == 429 or response.status_code >= 500:
-            logger.warning(
-                "Semantic Scholar author search HTTP %s for '%s'; no candidates this time",
-                response.status_code,
-                name,
-            )
-        return []
-    rows = (response.json() or {}).get("data") or []
 
     preliminary: list[dict[str, object]] = []
     for row in rows:
@@ -327,16 +324,17 @@ def resolve_scholar_candidates_from_orcid(
     headers = {"Accept": "application/json"}
     payloads: list[dict[str, Any]] = []
 
-    try:
-        r = get_source_http_client("orcid").get(
-            f"/{normalized}/person",
-            headers=headers,
-            timeout=timeout_seconds,
-        )
-        if r.status_code == 200:
-            payloads.append(r.json() or {})
-    except Exception as exc:
-        logger.debug("ORCID person lookup failed for %s: %s", normalized, exc)
+    # 404 = no public record; any other failure raises `SourceRequestError`.
+    person = request_json(
+        get_source_http_client("orcid"),
+        f"/{normalized}/person",
+        source="orcid",
+        what=f"ORCID person {normalized}",
+        timeout=timeout_seconds,
+        headers=headers,
+    )
+    if isinstance(person, dict):
+        payloads.append(person)
 
     candidates: list[dict[str, object]] = []
     seen: set[str] = set()

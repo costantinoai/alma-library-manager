@@ -7,7 +7,13 @@ OpenAlex client can return the same outcome without importing the S2 module.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
+from typing import Any
+
+import requests
+
+from alma.core.network_policy import ExternalAccessError
 
 
 @dataclass(frozen=True)
@@ -48,3 +54,53 @@ class SourceRequestError(RuntimeError):
     def rate_limited(self) -> bool:
         """The provider said "slow down" (HTTP 429)."""
         return self.status_code == 429
+
+
+def request_json(
+    client: Any,
+    path: str,
+    *,
+    source: str,
+    what: str,
+    params: dict[str, Any] | None = None,
+    timeout: float = 20,
+    miss_statuses: Collection[int] = (404,),
+    on_error_response: Callable[[Any], None] | None = None,
+    **kwargs: Any,
+) -> Any | None:
+    """One provider GET whose failure is "not now", never "no match".
+
+    THE single-request primitive for lookups that may stamp a miss (ledger 106
+    step 6a). Returns the parsed JSON body, or None when the provider answered
+    with a documented miss status (404 by default). A transport error, a
+    timeout, any other status (the client's retry ladder may end in an
+    ``HTTPError`` that carries the last response, so a 429 still reads as
+    rate-limited) or a body that is not JSON raises `SourceRequestError`.
+    Transport failures are `requests` exceptions and deadline timeouts; any
+    other exception is ALMa's own fault and propagates unchanged.
+    Network-off and quota refusals (`ExternalAccessError`) propagate unchanged:
+    they stop the operation. ``what`` names the request in the message;
+    ``on_error_response`` sees a failed response before the raise (S2 logs a
+    broken field contract there).
+    """
+    try:
+        resp = client.get(path, params=params, timeout=timeout, **kwargs)
+    except ExternalAccessError:
+        raise
+    except (requests.exceptions.RequestException, TimeoutError) as exc:
+        # Only a failed REQUEST is "not now". A local failure (a read-only
+        # config folder, a bug) is not the provider's: it propagates, loud.
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        if status in miss_statuses:
+            return None
+        raise SourceRequestError(f"{what} failed: {exc}", source=source, status_code=status) from exc
+    if resp.status_code in miss_statuses:
+        return None
+    if resp.status_code != 200:
+        if on_error_response is not None:
+            on_error_response(resp)
+        raise SourceRequestError(f"{what} HTTP {resp.status_code}", source=source, status_code=resp.status_code)
+    try:
+        return resp.json()
+    except ValueError as exc:
+        raise SourceRequestError(f"{what} sent malformed JSON", source=source) from exc

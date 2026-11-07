@@ -45,6 +45,7 @@ from alma.core.backend import fetch_publications_by_id
 from alma.core.concurrency import bounded_thread_pool
 from alma.core.db_retry import commit_with_retry
 from alma.core.db_write import run_write_unit, write_section
+from alma.core.fetch_outcome import SourceRequestError
 from alma.core.identifier_resolution import (
     resolve_scholar_candidates_from_sources,
     scholar_url_for_id,
@@ -471,11 +472,12 @@ def _resolve_and_persist_author_identity(
         use_orcid=_id_settings["orcid_enabled"],
         use_preprints=semantic_scholar_enabled,
     )
-    # The resolver swallows transport failures, so an outage looks like a search
-    # that found nothing and would brand the author unidentifiable. Ask once
-    # before believing it: the job fails loudly and the row keeps its state.
-    if hierarchical.status == "no_match" and not openalex_reachable():
-        raise RuntimeError("OpenAlex is unreachable or rate limiting. Nothing was changed, try again later.")
+    # Nothing found while a source could not be asked (outage, 429): the
+    # resolver says `error`, never `no_match` (ledger 106 step 6a). The job fails
+    # loudly and the row keeps its state; a later refresh asks again.
+    if hierarchical.status == "error":
+        failed = ", ".join(sorted({str(e.source) for e in hierarchical.source_errors})) or "a source"
+        raise RuntimeError(f"Could not ask {failed}. Nothing was changed, try again later.")
 
     # Identity resolution (network) is done above — gate the two writes
     # (evidence row + reason) as one IMMEDIATE unit. persist_identity_result
@@ -2427,8 +2429,17 @@ def list_authors_needs_attention(
 
 
 def _openalex_id_for_orcid(orcid: str) -> str | None:
-    """The OpenAlex author behind an ORCID, or None if none was found."""
-    return str((find_author_by_orcid(orcid) or {}).get("id") or "") or None
+    """The OpenAlex author behind an ORCID, or None when there is no answer now.
+
+    Best effort inside the save: when OpenAlex fails (outage, 429) the save goes
+    on and `_lookup_missing_openalex` runs the background lookup, as it does when
+    OpenAlex has no author for the ORCID.
+    """
+    try:
+        return str((find_author_by_orcid(orcid) or {}).get("id") or "") or None
+    except SourceRequestError as exc:
+        logger.warning("ORCID %s: OpenAlex lookup failed, left to the background lookup: %s", orcid, exc)
+        return None
 
 
 def _validated_manual_identifiers(
@@ -3307,6 +3318,8 @@ def _resolve_identifiers_bulk_optimized(
                         summary["needs_manual_review"] += 1
                     elif resolution.status == "no_match":
                         summary["no_match"] += 1
+                    elif resolution.status == "error":
+                        summary["error"] += 1  # a source could not be asked: retried later
                     else:
                         summary["resolved_auto"] += 1 if resolution.updates else 0
         except Exception as exc:

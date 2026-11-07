@@ -29,14 +29,16 @@ def raise_internal(message: str, exc: Exception) -> None:
     app's own handlers (`api/app.py`): a transient SQLite lock (→ 503 +
     Retry-After, SQLite write discipline rule 4) and an `ExternalAccessError`
     — the network switch is off or a provider quota is spent, so nothing was
-    sent (→ 409 with the actionable message). Every route's catch-all ends
+    sent (→ 409 with the actionable message) — and a `SourceRequestError`, a
+    provider that failed to answer (→ 502 naming the provider). Every route's catch-all ends
     here, so converting them to a bare 500 made a retryable lock and a
     user-fixable setting look like crashes on all ~100 routes at once.
     """
     from alma.core.db_retry import is_transient_lock_error
+    from alma.core.fetch_outcome import SourceRequestError
     from alma.core.network_policy import ExternalAccessError
 
-    if isinstance(exc, ExternalAccessError) or (
+    if isinstance(exc, (ExternalAccessError, SourceRequestError)) or (
         isinstance(exc, sqlite3.OperationalError) and is_transient_lock_error(exc)
     ):
         raise exc

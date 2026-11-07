@@ -24,6 +24,7 @@ from alma.application.author_affiliation import (
 )
 from alma.application.author_profile import apply_author_profile_update
 from alma.core.db_write import write_section
+from alma.core.fetch_outcome import SourceRequestError, request_json
 from alma.core.time import utcnow
 from alma.core.utils import (
     normalize_id_list,
@@ -46,6 +47,7 @@ from alma.services.retry_policy import (
     TRANSIENT_RETRY_AFTER,
     UNCHANGED_RECHECK_AFTER,
     WORKS_RECHECK_AFTER,
+    source_error_retry,
 )
 
 logger = logging.getLogger(__name__)
@@ -850,34 +852,36 @@ def _hydrate_orcid(conn: sqlite3.Connection, row: sqlite3.Row, purposes: tuple[s
     return {"source": ORCID_SOURCE, "status": "ok", "filled": filled_by_purpose}
 
 
-def _fetch_crossref_affiliations(orcid: str) -> list[str] | None:
+def _fetch_crossref_affiliations(orcid: str) -> list[str]:
+    """Affiliation names on the author's recent Crossref works.
+
+    A failed request raises `SourceRequestError`; the dispatcher keeps the
+    author retryable with the shared clock (ledger 106 step 6a).
+    """
     from alma.core.http_sources import get_source_http_client
 
     normalized = normalize_orcid(orcid or "")
     if not normalized:
         return []
-    try:
-        resp = get_source_http_client(CROSSREF_SOURCE).get(
-            "/works",
-            params={
-                "filter": f"orcid:{normalized}",
-                "rows": 20,
-                "select": "DOI,title,author,issued",
-                "sort": "published",
-                "order": "desc",
-            },
-            timeout=25,
-        )
-    except Exception as exc:
-        logger.debug("Crossref author-affiliation fetch failed for %s: %s", normalized, exc)
-        return None
-    if resp.status_code != 200:
-        logger.debug("Crossref author-affiliation fetch returned HTTP %d", resp.status_code)
-        return None
-    try:
-        items = (((resp.json() or {}).get("message") or {}).get("items")) or []
-    except Exception:
-        return None
+    payload = request_json(
+        get_source_http_client(CROSSREF_SOURCE),
+        "/works",
+        source=CROSSREF_SOURCE,
+        what=f"Crossref works for ORCID {normalized}",
+        params={
+            "filter": f"orcid:{normalized}",
+            "rows": 20,
+            "select": "DOI,title,author,issued",
+            "sort": "published",
+            "order": "desc",
+        },
+        timeout=25,
+        miss_statuses=(),
+    )
+    message = payload.get("message") if isinstance(payload, dict) else None
+    items = message.get("items") if isinstance(message, dict) else None
+    if not isinstance(items, list):
+        raise SourceRequestError(f"Crossref works for ORCID {normalized}: no items list", source=CROSSREF_SOURCE)
     out: list[str] = []
     for item in items:
         for author in (item or {}).get("author") or []:
@@ -916,23 +920,8 @@ def _hydrate_crossref(conn: sqlite3.Connection, row: sqlite3.Row, purposes: tupl
 
     names = _fetch_crossref_affiliations(orcid)
     # One gated write window opened AFTER the Crossref fetch — everything below
-    # is local-only (no further network), including the fetch-failed branch.
+    # is local-only (no further network). A failed fetch raised above.
     with write_section(conn, label="author hydrate: crossref"):
-        if names is None:
-            _upsert_enrichment_status(
-                conn,
-                author_id=author_id,
-                source=CROSSREF_SOURCE,
-                purpose=AFFILIATION_PURPOSE,
-                lookup_key=lookup_key,
-                fields_key=fields_key,
-                status=RETRYABLE_STATUS,
-                reason="crossref_fetch_failed",
-                fields_requested=["works.author.affiliation"],
-                fields_filled=[],
-            )
-            return {"source": CROSSREF_SOURCE, "status": RETRYABLE_STATUS, "filled": {}}
-
         evidence_count = 0
         _clear_affiliation_evidence(conn, author_id=author_id, source=CROSSREF_SOURCE)
         for name in names:
@@ -1016,6 +1005,11 @@ def hydrate_author_metadata(
             # and the writer lock is never held across the NEXT source's fetch.
         except Exception as exc:
             logger.warning("Author hydration failed for %s via %s: %s", author_key, source, exc)
+            # A failed provider request is "not now": the shared reason and clock
+            # (a 429 comes back sooner). Anything else keeps the default cadence.
+            reason, retry_after = (
+                source_error_retry(exc) if isinstance(exc, SourceRequestError) else (str(exc), None)
+            )
             lookup_key = _lookup_key(source, row)
             # Gated write of the retryable error statuses — the failed _hydrate_*
             # has already returned, so no network is in flight under the gate.
@@ -1029,9 +1023,10 @@ def hydrate_author_metadata(
                         lookup_key=lookup_key,
                         fields_key=_fields_key(source),
                         status=RETRYABLE_STATUS,
-                        reason=str(exc),
+                        reason=reason,
+                        retry_after=retry_after,
                     )
-            results[source] = {"source": source, "status": RETRYABLE_STATUS, "error": str(exc)}
+            results[source] = {"source": source, "status": RETRYABLE_STATUS, "error": reason}
 
     # Final display-affiliation recompute (local aggregation over the evidence
     # just written), gated. Skipped entirely when no evidence changed — there is

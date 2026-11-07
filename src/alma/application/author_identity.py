@@ -37,6 +37,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from alma.core.db_write import commit_unless_gated
+from alma.core.fetch_outcome import SourceRequestError
 from alma.core.resolution import (
     AuthorResolutionResult,
     get_author_sample_titles,
@@ -72,9 +73,12 @@ class HierarchicalIdentity:
     preprint_ids: dict[str, str] = field(default_factory=dict)  # {"arxiv": "...", "biorxiv": "..."}
     method: str = "none"
     confidence: float = 0.0
-    status: str = "no_match"  # resolved_auto / needs_manual_review / no_match
+    status: str = "no_match"  # resolved_auto / needs_manual_review / no_match / error
     accepted: bool = False
     evidence: list[IdentityEvidence] = field(default_factory=list)
+    #: Provider requests that failed during resolution (ledger 106 step 6a).
+    #: Nothing found + any failure = ``error`` (ask again), never ``no_match``.
+    source_errors: list[SourceRequestError] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -88,6 +92,7 @@ class HierarchicalIdentity:
             "confidence": round(self.confidence, 3),
             "status": self.status,
             "accepted": self.accepted,
+            "source_errors": [str(e) for e in self.source_errors],
             "evidence": [
                 {
                     "source": e.source,
@@ -117,6 +122,7 @@ def _preprint_hints_from_titles(
     author_name: str,
     sample_titles: list[str],
     *,
+    source_errors: list[SourceRequestError],
     max_papers: int = 6,
 ) -> tuple[dict[str, str], list[IdentityEvidence]]:
     """Query Semantic Scholar for sample titles, extract preprint external IDs.
@@ -152,8 +158,9 @@ def _preprint_hints_from_titles(
         # this loop never extracted a single preprint id.
         try:
             best = match_paper_by_title(title)
-        except Exception as exc:
+        except SourceRequestError as exc:
             logger.debug("S2 title match failed for %r: %s", title[:40], exc)
+            source_errors.append(exc)
             continue
         if not best:
             continue
@@ -262,38 +269,25 @@ def resolve_identity_hierarchical(
             logger.debug("sample-title enrichment failed for %s: %s", author_id, exc)
             resolved_titles = []
 
-    try:
-        core_result = resolve_author_identity(
-            db,
-            author_id=author_id,
-            author_name=author_name,
-            openalex_id=openalex_id,
-            scholar_id=scholar_id,
-            orcid=orcid,
-            sample_titles=resolved_titles,
-            use_semantic_scholar=use_semantic_scholar,
-            use_orcid=use_orcid,
-        )
-    except Exception as exc:
-        logger.warning(
-            "Core identity resolver failed for %s / %s: %s",
-            author_name or author_id or "<unknown>",
-            openalex_id,
-            exc,
-        )
-        core_result = AuthorResolutionResult(
-            author_name=author_name,
-            openalex_id=openalex_id,
-            scholar_id=scholar_id,
-            orcid=orcid,
-            status="no_match",
-            confidence=0.0,
-            reason=f"Core resolver error: {exc}",
-        )
+    # No catch-all here: a crash or a network-off refusal used to become a
+    # persisted `no_match`. It now fails the caller's job loudly and nothing is
+    # written; failed provider requests come back in `source_errors`.
+    core_result = resolve_author_identity(
+        db,
+        author_id=author_id,
+        author_name=author_name,
+        openalex_id=openalex_id,
+        scholar_id=scholar_id,
+        orcid=orcid,
+        sample_titles=resolved_titles,
+        use_semantic_scholar=use_semantic_scholar,
+        use_orcid=use_orcid,
+    )
 
     method, confidence = _tier_from_core_result(core_result)
 
     bundle = HierarchicalIdentity(
+        source_errors=list(core_result.source_errors),
         author_name=core_result.author_name,
         openalex_id=core_result.openalex_id,
         scholar_id=core_result.scholar_id,
@@ -319,6 +313,7 @@ def resolve_identity_hierarchical(
             preprint_ids, preprint_evidence = _preprint_hints_from_titles(
                 bundle.author_name,
                 resolved_titles,
+                source_errors=bundle.source_errors,
             )
             bundle.preprint_ids = preprint_ids
             bundle.evidence.extend(preprint_evidence)
@@ -335,7 +330,9 @@ def resolve_identity_hierarchical(
     # consumers that key on S2.
     if use_semantic_scholar and bundle.openalex_id and bundle.semantic_scholar_id is None:
         try:
-            bundle.semantic_scholar_id = _lookup_s2_author_id(bundle.author_name or "", resolved_titles)
+            bundle.semantic_scholar_id = _lookup_s2_author_id(
+                bundle.author_name or "", resolved_titles, source_errors=bundle.source_errors
+            )
         except Exception as exc:
             logger.debug("S2 authorId lookup failed: %s", exc)
 
@@ -344,13 +341,17 @@ def resolve_identity_hierarchical(
         bundle.status = "resolved_auto"
     elif bundle.openalex_id or bundle.scholar_id or bundle.confidence > 0:
         bundle.status = "needs_manual_review"
+    elif bundle.source_errors:
+        bundle.status = "error"  # nothing found, but a source could not be asked
     else:
         bundle.status = "no_match"
 
     return bundle
 
 
-def _lookup_s2_author_id(author_name: str, sample_titles: list[str]) -> str | None:
+def _lookup_s2_author_id(
+    author_name: str, sample_titles: list[str], *, source_errors: list[SourceRequestError]
+) -> str | None:
     """Best-effort S2 authorId lookup from a paper-title round-trip.
 
     Requires the RAW S2 row: it reads `authors[].authorId`, and ALMa's
@@ -370,7 +371,8 @@ def _lookup_s2_author_id(author_name: str, sample_titles: list[str]) -> str | No
     for title in sample_titles[:3]:
         try:
             paper = match_paper_by_title(title)
-        except Exception:
+        except SourceRequestError as exc:
+            source_errors.append(exc)
             continue
         if not paper:
             continue
