@@ -1520,11 +1520,14 @@ def log_scheduled_refusal(label: str, refusal: tuple[str, str]) -> None:
 
 def scheduled_network_job(
     label: str, *, budget_source: str | None = "openalex"
-) -> Callable[[Callable[..., None]], Callable[..., None]]:
+) -> Callable[[Callable[..., object]], Callable[..., object]]:
     """Declare a clock-started runner that talks to an external service.
 
     The decorated runner starts only when :func:`scheduled_network_refusal`
-    admits it. Otherwise it logs why and returns before opening an Activity row.
+    admits it. Otherwise it logs why and returns before opening an Activity row
+    of its own; the reason goes back as ``{"status", "message"}``, so the
+    periodic run's Activity row says why it did nothing (owner's release rule:
+    every skip has its reason in Activity).
     While it runs, the user's credit reserve is BOUND
     (`provider_quota.background_reserve`), so the run also stops at the reserve
     mid-flight rather than spending the pool to zero once admitted.
@@ -1534,9 +1537,9 @@ def scheduled_network_job(
     periodic job that is neither declared here nor classified as local.
     """
 
-    def decorate(runner: Callable[..., None]) -> Callable[..., None]:
+    def decorate(runner: Callable[..., object]) -> Callable[..., object]:
         @functools.wraps(runner)
-        def admitted(*args, **kwargs) -> None:
+        def admitted(*args, **kwargs) -> object:
             from alma.api.deps import open_db_connection
             from alma.core.provider_quota import background_reserve
             from alma.services.background_settings import get_reserved_api_calls
@@ -1552,10 +1555,10 @@ def scheduled_network_job(
                 # Unknown admission is not admission: an unattended run that
                 # cannot read its own reserve does not get to spend it.
                 logger.exception("%s not started: admission check failed", label)
-                return None
+                return {"status": "failed", "message": f"{label} not started: its admission check failed"}
             if refusal is not None:
                 log_scheduled_refusal(label, refusal)
-                return None
+                return {"status": "noop", "message": f"{label} not started: {refusal[1]}"}
             # Admission answered "may it start". The reserve stays BOUND for the
             # whole run, so every paid call it makes — including from fanned-out
             # workers — stops while the user's headroom is intact, instead of
@@ -2447,7 +2450,7 @@ def inbox_capture_sweep_periodic() -> dict | None:
     return None
 
 
-def scoring_calibration_refresh_periodic() -> None:
+def scoring_calibration_refresh_periodic() -> dict:
     """Freshness owner for ``scoring:calibration``.
 
     The derived scoring calibration (corpus percentile tables + family priors)
@@ -2473,20 +2476,24 @@ def scoring_calibration_refresh_periodic() -> None:
             ).fetchone()[0]
             if not library:
                 logger.debug("%s skipped: no library to calibrate against", job_id)
-                return
+                return {"status": "noop", "message": "Scoring calibration: no Library to calibrate against"}
             envelope = mv.get(conn, CALIBRATION_VIEW_KEY)
             if envelope.get("stale") or envelope.get("rebuilding"):
                 logger.info("Scoring calibration inputs changed; rebuild enqueued")
-                return
+                return {"status": "completed", "message": "Scoring calibration inputs changed: rebuild queued"}
             # The outcome evaluation reads the ranker THROUGH the calibration,
             # so it waits for a settled one: a run against tables about to be
             # replaced would be redone on the next tick.
             if request_outcome_eval_refresh(conn):
                 logger.info("Ranker outcome evaluation inputs changed; re-run enqueued")
+                return {"status": "completed", "message": "Ranker outcome evaluation inputs changed: re-run queued"}
+            return {"status": "noop", "message": "Scoring calibration and outcome evaluation are current"}
         finally:
             conn.close()
     except Exception as exc:  # noqa: BLE001 — advisory freshness, never kill the tick
         logger.warning("Scoring calibration freshness check failed: %s", exc)
+        # The tick survives; its Activity row says it failed and why.
+        return {"status": "failed", "message": f"Scoring calibration freshness check failed: {exc}"}
 
 
 @scheduled_network_job("feed.refresh_periodic")
