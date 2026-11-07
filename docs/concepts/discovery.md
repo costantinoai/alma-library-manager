@@ -181,7 +181,10 @@ The hybrid scorer combines (default weights configurable):
   but `year` may not be) still surface here. This is intentional —
   Discovery is a place to find recent-but-not-yet-monitored work,
   complementing what the Feed already shows.
-* **Citation quality** — log-scaled citation count.
+* **Citation quality** — citations for the paper's age: 0.5 means cited as
+  expected for its age, so a new paper starts neutral and an old one scores
+  high only for citations well above what its age predicts
+  ([scoring reference](../reference/scoring.md#citation_quality)).
 * **Feedback adjustment** — boosts or penalises candidates connected
   to papers you've liked, loved, disliked, or removed. The
   signal propagates through the paper itself, its authors and
@@ -206,7 +209,7 @@ Both are computed once per refresh as batched set intersections over the local
 `publication_references` table (no network, no per-candidate query) and squashed
 to `[0, 1]` by a saturating `n / (n + k)` curve. They enter the score as
 `max`-combined atoms of the **citation family** — two views of one citation
-neighbourhood, paid once — alongside citation count, field-weighted impact and
+neighbourhood, paid once — alongside citations for its age, field-weighted impact and
 personalised-PageRank proximity. The recommendation card shows the evidence as
 chips ("Shares N references with *<paper>*", "Cited together ×N with
 *<paper>*") with the best-matching saved paper named on hover.

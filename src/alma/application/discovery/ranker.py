@@ -53,7 +53,10 @@ from .features import build_feature_snapshot
 # v8: the Signal Lab heads left main with the feature (D25). The score is
 # families + the retraction adjustment, nothing else, so a v7 score carries two
 # adjustment rows a v8 score does not and the two must not be mixed.
-RANKER_VERSION = "discovery-v8-calibrated-prior"
+# v9: the Citation family's count atom reads citations FOR THE PAPER'S AGE
+# (`core.scoring_math.impact_for_age`, ledger 109): 0.5 = as expected for its
+# age, where v8 read log(count)/log(1000) and gave every new paper 0.
+RANKER_VERSION = "discovery-v9-citations-for-age"
 
 # Bounded post-family penalty. Retraction is a verified lifecycle fact, not
 # missingness, so it sits outside the families where no signal can hide it.
@@ -247,7 +250,10 @@ FAMILY_SPECS: tuple[FamilySpec, ...] = (
         description="Citation weight, and citation-graph proximity to your library.",
         weight_setting="weights.citation_quality",
         weight_default=DEFAULT_SIGNAL_WEIGHTS["citation_quality"],
-        prior_mean=0.199,
+        # Re-measured 2026-11-08 for v9 (citations for age) with
+        # `calibration.build_scoring_calibration` on the 1 Nov 2026 library copy:
+        # 0.257, where the same sample read 0.163 under v8's log count.
+        prior_mean=0.257,
         # Shared references and co-citation are DIFFERENT relations — measured
         # correlation 0.59, and each decides the group's value on a large share
         # of papers — so a paper with both deserves more than a paper with one.
@@ -255,7 +261,7 @@ FAMILY_SPECS: tuple[FamilySpec, ...] = (
         # so they keep competing.
         combine={"graph": "noisy_or", "ppr": "max"},
         atoms=(
-            Atom("citation_quality", "Citation count", 0.50),
+            Atom("citation_quality", "Citations for its age", 0.50),
             Atom("fwci", "Field-weighted impact", 0.10, scale=2.0, curve="log_ratio"),
             Atom("coupling_strength", "Shared references with your library", 0.20, "max", "graph"),
             Atom("cocitation_strength", "Cited alongside your library", 0.20, "max", "graph"),

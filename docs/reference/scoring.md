@@ -377,19 +377,34 @@ Range: 0…1.
 
 ### `citation_quality`
 
-Log-scaled citation count, with an "influential citation" floor:
+Citations **for the paper's age** (ranker v9), with an "influential
+citation" floor. A raw count mostly says how old a paper is, so the count
+is read against what a paper of that age typically has
+(`core.scoring_math.impact_for_age`):
 
 $$
 \text{eff} = \max(\text{cited\_by},\ 2 \times \text{influential\_citations})
 $$
 $$
-\text{citation\_quality} = \min\!\left(1,\ \frac{\log(\text{eff} + 1)}{\log(1000)}\right)
+E(t) = 2.95 \cdot \left(1 - e^{-t / 1.9}\right), \qquad
+z = \frac{\log(\text{eff} + 1) - E(t)}{1.99}
+$$
+$$
+\text{citation\_quality} = 0.5 + \left(1 - e^{-t / 2}\right)\left(\sigma(z) - 0.5\right)
 $$
 
-A paper with ~1000 effective citations gets ≈1.0; a paper with 0 gets
-0. The `2 × influential_citation_count` floor lets a highly-influential
-paper score well even with a modest raw count. The denominator is fixed
-so the function is interpretable across candidates.
+where $t$ is the years since publication (from the full date, else 1 July
+of the year) and $\sigma$ the logistic function. $E(t)$ is the expected
+log citation count at age $t$, fitted on 3,052 papers followed year by
+year through OpenAlex `counts_by_year` (about 18 citations at the plateau,
+90 % of it by age 4); 1.99 is the spread of papers around it. The last
+factor pulls a paper too young to have been cited toward 0.5.
+
+So 0.5 means "cited as expected for its age": a new paper with no
+citations reads 0.49 (it used to read 0, last of all), a 20-year-old
+paper with 5,000 citations 0.94, and one with 10 citations 0.43. A paper
+of unknown age is read against the plateau. Measured on a 17,820-paper
+library, the median paper reads 0.49 and the 90th percentile 0.73.
 
 Range: 0…1.
 

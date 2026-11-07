@@ -13,7 +13,7 @@ Nine measured signals:
   4. author_affinity   — overlap between paper authors and preferred authors
   5. journal_affinity  — overlap between paper journal and preferred journals
   6. recency_boost     — preference for recent publications
-  7. citation_quality  — log-scaled citation count
+  7. citation_quality  — citations for the paper's age (`core.scoring_math.impact_for_age`)
   8. feedback_adj      — adjustment from explicit paper preference history
   9. preference_affinity — accumulated swipe / rating feedback
 
@@ -28,7 +28,6 @@ rather than depending on class state.
 from __future__ import annotations
 
 import logging
-import math
 import re
 import sqlite3
 from typing import Any
@@ -45,7 +44,9 @@ from alma.core.scoring_math import (
     clamp as _clamp,
 )
 from alma.core.scoring_math import (
+    impact_for_age,
     log_prevalence_weights,
+    paper_age_years,
 )
 from alma.core.sql_helpers import IN_ID_LIST, POSITIVE_RATING, id_list, standalone_paper_sql
 from alma.core.time import utcnow
@@ -566,7 +567,8 @@ def measure_candidate(
     else:
         _scoring_provider = topic_provider
 
-    current_year = utcnow().year
+    now = utcnow()
+    current_year = now.year
     recency_window = int(settings.get("limits.recency_window_years", "10"))
 
     # -- 1. Source relevance --
@@ -802,18 +804,18 @@ def measure_candidate(
     # T5: influential citation count (when S2 supplies it) carries 2×
     # weight — a 500-citation textbook no longer out-ranks a 30-
     # influential-citation method paper that actually moved the field.
-    # `log(1000)` denominator keeps the old calibration anchor so
-    # pre-T5 rows without influential counts score identically.
     influential_raw = candidate.get("influential_citation_count", 0) or 0
     try:
         influential_count = int(influential_raw)
     except (TypeError, ValueError):
         influential_count = 0
     effective_citations = max(cited_by_count, 2 * influential_count)
-    citation_quality = (
-        min(1.0, math.log(effective_citations + 1) / math.log(1000))
-        if effective_citations > 0
-        else 0.0
+    # Read against the paper's age (ledger 109): 0.5 = cited as expected for
+    # its age, so a new paper is neutral, not last, and an old one scores high
+    # only for citations well above what its age predicts.
+    citation_quality = impact_for_age(
+        effective_citations,
+        paper_age_years(year_value, candidate.get("publication_date"), now),
     )
 
     # -- 8. Feedback adjustment --

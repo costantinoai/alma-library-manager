@@ -232,7 +232,98 @@ def days_since(raw, now: datetime) -> float | None:
         return None
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
+    # `core.time.utcnow()` is naive UTC (ALMa's storage contract): read a naive
+    # `now` as UTC too, rather than failing on the subtraction.
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
     return max(0.0, (now - dt.astimezone(timezone.utc)).total_seconds() / 86400.0)
+
+
+# -- Citations for a paper's age (ledger 109) ---------------------------------
+#
+# A raw citation count mostly says how OLD a paper is: a two-year-old paper has
+# had two years to be cited. Ranking on it pushed every new paper to the bottom
+# of the Citation family and lifted old papers for their age alone. These
+# helpers read a count against what a paper of that age typically has, so a new
+# paper starts neutral and an old one scores high only for citations well above
+# its age.
+#
+# Expected log1p(citations) at t years since publication:
+#     E(t) = CITATION_CURVE_E_INF * (1 - exp(-t / CITATION_CURVE_TAU_YEARS))
+# Fitted 2026-11-07 on a 17,820-paper library copy: 3,052 papers of a citable
+# type published from 2012 on, each followed year by year through OpenAlex
+# `counts_by_year` (no cohort or survivorship effect). E_inf 2.95 (about 18
+# citations), tau 1.9 years: 90 % of the plateau by age 4. The paper-level
+# spread around the curve is 1.99 log1p units. Against OpenAlex's field- and
+# year-normalised fwci the residual ranks papers alike from age 2 on (Spearman
+# 0.83-0.95); at ages 0-1 neither says much, which is why young papers are
+# shrunk to neutral.
+CITATION_CURVE_E_INF = 2.95
+CITATION_CURVE_TAU_YEARS = 1.9
+CITATION_RESIDUAL_SD = 1.99
+#: How sharply the score follows the distance from the curve (logistic slope per SD).
+IMPACT_STEEPNESS = 1.0
+#: Confidence in a paper's citation count grows as 1 - exp(-t / IMPACT_YOUNG_YEARS);
+#: below that the score is pulled toward neutral (0.5).
+IMPACT_YOUNG_YEARS = 2.0
+_DAYS_PER_YEAR = 365.25
+
+
+def paper_age_years(year: int | None, publication_date, now: datetime) -> float | None:
+    """Years since publication, from the full date when there is one, else mid-year.
+
+    ``None`` when neither gives a year. A year-only paper is taken as published
+    on 1 July, so a paper of the current year is between 0 and 0.5 years old.
+    Never negative (forthcoming papers count as just published).
+    """
+    text = str(publication_date or "").strip()
+    if len(text) >= 10 and text[:4].isdigit():
+        days = days_since(text[:10], now)
+        if days is not None:
+            return days / _DAYS_PER_YEAR
+    if year in (None, "", 0):
+        if len(text) >= 4 and text[:4].isdigit():
+            year = int(text[:4])
+        else:
+            return None
+    try:
+        published = int(year) + 0.5
+    except (TypeError, ValueError):
+        return None
+    now_years = now.year + (now.timetuple().tm_yday - 1) / _DAYS_PER_YEAR
+    return max(0.0, now_years - published)
+
+
+def expected_log_citations(age_years: float) -> float:
+    """Expected log1p(citations) of a paper ``age_years`` after publication."""
+    t = max(0.0, float(age_years))
+    return CITATION_CURVE_E_INF * (1.0 - math.exp(-t / CITATION_CURVE_TAU_YEARS))
+
+
+def impact_for_age(
+    citations: int | float | None,
+    age_years: float | None,
+    *,
+    steepness: float = IMPACT_STEEPNESS,
+    young_years: float = IMPACT_YOUNG_YEARS,
+) -> float:
+    """How far a paper's citations sit above what its age predicts, in [0, 1].
+
+    0.5 = cited as expected for its age. A paper too young to have been cited
+    stays near 0.5 whatever its count; an old paper scores high only for
+    citations well above the curve, and low for few. Unknown age: read against
+    the plateau with full confidence (a paper of unknown age is not assumed new).
+    """
+    count = max(0.0, float(citations or 0))
+    if age_years is None:
+        expected, confidence = CITATION_CURVE_E_INF, 1.0
+    else:
+        t = max(0.0, float(age_years))
+        expected = expected_log_citations(t)
+        confidence = 1.0 - math.exp(-t / max(1e-9, young_years))
+    z = (math.log1p(count) - expected) / CITATION_RESIDUAL_SD
+    score = 1.0 / (1.0 + math.exp(-steepness * z))
+    return 0.5 + confidence * (score - 0.5)
 
 
 def rank_churn(
