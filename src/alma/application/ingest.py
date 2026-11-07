@@ -447,8 +447,10 @@ class Resolution:
     """Everything the bridges learned about one intent, step by step.
 
     ``steps`` lists ``(step, outcome)`` in order, outcome one of ``found``,
-    ``not_found``, ``rejected``, ``retryable``. A branch that ends ``not_found``
-    or ``rejected`` stops (no guessing); ``retryable`` keeps the intent eligible.
+    ``not_found``, ``rejected``, ``retryable``, ``skipped``. A branch that ends
+    ``not_found`` or ``rejected`` stops (no guessing); ``retryable`` (the source
+    failed or the budget ran out) and ``skipped`` (the caller paid for no
+    OpenAlex title search, so OpenAlex never looked) keep the intent eligible.
     """
 
     intent: PaperIntent
@@ -457,10 +459,15 @@ class Resolution:
 
     @property
     def status(self) -> str:
-        """``found`` with any record, else ``retryable`` if any step failed, else ``not_found``."""
+        """``found`` with any record; ``retryable`` if a source failed or was not asked; else ``not_found``.
+
+        ``not_found`` means every source that could know the paper answered "no".
+        """
         if self.records:
             return "found"
-        return "retryable" if any(o == "retryable" for _, o in self.steps) else "not_found"
+        if any(o in ("retryable", "skipped") for _, o in self.steps):
+            return "retryable"
+        return "not_found"
 
 
 #: S2 lookup forms in preference order (the S2 id first when known).
@@ -511,7 +518,7 @@ def _title_candidate(
 
 
 def resolve_identities(
-    intents: list[PaperIntent], *, observed_at: str, title_search_budget: int = 0
+    intents: list[PaperIntent], *, observed_at: str, title_search_budget: int
 ) -> list[Resolution]:
     """Resolve intents through the identity bridges, network only (no DB).
 
@@ -528,9 +535,11 @@ def resolve_identities(
        no record AND no failed step (an id lookup that failed for now is
        retried, never replaced by a weaker title guess): S2
        ``/paper/search/match`` (free), then, while ``title_search_budget`` lasts,
-       OpenAlex ``/works?search`` (paid; 0 = the caller does not pay for it, the
-       step is skipped). A spent budget or a failed request is ``retryable``.
-       An S2 title hit then takes the return edge like step 4.
+       OpenAlex ``/works?search`` (paid). The budget is REQUIRED so no caller
+       skips OpenAlex by accident: 0 records ``openalex:title skipped`` and a
+       spent budget or a failed request records ``retryable``; either way the
+       intent stays eligible, never ``not_found`` on S2's word alone. An S2
+       title hit then takes the return edge like step 4.
     """
     from alma.discovery.semantic_scholar import FIELDS as S2_FIELDS
     from alma.discovery.semantic_scholar import (
@@ -674,7 +683,8 @@ def resolve_identities(
             )
             continue
         if title_search_budget <= 0:
-            continue  # the caller does not pay for OpenAlex title search
+            res.steps.append(("openalex:title", "skipped"))  # caller pays for none
+            continue
         if budget == 0:
             res.steps.append(("openalex:title", "retryable"))  # budget spent: never asked
             continue
