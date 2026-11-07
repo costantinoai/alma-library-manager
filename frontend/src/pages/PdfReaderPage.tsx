@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { appUrl } from '@/lib/appUrl'
 import { FileSearch, Loader2, Paperclip, RotateCw } from 'lucide-react'
 
 import {
@@ -108,7 +109,7 @@ export function PdfReaderPage({ paperId }: { paperId: string }) {
       <SurfaceProvider level={1}>
         <Card variant="elevated" className="w-full max-w-md space-y-4 p-6">
           <div className="flex items-center gap-3">
-            <img src="/brand/alma-mark-source.svg" alt="" aria-hidden className="h-8 w-8 shrink-0" />
+            <img src={appUrl('brand/alma-mark-source.svg')} alt="" aria-hidden className="h-8 w-8 shrink-0" />
             <p className="min-w-0 text-sm font-medium leading-snug text-alma-900">{title || 'Paper PDF'}</p>
           </div>
 

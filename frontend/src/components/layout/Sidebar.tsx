@@ -1,4 +1,5 @@
 import type { ComponentType } from 'react'
+import { appUrl } from '@/lib/appUrl'
 import {
   House,
   Newspaper,
@@ -248,7 +249,7 @@ export function Sidebar({
           </Button>
           <div className={cn('flex items-center', collapsed ? 'lg:gap-0' : 'gap-2.5')}>
             <img
-              src="/brand/alma-mark-source.svg"
+              src={appUrl('brand/alma-mark-source.svg')}
               alt=""
               aria-hidden
               className={cn(

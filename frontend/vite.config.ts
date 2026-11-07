@@ -25,6 +25,10 @@ function enforceChunkBudget(maxBytes: number): Plugin {
 }
 
 export default defineConfig({
+  // Relative asset URLs: the same build serves at `/` and under any prefix a
+  // reverse proxy strips (the Pi serves ALMa at `/alma/`), with no build flag.
+  // Routing is hash-based, so the page path is always the app root.
+  base: './',
   plugins: [react(), tailwindcss(), enforceChunkBudget(MAX_CHUNK_BYTES)],
   resolve: {
     alias: {

@@ -1,7 +1,9 @@
 import type { BatchOutcome } from '@/lib/activity'
+import { appUrl } from '@/lib/appUrl'
 import { repairDisplayText } from '@/lib/utils'
 
-const BASE_URL = '/api/v1'
+// Relative to wherever the app is mounted (`/` or e.g. `/alma/`), see appUrl.
+const BASE_URL = appUrl('api/v1')
 
 export class ApiError extends Error {
   constructor(
@@ -3292,6 +3294,8 @@ export interface AIFeatureGroup {
 }
 
 export interface AIStatus {
+  /** Light mode turns AI off whatever provider is selected. */
+  compute_profile?: ComputeProfileStatus
   providers: AIProviderInfo[]
   /** The chosen provider's name while its add-on is off or gone. */
   embeddings: {
@@ -3893,6 +3897,9 @@ export function fetchAuthorTopCitedWorks(
  *    rate-limiting).
  * 4. `final` once all lanes resolved → swap the union of partials
  *    for the query-relevance-ranked + dedup'd list.
+ * 5. `personal_fit` → the same items in the same order with
+ *    `like_score` / `score_breakdown` for the "why" chips, or
+ *    `personal_fit_error` when scoring failed (the list stands).
  */
 export type FindAndAddStreamEvent =
   | { type: 'source_pending'; source: string }
@@ -3900,6 +3907,8 @@ export type FindAndAddStreamEvent =
   | { type: 'source_timeout'; source: string; ms?: number }
   | { type: 'source_error'; source: string; error: string; ms?: number }
   | { type: 'final'; items: OnlineSearchItem[]; total: number }
+  | { type: 'personal_fit'; items: OnlineSearchItem[] }
+  | { type: 'personal_fit_error'; error: string }
   | { type: 'error'; error: string }
 
 export async function* onlineImportSearchStream(
@@ -4023,6 +4032,22 @@ export function updateFeedSettings(body: FeedSettings): Promise<FeedSettings> {
 export interface GovernanceSettings {
   idle_wait_minutes: number
   reserved_api_calls: number
+}
+
+/** Compute profile (task 101): `light` = no AI, no heavy compute, slower jobs. */
+export interface ComputeProfileStatus {
+  profile: 'full' | 'light'
+  stored: 'full' | 'light'
+  /** True when the server's ALMA_COMPUTE_PROFILE decides (the lite image). */
+  forced_by_env: boolean
+}
+
+export function getComputeProfile(): Promise<ComputeProfileStatus> {
+  return api.get<ComputeProfileStatus>('/settings/compute-profile')
+}
+
+export function updateComputeProfile(profile: 'full' | 'light'): Promise<ComputeProfileStatus> {
+  return api.put<ComputeProfileStatus>('/settings/compute-profile', { profile })
 }
 
 export function getGovernanceSettings(): Promise<GovernanceSettings> {
@@ -4479,6 +4504,8 @@ export interface BootstrapData {
   addons: AddonState[]
   app: { version: string }
   onboarding: { has_owner: boolean }
+  /** Compute profile: in `light` every AI / heavy-compute surface is hidden. */
+  compute?: ComputeProfileStatus
 }
 
 export function getBootstrap(opts?: { background?: boolean }): Promise<BootstrapData> {

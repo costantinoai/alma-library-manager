@@ -1,4 +1,5 @@
 import * as React from 'react'
+import { appUrl } from '@/lib/appUrl'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import { X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -57,7 +58,7 @@ export function OnboardingShell({
             {/* Brand header — quiet chrome above the step content. */}
             <div className="flex shrink-0 items-center gap-3 px-6 pt-5 sm:px-8">
               <img
-                src="/brand/alma-mark-source.svg"
+                src={appUrl('brand/alma-mark-source.svg')}
                 alt=""
                 aria-hidden
                 className="h-9 w-9 shrink-0"
