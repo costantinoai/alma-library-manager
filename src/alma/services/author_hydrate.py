@@ -13,7 +13,7 @@ import logging
 import sqlite3
 import uuid
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import timedelta
 from typing import Any, Literal
 
@@ -23,10 +23,9 @@ from alma.application.author_affiliation import (
     score_affiliation_candidates,
 )
 from alma.application.author_profile import apply_author_profile_update
-from alma.core.author_record import OPENALEX_AUTHOR_SELECT, author_from_s2
+from alma.core.author_record import OPENALEX_AUTHOR_SELECT, AuthorInstitution, author_from_s2
 from alma.core.db_write import write_section
 from alma.core.fetch_outcome import SourceRequestError, request_json
-from alma.core.time import utcnow
 from alma.core.utils import (
     normalize_id_list,
     normalize_orcid,
@@ -488,6 +487,44 @@ def _clear_affiliation_evidence(conn: sqlite3.Connection, *, author_id: str, sou
     )
 
 
+#: How much one kind of affiliation statement is trusted (display affiliation pick).
+_EVIDENCE_CONFIDENCE = {
+    "employment": 1.0,  # ORCID employment: the person said so
+    "last_known_institution": 0.86,
+    "affiliation": 0.78,
+    "education": 0.72,
+    "recent_authorship": 0.54,  # Crossref: printed on a recent paper
+}
+
+
+def _write_institution_evidence(
+    conn: sqlite3.Connection, *, author_id: str, source: str, institutions: Iterable[AuthorInstitution]
+) -> int:
+    """Replace one source's affiliation evidence with these institutions; returns rows written.
+
+    The one evidence writer for every lane (OpenAlex, ORCID, Crossref): each
+    institution comes from a record reader with its role, dates and link.
+    """
+    _clear_affiliation_evidence(conn, author_id=author_id, source=source)
+    written = 0
+    for inst in institutions:
+        if _insert_affiliation_evidence(
+            conn,
+            author_id=author_id,
+            source=source,
+            institution_name=inst.name,
+            institution_ror=inst.ror or None,
+            role=inst.role,
+            start_date=inst.start_date or None,
+            end_date=inst.end_date or None,
+            is_current=inst.is_current,
+            evidence_url=inst.evidence_url or None,
+            confidence=_EVIDENCE_CONFIDENCE.get(inst.role),
+        ):
+            written += 1
+    return written
+
+
 def _author_row(conn: sqlite3.Connection, author_id: str) -> sqlite3.Row | None:
     return conn.execute("SELECT * FROM authors WHERE id = ?", (author_id,)).fetchone()
 
@@ -555,35 +592,12 @@ def _hydrate_openalex(conn: sqlite3.Connection, row: sqlite3.Row, purposes: tupl
             )
 
         if AFFILIATION_PURPOSE in purposes:
-            evidence_count = 0
-            _clear_affiliation_evidence(conn, author_id=author_id, source=OPENALEX_SOURCE)
-            institution = record.affiliation
-            if institution:
-                if _insert_affiliation_evidence(
-                    conn,
-                    author_id=author_id,
-                    source=OPENALEX_SOURCE,
-                    institution_name=institution,
-                    role="last_known_institution",
-                    is_current=True,
-                    confidence=0.86,
-                    evidence_url=f"https://openalex.org/{oid}",
-                ):
-                    evidence_count += 1
-            for inst in record.value("institution_history") or ():
-                latest = max(inst.years, default=None)
-                if _insert_affiliation_evidence(
-                    conn,
-                    author_id=author_id,
-                    source=OPENALEX_SOURCE,
-                    institution_name=inst.name,
-                    role="affiliation",
-                    start_date=str(latest) if latest else None,
-                    is_current=bool(latest and latest >= utcnow().year - 2),
-                    confidence=0.78,
-                    evidence_url=f"https://openalex.org/{oid}",
-                ):
-                    evidence_count += 1
+            evidence_count = _write_institution_evidence(
+                conn,
+                author_id=author_id,
+                source=OPENALEX_SOURCE,
+                institutions=(record.value("current_institutions") or ()) + (record.value("institution_history") or ()),
+            )
             filled = ["affiliation_evidence"] if evidence_count else []
             filled_by_purpose[AFFILIATION_PURPOSE] = filled
             _upsert_enrichment_status(
@@ -783,7 +797,7 @@ def _hydrate_orcid(conn: sqlite3.Connection, row: sqlite3.Row, purposes: tuple[s
             return {"source": ORCID_SOURCE, "status": TERMINAL_NO_MATCH_STATUS, "filled": []}
 
         if PROFILE_PURPOSE in purposes:
-            filled = ["other_names"] if record.other_names else []
+            filled = ["other_names"] if record.value("other_names") else []
             _upsert_enrichment_status(
                 conn,
                 author_id=author_id,
@@ -798,23 +812,9 @@ def _hydrate_orcid(conn: sqlite3.Connection, row: sqlite3.Row, purposes: tuple[s
             filled_by_purpose[PROFILE_PURPOSE] = filled
 
         if AFFILIATION_PURPOSE in purposes:
-            evidence_count = 0
-            _clear_affiliation_evidence(conn, author_id=author_id, source=ORCID_SOURCE)
-            for affiliation in record.affiliations:
-                if _insert_affiliation_evidence(
-                    conn,
-                    author_id=author_id,
-                    source=ORCID_SOURCE,
-                    institution_name=affiliation.institution_name,
-                    institution_ror=affiliation.institution_ror,
-                    role=affiliation.role,
-                    start_date=affiliation.start_date,
-                    end_date=affiliation.end_date,
-                    is_current=affiliation.is_current,
-                    evidence_url=affiliation.evidence_url or f"https://orcid.org/{orcid}",
-                    confidence=1.0 if affiliation.role == "employment" else 0.72,
-                ):
-                    evidence_count += 1
+            evidence_count = _write_institution_evidence(
+                conn, author_id=author_id, source=ORCID_SOURCE, institutions=record.value("institution_history") or ()
+            )
             filled = ["affiliation_evidence"] if evidence_count else []
             _upsert_enrichment_status(
                 conn,
@@ -901,20 +901,15 @@ def _hydrate_crossref(conn: sqlite3.Connection, row: sqlite3.Row, purposes: tupl
     # One gated write window opened AFTER the Crossref fetch — everything below
     # is local-only (no further network). A failed fetch raised above.
     with write_section(conn, label="author hydrate: crossref"):
-        evidence_count = 0
-        _clear_affiliation_evidence(conn, author_id=author_id, source=CROSSREF_SOURCE)
-        for name in names:
-            if _insert_affiliation_evidence(
-                conn,
-                author_id=author_id,
-                source=CROSSREF_SOURCE,
-                institution_name=name,
-                role="recent_authorship",
-                is_current=False,
-                evidence_url=f"https://orcid.org/{orcid}",
-                confidence=0.54,
-            ):
-                evidence_count += 1
+        evidence_count = _write_institution_evidence(
+            conn,
+            author_id=author_id,
+            source=CROSSREF_SOURCE,
+            institutions=(
+                AuthorInstitution(name=name, role="recent_authorship", evidence_url=f"https://orcid.org/{orcid}")
+                for name in names
+            ),
+        )
         filled = ["affiliation_evidence"] if evidence_count else []
         _upsert_enrichment_status(
             conn,
