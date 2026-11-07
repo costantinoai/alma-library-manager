@@ -649,6 +649,7 @@ def _upsert_candidate_paper(
             upsert_work_sidecars(
                 db,
                 paper_id,
+                work_id=str(candidate.get("openalex_id") or "") or None,
                 topics=candidate.get("topics") if isinstance(candidate.get("topics"), list) else None,
                 institutions=candidate.get("institutions") if isinstance(candidate.get("institutions"), list) else None,
                 authorships=candidate.get("authorships") if isinstance(candidate.get("authorships"), list) else None,

@@ -1951,6 +1951,7 @@ def follow_author_from_paper(
                     upsert_work_sidecars(
                         db,
                         payload.paper_id,
+                        work_id=str(resolved_work.get("openalex_id") or "") or None,
                         topics=resolved_work.get("topics"),
                         institutions=resolved_work.get("institutions"),
                         authorships=resolved_work.get("authorships"),

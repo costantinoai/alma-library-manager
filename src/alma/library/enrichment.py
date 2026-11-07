@@ -14,7 +14,6 @@ import sqlite3
 import time
 
 from alma.config import get_api_call_delay
-from alma.core.author_identity import canonical_author_oid, merged_author_redirects
 from alma.core.author_names import first_last_name as _canonical_author_name
 from alma.core.author_names import parse_author_names as _parse_author_names
 from alma.core.db_write import write_section
@@ -26,15 +25,14 @@ from alma.core.resolution import (
     extract_biorxiv_doi,
     resolve_paper_openalex_work,
 )
-from alma.core.utils import normalize_doi, normalize_orcid
+from alma.core.utils import normalize_doi
 from alma.core.utils import normalize_text as _normalize_text
 from alma.openalex.client import (
     _ensure_schema,
     _normalize_openalex_author_id,
-    _upsert_institutions,
-    _upsert_topics,
     backfill_missing_publication_references,
     batch_fetch_works_by_dois,
+    upsert_work_sidecars,
 )
 from alma.openalex.http import get_client
 
@@ -338,10 +336,16 @@ def enrich_publication(
             touch_updated_at=False,
         )
 
-        # Upsert topics, institutions, and authorships
-        _upsert_topics(conn, paper_id, topics)
-        _upsert_institutions(conn, paper_id, institutions)
-        _upsert_publication_authorships(conn, paper_id, authorships)
+        # Topics, institutions and authorships through the ONE sidecar writer,
+        # which refuses rows of a work that is not this paper (ledger 106 4c).
+        upsert_work_sidecars(
+            conn,
+            paper_id,
+            work_id=str(work.get("openalex_id") or "") or None,
+            topics=topics,
+            institutions=institutions,
+            authorships=authorships,
+        )
         _set_openalex_resolution_status(
             conn,
             paper_id,
@@ -986,62 +990,6 @@ def _find_author_by_name(conn: sqlite3.Connection, name: str) -> sqlite3.Row | N
     if top_score < 60:
         return None
     return scored[0][1]
-
-
-def _upsert_publication_authorships(
-    conn: sqlite3.Connection,
-    paper_id: str,
-    authorships: list[dict],
-) -> int:
-    """Store structured authorship data from OpenAlex for a publication.
-
-    Writes one row per authorship entry into ``publication_authors``.
-    Replaces existing rows for this publication (idempotent on re-enrichment).
-    """
-    # Ensure table exists (may already exist from schema init)
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS publication_authors (
-            paper_id TEXT NOT NULL,
-            openalex_id TEXT NOT NULL,
-            display_name TEXT NOT NULL,
-            orcid TEXT DEFAULT '',
-            position TEXT DEFAULT '',
-            is_corresponding INTEGER DEFAULT 0,
-            institution TEXT DEFAULT '',
-            PRIMARY KEY (paper_id, openalex_id)
-        )"""
-    )
-    conn.execute(
-        "DELETE FROM publication_authors WHERE paper_id = ?",
-        (paper_id,),
-    )
-    count = 0
-    # The same rule as `openalex.client._upsert_authorships`: a merged-away id
-    # never comes back through a refresh.
-    redirects = merged_author_redirects(conn)
-    written: set[str] = set()
-    for a in authorships:
-        oa_id = canonical_author_oid(conn, a.get("openalex_id"), redirects=redirects)
-        name = (a.get("display_name") or "").strip()
-        if not oa_id or not name or oa_id.lower() in written:
-            continue
-        written.add(oa_id.lower())
-        orcid = normalize_orcid(a.get("orcid")) or ""
-        position = (a.get("position") or "").strip()
-        is_corresponding = 1 if a.get("is_corresponding") else 0
-        institution = ""
-        insts = a.get("institutions") or []
-        if insts and isinstance(insts[0], dict):
-            institution = (insts[0].get("name") or "").strip()
-        conn.execute(
-            """INSERT OR REPLACE INTO publication_authors
-               (paper_id, openalex_id, display_name, orcid,
-                position, is_corresponding, institution)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (paper_id, oa_id, name, orcid, position, is_corresponding, institution),
-        )
-        count += 1
-    return count
 
 
 # ---------------------------------------------------------------------------

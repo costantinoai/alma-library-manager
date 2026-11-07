@@ -245,7 +245,12 @@ def merge_openalex_work_metadata(
         if referenced_works and counts["references"] <= 0:
             sidecar_payload["referenced_works"] = referenced_works
         if sidecar_payload:
-            sidecar_summary = upsert_work_sidecars(conn, paper_id, **sidecar_payload)
+            sidecar_summary = upsert_work_sidecars(
+                conn,
+                paper_id,
+                work_id=str(work.get("openalex_id") or work.get("id") or "") or None,
+                **sidecar_payload,
+            )
             for key, count in sidecar_summary.items():
                 if int(count or 0) > 0:
                     sidecars_filled.append(f"sidecars.{key}")

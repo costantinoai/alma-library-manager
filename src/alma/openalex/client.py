@@ -674,16 +674,39 @@ def _upsert_authorships(
         return 0
 
 
+def work_belongs_to_paper(conn: sqlite3.Connection, paper_id: str, work_id: str | None) -> bool:
+    """False when the paper already names a DIFFERENT OpenAlex work than ``work_id``.
+
+    The one rule every sidecar write goes through (ledger 106 item 4c): the
+    authors, topics and references of work W may land only on the paper that IS
+    W. A paper with no OpenAlex id yet, or a work without one, cannot be checked
+    and passes. Polluted author tables (one paper holding 200+ authors of other
+    works) are what this stops from growing.
+    """
+    want = _normalize_openalex_work_id(str(work_id or "").strip()).upper()
+    if not want:
+        return True
+    row = conn.execute("SELECT openalex_id FROM papers WHERE id = ?", (paper_id,)).fetchone()
+    have = _normalize_openalex_work_id(str((row[0] if row else "") or "").strip()).upper()
+    return not have or have == want
+
+
 def upsert_work_sidecars(
     conn: sqlite3.Connection,
     paper_id: str,
     *,
+    work_id: str | None,
     topics: list[dict] | None = None,
     institutions: list[dict] | None = None,
     authorships: list[dict] | None = None,
     referenced_works: list[str] | None = None,
 ) -> dict[str, int]:
     """Persist structured per-paper enrichment sidecars when available.
+
+    ``work_id`` (required; ``None`` only when the work has no OpenAlex id) names
+    the work these rows come from. When the paper is a different work, nothing
+    is written and the refusal is logged as an error with both ids
+    (`work_belongs_to_paper`); the summary carries ``refused = 1``.
 
     A merged version or component gets none: a monitor re-delivers those works on
     every refresh, and the group repair would delete the rows again.
@@ -695,6 +718,14 @@ def upsert_work_sidecars(
         "references": 0,
     }
     if not is_standalone_paper(conn, paper_id):
+        return summary
+    if not work_belongs_to_paper(conn, paper_id, work_id):
+        logger.error(
+            "Refused sidecars of OpenAlex work %s for paper %s: the paper is a different work",
+            work_id,
+            paper_id,
+        )
+        summary["refused"] = 1
         return summary
     if topics is not None:
         _upsert_topics(conn, paper_id, topics)
@@ -925,6 +956,7 @@ def _upsert_single_paper(conn: sqlite3.Connection, w: dict) -> str | None:
         upsert_work_sidecars(
             conn,
             paper_id,
+            work_id=openalex_id,
             topics=topics,
             institutions=institutions,
             authorships=authorships,

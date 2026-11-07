@@ -13,6 +13,7 @@ import difflib
 import logging
 import re
 import sqlite3
+import unicodedata
 import uuid
 from collections.abc import Iterable, Mapping
 from typing import Any
@@ -474,12 +475,61 @@ def table_has_paper_id(conn: sqlite3.Connection, table: str) -> bool:
         return False
 
 
+#: A version merge that adds more new author names than this is logged: real
+#: preprint-only co-authors are few; many new names mean the two rows were
+#: probably not versions of one work (ledger 106 item 4c, stacked author lists).
+_VERSION_MERGE_NEW_AUTHORS_WARN = 5
+
+
+def _author_name_key(name: str) -> str:
+    folded = unicodedata.normalize("NFKD", name or "").encode("ascii", "ignore").decode().lower()
+    return " ".join(re.findall(r"[a-z]+", folded))
+
+
+def _drop_version_author_duplicates(conn: sqlite3.Connection, loser_id: str, root_id: str) -> None:
+    """Before a version's author rows move to its root, drop the ones already there.
+
+    A preprint and its published paper often list the same people under
+    different OpenAlex profile ids; moving those rows stacked each person twice
+    (two "first" authors). A loser row whose name the root already lists is that
+    person: it is dropped. The rest (authors only on the version) still move, so
+    a person listed only on the preprint keeps the paper. Many new names in one
+    merge are logged as a sign the rows were not versions of one work.
+    """
+    root_names = {
+        _author_name_key(r[0])
+        for r in conn.execute("SELECT display_name FROM publication_authors WHERE paper_id = ?", (root_id,))
+    }
+    root_names.discard("")
+    if not root_names:
+        return  # a root without authors takes the version's list as is
+    rows = conn.execute(
+        "SELECT rowid, display_name FROM publication_authors WHERE paper_id = ?", (loser_id,)
+    ).fetchall()
+    same_people = [r[0] for r in rows if _author_name_key(r[1]) in root_names]
+    for chunk_start in range(0, len(same_people), 400):
+        chunk = same_people[chunk_start:chunk_start + 400]
+        conn.execute(
+            f"DELETE FROM publication_authors WHERE rowid IN ({','.join('?' * len(chunk))})", chunk
+        )
+    new_names = len(rows) - len(same_people)
+    if new_names > _VERSION_MERGE_NEW_AUTHORS_WARN:
+        logger.warning(
+            "Version merge %s -> %s adds %d author names the root does not list: check the pair",
+            loser_id,
+            root_id,
+            new_names,
+        )
+
+
 def _repoint_table(
     conn: sqlite3.Connection, table: str, loser_id: str, root_id: str
 ) -> int:
     if not table_has_paper_id(conn, table):
         return 0
     try:
+        if table == "publication_authors":
+            _drop_version_author_duplicates(conn, loser_id, root_id)
         conn.execute(
             f"UPDATE OR IGNORE {table} SET paper_id = ? WHERE paper_id = ?",
             (root_id, loser_id),
