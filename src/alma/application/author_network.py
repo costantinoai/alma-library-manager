@@ -42,7 +42,6 @@ from typing import Any
 
 from alma.application import paper_signal
 from alma.core.db_write import write_section
-from alma.core.http_sources import get_source_http_client
 from alma.core.rotation import RotationWindow, load_cursor, save_cursors, take_window
 from alma.core.sql_helpers import standalone_paper_sql, taste_paper_sql
 from alma.core.utils import normalize_doi
@@ -823,37 +822,27 @@ def _s2_recommendations(seed_doi: str, *, limit: int = 20) -> list[dict]:
     dedup) or fall back to S2's own author rows when OpenAlex isn't
     reachable (typical in dev without an API key).
 
-    NOTE: S2's recommendations API lives at a different host path than
-    `/graph/v1/...`. The ALMa `semantic_scholar` source client is
-    base-URL'd at `https://api.semanticscholar.org/graph/v1`, so we
-    pass the full URL here to bypass the base-URL join.
+    Goes through the one `forpaper` caller, `fetch_recommended_papers`, so the
+    field list is checked by the endpoint registry (this copy once had its own).
+    The pool is `recent` on purpose: this lane suggests authors who are active
+    NOW (newest work, all fields; measured median year 2026). An older seed can
+    answer an empty list, which is a true "no recent neighbours", not an error.
 
     A 400 or 404 is S2's answer that it cannot use this paper, so it returns no
     rows. Anything else that is not a 200 raises: the caller counts it, and a run
     that failed on every seed keeps its rotation window.
     """
-
-    doi = (seed_doi or "").strip()
-    if not doi:
-        return []
-    client = get_source_http_client("semantic_scholar")
-    resp = client.get(
-        f"https://api.semanticscholar.org/recommendations/v1/papers/forpaper/{doi}",
-        params={
-            "fields": (
-                "paperId,externalIds,title,year,venue,publicationDate,"
-                "authors.authorId,authors.name"
-            ),
-            "limit": min(limit, 100),
-        },
-        timeout=15,
+    from alma.discovery.semantic_scholar import (
+        RECOMMENDATION_POOL_RECENT,
+        fetch_recommended_papers,
     )
-    if resp.status_code in (400, 404):
-        logger.debug("S2 has no recommendations for DOI %s (HTTP %d)", doi, resp.status_code)
-        return []
-    if resp.status_code != 200:
-        raise RuntimeError(f"S2 recommendations HTTP {resp.status_code} for DOI {doi}")
-    return (resp.json() or {}).get("recommendedPapers") or []
+
+    return fetch_recommended_papers(
+        seed_doi,
+        pool=RECOMMENDATION_POOL_RECENT,
+        fields="paperId,externalIds,title,year,venue,publicationDate,authors.authorId,authors.name",
+        limit=limit,
+    )
 
 
 def _accumulate_s2_native_authors(

@@ -672,8 +672,11 @@ def _discover_similar_with_meta_and_conn(
             from alma.discovery import semantic_scholar as s2_mod
 
             try:
+                # CS papers of all years: measured to re-find Library papers even
+                # for non-CS seeds (ledger 104 item 8); OpenAlex lanes above
+                # cover the other fields.
                 s2_candidates = s2_mod.recommend_for_paper(
-                    seed_id, limit=per_strategy
+                    seed_id, pool=s2_mod.RECOMMENDATION_POOL_CS_ALL_YEARS, limit=per_strategy
                 )
             except Exception as exc:
                 s2_candidates = []

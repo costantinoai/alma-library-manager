@@ -182,23 +182,14 @@ def resolve_scholar_candidates_from_semantic_scholar(
         normalized_openalex = normalized_openalex.rstrip("/").split("/")[-1]
     normalized_orcid = normalize_orcid(orcid)
 
+    from alma.discovery.semantic_scholar import log_contract_error, project_fields
+
     params = {
         "query": name,
         "limit": max(1, min(int(limit), 20)),
-        "fields": ",".join(
-            [
-                "name",
-                "authorId",
-                "aliases",
-                "affiliations",
-                "homepage",
-                "url",
-                "externalIds",
-                "paperCount",
-                "citationCount",
-                "hIndex",
-            ]
-        ),
+        # The shared author projection: a hand-written list here kept asking for
+        # `aliases` after S2 removed it, and this lane 400'd silently for 2.5 years.
+        "fields": project_fields("author.search"),
     }
 
     try:
@@ -207,11 +198,21 @@ def resolve_scholar_candidates_from_semantic_scholar(
             params=params,
             timeout=timeout_seconds,
         )
-        response.raise_for_status()
-        rows = (response.json() or {}).get("data") or []
     except Exception as exc:
-        logger.debug("Semantic Scholar author search failed for '%s': %s", name, exc)
+        logger.warning("Semantic Scholar author search failed for '%s': %s", name, exc)
         return []
+    if response.status_code != 200:
+        # A 4xx is logged as a contract error (ERROR when S2 names a field);
+        # congestion and outages are logged here. Either way: no candidates now.
+        log_contract_error("/author/search", response, context=f"query={name[:60]!r}")
+        if response.status_code == 429 or response.status_code >= 500:
+            logger.warning(
+                "Semantic Scholar author search HTTP %s for '%s'; no candidates this time",
+                response.status_code,
+                name,
+            )
+        return []
+    rows = (response.json() or {}).get("data") or []
 
     preliminary: list[dict[str, object]] = []
     for row in rows:

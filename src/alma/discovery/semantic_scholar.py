@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -23,7 +24,10 @@ FIELDS = (
     "influentialCitationCount,tldr,"
     "abstract,url,publicationDate,embedding.specter_v2"
 )
-AUTHOR_FIELDS = "authorId,name,aliases,affiliations,homepage,url,externalIds,paperCount,citationCount,hIndex"
+# No `aliases`: S2 removed that author field in May 2024 and answers any request
+# that names it with HTTP 400 "Unrecognized or unsupported fields: [aliases]"
+# (verified live 2026-11-06). Asking for it failed every author batch for 2.5 years.
+AUTHOR_FIELDS = "authorId,name,affiliations,homepage,url,externalIds,paperCount,citationCount,hIndex"
 
 # --- Endpoint → allowed fields contract (task 61 F8) -------------------------
 # S2 does NOT accept the same `fields` set everywhere, and asking for an
@@ -67,8 +71,11 @@ ENDPOINT_FIELDS: dict[str, frozenset[str]] = {
     # from these lanes are hydrated by a follow-on `/paper/batch` if a vector
     # is needed.
     "recommendations.papers": _NO_TLDR_OR_VECTOR,
-    "recommendations.forpaper": _NO_TLDR_OR_VECTOR,
+    # `forpaper` also serves venue and author subfields (live 200, 2026-11-07);
+    # the author-network lane reads them.
+    "recommendations.forpaper": _NO_TLDR_OR_VECTOR | {"venue", "authors.authorId", "authors.name"},
     "author.batch": frozenset(AUTHOR_FIELDS.split(",")),
+    "author.search": frozenset(AUTHOR_FIELDS.split(",")),
     # Single-paper lookup, used for the open-access PDF link only.
     "paper.single": frozenset({"title", "year", "externalIds", "isOpenAccess", "openAccessPdf"}),
 }
@@ -113,21 +120,44 @@ def project_fields(endpoint: str, requested: str | None = None) -> str:
 # be swallowed by `if resp.status_code != 200: return []` — that idiom is what
 # hid the recommendations 400 for the lifetime of the lane (`CLAUDE.md` → "No
 # silent failures").
-def _log_contract_error(endpoint: str, resp: Any, *, context: str = "") -> None:
-    """WARN on a non-retryable 4xx so a broken field contract is visible."""
+_FIELD_CONTRACT_MARKER = "unrecognized or unsupported fields"
+
+
+def _response_detail(resp: Any) -> str:
+    try:
+        return str(resp.json())[:300]
+    except Exception:
+        return (getattr(resp, "text", "") or "")[:300]
+
+
+def is_field_contract_error(resp: Any) -> bool:
+    """True when S2 rejected the REQUEST's field list, not the ids in it.
+
+    S2 names the offending field in a 400 ("Unrecognized or unsupported fields:
+    [aliases]"). That is ALMa's bug: every id in the call would have failed the
+    same way, so none of them may be recorded as a bad or missing id.
+    """
+    status = getattr(resp, "status_code", None)
+    return status == 400 and _FIELD_CONTRACT_MARKER in _response_detail(resp).lower()
+
+
+def log_contract_error(endpoint: str, resp: Any, *, context: str = "") -> None:
+    """Log a non-retryable 4xx so a broken contract is visible.
+
+    A field-contract error is ALMa asking for something S2 no longer serves, so
+    it logs at ERROR; any other 4xx (a bad id, a bad parameter) at WARNING.
+    """
     status = getattr(resp, "status_code", None)
     if status is None or not (400 <= int(status) < 500) or int(status) == 429:
         return
-    try:
-        detail = str(resp.json())[:300]
-    except Exception:
-        detail = (getattr(resp, "text", "") or "")[:300]
-    logger.warning(
+    level = logging.ERROR if is_field_contract_error(resp) else logging.WARNING
+    logger.log(
+        level,
         "Semantic Scholar CONTRACT ERROR HTTP %s on %s%s: %s",
         status,
         endpoint,
         f" ({context})" if context else "",
-        detail,
+        _response_detail(resp),
     )
 
 
@@ -239,7 +269,7 @@ class IdentifierFetchOutcome:
     permanent `terminal_no_match` stamps.
     """
 
-    papers_by_requested_id: dict[str, dict]
+    rows_by_requested_id: dict[str, dict]
     terminal_ids: frozenset[str]
     retryable_ids: frozenset[str]
     request_count: int
@@ -262,32 +292,6 @@ def _is_response_too_large(resp: Any) -> bool:
     except Exception:
         detail = (getattr(resp, "text", "") or "").lower()
     return "10 mb" in detail or "too large" in detail or "response size" in detail
-
-
-def _coerce_batch_rows(payload: Any) -> list[dict]:
-    if isinstance(payload, list):
-        return [row for row in payload if isinstance(row, dict)]
-    if isinstance(payload, dict):
-        for key in ("data", "items", "papers", "authors"):
-            value = payload.get(key)
-            if isinstance(value, list):
-                return [row for row in value if isinstance(row, dict)]
-    return []
-
-
-def _coerce_batch_rows_with_positions(payload: Any) -> list[tuple[int, dict]]:
-    """Return batch rows with their original response index preserved."""
-    rows: Any = payload
-    if isinstance(payload, dict):
-        rows = None
-        for key in ("data", "items", "papers", "authors"):
-            value = payload.get(key)
-            if isinstance(value, list):
-                rows = value
-                break
-    if not isinstance(rows, list):
-        return []
-    return [(idx, row) for idx, row in enumerate(rows) if isinstance(row, dict)]
 
 
 def extract_specter2_vector(paper: dict) -> list[float] | None:
@@ -404,7 +408,7 @@ def fetch_papers_batch(
             f"Semantic Scholar paper batch deferred for {len(outcome.retryable_ids)} ids",
             status_code=429,
         )
-    if raise_on_error and outcome.terminal_ids and not outcome.papers_by_requested_id:
+    if raise_on_error and outcome.terminal_ids and not outcome.rows_by_requested_id:
         raise SemanticScholarBatchError(
             f"Semantic Scholar paper batch rejected {len(outcome.terminal_ids)} ids",
             status_code=400,
@@ -412,149 +416,116 @@ def fetch_papers_batch(
     # Historical shape: keyed by the RETURNED paperId, `_requested_id` stamped.
     return {
         str(row.get("paperId") or "").strip(): row
-        for row in outcome.papers_by_requested_id.values()
+        for row in outcome.rows_by_requested_id.values()
         if str(row.get("paperId") or "").strip()
     }
 
 
-def fetch_authors_batch(
-    author_ids: list[str],
+def _resilient_batch(
+    path: str,
+    ids: list[str],
     *,
-    fields: str = AUTHOR_FIELDS,
-    batch_size: int | None = None,
-) -> dict[str, dict]:
-    """Fetch multiple Semantic Scholar authors in batch by authorId.
-
-    ``batch_size=None`` uses the endpoint's documented 1,000-id maximum. Author
-    rows carry no vector, so the 10 MB response cap is not the binding
-    constraint here the way it is for `/paper/batch`.
-    """
-    normalized_ids = [str(item or "").strip() for item in author_ids if str(item or "").strip()]
-    if not normalized_ids:
-        return {}
-
-    projected = project_fields("author.batch", fields)
-    client = get_source_http_client("semantic_scholar")
-    out: dict[str, dict] = {}
-    # Spec cap is 1,000 author ids per call, not 500. At S2's 1 req/s the old
-    # 500 clamp doubled the request count for no reason.
-    chunk_size = max(1, min(int(batch_size or S2_MAX_AUTHOR_BATCH_IDS), S2_MAX_AUTHOR_BATCH_IDS))
-    for chunk in _chunked(list(dict.fromkeys(normalized_ids)), chunk_size):
-        try:
-            resp = client.post(
-                "/author/batch",
-                params={"fields": projected},
-                json={"ids": chunk},
-                timeout=20,
-            )
-            if resp.status_code != 200:
-                _log_contract_error("/author/batch", resp, context=f"{len(chunk)} ids")
-                logger.debug(
-                    "Semantic Scholar author batch returned HTTP %d for %d ids",
-                    resp.status_code,
-                    len(chunk),
-                )
-                continue
-            for row in _coerce_batch_rows(resp.json() or {}):
-                author_id = str(row.get("authorId") or "").strip()
-                if author_id:
-                    out[author_id] = row
-        except Exception as exc:
-            logger.debug("Semantic Scholar author batch failed: %s", exc)
-    return out
-
-
-def fetch_vectors_for_identifiers(
-    identifiers: list[str],
-    *,
-    batch_size: int = 400,
-    fields: str | None = None,
+    fields: str,
+    chunk_size: int,
+    timeout: float,
+    decorate_row: Callable[[dict], dict] | None = None,
 ) -> IdentifierFetchOutcome:
-    """Batch-fetch papers by lookup identifier, isolating per-id failures.
+    """THE resilient S2 batch loop: split, classify, never confuse failure with absence.
 
-    THE single batched-vector primitive (task 62 §4.2). `services/s2_vectors`
-    and the Discovery scoring seam both call this rather than each carrying
-    their own resilient-split loop — two implementations of "split the batch,
-    classify the failures" is exactly the duplication `CLAUDE.md` → "fix the
-    primitive" exists to prevent.
+    Shared by `/paper/batch` and `/author/batch`, so both get the same rules
+    (`CLAUDE.md` → "fix the primitive"; the author copy once swallowed every
+    failure and its caller stamped "not found"):
 
-    ``identifiers`` accept any S2 lookup form: a bare `paperId`, `DOI:10.x/y`,
-    `CorpusId:n`, `ARXIV:id`, `PMID:`, `PMCID:`.
+    - 200: a row is a hit; a ``null`` row is "not found" (terminal for that id).
+    - Field-contract 400 (S2 names a field it does not serve): the request is
+      wrong, not the ids. Every id stays retryable, the fetch stops, ERROR log.
+    - 401/403: the key is refused. Every remaining id stays retryable, the fetch
+      stops.
+    - 429, 5xx, transport errors: retryable.
+    - Oversized response: split; the ids are fine.
+    - Any other 4xx may be one bad id: split down to single ids; a single id that
+      still fails is terminal.
 
-    Rows are keyed by the identifier the CALLER passed (not by the returned
-    `paperId`), because the caller's bookkeeping is keyed that way. Every row
-    also carries `_requested_id`, `specter2_embedding` and `specter2_model`.
-
-    Failures are split down to single ids and classified: a 4xx that survives
-    to one id is terminal (that id is bad), while 401/403/429/5xx/transport errors
-    leave those papers eligible. Authentication failures stop further requests
-    in this fetch, including remaining siblings of an already-split batch.
+    Rows are keyed by the id the CALLER passed; ``decorate_row`` may enrich each
+    row (the paper path attaches the SPECTER2 vector).
     """
-    deduped = [str(item or "").strip() for item in identifiers if str(item or "").strip()]
-    deduped = list(dict.fromkeys(deduped))
+    deduped = list(dict.fromkeys(str(item or "").strip() for item in ids if str(item or "").strip()))
     if not deduped:
         return IdentifierFetchOutcome({}, frozenset(), frozenset(), 0)
 
-    projected = project_fields("paper.batch", fields)
-    plan = plan_paper_batch(len(deduped), fields=projected, batch_size=batch_size)
     client = get_source_http_client("semantic_scholar")
-
     rows: dict[str, dict] = {}
     terminal: set[str] = set()
     not_found: set[str] = set()
     retryable: set[str] = set()
     requests_made = 0
-    authentication_failed = False
+    stopped = False  # auth refused or field contract broken: nothing else can succeed
 
     def _run(chunk: list[str]) -> None:
-        nonlocal requests_made, authentication_failed
-        if authentication_failed:
+        nonlocal requests_made, stopped
+        if stopped:
             retryable.update(chunk)
             return
         try:
-            resp = client.post(
-                "/paper/batch",
-                params={"fields": projected},
-                json={"ids": chunk},
-                timeout=30,
-            )
+            resp = client.post(path, params={"fields": fields}, json={"ids": chunk}, timeout=timeout)
             requests_made += 1
         except Exception as exc:  # transport error — always retryable
-            logger.debug("S2 vector batch transport error for %d ids: %s", len(chunk), exc)
+            logger.debug("S2 batch %s transport error for %d ids: %s", path, len(chunk), exc)
             retryable.update(chunk)
             return
 
         if resp.status_code == 200:
-            resolved_positions: set[int] = set()
-            for idx, row in _coerce_batch_rows_with_positions(resp.json() or {}):
-                if idx >= len(chunk):
-                    continue
-                resolved_positions.add(idx)
-                requested_id = chunk[idx]
-                enriched = dict(row)
-                enriched["_requested_id"] = requested_id
-                vector = extract_specter2_vector(row)
-                if vector:
-                    enriched["specter2_embedding"] = vector
-                    enriched["specter2_model"] = S2_SPECTER2_MODEL
-                rows[requested_id] = enriched
-            missing = {
-                requested_id
-                for idx, requested_id in enumerate(chunk)
-                if idx not in resolved_positions
-            }
-            not_found.update(missing)
-            terminal.update(missing)
+            try:
+                payload = resp.json()
+            except Exception:
+                payload = None
+            # S2 answers a batch with a JSON list in request order, one entry per
+            # id: an object, or null when it has no such paper/author. Only that
+            # explicit null is "not found". A short list, a non-list body or a
+            # non-object entry is a broken answer, so those ids stay retryable
+            # (a short answer once became a permanent author no-match).
+            if not isinstance(payload, list):
+                logger.error(
+                    "Semantic Scholar %s answered 200 without a list for %d ids; left retryable",
+                    path,
+                    len(chunk),
+                )
+                retryable.update(chunk)
+                return
+            if len(payload) != len(chunk):
+                logger.error(
+                    "Semantic Scholar %s answered %d entries for %d ids; unanswered ids left retryable",
+                    path,
+                    len(payload),
+                    len(chunk),
+                )
+            for idx, requested_id in enumerate(chunk):
+                entry = payload[idx] if idx < len(payload) else ...
+                if entry is None:
+                    not_found.add(requested_id)
+                    terminal.add(requested_id)
+                elif isinstance(entry, dict):
+                    enriched = dict(entry)
+                    enriched["_requested_id"] = requested_id
+                    rows[requested_id] = decorate_row(enriched) if decorate_row else enriched
+                else:  # missing position or an unexpected entry type
+                    retryable.add(requested_id)
             return
 
         status = int(resp.status_code)
+        if is_field_contract_error(resp):
+            stopped = True
+            retryable.update(chunk)
+            log_contract_error(path, resp, context=f"{len(chunk)} ids; all left retryable")
+            return
         if status in (401, 403):
-            authentication_failed = True
+            stopped = True
             retryable.update(chunk)
             logger.warning(
-                "Semantic Scholar batch access failed (HTTP %d); check API key/access. "
-                "Remaining lookups deferred; paper eligibility preserved.",
+                "Semantic Scholar batch access failed (HTTP %d) on %s; check API key/access. "
+                "Remaining lookups deferred; eligibility preserved.",
                 status,
+                path,
             )
             return
 
@@ -575,20 +546,78 @@ def fetch_vectors_for_identifiers(
             _run(chunk[:midpoint])
             _run(chunk[midpoint:])
             return
-        _log_contract_error("/paper/batch", resp, context=f"id={chunk[0]!r}")
+        log_contract_error(path, resp, context=f"id={chunk[0]!r}")
         terminal.update(chunk)
 
-    for chunk in _chunked(deduped, plan.chunk_size):
+    for chunk in _chunked(deduped, max(1, int(chunk_size))):
         _run(chunk)
 
     return IdentifierFetchOutcome(
-        papers_by_requested_id=rows,
+        rows_by_requested_id=rows,
         terminal_ids=frozenset(terminal),
         retryable_ids=frozenset(retryable),
         request_count=requests_made,
         not_found_ids=frozenset(not_found),
     )
 
+
+def fetch_authors_batch(
+    author_ids: list[str],
+    *,
+    fields: str = AUTHOR_FIELDS,
+    batch_size: int | None = None,
+) -> IdentifierFetchOutcome:
+    """Fetch Semantic Scholar authors by authorId through the resilient batch loop.
+
+    ``batch_size=None`` uses the endpoint's documented 1,000-id maximum (author
+    rows carry no vector, so the 10 MB cap does not bind). The outcome separates
+    hits, "not found" and retryable failures; a caller must never read a missing
+    row as "not found" unless the id is in ``not_found_ids``.
+    """
+    chunk_size = max(1, min(int(batch_size or S2_MAX_AUTHOR_BATCH_IDS), S2_MAX_AUTHOR_BATCH_IDS))
+    return _resilient_batch(
+        "/author/batch",
+        author_ids,
+        fields=project_fields("author.batch", fields),
+        chunk_size=chunk_size,
+        timeout=20,
+    )
+
+
+def _attach_specter2_vector(row: dict) -> dict:
+    vector = extract_specter2_vector(row)
+    if vector:
+        row["specter2_embedding"] = vector
+        row["specter2_model"] = S2_SPECTER2_MODEL
+    return row
+
+
+def fetch_vectors_for_identifiers(
+    identifiers: list[str],
+    *,
+    batch_size: int = 400,
+    fields: str | None = None,
+) -> IdentifierFetchOutcome:
+    """Batch-fetch papers by lookup identifier through the resilient batch loop.
+
+    THE single batched-paper primitive (task 62 §4.2): `services/s2_vectors` and
+    the Discovery scoring seam both call this. ``identifiers`` accept any S2
+    lookup form: a bare `paperId`, `DOI:10.x/y`, `CorpusId:n`, `ARXIV:id`,
+    `PMID:`, `PMCID:`. Every row carries `_requested_id`, and the SPECTER2
+    vector as `specter2_embedding` / `specter2_model` when S2 has one. The
+    chunk size comes from `plan_paper_batch` (ids AND the 10 MB response cap).
+    """
+    projected = project_fields("paper.batch", fields)
+    count = len({str(item or "").strip() for item in identifiers if str(item or "").strip()})
+    plan = plan_paper_batch(max(1, count), fields=projected, batch_size=batch_size)
+    return _resilient_batch(
+        "/paper/batch",
+        identifiers,
+        fields=projected,
+        chunk_size=plan.chunk_size,
+        timeout=30,
+        decorate_row=_attach_specter2_vector,
+    )
 
 def fetch_open_access_pdf(paper_id: str) -> dict | None:
     """S2's ``openAccessPdf`` (``{url, status, license}``) for ONE paper, or None.
@@ -605,7 +634,7 @@ def fetch_open_access_pdf(paper_id: str) -> dict | None:
     if resp.status_code == 404:
         return None
     if resp.status_code != 200:
-        _log_contract_error("paper.single", resp, context=paper_id)
+        log_contract_error("paper.single", resp, context=paper_id)
         resp.raise_for_status()
     pdf = (resp.json() or {}).get("openAccessPdf") or {}
     return pdf if str(pdf.get("url") or "").strip() else None
@@ -654,7 +683,7 @@ def match_paper_by_title(title: str, *, fields: str | None = None) -> dict | Non
     if resp.status_code == 404:
         return None  # documented miss, not an error
     if resp.status_code != 200:
-        _log_contract_error("/paper/search/match", resp, context=f"query={query[:60]!r}")
+        log_contract_error("/paper/search/match", resp, context=f"query={query[:60]!r}")
         return None
     try:
         payload = resp.json() or {}
@@ -795,7 +824,7 @@ def search_papers(
             max_retries=max_retries,
         )
         if resp.status_code != 200:
-            _log_contract_error("/paper/search", resp, context=f"query={query[:60]!r}")
+            log_contract_error("/paper/search", resp, context=f"query={query[:60]!r}")
             if resp.status_code == 429 and raise_on_rate_limit:
                 raise SemanticScholarBatchError(
                     f"Semantic Scholar /paper/search rate-limited "
@@ -911,7 +940,7 @@ def search_papers_bulk(
             timeout=20,
         )
         if resp.status_code != 200:
-            _log_contract_error("/paper/search/bulk", resp, context=f"query={query[:60]!r}")
+            log_contract_error("/paper/search/bulk", resp, context=f"query={query[:60]!r}")
             logger.debug(
                 "Semantic Scholar bulk search returned HTTP %d for query '%s'",
                 resp.status_code,
@@ -1039,62 +1068,85 @@ def fetch_related_papers(doi: str, limit: int = 20) -> list[dict]:
     return results[: max(1, limit)]
 
 
-#: Pools accepted by `GET /recommendations/v1/papers/forpaper/{id}`.
-#: `recent` (the API default) only draws from very recent work, so it returns
-#: NOTHING for an older seed — measured 0/20 results on a 2017 seed where
-#: `all-cs` returned 20/20 (2026-07-27). This lane exists to surface
-#: foundational and older related work, so it must ask for the all-time pool.
-#: The POST endpoint has no `from` parameter at all (verified against
-#: recommendations/v1/swagger.json) and is a new-work frontier source.
-RECOMMENDATION_POOL_ALL = "all-cs"
+#: Pools accepted by `GET /recommendations/v1/papers/forpaper/{id}`, named for
+#: what they actually hold. Measured on the owner's Library (ledger 104 item 8,
+#: 2026-11-07, 10 CS-field + 10 non-CS seeds, `tasks/104/evidence/`):
+#: - `all-cs`: all years, but Computer Science papers ONLY (99-100% CS-tagged,
+#:   median year 2021). Still earns its calls for a computational-neuroscience
+#:   Library: it re-found 18 (CS seeds) and 14 (non-CS seeds) Library papers per
+#:   10 seeds, 74-79% of results new to the corpus.
+#: - `recent`: all fields, newest work only (median year 2026, 92% new; it can
+#:   answer an empty list for an older seed). The API default.
+#: Every caller names its pool: there is no default, so a lane can never again
+#: claim "all-time" while asking for CS-only work, or silently get `recent`.
+#: The POST endpoint has no `from` parameter (recommendations/v1/swagger.json).
+RECOMMENDATION_POOL_CS_ALL_YEARS = "all-cs"
+RECOMMENDATION_POOL_RECENT = "recent"
+RECOMMENDATION_POOLS = (RECOMMENDATION_POOL_CS_ALL_YEARS, RECOMMENDATION_POOL_RECENT)
 
 # Semantic Scholar's hard limit on each seed list of a recommendations request.
 # Measured 2026-10-30: 100 passes and 101 answers 400 "Maximum 100 papers in input
 # lists". The swagger states no limit. The two lists are counted separately.
 RECOMMEND_MAX_SEEDS = 100
 
+_FORPAPER_URL = "https://api.semanticscholar.org/recommendations/v1/papers/forpaper/{}"
+
+
+def fetch_recommended_papers(
+    seed_id: str,
+    *,
+    pool: str,
+    fields: str = FIELDS,
+    limit: int = 20,
+) -> list[dict]:
+    """Raw rows from `GET /recommendations/v1/papers/forpaper/{seed}`: THE one caller.
+
+    ``seed_id`` may be a bare paperId, `DOI:{doi}`, a bare DOI, `CorpusID:{id}` or
+    any other S2 identifier form. ``pool`` is required (see the pool constants).
+    Fields go through the endpoint registry. Outcomes:
+    - 200: the rows (possibly empty: the pool has nothing for this seed);
+    - 400/404: S2 cannot use this seed; logged as a contract error, returns [];
+    - anything else (429, 5xx, transport): raises, so the caller can count it and
+      keep its rotation window instead of treating an outage as "no neighbours".
+    """
+    if pool not in RECOMMENDATION_POOLS:
+        raise SemanticScholarFieldError(f"Unknown recommendations pool {pool!r}")
+    seed = (seed_id or "").strip()
+    if not seed:
+        return []
+    resp = get_source_http_client("semantic_scholar").get(
+        _FORPAPER_URL.format(seed),
+        params={
+            "fields": project_fields("recommendations.forpaper", fields),
+            "limit": max(1, min(int(limit or 20), 100)),
+            "from": pool,
+        },
+        timeout=15,
+    )
+    if resp.status_code in (400, 404):
+        log_contract_error("/recommendations/v1/papers/forpaper", resp, context=f"seed={seed} pool={pool}")
+        return []
+    if resp.status_code != 200:
+        raise RuntimeError(f"S2 recommendations HTTP {resp.status_code} for {seed} (pool {pool})")
+    return (resp.json() or {}).get("recommendedPapers") or []
+
 
 def recommend_for_paper(
     seed_id: str,
     *,
+    pool: str,
     limit: int = 20,
     fields: str = FIELDS,
-    pool: str = RECOMMENDATION_POOL_ALL,
 ) -> list[dict]:
-    """Call S2 `GET /recommendations/v1/papers/forpaper/{id}` (single-seed).
+    """Related papers for one seed as ALMa candidate dicts (same shape as `search_papers`).
 
-    ``seed_id`` may be a bare paperId, a `DOI:{doi}` string, a
-    `CorpusID:{id}` string, or any other S2-accepted identifier form.
-    Returns ALMa candidate dicts (same shape as `search_papers`).
-
-    This is the **all-time** related-papers lane — see `RECOMMENDATION_POOL_ALL`
-    for why `pool` must not be left at the API's `recent` default.
+    A thin adapter over `fetch_recommended_papers`; the caller names the pool.
+    A failed call is logged and answers no candidates.
     """
-
-    seed = (seed_id or "").strip()
-    if not seed:
-        return []
     try:
-        resp = get_source_http_client("semantic_scholar").get(
-            f"https://api.semanticscholar.org/recommendations/v1/papers/forpaper/{seed}",
-            params={
-                "fields": project_fields("recommendations.forpaper", fields),
-                "limit": max(1, min(int(limit or 20), 100)),
-                "from": pool,
-            },
-            timeout=15,
-        )
-        if resp.status_code != 200:
-            _log_contract_error(
-                "/recommendations/v1/papers/forpaper", resp, context=f"seed={seed}"
-            )
-            logger.debug(
-                "Semantic Scholar recommend-for-paper HTTP %d for %s",
-                resp.status_code,
-                seed,
-            )
-            return []
-        papers = (resp.json() or {}).get("recommendedPapers") or []
+        papers = fetch_recommended_papers(seed_id, pool=pool, fields=fields, limit=limit)
+    except SemanticScholarFieldError:
+        raise
     except Exception as exc:
         logger.warning("Semantic Scholar recommend-for-paper failed: %s", exc)
         return []
@@ -1158,7 +1210,7 @@ def recommend_from_seeds(
             timeout=30,
         )
         if resp.status_code != 200:
-            _log_contract_error(
+            log_contract_error(
                 "/recommendations/v1/papers", resp, context=f"pos={len(pos)} neg={len(neg)}"
             )
             logger.debug(
