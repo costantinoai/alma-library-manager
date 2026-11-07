@@ -274,61 +274,153 @@ def resolve_existing_paper_id(
     that already hold a normalized DOI can pass it through — a second
     normalization is idempotent. Returns ``None`` when no row matches;
     the caller is expected to insert one.
+
+    One-item form of :func:`resolve_existing_paper_ids`, which owns the rule:
+    the two can never drift apart.
+    """
+    probe = {"openalex_id": openalex_id, "doi": doi, "title": title, "year": year}
+    return resolve_existing_paper_ids(conn, [probe], exclude_id=exclude_id, status=status)[0]
+
+
+#: Upper bound on bound parameters per ``IN (...)`` query (SQLite allows 32766).
+_RESOLVE_CHUNK = 400
+
+
+def sqlite_lower(value: str) -> str:
+    """What SQLite's built-in ``lower()`` returns: ASCII letters only are folded."""
+    return value.translate(_ASCII_LOWER)
+
+
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def _chunks(values: list, size: int = _RESOLVE_CHUNK):
+    for start in range(0, len(values), size):
+        yield values[start : start + size]
+
+
+def resolve_existing_paper_ids(
+    conn: sqlite3.Connection,
+    items: list[dict],
+    *,
+    exclude_id: str | None = None,
+    status: str | None = None,
+) -> list[str | None]:
+    """Resolve many candidates against ``papers`` with a constant number of queries.
+
+    Each item is a mapping with any of ``openalex_id``, ``doi``, ``title``,
+    ``year``. The answer for each item is exactly what the canonical triple
+    gives for it alone (see :func:`resolve_existing_paper_id`):
+
+    1. OpenAlex id, bare or URL spelling (the bare spelling wins when a
+       database holds both);
+    2. DOI, case-insensitive, through the expression index
+       ``idx_papers_doi_lower``; the oldest row wins;
+    3. year + :func:`normalize_title_key`, oldest row first, skipping generic
+       titles when either side has an identifier and rows whose strong
+       identifiers disagree.
+
+    Why a batch: Find & Add decorated each result on its own, and on a slow
+    disk the year scan plus the DOI lookup cost ~1.5 s per result (task 100,
+    Pi trace). Here every step is one query for the whole batch, and the
+    per-year title keys are computed once per batch, not once per item.
     """
     filters: list[str] = []
-    params_tail: list[str] = []
+    filter_params: list[str] = []
     if exclude_id:
         filters.append("id != ?")
-        params_tail.append(exclude_id)
+        filter_params.append(exclude_id)
     if status:
         filters.append("status = ?")
-        params_tail.append(status)
+        filter_params.append(status)
     filter_sql = (" AND " + " AND ".join(filters)) if filters else ""
 
-    oa = bare_openalex_work_id(openalex_id)
-    if oa:
-        # Both spellings: rows from before ingest stored one form.
-        row = conn.execute(
-            f"SELECT id FROM papers WHERE openalex_id IN (?, ?){filter_sql}",
-            (oa, f"https://openalex.org/{oa}", *params_tail),
-        ).fetchone()
-        if row:
-            return str(row["id"])
+    # Step 0: normalize every probe once.
+    probes: list[tuple[str, str | None, str, int | None]] = []
+    for item in items:
+        oa = bare_openalex_work_id(item.get("openalex_id"))
+        doi_norm = normalize_doi(item.get("doi"))
+        title = item.get("title")
+        year = item.get("year")
+        # `papers.year` has INTEGER affinity, so SQLite matched "2021" to 2021;
+        # the in-memory map keys on the integer to answer the same.
+        if isinstance(year, str) and year.strip().lstrip("-").isdigit():
+            year = int(year.strip())
+        key = normalize_title_key(title) if title and year is not None else ""
+        probes.append((oa, doi_norm, key, year))
+    found: list[str | None] = [None] * len(probes)
 
-    doi_norm = normalize_doi(doi)
-    if doi_norm:
-        row = conn.execute(
-            f"SELECT id FROM papers WHERE lower(doi) = lower(?){filter_sql}",
-            (doi_norm, *params_tail),
-        ).fetchone()
-        if row:
-            return str(row["id"])
+    # Step 1: OpenAlex ids, both spellings, one query per chunk.
+    wanted_oa = sorted({oa for oa, _, _, _ in probes if oa})
+    by_oa: dict[str, str] = {}
+    by_oa_url: dict[str, str] = {}
+    for chunk in _chunks(wanted_oa, _RESOLVE_CHUNK // 2):
+        spellings = chunk + [f"https://openalex.org/{oa}" for oa in chunk]
+        rows = conn.execute(
+            f"SELECT id, openalex_id FROM papers WHERE openalex_id IN "
+            f"({','.join('?' * len(spellings))}){filter_sql}",
+            (*spellings, *filter_params),
+        ).fetchall()
+        for row in rows:
+            stored = str(row[1])
+            if stored.startswith("https://openalex.org/"):
+                by_oa_url.setdefault(stored.rsplit("/", 1)[-1], str(row[0]))
+            else:
+                by_oa.setdefault(stored, str(row[0]))
+    for index, (oa, _, _, _) in enumerate(probes):
+        if oa:
+            found[index] = by_oa.get(oa) or by_oa_url.get(oa)
 
-    if title and year is not None:
-        key = normalize_title_key(title)
-        if key:
-            rows = conn.execute(
-                f"SELECT id, title, doi, openalex_id FROM papers WHERE year = ?{filter_sql}",
-                (year, *params_tail),
-            ).fetchall()
-            for candidate_row in rows:
-                if normalize_title_key(str(candidate_row["title"] or "")) == key:
-                    # "Introduction" names many works: a short title proves
-                    # nothing once either side has an identifier to compare.
-                    if len(key) <= GENERIC_TITLE_CHARS and (
-                        doi_norm or oa or candidate_row["doi"] or candidate_row["openalex_id"]
-                    ):
-                        continue
-                    if strong_identifiers_conflict(
-                        incoming_doi=doi_norm,
-                        incoming_openalex_id=oa,
-                        candidate_doi=candidate_row["doi"],
-                        candidate_openalex_id=candidate_row["openalex_id"],
-                    ):
-                        continue
-                    return str(candidate_row["id"])
+    # Step 2: DOIs, case-insensitive, through the lower(doi) expression index.
+    wanted_doi = sorted({doi for i, (_, doi, _, _) in enumerate(probes) if doi and found[i] is None})
+    by_doi: dict[str, str] = {}
+    for chunk in _chunks(wanted_doi):
+        rows = conn.execute(
+            f"SELECT id, lower(doi) FROM papers WHERE lower(doi) IN "
+            f"({','.join(['lower(?)'] * len(chunk))}){filter_sql} ORDER BY rowid",
+            (*chunk, *filter_params),
+        ).fetchall()
+        for row in rows:
+            by_doi.setdefault(str(row[1]), str(row[0]))
+    for index, (_, doi, _, _) in enumerate(probes):
+        if found[index] is None and doi:
+            found[index] = by_doi.get(sqlite_lower(doi))
 
-    return None
+    # Step 3: year + normalized title. One read of the candidate years, title
+    # keys computed once per batch.
+    wanted_years = sorted({year for i, (_, _, key, year) in enumerate(probes) if key and found[i] is None})
+    by_title: dict[tuple, list[tuple]] = {}
+    for chunk in _chunks(wanted_years):
+        rows = conn.execute(
+            f"SELECT id, title, doi, openalex_id, year FROM papers WHERE year IN "
+            f"({','.join('?' * len(chunk))}){filter_sql} ORDER BY rowid",
+            (*chunk, *filter_params),
+        ).fetchall()
+        for row in rows:
+            row_key = normalize_title_key(str(row[1] or ""))
+            if row_key:
+                by_title.setdefault((row[4], row_key), []).append(row)
+    for index, (oa, doi_norm, key, year) in enumerate(probes):
+        if found[index] is not None or not key:
+            continue
+        for candidate_row in by_title.get((year, key), ()):
+            # "Introduction" names many works: a short title proves nothing
+            # once either side has an identifier to compare.
+            if len(key) <= GENERIC_TITLE_CHARS and (
+                doi_norm or oa or candidate_row[2] or candidate_row[3]
+            ):
+                continue
+            if strong_identifiers_conflict(
+                incoming_doi=doi_norm,
+                incoming_openalex_id=oa,
+                candidate_doi=candidate_row[2],
+                candidate_openalex_id=candidate_row[3],
+            ):
+                continue
+            found[index] = str(candidate_row[0])
+            break
+
+    return found
 
 
 def normalize_doi(doi_val: str | None) -> str | None:

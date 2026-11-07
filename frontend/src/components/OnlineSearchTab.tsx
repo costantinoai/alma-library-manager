@@ -229,6 +229,9 @@ export function OnlineSearchTab({
   const [rowStates, setRowStates] = useState<Record<string, RowState>>({})
   const [sourceProgress, setSourceProgress] = useState<Record<string, SourceProgress>>({})
   const [streamFinalised, setStreamFinalised] = useState(false)
+  // Personal-fit chips arrive after the ranked list (`personal_fit`); when
+  // scoring fails the list stands and the header says the chips are missing.
+  const [fitFailed, setFitFailed] = useState(false)
   // Author scope — populated when the query starts with `author:` so the
   // result list shows actionable author cards (Follow) instead of paper
   // cards. Mutually exclusive with `items` for a given query.
@@ -275,6 +278,7 @@ export function OnlineSearchTab({
     setRowStates({})
     setSourceProgress({})
     setStreamFinalised(false)
+    setFitFailed(false)
     setResolvedQuery(q)
 
     // Author scope branch — `author:foo` → propose authors to follow,
@@ -411,6 +415,16 @@ export function OnlineSearchTab({
             },
           }))
         } else if (event.type === 'final') {
+          // The server ends every source before `final`. A row still loading
+          // here got no answer at all, so it must not spin on (task 111).
+          setSourceProgress((prev) =>
+            Object.fromEntries(
+              Object.entries(prev).map(([source, progress]) => [
+                source,
+                progress.status === 'pending' ? { ...progress, status: 'timeout' } : progress,
+              ]),
+            ),
+          )
           setItems(event.items || [])
           setRowStates(
             Object.fromEntries(
@@ -418,6 +432,13 @@ export function OnlineSearchTab({
             ),
           )
           setStreamFinalised(true)
+        } else if (event.type === 'personal_fit') {
+          // Same items, same order, now with `like_score` / `score_breakdown`.
+          // Row states stay: the user may already have acted on a row.
+          setItems(event.items || [])
+        } else if (event.type === 'personal_fit_error') {
+          console.warn('Personal fit unavailable:', event.error)
+          setFitFailed(true)
         } else if (event.type === 'error') {
           throw new Error(event.error)
         }
@@ -660,9 +681,11 @@ export function OnlineSearchTab({
     if (yearMax) parts.push(`to ${yearMax}`)
     const status = loading
       ? streamFinalised
-        ? null
+        ? ' · personal fit…'
         : ' · ranking…'
-      : null
+      : fitFailed
+        ? ' · personal fit unavailable'
+        : null
     return (
       <p className="text-xs text-slate-500">
         <span className="font-semibold text-slate-700">{count}</span>{' '}
@@ -672,7 +695,7 @@ export function OnlineSearchTab({
         {status && <span className="text-slate-400">{status}</span>}
       </p>
     )
-  }, [items, resolvedQuery, yearMin, yearMax, loading, streamFinalised, error])
+  }, [items, resolvedQuery, yearMin, yearMax, loading, streamFinalised, fitFailed, error])
 
   const filtersActive = !!(yearMin || yearMax)
 
@@ -820,7 +843,9 @@ export function OnlineSearchTab({
                   <span className="text-critical-500">
                     {/* Fail-fast S2 lanes raise on HTTP 429 — name the
                         condition instead of a generic "error". */}
-                    · {/429|rate.?limit/i.test(progress.error ?? '') ? 'rate-limited' : 'error'}
+                    · {/429|rate.?limit/i.test(progress.error ?? '')
+                      ? 'rate-limited'
+                      : /quota/i.test(progress.error ?? '') ? 'quota spent' : 'error'}
                   </span>
                 )}
               </span>

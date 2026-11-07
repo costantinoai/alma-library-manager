@@ -734,11 +734,8 @@ function ImportQueuedDisplay({ envelope }: { envelope: ImportOperationEnvelope }
       </div>
       <p className="text-sm text-slate-600">{description}</p>
       <p className="mt-2 text-xs text-slate-500">
-        Track progress in the{' '}
-        <a href="/activity" className="font-medium text-alma-700 hover:underline">
-          Activity panel
-        </a>
-        .
+        Track progress in the <span className="font-medium text-alma-700">Activity</span> panel at the
+        bottom of the screen.
       </p>
     </div>
   )

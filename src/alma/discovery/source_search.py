@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from concurrent.futures import as_completed, wait
+from concurrent.futures import FIRST_COMPLETED, Future, wait
 from time import perf_counter
 from typing import Any
 
@@ -183,11 +183,25 @@ def resolve_source_policy(
 
 
 def _build_source_calls(
-    query, *, per_source_limit, from_year, settings, semantic_scholar_mode, enabled, s2_fail_fast=False
+    query,
+    *,
+    per_source_limit,
+    from_year,
+    settings,
+    semantic_scholar_mode,
+    enabled,
+    s2_fail_fast=False,
+    skipped: list[tuple[str, str]] | None = None,
 ):
     """Assemble the ``(source_name, thunk)`` list for the enabled discovery
     sources. Shared by ``search_across_sources`` + ``stream_across_sources`` so
     the call shape and the S2 bulk-filter pass-throughs live in one place.
+
+    An enabled source left out on purpose (OpenAlex without quota for one
+    search, Semantic Scholar in its 429 cooldown) is appended to ``skipped`` as
+    ``(source_name, reason)`` when the caller passes a list: the stream must
+    end that source's row explicitly (task 111: on a Pi a skipped S2 row spun
+    forever, because it got no event at all).
 
     ``s2_fail_fast`` (Find & Add stream only): the interactive S2 search call
     gets a 1-retry budget and raises on 429 instead of sitting in the shared
@@ -209,6 +223,8 @@ def _build_source_calls(
             "Skipping OpenAlex search lane: daily quota cannot cover one search; "
             "continuing fallback sources"
         )
+        if skipped is not None:
+            skipped.append(("openalex", "quota spent: OpenAlex's daily quota cannot cover one more search"))
     if openalex_available:
         source_calls.append(
             ("openalex", lambda: openalex_related.search_works_hybrid(query, limit=per_source_limit, from_year=from_year))
@@ -222,6 +238,10 @@ def _build_source_calls(
     ).is_in_adaptive_cooldown()
     if s2_cooling:
         logger.debug("Skipping Semantic Scholar lane: adaptive 429 cooldown active")
+        if skipped is not None:
+            skipped.append(
+                ("semantic_scholar", "rate-limited: Semantic Scholar answered 429 recently; skipped until its cooldown ends")
+            )
     if enabled["semantic_scholar"] and not s2_cooling:
         source_calls.append(
             (
@@ -565,6 +585,7 @@ def stream_across_sources(
         return
 
     per_source_limit = max(3, min(25, limit))
+    skipped: list[tuple[str, str]] = []
     source_calls = _build_source_calls(
         query,
         per_source_limit=per_source_limit,
@@ -573,6 +594,7 @@ def stream_across_sources(
         semantic_scholar_mode=semantic_scholar_mode,
         enabled=enabled,
         s2_fail_fast=s2_fail_fast,
+        skipped=skipped,
     )
 
     deadline = lane_deadline_s if lane_deadline_s is not None else DEFAULT_LANE_DEADLINE_S
@@ -581,49 +603,62 @@ def stream_across_sources(
     # Emit pending events up front so the UI can render skeletons immediately.
     for source_name, _ in source_calls:
         yield {"type": "source_pending", "source": source_name}
+    # An enabled source skipped before it started ends at once, with its reason.
+    for source_name, reason in skipped:
+        yield {"type": "source_error", "source": source_name, "error": reason, "ms": 0}
 
     executor = bounded_thread_pool(
         max(1, min(6, len(source_calls))),
         thread_name_prefix="findadd-stream",
     )
     started_at = perf_counter()
+    deadline_at = started_at + deadline if deadline_enabled else None
+    # When each lane ANSWERED, stamped by the worker thread itself. The
+    # consumer of this generator may be slow (it decorates results between
+    # events); the lane's `ms` and its deadline must not measure that.
+    answered_at: dict[Future, float] = {}
+
+    def _stamp(future: Future) -> None:
+        answered_at.setdefault(future, perf_counter())
+
+    def _answer(future: Future, source_name: str) -> dict:
+        ms = int(round((answered_at.get(future, perf_counter()) - started_at) * 1000))
+        try:
+            items = future.result() or []
+        except Exception as exc:
+            logger.debug("source %s errored: %s", source_name, exc)
+            return {"type": "source_error", "source": source_name, "error": str(exc), "ms": ms}
+        return {"type": "source_complete", "source": source_name, "items": items, "ms": ms}
+
     try:
         future_map = {
             executor.submit(bind_source_diagnostics(search_fn)): source_name
             for source_name, search_fn in source_calls
         }
-        # `as_completed(timeout=)` gives us results in completion order
-        # AND raises TimeoutError when the deadline elapses — we catch
-        # that and emit timeout events for the remaining lanes.
-        try:
-            for future in as_completed(
-                list(future_map.keys()),
-                timeout=deadline if deadline_enabled else None,
-            ):
-                source_name = future_map[future]
-                ms = int(round((perf_counter() - started_at) * 1000))
-                try:
-                    items = future.result() or []
-                    yield {
-                        "type": "source_complete",
-                        "source": source_name,
-                        "items": items,
-                        "ms": ms,
-                    }
-                except Exception as exc:
-                    logger.debug("source %s errored: %s", source_name, exc)
-                    yield {
-                        "type": "source_error",
-                        "source": source_name,
-                        "error": str(exc),
-                        "ms": ms,
-                    }
-        except TimeoutError:
+        for future in future_map:
+            future.add_done_callback(_stamp)
+        # Not `as_completed(timeout=)`: it yields every already-finished future
+        # before it looks at the clock, so a slow consumer kept a hung lane
+        # spinning until it returned on its own (minutes on a Pi, task 100).
+        # Here the clock is checked on every step, whatever the consumer did.
+        pending = set(future_map)
+        while pending:
+            remaining = None if deadline_at is None else deadline_at - perf_counter()
+            if remaining is not None and remaining <= 0:
+                break
+            done, pending = wait(pending, timeout=remaining, return_when=FIRST_COMPLETED)
+            for future in sorted(done, key=lambda f: answered_at.get(f, 0.0)):
+                yield _answer(future, future_map[future])
+        # The deadline passed. A lane that answered before it still counts;
+        # every other lane is reported as timed out and abandoned.
+        for future in sorted(pending, key=lambda f: answered_at.get(f, float("inf"))):
+            source_name = future_map[future]
+            if future.done() and answered_at.get(future, float("inf")) <= deadline_at:
+                yield _answer(future, source_name)
+                continue
+            future.cancel()
             ms = int(round((perf_counter() - started_at) * 1000))
-            for future, source_name in future_map.items():
-                if not future.done():
-                    future.cancel()
-                    yield {"type": "source_timeout", "source": source_name, "ms": ms}
+            yield {"type": "source_timeout", "source": source_name, "ms": ms}
     finally:
         executor.shutdown(wait=False)
 

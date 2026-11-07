@@ -14,7 +14,13 @@ from alma.core.concurrency import bounded_thread_pool
 from alma.core.db_write import run_write_unit
 from alma.core.resolution import arxiv_doi
 from alma.core.time import utcnow
-from alma.core.utils import is_doi_shaped, normalize_doi, resolve_existing_paper_id
+from alma.core.utils import (
+    is_doi_shaped,
+    normalize_doi,
+    resolve_existing_paper_id,
+    resolve_existing_paper_ids,
+    sqlite_lower,
+)
 from alma.discovery import similarity as sim_module
 from alma.discovery.engine import (
     build_preference_profile,
@@ -645,6 +651,7 @@ def _score_search_result(
     source_key: str,
     lexical_profile=None,
     precomputed_lexical_details: dict | None = None,
+    calibration=None,
 ) -> tuple[float, dict]:
     """Measure then rank one search hit, through the app's single ranker.
 
@@ -679,7 +686,10 @@ def _score_search_result(
         from alma.application.discovery.ranker import rank_candidate
         from alma.discovery.scoring import measure_candidate
 
-        calibration = load_calibration(db)
+        # A list scorer loads the calibration once and passes it in; reading
+        # it per result opened a connection per result (task 100).
+        if calibration is None:
+            calibration = load_calibration(db)
         candidate["score_breakdown"] = measure_candidate(
             candidate,
             preference_profile,
@@ -703,57 +713,105 @@ def _score_search_result(
         return 0.0, {}
 
 
-def _decorate_candidate(db: sqlite3.Connection, candidate: dict) -> dict:
-    """Attach library-state fields to a multi-source search candidate.
-
-    Mirrors ``_decorate_result`` but accepts the candidate shape emitted
-    by the multi-source merge (``rank_by_query_relevance`` /
-    ``search_across_sources``), which carries ``pub_url``/``url``,
-    ``num_citations``/``cited_by_count``, and an already-merged
-    ``source_apis`` list from all sources that returned the paper.
-    """
-    openalex_id = str(candidate.get("openalex_id") or "").strip()
-    doi = normalize_doi(str(candidate.get("doi") or "").strip()) or ""
-    title = str(candidate.get("title") or "").strip()
+def _candidate_year(candidate: dict) -> int | None:
     year_raw = candidate.get("year")
     try:
-        year = int(year_raw) if year_raw not in (None, "") else None
+        return int(year_raw) if year_raw not in (None, "") else None
     except (TypeError, ValueError):
-        year = None
-    existing = _find_existing_paper(
-        db,
-        openalex_id=openalex_id,
-        doi=doi,
-        title=title,
-        year=year,
+        return None
+
+
+def _decorate_candidates(db: sqlite3.Connection, candidates: list[dict]) -> list[dict]:
+    """Attach library-state fields to multi-source search candidates, in one batch.
+
+    Accepts the candidate shape emitted by the multi-source merge
+    (``rank_by_query_relevance`` / ``search_across_sources``), which carries
+    ``pub_url``/``url``, ``num_citations``/``cited_by_count``, and an
+    already-merged ``source_apis`` list from all sources that returned the
+    paper.
+
+    The Library lookup is the same as ``_find_existing_paper`` (the canonical
+    triple, then a case-insensitive exact title when the year is missing), but
+    for the whole batch at once: a constant number of queries, never one per
+    candidate. Per candidate it cost ~1.5 s on a Pi and stalled the stream
+    (task 100).
+    """
+    probes = []
+    for candidate in candidates:
+        probes.append(
+            {
+                "openalex_id": str(candidate.get("openalex_id") or "").strip(),
+                "doi": normalize_doi(str(candidate.get("doi") or "").strip()) or "",
+                "title": str(candidate.get("title") or "").strip(),
+                "year": _candidate_year(candidate),
+            }
+        )
+    paper_ids = resolve_existing_paper_ids(db, probes)
+
+    # Year-less candidates: case-insensitive exact title, oldest row first.
+    loose_titles = sorted(
+        {
+            probe["title"]
+            for probe, paper_id in zip(probes, paper_ids)
+            if paper_id is None and probe["year"] is None and probe["title"]
+        }
     )
-    url = str(
-        candidate.get("url") or candidate.get("pub_url") or ""
-    ).strip()
-    cited = candidate.get("cited_by_count")
-    if cited in (None, ""):
-        cited = candidate.get("num_citations") or 0
-    sources = candidate.get("source_apis")
-    if not isinstance(sources, list) or not sources:
-        primary = str(candidate.get("source_api") or "").strip()
-        sources = [primary] if primary else []
-    return {
-        "openalex_id": openalex_id,
-        "title": title,
-        "authors": str(candidate.get("authors") or "").strip(),
-        "abstract": str(candidate.get("abstract") or "").strip(),
-        "year": year,
-        "publication_date": candidate.get("publication_date"),
-        "journal": str(candidate.get("journal") or "").strip(),
-        "doi": doi,
-        "url": url,
-        "cited_by_count": int(cited or 0),
-        "topics": candidate.get("topics") or [],
-        "sources": sources,
-        "paper_id": str((existing["id"] if existing else "") or "") or None,
-        "paper_status": str((existing["status"] if existing else "") or "") or None,
-        "in_library": bool(existing and str(existing["status"] or "") == "library"),
-    }
+    if loose_titles:
+        by_title: dict[str, str] = {}
+        rows = db.execute(
+            f"SELECT id, lower(title) FROM papers WHERE lower(title) IN "
+            f"({','.join(['lower(?)'] * len(loose_titles))}) ORDER BY rowid",
+            loose_titles,
+        ).fetchall()
+        for row in rows:
+            by_title.setdefault(str(row[1]), str(row[0]))
+        paper_ids = [
+            paper_id
+            if paper_id is not None or probe["year"] is not None or not probe["title"]
+            else by_title.get(sqlite_lower(probe["title"]))
+            for probe, paper_id in zip(probes, paper_ids)
+        ]
+
+    found = sorted({paper_id for paper_id in paper_ids if paper_id})
+    status_by_id: dict[str, str] = {}
+    if found:
+        rows = db.execute(
+            f"SELECT id, status FROM papers WHERE id IN ({','.join('?' * len(found))})",
+            found,
+        ).fetchall()
+        status_by_id = {str(row[0]): str(row[1] or "") for row in rows}
+
+    decorated: list[dict] = []
+    for candidate, probe, paper_id in zip(candidates, probes, paper_ids):
+        url = str(candidate.get("url") or candidate.get("pub_url") or "").strip()
+        cited = candidate.get("cited_by_count")
+        if cited in (None, ""):
+            cited = candidate.get("num_citations") or 0
+        sources = candidate.get("source_apis")
+        if not isinstance(sources, list) or not sources:
+            primary = str(candidate.get("source_api") or "").strip()
+            sources = [primary] if primary else []
+        paper_status = status_by_id.get(paper_id or "") or None
+        decorated.append(
+            {
+                "openalex_id": probe["openalex_id"],
+                "title": probe["title"],
+                "authors": str(candidate.get("authors") or "").strip(),
+                "abstract": str(candidate.get("abstract") or "").strip(),
+                "year": probe["year"],
+                "publication_date": candidate.get("publication_date"),
+                "journal": str(candidate.get("journal") or "").strip(),
+                "doi": probe["doi"],
+                "url": url,
+                "cited_by_count": int(cited or 0),
+                "topics": candidate.get("topics") or [],
+                "sources": sources,
+                "paper_id": paper_id if paper_id in status_by_id else None,
+                "paper_status": paper_status,
+                "in_library": paper_status == "library",
+            }
+        )
+    return decorated
 
 
 def search_online_sources(
@@ -774,10 +832,14 @@ def search_online_sources(
     ``like_score`` / ``score_breakdown`` for the "why" chips and the
     ``sources`` provenance chip.
     """
+    ranked: list[dict] = []
     for event in stream_online_sources(db, query, limit=limit, from_year=from_year):
         if event.get("type") == "final":
-            return event.get("items") or []
-    return []
+            ranked = event.get("items") or []
+        elif event.get("type") == "personal_fit":
+            return event.get("items") or ranked
+    # No personal fit (empty result or a scorer error): the ranked list stands.
+    return ranked
 
 
 def stream_online_sources(
@@ -798,15 +860,18 @@ def stream_online_sources(
             cards immediately. No personal-fit `like_score` yet.
         {"type": "source_timeout", "source": <name>, "ms": <int>}
         {"type": "source_error",   "source": <name>, "error": <str>, "ms": <int>}
-        {"type": "final", "items": [...ranked, dedup'd, scored...], "total": <int>}
+        {"type": "final", "items": [...ranked, dedup'd, Library state...], "total": <int>}
+        {"type": "personal_fit", "items": [...the same items + like_score, score_breakdown...]}
+        {"type": "personal_fit_error", "error": <str>}   # instead, when scoring failed
 
     Ranking contract (2026-06-04): `final` items are ordered by **query
     relevance** (`rank_by_query_relevance`: cross-source RRF + query-text
     match) — search-engine semantics, what you typed decides the order.
-    Personal fit (`like_score` + `score_breakdown`) is still computed on
-    the ranked union, but only feeds the per-result "why" chips and the
-    optional client-side "Personal fit" sort; it does not reorder the
-    default list. Per-source events stay cheap (no scoring) so the user
+    Personal fit (`like_score` + `score_breakdown`) is computed on the
+    ranked union AFTER `final` is sent (task 100, 2026-11-06), and only
+    feeds the per-result "why" chips and the optional client-side
+    "Personal fit" sort; it does not reorder the list. Per-source events
+    stay cheap (no scoring, one decoration batch per source) so the user
     sees results within a few hundred milliseconds.
     """
     raw_query = (query or "").strip()
@@ -839,9 +904,10 @@ def stream_online_sources(
             source_name = event["source"]
             items = event.get("items") or []
             raw_by_source[source_name] = items
-            # Cheap decoration only (no personal-fit scoring) so the UI
-            # can render cards within ms of the source returning.
-            decorated = [_decorate_candidate(db, item) for item in items]
+            # Cheap decoration only (no personal-fit scoring), one batch per
+            # source, so the UI can render cards within ms of the source
+            # returning.
+            decorated = _decorate_candidates(db, items)
             yield {
                 "type": "source_partial",
                 "source": source_name,
@@ -852,16 +918,53 @@ def stream_online_sources(
             yield event
 
     # Final pass: dedup across sources and rank by query relevance
-    # (RRF + query-text match). Personal-fit scoring then runs once on
-    # the ranked union — chip data only, the order is NOT re-sorted.
-    # The frontend replaces its preview rows with this when `final`
-    # arrives.
+    # (RRF + query-text match). The ranked list goes out as `final` at once:
+    # it never waits for the personal scorer, whose profile build is the
+    # slowest step of a search (task 100). The frontend replaces its preview
+    # rows with it.
     ranked_raw = merge_streamed_results(
         raw_by_source, raw_query, limit=max_items, settings=source_settings
     )
     if not ranked_raw:
         yield {"type": "final", "items": [], "total": 0}
         return
+
+    ranked = [
+        {
+            **decorated,
+            # Query-relevance score (0–1) from `rank_by_query_relevance`
+            # — the rank driver, surfaced so the client can restore
+            # "Best match" order after sorting by another key.
+            "relevance": round(float(candidate.get("score") or 0.0), 4),
+        }
+        for candidate, decorated in zip(ranked_raw, _decorate_candidates(db, ranked_raw))
+    ]
+    yield {"type": "final", "items": ranked, "total": len(ranked)}
+
+    # Personal fit: chip data on the same items, in the same order. It does
+    # NOT reorder the list. A failure here costs the chips, never the list.
+    try:
+        scored = _personal_fit(db, raw_query, ranked_raw, ranked)
+    except Exception as exc:  # noqa: BLE001 - the ranked list is already out
+        logger.warning("Find & Add personal fit failed: %s", exc, exc_info=True)
+        yield {"type": "personal_fit_error", "error": str(exc)}
+        return
+    yield {"type": "personal_fit", "items": scored}
+
+
+def _personal_fit(
+    db: sqlite3.Connection,
+    raw_query: str,
+    ranked_raw: list[dict],
+    ranked: list[dict],
+) -> list[dict]:
+    """Score the ranked search results against the user's taste.
+
+    Returns ``ranked`` with ``like_score`` and ``score_breakdown`` added, in the
+    same order. The scorer inputs and the calibration are loaded once for the
+    whole list, not once per result.
+    """
+    from alma.application.discovery.calibration import load_calibration
 
     (
         scorer_settings,
@@ -872,18 +975,15 @@ def stream_online_sources(
         negative_texts,
         lexical_profile,
     ) = _build_personal_scorer(db)
+    calibration = load_calibration(db)
 
-    decorated_items: list[tuple[int, dict, dict]] = []
     candidate_texts: dict[str, str] = {}
-    for idx, candidate in enumerate(ranked_raw):
-        decorated = _decorate_candidate(db, candidate)
-        text = sim_module.build_similarity_text(
+    for idx, (candidate, decorated) in enumerate(zip(ranked_raw, ranked)):
+        candidate_texts[str(idx)] = sim_module.build_similarity_text(
             {**decorated, "topics": candidate.get("topics") or []},
             conn=db,
             paper_topics=candidate.get("topics") or [],
         ) or ""
-        decorated_items.append((idx, candidate, decorated))
-        candidate_texts[str(idx)] = text
 
     lexical_details_by_idx: dict[str, dict] = {}
     if lexical_profile is not None and candidate_texts:
@@ -895,8 +995,8 @@ def stream_online_sources(
             lexical_details_by_idx = {}
 
     scored: list[dict] = []
-    total = max(1, len(decorated_items))
-    for idx, candidate, decorated in decorated_items:
+    total = max(1, len(ranked))
+    for idx, (candidate, decorated) in enumerate(zip(ranked_raw, ranked)):
         source_relevance = float(candidate.get("score") or 0.0) or max(
             0.0, 1.0 - (idx / total)
         )
@@ -913,21 +1013,18 @@ def stream_online_sources(
             source_key=raw_query,
             lexical_profile=lexical_profile,
             precomputed_lexical_details=lexical_details_by_idx.get(str(idx)),
+            calibration=calibration,
         )
         scored.append(
             {
                 **decorated,
-                # Query-relevance score (0–1) from `rank_by_query_relevance`
-                # — the rank driver, surfaced so the client can restore
-                # "Best match" order after sorting by another key.
-                "relevance": round(float(candidate.get("score") or 0.0), 4),
                 "like_score": round(float(like_score), 2),
                 "score_breakdown": score_breakdown,
             }
         )
-    # `scored` already carries rank_by_query_relevance order — do NOT
-    # re-sort by like_score; personal fit is chip data, not the ranking.
-    yield {"type": "final", "items": scored, "total": len(scored)}
+    # `scored` keeps rank_by_query_relevance order — do NOT re-sort by
+    # like_score; personal fit is chip data, not the ranking.
+    return scored
 
 
 # Shared action -> rating contract. Matches ``alma.application.feed``.

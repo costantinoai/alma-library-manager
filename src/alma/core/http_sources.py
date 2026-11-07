@@ -7,8 +7,10 @@ handling.
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import math
+import os
 import random
 import threading
 import time
@@ -107,6 +109,50 @@ GUARDED_MAX_REDIRECTS = 5
 GUARDED_MAX_BODY_BYTES = 5_000_000
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _BODY_CHUNK = 64 * 1024
+
+
+#: An operator's egress proxy for GUARDED requests (url_safety-vetted fetches).
+TRUSTED_EGRESS_PROXY_ENV = "ALMA_TRUSTED_EGRESS_PROXY"
+
+
+def trusted_egress_proxy() -> str | None:
+    """The trusted egress proxy for guarded requests, or None when unset.
+
+    For hosts whose only way out is a proxy that resolves names itself and
+    enforces a private-address ACL (Squid on a Raspberry Pi, with no direct
+    egress and no upstream DNS for the app). With it set, guarded requests go
+    through the proxy; the local DNS resolve, the IP pin and the peer check are
+    skipped because the proxy, not this process, resolves and connects. URL
+    rules still apply and literal non-public IP addresses are still refused.
+    Unset (the default), every guarded check runs exactly as before.
+
+    Raises ``RuntimeError`` for a malformed value; startup calls this so a typo
+    fails loudly instead of sending traffic around the proxy.
+    """
+    from urllib.parse import urlsplit
+
+    raw = str(os.getenv(TRUSTED_EGRESS_PROXY_ENV, "")).strip()
+    if not raw:
+        return None
+    parts = urlsplit(raw)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise RuntimeError(
+            f"{TRUSTED_EGRESS_PROXY_ENV} must be an http(s) proxy URL such as "
+            f"http://proxy:3128, got {raw!r}"
+        )
+    return raw
+
+
+def _refuse_literal_private_host(host: str) -> None:
+    """Through a proxy, a literal non-public IP is still refused here."""
+    from alma.core.url_safety import UnsafeUrlError
+
+    try:
+        address = ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        return  # a name: the proxy resolves it and enforces its ACL
+    if not address.is_global:
+        raise UnsafeUrlError("Refused: a non-public address")
 
 
 class ResponseTooLargeError(requests.exceptions.RequestException):
@@ -622,7 +668,14 @@ class SourceHttpClient:
         if session is None:
             factory = self._policy.session_factory
             session = factory() if factory is not None else requests.Session()
-            if self._policy.guard_addresses and isinstance(session, requests.Session):
+            proxy = trusted_egress_proxy() if self._policy.guard_addresses else None
+            if proxy:
+                # The operator's proxy resolves and connects (see
+                # `trusted_egress_proxy`): no environment proxies, no pinning
+                # adapter, every guarded request goes through it.
+                session.trust_env = False
+                session.proxies = {"http": proxy, "https": proxy}
+            elif self._policy.guard_addresses and isinstance(session, requests.Session):
                 # No environment proxies, and every connection vetted (a curl
                 # session is pinned per request in `_pinned` instead).
                 session.trust_env = False
@@ -722,13 +775,24 @@ class SourceHttpClient:
                 self._concurrency_cond.notify_all()
 
     def _wait_for_slot(self) -> None:
+        """Take the next request slot for this source, then wait for it.
+
+        The slot is RESERVED under ``_rate_lock`` (mine = the later of now and
+        the next free slot; the next free slot moves one interval on) and the
+        wait happens AFTER the lock is released, under this caller's own
+        deadline. Sleeping inside the lock made every other user of it wait out
+        someone else's pacing with no deadline of its own: the next request,
+        and Find & Add's cooldown check before it asks any source (py-spy,
+        2026-11-07: a search sat ~8 s behind a background lens refresh).
+        """
         interval = self._current_min_interval()
         with self._rate_lock:
             now = time.monotonic()
-            wait = max(0.0, self._next_request_at - now)
-            if wait > 0:
-                deadline_sleep(wait)
-            self._next_request_at = time.monotonic() + interval
+            slot = max(now, self._next_request_at)
+            self._next_request_at = slot + interval
+        wait = slot - time.monotonic()
+        if wait > 0:
+            deadline_sleep(wait)
 
     def _retry_wait(self, response: requests.Response | None, attempt: int) -> float:
         if response is not None:
@@ -954,10 +1018,18 @@ class SourceHttpClient:
         from alma.core.url_safety import UnsafeUrlError, vet_url
 
         current_method = method.upper()
+        proxy = trusted_egress_proxy()
         for _hop in range(GUARDED_MAX_REDIRECTS + 1):
-            vetted = vet_url(url)
-            response = self._send(current_method, vetted.url, stream=True, allow_redirects=False, pin=vetted, **send)
-            _check_peer(response, vetted)
+            if proxy:
+                # The proxy resolves and enforces the private-address ACL; this
+                # process neither resolves nor pins, and has no peer to check.
+                vetted = vet_url(url, resolve=False)
+                _refuse_literal_private_host(vetted.host)
+                response = self._send(current_method, vetted.url, stream=True, allow_redirects=False, pin=None, **send)
+            else:
+                vetted = vet_url(url)
+                response = self._send(current_method, vetted.url, stream=True, allow_redirects=False, pin=vetted, **send)
+                _check_peer(response, vetted)
             location = response.headers.get("Location") if response.status_code in _REDIRECT_STATUSES else None
             if not location or not allow_redirects:
                 return response if stream else _read_capped(response, max_body_bytes or GUARDED_MAX_BODY_BYTES)

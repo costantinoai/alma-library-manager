@@ -22,7 +22,12 @@ from alma.core.paper_groups import (
 )
 from alma.core.sql_helpers import standalone_paper_sql
 from alma.core.time import utcnow
-from alma.core.utils import normalize_doi, normalize_title_key, resolve_existing_paper_id
+from alma.core.utils import (
+    normalize_doi,
+    normalize_title_key,
+    resolve_existing_paper_id,
+    resolve_existing_paper_ids,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -233,6 +238,37 @@ def find_paper_by_title(db: sqlite3.Connection, title: str) -> dict | None:
     """Find a paper by exact title match."""
     row = db.execute("SELECT * FROM papers WHERE title = ?", (title,)).fetchone()
     return dict(row) if row else None
+
+
+def find_existing_paper_ids(db: sqlite3.Connection, items: list[dict]) -> list[str | None]:
+    """Which of these are already a paper here? The save path's own answer, read-only.
+
+    :func:`upsert_paper` matches in this order, and so does everything that asks
+    before saving (Discovery's slate selection): a candidate both call "new"
+    can then never be saved onto a paper already chosen.
+
+    1. the canonical triple (``core.utils.resolve_existing_paper_ids``:
+       OpenAlex id, DOI, year + normalised title), one batch of queries;
+    2. the Semantic Scholar paperId, outside the triple;
+    3. for a year-less item only, the exact title (importer paths).
+
+    Returns the matched row id per item (not its group root), ``None`` for new.
+    """
+    clean = []
+    for item in items:
+        ids = {key: item.get(key) for key in ("openalex_id", "doi", "title", "year", "semantic_scholar_id")}
+        _normalize_paper_identifiers(ids)
+        clean.append(ids)
+    found = resolve_existing_paper_ids(db, clean)
+    for i, ids in enumerate(clean):
+        if found[i]:
+            continue
+        row = get_paper_by_semantic_scholar_id(db, ids["semantic_scholar_id"]) if ids["semantic_scholar_id"] else None
+        if row is None and ids["year"] is None and ids["title"]:
+            row = find_paper_by_title(db, ids["title"])
+        if row is not None:
+            found[i] = str(row["id"])
+    return found
 
 
 # Name connectives + particles that are NOT identifying — they recur across
@@ -587,28 +623,11 @@ def upsert_paper(db: sqlite3.Connection, *, auto_schedule_hydration: bool = True
             kwargs["parent_paper_id"] = parent_paper_id or resolved_parent
             parent_paper_id = kwargs["parent_paper_id"]
 
-    # Canonical triple lookup (see lessons → "Canonical paper-dedup helper
-    # lives in core.utils"). resolve_existing_paper_id refuses a title-only
-    # match when year is missing, so we do a soft title fallback below.
-    title = kwargs.get("title")
-    year = kwargs.get("year")
-    paper_id = resolve_existing_paper_id(
-        db,
-        openalex_id=kwargs.get("openalex_id"),
-        doi=kwargs.get("doi"),
-        title=title,
-        year=year,
-    )
+    # One identity question, shared with every caller that asks before saving
+    # (find_existing_paper_ids: canonical triple, then S2 paperId, then the
+    # exact title for a year-less item).
+    paper_id = find_existing_paper_ids(db, [kwargs])[0]
     existing = get_paper(db, paper_id) if paper_id else None
-
-    # S2 paperId is a fourth identifier outside the canonical triple.
-    if existing is None and kwargs.get("semantic_scholar_id"):
-        existing = get_paper_by_semantic_scholar_id(db, kwargs["semantic_scholar_id"])
-
-    # Title-only fallback for year-less callers (importer paths). Per the
-    # canonical-helper lesson this runs *after* the core helper, never instead.
-    if existing is None and year is None and title:
-        existing = find_paper_by_title(db, title)
 
     if existing:
         paper_id = existing["id"]
