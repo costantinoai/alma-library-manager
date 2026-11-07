@@ -218,6 +218,50 @@ def holdout_folds(source: Path, folds: int, holdout: int, *, origin: str = "outs
     return [ids[f * holdout:(f + 1) * holdout] for f in range(folds)]
 
 
+def reference_fold(source: Path, owner_authors: list[str]) -> dict[str, list[str]]:
+    """The works the owner cited in their own papers, as one fold (ledger 108 step 0 / 109 step 3).
+
+    Exposure-independent ground truth: what the owner cited when writing, whatever
+    ALMa showed. ``targets`` = papers here whose OpenAlex id is a work referenced by
+    a paper with one of ``owner_authors`` (OpenAlex author ids). ``hide`` = the
+    owner's own papers and the targets in the Library: their verdicts are removed,
+    so neither the owner's reference lists (graph lane) nor the saved targets can
+    point Discovery at the answer.
+    """
+    bare = sorted({a.strip().rsplit("/", 1)[-1].upper() for a in owner_authors if a.strip()})
+    if not bare:
+        raise SystemExit("--ground-truth references needs --owner-author <OpenAlex author id>")
+    conn = sqlite3.connect(f"file:{source}?immutable=1", uri=True)
+    try:
+        spellings = bare + [f"https://openalex.org/{a}" for a in bare]
+        own = [r[0] for r in conn.execute(
+            f"SELECT DISTINCT paper_id FROM publication_authors WHERE upper(openalex_id) IN ({','.join('?' * len(spellings))})",
+            [x.upper() for x in spellings],
+        )]
+        if not own:
+            raise SystemExit(f"no papers by {bare} in {source}")
+        # `publication_references.referenced_work_id` is the number of the OpenAlex work
+        # id (W123 -> 123), as `signal_projection` joins it.
+        refs = {int(r[0]) for r in conn.execute(
+            f"SELECT DISTINCT referenced_work_id FROM publication_references WHERE paper_id IN ({','.join('?' * len(own))})", own
+        ) if r[0] is not None}
+        targets: list[str] = []
+        library_targets: list[str] = []
+        for pid, oa, status in conn.execute("SELECT id, openalex_id, status FROM papers WHERE COALESCE(openalex_id, '') != '' ORDER BY id"):
+            work = str(oa).rsplit("/", 1)[-1]
+            if work[:1].upper() == "W" and work[1:].isdigit() and int(work[1:]) in refs and pid not in own:
+                targets.append(pid)
+                if status == "library":
+                    library_targets.append(pid)
+        library_own = [pid for pid, in conn.execute(
+            f"SELECT id FROM papers WHERE status = 'library' AND id IN ({','.join('?' * len(own))})", own
+        )]
+    finally:
+        conn.close()
+    return {"hide": sorted(set(library_own) | set(library_targets)), "targets": targets,
+            "owner_papers": len(own), "cited_works": len(refs)}
+
+
 # ── child: one variant, one fold, one copy ──────────────────────────────────
 
 def _hide_held_out(conn: sqlite3.Connection, ids: list[str]) -> dict[str, int]:
@@ -368,9 +412,11 @@ def run_child(spec: dict[str, Any]) -> None:
             {**meta.get(r["paper_id"], {"id": r["paper_id"]}), "rank": i + 1, "lane": r["source_type"]}
             for i, r in enumerate(rows)
         ]
+    # The papers to look for: the hidden ones themselves, or a fold's own targets
+    # (reference ground truth: the owner's cited works, most of them never hidden).
     result["held_out"] = [
         {"paper_id": pid, "rank": rank_of.get(pid, (None, None))[0], "lane": rank_of.get(pid, (None, None))[1]}
-        for pid in held
+        for pid in (spec.get("targets") or held)
     ]
     result["timings"] = timings
     result["heavy_modules_loaded"] = sorted({m.split(".")[0] for m in sys.modules if m.split(".")[0] in HEAVY_MODULES})
@@ -403,7 +449,9 @@ def write_slate_candidates(out_dir: Path, strategy: str, slate: list[dict], lens
             }, ensure_ascii=False) + "\n")
     return path
 
-def _run_one(variant: Variant, fold: int, held: list[str], args, work: Path) -> dict[str, Any]:
+def _run_one(variant: Variant, fold: int, held: list[str] | dict, args, work: Path) -> dict[str, Any]:
+    targets = held.get("targets") if isinstance(held, dict) else None
+    held = held["hide"] if isinstance(held, dict) else held
     run_dir = work / f"{variant.name}.fold{fold}"
     copy_path = run_dir / "scholar.db"
     copy_database(args.db, copy_path)
@@ -414,6 +462,7 @@ def _run_one(variant: Variant, fold: int, held: list[str], args, work: Path) -> 
         "outcome_eval": fold == 0 and not args.slates_only,
         "slate_metadata": bool(args.slates_only),
         "held_out": held,
+        "targets": targets,
         "k": args.k,
         "result": str(run_dir / "result.json"),
     }
@@ -517,7 +566,7 @@ def render_report(meta: dict[str, Any], agg: dict[str, Any]) -> str:
     out = [
         "# Settings evaluation",
         "",
-        f"Source: `{meta['db']}` · code `{meta['code']}` · {meta['finished']} · folds {meta['folds']} x {meta['holdout']} held-out papers · top {k}",
+        f"Source: `{meta['db']}` · code `{meta['code']}` · {meta['finished']} · ground truth {meta.get('ground_truth', 'library')} · folds {meta['folds']}" + (f" x {meta['holdout']} held-out papers" if meta.get("ground_truth", "library") == "library" else "") + f" · top {k}",
         "",
         "Read the intervals: two variants differ only where their intervals do not overlap (AUC), or where the",
         "paired difference interval excludes 0 (Discovery). AUC 0.5 is a coin flip. An interval that includes 0",
@@ -550,13 +599,20 @@ def render_report(meta: dict[str, Any], agg: dict[str, Any]) -> str:
     if first and first.get("n"):
         out.append(f"\nPapers judged: {first['n']}.")
     used = agg.get("folds_used", [])
-    out += ["", f"## Discovery quality (held-out Library papers found again in the Library lens top {k})", "",
-            f"Folds used: {len(used)} of {agg.get('folds_total', len(used))} (a fold counts when its refresh worked for every variant).",
-            "Hidden papers: " + (
-                "Library papers added from outside ALMa (imports, browser extension, manual and phone adds), "
-                "the exposure-independent ground truth." if meta.get("holdout_origin", "outside") == "outside"
-                else "any Library paper, including ones ALMa showed first (conditional on ALMa's exposure)."
-            ), ""]
+    if meta.get("ground_truth") == "references":
+        ref = meta.get("reference") or {}
+        out += ["", f"## Discovery quality (works cited in the owner's own papers, found in the Library lens top {k})", "",
+                f"Ground truth: {ref.get('targets')} papers here that the owner's {ref.get('owner_papers')} papers cite "
+                f"({ref.get('cited_works')} cited works in all); hidden first: {ref.get('hide')} Library papers (the owner's "
+                "own and the cited ones), so no saved verdict or reference list points at the answer. Exposure-independent.", ""]
+    else:
+        out += ["", f"## Discovery quality (held-out Library papers found again in the Library lens top {k})", "",
+                f"Folds used: {len(used)} of {agg.get('folds_total', len(used))} (a fold counts when its refresh worked for every variant).",
+                "Hidden papers: " + (
+                    "Library papers added from outside ALMa (imports, browser extension, manual and phone adds), "
+                    "the exposure-independent ground truth." if meta.get("holdout_origin", "outside") == "outside"
+                    else "any Library paper, including ones ALMa showed first (conditional on ALMa's exposure)."
+                ), ""]
     for fail in agg.get("failures", []):
         out.append(f"- **{fail['variant']} fold {fail['fold'] + 1}: lens refresh failed** — `{fail['error']}`")
     if agg.get("failures"):
@@ -619,12 +675,25 @@ def main() -> None:
                         help="no evaluation: refresh the Library lens once per variant (nothing hidden) and write "
                              "<out>/candidates_<prefix><variant>.jsonl for a blind rating set")
     parser.add_argument("--slate-prefix", default="discovery_", help="strategy name prefix for --slates-only files")
+    parser.add_argument("--ground-truth", choices=("library", "references"), default="library",
+                        help="library: hidden Library papers (folds); references: the works cited in the owner's own "
+                             "papers, one fold (needs --owner-author)")
+    parser.add_argument("--owner-author", action="append", default=[],
+                        help="OpenAlex author id of the owner (repeatable); used with --ground-truth references")
     args = parser.parse_args()
     args.db = args.db.expanduser().resolve()
     if not args.db.is_file():
         raise SystemExit(f"no database at {args.db}")
     variants = load_variants(args.variants)
-    folds = [[]] if args.slates_only else holdout_folds(args.db, args.folds, args.holdout, origin=args.holdout_origin)
+    reference = reference_fold(args.db, args.owner_author) if args.ground_truth == "references" else None
+    if args.slates_only:
+        folds: list = [[]]
+    elif reference is not None:
+        folds = [reference]
+        print(f"reference ground truth: {reference['owner_papers']} owner papers, {reference['cited_works']} cited works, "
+              f"{len(reference['targets'])} of them here; hiding {len(reference['hide'])} Library papers", file=sys.stderr)
+    else:
+        folds = holdout_folds(args.db, args.folds, args.holdout, origin=args.holdout_origin)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     work = (args.work or Path.home() / ".cache" / "alma-eval-settings" / stamp).expanduser()
     args.out.mkdir(parents=True, exist_ok=True)
@@ -643,7 +712,9 @@ def main() -> None:
             print(f"{variant.name}: {len(run['slate'])} papers → {path}", file=sys.stderr)
         return
     meta = {"db": str(args.db), "code": _code_version(), "finished": datetime.now().isoformat(timespec="seconds"),
-            "folds": args.folds, "holdout": args.holdout, "holdout_origin": args.holdout_origin, "variants_file": str(args.variants), "work": str(work)}
+            "folds": len(folds), "holdout": args.holdout, "holdout_origin": args.holdout_origin, "variants_file": str(args.variants), "work": str(work),
+            "ground_truth": args.ground_truth,
+            **({"reference": {k_: (len(v) if isinstance(v, list) else v) for k_, v in reference.items()}} if reference else {})}
     agg = aggregate(variants, runs, args.k)
     (args.out / "results.json").write_text(json.dumps({"meta": meta, **agg, "runs": runs}, indent=1, default=str), encoding="utf-8")
     (args.out / "report.md").write_text(render_report(meta, agg), encoding="utf-8")
