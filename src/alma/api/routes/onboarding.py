@@ -42,11 +42,7 @@ from alma.core.db_write import run_write_unit
 from alma.core.settings_helpers import delete_discovery_settings, upsert_discovery_setting
 from alma.core.sql_helpers import standalone_paper_sql
 from alma.core.utils import normalize_orcid
-from alma.openalex.client import (
-    _normalize_openalex_author_id,
-    fetch_author_profile,
-    find_author_by_orcid,
-)
+from alma.openalex.client import _normalize_openalex_author_id, fetch_author_record
 
 logger = logging.getLogger(__name__)
 
@@ -412,44 +408,36 @@ def resolve_owner_identity(
     Read-only — no follow, no write. The frontend shows the resolved name +
     affiliation + works count, then calls ``/ingest-owner`` on confirm.
     """
-    openalex_id = ""
-    fallback_name: str | None = None
-
     raw_openalex = (payload.openalex_id or "").strip()
     raw_orcid = (payload.orcid or "").strip()
 
+    # One lookup through the one author route: by OpenAlex id, or by ORCID
+    # (which answers with the whole profile, so no second call). A failed
+    # request raises and the app answers 502 naming OpenAlex.
     if raw_openalex:
         openalex_id = _normalize_openalex_author_id(raw_openalex)
+        if not openalex_id:
+            raise HTTPException(status_code=404, detail="Could not resolve an author.")
+        record = fetch_author_record(openalex_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail=f"OpenAlex has no author {openalex_id}.")
     elif raw_orcid:
-        # normalize_orcid validates the checksum; fall back to the raw value
-        # (find_author_by_orcid does its own light prefix strip) so a slightly
-        # off ORCID still gets one real lookup attempt.
-        lookup = normalize_orcid(raw_orcid) or raw_orcid
-        rec = find_author_by_orcid(lookup)
-        if not rec or not rec.get("id"):
-            raise HTTPException(
-                status_code=404,
-                detail="No OpenAlex author found for that ORCID.",
-            )
-        openalex_id = _normalize_openalex_author_id(str(rec.get("id")))
-        fallback_name = rec.get("display_name")
+        record = fetch_author_record(raw_orcid, by="orcid")
+        if record is None or not record.ids.get("openalex"):
+            raise HTTPException(status_code=404, detail="No OpenAlex author found for that ORCID.")
+        openalex_id = record.ids["openalex"]
     else:
         raise HTTPException(
             status_code=400, detail="Provide an ORCID or an OpenAlex id."
         )
 
-    if not openalex_id:
-        raise HTTPException(status_code=404, detail="Could not resolve an author.")
-
-    profile = fetch_author_profile(openalex_id) or {}
-    profile_orcid = profile.get("orcid")
     return OwnerProfileResponse(
         openalex_id=openalex_id,
-        name=profile.get("display_name") or fallback_name,
-        institution=profile.get("affiliation"),
-        works_count=int(profile.get("works_count") or 0),
-        cited_by_count=int(profile.get("citedby") or 0),
-        orcid=normalize_orcid(profile_orcid) if profile_orcid else (normalize_orcid(raw_orcid) or None),
+        name=record.value("name"),
+        institution=record.affiliation or None,
+        works_count=int(record.value("works_count") or 0),
+        cited_by_count=int(record.value("cited_by") or 0),
+        orcid=record.ids.get("orcid") or normalize_orcid(raw_orcid) or None,
     )
 
 

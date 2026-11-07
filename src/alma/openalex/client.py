@@ -17,6 +17,12 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 
+from alma.core.author_record import (
+    OPENALEX,
+    OPENALEX_AUTHOR_SELECT,
+    AuthorRecord,
+    author_from_openalex,
+)
 from alma.core.components import resolve_component
 from alma.core.db_write import write_section
 from alma.core.fetch_outcome import IdentifierFetchOutcome, SourceRequestError, request_json
@@ -34,6 +40,7 @@ from alma.core.utils import (
 )
 from alma.core.utils import (
     normalize_openalex_id,
+    normalize_orcid,
     utcnow_iso,
 )
 from alma.core.utils import (
@@ -43,73 +50,6 @@ from alma.openalex.http import get_client
 
 logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
-
-
-def find_author_id_by_name(name: str, mailto: str | None = None) -> str | None:
-    """The top OpenAlex author id for a name search, None when OpenAlex has nobody.
-
-    A failed request raises `SourceRequestError` (ledger 106 step 6a): an
-    outage is not "nobody by that name".
-    """
-    payload = request_json(
-        get_client(),
-        "/authors",
-        source="openalex",
-        what=f"OpenAlex author search for {name[:60]!r}",
-        params={"search": name, "per-page": 1},
-        miss_statuses=(),
-    )
-    results = payload.get("results") if isinstance(payload, dict) else None
-    if not isinstance(results, list):
-        raise SourceRequestError(f"OpenAlex author search for {name[:60]!r}: no results list", source="openalex")
-    return (results[0].get("id") if results and isinstance(results[0], dict) else None) or None
-
-
-def get_author_name_by_id(author_openalex_id: str, mailto: str | None = None) -> str | None:
-    """An OpenAlex author's display name, None when OpenAlex has no such author (404).
-
-    A failed request raises `SourceRequestError` (ledger 106 step 6a).
-    """
-    aid = _normalize_openalex_author_id(author_openalex_id)
-    if not aid:
-        return None
-    payload = request_json(
-        get_client(),
-        f"/authors/{aid}",
-        source="openalex",
-        what=f"OpenAlex author {aid}",
-        params={"select": "id,display_name"},
-    )
-    return (payload.get("display_name") if isinstance(payload, dict) else None) or None
-
-
-def find_author_by_orcid(orcid: str, mailto: str | None = None) -> dict[str, str] | None:
-    """Resolve an ORCID to an OpenAlex author record.
-
-    Returns ``{"id", "display_name"}``, or None when OpenAlex lists no author
-    with that ORCID. A failed request raises `SourceRequestError` (ledger 106
-    step 6a): an outage is not "no author has this ORCID".
-    """
-    o = (orcid or "").strip()
-    if o.startswith("http"):
-        o = o.rstrip("/").split("/")[-1]
-    if not o:
-        return None
-    payload = request_json(
-        get_client(),
-        "/authors",
-        source="openalex",
-        what=f"OpenAlex ORCID lookup {o}",
-        params={"filter": f"orcid:{o}", "per-page": 1},
-        miss_statuses=(),
-    )
-    results = payload.get("results") if isinstance(payload, dict) else None
-    if not isinstance(results, list):
-        raise SourceRequestError(f"OpenAlex ORCID lookup {o}: no results list", source="openalex")
-    if not results or not isinstance(results[0], dict):
-        return None
-    rec = results[0]
-    return {"id": rec.get("id"), "display_name": rec.get("display_name")}
 
 
 def _normalize_openalex_author_id(author_id: str) -> str:
@@ -269,204 +209,6 @@ def fetch_works_page_for_author(
         "next_cursor": next_cursor if isinstance(next_cursor, str) and next_cursor else None,
         "total": int(total_count) if isinstance(total_count, int) else None,
     }
-
-
-# Same `select` field list used by both `fetch_author_profile` (single)
-# and `batch_get_author_profiles` (pipe-filter), so the two helpers
-# always observe the same OpenAlex response shape — and downstream
-# consumers (`apply_author_profile_update`, `_ensure_authorship_row`,
-# the local-coverage shortcut in `refresh_author_works_and_vectors`)
-# can treat the two interchangeably.
-_AUTHOR_PROFILE_SELECT_FIELDS = ",".join([
-    "id", "display_name", "orcid",
-    "last_known_institutions",  # current affiliations
-    "affiliations",             # institutional history
-    "works_count", "cited_by_count",
-    "summary_stats",            # h_index, i10_index etc
-    "topics",                   # research topics
-    "counts_by_year",           # yearly citation/works counts
-    "x_concepts",              # broader concepts
-])
-
-
-def _shape_author_profile(data: dict) -> dict:
-    """Reshape a raw OpenAlex `/authors/{id}` JSON dict into the curated
-    profile shape that callers consume.
-
-    Extracted from `fetch_author_profile` so the batched
-    `batch_get_author_profiles` returns identical dicts. Keys:
-    display_name, affiliation, citedby, h_index, interests, works_count,
-    orcid, cited_by_year, institutions.
-    """
-    last_insts = data.get("last_known_institutions") or []
-    affiliation = last_insts[0].get("display_name") if last_insts else None
-
-    summary = data.get("summary_stats") or {}
-    h_index = summary.get("h_index", 0)
-
-    topics_raw = data.get("topics") or []
-    interests = [t.get("display_name") for t in topics_raw[:10] if t.get("display_name")]
-    if not interests:
-        concepts = data.get("x_concepts") or []
-        interests = [c.get("display_name") for c in concepts[:10] if c.get("display_name")]
-
-    counts = data.get("counts_by_year") or []
-    cited_by_year = {str(c["year"]): c.get("cited_by_count", 0) for c in counts if "year" in c}
-
-    affiliations_raw = data.get("affiliations") or []
-    institutions = []
-    for aff in affiliations_raw:
-        inst = aff.get("institution") or {}
-        years = aff.get("years") or []
-        institutions.append({
-            "name": inst.get("display_name", ""),
-            "country": inst.get("country_code", ""),
-            "years": years,
-        })
-
-    return {
-        "display_name": data.get("display_name"),
-        "affiliation": affiliation,
-        "citedby": data.get("cited_by_count", 0),
-        "h_index": h_index,
-        "interests": interests,
-        "works_count": data.get("works_count", 0),
-        "orcid": data.get("orcid"),
-        "cited_by_year": cited_by_year,
-        "institutions": institutions,
-    }
-
-
-def fetch_author_profile(
-    author_openalex_id: str,
-    mailto: str | None = None,
-) -> dict | None:
-    """Fetch full author profile from OpenAlex.
-
-    Returns dict with: display_name, affiliation, citedby, h_index, interests/topics,
-    works_count, url_picture (thumbnail), orcid, cited_by_year, institutions, email_domain
-    """
-    try:
-        client = get_client()
-        aid = _normalize_openalex_author_id(author_openalex_id)
-        params = {"select": _AUTHOR_PROFILE_SELECT_FIELDS}
-        resp = client.get(f"/authors/{aid}", params=params, timeout=20)
-        if resp.status_code != 200:
-            return None
-        return _shape_author_profile(resp.json() or {})
-    except Exception as e:
-        logger.warning(f"OpenAlex author profile fetch failed for '{author_openalex_id}': {e}")
-        return None
-
-
-def openalex_reachable() -> bool:
-    """Whether OpenAlex answers at all, to tell "found nothing" from "could not ask"."""
-    try:
-        return get_client().get("/authors", params={"per-page": 1, "select": "id"}, timeout=10).status_code == 200
-    except Exception as exc:
-        logger.warning("OpenAlex reachability check failed: %s", exc)
-        return False
-
-
-def openalex_author_exists(author_openalex_id: str) -> bool | None:
-    """Whether OpenAlex knows this author id. ``None`` when it could not say.
-
-    Only a 404 is a "no": a rate limit or an outage says nothing about the id,
-    and a retired id that redirects to its survivor still answers 200.
-    """
-    try:
-        aid = _normalize_openalex_author_id(author_openalex_id)
-        resp = get_client().get(f"/authors/{aid}", params={"select": "id"}, timeout=20)
-    except Exception as exc:
-        logger.warning("OpenAlex existence check failed for '%s': %s", author_openalex_id, exc)
-        return None
-    if resp.status_code == 404:
-        return False
-    return True if resp.status_code == 200 else None
-
-
-def batch_get_author_profiles(
-    openalex_author_ids: list[str],
-    batch_size: int = 50,
-    max_workers: int = 4,
-    mailto: str | None = None,
-) -> dict[str, dict]:
-    """Batched form of `fetch_author_profile`.
-
-    Uses ``GET /authors?filter=openalex_id:A1|A2|...&select=...`` to
-    fetch up to `batch_size` profiles per HTTP call (one credit each)
-    instead of one singleton lookup per author. Chunks run in parallel
-    via a small ThreadPoolExecutor.
-
-    Returns ``dict[oid_norm → profile]`` where each profile has the
-    exact same keys as `fetch_author_profile`'s return — so callers
-    can swap a per-author fetch for a `cache.get(oid)` lookup with no
-    other code changes.
-
-    Why: `_deep_refresh_all_impl` hits hundreds of authors; a single
-    pre-flight batched roundtrip pays for itself many times over.
-    """
-    raw_ids = list({_normalize_openalex_author_id(aid) for aid in openalex_author_ids if aid})
-    raw_ids = [aid for aid in raw_ids if aid]
-    if not raw_ids:
-        return {}
-
-    client = get_client()
-    batch_size = max(1, min(int(batch_size or 50), 50))
-    max_workers = max(1, int(max_workers or 1))
-    chunks = [raw_ids[i : i + batch_size] for i in range(0, len(raw_ids), batch_size)]
-
-    def _fetch_chunk(chunk_idx: int, chunk_ids: list[str]) -> dict[str, dict]:
-        """Fetch one pipe-filter chunk; halves on 400 / 414 (URL too long)."""
-        def _request(ids: list[str]) -> dict[str, dict]:
-            pipe_filter = "openalex_id:" + "|".join(
-                f"https://openalex.org/{aid}" for aid in ids
-            )
-            try:
-                resp = client.get(
-                    "/authors",
-                    params={
-                        "filter": pipe_filter,
-                        "per-page": len(ids),
-                        "select": _AUTHOR_PROFILE_SELECT_FIELDS,
-                    },
-                    timeout=30,
-                )
-            except Exception as exc:
-                logger.warning("Batch profile fetch errored for chunk %d: %s", chunk_idx, exc)
-                return {}
-            if resp.status_code == 200:
-                out: dict[str, dict] = {}
-                for item in (resp.json() or {}).get("results") or []:
-                    aid_raw = (item.get("id") or "").strip()
-                    if not aid_raw:
-                        continue
-                    aid_norm = _normalize_openalex_author_id(aid_raw)
-                    if aid_norm:
-                        out[aid_norm] = _shape_author_profile(item)
-                return out
-            if resp.status_code in {400, 414} and len(ids) > 1:
-                mid = len(ids) // 2
-                left = _request(ids[:mid])
-                right = _request(ids[mid:])
-                left.update(right)
-                return left
-            logger.warning(
-                "Batch profile fetch returned %d for chunk %d (size=%d)",
-                resp.status_code, chunk_idx, len(ids),
-            )
-            return {}
-
-        return _request(chunk_ids)
-
-    result = _run_chunked_parallel(
-        chunks, max_workers, _fetch_chunk, label="Batch author profiles"
-    )
-    logger.info(
-        "Batch author profiles: fetched %d/%d in %d batches",
-        len(result), len(raw_ids), (len(raw_ids) + batch_size - 1) // batch_size,
-    )
-    return result
 
 
 def _decode_abstract(inv_index: dict[str, list[int]] | None) -> str | None:
@@ -1015,73 +757,6 @@ def upsert_papers(works: Iterable[dict], db_path: Path = Path("./data/scholar.db
         conn.close()
 
 
-# Standard select fields for OpenAlex /authors requests.
-_AUTHORS_SELECT_FIELDS = ",".join([
-    "id", "display_name", "orcid", "ids",
-    "last_known_institutions", "affiliations",
-    "works_count", "cited_by_count", "summary_stats",
-    "topics",
-])
-
-
-def _normalize_author_detail(item: dict) -> dict[str, object]:
-    """Extract a rich author detail dict from a raw OpenAlex author response."""
-    aid = _normalize_openalex_author_id((item.get("id") or "").strip())
-
-    # ORCID
-    orcid_raw = (item.get("orcid") or "").strip()
-
-    # Institution — prefer last_known_institutions (new API), fall back to last_known_institution
-    institution = ""
-    lki = item.get("last_known_institutions") or []
-    if isinstance(lki, list) and lki:
-        institution = (lki[0].get("display_name") or "").strip() if isinstance(lki[0], dict) else ""
-    if not institution:
-        lki_old = item.get("last_known_institution") or {}
-        if isinstance(lki_old, dict):
-            institution = (lki_old.get("display_name") or "").strip()
-
-    # Summary stats
-    stats = item.get("summary_stats") or {}
-    h_index = stats.get("h_index") or 0
-    i10_index = stats.get("i10_index") or 0
-
-    # Topics (top 5)
-    topics = []
-    for t in (item.get("topics") or [])[:5]:
-        if isinstance(t, dict) and t.get("display_name"):
-            topics.append({
-                "term": (t.get("display_name") or "").strip(),
-                "score": t.get("score"),
-                "count": t.get("count"),
-            })
-
-    # Affiliations (institution history)
-    affiliations = []
-    for aff in (item.get("affiliations") or [])[:10]:
-        inst_obj = aff.get("institution") or {}
-        if isinstance(inst_obj, dict) and inst_obj.get("display_name"):
-            affiliations.append({
-                "name": (inst_obj.get("display_name") or "").strip(),
-                "country_code": (inst_obj.get("country_code") or "").strip().upper(),
-                "type": (inst_obj.get("type") or "").strip(),
-                "years": aff.get("years") or [],
-            })
-
-    return {
-        "id": aid,
-        "display_name": (item.get("display_name") or "").strip(),
-        "orcid": orcid_raw,
-        "institution": institution,
-        "works_count": item.get("works_count") or 0,
-        "cited_by_count": item.get("cited_by_count") or 0,
-        "h_index": h_index,
-        "i10_index": i10_index,
-        "topics": topics,
-        "affiliations": affiliations,
-    }
-
-
 def _run_chunked_parallel(
     chunks: list[list[str]],
     max_workers: int,
@@ -1122,50 +797,70 @@ def _run_chunked_parallel(
 
 
 def fetch_authors_outcome(
-    openalex_author_ids: list[str],
+    ids: list[str],
+    *,
+    by: Literal["openalex_id", "orcid"] = "openalex_id",
     batch_size: int = 50,
     max_workers: int = 4,
-) -> IdentifierFetchOutcome:
-    """Fetch rich author details and say, per requested id, what happened.
+) -> IdentifierFetchOutcome[AuthorRecord]:
+    """THE OpenAlex author lookup: records by OpenAlex id or ORCID, one outcome per id.
 
-    THE OpenAlex author batch primitive (ledger 106 step 6a), the author twin of
-    `fetch_works_outcome`. ``GET /authors?filter=openalex_id:A1|A2|...`` (1 credit
-    per call, up to 50 ids). Each requested id ends in one bucket, keyed by the
-    string the caller passed:
+    Ledger 106 step 6b, one ingesting route: every OpenAlex author lookup in
+    ALMa goes through here (the profile, detail, name, existence and ORCID
+    fetchers it replaced each had their own projection and converter). It asks
+    for `OPENALEX_AUTHOR_SELECT` and returns :class:`AuthorRecord` values keyed
+    by the string the caller passed. Each id ends in one bucket:
 
-    - found (``rows_by_requested_id``): the `_normalize_author_detail` dict;
-    - not found: a valid, complete answer did not contain it;
+    - found (``rows_by_requested_id``);
+    - not found: a valid, complete answer did not contain it (a 404 singleton);
     - terminal: OpenAlex rejected the id itself (400/414 on a single id);
-    - retryable: the request failed (429, 5xx, transport error, malformed
-      answer). Before, a failed chunk returned ``{}``, so an outage read as
-      "OpenAlex has no such authors".
+    - retryable: the request failed (429, 5xx, transport, malformed answer).
+
+    One or two ids, or a drained credit budget, use the free singleton
+    (``/authors/{id}``, ``/authors/orcid:{orcid}``); more go 50 per list call
+    (1 credit each). Network-off and quota refusals propagate.
     """
-    requested: dict[str, str] = {}  # normalised id -> the caller's own string
-    for raw in openalex_author_ids:
-        key = _normalize_openalex_author_id(str(raw or "")).upper()
+    normalize = (lambda v: normalize_openalex_id(v).upper()) if by == "openalex_id" else normalize_orcid
+    requested: dict[str, str] = {}  # normalised key -> the caller's own string
+    for raw in ids:
+        key = normalize(str(raw or "")) or ""
         if key and key not in requested:
             requested[key] = raw
     if not requested:
         return IdentifierFetchOutcome({}, frozenset(), frozenset(), 0)
 
     client = get_client()
+    observed_at = utcnow_iso()
     keys = list(requested)
-    size = max(1, min(int(batch_size or 50), 50))
-    chunks = [keys[i : i + size] for i in range(0, len(keys), size)]
     calls: list[int] = []  # one entry per HTTP call (list.append is thread-safe)
 
-    def request(chunk: list[str]) -> dict[str, tuple[str, dict | None]]:
+    def record_key(rec: AuthorRecord) -> str:
+        return rec.ids.get(OPENALEX, "").upper() if by == "openalex_id" else rec.ids.get("orcid", "")
+
+    def singleton(key: str) -> tuple[str, AuthorRecord | None]:
         calls.append(1)
+        try:
+            rec = fetch_author_record(key, by=by)
+        except SourceRequestError as exc:
+            if exc.status_code == 400:
+                return "terminal", None
+            logger.warning("%s, left retryable", exc)
+            return "retryable", None
+        return ("found", rec) if rec is not None else ("not_found", None)
+
+    def request(chunk: list[str]) -> dict[str, tuple[str, AuthorRecord | None]]:
+        calls.append(1)
+        values = [f"https://openalex.org/{k}" for k in chunk] if by == "openalex_id" else chunk
         try:
             payload = request_json(
                 client,
                 "/authors",
                 source="openalex",
-                what=f"OpenAlex author batch ({len(chunk)} ids)",
+                what=f"OpenAlex author batch ({len(chunk)} ids by {by})",
                 params={
-                    "filter": "openalex_id:" + "|".join(f"https://openalex.org/{k}" for k in chunk),
+                    "filter": f"{by}:" + "|".join(values),
                     "per-page": len(chunk),
-                    "select": _AUTHORS_SELECT_FIELDS,
+                    "select": OPENALEX_AUTHOR_SELECT,
                 },
                 timeout=30,
                 miss_statuses=(),
@@ -1186,23 +881,28 @@ def fetch_authors_outcome(
         if op_stats is not None:
             op_stats.batch_requests += 1
             op_stats.batch_items += len(chunk)
-        got: dict[str, dict] = {}
+        got: dict[str, AuthorRecord] = {}
         for item in results:
             if isinstance(item, dict):
-                detail = _normalize_author_detail(item)
-                if detail["id"]:
-                    got[str(detail["id"]).upper()] = detail
+                rec = author_from_openalex(item, observed_at=observed_at)
+                got.setdefault(record_key(rec), rec)
         return {k: ("found", got[k]) if k in got else ("not_found", None) for k in chunk}
 
-    merged = _run_chunked_parallel(chunks, max_workers, lambda _i, chunk: request(chunk), label="OpenAlex author batch")
-    found: dict[str, dict] = {}
+    if client.budget_drained(_SINGLETON_FALLBACK_RESERVE) or len(keys) <= 2:
+        merged = {key: singleton(key) for key in keys}
+    else:
+        size = max(1, min(int(batch_size or 50), 50))
+        chunks = [keys[i : i + size] for i in range(0, len(keys), size)]
+        merged = _run_chunked_parallel(chunks, max_workers, lambda _i, chunk: request(chunk), label="OpenAlex author batch")
+
+    found: dict[str, AuthorRecord] = {}
     missing: set[str] = set()
     rejected: set[str] = set()
     failed: set[str] = set()
     for key in keys:
-        state, detail = merged.get(key, ("retryable", None))  # a chunk that raised is retryable
-        if state == "found":
-            found[key] = detail
+        state, rec = merged.get(key, ("retryable", None))  # a chunk that raised is retryable
+        if state == "found" and rec is not None:
+            found[key] = rec
         elif state == "not_found":
             missing.add(key)
         elif state == "terminal":
@@ -1210,11 +910,11 @@ def fetch_authors_outcome(
         else:
             failed.add(key)
     logger.info(
-        "OpenAlex author fetch: %d asked, %d found, %d not found, %d rejected, %d retryable, %d calls",
-        len(keys), len(found), len(missing), len(rejected), len(failed), len(calls),
+        "OpenAlex author fetch by %s: %d asked, %d found, %d not found, %d rejected, %d retryable, %d calls",
+        by, len(keys), len(found), len(missing), len(rejected), len(failed), len(calls),
     )
     return IdentifierFetchOutcome(
-        rows_by_requested_id={requested[k]: d for k, d in found.items()},
+        rows_by_requested_id={requested[k]: r for k, r in found.items()},
         terminal_ids=frozenset(requested[k] for k in missing | rejected),
         retryable_ids=frozenset(requested[k] for k in failed),
         request_count=len(calls),
@@ -1222,46 +922,83 @@ def fetch_authors_outcome(
     )
 
 
-def batch_get_author_details(
-    openalex_author_ids: list[str],
-    batch_size: int = 50,
-    max_workers: int = 4,
-) -> dict[str, dict[str, object]]:
-    """Author details keyed by normalized OpenAlex id (found ones only).
+def fetch_author_record(author_id: str, *, by: Literal["openalex_id", "orcid"] = "openalex_id") -> AuthorRecord | None:
+    """One author's record through the free singleton, None when OpenAlex has no such author.
 
-    Thin wrapper over :func:`fetch_authors_outcome` for callers that only
-    decorate candidates with the hits. A caller that concludes "no match"
-    from a missing entry must use the outcome instead: a failed request is
-    not a miss.
+    The single-id form of :func:`fetch_authors_outcome` (which uses it for one
+    or two ids). A 404 or an empty answer is "no such author"; a failed
+    request raises `SourceRequestError`, status kept, so an outage is never
+    read as "no such author".
     """
-    outcome = fetch_authors_outcome(openalex_author_ids, batch_size=batch_size, max_workers=max_workers)
-    return {_normalize_openalex_author_id(k): d for k, d in outcome.rows_by_requested_id.items()}
-
-
-def get_author_details_singleton(author_openalex_id: str) -> dict | None:
-    """Fetch ONE author's normalized detail dict via the free singleton
-    endpoint (``GET /authors/{id}``, $0) — same shape as one entry of
-    `batch_get_author_details`'s result. The right call for per-author
-    hydration loops, where a batch-of-1 list+filter call spends a credit
-    for the same payload.
-
-    None only when OpenAlex has no such author (404 or an empty answer). A
-    failed request raises `SourceRequestError` (ledger 106 step 6a): profile
-    hydration used to stamp an outage `openalex_author_not_found`.
-    """
-    aid = _normalize_openalex_author_id(author_openalex_id)
-    if not aid:
+    key = normalize_openalex_id(author_id).upper() if by == "openalex_id" else normalize_orcid(author_id)
+    if not key:
         return None
     item = request_json(
         get_client(),
-        f"/authors/{aid}",
+        f"/authors/{key}" if by == "openalex_id" else f"/authors/orcid:{key}",
         source="openalex",
-        what=f"OpenAlex author {aid}",
-        params={"select": _AUTHORS_SELECT_FIELDS},
+        what=f"OpenAlex author {key}",
+        params={"select": OPENALEX_AUTHOR_SELECT},
     )
-    if not isinstance(item, dict) or not item:
+    if item is None:
         return None
-    return _normalize_author_detail(item)
+    if not isinstance(item, dict) or not item.get("id"):
+        raise SourceRequestError(f"OpenAlex author {key}: the answer is not an author", source="openalex")
+    return author_from_openalex(item, observed_at=utcnow_iso())
+
+
+def search_authors(
+    query: str | None = None, *, orcid: str | None = None, per_page: int = 10
+) -> list[AuthorRecord]:
+    """THE OpenAlex author search: by name, or every author profile listing an ORCID.
+
+    The search twin of :func:`fetch_authors_outcome` (ledger 106 step 6b): one
+    projection, one reader, records in OpenAlex's ranking. ``orcid`` lists the
+    split profiles OpenAlex keeps under one ORCID (alias discovery). An empty
+    list means OpenAlex answered and found nobody; a failed request raises
+    `SourceRequestError`.
+    """
+    params: dict[str, Any] = {"per-page": max(1, min(int(per_page or 10), 50)), "select": OPENALEX_AUTHOR_SELECT}
+    if orcid:
+        key = normalize_orcid(orcid)
+        if not key:
+            return []
+        params["filter"] = f"orcid:{key}"
+        what = f"OpenAlex authors with ORCID {key}"
+    else:
+        text = (query or "").strip()
+        if not text:
+            return []
+        params["search"] = text
+        what = f"OpenAlex author search for {text[:60]!r}"
+    payload = request_json(get_client(), "/authors", source="openalex", what=what, params=params, miss_statuses=())
+    results = payload.get("results") if isinstance(payload, dict) else None
+    if not isinstance(results, list):
+        raise SourceRequestError(f"{what}: no results list", source="openalex")
+    observed_at = utcnow_iso()
+    return [author_from_openalex(item, observed_at=observed_at) for item in results if isinstance(item, dict)]
+
+
+def openalex_author_exists(author_openalex_id: str) -> bool | None:
+    """Whether OpenAlex knows this author id, through the one lookup. None when it could not say.
+
+    Only a 404 is a "no": a rate limit or an outage says nothing about the id,
+    and a retired id that redirects to its survivor still answers.
+    """
+    try:
+        return fetch_author_record(author_openalex_id) is not None
+    except SourceRequestError as exc:
+        logger.warning("OpenAlex existence check failed for '%s': %s", author_openalex_id, exc)
+        return None
+
+
+def openalex_reachable() -> bool:
+    """Whether OpenAlex answers at all, to tell "found nothing" from "could not ask"."""
+    try:
+        return get_client().get("/authors", params={"per-page": 1, "select": "id"}, timeout=10).status_code == 200
+    except Exception as exc:
+        logger.warning("OpenAlex reachability check failed: %s", exc)
+        return False
 
 
 def batch_fetch_recent_works_for_authors(
@@ -1985,56 +1722,26 @@ def resolve_openalex_candidates_from_scholar(
         except Exception as e:
             logger.warning(f"OpenAlex works search failed for '{sample_title}': {e}")
 
-    # Fallback: author search by name only
+    # Fallback: author search by name only, through the one author search. A
+    # failed search raises; the identity resolver records it (ledger 106 step 6a).
     if not candidates and name:
-        try:
-            params = {"search": name, "per-page": 10, "select": "id,display_name,orcid,last_known_institution"}
-            r = client.get("/authors", params=params, timeout=20)
-            if r.status_code == 200:
-                results = (r.json() or {}).get("results", [])
-                for rec in results:
-                    aid = (rec or {}).get("id")
-                    aname = (rec or {}).get("display_name")
-                    inst = ((rec or {}).get("last_known_institution") or {}).get("display_name") if isinstance(rec, dict) else None
-                    candidates[aid] = {
-                        "openalex_id": aid,
-                        "display_name": aname,
-                        "orcid": (rec or {}).get("orcid"),
-                        "institution": inst or "",
-                        "matched_work": None,
-                        "score": 1,
-                    }
-        except Exception as e:
-            logger.warning(f"OpenAlex author search failed for '{name}': {e}")
+        for rec in search_authors(name, per_page=10):
+            aid = rec.ids.get(OPENALEX)
+            if aid:
+                candidates[aid] = {
+                    "openalex_id": aid,
+                    "display_name": rec.value("name") or "",
+                    "orcid": rec.ids.get("orcid"),
+                    "institution": rec.affiliation,
+                    "matched_work": None,
+                    "score": 1,
+                }
 
-    # Enrich the incomplete candidates in ONE pipe-filtered request instead of a
-    # singleton GET each (task 61 F6). This is the only genuine per-result
-    # enrichment loop in this module, and it is on an interactive path, so the
-    # trade is worth making explicitly: under OpenAlex's usage-based pricing a
-    # singleton entity GET is FREE and a list/filter call costs 1 credit
-    # ($0.0001 — see `_CLASS_COSTS_USD` in `openalex/http.py`). We spend that
-    # hundredth of a cent to turn N sequential round trips into one, because the
-    # user is waiting. The other singleton lookups in this module stay singleton
-    # on purpose: they fetch one author and would gain nothing but cost.
-    needs_details = [
-        aid for aid, cand in candidates.items()
-        if aid and (not cand.get("orcid") or not cand.get("institution"))
-    ]
-    details_by_id: dict[str, dict[str, object]] = {}
-    if needs_details:
-        try:
-            details_by_id = batch_get_author_details(needs_details)
-        except Exception as exc:
-            logger.warning("OpenAlex batch author enrichment failed: %s", exc)
-
+    # No profile fetch here: the identity resolver decorates its merged top
+    # candidates once, through the one author lookup (ledger 106 step 6b).
     out: list[dict[str, object]] = []
     for aid, cand in candidates.items():
         normalized_aid = _normalize_openalex_author_id(aid)
-        details = details_by_id.get(normalized_aid) or {}
-        if details:
-            cand["orcid"] = cand.get("orcid") or details.get("orcid")
-            if not cand.get("institution"):
-                cand["institution"] = details.get("institution") or cand.get("institution") or ""
         cand["openalex_url"] = f"https://openalex.org/{normalized_aid}"
         out.append(cand)
 
@@ -2480,15 +2187,6 @@ def resolve_openalex_candidates_from_metadata(
     if not candidates:
         return []
 
-    # Enrich only top-3 candidates (after scoring) with ORCID/institution
-    # details to avoid wasting API calls on low-score matches.
-    out = sorted(candidates.values(), key=lambda x: float(x.get("score") or 0.0), reverse=True)[:5]
-    # Decoration only (ORCID, institution), so the hits-only batch is enough: a
-    # failed batch leaves the fields empty and the scores untouched.
-    detail_ids = [str(c.get("openalex_id") or "") for c in out[:3] if c.get("openalex_id")]
-    details_map = batch_get_author_details(detail_ids) if detail_ids else {}
-    for cand in out[:3]:
-        det = details_map.get(_normalize_openalex_author_id(str(cand.get("openalex_id") or ""))) or {}
-        cand["orcid"] = det.get("orcid")
-        cand["institution"] = det.get("institution") or ""
-    return out
+    # The identity resolver decorates its merged top candidates once, through
+    # the one author lookup (ledger 106 step 6b): no profile fetch here.
+    return sorted(candidates.values(), key=lambda x: float(x.get("score") or 0.0), reverse=True)[:5]

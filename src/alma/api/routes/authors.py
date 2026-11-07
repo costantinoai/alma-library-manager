@@ -41,6 +41,7 @@ from alma.application.followed_authors import (
     schedule_followed_author_historical_backfill,
 )
 from alma.config import get_all_settings, get_fetch_year
+from alma.core.author_record import AuthorRecord
 from alma.core.backend import fetch_publications_by_id
 from alma.core.concurrency import bounded_thread_pool
 from alma.core.db_retry import commit_with_retry
@@ -70,8 +71,14 @@ from alma.core.utils import (
     repair_display_text,
 )
 from alma.openalex.client import _normalize_openalex_author_id as _norm_oaid
-from alma.openalex.client import find_author_by_orcid, openalex_author_exists, openalex_reachable
+from alma.openalex.client import (
+    fetch_author_record,
+    fetch_authors_outcome,
+    openalex_author_exists,
+    openalex_reachable,
+)
 from alma.openalex.client import resolve_openalex_candidates_from_scholar as _resolve_oa
+from alma.services.retry_policy import source_error_retry
 
 logger = logging.getLogger(__name__)
 
@@ -335,30 +342,6 @@ def _apply_author_resolution_result(
                 updates.append("orcid = COALESCE(NULLIF(orcid, ''), ?)")
                 params.append(normalized_orcid)
 
-    profile = result.openalex_profile or {}
-    institution = str(profile.get("institution") or "").strip()
-    if institution:
-        updates.append("affiliation = COALESCE(NULLIF(affiliation, ''), ?)")
-        params.append(institution)
-    works_count = profile.get("works_count")
-    if works_count is not None:
-        updates.append("works_count = MAX(COALESCE(works_count, 0), ?)")
-        params.append(int(works_count or 0))
-    cited_by_count = profile.get("cited_by_count")
-    if cited_by_count is not None:
-        updates.append("citedby = MAX(COALESCE(citedby, 0), ?)")
-        params.append(int(cited_by_count or 0))
-    h_index = profile.get("h_index")
-    if h_index is not None:
-        updates.append("h_index = MAX(COALESCE(h_index, 0), ?)")
-        params.append(int(h_index or 0))
-    topics = profile.get("topics") or []
-    if topics:
-        topic_terms = [str(item.get("term") or "").strip() for item in topics if str(item.get("term") or "").strip()]
-        if topic_terms:
-            updates.append("interests = COALESCE(NULLIF(interests, ''), ?)")
-            params.append(json.dumps(topic_terms))
-
     updates.append("id_resolution_status = ?")
     params.append(sticky_resolution_status(db, author_id, result.status))
     updates.append("id_resolution_reason = ?")
@@ -368,6 +351,13 @@ def _apply_author_resolution_result(
 
     params.append(author_id)
     db.execute(f"UPDATE authors SET {', '.join(updates)} WHERE id = ?", tuple(params))
+    # The selected candidate's profile goes through THE profile writer (ledger 106
+    # step 6b): this function used to write a second, narrower copy of it.
+    record = (result.openalex_profile or {}).get("record")
+    if record is not None:
+        from alma.application.author_profile import apply_author_profile_update
+
+        apply_author_profile_update(db, author_id, record)
     if result.openalex_id or result.scholar_id or result.orcid:
         # Identifier acquisition is the author equivalent of a paper insert:
         # durably join the normal hydration lane now, rather than requiring a
@@ -532,10 +522,14 @@ def _apply_author_profile_from_openalex(
     openalex_id: str | None,
     author_name: str,
     job_id: str | None = None,
-    profile_cache: dict | None = None,
-    preloaded_profile: dict | None = None,
+    profile_cache: dict[str, AuthorRecord] | None = None,
+    preloaded_profile: AuthorRecord | None = None,
 ) -> dict[str, Any]:
-    """Fetch or reuse one OpenAlex profile and persist it through the canonical writer."""
+    """Fetch or reuse one OpenAlex author record and persist it through the canonical writer.
+
+    A failed fetch is logged and writes nothing (it used to stamp
+    ``last_fetched_at`` as if the profile had been refreshed).
+    """
     from alma.api.scheduler import add_job_log
     from alma.application.author_profile import apply_author_profile_update
 
@@ -545,9 +539,18 @@ def _apply_author_profile_from_openalex(
     elif isinstance(profile_cache, dict) and profile_cache and openalex_id:
         profile = profile_cache.get(_norm_oaid(openalex_id))
     elif openalex_id:
-        from alma.openalex.client import fetch_author_profile
-
-        profile = fetch_author_profile(openalex_id)
+        try:
+            profile = fetch_author_record(openalex_id)
+        except SourceRequestError as exc:
+            if job_id:
+                add_job_log(
+                    job_id,
+                    f"Profile refresh for {author_name} skipped: {exc}",
+                    level="WARNING",
+                    step="profile_refresh",
+                    data={"reason": source_error_retry(exc)[0]},
+                )
+            return {"updated": [], "error": str(exc)}
 
     # Persist through the canonical writer in ONE gated section (BEGIN IMMEDIATE),
     # with the network fetch above already done — the writer lock is never held
@@ -880,17 +883,16 @@ def _refresh_author_cache_impl(
     *,
     mode: str,
     job_id: str | None = None,
-    profile_cache: dict[str, dict[str, Any]] | None = None,
+    profile_cache: dict[str, AuthorRecord] | None = None,
     is_batch_member: bool = False,
 ) -> dict:
     """Run incremental/deep refresh for one author.
 
     `profile_cache` is an optional mapping from normalized OpenAlex
-    author ID → profile dict (same shape as `fetch_author_profile`).
-    Bulk callers pre-fetch this via
-    `openalex_client.batch_get_author_profiles` and pass it down so
-    every per-author profile call collapses into one pipe-filter
-    roundtrip per ~50 authors.
+    author ID → `AuthorRecord`. Bulk callers pre-fetch it through the one
+    author lookup (`openalex.client.fetch_authors_outcome`) and pass it down
+    so every per-author profile call collapses into one list call per ~50
+    authors.
 
     `is_batch_member=True` flags that this call is one of N parallel
     workers under `_deep_refresh_all_impl`. In that mode the inner
@@ -950,10 +952,10 @@ def _refresh_author_cache_impl(
     pubs: list = []
     used_modern_backfill = False
     # Profile fetched inside `refresh_author_works_and_vectors` (Phase 1)
-    # — reused below to avoid a second `fetch_author_profile` round-trip
-    # per author on bulk deep refresh. None when modern backfill didn't
-    # run or its profile fetch errored.
-    backfill_profile: dict | None = None
+    # — reused below to avoid a second profile round-trip per author on bulk
+    # deep refresh. None when modern backfill didn't run or its profile fetch
+    # errored.
+    backfill_profile: AuthorRecord | None = None
     openalex_failure: Exception | None = None
     if openalex_id:
         try:
@@ -1393,21 +1395,21 @@ def _deep_refresh_all_impl(
     # Cuts 1 OpenAlex roundtrip per author down to ~1 batched call per
     # 50 authors. Failure is non-fatal — workers fall back to per-author
     # fetches via the existing path.
-    profile_cache: dict[str, dict[str, Any]] = {}
+    profile_cache: dict[str, AuthorRecord] = {}
     cache_oids = [oid for _, _, oid in work_items if oid]
     if cache_oids:
         try:
-            from alma.openalex.client import batch_get_author_profiles
-
             t_pre = utcnow()
-            profile_cache = batch_get_author_profiles(cache_oids, batch_size=50, max_workers=4)
+            prefetched = fetch_authors_outcome(cache_oids, batch_size=50, max_workers=4)
+            profile_cache = {_norm_oaid(k): rec for k, rec in prefetched.rows_by_requested_id.items()}
             if job_id:
                 add_job_log(
                     job_id,
                     (
                         f"Pre-fetched {len(profile_cache)}/{len(cache_oids)} author profiles "
-                        f"in batched pipe-filter calls "
-                        f"({(utcnow() - t_pre).total_seconds():.1f}s)"
+                        f"({len(prefetched.not_found_ids)} unknown to OpenAlex, "
+                        f"{len(prefetched.retryable_ids)} left for a per-author retry) "
+                        f"in {prefetched.request_count} calls ({(utcnow() - t_pre).total_seconds():.1f}s)"
                     ),
                     step="profile_prefetch",
                 )
@@ -2184,7 +2186,6 @@ def create_author(
         ```
     """
     try:
-        from alma.openalex.client import get_author_name_by_id
 
         scholar_id = (author.scholar_id or "").strip() or None
         openalex_id = normalize_author_id((author.openalex_id or "").strip()) or None
@@ -2236,12 +2237,11 @@ def create_author(
                 detail=f"Could not resolve a stable identity for '{author_label}' — check the identifier",
             )
 
-        name = (
-            provided_name
-            or resolution.author_name
-            or (get_author_name_by_id(resolved_openalex) if resolved_openalex else None)
-            or primary_id
-        )
+        name = provided_name or resolution.author_name
+        if not name and resolved_openalex:
+            named = fetch_author_record(resolved_openalex)
+            name = named.value("name") if named is not None else None
+        name = name or primary_id
         now_iso = utcnow().isoformat()
         status_value = resolution.status if resolution.status != "no_match" else "resolved_manual"
         reason_value = summarize_author_resolution(resolution) or "Author created"
@@ -2436,7 +2436,8 @@ def _openalex_id_for_orcid(orcid: str) -> str | None:
     OpenAlex has no author for the ORCID.
     """
     try:
-        return str((find_author_by_orcid(orcid) or {}).get("id") or "") or None
+        record = fetch_author_record(orcid, by="orcid")
+        return record.ids.get("openalex") if record is not None else None
     except SourceRequestError as exc:
         logger.warning("ORCID %s: OpenAlex lookup failed, left to the background lookup: %s", orcid, exc)
         return None

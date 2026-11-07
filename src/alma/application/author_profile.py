@@ -26,6 +26,7 @@ import logging
 import sqlite3
 from typing import Any
 
+from alma.core.author_record import AuthorRecord
 from alma.core.db_write import commit_unless_gated
 from alma.core.time import utcnow
 
@@ -44,9 +45,14 @@ def _json_or_none(value: Any) -> str | None:
 def apply_author_profile_update(
     db: sqlite3.Connection,
     author_id: str,
-    profile: dict[str, Any] | None,
+    profile: AuthorRecord | None,
 ) -> dict[str, Any]:
-    """Persist every field returned by `fetch_author_profile`.
+    """Persist an author record (any source), field by field.
+
+    THE author profile writer for every source (ledger 106 step 6b): OpenAlex,
+    S2 and a resolved identity candidate all hand it an `AuthorRecord`. Only
+    fields the source answered with a value are written; a field it was not
+    asked for, or answered "none", leaves the column alone.
 
     Semantics:
 
@@ -83,13 +89,13 @@ def apply_author_profile_update(
     # currently have either the placeholder (id string) or an empty row,
     # but we never clobber a user-curated override. "Canonical" here =
     # upgrade-only.
-    display_name = str(profile.get("display_name") or "").strip()
+    display_name = str(profile.value("name") or "").strip()
     if display_name:
         fields.append("name = CASE WHEN COALESCE(NULLIF(TRIM(name), ''), '') IN ('', ?) THEN ? ELSE name END")
         params.extend([author_key, display_name])
         changed.append("name")
 
-    affiliation = str(profile.get("affiliation") or "").strip()
+    affiliation = profile.affiliation
     if affiliation:
         fields.append("affiliation = COALESCE(NULLIF(TRIM(affiliation), ''), ?)")
         params.append(affiliation)
@@ -98,7 +104,7 @@ def apply_author_profile_update(
         # Nothing new — preserve existing.
         pass
 
-    orcid = str(profile.get("orcid") or "").strip()
+    orcid = str(profile.ids.get("orcid") or "").strip()
     if orcid:
         from alma.core.utils import normalize_orcid
 
@@ -137,16 +143,13 @@ def apply_author_profile_update(
         params.append(numeric)
         changed.append(col)
 
-    if "citedby" in profile or "cited_by_count" in profile:
-        _monotonic("citedby", profile.get("citedby", profile.get("cited_by_count", 0)))
-    if "h_index" in profile:
-        _monotonic("h_index", profile.get("h_index", 0))
-    if "works_count" in profile:
-        _monotonic("works_count", profile.get("works_count", 0))
+    for column, name in (("citedby", "cited_by"), ("h_index", "h_index"), ("works_count", "works_count")):
+        if profile.value(name) is not None:
+            _monotonic(column, profile.value(name))
 
     # Topics — overwrite with fresh JSON when non-empty, preserve otherwise.
-    interests = profile.get("interests")
-    if isinstance(interests, list) and interests:
+    interests = list(profile.value("topics") or ())
+    if interests:
         serialised = _json_or_none(interests)
         if serialised:
             fields.append("interests = ?")
@@ -154,8 +157,8 @@ def apply_author_profile_update(
             changed.append("interests")
 
     # Institution history — replace wholesale when fresh list is non-empty.
-    institutions = profile.get("institutions")
-    if isinstance(institutions, list) and institutions:
+    institutions = [inst.as_json() for inst in profile.value("institution_history") or ()]
+    if institutions:
         serialised = _json_or_none(institutions)
         if serialised:
             fields.append("institutions = ?")
@@ -163,20 +166,13 @@ def apply_author_profile_update(
             changed.append("institutions")
 
     # Cited-by-year time series — same pattern.
-    cited_by_year = profile.get("cited_by_year")
+    cited_by_year = profile.value("cited_by_year")
     if cited_by_year:
         serialised = _json_or_none(cited_by_year)
         if serialised:
             fields.append("cited_by_year = ?")
             params.append(serialised)
             changed.append("cited_by_year")
-
-    # url_picture — thumbnail if OpenAlex returned one.
-    url_picture = str(profile.get("url_picture") or "").strip()
-    if url_picture:
-        fields.append("url_picture = COALESCE(NULLIF(TRIM(url_picture), ''), ?)")
-        params.append(url_picture)
-        changed.append("url_picture")
 
     fields.append("last_fetched_at = ?")
     params.append(utcnow().isoformat())

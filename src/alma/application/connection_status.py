@@ -717,13 +717,19 @@ def _read_owner(db: sqlite3.Connection) -> Reading:
 
 
 def _check_owner(reading: Reading) -> dict[str, Any]:
-    from alma.openalex.client import fetch_author_profile
+    from alma.core.fetch_outcome import SourceRequestError
+    from alma.openalex.client import fetch_author_record
 
     openalex_id = str(reading.context.get("openalex_id") or "")
-    profile = fetch_author_profile(openalex_id) if openalex_id else None
-    if profile:
-        return {"ok": True, "message": f"OpenAlex has this profile: {profile.get('display_name')}."}
-    return {"ok": None, "message": "OpenAlex did not return this profile, so it could not be confirmed."}
+    if not openalex_id:
+        return {"ok": None, "message": "This profile has no OpenAlex id to look up."}
+    try:
+        record = fetch_author_record(openalex_id)
+    except SourceRequestError as exc:
+        return {"ok": None, "message": f"OpenAlex could not be asked ({exc}), so the profile could not be confirmed."}
+    if record is None:
+        return {"ok": False, "message": f"OpenAlex has no author {openalex_id}."}
+    return {"ok": True, "message": f"OpenAlex has this profile: {record.value('name')}."}
 
 
 def _read_ai(db: sqlite3.Connection) -> Reading:

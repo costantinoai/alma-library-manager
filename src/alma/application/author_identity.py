@@ -15,7 +15,7 @@ bioRxiv / psyRxiv). This one does both, so the Settings UI can surface
 
 Tiers, in priority order:
 
-    1.00  ``orcid_direct``          ORCID + OpenAlex match via ``find_author_by_orcid``
+    1.00  ``orcid_direct``          ORCID + OpenAlex match via the one author lookup (``fetch_author_record``, by ORCID)
     0.95  ``openalex_provided``     Caller supplied a valid OpenAlex author id
     0.90  ``scholar_bridge``        Google Scholar → OpenAlex via bridge
     0.85  ``semantic_scholar``      S2 paper match surfaces preprint externalIds

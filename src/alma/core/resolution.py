@@ -34,12 +34,11 @@ from alma.openalex.client import (
     _normalize_work,
     batch_fetch_works_by_dois,
     batch_fetch_works_by_openalex_ids,
+    fetch_author_record,
     fetch_authors_outcome,
-    find_author_by_orcid,
-    find_author_id_by_name,
-    get_author_name_by_id,
     resolve_openalex_candidates_from_metadata,
     resolve_openalex_candidates_from_scholar,
+    search_authors,
     search_works_by_title,
 )
 from alma.openalex.http import get_client
@@ -427,24 +426,28 @@ def _hydrate_openalex_author_candidates(
                 f"OpenAlex author details failed for {len(outcome.retryable_ids)} candidate(s)", source="openalex"
             )
         )
-    details_by_id = {_normalize_openalex_author_id(k): d for k, d in outcome.rows_by_requested_id.items()}
+    records = {_normalize_openalex_author_id(k): r for k, r in outcome.rows_by_requested_id.items()}
     out: list[dict[str, Any]] = []
     for candidate in candidates:
         openalex_id = _normalize_openalex_author_id(str(candidate.get("openalex_id") or ""))
-        detail = details_by_id.get(openalex_id) or {}
+        record = records.get(openalex_id)
         enriched = dict(candidate)
-        if detail:
-            enriched["display_name"] = str(detail.get("display_name") or candidate.get("display_name") or "").strip()
-            enriched["orcid"] = normalize_orcid(str(detail.get("orcid") or candidate.get("orcid") or "")) or str(candidate.get("orcid") or "").strip()
-            enriched["institution"] = str(detail.get("institution") or candidate.get("institution") or "").strip()
-            enriched["works_count"] = int(detail.get("works_count") or 0)
-            enriched["cited_by_count"] = int(detail.get("cited_by_count") or 0)
-            enriched["topics"] = detail.get("topics") or []
-            if detail.get("display_name"):
+        if record is not None:
+            # The record rides along: whoever applies this candidate writes the
+            # profile through the one profile writer.
+            enriched["record"] = record
+            name = record.value("name") or ""
+            enriched["display_name"] = name or str(candidate.get("display_name") or "").strip()
+            enriched["orcid"] = record.ids.get("orcid") or str(candidate.get("orcid") or "").strip()
+            enriched["institution"] = record.affiliation or str(candidate.get("institution") or "").strip()
+            enriched["works_count"] = record.value("works_count") or 0
+            enriched["cited_by_count"] = record.value("cited_by") or 0
+            enriched["topics"] = list(record.value("topics") or ())
+            if name:
                 ratio = SequenceMatcher(
                     None,
                     _normalize_text(str(candidate.get("display_name") or "")),
-                    _normalize_text(str(detail.get("display_name") or "")),
+                    _normalize_text(name),
                 ).ratio()
                 enriched["score"] = round(float(enriched.get("score") or 0.0) + (0.75 if ratio >= 0.9 else 0.25), 3)
         if author_name:
@@ -540,12 +543,12 @@ def resolve_author_identity(
         )
 
     if resolved_orcid:
-        candidate = ask(lambda: find_author_by_orcid(resolved_orcid), None)
-        if candidate:
+        candidate = ask(lambda: fetch_author_record(resolved_orcid, by="orcid"), None)
+        if candidate is not None and candidate.ids.get("openalex"):
             openalex_candidates.append(
                 {
-                    "openalex_id": _normalize_openalex_author_id(str(candidate.get("id") or "")),
-                    "display_name": str(candidate.get("display_name") or "").strip(),
+                    "openalex_id": candidate.ids["openalex"],
+                    "display_name": candidate.value("name") or "",
                     "score": 11.5,
                     "source": "orcid_openalex",
                     "orcid": resolved_orcid,
@@ -560,7 +563,7 @@ def resolve_author_identity(
             )
 
     if resolved_scholar_id:
-        scholar_to_openalex = resolve_openalex_candidates_from_scholar(resolved_scholar_id)
+        scholar_to_openalex = ask(lambda: resolve_openalex_candidates_from_scholar(resolved_scholar_id), [])
         for candidate in scholar_to_openalex:
             normalized_id = _normalize_openalex_author_id(str(candidate.get("openalex_id") or candidate.get("id") or ""))
             openalex_candidates.append(
@@ -590,11 +593,12 @@ def resolve_author_identity(
                 candidate["source"] = "openalex_metadata"
                 openalex_candidates.append(candidate)
         else:
-            fallback_by_name = ask(lambda: find_author_id_by_name(resolved_name), None)
+            by_name = ask(lambda: search_authors(resolved_name, per_page=1), [])
+            fallback_by_name = by_name[0].ids.get("openalex") if by_name else None
             if fallback_by_name:
                 openalex_candidates.append(
                     {
-                        "openalex_id": _normalize_openalex_author_id(fallback_by_name),
+                        "openalex_id": fallback_by_name,
                         "display_name": resolved_name,
                         "score": 4.5,
                         "source": "openalex_name_search",
@@ -663,7 +667,8 @@ def resolve_author_identity(
         )
 
     if resolved_openalex_id and not resolved_name:
-        resolved_name = ask(lambda: get_author_name_by_id(resolved_openalex_id), None) or resolved_name
+        named = ask(lambda: fetch_author_record(resolved_openalex_id), None)
+        resolved_name = (named.value("name") if named is not None else None) or resolved_name
 
     openalex_profile = None
     if top_openalex:

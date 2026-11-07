@@ -9,16 +9,21 @@ from __future__ import annotations
 
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Generic, TypeVar
 
 import requests
 
 from alma.core.network_policy import ExternalAccessError
 
+R = TypeVar("R")
+
 
 @dataclass(frozen=True)
-class IdentifierFetchOutcome:
+class IdentifierFetchOutcome(Generic[R]):
     """Result of a batched lookup, keyed by the id the CALLER asked for.
+
+    ``R`` is what a found id maps to: a raw provider row (works, S2) or a record
+    (OpenAlex authors, `core.author_record.AuthorRecord`).
 
     `terminal_ids` include rejected ids and successful lookups with no match.
     `not_found_ids` identifies the latter so callers need not report normal
@@ -28,7 +33,7 @@ class IdentifierFetchOutcome:
     permanent `terminal_no_match` stamps.
     """
 
-    rows_by_requested_id: dict[str, dict]
+    rows_by_requested_id: dict[str, R]
     terminal_ids: frozenset[str]
     retryable_ids: frozenset[str]
     request_count: int

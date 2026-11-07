@@ -23,6 +23,7 @@ from alma.application.author_affiliation import (
     score_affiliation_candidates,
 )
 from alma.application.author_profile import apply_author_profile_update
+from alma.core.author_record import OPENALEX_AUTHOR_SELECT, author_from_s2
 from alma.core.db_write import write_section
 from alma.core.fetch_outcome import SourceRequestError, request_json
 from alma.core.time import utcnow
@@ -39,9 +40,8 @@ from alma.core.utils import (
 from alma.discovery.orcid import fetch_record_by_orcid
 from alma.discovery.semantic_scholar import IdentifierFetchOutcome
 from alma.openalex.client import (
-    _AUTHORS_SELECT_FIELDS,
     _normalize_openalex_author_id,
-    get_author_details_singleton,
+    fetch_author_record,
 )
 from alma.services.retry_policy import (
     TRANSIENT_RETRY_AFTER,
@@ -98,7 +98,7 @@ they are an *observed* gap, not pending repair, and must never be presented as
 work the user can run away (the same fixable/observed split the seed card uses)."""
 OPENALEX_AUTHOR_FIELDS_KEY = (
     "openalex_authors:"
-    + hashlib.sha1(_AUTHORS_SELECT_FIELDS.encode("utf-8")).hexdigest()[:12]
+    + hashlib.sha1(OPENALEX_AUTHOR_SELECT.encode("utf-8")).hexdigest()[:12]
 )
 ORCID_FIELDS_KEY = "orcid_record_v1"
 # v2: `aliases` left the S2 author projection (2026-11-07). Under v1 every
@@ -492,20 +492,6 @@ def _author_row(conn: sqlite3.Connection, author_id: str) -> sqlite3.Row | None:
     return conn.execute("SELECT * FROM authors WHERE id = ?", (author_id,)).fetchone()
 
 
-def _profile_from_openalex_detail(detail: dict[str, Any]) -> dict[str, Any]:
-    topics = detail.get("topics") if isinstance(detail.get("topics"), list) else []
-    return {
-        "display_name": detail.get("display_name"),
-        "affiliation": detail.get("institution"),
-        "orcid": detail.get("orcid"),
-        "citedby": detail.get("cited_by_count"),
-        "h_index": detail.get("h_index"),
-        "works_count": detail.get("works_count"),
-        "interests": [t.get("term") for t in topics if isinstance(t, dict) and t.get("term")],
-        "institutions": detail.get("affiliations") if isinstance(detail.get("affiliations"), list) else [],
-    }
-
-
 def _hydrate_openalex(conn: sqlite3.Connection, row: sqlite3.Row, purposes: tuple[str, ...]) -> dict[str, Any]:
     author_id = str(row["id"])
     lookup_key = _lookup_key(OPENALEX_SOURCE, row)
@@ -531,7 +517,7 @@ def _hydrate_openalex(conn: sqlite3.Connection, row: sqlite3.Row, purposes: tupl
 
     # Free singleton GET ($0) — a batch-of-1 list+filter call here spent one
     # credit per hydrated author for the identical payload.
-    detail = get_author_details_singleton(oid)
+    record = fetch_author_record(oid)
     # ONE gated write window for the profile + affiliation writes, opened AFTER
     # the OpenAlex fetch above so the writer lock is never held across network.
     # The no-detail terminal write returns from inside the section (committed on
@@ -539,7 +525,7 @@ def _hydrate_openalex(conn: sqlite3.Connection, row: sqlite3.Row, purposes: tupl
     # (record_orcid_aliases), so it must run with NO gate held.
     filled_by_purpose: dict[str, list[str]] = {}
     with write_section(conn, label="author hydrate: openalex profile/affiliation"):
-        if not detail:
+        if record is None:
             for purpose in purposes:
                 _upsert_enrichment_status(
                     conn,
@@ -554,7 +540,7 @@ def _hydrate_openalex(conn: sqlite3.Connection, row: sqlite3.Row, purposes: tupl
             return {"source": OPENALEX_SOURCE, "status": TERMINAL_NO_MATCH_STATUS, "filled": []}
 
         if PROFILE_PURPOSE in purposes:
-            result = apply_author_profile_update(conn, author_id, _profile_from_openalex_detail(detail))
+            result = apply_author_profile_update(conn, author_id, record)
             filled_by_purpose[PROFILE_PURPOSE] = list(result.get("updated") or [])
             _upsert_enrichment_status(
                 conn,
@@ -564,14 +550,14 @@ def _hydrate_openalex(conn: sqlite3.Connection, row: sqlite3.Row, purposes: tupl
                 lookup_key=lookup_key,
                 fields_key=fields_key,
                 status="enriched" if filled_by_purpose[PROFILE_PURPOSE] else "unchanged",
-                fields_requested=["display_name", "orcid", "works_count", "cited_by_count", "summary_stats", "topics"],
+                fields_requested=OPENALEX_AUTHOR_SELECT.split(","),
                 fields_filled=filled_by_purpose[PROFILE_PURPOSE],
             )
 
         if AFFILIATION_PURPOSE in purposes:
             evidence_count = 0
             _clear_affiliation_evidence(conn, author_id=author_id, source=OPENALEX_SOURCE)
-            institution = str(detail.get("institution") or "").strip()
+            institution = record.affiliation
             if institution:
                 if _insert_affiliation_evidence(
                     conn,
@@ -584,16 +570,13 @@ def _hydrate_openalex(conn: sqlite3.Connection, row: sqlite3.Row, purposes: tupl
                     evidence_url=f"https://openalex.org/{oid}",
                 ):
                     evidence_count += 1
-            for aff in detail.get("affiliations") or []:
-                if not isinstance(aff, dict):
-                    continue
-                years = aff.get("years") if isinstance(aff.get("years"), list) else []
-                latest = max([int(y) for y in years if str(y).isdigit()], default=None)
+            for inst in record.value("institution_history") or ():
+                latest = max(inst.years, default=None)
                 if _insert_affiliation_evidence(
                     conn,
                     author_id=author_id,
                     source=OPENALEX_SOURCE,
-                    institution_name=str(aff.get("name") or ""),
+                    institution_name=inst.name,
                     role="affiliation",
                     start_date=str(latest) if latest else None,
                     is_current=bool(latest and latest >= utcnow().year - 2),
@@ -627,7 +610,7 @@ def _hydrate_openalex(conn: sqlite3.Connection, row: sqlite3.Row, purposes: tupl
             alias_result = record_orcid_aliases(
                 conn,
                 author_id,
-                known_orcid=detail.get("orcid"),
+                known_orcid=record.ids.get("orcid"),
             )
             alias_count = int(alias_result.get("aliases_recorded") or alias_result.get("recorded") or 0)
         except Exception as exc:
@@ -741,13 +724,9 @@ def _hydrate_s2(
             return {"source": S2_SOURCE, "status": TERMINAL_NO_MATCH_STATUS, "filled": []}
 
         if PROFILE_PURPOSE in purposes:
-            profile = {
-                "display_name": data.get("name"),
-                "citedby": data.get("citationCount"),
-                "h_index": data.get("hIndex"),
-                "works_count": data.get("paperCount"),
-            }
-            result = apply_author_profile_update(conn, author_id, profile)
+            result = apply_author_profile_update(
+                conn, author_id, author_from_s2(data, observed_at=_utcnow_iso())
+            )
             filled = list(result.get("updated") or [])
             filled_by_purpose[PROFILE_PURPOSE] = filled
             _upsert_enrichment_status(

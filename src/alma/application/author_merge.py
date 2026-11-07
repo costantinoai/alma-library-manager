@@ -969,8 +969,9 @@ def discover_aliases_via_orcid(
         discovered yet"; the helper does not raise).
       - The ORCID is uniquely held by the primary.
     """
+    from alma.core.fetch_outcome import SourceRequestError
     from alma.openalex.client import _normalize_openalex_author_id as _norm_oaid
-    from alma.openalex.http import get_client
+    from alma.openalex.client import fetch_author_record, search_authors
 
     primary_oid = (primary_openalex_id or "").strip()
     if not primary_oid:
@@ -978,71 +979,22 @@ def discover_aliases_via_orcid(
     primary_oid_norm = _norm_oaid(primary_oid) or primary_oid
 
     try:
-        # All OpenAlex HTTP goes through the shared client singleton (API-key
-        # auth, rate-limit tracking, retries) — the same path every other client
-        # helper uses. The legacy module-level `_session(mailto)` was removed;
-        # importing it here was a dead reference that made EVERY ORCID discovery
-        # raise ImportError, silently zeroing the whole dedup sweep. `mailto`
-        # stays on the signature for callers; the polite pool is the client's job.
-        client = get_client()
+        # Both requests go through the one author route (ledger 106 step 6b):
+        # the primary's record by id, then every profile listing its ORCID.
         orcid_bare = normalize_orcid(known_orcid or "") or ""
         if not orcid_bare:
-            # Step 1 — fetch the primary's ORCID.
-            primary_resp = client.get(
-                f"/authors/{primary_oid_norm}",
-                params={"select": "id,display_name,orcid"},
-                timeout=20,
-            )
-            if primary_resp.status_code != 200:
-                return {
-                    "primary_openalex_id": primary_oid_norm,
-                    "orcid": None,
-                    "aliases": [],
-                    "lookup_error": f"OpenAlex answered HTTP {primary_resp.status_code}",
-                }
-            primary_data = primary_resp.json() or {}
-            orcid_url = (primary_data.get("orcid") or "").strip()
-            if not orcid_url:
-                return {
-                    "primary_openalex_id": primary_oid_norm,
-                    "orcid": None,
-                    "aliases": [],
-                }
-            # OpenAlex returns the ORCID as a full URL — funnel through the
-            # canonical helper so the OpenAlex `orcid:` filter and the local
-            # `authors.orcid` column see the same form.
-            orcid_bare = normalize_orcid(orcid_url) or ""
+            primary = fetch_author_record(primary_oid_norm)
+            orcid_bare = (primary.ids.get("orcid") or "") if primary is not None else ""
         if not orcid_bare:
             return {
                 "primary_openalex_id": primary_oid_norm,
                 "orcid": None,
                 "aliases": [],
             }
-
-        # Step 2 — query all OpenAlex authors with the same ORCID.
-        per_page = max(1, min(int(limit or 10), 25))
-        resp = client.get(
-            "/authors",
-            params={
-                "filter": f"orcid:{orcid_bare}",
-                "per-page": per_page,
-                "select": "id,display_name,last_known_institutions,works_count",
-            },
-            timeout=20,
-        )
-        if resp.status_code != 200:
-            return {
-                "primary_openalex_id": primary_oid_norm,
-                "orcid": orcid_bare,
-                "aliases": [],
-                "lookup_error": f"OpenAlex answered HTTP {resp.status_code}",
-            }
-        rows = (resp.json() or {}).get("results") or []
-    except Exception as exc:
-        from alma.core.network_policy import ExternalAccessError
-
-        if isinstance(exc, ExternalAccessError):
-            raise
+        records = search_authors(orcid=orcid_bare, per_page=max(1, min(int(limit or 10), 25)))
+    except SourceRequestError as exc:
+        # Only a failed request is "could not be reached"; network-off refusals
+        # and local errors propagate.
         logger.warning(
             "discover_aliases_via_orcid failed for %s: %s", primary_oid_norm, exc,
         )
@@ -1054,25 +1006,16 @@ def discover_aliases_via_orcid(
         }
 
     aliases: list[dict] = []
-    for row in rows:
-        oid_raw = str(row.get("id") or "").strip()
-        if not oid_raw:
+    for rec in records:
+        oid = rec.ids.get("openalex") or ""
+        if not oid or oid.lower() == primary_oid_norm.lower():
             continue
-        oid = _norm_oaid(oid_raw) or oid_raw
-        if oid.lower() == primary_oid_norm.lower():
-            continue
-        # Last known institution may come back as a list (new API) or
-        # absent. Pick the first display_name available.
-        institution = ""
-        lki = row.get("last_known_institutions") or []
-        if isinstance(lki, list) and lki and isinstance(lki[0], dict):
-            institution = str(lki[0].get("display_name") or "").strip()
         aliases.append(
             {
                 "openalex_id": oid,
-                "display_name": str(row.get("display_name") or "").strip(),
-                "institution": institution,
-                "works_count": int(row.get("works_count") or 0),
+                "display_name": rec.value("name") or "",
+                "institution": rec.affiliation,
+                "works_count": int(rec.value("works_count") or 0),
             }
         )
     return {
