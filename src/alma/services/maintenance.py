@@ -1700,8 +1700,14 @@ def migrate_maintenance_config(conn: sqlite3.Connection) -> list[dict[str, Any]]
 
     Called at startup, never from GET. Corrections are returned for startup logs
     and old keys are deleted so forward code has exactly one interpretation.
+
+    It stays here rather than in ``core.migrations``: besides moving the legacy
+    keys it seeds the current keys of every task in the live ``REGISTRY``, and
+    a frozen, versioned migration would stop seeding a task added later. Its
+    writes go through the one ``discovery_settings`` writer.
     """
     from alma.application.discovery import upsert_setting
+    from alma.core.settings_helpers import delete_discovery_settings
 
     corrections: list[dict[str, Any]] = []
     for task in REGISTRY.values():
@@ -1739,13 +1745,11 @@ def migrate_maintenance_config(conn: sqlite3.Connection) -> list[dict[str, Any]]
             )
             upsert_setting(conn, _setting_key(task.key, "request_batch_size"), str(value))
 
-        conn.execute(
-            "DELETE FROM discovery_settings WHERE key IN (?, ?, ?)",
-            (
-                _setting_key(task.key, "enabled"),
-                _setting_key(task.key, "daily_cap"),
-                _setting_key(task.key, "batch_size"),
-            ),
+        delete_discovery_settings(
+            conn,
+            _setting_key(task.key, "enabled"),
+            _setting_key(task.key, "daily_cap"),
+            _setting_key(task.key, "batch_size"),
         )
     return corrections
 
