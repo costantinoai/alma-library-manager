@@ -674,12 +674,22 @@ class SpecterEmbedder:
         return "cpu"
 
     def _load_model(self):
-        """Load SPECTER2 base and the configured adapter on first use."""
+        """Load SPECTER2 base and the configured adapter on first use.
+
+        The local cache is read first, with no hub request: py-spy (ledger 108
+        step 5) caught every load of a fully cached model asking the Hugging Face
+        hub anyway (etag HEADs, a safetensors probe, the adapter's revision),
+        whatever ALMa's network switch said, and retrying each refused request
+        with backoff. Only a model that is not fully cached is downloaded, and a
+        download is outbound traffic, so it passes the network policy first: with
+        network access off the load ends in a logged
+        ``NetworkAccessDisabledError``, never a silent fallback.
+        """
         if self._model is None or self._tokenizer is None:
             try:
+                import adapters  # noqa: F401
                 import torch
-                from adapters import AutoAdapterModel
-                from transformers import AutoTokenizer
+                import transformers  # noqa: F401
             except ImportError as exc:
                 raise RuntimeError(
                     "Local SPECTER2 requires `adapters`, `transformers`, `torch`, and `numpy`. "
@@ -689,31 +699,70 @@ class SpecterEmbedder:
             if not _NUMPY_AVAILABLE:
                 raise RuntimeError("Local SPECTER2 requires numpy")
 
+            from alma.core.network_policy import NetworkAccessDisabledError, require_network_access
+
+            try:
+                tokenizer, model = self._load_pretrained(local_files_only=True)
+                source = "local model cache"
+            except OSError as cache_miss:
+                # Not (fully) cached: only a download can load it.
+                try:
+                    require_network_access("Hugging Face model hub")
+                except NetworkAccessDisabledError:
+                    logger.error(
+                        "Local SPECTER2 (%s, adapter %s) is not in the local model cache and "
+                        "network access is disabled, so it was not downloaded: %s",
+                        self._model_name,
+                        self._adapter_name,
+                        cache_miss,
+                    )
+                    raise
+                logger.info(
+                    "Local SPECTER2 (%s, adapter %s) is not in the local model cache (%s); "
+                    "downloading it from the Hugging Face hub",
+                    self._model_name,
+                    self._adapter_name,
+                    cache_miss,
+                )
+                tokenizer, model = self._load_pretrained(local_files_only=False)
+                source = "Hugging Face hub"
+
             device = self._resolve_device()
+            model.to(device)
+            model.eval()
             self._device = device
             self._torch = torch
-            self._tokenizer = AutoTokenizer.from_pretrained(self._model_name)
-            self._model = AutoAdapterModel.from_pretrained(self._model_name)
-            try:
-                self._model.load_adapter(
-                    self._adapter_name,
-                    source="hf",
-                    load_as=self._adapter_key,
-                    set_active=True,
-                )
-            except TypeError:
-                self._model.load_adapter(
-                    self._adapter_name,
-                    load_as=self._adapter_key,
-                    set_active=True,
-                )
-            try:
-                self._model.set_active_adapters(self._adapter_key)
-            except Exception:
-                pass
-            self._model.to(device)
-            self._model.eval()
+            self._tokenizer = tokenizer
+            self._model = model
+            logger.info(
+                "Local SPECTER2 (%s, adapter %s) loaded from the %s on %s",
+                self._model_name,
+                self._adapter_name,
+                source,
+                device,
+            )
         return self._model, self._tokenizer, self._torch
+
+    def _load_pretrained(self, *, local_files_only: bool):
+        """Return ``(tokenizer, model)`` with the adapter active, cache-only or not.
+
+        Raises ``OSError`` when ``local_files_only`` and a file is not cached.
+        The adapter is resolved to its snapshot folder and loaded from that
+        path: ``adapters`` drops ``local_files_only`` on its own hub lookup
+        (``pull_from_hf_model_hub`` calls ``snapshot_download`` without it), so
+        a repo id there always asks the hub. It is resolved first because it is
+        the cheapest file to miss.
+        """
+        from adapters import AutoAdapterModel
+        from huggingface_hub import snapshot_download
+        from transformers import AutoTokenizer
+
+        adapter_dir = snapshot_download(self._adapter_name, local_files_only=local_files_only)
+        tokenizer = AutoTokenizer.from_pretrained(self._model_name, local_files_only=local_files_only)
+        model = AutoAdapterModel.from_pretrained(self._model_name, local_files_only=local_files_only)
+        model.load_adapter(adapter_dir, load_as=self._adapter_key, set_active=True)
+        model.set_active_adapters(self._adapter_key)
+        return tokenizer, model
 
     @property
     def device(self) -> str:
