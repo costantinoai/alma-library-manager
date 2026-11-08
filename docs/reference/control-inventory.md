@@ -445,6 +445,7 @@ Registered in `setup_scheduler`. Network jobs also pass `scheduled_network_refus
 | `maintain_citation_graph` | `src/alma/api/scheduler.py` | 24 h (light 72 h), `schedule.graph_maintenance_interval_hours` | `maintain_citation_graph_periodic` | Backfills 500 references, then runs the frontier passes. | Job result. | Settings | live |
 | `db_maintenance` | `src/alma/api/scheduler.py` | cron 04:30 UTC | `db_maintenance_periodic` | Vacuum and log retention. | Database size. | nowhere | live |
 | `maintenance_repair` | `src/alma/api/scheduler.py` | hourly (light 6 h), `ALMA_IDLE_MAINTENANCE_INTERVAL_HOURS` | `maintenance_repair_periodic` | The idle healer. | Health page. | env; Health page | live |
+| `warm_taste_caches` | `src/alma/api/scheduler.py` | every 10 min (light 15) | `warm_taste_caches_periodic` | Rebuilds the cached author and feedback signals after your library, ratings or the corpus changed, so a lens refresh does not build them cold (78.6 s on a Pi). Nothing to do when they are current. | Lens refresh `preference_profile` time. | nowhere | live |
 | `hydration_drain` | `src/alma/api/scheduler.py` | every 15 min (light 6 h), `ALMA_HYDRATION_DRAIN_INTERVAL_MINUTES` | `drain_pending_hydration_periodic` | Resumes hydration work left pending. | Health page. | env | live |
 
 ## Hard-coded constants

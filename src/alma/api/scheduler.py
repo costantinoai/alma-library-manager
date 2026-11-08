@@ -941,6 +941,12 @@ def _cadence_jobs() -> dict[str, tuple]:
             "Periodic citation graph maintenance",
             "Backfills missing publication references every {interval} {unit}",
         ),
+        "warm_taste_caches": (
+            warm_taste_caches_periodic,
+            "Warm taste caches",
+            "Rebuilds the cached author and feedback signals when your library, ratings or the corpus "
+            "changed (checks every {interval} {unit})",
+        ),
     }
 
 
@@ -1958,6 +1964,10 @@ def setup_scheduler() -> None:
         name="Warm author suggestions",
         trigger=DateTrigger(run_date=datetime.now(timezone.utc) + timedelta(seconds=90)),
     )
+    # The taste caches (author signals, feedback signals, suggestion rails) are
+    # rebuilt in the background after a change, so a lens refresh does not build
+    # them cold: 78.6 s on a Pi (ledger 111 item 8).
+    register_cadence_job(sched, "warm_taste_caches")
 
     # -- Discovery recommendation refresh (interval, opt-in) --------------
     # Runs only when the page/Settings toggle (schedule.refresh_enabled) is on
@@ -2448,6 +2458,18 @@ def inbox_capture_sweep_periodic() -> dict | None:
     )
     logger.info("Inbox capture sweep captured %d paper(s)", captured)
     return None
+
+
+def warm_taste_caches_periodic() -> dict:
+    """Periodic: rebuild stale taste-derived caches between lens refreshes (`author_signal.warm_taste_caches`)."""
+    from alma.api.deps import open_db_connection
+    from alma.application.author_signal import warm_taste_caches
+
+    conn = open_db_connection()
+    try:
+        return warm_taste_caches(conn, author_suggestion_limit=AUTHOR_SUGGESTION_PAGE_LIMIT)
+    finally:
+        conn.close()
 
 
 def scoring_calibration_refresh_periodic() -> dict:

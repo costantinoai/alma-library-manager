@@ -2329,22 +2329,23 @@ def list_author_suggestions(
     Opening the Authors page used to build every rail live: 2 s of corpus
     queries on a laptop, far more on a Pi, and Health counted them again on
     every rebuild (task 100). The rails are cached per ``limit`` and rebuilt
-    when the taste fingerprint, the authors or the network caches move, or
-    after ``TASTE_CACHE_TTL_S``; the periodic suggestion job warms them so a
-    page open normally reads a ready list. One build at a time.
+    when the taste, the corpus, the authors or the network caches move, or
+    after ``TASTE_CACHE_TTL_S`` (``core.sql_helpers.cached_taste_value``); the
+    background warm-up (``author_signal.warm_taste_caches``) rebuilds them after
+    a change so a page open normally reads a ready list. One build at a time.
 
     Callers get their own copy: the cached list is never handed out to mutate.
     """
     import copy
 
-    from alma.core.derived_cache import DERIVED, database_key
-    from alma.core.sql_helpers import TASTE_CACHE_TTL_S, taste_state_fingerprint
+    from alma.core.sql_helpers import cached_taste_value
 
-    cached = DERIVED.get(
-        ("author_suggestions", int(limit), database_key(db)),
-        fingerprint=lambda: (taste_state_fingerprint(db), _suggestion_inputs_stamp(db)),
-        build=lambda: _compute_author_suggestions(db, limit=limit),
-        ttl_s=TASTE_CACHE_TTL_S,
+    cached = cached_taste_value(
+        db,
+        "author_suggestions",
+        lambda: _compute_author_suggestions(db, limit=limit),
+        key=(int(limit),),
+        inputs_stamp=lambda: _suggestion_inputs_stamp(db),
     )
     return copy.deepcopy(cached)
 

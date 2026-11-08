@@ -89,12 +89,10 @@ def compute_ppr(
 
 
 def _ppr_inputs_stamp(db: sqlite3.Connection) -> tuple:
-    """The graph substrate's size: references and papers (cheap counts)."""
-    from alma.core.sql_helpers import taste_state_fingerprint
-
+    """The graph substrate's size beyond growth: counts, so a removed reference or paper moves it too."""
     refs = db.execute("SELECT COUNT(*) FROM publication_references").fetchone()
-    papers = db.execute("SELECT COUNT(*), MAX(rowid) FROM papers").fetchone()
-    return (taste_state_fingerprint(db), tuple(refs or ()), tuple(papers or ()))
+    papers = db.execute("SELECT COUNT(*) FROM papers").fetchone()
+    return (tuple(refs or ()), tuple(papers or ()))
 
 
 def compute_ppr_variants(
@@ -110,14 +108,14 @@ def compute_ppr_variants(
     reference graph again (0.4 s on a laptop, seconds on a Pi, per lens) for the
     same answer (task 100). Callers get their own copy.
     """
-    from alma.core.derived_cache import DERIVED, database_key
-    from alma.core.sql_helpers import TASTE_CACHE_TTL_S
+    from alma.core.sql_helpers import cached_taste_value
 
-    cached = DERIVED.get(
-        ("ppr_variants", tuple(seed_scopes), float(alpha), int(top_k), database_key(db)),
-        fingerprint=lambda: _ppr_inputs_stamp(db),
-        build=lambda: _compute_ppr_variants(db, seed_scopes=seed_scopes, alpha=alpha, top_k=top_k),
-        ttl_s=TASTE_CACHE_TTL_S,
+    cached = cached_taste_value(
+        db,
+        "ppr_variants",
+        lambda: _compute_ppr_variants(db, seed_scopes=seed_scopes, alpha=alpha, top_k=top_k),
+        key=(tuple(seed_scopes), float(alpha), int(top_k)),
+        inputs_stamp=lambda: _ppr_inputs_stamp(db),
     )
     return {scope: dict(scores) for scope, scores in cached.items()}
 

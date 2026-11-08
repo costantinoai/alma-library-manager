@@ -43,6 +43,7 @@ from __future__ import annotations
 import logging
 import math
 import sqlite3
+import threading
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 
@@ -51,6 +52,9 @@ from alma.core.scoring_math import clamp as _clamp
 from alma.core.sql_helpers import standalone_paper_sql, taste_paper_sql, taste_papers_cte
 
 logger = logging.getLogger(__name__)
+
+#: Guards the shared centroid maps of a cached context (see ``AuthorSignalContext.load_centroids``).
+_CENTROIDS_LOCK = threading.Lock()
 
 
 # ---------------------------------------------------------------------------
@@ -193,47 +197,53 @@ class AuthorSignalContext:
         No-op when the Library centroid is unavailable (nothing to compare
         against) or numpy / the ``author_centroids`` table is missing. Only
         IDs not already attempted are fetched, so repeated calls are cheap.
+
+        Thread-safe: the cached context is shared (``cached_author_signal_context``
+        hands out copies over the same maps), so the claim, the read and the fill
+        run under one lock. Without it a second thread could skip an author the
+        first had claimed but not yet decoded, and score it without its centroid.
         """
         if self._db is None or self.library_centroid is None or not self.active_model:
             return
-        wanted = [
-            oid
-            for oid in {str(o or "").strip().lower() for o in oids if o}
-            if oid and oid not in self._centroids_loaded
-        ]
-        if not wanted:
-            return
-        self._centroids_loaded.update(wanted)
-        try:
-            import numpy as np  # noqa: F401  (presence check; used in decode)
-
-            from alma.core.vector_blob import decode_vector
-        except ImportError:
-            return
-        placeholders = ",".join("?" * len(wanted))
-        try:
-            rows = self._db.execute(
-                f"""
-                SELECT lower(trim(author_openalex_id)) AS oid, centroid_blob
-                FROM author_centroids
-                WHERE model = ? AND lower(trim(author_openalex_id)) IN ({placeholders})
-                """,
-                (self.active_model, *wanted),
-            ).fetchall()
-        except sqlite3.OperationalError:
-            return
-        for row in rows:
-            oid = str(row["oid"] or "").strip()
-            blob = row["centroid_blob"]
-            if not oid or not blob:
-                continue
+        requested = {str(o or "").strip().lower() for o in oids if o}
+        with _CENTROIDS_LOCK:
+            wanted = [oid for oid in requested if oid and oid not in self._centroids_loaded]
+            if not wanted:
+                return
             try:
-                vec = decode_vector(blob, expected_dim=self.lib_dim)
-            except Exception:
-                continue
-            if vec.shape[0] != self.lib_dim:
-                continue
-            self.centroid_by_oid[oid] = vec
+                import numpy as np  # noqa: F401  (presence check; used in decode)
+
+                from alma.core.vector_blob import decode_vector
+            except ImportError:
+                self._centroids_loaded.update(wanted)
+                return
+            placeholders = ",".join("?" * len(wanted))
+            try:
+                rows = self._db.execute(
+                    f"""
+                    SELECT lower(trim(author_openalex_id)) AS oid, centroid_blob
+                    FROM author_centroids
+                    WHERE model = ? AND lower(trim(author_openalex_id)) IN ({placeholders})
+                    """,
+                    (self.active_model, *wanted),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                self._centroids_loaded.update(wanted)
+                return
+            for row in rows:
+                oid = str(row["oid"] or "").strip()
+                blob = row["centroid_blob"]
+                if not oid or not blob:
+                    continue
+                try:
+                    vec = decode_vector(blob, expected_dim=self.lib_dim)
+                except Exception:
+                    continue
+                if vec.shape[0] != self.lib_dim:
+                    continue
+                self.centroid_by_oid[oid] = vec
+            # Marked attempted only once filled, so no reader sees "loaded" before the centroids are in.
+            self._centroids_loaded.update(wanted)
 
     # -- neighborhood inputs -----------------------------------------------
     def ensure_neighborhood(self) -> None:
@@ -715,14 +725,15 @@ def cached_author_signal_context(db: sqlite3.Connection) -> AuthorSignalContext:
     graph query (seconds on a laptop, minutes on a Pi, task 100). The cached
     context is complete: the neighbourhood and the centroids of every author
     in the corpus are loaded before it is stored. It is rebuilt when
-    :func:`taste_state_fingerprint` moves or after ``TASTE_CACHE_TTL_S``.
+    :func:`~alma.core.sql_helpers.taste_cache_fingerprint` moves (taste or corpus
+    growth) or after ``TASTE_CACHE_TTL_S``, and :func:`warm_taste_caches` rebuilds
+    it in the background so a lens refresh rarely meets it cold.
 
     The caller gets a copy bound to its own connection, so ``load_centroids``
     can still fetch an author the corpus does not hold; what it fetches is
     added to the shared maps.
     """
-    from alma.core.derived_cache import DERIVED, database_key
-    from alma.core.sql_helpers import TASTE_CACHE_TTL_S, taste_state_fingerprint
+    from alma.core.sql_helpers import cached_taste_value
 
     def _build() -> AuthorSignalContext:
         ctx = build_author_signal_context(db)
@@ -731,12 +742,7 @@ def cached_author_signal_context(db: sqlite3.Connection) -> AuthorSignalContext:
         ctx._db = None  # the stored copy must not keep a request's connection
         return ctx
 
-    shared = DERIVED.get(
-        ("author_signal_context", database_key(db)),
-        fingerprint=lambda: taste_state_fingerprint(db),
-        build=_build,
-        ttl_s=TASTE_CACHE_TTL_S,
-    )
+    shared = cached_taste_value(db, "author_signal_context", _build)
     return replace(shared, _db=db)
 
 
@@ -816,15 +822,50 @@ def build_discovery_author_affinity(
     if ctx is not None:
         return _affinity_from_context(ctx)
 
-    from alma.core.derived_cache import DERIVED, database_key
-    from alma.core.sql_helpers import TASTE_CACHE_TTL_S, taste_state_fingerprint
+    from alma.core.sql_helpers import cached_taste_value
 
-    return DERIVED.get(
-        ("discovery_author_affinity", database_key(db)),
-        fingerprint=lambda: taste_state_fingerprint(db),
-        build=lambda: _affinity_from_context(cached_author_signal_context(db)),
-        ttl_s=TASTE_CACHE_TTL_S,
+    return cached_taste_value(
+        db,
+        "discovery_author_affinity",
+        lambda: _affinity_from_context(cached_author_signal_context(db)),
     )
+
+
+def warm_taste_caches(db: sqlite3.Connection, *, author_suggestion_limit: int | None = None) -> dict:
+    """Rebuild the cached taste-derived values that are stale, in the background.
+
+    A lens refresh, a search and Feed scoring read the discovery author
+    affinity, which reads the author-signal context, which reads the projected
+    paper signals. Built cold inside a lens refresh this took 78.6 s on a
+    Raspberry Pi (Pi run 3, 2026-11-08); here it is built after a change,
+    between refreshes. With ``author_suggestion_limit`` the Authors page's
+    suggestion rails (same cache entry point) are warmed too. Only reads: no
+    write, no lock.
+
+    Returns the periodic envelope's outcome: ``noop`` when every value is
+    current, ``completed`` with how many values were rebuilt and the seconds.
+    """
+    import time
+
+    from alma.core.derived_cache import DERIVED
+
+    before = DERIVED.builds
+    started = time.perf_counter()
+    build_discovery_author_affinity(db)
+    cached_projected_paper_signals(db)
+    if author_suggestion_limit:
+        from alma.application.authors import list_author_suggestions
+
+        list_author_suggestions(db, limit=author_suggestion_limit)
+    rebuilt = DERIVED.builds - before
+    seconds = round(time.perf_counter() - started, 1)
+    if rebuilt <= 0:
+        return {"status": "noop", "message": "Taste caches are current"}
+    return {
+        "status": "completed",
+        "message": f"Taste caches rebuilt ({rebuilt}) in {seconds} s",
+        "result": {"rebuilt": rebuilt, "seconds": seconds},
+    }
 
 
 def _affinity_from_context(ctx: AuthorSignalContext) -> dict[str, float]:

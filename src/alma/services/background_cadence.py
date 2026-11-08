@@ -77,6 +77,9 @@ CADENCES: dict[str, Cadence] = {
     "maintain_citation_graph": Cadence(
         unit="hours", full=24, light=72, setting="schedule.graph_maintenance_interval_hours",
     ),
+    # Rebuilds the cached author and feedback signals after your library, ratings or the corpus changed, so a lens
+    # refresh does not build them cold (78.6 s on a Pi). A read-only check when nothing changed.
+    "warm_taste_caches": Cadence(unit="minutes", full=10, light=15),
 }
 
 

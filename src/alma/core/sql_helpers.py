@@ -171,10 +171,32 @@ _TASTE_FINGERPRINT_QUERIES = (
 )
 
 
-#: How long a cache of a taste-derived value may lag what the fingerprint does
-#: not see: background corpus growth (new co-authors, references, vectors) and
-#: the time decay of feedback. Taste changes invalidate at once.
-TASTE_CACHE_TTL_S = 15 * 60
+#: How long a cache of a taste-derived value may lag what its fingerprint does
+#: not see: the time decay of feedback (half-lives of 120 days and more, so six
+#: hours move a decayed signal by less than 0.2 %) and rows rewritten in place.
+#: Taste changes and corpus growth invalidate at once (`taste_cache_fingerprint`).
+#: It was 15 minutes, which made almost every lens refresh on a Raspberry Pi
+#: rebuild the author-signal context from cold: 78.6 s there, 6-8 s on a laptop
+#: (Pi run 3, 2026-11-08).
+TASTE_CACHE_TTL_S = 6 * 60 * 60
+
+#: Tables the taste-derived values read beyond the taste tables (co-authors,
+#: vectors, author centroids, topics, tags). A new row moves the table's
+#: MAX(rowid): one index lookup each, cheap enough for every cache read.
+#: `publication_references` is left out on purpose: it is a WITHOUT ROWID table,
+#: so it has no growth marker, and counting its rows (510k on a 69k-paper copy,
+#: 8 ms on a laptop, far more on a Pi's SD card) on every cache read costs more
+#: than it saves. References arrive in background backfills; their effect on
+#: the graph-neighbourhood signals is bounded by TASTE_CACHE_TTL_S.
+_CORPUS_GROWTH_TABLES = (
+    "papers",
+    "publication_authors",
+    "publication_embeddings",
+    "author_centroids",
+    "authors",
+    "publication_topics",
+    "publication_tags",
+)
 
 
 def taste_state_fingerprint(conn: sqlite3.Connection) -> tuple:
@@ -193,6 +215,50 @@ def taste_state_fingerprint(conn: sqlite3.Connection) -> tuple:
         except sqlite3.OperationalError:
             parts.append(None)
     return tuple(parts)
+
+
+def corpus_growth_fingerprint(conn: sqlite3.Connection) -> tuple:
+    """MAX(rowid) of every corpus table a taste-derived value reads.
+
+    Moves when the corpus grows (a Feed refresh, an import, new references or
+    vectors), not when a row is enriched in place. A table that does not exist
+    yet reads as ``None``.
+    """
+    parts: list[object] = []
+    for table in _CORPUS_GROWTH_TABLES:
+        try:
+            parts.append(conn.execute(f"SELECT MAX(rowid) FROM {table}").fetchone()[0])
+        except sqlite3.OperationalError:
+            parts.append(None)
+    return tuple(parts)
+
+
+def taste_cache_fingerprint(conn: sqlite3.Connection) -> tuple:
+    """What a cached taste-derived value depends on: the taste state and the corpus it was read against."""
+    return (taste_state_fingerprint(conn), corpus_growth_fingerprint(conn))
+
+
+def cached_taste_value(conn: sqlite3.Connection, name: str, build, *, key: tuple = (), inputs_stamp=None):
+    """The one way to cache a value derived from the user's taste and the corpus.
+
+    Process-wide (``core.derived_cache.DERIVED``), one build at a time, rebuilt
+    when :func:`taste_cache_fingerprint` moves, when ``inputs_stamp()`` (what the
+    value reads beyond taste and corpus growth) moves, or after
+    ``TASTE_CACHE_TTL_S``. ``key`` separates variants of one value (a limit, a
+    walk's parameters). The author-signal context, the discovery author
+    affinity, the projected paper signals, the personalised PageRank walks and
+    the author suggestion rails all go through here, so they invalidate on the
+    same events; ``author_signal.warm_taste_caches`` rebuilds them in the
+    background after a change.
+    """
+    from alma.core.derived_cache import DERIVED, database_key
+
+    return DERIVED.get(
+        (name, *key, database_key(conn)),
+        fingerprint=lambda: (taste_cache_fingerprint(conn), inputs_stamp() if inputs_stamp else None),
+        build=build,
+        ttl_s=TASTE_CACHE_TTL_S,
+    )
 
 
 def unjudged_candidate_sql(alias: str = "p") -> str:
