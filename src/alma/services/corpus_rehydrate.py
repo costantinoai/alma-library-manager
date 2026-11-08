@@ -20,6 +20,7 @@ from alma.application.paper_metadata import merge_openalex_work_metadata
 from alma.core.db_write import write_section
 from alma.core.fetch_outcome import SourceRequestError
 from alma.core.fetch_pipeline import FetchError, run_fetch_write_pipeline
+from alma.core.paper_field_state import authorships_due_sql, defer_due_authorships
 from alma.core.paper_groups import is_standalone_paper
 from alma.core.sql_helpers import standalone_paper_sql
 from alma.core.time import utcnow
@@ -320,8 +321,12 @@ def _select_openalex_candidates(
         WHERE COALESCE(NULLIF(TRIM(p.openalex_id), ''), '') != ''
           AND {standalone_paper_sql('p')}
           {target_clause}
-          AND {_missing_metadata_clause()}
-          AND {status_clause}
+          AND (
+              ({_missing_metadata_clause()} AND {status_clause})
+              -- A stored author list marked cut is re-asked when its clock is
+              -- due, even with every metadata field present (audit M1).
+              OR {authorships_due_sql('p')}
+          )
         ORDER BY
             CASE WHEN es.status = '{RETRYABLE_STATUS}' THEN 0 ELSE 1 END,
             COALESCE(p.fetched_at, p.updated_at, p.created_at, '') DESC,
@@ -441,20 +446,22 @@ def _candidate_count(conn: sqlite3.Connection) -> int:
          AND es.purpose = ?
         WHERE COALESCE(NULLIF(TRIM(p.openalex_id), ''), '') != ''
           AND {standalone_paper_sql('p')}
-          AND {_missing_metadata_clause()}
-          AND (
-              es.paper_id IS NULL
-              OR COALESCE(es.lookup_key, '') != {lookup_expr}
-              OR COALESCE(es.fields_key, '') != ?
-              OR COALESCE(es.status, '') IN ('pending', 'queued')
-              OR (
-                  es.status IN ('{RETRYABLE_STATUS}', 'unchanged')
-                  AND (es.next_retry_at IS NULL OR es.next_retry_at <= ?)
+          AND ((
+              {_missing_metadata_clause()}
+              AND (
+                  es.paper_id IS NULL
+                  OR COALESCE(es.lookup_key, '') != {lookup_expr}
+                  OR COALESCE(es.fields_key, '') != ?
+                  OR COALESCE(es.status, '') IN ('pending', 'queued')
+                  OR (
+                      es.status IN ('{RETRYABLE_STATUS}', 'unchanged')
+                      AND (es.next_retry_at IS NULL OR es.next_retry_at <= ?)
+                  )
+                  OR COALESCE(es.status, '') NOT IN (
+                      'enriched', 'unchanged', 'terminal_no_match', '{RETRYABLE_STATUS}', 'pending', 'queued'
+                  )
               )
-              OR COALESCE(es.status, '') NOT IN (
-                  'enriched', 'unchanged', 'terminal_no_match', '{RETRYABLE_STATUS}', 'pending', 'queued'
-              )
-          )
+          ) OR {authorships_due_sql('p')})
         """,
         (OPENALEX_SOURCE, METADATA_PURPOSE, OPENALEX_WORKS_FIELDS_KEY, _utcnow_iso()),
     ).fetchone()
@@ -554,8 +561,13 @@ def _fetch_openalex_chunk(chunk_ids: list[str]) -> tuple[dict[str, dict], dict[s
 
         if resp.status_code == 200:
             out: dict[str, dict] = {}
-            # Listed author lists stop at 100; completed here (network phase) so
-            # the merge writes the full list and repairs rows stored cut.
+            # Listed author lists stop at 100; each capped one is completed here
+            # by a single-work fetch (network phase). The merge stores a
+            # completed list in place of a list marked cut and closes the mark;
+            # a failed completion keeps the mark and moves its retry clock
+            # (`core.paper_field_state`). A list stored cut WITHOUT the mark is
+            # not repaired here: the merge fills authorships only when none are
+            # stored.
             for work in complete_capped_authorships((resp.json() or {}).get("results") or []):
                 work_id = _openalex_work_id(str(work.get("id") or ""))
                 if work_id:
@@ -2087,6 +2099,15 @@ def run_corpus_metadata_rehydration(
                         retry_after=unchanged_retry,
                     )
                     processed += 1
+                # A cut author list this batch re-asked but did not settle keeps
+                # its mark with a new clock, or every run would pick it again.
+                for row in batch_rows:
+                    defer_due_authorships(
+                        conn,
+                        str(row["id"]),
+                        lookup_key=openalex_lookup_key(str(row["openalex_id"] or "")),
+                        reason="openalex_authorships_not_completed",
+                    )
             set_job_status(
                 job_id,
                 status="running",
