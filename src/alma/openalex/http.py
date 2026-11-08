@@ -49,6 +49,7 @@ import requests
 from requests.structures import CaseInsensitiveDict
 
 from alma.config import get_openalex_api_key, get_openalex_email
+from alma.core.call_log import record_attempt
 from alma.core.http_sources import get_active_source_diagnostics, is_provider_answer
 from alma.core.redaction import redact_sensitive_text
 
@@ -466,8 +467,7 @@ class OpenAlexClient:
             return None
         try:
             # Direct request — bypass cache so we always get live values.
-            url = f"{BASE_URL}/rate-limit"
-            resp = self._session().get(url, headers=self._auth_headers(), timeout=timeout)
+            resp = self._send_once(f"{BASE_URL}/rate-limit", timeout=timeout)
             self._update_rate_limits(resp)
             if resp.status_code != 200:
                 return None
@@ -499,8 +499,7 @@ class OpenAlexClient:
         if not self._api_key:
             return {"configured": False, "valid": None, "detail": "No API key set."}
         try:
-            url = f"{BASE_URL}/rate-limit"
-            resp = self._session().get(url, headers=self._auth_headers(), timeout=timeout)
+            resp = self._send_once(f"{BASE_URL}/rate-limit", timeout=timeout)
             self._update_rate_limits(resp)
         except Exception as exc:
             return {
@@ -550,6 +549,44 @@ class OpenAlexClient:
         User-Agent elsewhere). The API key is the sole identity mechanism.
         """
         return {"Authorization": f"Bearer {self._api_key}"} if self._api_key else {}
+
+    # ------------------------------------------------------------------
+    # The one send
+    # ------------------------------------------------------------------
+
+    def _send_once(
+        self,
+        url: str,
+        *,
+        params: dict[str, Any] | None = None,
+        timeout: float,
+        stream: bool = False,
+        attempt: int = 1,
+    ) -> requests.Response:
+        """Send ONE GET with the key header: the only place this client reaches out.
+
+        Every attempt — the retried calls of :meth:`_request_with_retry` and the
+        direct ``/rate-limit`` probes — passes here, so each one is a row in the
+        outgoing-call ledger (``core.call_log``): status, latency, bytes, key
+        sent and accepted, and on failure the start of the body. The row is
+        queued in memory; nothing here writes the database.
+        """
+        headers = self._auth_headers()
+        session = self._session()
+        started = time.monotonic()
+        try:
+            resp = session.get(url, params=params, headers=headers, timeout=timeout, stream=stream)
+        except Exception as exc:
+            record_attempt(
+                source="openalex", method="GET", url=url, params=params, headers=headers,
+                attempt=attempt, started=started, error=exc,
+            )
+            raise
+        record_attempt(
+            source="openalex", method="GET", url=url, params=params, headers=headers,
+            attempt=attempt, started=started, response=resp, body_read=not stream,
+        )
+        return resp
 
     # ------------------------------------------------------------------
     # Retry logic
@@ -612,12 +649,8 @@ class OpenAlexClient:
 
         for attempt in range(_MAX_RETRIES + 1):
             try:
-                resp = self._session().get(
-                    url,
-                    params=params,
-                    headers=self._auth_headers(),
-                    timeout=timeout,
-                    stream=stream,
+                resp = self._send_once(
+                    url, params=params, timeout=timeout, stream=stream, attempt=attempt + 1
                 )
                 self._update_rate_limits(resp)
                 last_resp = resp

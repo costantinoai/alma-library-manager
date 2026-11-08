@@ -7,6 +7,7 @@ import uuid
 from collections.abc import Callable
 from typing import Any
 
+from alma.core.call_log import job_scope
 from alma.core.db_write import run_write_unit
 
 from .activity import persist_operation_log, persist_operation_status, write_lifecycle
@@ -60,12 +61,14 @@ class OperationRunner:
         self._persist(ctx, step="running", message=running_message)
 
         try:
-            if write_unit:
-                raw_outcome = run_write_unit(
-                    self._db, lambda: handler(ctx), label=operation_key
-                )
-            else:
-                raw_outcome = handler(ctx)
+            # The handler's outgoing calls are logged under this operation.
+            with job_scope(ctx.operation_id):
+                if write_unit:
+                    raw_outcome = run_write_unit(
+                        self._db, lambda: handler(ctx), label=operation_key
+                    )
+                else:
+                    raw_outcome = handler(ctx)
             outcome = self._normalize_outcome(raw_outcome)
             ctx.status = outcome.status
             ctx.message = outcome.message or self._default_terminal_message(outcome.status)

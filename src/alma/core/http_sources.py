@@ -29,6 +29,7 @@ from alma.config import (
     get_crossref_mailto,
     get_semantic_scholar_api_key,
 )
+from alma.core.call_log import record_attempt
 from alma.core.http_deadline import (
     HttpDeadlineExceededError,
     deadline_sleep,
@@ -985,26 +986,53 @@ class SourceHttpClient:
         diagnostics = get_active_source_diagnostics()
         transport_errors = (requests.exceptions.RequestException, *self._policy.transport_errors)
 
+        def _log_call(started: float, attempt: int, session: Any, **outcome: Any) -> None:
+            # One row per attempt in the outgoing-call ledger (`core.call_log`).
+            # Queued in memory: never a database write on the call path. The
+            # session's own headers count too, so a key a policy puts there is
+            # still seen as sent.
+            try:
+                sent_headers = {**dict(getattr(session, "headers", None) or {}), **request_headers}
+            except Exception:  # noqa: BLE001 — a header view must never fail the call
+                sent_headers = request_headers
+            record_attempt(
+                source=self._policy.name,
+                method=method.upper(),
+                url=url,
+                params=request_params,
+                headers=sent_headers,
+                data=data,
+                attempt=attempt + 1,
+                started=started,
+                body_read=not stream,
+                **outcome,
+            )
+
         last_exc: Exception | None = None
         last_resp: requests.Response | None = None
         for attempt in range(retry_budget + 1):
             with self._concurrency_slot():
                 self._wait_for_slot()
+                session = self._session()
+                # Before the clock starts: a spent budget raises here, and an
+                # attempt that never left is not a row in the call ledger.
+                attempt_timeout = remaining_timeout(timeout_value)
                 started_at = time.monotonic()
                 try:
-                    with _pinned(self._session(), pin):
-                        response = self._session().request(
+                    with _pinned(session, pin):
+                        response = session.request(
                             method.upper(),
                             url,
                             params=request_params,
                             headers=request_headers,
                             json=json,
                             data=data,
-                            timeout=remaining_timeout(timeout_value),
+                            timeout=attempt_timeout,
                             stream=stream,
                             allow_redirects=allow_redirects,
                         )
                     elapsed_ms = (time.monotonic() - started_at) * 1000.0
+                    _log_call(started_at, attempt, session, response=response)
                     last_resp = response
                     if diagnostics is not None:
                         diagnostics.record(
@@ -1018,6 +1046,7 @@ class SourceHttpClient:
                         )
                 except transport_errors as exc:
                     elapsed_ms = (time.monotonic() - started_at) * 1000.0
+                    _log_call(started_at, attempt, session, error=exc)
                     last_exc = exc
                     if diagnostics is not None:
                         diagnostics.record(
@@ -1042,6 +1071,12 @@ class SourceHttpClient:
                     )
                     deadline_sleep(wait)
                     continue
+                except Exception as exc:
+                    # Not a transport failure (a refused address, a spent
+                    # deadline, a cancelled job): the attempt still goes in
+                    # the ledger before the error leaves.
+                    _log_call(started_at, attempt, session, error=exc)
+                    raise
 
             if response.status_code not in _RETRYABLE_STATUSES:
                 return response

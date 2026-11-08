@@ -604,7 +604,7 @@ def _run_housekeeping(job_id: str, cap: int, target_paper_ids=None, params=None)
     from alma.api.scheduler import run_db_housekeeping
 
     with _maintenance_conn() as conn:
-        return run_db_housekeeping(conn)
+        return run_db_housekeeping(conn, job_id=job_id)
 
 
 # --- count_fn wrappers (cheap reads; signature (conn, params=None) -> int) ----
