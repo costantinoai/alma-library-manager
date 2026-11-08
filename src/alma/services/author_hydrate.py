@@ -797,7 +797,13 @@ def _hydrate_orcid(conn: sqlite3.Connection, row: sqlite3.Row, purposes: tuple[s
             return {"source": ORCID_SOURCE, "status": TERMINAL_NO_MATCH_STATUS, "filled": []}
 
         if PROFILE_PURPOSE in purposes:
-            filled = ["other_names"] if record.value("other_names") else []
+            from alma.application.author_profile import claim_record_identifiers
+
+            # The Google Scholar id comes only from the person's own ORCID links
+            # (ledger 106 step 6e), written through the one ownership rule.
+            filled = (["other_names"] if record.value("other_names") else []) + [
+                column for column in claim_record_identifiers(conn, author_id, record) if column == "scholar_id"
+            ]
             _upsert_enrichment_status(
                 conn,
                 author_id=author_id,
@@ -806,7 +812,7 @@ def _hydrate_orcid(conn: sqlite3.Connection, row: sqlite3.Row, purposes: tuple[s
                 lookup_key=lookup_key,
                 fields_key=fields_key,
                 status="enriched" if filled else "unchanged",
-                fields_requested=["person.name", "person.other_names", "person.addresses"],
+                fields_requested=["person.name", "person.other_names", "person.researcher-urls"],
                 fields_filled=filled,
             )
             filled_by_purpose[PROFILE_PURPOSE] = filled

@@ -975,28 +975,6 @@ def search_authors(
     return [author_from_openalex(item, observed_at=observed_at) for item in results if isinstance(item, dict)]
 
 
-def openalex_author_exists(author_openalex_id: str) -> bool | None:
-    """Whether OpenAlex knows this author id, through the one lookup. None when it could not say.
-
-    Only a 404 is a "no": a rate limit or an outage says nothing about the id,
-    and a retired id that redirects to its survivor still answers.
-    """
-    try:
-        return fetch_author_record(author_openalex_id) is not None
-    except SourceRequestError as exc:
-        logger.warning("OpenAlex existence check failed for '%s': %s", author_openalex_id, exc)
-        return None
-
-
-def openalex_reachable() -> bool:
-    """Whether OpenAlex answers at all, to tell "found nothing" from "could not ask"."""
-    try:
-        return get_client().get("/authors", params={"per-page": 1, "select": "id"}, timeout=10).status_code == 200
-    except Exception as exc:
-        logger.warning("OpenAlex reachability check failed: %s", exc)
-        return False
-
-
 def batch_fetch_recent_works_for_authors(
     author_openalex_ids: list[str],
     from_year: int | None = None,

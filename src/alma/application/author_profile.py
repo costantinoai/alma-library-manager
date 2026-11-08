@@ -63,6 +63,41 @@ def identifier_owner(db: sqlite3.Connection, column: str, value: str, author_id:
     return (row["id"] if isinstance(row, sqlite3.Row) else row[0]) if row else None
 
 
+#: Record id namespace → author column, for the identifiers a provider record carries.
+_RECORD_ID_COLUMNS = (("orcid", "orcid"), ("scholar", "scholar_id"))
+
+
+def _record_identifier_fields(db: sqlite3.Connection, author_id: str, record: AuthorRecord) -> list[tuple[str, str]]:
+    """``(column, value)`` for each identifier the record carries that no other author holds."""
+    from alma.core.utils import normalize_orcid
+
+    out: list[tuple[str, str]] = []
+    for key, column in _RECORD_ID_COLUMNS:
+        raw = str(record.ids.get(key) or "").strip()
+        value = (normalize_orcid(raw) or "") if key == "orcid" else raw
+        if not value:
+            continue
+        owner = identifier_owner(db, column, value, author_id)
+        if owner:
+            logger.warning("Skipping %s %s for %s; already held by author %s", column, value, author_id, owner)
+            continue
+        out.append((column, value))
+    return out
+
+
+def claim_record_identifiers(db: sqlite3.Connection, author_id: str, record: AuthorRecord) -> list[str]:
+    """Fill the identifiers a provider record carries (ORCID, Google Scholar) on the author row.
+
+    Each only when the row has none and no other author holds it. No commit:
+    the caller's write section owns it. Returns the columns offered.
+    """
+    fields = _record_identifier_fields(db, author_id, record)
+    if fields:
+        sets = ", ".join(f"{column} = COALESCE(NULLIF(TRIM({column}), ''), ?)" for column, _ in fields)
+        db.execute(f"UPDATE authors SET {sets} WHERE id = ?", [v for _, v in fields] + [author_id])  # noqa: S608
+    return [column for column, _ in fields]
+
+
 def apply_author_profile_update(
     db: sqlite3.Connection,
     author_id: str,
@@ -126,19 +161,12 @@ def apply_author_profile_update(
         # Nothing new — preserve existing.
         pass
 
-    orcid = str(profile.ids.get("orcid") or "").strip()
-    if orcid:
-        from alma.core.utils import normalize_orcid
-
-        normalized = normalize_orcid(orcid)
-        if normalized:
-            owner = identifier_owner(db, "orcid", normalized, author_key)
-            if owner is None:
-                fields.append("orcid = COALESCE(NULLIF(TRIM(orcid), ''), ?)")
-                params.append(normalized)
-                changed.append("orcid")
-            else:
-                logger.warning("Skipping ORCID %s for %s; already held by author %s", normalized, author_key, owner)
+    # The identifiers the record carries (ORCID, Google Scholar), each only when
+    # no other author holds it: the one rule, shared with the ORCID lane.
+    for column, value in _record_identifier_fields(db, author_key, profile):
+        fields.append(f"{column} = COALESCE(NULLIF(TRIM({column}), ''), ?)")
+        params.append(value)
+        changed.append(column)
 
     # Counters belong to ONE source (ledger 106 step 6c). OpenAlex owns them for
     # any author it has a profile for: its numbers only go up (MAX), so a dip

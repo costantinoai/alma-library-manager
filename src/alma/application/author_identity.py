@@ -22,8 +22,8 @@ an outage is never read as "nobody":
                  an ORCID for an OpenAlex profile that has none, each only when
                  the authorships agree on exactly one (OpenAlex sometimes stamps
                  two ORCIDs on one profile);
-4. ``scholar``   the Google Scholar bridge, only with a Scholar id (6e decides
-                 the lane);
+4. ``scholar``   the Google Scholar bridge, only with a Scholar id (scraping,
+                 off unless the setting allows it);
 5. ``name``      only while no OpenAlex id is known: local exact-name
                  authorships first; then, if they do not settle it, title
                  sampling validated by the papers' title rule (the hit must be
@@ -32,8 +32,12 @@ an outage is never read as "nobody":
 6. ``s2``        the S2 author id once the OpenAlex id is known: ONE S2 paper
                  batch of the author's own DOIs through the one S2 transport and
                  the one S2 paper reader; the S2 author named on those papers.
-                 It replaced up to nine S2 title searches per author;
-7. ``scholar_candidates``  S2 author search + ORCID person (6e decides).
+                 It replaced up to nine S2 title searches per author.
+
+A Google Scholar id is not looked for here (ledger 106 step 6e): the only
+source that ever gave one is the person's own ORCID record, which the ORCID
+hydration lane reads (`claim_record_identifiers`); the S2 author search and
+the second ORCID fetch it used to run here found nothing on the dev copy.
 
 Status is ONE rule, :func:`identity_status`. The method names the rung that
 settled the OpenAlex id, with a fixed confidence, so the UI says "resolved via
@@ -112,7 +116,6 @@ class AuthorResolutionResult:
     #: ``(rung, outcome)`` in the order asked.
     steps: list[tuple[str, str]] = field(default_factory=list)
     openalex_candidates: list[dict[str, Any]] = field(default_factory=list)
-    scholar_candidates: list[dict[str, Any]] = field(default_factory=list)
     #: OpenAlex's record of the chosen author: the profile writer's input.
     record: AuthorRecord | None = None
     #: A known OpenAlex id OpenAlex answered "no such author" for.
@@ -166,6 +169,8 @@ class AuthorResolutionResult:
             "confidence": round(self.confidence, 3),
             "accepted": self.accepted,
             "steps": [list(step) for step in self.steps],
+            # What the lookup could choose from: the id-candidates tab reads these.
+            "openalex_candidates": [_plain_candidate(c) for c in self.openalex_candidates[:5]],
             "openalex_id_gone": self.openalex_id_gone,
             "source_errors": [str(e) for e in self.source_errors],
             "evidence": [
@@ -173,6 +178,17 @@ class AuthorResolutionResult:
                 for e in self.evidence
             ],
         }
+
+
+def _plain_candidate(candidate: dict[str, Any]) -> dict[str, Any]:
+    """A candidate as stored JSON: scalars and lists of scalars only (no record objects)."""
+    out: dict[str, Any] = {}
+    for key, value in candidate.items():
+        if isinstance(value, (str, int, float, bool)) or value is None:
+            out[key] = value
+        elif isinstance(value, (list, tuple)) and all(isinstance(v, (str, int, float)) for v in value):
+            out[key] = list(value)[:10]
+    return out
 
 
 # -- The ladder ----------------------------------------------------------------
@@ -188,13 +204,12 @@ def resolve_author_identity(
     scholar_id: str | None = None,
     sample_titles: list[str] | None = None,
     use_semantic_scholar: bool = True,
-    use_orcid: bool = True,
 ) -> AuthorResolutionResult:
     """Resolve one author through the identity ladder (module docstring). Network only, no writes.
 
-    ``use_semantic_scholar`` gates the S2 rungs, ``use_orcid`` the ORCID person
-    lookup. A network-off or quota refusal propagates (nothing is decided);
-    a failed provider request is recorded and the ladder goes on.
+    ``use_semantic_scholar`` gates the S2 rung. A network-off or quota refusal
+    propagates (nothing is decided); a failed provider request is recorded and
+    the ladder goes on.
     """
     from alma.openalex.client import fetch_author_record
 
@@ -228,6 +243,8 @@ def resolve_author_identity(
             stated_orcid = stated_orcid or normalize_orcid(str(row["orcid"] or "")) or ""
             scholar = scholar or str(row["scholar_id"] or "").strip()
             result.semantic_scholar_id = str(row["semantic_scholar_id"] or "").strip() or None
+            if name in {str(author_id), str(row["openalex_id"] or ""), str(row["orcid"] or ""), str(row["scholar_id"] or "")}:
+                name = ""  # a placeholder (Add author writes the id): the lookup supplies the name
     result.steps.append(("known", "found" if (oa or stated_orcid or scholar) else "not_found"))
 
     # 3a. local, before the lookup: an OpenAlex id for a stated ORCID.
@@ -392,35 +409,6 @@ def resolve_author_identity(
         else:
             result.steps.append(("s2:own_dois", "skipped"))
 
-    # 7. Scholar candidates (S2 author search + ORCID person). 6e decides this lane.
-    if name:
-        from alma.core.identifier_resolution import resolve_scholar_candidates_from_sources
-
-        result.scholar_candidates = ask(
-            "scholar:candidates",
-            lambda: resolve_scholar_candidates_from_sources(
-                name,
-                openalex_id=oa or None,
-                orcid=stated_orcid or None,
-                sample_titles=list(sample_titles or []),
-                use_semantic_scholar=use_semantic_scholar,
-                use_orcid=use_orcid,
-            ),
-            [],
-        )
-        top_scholar = _pick_top_candidate(result.scholar_candidates, min_score=5.5, min_margin=1.0)
-        if top_scholar and not scholar:
-            scholar = str(top_scholar.get("scholar_id") or "").strip()
-            result.evidence.append(
-                ResolutionEvidence(
-                    source=str(top_scholar.get("source") or "semantic_scholar"),
-                    detail=f"Resolved Scholar id {scholar}",
-                    score=float(top_scholar.get("score") or 0.0),
-                )
-            )
-            if not oa:
-                result.confidence = max(result.confidence, min(1.0, float(top_scholar.get("score") or 0.0) / 10.0))
-
     result.author_name = name or None
     result.openalex_id = oa or None
     result.orcid = stated_orcid or None
@@ -448,7 +436,7 @@ def identity_status(result: AuthorResolutionResult) -> str:
         return "needs_manual_review" if (has_id or result.openalex_candidates) else "error"
     if result.confidence >= ACCEPTED_CONFIDENCE and has_id:
         return "resolved_auto"
-    if has_id or result.confidence > 0 or result.openalex_candidates or result.scholar_candidates:
+    if has_id or result.confidence > 0 or result.openalex_candidates:
         return "needs_manual_review"
     if result.source_errors or result.openalex_id_gone:
         return "error"
@@ -569,18 +557,25 @@ def _title_candidates(
 
 
 def sticky_resolution_status(db: sqlite3.Connection, author_id: str, status: str) -> str:
-    """The status to write, keeping a user's "can't identify" verdict.
+    """The status to write, keeping a person's verdict.
 
     ``dismissed`` is the terminal answer to an identity gap. A later unattended
     retry that finds nothing again must not reopen it, or the author comes back
     to the attention list. Only a real identity replaces it.
+
+    ``resolved_manual`` (ids a person typed) stays when the identity job
+    confirms them (``resolved_auto``); a failed check (error, conflict, review)
+    still replaces it, so a mistyped id is flagged on the author.
     """
-    if status in {"resolved_auto", "resolved_manual"}:
+    if status == "resolved_manual":
         return status
     row = db.execute(
         "SELECT id_resolution_status FROM authors WHERE id = ?", (author_id,)
     ).fetchone()
-    return "dismissed" if row and row[0] == "dismissed" else status
+    current = row[0] if row else None
+    if status == "resolved_auto":
+        return "resolved_manual" if current == "resolved_manual" else status
+    return "dismissed" if current == "dismissed" else status
 
 
 def persist_identity_result(
@@ -594,7 +589,7 @@ def persist_identity_result(
 
     Writes, in one statement, the ids nobody else holds (``identifier_owner``,
     the one ownership rule; an id another author holds is never copied, the way
-    out is a merge), the name when the row has none, and the status, method,
+    out is a merge), the name when the row has none or only its id, and the status, method,
     confidence, reason and evidence. An OpenAlex id another author holds sends
     this one to review and the reason names the owner. Then, on the same
     connection: the OpenAlex profile through the one profile writer, only when
@@ -639,7 +634,13 @@ def persist_identity_result(
         updates.append(f"{column} = COALESCE(NULLIF({column}, ''), ?)")
         params.append(value)
     if result.author_name:
-        updates.append("name = COALESCE(NULLIF(name, ''), ?)")
+        # A name is filled when the row has none or only a placeholder (its own id,
+        # as Add author writes before the lookup); a real name is never replaced.
+        updates.append(
+            "name = CASE WHEN COALESCE(TRIM(name), '') = '' "
+            "OR name IN (id, COALESCE(openalex_id, ''), COALESCE(orcid, ''), COALESCE(scholar_id, '')) "
+            "THEN ? ELSE name END"
+        )
         params.append(result.author_name)
 
     status, reason = result.status, result.reason

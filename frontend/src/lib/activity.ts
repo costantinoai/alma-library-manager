@@ -97,3 +97,56 @@ export function describeJobLaunch(
     description: message ?? startedDetail ?? (jobId ? `Job ${jobId} — track it in Activity.` : 'Track it in Activity.'),
   }
 }
+
+/**
+ * Toast for what an author lookup concluded (the one background identity job),
+ * the ONE wording wherever a person waited for it: Add author, the identifier
+ * saves, the candidates tab's "Look again".
+ */
+export interface IdentityOutcomeMessage extends LaunchMessage {
+  /** Alert tone for an inline display: confirmed, needs a person, or failed. */
+  tone: 'success' | 'warning' | 'negative' | 'info'
+}
+
+/** How the identity lookup confirmed an author, one sentence each (keys: `author_identity.METHOD_CONFIDENCE`). */
+const IDENTITY_METHOD_SENTENCES: Record<string, string> = {
+  orcid_direct: 'ORCID and OpenAlex agree.',
+  openalex_provided: 'OpenAlex knows the id it already had.',
+  scholar_bridge: 'Found through the Google Scholar profile.',
+  title_overlap: 'Its paper titles match one OpenAlex profile.',
+  local_authorship: 'Found in the author lists of your papers.',
+  name_search: 'Found by a name search.',
+}
+
+export function describeIdentityOutcome(
+  fallbackName: string,
+  identity:
+    | { name?: string | null; status?: string | null; method?: string | null; reason?: string | null }
+    | null
+    | undefined,
+): IdentityOutcomeMessage {
+  // The lookup's stored name wins: Add author by ORCID starts with the ORCID as a placeholder name.
+  const name = identity?.name || fallbackName
+  const status = String(identity?.status ?? '')
+  const reason = identity?.reason || undefined
+  if (status === 'resolved_auto' || status === 'resolved_manual') {
+    const method = identity?.method && identity.method !== 'none' ? identity.method : ''
+    const sentence = method ? (IDENTITY_METHOD_SENTENCES[method] ?? `Confirmed via ${method.replace(/_/g, ' ')}.`) : 'Confirmed.'
+    return { title: `${name}: identity confirmed`, description: sentence, tone: 'success' }
+  }
+  if (status === 'needs_manual_review') {
+    return {
+      title: `${name}: needs your review`,
+      description: reason ?? 'More than one profile fits. Pick one in Authors.',
+      tone: 'warning',
+    }
+  }
+  if (status === 'error') {
+    return { title: `${name}: identity problem`, description: reason ?? 'The lookup could not confirm this author.', tone: 'negative' }
+  }
+  if (status === 'no_match') {
+    return { title: `${name}: no profile found`, description: reason ?? 'No source knows this author.', tone: 'warning' }
+  }
+  return { title: `${name}: looked up`, description: reason ?? 'See the author for details.', tone: 'info' }
+}
+

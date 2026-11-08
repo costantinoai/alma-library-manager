@@ -25,6 +25,7 @@ from alma.core.utils import normalize_openalex_id, normalize_orcid
 
 OPENALEX = "openalex"
 SEMANTIC_SCHOLAR = "semantic_scholar"
+SCHOLAR = "scholar"  # Google Scholar profile id
 ORCID = "orcid"
 
 #: THE OpenAlex author projection: every OpenAlex author request asks for this.
@@ -304,6 +305,19 @@ def _orcid_affiliations(payload: dict[str, Any], section: str, role: str, fallba
     return out
 
 
+def _scholar_id_from_researcher_urls(person: dict[str, Any]) -> str | None:
+    """The Google Scholar id among the researcher links a person put on their ORCID record."""
+    from alma.core.identifier_resolution import extract_scholar_id
+
+    entries = ((person.get("researcher-urls") or {}).get("researcher-url")) or []
+    for entry in entries if isinstance(entries, list) else []:
+        value = ((entry.get("url") or {}).get("value") if isinstance(entry, dict) else None) or ""
+        sid = extract_scholar_id(str(value).strip())
+        if sid and "scholar.google." in str(value).lower():
+            return sid
+    return None
+
+
 def author_from_orcid(payload: dict[str, Any], *, orcid: str, observed_at: str) -> AuthorRecord:
     """An ORCID public record (``/{orcid}/record``) as an :class:`AuthorRecord`.
 
@@ -325,9 +339,13 @@ def author_from_orcid(payload: dict[str, Any], *, orcid: str, observed_at: str) 
     url = f"https://orcid.org/{key}"
     employments = _orcid_affiliations(payload, "employments", "employment", url)
     history = tuple(employments + _orcid_affiliations(payload, "educations", "education", url))
+    ids = {ORCID: key} if key else {}
+    scholar = _scholar_id_from_researcher_urls(person)
+    if scholar:
+        ids[SCHOLAR] = scholar  # the person's own link: the one source of Scholar ids (ledger 106 step 6e)
     return AuthorRecord(
         source=ORCID,
-        ids={ORCID: key} if key else {},
+        ids=ids,
         name=_field(True, credit or full, prov),
         current_institutions=_field(True, tuple(i for i in employments if i.is_current), prov),
         institution_history=_field(True, history, prov),

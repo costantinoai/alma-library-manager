@@ -7,10 +7,8 @@ import re
 import sqlite3
 import threading
 import uuid
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from concurrent.futures import TimeoutError as FuturesTimeout
+from concurrent.futures import as_completed
 from datetime import datetime
-from difflib import SequenceMatcher
 from types import SimpleNamespace
 from typing import Any
 
@@ -27,6 +25,7 @@ from alma.api.deps import (  # internal helpers for path resolution
 from alma.api.helpers import background_mode_requested, raise_internal
 from alma.api.models import (
     AuthorCreate,
+    AuthorCreateResponse,
     AuthorFollowFromPaperRequest,
     AuthorFollowFromPaperResponse,
     AuthorResponse,
@@ -52,15 +51,14 @@ from alma.core.db_retry import commit_with_retry
 from alma.core.db_write import run_write_unit, write_section
 from alma.core.fetch_outcome import SourceRequestError
 from alma.core.identifier_resolution import (
-    resolve_scholar_candidates_from_sources,
     scholar_url_for_id,
 )
 from alma.core.operations import OperationOutcome, OperationRunner
 from alma.core.operations.batch_outcome import batch_outcome
+from alma.core.resolution import _author_name_alignment, resolve_paper_openalex_work
 from alma.core.resolution import (
     get_author_sample_titles as _shared_get_author_sample_titles,
 )
-from alma.core.resolution import resolve_paper_openalex_work
 from alma.core.scholar_access import ScholarIntent, scholarly_client
 from alma.core.sql_helpers import standalone_paper_sql
 from alma.core.time import utcnow
@@ -74,8 +72,6 @@ from alma.openalex.client import _normalize_openalex_author_id as _norm_oaid
 from alma.openalex.client import (
     fetch_author_record,
     fetch_authors_outcome,
-    openalex_author_exists,
-    openalex_reachable,
 )
 from alma.openalex.client import resolve_openalex_candidates_from_scholar as _resolve_oa
 from alma.services.retry_policy import source_error_retry
@@ -182,19 +178,6 @@ _RESOLUTION_STATUSES = {
     "dismissed",
 }
 
-# Interactive identifier-candidate lookup (the Identifiers tab fires this on
-# open). It fans out to OpenAlex / Semantic Scholar / ORCID, each of which can
-# retry with backoff (up to minutes) when an upstream is rate-limiting — so the
-# synchronous call could appear to "hang forever". We run it on a small,
-# persistent pool with a hard wall-clock deadline: past the deadline the request
-# returns with `timed_out=True` (empty candidates + a Retry affordance) instead
-# of blocking the tab. A timed-out worker keeps running to completion on its OWN
-# short-lived connection (never the request's `db`, which is closed on return),
-# so it can neither wedge the response nor race the request connection's close.
-_ID_CANDIDATE_EXECUTOR = ThreadPoolExecutor(
-    max_workers=4, thread_name_prefix="alma-id-candidates"
-)
-_ID_CANDIDATE_DEADLINE_S = 25.0
 
 
 def _immediate_job_response(
@@ -251,39 +234,6 @@ def _id_resolution_settings() -> dict[str, bool]:
         "scholar_scrape_manual_enabled": bool(cfg.get("id_resolution_scholar_scrape_manual_enabled", False)),
     }
 
-
-def _merge_scholar_candidates(*groups: list[dict]) -> list[dict]:
-    by_id: dict[str, dict] = {}
-    for group in groups:
-        for cand in group or []:
-            sid = (str(cand.get("scholar_id") or "")).strip()
-            if not sid:
-                continue
-            score = float(cand.get("score") or 0.0)
-            src = str(cand.get("source") or "").strip()
-            existing = by_id.get(sid)
-            if existing is None:
-                c = dict(cand)
-                if not c.get("scholar_url"):
-                    c["scholar_url"] = scholar_url_for_id(sid)
-                by_id[sid] = c
-                continue
-            ex_score = float(existing.get("score") or 0.0)
-            source_set = {
-                str(existing.get("source") or "").strip(),
-                src,
-            }
-            if score > ex_score:
-                c = dict(cand)
-                c["source"] = ",".join(sorted(s for s in source_set if s))
-                if not c.get("scholar_url"):
-                    c["scholar_url"] = scholar_url_for_id(sid)
-                by_id[sid] = c
-            else:
-                existing["source"] = ",".join(sorted(s for s in source_set if s))
-    out = list(by_id.values())
-    out.sort(key=lambda x: float(x.get("score") or 0.0), reverse=True)
-    return out[:8]
 
 router = APIRouter(
     prefix="/authors",
@@ -358,7 +308,6 @@ def _resolve_and_persist_author_identity(
         scholar_id=before_scholar,
         orcid=before_orcid,
         use_semantic_scholar=semantic_scholar_enabled,
-        use_orcid=_id_settings["orcid_enabled"],
     )
     # Nothing found while a source could not be asked (outage, 429): the
     # resolver says `error`, never `no_match` (ledger 106 step 6a). The job fails
@@ -400,6 +349,7 @@ def _resolve_and_persist_author_identity(
         # The writer's profile summary when the lookup's record was the row's own
         # author; None means the caller still has to refresh the profile.
         "profile": written["profile"],
+        "written_status": written["status"],
     }
 
 
@@ -533,40 +483,6 @@ def _author_response_from_data(d: dict) -> AuthorResponse:
     )
 
 
-def _normalize_person_name(name: str) -> str:
-    return " ".join(str(name or "").strip().lower().split())
-
-
-def _person_name_alignment(author_name: str, candidate_name: str) -> float:
-    target = _normalize_person_name(author_name)
-    candidate = _normalize_person_name(candidate_name)
-    if not target or not candidate:
-        return 0.0
-    if target == candidate:
-        return 1.0
-
-    target_parts = target.split()
-    candidate_parts = candidate.split()
-    if not target_parts or not candidate_parts:
-        return 0.0
-    if target_parts[-1] != candidate_parts[-1]:
-        return 0.0
-
-    target_first = target_parts[0]
-    candidate_first = candidate_parts[0]
-    ratio = SequenceMatcher(a=target, b=candidate).ratio()
-    if target_first == candidate_first:
-        return max(0.9, ratio)
-    if target_first[:1] and target_first[:1] == candidate_first[:1]:
-        if len(target_first) == 1 or len(candidate_first) == 1:
-            return max(0.82, min(0.92, ratio))
-        shorter = min(len(target_first), len(candidate_first))
-        if shorter >= 3 and (target_first.startswith(candidate_first) or candidate_first.startswith(target_first)):
-            return max(0.84, min(0.94, ratio))
-        return max(0.62, min(0.72, ratio))
-    return 0.0
-
-
 def _best_publication_author_match(
     db: sqlite3.Connection,
     *,
@@ -587,19 +503,17 @@ def _best_publication_author_match(
     if not rows:
         return None
 
-    target = _normalize_person_name(author_name)
-    if not target:
+    if not str(author_name or "").strip():
         return None
 
+    # THE name rule (`core.resolution._author_name_alignment`); this module had
+    # its own near-copy with other numbers and a weaker normalisation.
     best_row: sqlite3.Row | None = None
     best_score = 0.0
     for row in rows:
-        candidate = _normalize_person_name(str(row["display_name"] or ""))
-        if not candidate:
-            continue
-        if candidate == target:
+        score = _author_name_alignment(author_name, str(row["display_name"] or ""))
+        if score >= 1.0:
             return row
-        score = _person_name_alignment(target, candidate)
         if score > best_score:
             best_score = score
             best_row = row
@@ -630,119 +544,58 @@ def _find_existing_author_row(
     return None
 
 
-def _resolve_scholar_candidates_from_local(
+def _scrape_scholar_candidates(
     author_name: str,
     sample_titles: list[str],
     *,
     intent: ScholarIntent,
 ) -> list[dict]:
-    """Best-effort Scholar candidate resolution from name + sample titles."""
-    _sch = scholarly_client(intent)
-    if _sch is None:
-        return []
+    """Google Scholar profiles for a name, scraped (only when the setting allows ``intent``).
+
+    Scored with THE name rule (`_author_name_alignment`) and the papers' title
+    rule (`_accept_match`) for the sample titles a profile lists; a failed
+    scrape raises (the job that runs this says so), it is not "nobody". So does
+    contact that is not allowed right now (setting or network switch off): the
+    search did not happen, which is not the same as finding no profile.
+    """
+    from alma.services.title_resolution import _accept_match
 
     name = (author_name or "").strip()
     if not name:
         return []
-
+    _sch = scholarly_client(intent)
+    if _sch is None:
+        raise RuntimeError(
+            "Google Scholar was not contacted: Scholar search is off in Settings, outbound network is off, "
+            "or the scholarly package is missing"
+        )
     out: list[dict] = []
-    try:
-        iterator = _sch.search_author(name)
-        for idx, cand in enumerate(iterator):
-            if idx >= 8:
-                break
-            c_name = (cand.get("name") or "").strip()
-            c_aff = (cand.get("affiliation") or "").strip()
-            c_id = (cand.get("scholar_id") or "").strip()
-            if not c_id or not c_name:
-                continue
-
-            score = 0.0
-            ratio = SequenceMatcher(None, _normalize_text(name), _normalize_text(c_name)).ratio()
-            score += ratio * 6.0
-
-            pub_titles = []
-            for p in (cand.get("publications") or [])[:10]:
-                bib = (p or {}).get("bib") or {}
-                t = (bib.get("title") or "").strip()
-                if t:
-                    pub_titles.append(t)
-
-            overlap = 0
-            for t in sample_titles:
-                nt = _normalize_text(t)
-                if not nt:
-                    continue
-                for pt in pub_titles:
-                    npt = _normalize_text(pt)
-                    if not npt:
-                        continue
-                    if nt == npt or nt in npt or npt in nt:
-                        overlap += 1
-                        break
-            score += overlap * 2.0
-
-            out.append(
-                {
-                    "scholar_id": c_id,
-                    "display_name": c_name,
-                    "affiliation": c_aff,
-                    "score": round(score, 3),
-                    "title_overlap": overlap,
-                    "source": "scholarly",
-                    "scholar_url": scholar_url_for_id(c_id),
-                }
-            )
-    except Exception:
-        return []
-
+    for idx, cand in enumerate(_sch.search_author(name)):
+        if idx >= 8:
+            break
+        c_name = (cand.get("name") or "").strip()
+        c_id = (cand.get("scholar_id") or "").strip()
+        if not c_id or not c_name:
+            continue
+        pub_titles = [
+            ((p or {}).get("bib") or {}).get("title") or "" for p in (cand.get("publications") or [])[:10]
+        ]
+        overlap = sum(
+            1 for t in sample_titles if any(_accept_match(t, None, pt, None)[0] for pt in pub_titles if pt.strip())
+        )
+        out.append(
+            {
+                "scholar_id": c_id,
+                "display_name": c_name,
+                "affiliation": (cand.get("affiliation") or "").strip(),
+                "score": round(_author_name_alignment(name, c_name) * 6.0 + overlap * 2.0, 3),
+                "title_overlap": overlap,
+                "source": "scholarly",
+                "scholar_url": scholar_url_for_id(c_id),
+            }
+        )
     out.sort(key=lambda x: float(x.get("score") or 0.0), reverse=True)
     return out[:5]
-
-
-def _resolve_scholar_candidates(
-    author_name: str,
-    sample_titles: list[str],
-    *,
-    openalex_id: str | None = None,
-    orcid: str | None = None,
-    mode: str = "auto",
-) -> list[dict]:
-    """Resolve Scholar candidates using configured providers.
-
-    ``mode='auto'``: API sources first, optional scrape fallback only when enabled.
-    ``mode='manual'``: include scrape results when manual scraping is enabled.
-    """
-    settings = _id_resolution_settings()
-    from_api = resolve_scholar_candidates_from_sources(
-        author_name,
-        openalex_id=openalex_id,
-        orcid=orcid,
-        sample_titles=sample_titles,
-        use_semantic_scholar=settings["semantic_scholar_enabled"],
-        use_orcid=settings["orcid_enabled"],
-    )
-
-    from_local: list[dict] = []
-    if mode in ("auto", "manual"):
-        from_local = _resolve_scholar_candidates_from_local(
-            author_name, sample_titles, intent=mode
-        )
-
-    return _merge_scholar_candidates(from_api, from_local)
-
-
-def _pick_top_candidate(candidates: list[dict], min_score: float, min_margin: float) -> dict | None:
-    if not candidates:
-        return None
-    top = candidates[0]
-    top_score = float(top.get("score") or 0.0)
-    second_score = float(candidates[1].get("score") or 0.0) if len(candidates) > 1 else -1.0
-    if top_score < min_score:
-        return None
-    if len(candidates) > 1 and (top_score - second_score) < min_margin:
-        return None
-    return top
 
 
 def _set_resolution_status(
@@ -773,8 +626,13 @@ def _refresh_author_cache_impl(
     job_id: str | None = None,
     profile_cache: dict[str, AuthorRecord] | None = None,
     is_batch_member: bool = False,
+    identity_checked: bool = False,
 ) -> dict:
     """Run incremental/deep refresh for one author.
+
+    ``identity_checked``: the identity job that scheduled this refresh just ran
+    the ladder and wrote the profile (`_schedule_identity_lookup` with
+    ``then_backfill``), so the refresh does not run it a second time.
 
     `profile_cache` is an optional mapping from normalized OpenAlex
     author ID → `AuthorRecord`. Bulk callers pre-fetch it through the one
@@ -808,7 +666,15 @@ def _refresh_author_cache_impl(
     author_name = row["name"]
     last_fetched = row["last_fetched_at"]
 
-    identity_result = _resolve_and_persist_author_identity(db, author_id, row, job_id=job_id)
+    if identity_checked:
+        identity_result = {
+            "openalex_id": _norm_oaid(str(row["openalex_id"] or "").strip()) or None,
+            "profile": {"updated": [], "skipped_reason": "identity_job"},
+        }
+        if job_id:
+            add_job_log(job_id, "Identity checked by the parent lookup job: not asked again", step="identity_scope")
+    else:
+        identity_result = _resolve_and_persist_author_identity(db, author_id, row, job_id=job_id)
     openalex_id = identity_result["openalex_id"] or (str(row["openalex_id"] or "").strip() or None)
     followed_row = db.execute(
         "SELECT 1 FROM followed_authors WHERE author_id = ? LIMIT 1",
@@ -1144,6 +1010,10 @@ def _refresh_author_identity_profile_impl(
         author_name=author_name,
         openalex_id=str(openalex_id or "").strip(),
     )
+    # The name as stored now: the writer may have replaced a placeholder (an ORCID
+    # typed into Add author) with the person's real name.
+    stored = db.execute("SELECT name FROM authors WHERE id = ?", (author_id,)).fetchone()
+    author_name = str((stored["name"] if stored else "") or "").strip() or author_name
     if job_id:
         add_job_log(
             job_id,
@@ -1151,6 +1021,7 @@ def _refresh_author_identity_profile_impl(
             step="identity_profile_done",
         )
 
+    identity = identity_result["identity"]
     return {
         "success": True,
         "author_id": author_id,
@@ -1159,6 +1030,17 @@ def _refresh_author_identity_profile_impl(
         "mode": "identity_profile",
         "centroid_refreshed": bool(centroid_refreshed),
         "message": f"Identity/profile refresh done for {author_name}: {total_count} total",
+        # What the lookup concluded, as stored, for the dialog that waits on it.
+        "identity": {
+            "name": author_name,
+            "status": identity_result["written_status"],
+            "method": identity.method,
+            "confidence": round(float(identity.confidence or 0.0), 3),
+            "reason": identity.reason,
+            "openalex_id": identity_result["openalex_id"],
+            "orcid": identity.orcid,
+            "semantic_scholar_id": identity.semantic_scholar_id,
+        },
     }
 
 
@@ -1759,278 +1641,37 @@ def follow_author_from_paper(
     db: sqlite3.Connection = Depends(get_db),
     _user: dict = Depends(get_current_user),
 ):
-    try:
-        from alma.openalex.client import upsert_work_sidecars
+    """Follow an author named on a paper card; no network in the request.
 
-        # Contract canonicalization is NOT done here (43.1): it ran ungated on
-        # this POST, before any run_write_unit. The follow write below goes
-        # through apply_follow_state, which ensures the contract inside its
-        # gated unit — so the heal happens correctly, once, in-transaction.
-        paper_row = db.execute(
-            """
-            SELECT id, title, authors, abstract, doi, openalex_id, year, publication_date, journal, url
-            FROM papers
-            WHERE id = ?
-            """,
-            (payload.paper_id,),
-        ).fetchone()
+    Fast path (the common case): the paper's own authorship gives the author's
+    OpenAlex id, so the follow is written at once and the identity enrichment
+    runs later in the background. Otherwise the follow runs as ONE background
+    job (`_follow_author_from_paper_lookup`): it resolves the paper and the
+    author first, then writes the follow; the answer carries the job
+    (``lookup``) and no author yet (ledger 106 step 6d).
+    """
+    try:
+        paper_row = db.execute("SELECT id, title FROM papers WHERE id = ?", (payload.paper_id,)).fetchone()
         if not paper_row:
             raise HTTPException(status_code=404, detail="Paper not found")
-
         requested_author_name = str(payload.author_name or "").strip()
         if not requested_author_name:
             raise HTTPException(status_code=422, detail="author_name cannot be empty")
 
-        # ---- Phase 1: resolve the paper's author identity --------------
-        # All network resolution happens OUTSIDE the write units; each write
-        # window is its own gated `run_write_unit`, so the writer is never
-        # held across OpenAlex I/O (write-discipline rule #2). Previously the
-        # paper UPDATE below opened an implicit transaction that stayed open
-        # across `resolve_author_identity` — exactly the held-across-network
-        # hazard this split removes.
-        authorship = _best_publication_author_match(
-            db,
-            paper_id=payload.paper_id,
-            author_name=requested_author_name,
-        )
-        matched_via = "paper_authorship" if authorship else "resolution"
-        if authorship is None:
-            # NETWORK: resolve the paper's OpenAlex work (no DB writes here).
-            paper_resolution = resolve_paper_openalex_work(
-                {
-                    "id": str(paper_row["id"] or "").strip(),
-                    "title": str(paper_row["title"] or "").strip(),
-                    "authors": str(paper_row["authors"] or "").strip(),
-                    "abstract": str(paper_row["abstract"] or "").strip(),
-                    "doi": str(paper_row["doi"] or "").strip(),
-                    "openalex_id": str(paper_row["openalex_id"] or "").strip(),
-                    "year": paper_row["year"],
-                    "publication_date": str(paper_row["publication_date"] or "").strip(),
-                    "journal": str(paper_row["journal"] or "").strip(),
-                    "url": str(paper_row["url"] or "").strip(),
-                }
-            )
-            resolved_work = paper_resolution.work or {}
-            if resolved_work:
-                # Write unit 1: persist the paper enrichment + sidecars
-                # atomically (fill-only). Idempotent — COALESCE/NULLIF + an
-                # upsert — so a lock retry re-runs cleanly.
-                def _persist_paper() -> None:
-                    db.execute(
-                        """
-                        UPDATE papers
-                        SET openalex_id = COALESCE(NULLIF(openalex_id, ''), ?),
-                            doi = COALESCE(NULLIF(doi, ''), ?),
-                            abstract = COALESCE(NULLIF(abstract, ''), ?),
-                            year = COALESCE(year, ?),
-                            publication_date = COALESCE(NULLIF(publication_date, ''), ?),
-                            journal = COALESCE(NULLIF(journal, ''), ?),
-                            authors = COALESCE(NULLIF(authors, ''), ?)
-                        WHERE id = ?
-                        """,
-                        (
-                            str(resolved_work.get("openalex_id") or "").strip() or None,
-                            str(resolved_work.get("doi") or "").strip() or None,
-                            str(resolved_work.get("abstract") or "").strip() or None,
-                            resolved_work.get("year"),
-                            str(resolved_work.get("publication_date") or "").strip() or None,
-                            str(resolved_work.get("journal") or "").strip() or None,
-                            str(resolved_work.get("authors") or "").strip() or None,
-                            payload.paper_id,
-                        ),
-                    )
-                    upsert_work_sidecars(
-                        db,
-                        payload.paper_id,
-                        work_id=str(resolved_work.get("openalex_id") or "") or None,
-                        topics=resolved_work.get("topics"),
-                        institutions=resolved_work.get("institutions"),
-                        authorships=resolved_work.get("authorships"),
-                        referenced_works=resolved_work.get("referenced_works"),
-                    )
-
-                run_write_unit(db, _persist_paper, label="follow_from_paper:paper_enrich")
-                # Re-match now that the sidecar authorships are committed (read).
-                authorship = _best_publication_author_match(
-                    db,
-                    paper_id=payload.paper_id,
-                    author_name=requested_author_name,
-                )
-                if authorship is not None:
-                    matched_via = "paper_openalex_work"
-
-        matched_name = str((authorship["display_name"] if authorship else requested_author_name) or requested_author_name).strip()
-        matched_openalex = str((authorship["openalex_id"] if authorship else "") or "").strip() or None
-        matched_orcid = str((authorship["orcid"] if authorship else "") or "").strip() or None
-
-        # Identity. When the paper's authorship already gives us the author's
-        # OpenAlex id (the common case — it is the canonical author id in ALMa),
-        # follow on THAT id immediately and DEFER the hierarchical identity
-        # enrichment (S2 / ORCID / Scholar) to the background hydration sweep
-        # scheduled after the commit below. resolve_author_identity is a
-        # synchronous, multi-source, rate-limit-prone network walk — observed at
-        # ~86 s on the request path when OpenAlex/S2 were saturated by a
-        # maintenance burst — and the follow does not need it to be correct: the
-        # OpenAlex id alone identifies the author and dedups existing rows. We
-        # only resolve synchronously when the paper yields no OpenAlex id at all
-        # (rare: the author isn't in the resolved work's authorships).
-        if matched_openalex:
-            resolution = None
-            resolved_openalex = _norm_oaid(matched_openalex)
-            resolved_scholar = None
-            resolved_orcid = normalize_orcid(matched_orcid) if matched_orcid else None
-            primary_id = resolved_openalex
-            status_value = "resolved_manual"
-            reason_value = "Author followed from paper (identity enrichment deferred to background)"
-        else:
-            # NETWORK (rare): no authorship id — resolve a stable identity now,
-            # because we have nothing but a display name to follow on.
-            settings = _id_resolution_settings()
-            resolution = resolve_author_identity(
+        authorship = _best_publication_author_match(db, paper_id=payload.paper_id, author_name=requested_author_name)
+        if authorship is not None and str(authorship["openalex_id"] or "").strip():
+            return _persist_paper_author_follow(
                 db,
-                author_name=matched_name or requested_author_name,
-                openalex_id=matched_openalex,
-                orcid=matched_orcid,
-                sample_titles=[str(paper_row["title"] or "").strip()],
-                use_semantic_scholar=settings["semantic_scholar_enabled"],
-                use_orcid=settings["orcid_enabled"],
+                paper_id=payload.paper_id,
+                requested_name=requested_author_name,
+                authorship=authorship,
+                resolution=None,
+                matched_via="paper_authorship",
             )
-            resolved_openalex = resolution.openalex_id or (_norm_oaid(matched_openalex) if matched_openalex else None)
-            resolved_scholar = resolution.scholar_id or None
-            resolved_orcid = resolution.orcid or matched_orcid
-            primary_id = resolved_scholar or resolved_openalex or resolved_orcid
-            status_value = resolution.status if resolution.status != "no_match" else "resolved_manual"
-            reason_value = resolution.reason or "Author followed from paper"
-        if not primary_id:
-            raise HTTPException(
-                status_code=422,
-                detail="Could not resolve a stable author identity from this paper author",
-            )
-
-        now_iso = utcnow().isoformat()
-        existing = _find_existing_author_row(
-            db,
-            author_id=primary_id,
-            openalex_id=resolved_openalex,
-            scholar_id=resolved_scholar,
-            orcid=resolved_orcid,
-        )
-        created = existing is None
-        author_id = (str(existing["id"] or "").strip() or primary_id) if existing else primary_id
-
-        # ---- Phase 2: persist the follow (one atomic write unit) -------
-        # Upsert the author row, snapshot the prior follow state, then sync
-        # the three follow tables and clear any gap-radar negative signal —
-        # all in one transaction. Returns (was_followed, needs_sweep) so the
-        # post-commit scheduling below runs with the gate released.
-        def _persist_follow() -> tuple[bool, bool]:
-            if existing:
-                # resolution is None on the fast path (identity came straight from
-                # the paper authorship) — the background sweep enriches instead.
-                if resolution is not None:
-                    persist_identity_result(db, author_id, resolution)
-                db.execute(
-                    """
-                    UPDATE authors
-                    SET name = COALESCE(NULLIF(name, ''), ?),
-                        id_resolution_status = COALESCE(NULLIF(id_resolution_status, ''), ?),
-                        id_resolution_reason = COALESCE(NULLIF(id_resolution_reason, ''), ?),
-                        id_resolution_updated_at = ?,
-                        author_type = 'followed'
-                    WHERE id = ?
-                    """,
-                    (
-                        matched_name or requested_author_name,
-                        status_value,
-                        reason_value[:1000],
-                        now_iso,
-                        author_id,
-                    ),
-                )
-            else:
-                db.execute(
-                    """
-                    INSERT INTO authors (
-                        name, id, openalex_id, scholar_id, orcid,
-                        id_resolution_status, id_resolution_reason, id_resolution_updated_at,
-                        author_type, added_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'followed', ?)
-                    """,
-                    (
-                        repair_display_text(matched_name or requested_author_name or primary_id),
-                        primary_id,
-                        _norm_oaid(resolved_openalex) if resolved_openalex else None,
-                        resolved_scholar,
-                        normalize_orcid(resolved_orcid),
-                        status_value,
-                        reason_value[:1000],
-                        now_iso,
-                        now_iso,
-                    ),
-                )
-
-            # Snapshot follow state BEFORE _sync_follow_state may insert it.
-            was_followed = db.execute(
-                "SELECT 1 FROM followed_authors WHERE author_id = ? LIMIT 1",
-                (author_id,),
-            ).fetchone() is not None
-            needs_sweep = _sync_follow_state(db, author_id, followed=True)
-
-            # Clear any "missing author" negative signal (best-effort; same
-            # connection/txn, so it can't deadlock — only swallow data errors).
-            try:
-                feedback_author_id = _norm_oaid(resolved_openalex) if resolved_openalex else author_id
-                if feedback_author_id:
-                    from alma.application.gap_radar import clear_missing_author_feedback
-
-                    clear_missing_author_feedback(db, feedback_author_id)
-            except Exception:
-                logger.debug("clear_missing_author_feedback skipped for %s", author_id, exc_info=True)
-
-            return (was_followed, needs_sweep)
-
-        already_followed, needs_hydration_sweep = run_write_unit(
-            db, _persist_follow, label="follow_author_from_paper"
-        )
-
-        # Post-commit (gate + write lock released): scheduler-connection
-        # writes can't contend with us now (apply_follow_state self-deadlock).
-        # Also sweep when we DEFERRED identity resolution (resolution is None on
-        # the fast path) so the background completes the enrichment we skipped.
-        if needs_hydration_sweep or resolution is None:
-            try:
-                from alma.services.author_hydrate import (
-                    schedule_pending_author_hydration_sweep,
-                )
-
-                schedule_pending_author_hydration_sweep(
-                    reason="author_follow",
-                    target_author_ids=[author_id],
-                )
-            except Exception as exc:
-                logger.debug("author hydration sweep skipped for %s: %s", author_id, exc)
-        if not already_followed:
-            try:
-                schedule_followed_author_historical_backfill(author_id, trigger="paper_author_follow")
-            except Exception as exc:
-                logger.debug("Could not queue historical backfill for %s: %s", author_id, exc)
-        _log_author_action(
-            db,
-            "follow_from_paper",
-            f"Followed {matched_name or requested_author_name} from paper {payload.paper_id}",
-            author_id=author_id,
-            data={"created": created, "matched_via": matched_via},
-        )
-
-        author_data = authors_app.get_author(db, author_id)
-        if author_data is None:
-            raise HTTPException(status_code=404, detail="Author could not be loaded after follow")
         return AuthorFollowFromPaperResponse(
-            author=_author_response_from_data(author_data),
-            created=created,
-            already_followed=already_followed,
-            matched_via=matched_via,
+            author=None,
+            matched_via=None,
+            lookup=_schedule_follow_from_paper_lookup(payload.paper_id, requested_author_name),
         )
     except HTTPException:
         raise
@@ -2038,135 +1679,187 @@ def follow_author_from_paper(
         raise_internal("Failed to follow author from paper", e)
 
 
-@router.post(
-    "",
-    response_model=AuthorResponse,
-    status_code=status.HTTP_201_CREATED,
-    summary="Add a new author",
-    description="Add a new author to monitor by their Google Scholar ID.",
-)
-def create_author(
-    author: AuthorCreate,
-    db: sqlite3.Connection = Depends(get_db),
-    user: dict = Depends(get_current_user),
-):
-    """Add a new author to monitor.
+def _schedule_follow_from_paper_lookup(paper_id: str, author_name: str) -> dict[str, Any]:
+    """Run the follow whose author the paper does not identify yet as one background job in Activity."""
+    from alma.api.scheduler import (
+        activity_envelope,
+        add_job_log,
+        find_active_job,
+        schedule_immediate,
+        set_job_status,
+    )
 
-    This will fetch the author's name from Google Scholar and add them
-    to the database.
+    operation_key = f"authors.follow_from_paper:{paper_id}:{_normalize_text(author_name)}"
+    existing = find_active_job(operation_key)
+    if existing:
+        return activity_envelope(
+            str(existing.get("job_id") or ""),
+            status="already_running",
+            operation_key=operation_key,
+            message=f"Already following {author_name}",
+        )
+    job_id = f"author_follow_{uuid.uuid4().hex[:10]}"
+    set_job_status(
+        job_id,
+        status="queued",
+        operation_key=operation_key,
+        trigger_source="user",
+        started_at=utcnow().isoformat(),
+        message=f"Following {author_name}: finding them first",
+    )
+    add_job_log(job_id, f"Queued follow of {author_name} from paper {paper_id}", step="queued")
 
-    Args:
-        author: Author creation request with scholar_id
-
-    Returns:
-        AuthorResponse: The created author information
-
-    Raises:
-        HTTPException: If author already exists or Scholar ID is invalid
-
-    Example:
-        ```bash
-        curl -X POST http://localhost:8000/api/v1/authors \\
-             -H "Content-Type: application/json" \\
-             -d '{"scholar_id": "abc123xyz"}'
-        ```
-    """
-    try:
-
-        scholar_id = (author.scholar_id or "").strip() or None
-        openalex_id = normalize_author_id((author.openalex_id or "").strip()) or None
-        orcid = (getattr(author, "orcid", None) or "").strip() or None
-        provided_name = (getattr(author, "name", None) or "").strip() or None
-        if not scholar_id and not openalex_id and not orcid:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Provide one of: scholar_id, openalex_id, or orcid")
-
-        # Human-readable handle for error details — failures must name WHO
-        # could not be added, not just that "an author" failed.
-        author_label = provided_name or openalex_id or orcid or scholar_id
-
-        # Network identity resolution stays OUTSIDE the write transaction
-        # below (SQLite write locks must never be held across network I/O).
-        # Upstream outages surface as a clear 502 naming the author, not as
-        # an opaque 500.
-        settings = _id_resolution_settings()
+    def _runner() -> dict:
+        conn = open_db_connection()
         try:
-            resolution = resolve_author_identity(
-                db,
-                author_name=provided_name,
-                openalex_id=openalex_id,
-                scholar_id=scholar_id,
-                orcid=orcid,
-                use_semantic_scholar=settings["semantic_scholar_enabled"],
-                use_orcid=settings["orcid_enabled"],
-            )
-        except Exception as exc:
-            logger.warning(
-                "Identity resolution failed for %s: %s", author_label, exc, exc_info=exc
-            )
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=(
-                    f"Identity lookup for '{author_label}' failed — an upstream "
-                    "service (OpenAlex / ORCID / Semantic Scholar) did not "
-                    "respond. Try again in a moment."
+            return _follow_author_from_paper_lookup(conn, paper_id, author_name, job_id=job_id)
+        finally:
+            conn.close()
+
+    schedule_immediate(job_id, _runner)
+    return _immediate_job_response(job_id, operation_key=operation_key, queued_message=f"Following {author_name}")
+
+
+def _follow_author_from_paper_lookup(
+    db: sqlite3.Connection, paper_id: str, author_name: str, *, job_id: str
+) -> dict[str, Any]:
+    """The follow's network part, in its job: resolve the paper, then the author, then follow.
+
+    1. the paper through the paper resolver (its authorships may name the author
+       with an OpenAlex id: then it is the fast path's follow);
+    2. otherwise the author through THE identity ladder, with the paper's title
+       as the sample; the one writer stores what it found;
+    3. no stable id at all fails the job loudly with the reason.
+    """
+    from alma.api.scheduler import add_job_log
+    from alma.openalex.client import upsert_work_sidecars
+
+    paper_row = db.execute(
+        "SELECT id, title, authors, abstract, doi, openalex_id, year, publication_date, journal, url FROM papers WHERE id = ?",
+        (paper_id,),
+    ).fetchone()
+    if not paper_row:
+        raise RuntimeError(f"Paper {paper_id} no longer exists")
+    paper_resolution = resolve_paper_openalex_work(
+        {
+            **{
+                key: str(paper_row[key] or "").strip()
+                for key in ("id", "title", "authors", "abstract", "doi", "openalex_id", "publication_date", "journal", "url")
+            },
+            "year": paper_row["year"],
+        }
+    )
+    resolved_work = paper_resolution.work or {}
+    if resolved_work:
+        def _persist_paper() -> None:
+            db.execute(
+                """
+                UPDATE papers
+                SET openalex_id = COALESCE(NULLIF(openalex_id, ''), ?),
+                    doi = COALESCE(NULLIF(doi, ''), ?),
+                    abstract = COALESCE(NULLIF(abstract, ''), ?),
+                    year = COALESCE(year, ?),
+                    publication_date = COALESCE(NULLIF(publication_date, ''), ?),
+                    journal = COALESCE(NULLIF(journal, ''), ?),
+                    authors = COALESCE(NULLIF(authors, ''), ?)
+                WHERE id = ?
+                """,
+                (
+                    str(resolved_work.get("openalex_id") or "").strip() or None,
+                    str(resolved_work.get("doi") or "").strip() or None,
+                    str(resolved_work.get("abstract") or "").strip() or None,
+                    resolved_work.get("year"),
+                    str(resolved_work.get("publication_date") or "").strip() or None,
+                    str(resolved_work.get("journal") or "").strip() or None,
+                    str(resolved_work.get("authors") or "").strip() or None,
+                    paper_id,
                 ),
             )
-
-        resolved_openalex = resolution.openalex_id or (_norm_oaid(openalex_id) if openalex_id else None)
-        resolved_scholar = resolution.scholar_id or scholar_id
-        resolved_orcid = resolution.orcid or orcid
-        primary_id = resolved_scholar or resolved_openalex or resolved_orcid
-        if not primary_id:
-            raise HTTPException(
-                status_code=404,
-                detail=f"Could not resolve a stable identity for '{author_label}' — check the identifier",
+            upsert_work_sidecars(
+                db,
+                paper_id,
+                work_id=str(resolved_work.get("openalex_id") or "") or None,
+                topics=resolved_work.get("topics"),
+                institutions=resolved_work.get("institutions"),
+                authorships=resolved_work.get("authorships"),
+                referenced_works=resolved_work.get("referenced_works"),
             )
 
-        name = provided_name or resolution.author_name
-        if not name and resolved_openalex:
-            named = fetch_author_record(resolved_openalex)
-            name = named.value("name") if named is not None else None
-        name = name or primary_id
-        now_iso = utcnow().isoformat()
-        status_value = resolution.status if resolution.status != "no_match" else "resolved_manual"
-        reason_value = resolution.reason or "Author created"
+        run_write_unit(db, _persist_paper, label="follow_from_paper:paper_enrich")
+    add_job_log(
+        job_id,
+        f"Paper resolved: {'found' if resolved_work else 'not found'} ({paper_resolution.reason or 'no reason'})",
+        step="paper_resolution",
+        data={"openalex_id": resolved_work.get("openalex_id"), "source": paper_resolution.source},
+    )
 
-        # One serialized write unit (process writer gate + BEGIN IMMEDIATE +
-        # lock retry via run_write_unit). The existence checks live INSIDE
-        # the unit so two concurrent adds of the same person can't race past
-        # each other into a UNIQUE violation. Re-adding an author who already
-        # has a row PROMOTES that row to followed instead of erroring — the
-        # user's intent ("monitor this person") is satisfiable, and rejecting
-        # duplicates only produced confusing failures (D4 "promote, don't
-        # reject" spirit). Only "already followed" remains a 409, and it
-        # names the author.
-        from alma.core.db_write import run_write_unit
+    authorship = _best_publication_author_match(db, paper_id=paper_id, author_name=author_name)
+    if authorship is not None and str(authorship["openalex_id"] or "").strip():
+        out = _persist_paper_author_follow(
+            db, paper_id=paper_id, requested_name=author_name, authorship=authorship,
+            resolution=None, matched_via="paper_openalex_work", job_id=job_id,
+        )
+        return out.model_dump()
 
-        def _persist_create() -> tuple[str, bool, bool]:
-            """Insert or promote; returns (author_id, was_promoted, needs_sweep)."""
-            existing_row = db.execute(
-                "SELECT id, name FROM authors WHERE id = ?", (primary_id,)
-            ).fetchone()
-            if existing_row is None and resolved_openalex:
-                existing_row = db.execute(
-                    "SELECT id, name FROM authors WHERE lower(openalex_id) = lower(?)",
-                    (_norm_oaid(resolved_openalex),),
-                ).fetchone()
-            if existing_row is not None:
-                existing_id = str(existing_row["id"] if isinstance(existing_row, sqlite3.Row) else existing_row[0])
-                existing_name = str((existing_row["name"] if isinstance(existing_row, sqlite3.Row) else existing_row[1]) or existing_id)
-                already_followed = db.execute(
-                    "SELECT 1 FROM followed_authors WHERE author_id = ? LIMIT 1",
-                    (existing_id,),
-                ).fetchone() is not None
-                if already_followed:
-                    raise HTTPException(
-                        status_code=status.HTTP_409_CONFLICT,
-                        detail=f"You already follow {existing_name}",
-                    )
-                needs_sweep = _sync_follow_state(db, existing_id, followed=True)
-                return existing_id, True, needs_sweep
+    settings = _id_resolution_settings()
+    resolution = resolve_author_identity(
+        db,
+        author_name=author_name,
+        orcid=str((authorship["orcid"] if authorship else "") or "").strip() or None,
+        sample_titles=[str(paper_row["title"] or "").strip()],
+        use_semantic_scholar=settings["semantic_scholar_enabled"],
+    )
+    add_job_log(job_id, f"Author identity: {resolution.status} ({resolution.method})", step="identity_resolution",
+                data=resolution.to_dict())
+    if not (resolution.openalex_id or resolution.scholar_id or resolution.orcid):
+        raise RuntimeError(f"Could not find a stable identity for {author_name} on this paper: {resolution.reason}")
+    out = _persist_paper_author_follow(
+        db, paper_id=paper_id, requested_name=author_name, authorship=authorship,
+        resolution=resolution, matched_via="resolution", job_id=job_id,
+    )
+    return out.model_dump()
 
+
+def _persist_paper_author_follow(
+    db: sqlite3.Connection,
+    *,
+    paper_id: str,
+    requested_name: str,
+    authorship: Any,
+    resolution: Any,
+    matched_via: str,
+    job_id: str | None = None,
+) -> AuthorFollowFromPaperResponse:
+    """Write the follow of a paper's author: one gated unit, then the post-commit work.
+
+    ``resolution`` is None on the fast path (the paper's authorship gave the
+    OpenAlex id); otherwise THE identity writer stores it on the row.
+    ``job_id`` (the background follow) parents the works backfill in Activity.
+    """
+    matched_name = str((authorship["display_name"] if authorship else "") or requested_name).strip()
+    if resolution is None:
+        openalex_id = _norm_oaid(str(authorship["openalex_id"]))
+        orcid = normalize_orcid(str(authorship["orcid"] or "")) if authorship["orcid"] else None
+        scholar_id = None
+    else:
+        openalex_id = resolution.openalex_id
+        orcid = resolution.orcid
+        scholar_id = resolution.scholar_id
+    primary_id = scholar_id or openalex_id or orcid
+    now_iso = utcnow().isoformat()
+    existing = _find_existing_author_row(
+        db, author_id=primary_id, openalex_id=openalex_id, scholar_id=scholar_id, orcid=orcid
+    )
+    created = existing is None
+    author_id = str(existing["id"] or "").strip() if existing else primary_id
+
+    def _persist_follow() -> tuple[bool, bool]:
+        if existing:
+            db.execute(
+                "UPDATE authors SET name = COALESCE(NULLIF(name, ''), ?), author_type = 'followed' WHERE id = ?",
+                (matched_name, author_id),
+            )
+        else:
             db.execute(
                 """
                 INSERT INTO authors (
@@ -2177,102 +1870,200 @@ def create_author(
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'followed', ?)
                 """,
                 (
-                    name,
+                    repair_display_text(matched_name or primary_id),
                     primary_id,
-                    _norm_oaid(resolved_openalex) if resolved_openalex else None,
-                    resolved_scholar,
-                    normalize_orcid(resolved_orcid),
-                    status_value,
-                    reason_value[:1000],
+                    openalex_id,
+                    scholar_id,
+                    orcid,
+                    "resolved_manual" if resolution is None else "unresolved",
+                    "Followed from a paper: the paper's authorship names this OpenAlex author"
+                    if resolution is None
+                    else "Followed from a paper",
                     now_iso,
                     now_iso,
                 ),
             )
-            needs_sweep = _sync_follow_state(db, primary_id, followed=True)
-            return primary_id, False, needs_sweep
-
-        primary_id, was_promoted, needs_hydration_sweep = run_write_unit(
-            db, _persist_create, label="create_author"
-        )
-        # Post-commit: schedule the hydration sweep for the row enqueued by
-        # apply_follow_state, now that the writer lock is released
-        # (in-transaction scheduling self-deadlocks — see apply_follow_state).
-        if needs_hydration_sweep:
-            try:
-                from alma.services.author_hydrate import (
-                    schedule_pending_author_hydration_sweep,
-                )
-
-                schedule_pending_author_hydration_sweep(
-                    reason="author_follow",
-                    target_author_ids=[primary_id],
-                )
-            except Exception as exc:
-                logger.debug("author hydration sweep skipped for %s: %s", primary_id, exc)
-        if was_promoted:
-            # Promotion keeps the existing row (its id + identifiers win);
-            # refresh the response fields from that row.
-            row = db.execute(
-                """
-                SELECT name, openalex_id, scholar_id, orcid,
-                       id_resolution_status, id_resolution_reason
-                FROM authors WHERE id = ?
-                """,
-                (primary_id,),
-            ).fetchone()
-            if row is not None:
-                name = str(row["name"] or name)
-                resolved_openalex = row["openalex_id"] or resolved_openalex
-                resolved_scholar = row["scholar_id"] or resolved_scholar
-                resolved_orcid = row["orcid"] or resolved_orcid
-                status_value = row["id_resolution_status"] or status_value
-                reason_value = row["id_resolution_reason"] or reason_value
+        if resolution is not None:
+            persist_identity_result(db, author_id, resolution)  # THE identity writer
+        was_followed = db.execute(
+            "SELECT 1 FROM followed_authors WHERE author_id = ? LIMIT 1", (author_id,)
+        ).fetchone() is not None
+        needs_sweep = _sync_follow_state(db, author_id, followed=True)
+        # Clear any "missing author" negative signal (same connection and unit).
         try:
-            schedule_followed_author_historical_backfill(primary_id, trigger="author_create")
-        except Exception as exc:
-            logger.debug("Could not queue historical backfill for %s: %s", primary_id, exc)
-        logger.info(
-            "%s author: %s (%s)", "Promoted" if was_promoted else "Added", name, primary_id
+            feedback_author_id = _norm_oaid(openalex_id) if openalex_id else author_id
+            if feedback_author_id:
+                from alma.application.gap_radar import clear_missing_author_feedback
+
+                clear_missing_author_feedback(db, feedback_author_id)
+        except Exception:
+            logger.debug("clear_missing_author_feedback skipped for %s", author_id, exc_info=True)
+        return was_followed, needs_sweep
+
+    already_followed, needs_hydration_sweep = run_write_unit(db, _persist_follow, label="follow_author_from_paper")
+
+    # Post-commit (gate + write lock released).
+    if needs_hydration_sweep or resolution is None:
+        from alma.services.author_hydrate import schedule_pending_author_hydration_sweep
+
+        schedule_pending_author_hydration_sweep(reason="author_follow", target_author_ids=[author_id])
+    if not already_followed:
+        schedule_followed_author_historical_backfill(
+            author_id,
+            trigger="paper_author_follow",
+            parent_job_id=job_id,
+            identity_checked=resolution is not None,
         )
+    # One Activity entry per follow: the fast path records the action row; the
+    # background follow IS its job row, so the line goes into that job's log.
+    followed_message = f"Followed {matched_name} from paper {paper_id}"
+    if job_id:
+        from alma.api.scheduler import add_job_log
 
-        runner = OperationRunner(db)
+        add_job_log(
+            job_id,
+            followed_message,
+            step="followed",
+            data={"author_id": author_id, "created": created, "matched_via": matched_via},
+        )
+    else:
+        _log_author_action(
+            db,
+            "follow_from_paper",
+            followed_message,
+            author_id=author_id,
+            data={"created": created, "matched_via": matched_via},
+        )
+    author_data = authors_app.get_author(db, author_id)
+    if author_data is None:
+        raise RuntimeError(f"Author {author_id} could not be loaded after the follow")
+    return AuthorFollowFromPaperResponse(
+        author=_author_response_from_data(author_data),
+        created=created,
+        already_followed=already_followed,
+        matched_via=matched_via,
+    )
 
-        def _op(_ctx):
-            return OperationOutcome(
-                status="completed",
-                message=(
-                    f"Author promoted to followed: {name}"
-                    if was_promoted
-                    else f"Author created: {name}"
-                ),
-                result={"author_id": primary_id, "name": name, "promoted": was_promoted},
+
+@router.post(
+    "",
+    response_model=AuthorCreateResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Add a new author",
+    description=(
+        "Follow an author by Google Scholar id, OpenAlex id or ORCID. The row is written at once; "
+        "the identity lookup and the works backfill run in the background (`lookup`)."
+    ),
+)
+def create_author(
+    author: AuthorCreate,
+    db: sqlite3.Connection = Depends(get_db),
+    user: dict = Depends(get_current_user),
+):
+    """Add (follow) an author from the ids a person typed; no network in the request.
+
+    The row is written at once with the typed ids, followed, and logged in
+    Activity; THE identity job then checks the ids, fills the rest and the
+    profile, and starts the works backfill as its child (ledger 106 step 6d).
+    An author who already has a row (any of the ids) is promoted to followed;
+    only "already followed" is a 409, and it names the author.
+
+    Example:
+        ```bash
+        curl -X POST http://localhost:8000/api/v1/authors \\
+             -H "Content-Type: application/json" \\
+             -d '{"orcid": "0000-0002-1825-0097"}'
+        ```
+    """
+    try:
+        clean = _normalized_identifiers(
+            orcid=getattr(author, "orcid", None), openalex_id=author.openalex_id, scholar_id=author.scholar_id
+        )
+        if not clean:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Provide one of: scholar_id, openalex_id, or orcid")
+        provided_name = (getattr(author, "name", None) or "").strip() or None
+        primary_id = clean.get("scholar_id") or clean.get("openalex_id") or clean["orcid"]
+        now_iso = utcnow().isoformat()
+
+        def _persist_create() -> tuple[str, bool, bool]:
+            """Insert or promote; returns (author_id, was_promoted, needs_sweep)."""
+            existing_row = _find_existing_author_row(
+                db,
+                author_id=primary_id,
+                openalex_id=clean.get("openalex_id"),
+                scholar_id=clean.get("scholar_id"),
+                orcid=clean.get("orcid"),
             )
+            if existing_row is not None:
+                existing_id = str(existing_row["id"])
+                already_followed = db.execute(
+                    "SELECT 1 FROM followed_authors WHERE author_id = ? LIMIT 1", (existing_id,)
+                ).fetchone() is not None
+                if already_followed:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail=f"You already follow {existing_row['name'] or existing_id}",
+                    )
+                return existing_id, True, _sync_follow_state(db, existing_id, followed=True)
+            db.execute(
+                """
+                INSERT INTO authors (
+                    name, id, openalex_id, scholar_id, orcid,
+                    id_resolution_status, id_resolution_reason, id_resolution_updated_at,
+                    author_type, added_at
+                )
+                VALUES (?, ?, ?, ?, ?, 'unresolved', ?, ?, 'followed', ?)
+                """,
+                (
+                    provided_name or primary_id,  # a placeholder the identity writer replaces
+                    primary_id,
+                    clean.get("openalex_id"),
+                    clean.get("scholar_id"),
+                    clean.get("orcid"),
+                    "Added; looking the author up in the background",
+                    now_iso,
+                    now_iso,
+                ),
+            )
+            return primary_id, False, _sync_follow_state(db, primary_id, followed=True)
 
-        runner.run(
-            operation_key="authors.create",
-            handler=_op,
-            trigger_source="user",
-            actor=str(user.get("username") or "api_user"),
+        author_id, was_promoted, needs_hydration_sweep = run_write_unit(db, _persist_create, label="create_author")
+        if needs_hydration_sweep:
+            from alma.services.author_hydrate import schedule_pending_author_hydration_sweep
+
+            schedule_pending_author_hydration_sweep(reason="author_follow", target_author_ids=[author_id])
+
+        row = db.execute("SELECT * FROM authors WHERE id = ?", (author_id,)).fetchone()
+        name = str(row["name"] or author_id)
+        action_job_id = f"author_action_{uuid.uuid4().hex[:10]}"
+        _log_author_action(
+            db,
+            "create",
+            f"{'Author promoted to followed' if was_promoted else 'Author added'}: {name}",
+            author_id=author_id,
+            job_id=action_job_id,
+            data={"promoted": was_promoted, **clean},
         )
-
-        return AuthorResponse(
-            id=primary_id,
+        # THE identity job: checks the typed ids, fills the rest, then the works backfill (its child).
+        lookup = _schedule_identity_lookup(
+            author_id, author_name=name, parent_job_id=action_job_id, then_backfill=True
+        )
+        return AuthorCreateResponse(
+            id=author_id,
             name=name,
-            added_at=None,
+            added_at=row["added_at"],
             publication_count=0,
             author_type="followed",
-            openalex_id=resolved_openalex,
-            scholar_id=resolved_scholar,
-            orcid=resolved_orcid,
-            id_resolution_status=status_value,
-            id_resolution_reason=reason_value[:1000],
+            openalex_id=row["openalex_id"],
+            scholar_id=row["scholar_id"],
+            orcid=row["orcid"],
+            id_resolution_status=row["id_resolution_status"],
+            id_resolution_reason=row["id_resolution_reason"],
+            lookup=lookup,
         )
-
     except HTTPException:
         raise
     except Exception as e:
-        # Build the label from the raw request so it's available no matter
-        # where in the flow the failure happened.
         label = (
             (getattr(author, "name", None) or "").strip()
             or (author.openalex_id or "").strip()
@@ -2313,19 +2104,35 @@ def list_authors_needs_attention(
     return {"total": total, "items": rows}
 
 
-def _openalex_id_for_orcid(orcid: str) -> str | None:
-    """The OpenAlex author behind an ORCID, or None when there is no answer now.
+def _normalized_identifiers(
+    *, orcid: str | None, openalex_id: str | None, scholar_id: str | None
+) -> dict[str, str]:
+    """The identifiers a person typed, normalized; blank ones absent; malformed ones a 422.
 
-    Best effort inside the save: when OpenAlex fails (outage, 429) the save goes
-    on and `_lookup_missing_openalex` runs the background lookup, as it does when
-    OpenAlex has no author for the ORCID.
+    No network: whether OpenAlex knows the id is the identity job's answer
+    (a dead id becomes "OpenAlex has no author …" on the author), not the
+    request's (ledger 106 step 6d).
     """
-    try:
-        record = fetch_author_record(orcid, by="orcid")
-        return record.ids.get("openalex") if record is not None else None
-    except SourceRequestError as exc:
-        logger.warning("ORCID %s: OpenAlex lookup failed, left to the background lookup: %s", orcid, exc)
-        return None
+    clean: dict[str, str] = {}
+    if (orcid or "").strip():
+        normalized = normalize_orcid(orcid)
+        if not normalized:
+            raise HTTPException(
+                status_code=422,
+                detail=f"'{orcid.strip()}' is not an ORCID iD (0000-0000-0000-0000).",
+            )
+        clean["orcid"] = normalized
+    if (openalex_id or "").strip():
+        normalized = normalize_openalex_id(openalex_id)
+        if not re.fullmatch(r"A\d+", normalized):
+            raise HTTPException(
+                status_code=422,
+                detail=f"'{openalex_id.strip()}' is not an OpenAlex author ID (A1234567890).",
+            )
+        clean["openalex_id"] = normalized
+    if (scholar_id or "").strip():
+        clean["scholar_id"] = scholar_id.strip()
+    return clean
 
 
 def _validated_manual_identifiers(
@@ -2335,13 +2142,8 @@ def _validated_manual_identifiers(
     orcid: str | None,
     openalex_id: str | None,
     scholar_id: str | None,
-    find_openalex: bool = False,
 ) -> dict[str, str]:
-    """The identifiers a person typed, normalized and safe to write.
-
-    ``find_openalex``: an author with no OpenAlex id gets the one their ORCID
-    names, one OpenAlex call before any write, so the save resolves them at
-    once. When that call has no answer `_lookup_missing_openalex` tries harder.
+    """The identifiers a person typed, normalized and safe to write (no network).
 
     Blank fields are absent. Anything malformed is a 422, because storing it
     would mark the author resolved with no identity behind it (a bad ORCID
@@ -2352,30 +2154,7 @@ def _validated_manual_identifiers(
     """
     from alma.application.author_merge import ensure_alt_identifiers_table
 
-    clean: dict[str, str] = {}
-    if (orcid or "").strip():
-        normalized = normalize_orcid(orcid)
-        if not normalized:
-            raise HTTPException(
-                status_code=422,
-                detail=f"'{orcid.strip()}' is not an ORCID iD (0000-0000-0000-0000).",
-            )
-        clean["orcid"] = normalized
-        if find_openalex and not (openalex_id or "").strip():
-            openalex_id = _openalex_id_for_orcid(normalized)
-    if (openalex_id or "").strip():
-        normalized = normalize_openalex_id(openalex_id)
-        if not re.fullmatch(r"A\d+", normalized):
-            raise HTTPException(
-                status_code=422,
-                detail=f"'{openalex_id.strip()}' is not an OpenAlex author ID (A1234567890).",
-            )
-        if openalex_author_exists(normalized) is False:
-            raise HTTPException(status_code=422, detail=f"OpenAlex has no author {normalized}.")
-        clean["openalex_id"] = normalized
-    if (scholar_id or "").strip():
-        clean["scholar_id"] = scholar_id.strip()
-
+    clean = _normalized_identifiers(orcid=orcid, openalex_id=openalex_id, scholar_id=scholar_id)
     for column, label in (("orcid", "ORCID"), ("openalex_id", "OpenAlex ID")):
         value = clean.get(column)
         if not value:
@@ -2413,20 +2192,6 @@ def _validated_manual_identifiers(
                 detail=f"OpenAlex ID {openalex_value} was merged into {alias_owner['name']}.",
             )
     return clean
-
-
-def _lookup_missing_openalex(
-    db: sqlite3.Connection, user: dict, author_id: str, openalex_id: str | None
-) -> dict | None:
-    """Queue the resolver when saved identifiers still leave no OpenAlex id.
-
-    A real save of an ORCID left the author listed for good until someone
-    pressed Retry, which then found the id at once. Hydration does not look one
-    up, so the save starts the same job Retry does.
-    """
-    if openalex_id:
-        return None
-    return identity_profile_refresh_author(author_id, background=True, db=db, user=user)
 
 
 def _release_from_removed(db: sqlite3.Connection, author_id: str, clean: dict[str, str]) -> None:
@@ -2490,7 +2255,6 @@ def set_author_identifiers(
         orcid=body.orcid,
         openalex_id=body.openalex_id,
         scholar_id=body.scholar_id,
-        find_openalex=not row["openalex_id"],
     )
     if not clean:
         raise HTTPException(status_code=400, detail="No identifiers supplied")
@@ -2533,11 +2297,13 @@ def set_author_identifiers(
     schedule_pending_author_hydration_sweep(
         reason="manual_identifiers", target_author_ids=[author_id]
     )
+    action_job_id = f"author_action_{uuid.uuid4().hex[:10]}"
     _log_author_action(
         db,
         "set_identifiers",
         f"Set manual identifiers for author {author_id}",
         author_id=author_id,
+        job_id=action_job_id,
         data={
             "orcid": body.orcid,
             "openalex_id": body.openalex_id,
@@ -2556,7 +2322,11 @@ def set_author_identifiers(
         "orcid": refreshed["orcid"],
         "scholar_id": refreshed["scholar_id"],
         "id_resolution_status": refreshed["id_resolution_status"],
-        "lookup": _lookup_missing_openalex(db, _user, author_id, refreshed["openalex_id"]),
+        # The identity job checks what was typed (a dead id is flagged on the
+        # author) and fills the rest; the dialog waits for it.
+        "lookup": _schedule_identity_lookup(
+            author_id, author_name=refreshed["name"] or author_id, parent_job_id=action_job_id
+        ),
     }
 
 
@@ -3100,14 +2870,6 @@ def remove_author(
         raise_internal(f"Failed to remove author {author_id}", e)
 
 
-class ConfirmIdentifiersRequest(BaseModel):
-    openalex_id: str | None = None
-    scholar_id: str | None = None
-    orcid: str | None = None
-    status: str = "resolved_manual"
-    reason: str | None = None
-
-
 class ResolveIdentifiersRequest(BaseModel):
     limit: int = 200
     only_unresolved: bool = True
@@ -3171,7 +2933,6 @@ def _resolve_identifiers_bulk_optimized(
                 author_name=author_name,
                 sample_titles=_get_author_sample_titles(db, author_id, limit=4),
                 use_semantic_scholar=_id_resolution_settings()["semantic_scholar_enabled"],
-                use_orcid=_id_resolution_settings()["orcid_enabled"],
             )
 
             # Gate this author's write window (BEGIN IMMEDIATE + writer gate);
@@ -3260,114 +3021,49 @@ def author_id_candidates(
     db: sqlite3.Connection = Depends(get_db),
     user: dict = Depends(get_current_user),
 ):
-    row = db.execute("SELECT id, name, openalex_id, orcid FROM authors WHERE id = ?", (author_id,)).fetchone()
+    """What the last identity lookup found for this author: a pure read, no network.
+
+    The candidates come from the evidence the identity job stored
+    (``AuthorResolutionResult.to_dict``). ``looked_up_at`` is None when no
+    lookup has stored candidates yet: the tab then offers "Look up", which
+    starts the one identity job (POST identity-profile-refresh) and reads this
+    again when it ends. ``lookup_job_id`` names a lookup still running.
+    Before (ledger 106 step 6d): the request ran the resolver twice on a
+    module executor with a 25 s deadline, left timed-out workers running and
+    probed OpenAlex reachability.
+    """
+    from alma.api.scheduler import find_active_job
+
+    row = db.execute(
+        "SELECT id, name, openalex_id, scholar_id, orcid, id_resolution_status, id_resolution_confidence, "
+        "id_resolution_reason, id_resolution_updated_at, id_resolution_evidence FROM authors WHERE id = ?",
+        (author_id,),
+    ).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Author not found")
-    settings = _id_resolution_settings()
-    a_name = str(row["name"] or "").strip() or None
-    a_oaid = str(row["openalex_id"] or "").strip() or None
-    a_orcid = str(row["orcid"] or "").strip() or None
-
-    def _compute(use_semantic_scholar: bool) -> dict:
-        # Own connection — this may outlive the request when the deadline fires,
-        # so it must NOT touch the request's `db` (committed + closed on return).
-        work = open_db_connection()
-        try:
-            titles = _get_author_sample_titles(work, author_id, limit=5)
-            resolution = resolve_author_identity(
-                work,
-                author_id=author_id,
-                author_name=a_name,
-                openalex_id=a_oaid,
-                orcid=a_orcid,
-                sample_titles=titles,
-                use_semantic_scholar=use_semantic_scholar,
-                use_orcid=settings["orcid_enabled"],
-            )
-            # `resolution` ALREADY ran the source-based (S2/ORCID) scholar lookup;
-            # only pay for the EXTRA scrape pass when auto-scrape is enabled —
-            # calling _resolve_scholar_candidates unconditionally re-did the whole
-            # network fanout a second time (the doubled work behind the hang).
-            scholar_candidates = list(resolution.scholar_candidates or [])
-            if settings["scholar_scrape_auto_enabled"]:
-                scraped = _resolve_scholar_candidates(
-                    a_name or "", titles, openalex_id=a_oaid, orcid=a_orcid, mode="auto"
-                )
-                if scraped:
-                    scholar_candidates = scraped
-            return {
-                "titles": titles,
-                "openalex": resolution.openalex_candidates,
-                "scholar": scholar_candidates,
-                "resolved": {
-                    "openalex_id": resolution.openalex_id,
-                    "scholar_id": resolution.scholar_id,
-                    "orcid": resolution.orcid,
-                    "status": resolution.status,
-                    "confidence": resolution.confidence,
-                    "reason": resolution.reason,
-                },
-            }
-        finally:
-            work.close()
-
-    timed_out = False
-    empty = {"titles": [], "openalex": [], "scholar": [], "resolved": None}
-    # Semantic Scholar's backoff alone can eat the whole deadline, and a real
-    # author then got no candidates at all. A second run without it answers from
-    # OpenAlex and ORCID in seconds, so the tab shows those at worst.
-    use_s2 = settings["semantic_scholar_enabled"]
-    full_run = _ID_CANDIDATE_EXECUTOR.submit(_compute, use_s2)
-    quick_run = _ID_CANDIDATE_EXECUTOR.submit(_compute, False) if use_s2 else None
     try:
-        try:
-            computed = full_run.result(timeout=_ID_CANDIDATE_DEADLINE_S)
-        except FuturesTimeout:
-            if quick_run is None:
-                raise
-            computed = quick_run.result(timeout=1.0)
-    except FuturesTimeout:
-        # Don't cancel — the orphaned worker finishes on its own connection and
-        # frees its slot. Return an honest empty result the UI can retry.
-        logger.warning(
-            "id-candidates lookup for author %s exceeded %.0fs — returning "
-            "timed_out (upstream likely rate-limited)",
-            author_id,
-            _ID_CANDIDATE_DEADLINE_S,
-        )
-        timed_out = True
-        computed = empty
-    except Exception as exc:  # noqa: BLE001 — never 500 the diagnostics tab
-        logger.warning("id-candidates lookup for author %s failed: %s", author_id, exc)
-        computed = empty
-
-    # Surface OpenAlex's daily-cap state so the UI can say "OpenAlex daily limit
-    # reached" instead of a bare "no OpenAlex candidates" — the OpenAlex calls
-    # fail fast when the quota is drained, so this is the honest reason the
-    # OpenAlex column is empty. (Scholar/S2 has no daily pool and still runs.)
-    from alma.core.http_sources import provider_remaining_credits
-
-    oa_remaining = provider_remaining_credits("openalex")
-    openalex_cap_reached = oa_remaining is not None and oa_remaining <= 0
-
-    # An empty list must mean "OpenAlex has nobody", never "could not ask".
-    if (
-        not computed["openalex"]
-        and not timed_out
-        and not openalex_cap_reached
-        and not openalex_reachable()
-    ):
-        raise HTTPException(status_code=503, detail="OpenAlex is unreachable or rate limiting")
-
+        evidence = json.loads(row["id_resolution_evidence"] or "{}")
+    except (TypeError, ValueError):
+        evidence = {}
+    stored = isinstance(evidence, dict) and "openalex_candidates" in evidence
+    running = find_active_job(f"authors.identity_profile_refresh:{normalize_author_id(author_id)}")
+    settings = _id_resolution_settings()
     return {
         "author_id": author_id,
         "name": row["name"],
-        "titles": computed["titles"],
-        "openalex": computed["openalex"],
-        "scholar": computed["scholar"],
-        "resolved": computed["resolved"],
-        "timed_out": timed_out,
-        "openalex_cap_reached": openalex_cap_reached,
+        "titles": _get_author_sample_titles(db, author_id, limit=5),
+        "openalex": evidence.get("openalex_candidates", []) if stored else [],
+        "resolved": {
+            "openalex_id": row["openalex_id"],
+            "scholar_id": row["scholar_id"],
+            "orcid": row["orcid"],
+            "status": row["id_resolution_status"],
+            "confidence": row["id_resolution_confidence"],
+            "reason": row["id_resolution_reason"],
+        },
+        "source_errors": evidence.get("source_errors", []) if stored else [],
+        "looked_up_at": row["id_resolution_updated_at"] if stored else None,
+        "lookup_job_id": str(running.get("job_id") or "") if running else None,
         "scholar_manual_search_enabled": settings["scholar_scrape_manual_enabled"],
         "scholar_auto_scrape_enabled": settings["scholar_scrape_auto_enabled"],
     }
@@ -3382,107 +3078,49 @@ def author_search_scholar_manual(
     db: sqlite3.Connection = Depends(get_db),
     user: dict = Depends(get_current_user),
 ):
-    settings = _id_resolution_settings()
-    if not settings["scholar_scrape_manual_enabled"]:
-        raise HTTPException(
-            status_code=403,
-            detail="Manual Google Scholar scraping is disabled in settings",
+    """Scrape Google Scholar for this author's profile, as a background job in Activity (opt-in setting).
+
+    The request only checks the setting and the author; the scrape runs in the
+    job and its result carries the candidates (the tab waits for it).
+    """
+    from alma.api.scheduler import (
+        activity_envelope,
+        add_job_log,
+        find_active_job,
+        schedule_immediate,
+        set_job_status,
+    )
+
+    if not _id_resolution_settings()["scholar_scrape_manual_enabled"]:
+        raise HTTPException(status_code=403, detail="Manual Google Scholar scraping is disabled in settings")
+    row = db.execute("SELECT id, name FROM authors WHERE id = ?", (author_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Author not found")
+    name = str(row["name"] or author_id)
+    operation_key = f"authors.scholar_search:{normalize_author_id(author_id)}"
+    existing = find_active_job(operation_key)
+    if existing:
+        return activity_envelope(
+            str(existing.get("job_id") or ""), status="already_running", operation_key=operation_key,
+            message=f"Already searching Google Scholar for {name}",
         )
+    job_id = f"author_scholar_search_{uuid.uuid4().hex[:10]}"
+    set_job_status(job_id, status="queued", operation_key=operation_key, trigger_source="user",
+                   started_at=utcnow().isoformat(), message=f"Searching Google Scholar for {name}")
 
-    row = db.execute(
-        "SELECT id, name, openalex_id, orcid FROM authors WHERE id = ?",
-        (author_id,),
-    ).fetchone()
-    if not row:
-        raise HTTPException(status_code=404, detail="Author not found")
+    def _runner() -> dict:
+        conn = open_db_connection()
+        try:
+            titles = _get_author_sample_titles(conn, author_id, limit=5)
+        finally:
+            conn.close()
+        candidates = _scrape_scholar_candidates(name, titles, intent="manual")
+        add_job_log(job_id, f"Google Scholar: {len(candidates)} candidate(s) for {name}", step="scholar_search",
+                    data={"count": len(candidates)})
+        return {"author_id": author_id, "name": name, "titles": titles, "candidates": candidates, "mode": "manual"}
 
-    titles = _get_author_sample_titles(db, author_id, limit=5)
-    cands_sch = _resolve_scholar_candidates(
-        row["name"],
-        titles,
-        openalex_id=(row["openalex_id"] or None),
-        orcid=(row["orcid"] or None),
-        mode="manual",
-    )
-    return {
-        "author_id": author_id,
-        "name": row["name"],
-        "titles": titles,
-        "candidates": cands_sch,
-        "mode": "manual",
-    }
-
-
-@router.post(
-    "/{author_id}/confirm-identifiers",
-    summary="Manually confirm identifiers for an author",
-)
-def confirm_identifiers_for_author(
-    author_id: str,
-    payload: ConfirmIdentifiersRequest,
-    db: sqlite3.Connection = Depends(get_db),
-    user: dict = Depends(get_current_user),
-):
-    row = db.execute("SELECT id, openalex_id FROM authors WHERE id = ?", (author_id,)).fetchone()
-    if not row:
-        raise HTTPException(status_code=404, detail="Author not found")
-
-    # Build the column set up front (pure compute — no writes yet).
-    clean = _validated_manual_identifiers(
-        db,
-        author_id,
-        orcid=payload.orcid,
-        openalex_id=payload.openalex_id,
-        scholar_id=payload.scholar_id,
-        find_openalex=not row["openalex_id"],
-    )
-    updates = [f"{column} = ?" for column in clean]  # keys are the helper's literals
-    params: list[Any] = list(clean.values())
-
-    status_value = (payload.status or "resolved_manual").strip().lower()
-    if status_value not in _RESOLUTION_STATUSES:
-        status_value = "resolved_manual"
-    reason = (payload.reason or "Identifiers manually confirmed").strip()
-    if status_value == "resolved_manual" and not clean and not any(
-        db.execute(
-            "SELECT openalex_id, orcid, scholar_id FROM authors WHERE id = ?", (author_id,)
-        ).fetchone()
-    ):
-        raise HTTPException(status_code=400, detail="No identifiers supplied")
-
-    # One atomic write unit: set the chosen identifiers (if any) and stamp
-    # the resolution status together, serialized behind the writer gate.
-    # `params + [author_id]` builds a fresh arg list each call so a lock
-    # retry of the unit can't double-append the id (idempotent unit).
-    def _persist() -> None:
-        _release_from_removed(db, author_id, clean)
-        if updates:
-            db.execute(
-                f"UPDATE authors SET {', '.join(updates)} WHERE id = ?",
-                tuple(params + [author_id]),
-            )
-        _set_resolution_status(db, author_id, status_value, reason)
-
-    run_write_unit(db, _persist, label="confirm_identifiers_for_author")
-    _log_author_action(
-        db,
-        "confirm_identifiers",
-        f"Confirmed identifiers for author {author_id} ({status_value})",
-        author_id=author_id,
-        data={
-            "openalex_id": payload.openalex_id,
-            "scholar_id": payload.scholar_id,
-            "orcid": payload.orcid,
-            "status": status_value,
-        },
-    )
-    current = db.execute("SELECT openalex_id FROM authors WHERE id = ?", (author_id,)).fetchone()
-    return {
-        "success": True,
-        "author_id": author_id,
-        "status": status_value,
-        "lookup": _lookup_missing_openalex(db, user, author_id, current["openalex_id"]),
-    }
+    schedule_immediate(job_id, _runner)
+    return _immediate_job_response(job_id, operation_key=operation_key, queued_message=f"Searching Google Scholar for {name}")
 
 
 @router.post(
@@ -3884,8 +3522,7 @@ def repair_author(
             orcid=current_orcid,
             sample_titles=_get_author_sample_titles(db, author_id, limit=6),
             use_semantic_scholar=settings["semantic_scholar_enabled"],
-            use_orcid=settings["orcid_enabled"],
-        )
+            )
 
         # Persist the resolution in its own gated unit BEFORE the refresh:
         # _refresh_author_cache_impl self-gates and rolls back any uncommitted
@@ -4337,11 +3974,37 @@ def reopen_author_identity(
 )
 def identity_profile_refresh_author(
     author_id: str,
-    background: bool = Query(True, description="Run as background job and track in Activity"),
     db: sqlite3.Connection = Depends(get_db),
     user: dict = Depends(get_current_user),
 ):
-    """Cheap author repair path for needs-attention retry/profile refresh."""
+    """Look the author up again (identity + profile), always as a background job in Activity."""
+    row = db.execute("SELECT name FROM authors WHERE id = ?", (author_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Author not found")
+    return _schedule_identity_lookup(author_id, author_name=row["name"] or author_id)
+
+
+def _schedule_identity_lookup(
+    author_id: str,
+    *,
+    author_name: str,
+    parent_job_id: str | None = None,
+    trigger_source: str = "user",
+    then_backfill: bool = False,
+) -> dict[str, Any]:
+    """THE background identity job for one author: resolve, persist, profile (ledger 106 step 6d).
+
+    ``then_backfill``: a newly followed author's works backfill runs next, as
+    this job's child in Activity and without asking the ladder again, once the
+    author has an OpenAlex id (Add author by ORCID only gets it here).
+
+    Every route that needs a provider lookup for an author (Retry, Add author,
+    follow from a paper without an author id, the identifier saves, the
+    candidates tab's "Look again") writes what it knows at once and hands the
+    lookup to this one job, so no request waits on OpenAlex, S2 or ORCID. One
+    job per author at a time: a second ask joins the running one. ``parent_job_id``
+    nests it under the action that asked for it in Activity.
+    """
     from alma.api.scheduler import (
         activity_envelope,
         add_job_log,
@@ -4350,18 +4013,6 @@ def identity_profile_refresh_author(
         set_job_status,
     )
 
-    if not background:
-        try:
-            return _refresh_author_identity_profile_impl(db, author_id)
-        except HTTPException:
-            raise
-        except Exception as e:
-            raise_internal(f"Identity/profile refresh failed for author {author_id}", e)
-
-    row = db.execute("SELECT name FROM authors WHERE id = ?", (author_id,)).fetchone()
-    if not row:
-        raise HTTPException(status_code=404, detail="Author not found")
-    author_name = row["name"] or author_id
     operation_key = f"authors.identity_profile_refresh:{normalize_author_id(author_id)}"
     existing = find_active_job(operation_key)
     if existing:
@@ -4369,7 +4020,7 @@ def identity_profile_refresh_author(
             str(existing.get("job_id") or ""),
             status="already_running",
             operation_key=operation_key,
-            message=f"Identity/profile refresh already running for {author_name}",
+            message=f"Already looking up {author_name}",
         )
 
     job_id = f"author_identity_profile_{uuid.uuid4().hex[:10]}"
@@ -4377,31 +4028,31 @@ def identity_profile_refresh_author(
         job_id,
         status="queued",
         operation_key=operation_key,
-        trigger_source="user",
+        trigger_source=trigger_source,
+        parent_job_id=parent_job_id,
         started_at=utcnow().isoformat(),
-        message=f"Refreshing author identity/profile: {author_name}",
+        message=f"Looking up {author_name}",
     )
-    add_job_log(job_id, f"Queued identity/profile refresh for {author_name}", step="queued")
+    add_job_log(job_id, f"Queued identity/profile lookup for {author_name}", step="queued")
 
     def _runner() -> dict:
         conn = open_db_connection()
         try:
-            return _refresh_author_identity_profile_impl(conn, author_id, job_id=job_id)
+            result = _refresh_author_identity_profile_impl(conn, author_id, job_id=job_id)
         finally:
             conn.close()
+        if then_backfill and (result.get("identity") or {}).get("openalex_id"):
+            result["backfill"] = schedule_followed_author_historical_backfill(
+                author_id, trigger="identity_lookup", parent_job_id=job_id, identity_checked=True
+            )
+        return result
 
     schedule_immediate(job_id, _runner)
     return _immediate_job_response(
         job_id,
         operation_key=operation_key,
-        queued_message=f"Queued identity/profile refresh for {author_name}",
-        extra={
-            "success": True,
-            "author_id": author_id,
-            "count": None,
-            "new_count": 0,
-            "mode": "identity_profile",
-        },
+        queued_message=f"Looking up {author_name}",
+        extra={"success": True, "author_id": author_id, "mode": "identity_profile"},
     )
 
 

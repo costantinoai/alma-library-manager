@@ -834,10 +834,39 @@ export interface AuthorSuggestion {
 }
 
 export interface AuthorFollowFromPaperResult {
-  author: Author
+  /** Null when the paper does not identify the author yet: `lookup` runs the follow in the background. */
+  author: Author | null
   created: boolean
   already_followed: boolean
   matched_via?: string | null
+  lookup?: JobEnvelope | null
+}
+
+/** What the one background identity job concluded (its result's `identity`). */
+export interface IdentityLookupOutcome {
+  /** The author's name as stored after the lookup (a typed ORCID placeholder is replaced). */
+  name?: string | null
+  status: string
+  method?: string | null
+  confidence?: number | null
+  reason?: string | null
+  openalex_id?: string | null
+  orcid?: string | null
+  semantic_scholar_id?: string | null
+}
+
+export interface IdentityLookupResult {
+  author_id?: string
+  identity?: IdentityLookupOutcome
+}
+
+/** Wait for an author lookup job (the identity job, or a background follow) and return its result; null without a job. */
+export function waitForAuthorLookup<T = IdentityLookupResult>(
+  lookup: { job_id?: string | null } | null | undefined,
+): Promise<T | null> {
+  const jobId = lookup?.job_id
+  if (!jobId) return Promise.resolve(null)
+  return waitForJob<T>(jobId, { intervalMs: 1000, timeoutMs: 180_000 })
 }
 
 export interface Publication {
@@ -3107,8 +3136,8 @@ export function setAuthorIdentifiers(
   orcid: string | null
   scholar_id: string | null
   id_resolution_status: string
-  /** The resolver job queued because the save left no OpenAlex ID. */
-  lookup: { job_id?: string } | null
+  /** THE identity job that checks the saved ids and fills the rest; wait on it with `waitForAuthorLookup`. */
+  lookup: JobEnvelope | null
 }> {
   return api.post(`/authors/${encodeURIComponent(authorId)}/identifiers`, body)
 }

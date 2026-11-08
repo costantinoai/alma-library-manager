@@ -91,7 +91,6 @@ ENDPOINT_FIELDS: dict[str, frozenset[str]] = {
     # the author-network lane reads them.
     "recommendations.forpaper": _NO_TLDR_OR_VECTOR | {"venue", "authors.authorId", "authors.name"},
     "author.batch": frozenset(AUTHOR_FIELDS.split(",")),
-    "author.search": frozenset(AUTHOR_FIELDS.split(",")),
     # Single-paper lookup, used for the open-access PDF link only.
     "paper.single": frozenset({"title", "year", "externalIds", "isOpenAccess", "openAccessPdf"}),
 }

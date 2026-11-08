@@ -143,13 +143,25 @@ class AuthorFollowFromPaperRequest(BaseModel):
     author_name: str = Field(..., min_length=1, description="Author name shown on the paper card")
 
 
-class AuthorFollowFromPaperResponse(BaseModel):
-    """Follow-author result for paper-card actions."""
+class AuthorCreateResponse(AuthorResponse):
+    """Add author: the row as written now, and the background lookup that fills it."""
 
-    author: AuthorResponse
+    lookup: dict[str, Any] | None = None
+
+
+class AuthorFollowFromPaperResponse(BaseModel):
+    """Follow-author result for paper-card actions.
+
+    ``author`` is None when the paper names nobody with an author id yet: the
+    follow then runs as a background job (``lookup``) that resolves the paper
+    and the author first, so the request never waits on OpenAlex.
+    """
+
+    author: AuthorResponse | None = None
     created: bool = False
     already_followed: bool = False
     matched_via: str | None = None
+    lookup: dict[str, Any] | None = None
 
 
 # ============================================================================
