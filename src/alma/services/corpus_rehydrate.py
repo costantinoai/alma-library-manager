@@ -18,6 +18,7 @@ from typing import Any
 
 from alma.application.paper_metadata import merge_openalex_work_metadata
 from alma.core.db_write import write_section
+from alma.core.fetch_outcome import SourceRequestError
 from alma.core.fetch_pipeline import FetchError, run_fetch_write_pipeline
 from alma.core.paper_groups import is_standalone_paper
 from alma.core.sql_helpers import standalone_paper_sql
@@ -37,11 +38,14 @@ from alma.openalex.client import (
     _WORKS_SELECT_FIELDS,
     _normalize_openalex_work_id,
     _normalize_work,
+    complete_capped_authorships,
+    search_works_by_title,
 )
 from alma.openalex.http import get_client
 from alma.services.retry_policy import (
     TRANSIENT_RETRY_AFTER,
     UNCHANGED_RECHECK_AFTER,
+    source_error_retry,
 )
 
 logger = logging.getLogger(__name__)
@@ -180,6 +184,45 @@ def _missing_metadata_clause() -> str:
         OR NOT EXISTS (SELECT 1 FROM publication_references pr WHERE pr.paper_id = p.id)
     )
     """
+
+
+# --- "Still needed" per source: ONE owner each -------------------------------
+# Each fragment (alias `p`) says whether that source's runner would still do
+# work for the paper. The runner's selector AND `reconcile_satisfied_pending`
+# read the same fragment, so "a pending row exists" and "the runner will pick
+# it" cannot drift apart again (ledger 104 item 4: 788 Crossref rows sat pending
+# on papers that already had an abstract, and the drain fired for them forever).
+
+
+def _abstract_missing_sql() -> str:
+    return "COALESCE(NULLIF(TRIM(p.abstract), ''), '') = ''"
+
+
+def _crossref_need_sql() -> str:
+    """Crossref is asked for abstracts only, and only by DOI."""
+    return (
+        f"({standalone_paper_sql('p')} AND {_abstract_missing_sql()} "
+        "AND COALESCE(NULLIF(TRIM(p.doi), ''), '') != '')"
+    )
+
+
+def _abstract_recovery_need_sql() -> str:
+    """Landing-page abstract recovery needs a missing abstract and somewhere to look."""
+    return f"""({standalone_paper_sql('p')} AND {_abstract_missing_sql()} AND (
+        COALESCE(NULLIF(TRIM(p.oa_url), ''), '') != ''
+        OR COALESCE(NULLIF(TRIM(p.url), ''), '') != ''
+        OR COALESCE(NULLIF(TRIM(p.doi), ''), '') != ''
+    ))"""
+
+
+def _title_resolution_need_sql() -> str:
+    """Title resolution only helps a paper that has a title and no identifier yet."""
+    return """(
+        COALESCE(NULLIF(TRIM(p.title), ''), '') != ''
+        AND COALESCE(NULLIF(TRIM(p.openalex_id), ''), '') = ''
+        AND COALESCE(NULLIF(TRIM(p.doi), ''), '') = ''
+        AND COALESCE(NULLIF(TRIM(p.semantic_scholar_id), ''), '') = ''
+    )"""
 
 
 def queued_metadata_exists_sql(alias: str = "p") -> str:
@@ -511,7 +554,9 @@ def _fetch_openalex_chunk(chunk_ids: list[str]) -> tuple[dict[str, dict], dict[s
 
         if resp.status_code == 200:
             out: dict[str, dict] = {}
-            for work in (resp.json() or {}).get("results") or []:
+            # Listed author lists stop at 100; completed here (network phase) so
+            # the merge writes the full list and repairs rows stored cut.
+            for work in complete_capped_authorships((resp.json() or {}).get("results") or []):
                 work_id = _openalex_work_id(str(work.get("id") or ""))
                 if work_id:
                     out[work_id.lower()] = work
@@ -809,9 +854,7 @@ def _select_crossref_abstract_candidates(
           ON es.paper_id = p.id
          AND es.source = ?
          AND es.purpose = ?
-        WHERE {standalone_paper_sql('p')}
-          AND COALESCE(NULLIF(TRIM(p.abstract), ''), '') = ''
-          AND COALESCE(NULLIF(TRIM(p.doi), ''), '') != ''
+        WHERE {_crossref_need_sql()}
           {seed_clause}
         ORDER BY COALESCE(p.fetched_at, p.updated_at, p.created_at, '') DESC, p.id ASC
         """,
@@ -1255,14 +1298,8 @@ def _select_abstract_recovery_candidates(
           ON es.paper_id = p.id
          AND es.source = ?
          AND es.purpose = ?
-        WHERE {standalone_paper_sql('p')}
-          AND COALESCE(NULLIF(TRIM(p.abstract), ''), '') = ''
+        WHERE {_abstract_recovery_need_sql()}
           {target_clause}
-          AND (
-              COALESCE(NULLIF(TRIM(p.oa_url), ''), '') != ''
-              OR COALESCE(NULLIF(TRIM(p.url), ''), '') != ''
-              OR COALESCE(NULLIF(TRIM(p.doi), ''), '') != ''
-          )
         ORDER BY COALESCE(p.fetched_at, p.updated_at, p.created_at, '') DESC, p.id ASC
         """,
         params,
@@ -1534,36 +1571,52 @@ def build_enrichment_status(conn: sqlite3.Connection) -> dict[str, Any]:
     }
 
 
-def reconcile_satisfied_pending(conn: sqlite3.Connection) -> int:
-    """Mark OpenAlex-metadata `pending`/`queued` ledger rows whose paper has NO
-    missing hydratable fields as terminal `enriched` (41.4), returning the count.
+# Source -> its "still needed" fragment. A pending row whose paper fails its
+# source's fragment is work no runner will ever pick.
+_SOURCE_NEED_SQL: dict[str, Callable[[], str]] = {
+    OPENALEX_SOURCE: _missing_metadata_clause,
+    CROSSREF_SOURCE: _crossref_need_sql,
+    ABSTRACT_RECOVERY_SOURCE: _abstract_recovery_need_sql,
+    TITLE_RESOLUTION_SOURCE: _title_resolution_need_sql,
+}
 
-    Reuses the sweep's OWN `_missing_metadata_clause` so "pending work exists" is
-    truthful. Without this, fully-hydrated papers leave stale pending rows and the
-    15-min drain schedules zero-work sweeps forever (measured: 3,591 pending rows,
-    all fully hydrated → 250 of 295 sweeps processed 0, starving real background
-    ops). Write via `write_section`; single connection; no network held.
+
+def reconcile_satisfied_pending(conn: sqlite3.Connection) -> int:
+    """Retire `pending`/`queued` metadata rows whose paper no longer needs that
+    source (41.4, extended to every source by ledger 104), returning the count.
+
+    Each source is judged by the SAME fragment its runner selects with
+    (`_SOURCE_NEED_SQL`), so "pending work exists" is truthful. Without this a
+    satisfied row stays pending forever and the drain schedules zero-work sweeps
+    (measured on prod: 2,258 of 2,276 drain sweeps in 30 days did nothing, from
+    788 Crossref and 34 title-resolution rows no runner would pick). Retired rows
+    become `enriched` with reason `reconciled_no_work_left`; a later changed
+    lookup (new DOI, new field list) re-queues them through
+    `enqueue_pending_hydration`. Write via `write_section`; no network held.
     """
     _ensure_enrichment_status_table(conn)
-    missing_clause = _missing_metadata_clause()  # aliased on `p`
+    retired = 0
     with write_section(conn, label="reconcile satisfied pending ledger"):
-        cur = conn.execute(
-            f"""
-            UPDATE paper_enrichment_status
-            SET status = 'enriched',
-                reason = 'reconciled_no_missing_fields',
-                updated_at = ?
-            WHERE source = ? AND purpose = ?
-              AND status IN ('pending', 'queued')
-              AND EXISTS (
-                  SELECT 1 FROM papers p
-                  WHERE p.id = paper_enrichment_status.paper_id
-                    AND NOT {missing_clause}
-              )
-            """,
-            (_utcnow_iso(), OPENALEX_SOURCE, METADATA_PURPOSE),
-        )
-        return int(cur.rowcount or 0)
+        now = _utcnow_iso()
+        for source, need_sql in _SOURCE_NEED_SQL.items():
+            cur = conn.execute(
+                f"""
+                UPDATE paper_enrichment_status
+                SET status = 'enriched',
+                    reason = 'reconciled_no_work_left',
+                    updated_at = ?
+                WHERE source = ? AND purpose = ?
+                  AND status IN ('pending', 'queued')
+                  AND EXISTS (
+                      SELECT 1 FROM papers p
+                      WHERE p.id = paper_enrichment_status.paper_id
+                        AND NOT {need_sql()}
+                  )
+                """,
+                (now, source, METADATA_PURPOSE),
+            )
+            retired += int(cur.rowcount or 0)
+    return retired
 
 
 def _select_title_resolution_candidates(
@@ -1602,10 +1655,7 @@ def _select_title_resolution_candidates(
               ON pes.paper_id = p.id
              AND pes.source = ?
              AND pes.purpose = ?
-            WHERE COALESCE(NULLIF(TRIM(p.title), ''), '') != ''
-              AND COALESCE(NULLIF(TRIM(p.openalex_id), ''), '') = ''
-              AND COALESCE(NULLIF(TRIM(p.doi), ''), '') = ''
-              AND COALESCE(NULLIF(TRIM(p.semantic_scholar_id), ''), '') = ''
+            WHERE {_title_resolution_need_sql()}
               {target_clause}
               AND (
                   pes.status IS NULL
@@ -2700,16 +2750,16 @@ def _resolve_identifiers_via_title(
     #    `core.http_sources._POLICIES["openalex"]`) gives the largest
     #    rate budget and the most consistent latency, and OpenAlex
     #    indexes a much larger long tail than S2 for non-STEM venues.
+    # A failed request is kept (never read as "no candidates"): it makes the
+    # outcome retryable below instead of a sticky terminal_no_match.
+    source_error: SourceRequestError | None = None
     try:
-        from alma.library.enrichment import _search_work_candidates
-
-        oa_candidates = _search_work_candidates(
+        oa_candidates = search_works_by_title(
             query_text, per_page=TITLE_RESOLUTION_MAX_RESULTS
         )
-    except Exception as exc:
-        logger.debug(
-            "title-resolution: OpenAlex search failed for %s: %s", paper_id, exc
-        )
+    except SourceRequestError as exc:
+        logger.info("title-resolution: OpenAlex search failed for %s: %s", paper_id, exc)
+        source_error = exc
         oa_candidates = []
 
     best_oa = None
@@ -2768,7 +2818,6 @@ def _resolve_identifiers_via_title(
     #    Skipping when OpenAlex already handed us identifiers saves a
     #    1-RPS budget call we'd rather spend on the title-search rescue
     #    inside the vector backfill (which has no OpenAlex equivalent).
-    s2_rate_limited = False
     if not _has_any_identifier(
         conn.execute(
             "SELECT openalex_id, doi, semantic_scholar_id FROM papers WHERE id = ?",
@@ -2789,19 +2838,9 @@ def _resolve_identifiers_via_title(
                 if _s2_row
                 else []
             )
-        except semantic_scholar.SemanticScholarBatchError as exc:
-            if getattr(exc, "status_code", None) == 429:
-                s2_rate_limited = True
-                s2_candidates = []
-            else:
-                logger.debug(
-                    "title-resolution: S2 search error for %s: %s", paper_id, exc
-                )
-                s2_candidates = []
-        except Exception as exc:
-            logger.debug(
-                "title-resolution: S2 search failed for %s: %s", paper_id, exc
-            )
+        except SourceRequestError as exc:
+            logger.info("title-resolution: S2 title match failed for %s: %s", paper_id, exc)
+            source_error = source_error or exc
             s2_candidates = []
 
         best_s2 = None
@@ -2857,10 +2896,10 @@ def _resolve_identifiers_via_title(
         status_value = "unchanged"
         reason = "title_match_no_new_ids"
         retry = UNCHANGED_RETRY_AFTER
-    elif s2_rate_limited:
+    elif source_error is not None:
+        # A source never answered: retry with a clock, never terminal.
         status_value = RETRYABLE_STATUS
-        reason = "s2_rate_limited"
-        retry = timedelta(minutes=10)
+        reason, retry = source_error_retry(source_error)
     else:
         status_value = "terminal_no_match"
         reason = "title_search_no_candidates_above_threshold"
@@ -3462,13 +3501,19 @@ def enqueue_pending_hydration(
             """,
             (paper_id, source, METADATA_PURPOSE),
         ).fetchone()
+        # Same lookup, same field list: the row already owns this work, whatever
+        # its state. Its own retry clock decides when it is due again. Resetting
+        # it here (the old rule kept only enriched/terminal rows) turned every
+        # re-delivery by Feed, author works or Discovery into a fresh fetch and a
+        # fresh "queued" Health item (957 `unchanged` S2 rows were re-fetched
+        # inside their 30-day cooldown on prod, audit 2026-11-06).
         if (
             existing is not None
-            and str(existing["status"] or "") in {"enriched", "terminal_no_match"}
             and str(existing["lookup_key"] or "") == lookup_key
             and str(existing["fields_key"] or "") == fields_key
         ):
             continue
+        # New lookup, or a changed one (new identifier, new field list): due now.
         conn.execute(
             """
             INSERT INTO paper_enrichment_status (
@@ -3480,13 +3525,7 @@ def enqueue_pending_hydration(
             ON CONFLICT(paper_id, source, purpose) DO UPDATE SET
                 lookup_key = excluded.lookup_key,
                 fields_key = excluded.fields_key,
-                status = CASE
-                    WHEN paper_enrichment_status.lookup_key = excluded.lookup_key
-                     AND paper_enrichment_status.fields_key = excluded.fields_key
-                     AND paper_enrichment_status.status IN ('enriched', 'terminal_no_match')
-                        THEN paper_enrichment_status.status
-                    ELSE excluded.status
-                END,
+                status = excluded.status,
                 reason = excluded.reason,
                 fields_requested_json = excluded.fields_requested_json,
                 fields_filled_json = excluded.fields_filled_json,

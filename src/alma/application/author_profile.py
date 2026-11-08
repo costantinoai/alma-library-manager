@@ -26,6 +26,7 @@ import logging
 import sqlite3
 from typing import Any
 
+from alma.core.author_record import OPENALEX, AuthorRecord
 from alma.core.db_write import commit_unless_gated
 from alma.core.time import utcnow
 
@@ -41,12 +42,73 @@ def _json_or_none(value: Any) -> str | None:
         return None
 
 
+#: The author columns that hold an external identity (one owner each).
+IDENTIFIER_COLUMNS = frozenset({"openalex_id", "orcid", "semantic_scholar_id", "scholar_id"})
+
+
+def identifier_owner(db: sqlite3.Connection, column: str, value: str, author_id: str) -> str | None:
+    """The OTHER author row that already holds this identifier, if any (case-insensitive).
+
+    THE ownership rule for every identifier write (ledger 106 step 6d): an id
+    another author holds is never copied, the way out is a merge. Before, the
+    resolution writer, the identity writer, the profile writer and two route
+    callers each had their own copy of this check.
+    """
+    if column not in IDENTIFIER_COLUMNS:
+        raise ValueError(f"not an identifier column: {column}")
+    row = db.execute(
+        f"SELECT id FROM authors WHERE lower(trim({column})) = lower(?) AND id != ? LIMIT 1",  # noqa: S608 (fixed set)
+        (value, author_id),
+    ).fetchone()
+    return (row["id"] if isinstance(row, sqlite3.Row) else row[0]) if row else None
+
+
+#: Record id namespace → author column, for the identifiers a provider record carries.
+_RECORD_ID_COLUMNS = (("orcid", "orcid"), ("scholar", "scholar_id"))
+
+
+def _record_identifier_fields(db: sqlite3.Connection, author_id: str, record: AuthorRecord) -> list[tuple[str, str]]:
+    """``(column, value)`` for each identifier the record carries that no other author holds."""
+    from alma.core.utils import normalize_orcid
+
+    out: list[tuple[str, str]] = []
+    for key, column in _RECORD_ID_COLUMNS:
+        raw = str(record.ids.get(key) or "").strip()
+        value = (normalize_orcid(raw) or "") if key == "orcid" else raw
+        if not value:
+            continue
+        owner = identifier_owner(db, column, value, author_id)
+        if owner:
+            logger.warning("Skipping %s %s for %s; already held by author %s", column, value, author_id, owner)
+            continue
+        out.append((column, value))
+    return out
+
+
+def claim_record_identifiers(db: sqlite3.Connection, author_id: str, record: AuthorRecord) -> list[str]:
+    """Fill the identifiers a provider record carries (ORCID, Google Scholar) on the author row.
+
+    Each only when the row has none and no other author holds it. No commit:
+    the caller's write section owns it. Returns the columns offered.
+    """
+    fields = _record_identifier_fields(db, author_id, record)
+    if fields:
+        sets = ", ".join(f"{column} = COALESCE(NULLIF(TRIM({column}), ''), ?)" for column, _ in fields)
+        db.execute(f"UPDATE authors SET {sets} WHERE id = ?", [v for _, v in fields] + [author_id])  # noqa: S608
+    return [column for column, _ in fields]
+
+
 def apply_author_profile_update(
     db: sqlite3.Connection,
     author_id: str,
-    profile: dict[str, Any] | None,
+    profile: AuthorRecord | None,
 ) -> dict[str, Any]:
-    """Persist every field returned by `fetch_author_profile`.
+    """Persist an author record (any source), field by field.
+
+    THE author profile writer for every source (ledger 106 step 6b): OpenAlex,
+    S2 and a resolved identity candidate all hand it an `AuthorRecord`. Only
+    fields the source answered with a value are written; a field it was not
+    asked for, or answered "none", leaves the column alone.
 
     Semantics:
 
@@ -54,9 +116,10 @@ def apply_author_profile_update(
       incoming value only overwrites when the current row is NULL or
       empty. Prevents a transient OpenAlex miss from blanking a name
       we already have.
-    * **Numerics** (citedby, h_index, works_count) — MAX-based: only
-      upgrades. Monotonic counters from OpenAlex can temporarily dip
-      during their rebuild windows; MAX keeps us on the high-water mark.
+    * **Numerics** (citedby, h_index, works_count) — owned by OpenAlex for
+      any author with an OpenAlex id, MAX-based within it (its counters can
+      dip during rebuild windows). Another source only fills an empty
+      counter, and only for an author OpenAlex does not know.
     * **Topics / interests** — COALESCE, formatted as JSON.
     * **Institutions / cited_by_year** — replaced wholesale when
       OpenAlex returned a non-empty payload; left alone otherwise.
@@ -83,13 +146,13 @@ def apply_author_profile_update(
     # currently have either the placeholder (id string) or an empty row,
     # but we never clobber a user-curated override. "Canonical" here =
     # upgrade-only.
-    display_name = str(profile.get("display_name") or "").strip()
+    display_name = str(profile.value("name") or "").strip()
     if display_name:
         fields.append("name = CASE WHEN COALESCE(NULLIF(TRIM(name), ''), '') IN ('', ?) THEN ? ELSE name END")
         params.extend([author_key, display_name])
         changed.append("name")
 
-    affiliation = str(profile.get("affiliation") or "").strip()
+    affiliation = profile.affiliation
     if affiliation:
         fields.append("affiliation = COALESCE(NULLIF(TRIM(affiliation), ''), ?)")
         params.append(affiliation)
@@ -98,55 +161,38 @@ def apply_author_profile_update(
         # Nothing new — preserve existing.
         pass
 
-    orcid = str(profile.get("orcid") or "").strip()
-    if orcid:
-        from alma.core.utils import normalize_orcid
+    # The identifiers the record carries (ORCID, Google Scholar), each only when
+    # no other author holds it: the one rule, shared with the ORCID lane.
+    for column, value in _record_identifier_fields(db, author_key, profile):
+        fields.append(f"{column} = COALESCE(NULLIF(TRIM({column}), ''), ?)")
+        params.append(value)
+        changed.append(column)
 
-        normalized = normalize_orcid(orcid)
-        if normalized:
-            owner = db.execute(
-                """
-                SELECT id, openalex_id, name
-                FROM authors
-                WHERE lower(trim(orcid)) = lower(?)
-                  AND id != ?
-                LIMIT 1
-                """,
-                (normalized, author_key),
-            ).fetchone()
-            if owner is None:
-                fields.append("orcid = COALESCE(NULLIF(TRIM(orcid), ''), ?)")
-                params.append(normalized)
-                changed.append("orcid")
-            else:
-                logger.warning(
-                    "Skipping ORCID %s for %s; already held by author %s",
-                    normalized,
-                    author_key,
-                    owner["id"] if isinstance(owner, sqlite3.Row) else owner[0],
-                )
-
-    # Monotonic counters — MAX only upgrades. A 0 from a transient OA
-    # outage can't zero our h-index / citations.
-    def _monotonic(col: str, value: Any) -> None:
-        try:
-            numeric = int(value or 0)
-        except (TypeError, ValueError):
-            return
-        fields.append(f"{col} = MAX(COALESCE({col}, 0), ?)")
-        params.append(numeric)
-        changed.append(col)
-
-    if "citedby" in profile or "cited_by_count" in profile:
-        _monotonic("citedby", profile.get("citedby", profile.get("cited_by_count", 0)))
-    if "h_index" in profile:
-        _monotonic("h_index", profile.get("h_index", 0))
-    if "works_count" in profile:
-        _monotonic("works_count", profile.get("works_count", 0))
+    # Counters belong to ONE source (ledger 106 step 6c). OpenAlex owns them for
+    # any author it has a profile for: its numbers only go up (MAX), so a dip
+    # during its rebuild windows cannot zero them. Another source (S2) counts a
+    # different corpus: taking the larger of the two would mix them, and a
+    # wrong match would stick, so it only fills a counter that is still empty,
+    # and only for an author OpenAlex does not know.
+    owned_by_openalex = profile.source == OPENALEX or bool(
+        (db.execute("SELECT openalex_id FROM authors WHERE id = ?", (author_key,)).fetchone() or [""])[0]
+    )
+    for column, name in (("citedby", "cited_by"), ("h_index", "h_index"), ("works_count", "works_count")):
+        value = profile.value(name)
+        if not isinstance(value, int):
+            continue
+        if profile.source == OPENALEX:
+            fields.append(f"{column} = MAX(COALESCE({column}, 0), ?)")
+        elif not owned_by_openalex:
+            fields.append(f"{column} = COALESCE(NULLIF({column}, 0), ?)")
+        else:
+            continue
+        params.append(value)
+        changed.append(column)
 
     # Topics — overwrite with fresh JSON when non-empty, preserve otherwise.
-    interests = profile.get("interests")
-    if isinstance(interests, list) and interests:
+    interests = list(profile.value("topics") or ())
+    if interests:
         serialised = _json_or_none(interests)
         if serialised:
             fields.append("interests = ?")
@@ -154,8 +200,8 @@ def apply_author_profile_update(
             changed.append("interests")
 
     # Institution history — replace wholesale when fresh list is non-empty.
-    institutions = profile.get("institutions")
-    if isinstance(institutions, list) and institutions:
+    institutions = [inst.as_json() for inst in profile.value("institution_history") or ()]
+    if institutions:
         serialised = _json_or_none(institutions)
         if serialised:
             fields.append("institutions = ?")
@@ -163,20 +209,13 @@ def apply_author_profile_update(
             changed.append("institutions")
 
     # Cited-by-year time series — same pattern.
-    cited_by_year = profile.get("cited_by_year")
+    cited_by_year = profile.value("cited_by_year")
     if cited_by_year:
         serialised = _json_or_none(cited_by_year)
         if serialised:
             fields.append("cited_by_year = ?")
             params.append(serialised)
             changed.append("cited_by_year")
-
-    # url_picture — thumbnail if OpenAlex returned one.
-    url_picture = str(profile.get("url_picture") or "").strip()
-    if url_picture:
-        fields.append("url_picture = COALESCE(NULLIF(TRIM(url_picture), ''), ?)")
-        params.append(url_picture)
-        changed.append("url_picture")
 
     fields.append("last_fetched_at = ?")
     params.append(utcnow().isoformat())

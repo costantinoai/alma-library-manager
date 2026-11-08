@@ -12,6 +12,7 @@ import {
   listAuthorsNeedsAttention,
   listFollowedAuthors,
   retryDelayMs,
+  waitForAuthorLookup,
   type Author,
   type AuthorNeedsAttentionRow,
   type AuthorSignal,
@@ -33,6 +34,8 @@ import {
   AuthorsNeedsAttentionSection,
 } from '@/components/authors/AuthorsNeedsAttentionSection'
 import { useAuthorAttentionRouter } from '@/components/authors/useAuthorAttentionRouter'
+import { describeIdentityOutcome } from '@/lib/activity'
+import { authorActionFailed } from '@/lib/authorActions'
 import { invalidateQueries } from '@/lib/queryHelpers'
 import { buildHashRoute, useHashRoute } from '@/lib/hashRoute'
 import { cn } from '@/lib/utils'
@@ -133,14 +136,23 @@ export function AuthorsPage() {
   }, [route.params, routeAction])
 
   const addAuthorMutation = useMutation({
-    mutationFn: (payload: AddAuthorPayload) => api.post<Author>('/authors', payload),
+    mutationFn: (payload: AddAuthorPayload) =>
+      api.post<Author & { lookup?: { job_id?: string } | null }>('/authors', payload),
     // Transient backend lock blips (503 + Retry-After) retry quietly.
     retry: (failureCount, err) => isRetryableApiError(err) && failureCount < 3,
     retryDelay: retryDelayMs,
-    onSuccess: () => {
+    onSuccess: (created) => {
       void invalidateQueries(queryClient, ['authors'], ['library-followed-authors'])
       setAddAuthorOpen(false)
-      toast({ title: 'Author added', description: 'They will contribute to Feed on the next refresh.' })
+      toast({ title: 'Author added', description: 'Looking them up; their papers follow.' })
+      // The identity lookup runs in the background (no network in the request):
+      // say what it concluded when it ends, and show the filled-in row.
+      void waitForAuthorLookup(created.lookup)
+        .then((result) => {
+          void invalidateQueries(queryClient, ['authors'], ['library-followed-authors'], ['author-detail'])
+          if (result) toast(describeIdentityOutcome(created.name, result.identity))
+        })
+        .catch((err) => authorActionFailed(queryClient, `Could not look up ${created.name}`, err))
     },
     onError: (err, payload) => {
       // Name WHO failed and WHY — the backend detail carries the specific

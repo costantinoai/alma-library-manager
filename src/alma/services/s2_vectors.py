@@ -325,7 +325,7 @@ def _fetch_lookup_ids_resilient(
         )
 
     return (
-        dict(outcome.papers_by_requested_id),
+        dict(outcome.rows_by_requested_id),
         {lookup_id: ("not found in Semantic Scholar" if lookup_id in outcome.not_found_ids
                      else "rejected by Semantic Scholar") for lookup_id in outcome.terminal_ids},
         {lookup_id: "deferred by Semantic Scholar" for lookup_id in outcome.retryable_ids},

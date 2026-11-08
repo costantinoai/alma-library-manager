@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 
 from alma.core.http_sources import get_source_http_client
 from alma.core.scoring_math import rank_score
+from alma.core.time import PartialDate, partial_date_from_parts
 from alma.core.utils import canonical_lookup_doi, normalize_doi
 
 logger = logging.getLogger(__name__)
@@ -63,54 +64,36 @@ def parent_doi_from_relation(relation: object) -> str | None:
     return None
 
 
-def _extract_year(item: dict) -> int | None:
-    for key in ("issued", "published-print", "published-online", "created"):
+#: Crossref blocks that date the PUBLICATION, in preference order. `issued` is
+#: the earliest of print/online. `created` is left out on purpose: it is when
+#: the DOI record was registered, an observation, not a publication date.
+_PUBLICATION_DATE_BLOCKS = ("issued", "published-print", "published-online")
+
+
+def _publication_partial_date(item: dict) -> PartialDate | None:
+    """The work's publication date at the precision Crossref stated, or ``None``."""
+    for key in _PUBLICATION_DATE_BLOCKS:
         block = item.get(key)
-        if not isinstance(block, dict):
-            continue
-        parts = block.get("date-parts")
-        if not isinstance(parts, list) or not parts:
-            continue
-        first = parts[0]
-        if isinstance(first, list) and first:
-            try:
-                return int(first[0])
-            except Exception:
-                continue
+        if isinstance(block, dict):
+            found = partial_date_from_parts(block.get("date-parts"))
+            if found is not None:
+                return found
     return None
+
+
+def _extract_year(item: dict) -> int | None:
+    found = _publication_partial_date(item)
+    return found.year if found else None
 
 
 def _extract_publication_date(item: dict) -> str | None:
-    for key in ("issued", "published-print", "published-online", "created"):
-        block = item.get(key)
-        if not isinstance(block, dict):
-            continue
-        parts = block.get("date-parts")
-        if not isinstance(parts, list) or not parts:
-            continue
-        first = parts[0]
-        if not isinstance(first, list) or not first:
-            continue
-        try:
-            year = int(first[0])
-        except Exception:
-            continue
-        month = None
-        day = None
-        try:
-            if len(first) >= 2:
-                month = int(first[1])
-            if len(first) >= 3:
-                day = int(first[2])
-        except Exception:
-            month = None
-            day = None
-        if month is not None and day is not None:
-            return f"{year:04d}-{month:02d}-{day:02d}"
-        if month is not None:
-            return f"{year:04d}-{month:02d}-01"
-        return f"{year:04d}-01-01"
-    return None
+    """A full ``YYYY-MM-DD`` day, or ``None``: never a fabricated ``-01-01``.
+
+    A year- or month-only date keeps its year in ``year``; chronology falls
+    back to the fetch time, as the Feed contract says.
+    """
+    found = _publication_partial_date(item)
+    return found.iso_day() if found else None
 
 
 def _crossref_to_candidate(item: dict, score: float) -> dict | None:

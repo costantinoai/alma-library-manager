@@ -11,6 +11,7 @@ import {
   pickAuthorAffiliation,
   resolveMergeConflict,
   setAuthorIdentifiers,
+  waitForAuthorLookup,
   type Author,
   type AuthorAffiliationItem,
   type AuthorAlternateProfile,
@@ -25,6 +26,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
+import { Alert } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { EmptyState } from '@/components/ui/empty-state'
@@ -40,7 +42,8 @@ import { ConfirmDialog } from '@/components/library'
 import { DeleteAuthorButton } from '@/components/authors/DeleteAuthorButton'
 import { resolvedBadgeSpec } from '@/components/authors/authorResolvedBadgeSpec'
 import type { AuthorAttentionRouter } from '@/components/authors/useAuthorAttentionRouter'
-import { useToast, errorToast } from '@/hooks/useToast'
+import { useToast } from '@/hooks/useToast'
+import { describeIdentityOutcome, type IdentityOutcomeMessage } from '@/lib/activity'
 import { authorActionFailed } from '@/lib/authorActions'
 import { invalidateAfterAuthorChange } from '@/lib/queryHelpers'
 import { formatTimestamp } from '@/lib/utils'
@@ -294,12 +297,13 @@ export function ReviewProfilesDialog({
   }, [activeAuthorId])
 
   const discoverMutation = useMutation({
-    mutationFn: () => discoverAuthorAliases(row!.author_id),
+    // A background job: wait for its result (a failed lookup fails the job, see onError).
+    mutationFn: async () =>
+      waitForAuthorLookup<DiscoverAliasesResponse>(await discoverAuthorAliases(row!.author_id)),
     onSuccess: (data) => {
+      if (!data) return
       setOrcidDiscovery(data)
-      if (data.lookup_error) {
-        errorToast('ORCID lookup failed', `${data.lookup_error}. Nothing was checked, try again.`)
-      } else if (!data.orcid) {
+      if (!data.orcid) {
         toast({
           title: 'No ORCID on OpenAlex',
           description:
@@ -593,32 +597,41 @@ export function AddIdentifierDialog({
   // Without this, switching from author A to author B would
   // pre-fill A's draft into B's form.
   const activeAuthorId = row?.author_id
+  const [outcome, setOutcome] = useState<IdentityOutcomeMessage | null>(null)
   useEffect(() => {
     if (open && activeAuthorId) {
       setOrcid('')
       setOpenalexInput('')
       setScholar('')
+      setOutcome(null)
     }
   }, [activeAuthorId, open])
 
+  // Save, then wait for THE identity job that checks what was typed: a confirmed
+  // identity closes the dialog; a mistyped or doubtful id stays here, explained.
   const mutation = useMutation({
-    mutationFn: () =>
-      setAuthorIdentifiers(row!.author_id, {
+    mutationFn: async () => {
+      const saved = await setAuthorIdentifiers(row!.author_id, {
         orcid: orcid.trim() || undefined,
         openalex_id: openalexInput.trim() || undefined,
         scholar_id: scholar.trim() || undefined,
-      }),
-    onSuccess: (saved) => {
+      })
+      return waitForAuthorLookup(saved.lookup)
+    },
+    onSuccess: (result) => {
       void invalidateAfterAuthorChange(queryClient, activeAuthorId)
-      toast(
-        saved.openalex_id
-          ? { title: 'Identifiers saved', description: row?.author_name ?? '' }
-          : {
-              title: 'Saved, looking up the OpenAlex ID',
-              description: `${row?.author_name ?? 'This author'} stays on the list until the lookup finds one: papers are fetched with it.`,
-            },
-      )
-      onClose()
+      if (!result) {
+        toast({ title: 'Identifiers saved', description: row?.author_name ?? '' })
+        onClose()
+        return
+      }
+      const message = describeIdentityOutcome(row?.author_name ?? 'This author', result.identity)
+      if (message.tone === 'success') {
+        toast(message)
+        onClose()
+      } else {
+        setOutcome(message)
+      }
     },
     onError: (err) => authorActionFailed(queryClient, 'Could not save identifiers', err),
   })
@@ -721,6 +734,12 @@ export function AddIdentifierDialog({
             />
           </div>
         </div>
+        {outcome ? (
+          <Alert variant={outcome.tone} className="px-3 py-2">
+            <p className="text-xs font-medium">{outcome.title}</p>
+            <p className="text-xs">{outcome.description}</p>
+          </Alert>
+        ) : null}
         <DialogFooter className="sm:justify-between">
           {/* The two terminal exits, weakest first: keep the author but stop the
               nagging, or remove them from the corpus altogether. */}

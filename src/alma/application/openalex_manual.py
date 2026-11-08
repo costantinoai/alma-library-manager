@@ -37,6 +37,7 @@ from alma.openalex.client import (
     _normalize_openalex_work_id,
     _normalize_work,
     _upsert_single_paper,
+    search_authors,
 )
 from alma.openalex.http import get_client
 
@@ -244,55 +245,24 @@ def search_authors_online(
             for row in rows
         ]
 
-    client = get_client()
-    per_page = max(1, min(int(limit or 10), 25))
-    resp = client.get(
-        "/authors",
-        params={
-            "search": raw,
-            "per-page": per_page,
-            "select": ",".join([
-                "id", "display_name", "orcid",
-                "last_known_institutions",
-                "works_count", "cited_by_count", "summary_stats",
-                "topics",
-            ]),
-        },
-        timeout=20,
-    )
-    if resp.status_code != 200:
-        logger.warning(
-            "OpenAlex /authors search %r returned HTTP %s — UI will show empty results",
-            raw,
-            resp.status_code,
-        )
-        return []
-    results = (resp.json() or {}).get("results") or []
-
+    # THE OpenAlex author search (ledger 106 step 6b): one projection, one
+    # reader. A failed search raises and the route answers 502 naming OpenAlex;
+    # it used to return [] so an outage read as "nobody by that name".
     out: list[dict] = []
-    for item in results:
-        oid = str(item.get("id") or "").strip().rstrip("/").split("/")[-1]
+    for rec in search_authors(raw, per_page=max(1, min(int(limit or 10), 25))):
+        oid = rec.ids.get("openalex")
         if not oid:
             continue
-        stats = item.get("summary_stats") or {}
-        institution = ""
-        lki = item.get("last_known_institutions") or []
-        if isinstance(lki, list) and lki and isinstance(lki[0], dict):
-            institution = (lki[0].get("display_name") or "").strip()
-        topics = []
-        for t in (item.get("topics") or [])[:4]:
-            if isinstance(t, dict) and t.get("display_name"):
-                topics.append(str(t.get("display_name") or "").strip())
         out.append({
             "openalex_id": oid,
-            "name": str(item.get("display_name") or "").strip() or oid,
-            "orcid": str(item.get("orcid") or "").strip() or None,
-            "institution": institution or None,
-            "works_count": int(item.get("works_count") or 0),
-            "cited_by_count": int(item.get("cited_by_count") or 0),
-            "h_index": int(stats.get("h_index") or 0),
-            "i10_index": int(stats.get("i10_index") or 0),
-            "top_topics": topics,
+            "name": rec.value("name") or oid,
+            "orcid": rec.ids.get("orcid"),
+            "institution": rec.affiliation or None,
+            "works_count": int(rec.value("works_count") or 0),
+            "cited_by_count": int(rec.value("cited_by") or 0),
+            "h_index": int(rec.value("h_index") or 0),
+            "i10_index": int(rec.value("i10_index") or 0),
+            "top_topics": list(rec.value("topics") or ())[:4],
             "already_followed": False,
             "existing_author_id": None,
             "existing_author_type": None,
@@ -398,23 +368,9 @@ def _search_works_raw(query: str, *, limit: int = 20) -> list[dict]:
         author_name = q.split(":", 1)[1].strip()
         if not author_name:
             return []
-        author_resp = client.get(
-            "/authors",
-            params={"search": author_name, "per-page": 5, "select": "id,display_name"},
-            timeout=20,
-        )
-        if author_resp.status_code != 200:
-            logger.warning(
-                "OpenAlex /authors lookup for %r returned HTTP %s — works search aborted",
-                author_name,
-                author_resp.status_code,
-            )
-            return []
-        authors = (author_resp.json() or {}).get("results") or []
+        # The author half goes through THE author search (ledger 106 step 6b).
         author_ids = [
-            str(a.get("id") or "").rstrip("/").split("/")[-1]
-            for a in authors
-            if str(a.get("id") or "").strip()
+            rec.ids["openalex"] for rec in search_authors(author_name, per_page=5) if rec.ids.get("openalex")
         ][:3]
         if not author_ids:
             return []

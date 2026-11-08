@@ -141,6 +141,44 @@ describe('AddIdentifierDialog', () => {
     await waitFor(() => expect(onClose).toHaveBeenCalled())
   })
 
+  it('waits for the identity lookup and closes when it confirms the id', async () => {
+    vi.spyOn(api, 'post').mockResolvedValue({ openalex_id: 'A1', lookup: { job_id: 'job-1', status: 'queued' } })
+    const get = vi.spyOn(api, 'get').mockResolvedValue({
+      job_id: 'job-1',
+      status: 'completed',
+      result: { identity: { status: 'resolved_manual', method: 'openalex_provided' } },
+    })
+    const onClose = vi.fn()
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <AddIdentifierDialog row={identityRow} onClose={onClose} />
+      </QueryClientProvider>,
+    )
+    fireEvent.change(screen.getByLabelText('OpenAlex ID'), { target: { value: 'A1' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(onClose).toHaveBeenCalled())
+    expect(get).toHaveBeenCalledWith('/activity/job-1')
+  })
+
+  it('stays open and says why when the lookup finds no such author', async () => {
+    vi.spyOn(api, 'post').mockResolvedValue({ openalex_id: 'A9', lookup: { job_id: 'job-2', status: 'queued' } })
+    vi.spyOn(api, 'get').mockResolvedValue({
+      job_id: 'job-2',
+      status: 'completed',
+      result: { identity: { status: 'error', reason: 'OpenAlex has no author A9' } },
+    })
+    const onClose = vi.fn()
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <AddIdentifierDialog row={identityRow} onClose={onClose} />
+      </QueryClientProvider>,
+    )
+    fireEvent.change(screen.getByLabelText('OpenAlex ID'), { target: { value: 'A9' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    expect(await screen.findByText('OpenAlex has no author A9')).toBeTruthy()
+    expect(onClose).not.toHaveBeenCalled()
+  })
+
   it('stays open when the server refuses the identifier', async () => {
     vi.spyOn(api, 'post').mockRejectedValue(new Error('not an ORCID iD'))
     const onClose = vi.fn()

@@ -98,6 +98,10 @@ function rootsForOperation(operationKey?: string): string[] {
       'library-followed-authors',
       'author-suggestions',
       'author-dossier',
+      // An identity lookup ending changes the open author panel and its
+      // candidates tab (both read what the background job stored).
+      'author-detail',
+      'author-id-candidates',
       'author-publications',
       'feed-monitors',
       'feed-inbox',

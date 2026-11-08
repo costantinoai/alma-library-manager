@@ -1,8 +1,15 @@
 import { useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 
-import { followAuthorFromPaper, listFollowedAuthors, unfollowAuthor } from '@/api/client'
-import { useToast, errorToast} from '@/hooks/useToast'
+import {
+  followAuthorFromPaper,
+  listFollowedAuthors,
+  unfollowAuthor,
+  waitForAuthorLookup,
+  type AuthorFollowFromPaperResult,
+} from '@/api/client'
+import { useToast, errorToast } from '@/hooks/useToast'
+import { authorActionFailed } from '@/lib/authorActions'
 import { invalidateQueries } from '@/lib/queryHelpers'
 import { normalizeAuthorName } from '@/lib/utils'
 
@@ -57,21 +64,26 @@ export function usePaperAuthorFollow() {
     )
 
   const followMutation = useMutation({
-    mutationFn: ({ paperId, authorName }: { paperId: string; authorName: string }) =>
-      followAuthorFromPaper({ paper_id: paperId, author_name: authorName }),
+    // When the paper does not identify the author yet, the backend runs the
+    // follow as a background job (it finds the author first); the button keeps
+    // its spinner until that job ends, then the follow state refreshes.
+    mutationFn: async ({ paperId, authorName }: { paperId: string; authorName: string }) => {
+      const data = await followAuthorFromPaper({ paper_id: paperId, author_name: authorName })
+      if (data.author || !data.lookup) return data
+      const followed = await waitForAuthorLookup<AuthorFollowFromPaperResult>(data.lookup)
+      return followed ?? data
+    },
     onMutate: ({ authorName }) => {
       setPendingAuthorName(normalizeAuthorName(authorName))
     },
-    onSuccess: async (data) => {
+    onSuccess: async (data, { authorName }) => {
       await refreshFollowQueries()
       toast({
         title: data.already_followed ? 'Author already followed' : 'Author followed',
-        description: `${data.author.name} will contribute to Feed on the next refresh.`,
+        description: `${data.author?.name ?? authorName} will contribute to Feed on the next refresh.`,
       })
     },
-    onError: () => {
-      errorToast('Could not follow author')
-    },
+    onError: (err) => authorActionFailed(queryClient, 'Could not follow author', err),
     onSettled: () => {
       setPendingAuthorName(null)
     },

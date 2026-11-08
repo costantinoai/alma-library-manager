@@ -168,7 +168,16 @@ def merge_openalex_work_metadata(
         set_if_diff("is_oa", 1 if open_access.get("is_oa") else 0)
         set_if_diff("oa_status", _text(open_access.get("oa_status")))
         set_if_diff("oa_url", _text(open_access.get("oa_url")))
-    set_if_diff("is_retracted", 1 if work.get("is_retracted") else 0)
+    # Retraction (owner decisions 2026-11-07): a missing field (None) says
+    # nothing and never clears a stored retraction, so an outage cannot wipe
+    # it. An explicit, newer "not retracted" from the source does clear it, and
+    # is reported as `retraction_cleared` so the run's field counts in Activity
+    # show every reversal.
+    retracted = work.get("is_retracted")
+    if retracted is True:
+        set_if_diff("is_retracted", 1)
+    elif retracted is False:
+        set_if_diff("is_retracted", 0, "retraction_cleared" if current("is_retracted") else None)
     fwci = _as_float(work.get("fwci"))
     if fwci is not None:
         set_if_diff("fwci", fwci)
@@ -236,7 +245,12 @@ def merge_openalex_work_metadata(
         if referenced_works and counts["references"] <= 0:
             sidecar_payload["referenced_works"] = referenced_works
         if sidecar_payload:
-            sidecar_summary = upsert_work_sidecars(conn, paper_id, **sidecar_payload)
+            sidecar_summary = upsert_work_sidecars(
+                conn,
+                paper_id,
+                work_id=str(work.get("openalex_id") or work.get("id") or "") or None,
+                **sidecar_payload,
+            )
             for key, count in sidecar_summary.items():
                 if int(count or 0) > 0:
                     sidecars_filled.append(f"sidecars.{key}")

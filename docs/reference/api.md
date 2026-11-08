@@ -229,12 +229,12 @@ rest.
 | `GET` | `/authors/{id}/detail` | Light-weight popup data |
 | `GET` | `/authors/{id}/publications` | Author's papers in our corpus |
 | `GET` | `/authors/{id}/openalex-works` | Page through OpenAlex bibliography |
-| `POST` | `/authors/{id}/deep-refresh` | Full re-fetch |
+| `POST` | `/authors/{id}/deep-refresh` | Full re-fetch, as a background job |
 | `GET` | `/authors/{id}/affiliations` | Read affiliation evidence and the current display-affiliation decision |
 | `POST` | `/authors/{id}/history-backfill` | Historical corpus backfill |
-| `POST` | `/authors/{id}/repair` | Repair identifiers |
+| `POST` | `/authors/{id}/repair` | Repair identifiers, as a background job |
 | `GET` | `/authors/{id}/id-candidates` | Identifier candidates |
-| `POST` | `/authors/{id}/confirm-identifiers` | Manually confirm IDs |
+
 | `POST` | `/authors/{id}/search-scholar` | Manual Google Scholar search |
 | `POST` | `/authors/follow-from-paper` | Follow author seen on a paper card |
 | `GET` | `/authors/needs-attention` | Authors needing manual triage |
@@ -245,7 +245,7 @@ rest.
 | `DELETE` | `/authors/{id}/accept-unidentified` | Undo "can't identify": the identity gap is open again |
 | `GET` | `/authors/{id}/merges` | Merge history of this author |
 | `POST` | `/authors/merges/{merge_id}/undo` | Undo one merge |
-| `POST` | `/authors/{id}/discover-aliases` | Read-only ORCID lookup for additional OpenAlex profiles that may represent the same person |
+| `POST` | `/authors/{id}/discover-aliases` | Read-only ORCID lookup for additional OpenAlex profiles that may represent the same person. A background job (one per author); its result carries the aliases |
 | `POST` | `/authors/conflicts/{id}/resolve` | Resolve a hard-identifier conflict recorded during merge |
 | `GET` | `/authors/lookup` | Look up by display name |
 | `GET` | `/authors/suggestions` | Multi-source author suggestions |

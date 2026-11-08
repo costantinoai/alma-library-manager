@@ -13,7 +13,7 @@ import logging
 import sqlite3
 import uuid
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import timedelta
 from typing import Any, Literal
 
@@ -23,8 +23,9 @@ from alma.application.author_affiliation import (
     score_affiliation_candidates,
 )
 from alma.application.author_profile import apply_author_profile_update
+from alma.core.author_record import OPENALEX_AUTHOR_SELECT, AuthorInstitution, author_from_s2
 from alma.core.db_write import write_section
-from alma.core.time import utcnow
+from alma.core.fetch_outcome import SourceRequestError, request_json
 from alma.core.utils import (
     normalize_id_list,
     normalize_orcid,
@@ -36,15 +37,16 @@ from alma.core.utils import (
     utcnow_iso as _utcnow_iso,
 )
 from alma.discovery.orcid import fetch_record_by_orcid
+from alma.discovery.semantic_scholar import IdentifierFetchOutcome
 from alma.openalex.client import (
-    _AUTHORS_SELECT_FIELDS,
     _normalize_openalex_author_id,
-    get_author_details_singleton,
+    fetch_author_record,
 )
 from alma.services.retry_policy import (
     TRANSIENT_RETRY_AFTER,
     UNCHANGED_RECHECK_AFTER,
     WORKS_RECHECK_AFTER,
+    source_error_retry,
 )
 
 logger = logging.getLogger(__name__)
@@ -95,18 +97,98 @@ they are an *observed* gap, not pending repair, and must never be presented as
 work the user can run away (the same fixable/observed split the seed card uses)."""
 OPENALEX_AUTHOR_FIELDS_KEY = (
     "openalex_authors:"
-    + hashlib.sha1(_AUTHORS_SELECT_FIELDS.encode("utf-8")).hexdigest()[:12]
+    + hashlib.sha1(OPENALEX_AUTHOR_SELECT.encode("utf-8")).hexdigest()[:12]
 )
-ORCID_FIELDS_KEY = "orcid_record_v1"
-S2_AUTHOR_FIELDS_KEY = "s2_author_v1"
+# v2: the profile purpose reads `researcher-urls` and writes the Google Scholar
+# id (ledger 106 step 6e). A v1 profile stamp never read them;
+# `reconcile_author_ledger` re-asks those once.
+ORCID_FIELDS_KEY = "orcid_record_v2"
+# v2: `aliases` left the S2 author projection (2026-11-07). Under v1 every
+# `/author/batch` call answered 400 and each author was stamped "not found";
+# `reconcile_author_ledger` retries those v1 stamps once.
+S2_AUTHOR_FIELDS_KEY = "s2_author_v2"
 CROSSREF_AUTHOR_FIELDS_KEY = "crossref_author_orcid_v1"
+
+#: Ledger stamps written under a contract that has since changed, re-asked ONCE
+#: by `reconcile_author_ledger`: (source, purpose, old fields key, statuses,
+#: reason or None for any, why). A row re-armed to `pending` is fetched under
+#: the current key, so it never matches again. Add a line here when a source's
+#: contract changes what a settled row would have read; never a second re-arm.
+_OLD_CONTRACT_STAMPS: tuple[tuple[str, str, str, tuple[str, ...], str | None, str], ...] = (
+    # Every S2 author batch 400'd on `aliases`; each author was stamped not found.
+    ("semantic_scholar", "profile", "s2_author_v1", ("terminal_no_match",), "semantic_scholar_author_not_found",
+     "rearmed_after_s2_aliases_fix"),
+    # The ORCID profile purpose did not read researcher-urls, so no Scholar id.
+    ("orcid", "profile", "orcid_record_v1", ("enriched", "unchanged"), None, "rearmed_for_orcid_researcher_urls"),
+)
 
 SOURCE_PURPOSES: dict[str, tuple[str, ...]] = {
     OPENALEX_SOURCE: (PROFILE_PURPOSE, AFFILIATION_PURPOSE, ALIASES_PURPOSE),
     ORCID_SOURCE: (PROFILE_PURPOSE, AFFILIATION_PURPOSE),
-    S2_SOURCE: (PROFILE_PURPOSE, ALIASES_PURPOSE),
+    # S2 serves no author aliases since May 2024 (the field 400s), so it can
+    # only answer the profile purpose.
+    S2_SOURCE: (PROFILE_PURPOSE,),
     CROSSREF_SOURCE: (AFFILIATION_PURPOSE,),
 }
+
+
+def reconcile_author_ledger(conn: sqlite3.Connection) -> dict[str, int]:
+    """Keep the author ledger runnable: the author twin of `reconcile_satisfied_pending`.
+
+    Two repairs, both idempotent and bounded, run by the hydration drain before it
+    counts pending work (so "pending" means a runner will take it):
+
+    - **Retire rows no source serves.** A (source, purpose) pair that is not in
+      `SOURCE_PURPOSES` (today: S2 `aliases`) is work no selector picks; a pending
+      one made the drain schedule empty sweeps forever. Such rows describe work
+      ALMa no longer does, so they are deleted, whatever their state.
+    - **Re-ask stamps of an old contract once** (`_OLD_CONTRACT_STAMPS`). Under
+      `s2_author_v1` every S2 author batch failed on `aliases` and each author was
+      stamped `terminal_no_match` ("semantic_scholar_author_not_found"); a genuine
+      v1 miss cannot be told apart from a poisoned one. Under `orcid_record_v1`
+      the profile purpose never read the ORCID researcher links (the Scholar id).
+      Those rows go back to `pending` once; the next fetch writes them under the
+      current key.
+
+    Returns the counts; the caller logs them. Writes through `write_section`; no
+    network.
+    """
+    ensure_author_hydration_tables(conn)
+    served = [(source, purpose) for source, purposes in SOURCE_PURPOSES.items() for purpose in purposes]
+    served_sql = " OR ".join("(source = ? AND purpose = ?)" for _ in served)
+    served_params = [value for pair in served for value in pair]
+    with write_section(conn, label="reconcile author ledger"):
+        retired = conn.execute(
+            f"""
+            DELETE FROM author_enrichment_status
+            WHERE source IN ({','.join('?' for _ in SOURCE_PURPOSES)})
+              AND purpose <> ?
+              AND NOT ({served_sql})
+            """,
+            (*SOURCE_PURPOSES.keys(), WORKS_PURPOSE, *served_params),
+        ).rowcount
+        rearmed = 0
+        for source, purpose, old_key, statuses, reason, why in _OLD_CONTRACT_STAMPS:
+            reason_clause = "AND reason = ?" if reason is not None else ""
+            rearmed += conn.execute(
+                f"""
+                UPDATE author_enrichment_status
+                SET status = ?, reason = ?, attempts = 0, next_retry_at = NULL, updated_at = ?
+                WHERE source = ? AND purpose = ? AND fields_key = ?
+                  AND status IN ({','.join('?' for _ in statuses)}) {reason_clause}
+                """,
+                (
+                    PENDING_STATUS,
+                    why,
+                    _utcnow_iso(),
+                    source,
+                    purpose,
+                    old_key,
+                    *statuses,
+                    *([reason] if reason is not None else []),
+                ),
+            ).rowcount or 0
+    return {"retired_unserved": int(retired or 0), "rearmed_old_contract": int(rearmed or 0)}
 
 
 def _json(value: Any) -> str:
@@ -296,6 +378,21 @@ def record_author_works_outcome(
     return len(rows)
 
 
+def has_author_works_outcome(conn: sqlite3.Connection, author_id: str) -> bool:
+    """Whether a works fetch outcome (any status) was ever stamped for this author row.
+
+    False means nobody ever fetched the author's works: the works lane has
+    nothing of its own for this author yet. A pure read.
+    """
+    return (
+        conn.execute(
+            "SELECT 1 FROM author_enrichment_status WHERE author_id = ? AND source = ? AND purpose = ? LIMIT 1",
+            (author_id, OPENALEX_SOURCE, WORKS_PURPOSE),
+        ).fetchone()
+        is not None
+    )
+
+
 def authors_needing_works_sql() -> str:
     """Shared SELECT body for the `author_works` pending count AND the runner's
     candidate selection, so the Health card's number is exactly the set a run
@@ -426,22 +523,46 @@ def _clear_affiliation_evidence(conn: sqlite3.Connection, *, author_id: str, sou
     )
 
 
+#: How much one kind of affiliation statement is trusted (display affiliation pick).
+_EVIDENCE_CONFIDENCE = {
+    "employment": 1.0,  # ORCID employment: the person said so
+    "last_known_institution": 0.86,
+    "affiliation": 0.78,
+    "education": 0.72,
+    "recent_authorship": 0.54,  # Crossref: printed on a recent paper
+}
+
+
+def _write_institution_evidence(
+    conn: sqlite3.Connection, *, author_id: str, source: str, institutions: Iterable[AuthorInstitution]
+) -> int:
+    """Replace one source's affiliation evidence with these institutions; returns rows written.
+
+    The one evidence writer for every lane (OpenAlex, ORCID, Crossref): each
+    institution comes from a record reader with its role, dates and link.
+    """
+    _clear_affiliation_evidence(conn, author_id=author_id, source=source)
+    written = 0
+    for inst in institutions:
+        if _insert_affiliation_evidence(
+            conn,
+            author_id=author_id,
+            source=source,
+            institution_name=inst.name,
+            institution_ror=inst.ror or None,
+            role=inst.role,
+            start_date=inst.start_date or None,
+            end_date=inst.end_date or None,
+            is_current=inst.is_current,
+            evidence_url=inst.evidence_url or None,
+            confidence=_EVIDENCE_CONFIDENCE.get(inst.role),
+        ):
+            written += 1
+    return written
+
+
 def _author_row(conn: sqlite3.Connection, author_id: str) -> sqlite3.Row | None:
     return conn.execute("SELECT * FROM authors WHERE id = ?", (author_id,)).fetchone()
-
-
-def _profile_from_openalex_detail(detail: dict[str, Any]) -> dict[str, Any]:
-    topics = detail.get("topics") if isinstance(detail.get("topics"), list) else []
-    return {
-        "display_name": detail.get("display_name"),
-        "affiliation": detail.get("institution"),
-        "orcid": detail.get("orcid"),
-        "citedby": detail.get("cited_by_count"),
-        "h_index": detail.get("h_index"),
-        "works_count": detail.get("works_count"),
-        "interests": [t.get("term") for t in topics if isinstance(t, dict) and t.get("term")],
-        "institutions": detail.get("affiliations") if isinstance(detail.get("affiliations"), list) else [],
-    }
 
 
 def _hydrate_openalex(conn: sqlite3.Connection, row: sqlite3.Row, purposes: tuple[str, ...]) -> dict[str, Any]:
@@ -469,7 +590,7 @@ def _hydrate_openalex(conn: sqlite3.Connection, row: sqlite3.Row, purposes: tupl
 
     # Free singleton GET ($0) — a batch-of-1 list+filter call here spent one
     # credit per hydrated author for the identical payload.
-    detail = get_author_details_singleton(oid)
+    record = fetch_author_record(oid)
     # ONE gated write window for the profile + affiliation writes, opened AFTER
     # the OpenAlex fetch above so the writer lock is never held across network.
     # The no-detail terminal write returns from inside the section (committed on
@@ -477,7 +598,7 @@ def _hydrate_openalex(conn: sqlite3.Connection, row: sqlite3.Row, purposes: tupl
     # (record_orcid_aliases), so it must run with NO gate held.
     filled_by_purpose: dict[str, list[str]] = {}
     with write_section(conn, label="author hydrate: openalex profile/affiliation"):
-        if not detail:
+        if record is None:
             for purpose in purposes:
                 _upsert_enrichment_status(
                     conn,
@@ -492,7 +613,7 @@ def _hydrate_openalex(conn: sqlite3.Connection, row: sqlite3.Row, purposes: tupl
             return {"source": OPENALEX_SOURCE, "status": TERMINAL_NO_MATCH_STATUS, "filled": []}
 
         if PROFILE_PURPOSE in purposes:
-            result = apply_author_profile_update(conn, author_id, _profile_from_openalex_detail(detail))
+            result = apply_author_profile_update(conn, author_id, record)
             filled_by_purpose[PROFILE_PURPOSE] = list(result.get("updated") or [])
             _upsert_enrichment_status(
                 conn,
@@ -502,43 +623,17 @@ def _hydrate_openalex(conn: sqlite3.Connection, row: sqlite3.Row, purposes: tupl
                 lookup_key=lookup_key,
                 fields_key=fields_key,
                 status="enriched" if filled_by_purpose[PROFILE_PURPOSE] else "unchanged",
-                fields_requested=["display_name", "orcid", "works_count", "cited_by_count", "summary_stats", "topics"],
+                fields_requested=OPENALEX_AUTHOR_SELECT.split(","),
                 fields_filled=filled_by_purpose[PROFILE_PURPOSE],
             )
 
         if AFFILIATION_PURPOSE in purposes:
-            evidence_count = 0
-            _clear_affiliation_evidence(conn, author_id=author_id, source=OPENALEX_SOURCE)
-            institution = str(detail.get("institution") or "").strip()
-            if institution:
-                if _insert_affiliation_evidence(
-                    conn,
-                    author_id=author_id,
-                    source=OPENALEX_SOURCE,
-                    institution_name=institution,
-                    role="last_known_institution",
-                    is_current=True,
-                    confidence=0.86,
-                    evidence_url=f"https://openalex.org/{oid}",
-                ):
-                    evidence_count += 1
-            for aff in detail.get("affiliations") or []:
-                if not isinstance(aff, dict):
-                    continue
-                years = aff.get("years") if isinstance(aff.get("years"), list) else []
-                latest = max([int(y) for y in years if str(y).isdigit()], default=None)
-                if _insert_affiliation_evidence(
-                    conn,
-                    author_id=author_id,
-                    source=OPENALEX_SOURCE,
-                    institution_name=str(aff.get("name") or ""),
-                    role="affiliation",
-                    start_date=str(latest) if latest else None,
-                    is_current=bool(latest and latest >= utcnow().year - 2),
-                    confidence=0.78,
-                    evidence_url=f"https://openalex.org/{oid}",
-                ):
-                    evidence_count += 1
+            evidence_count = _write_institution_evidence(
+                conn,
+                author_id=author_id,
+                source=OPENALEX_SOURCE,
+                institutions=(record.value("current_institutions") or ()) + (record.value("institution_history") or ()),
+            )
             filled = ["affiliation_evidence"] if evidence_count else []
             filled_by_purpose[AFFILIATION_PURPOSE] = filled
             _upsert_enrichment_status(
@@ -565,7 +660,7 @@ def _hydrate_openalex(conn: sqlite3.Connection, row: sqlite3.Row, purposes: tupl
             alias_result = record_orcid_aliases(
                 conn,
                 author_id,
-                known_orcid=detail.get("orcid"),
+                known_orcid=record.ids.get("orcid"),
             )
             alias_count = int(alias_result.get("aliases_recorded") or alias_result.get("recorded") or 0)
         except Exception as exc:
@@ -589,14 +684,15 @@ def _hydrate_openalex(conn: sqlite3.Connection, row: sqlite3.Row, purposes: tupl
     return {"source": OPENALEX_SOURCE, "status": "ok", "filled": filled_by_purpose}
 
 
-def prefetch_s2_authors(rows: list[sqlite3.Row] | tuple[sqlite3.Row, ...]) -> dict[str, dict]:
+def prefetch_s2_authors(rows: list[sqlite3.Row] | tuple[sqlite3.Row, ...]) -> IdentifierFetchOutcome:
     """One batched `/author/batch` call covering every S2 id in ``rows``.
 
     S2 is rate-limited to 1 request/second even with a key, and `/author/batch`
     accepts 1,000 ids per call — so hydrating a phase of N authors costs ONE
-    second batched, versus N seconds one-at-a-time. This is the whole of task 61
-    F5: the code already called a *batch* endpoint, it just called it with a
-    single id each time.
+    second batched, versus N seconds one-at-a-time (task 61 F5).
+
+    The outcome keeps hits, "not found" and retryable failures apart: a failed
+    call must leave its authors retryable, never "not found".
     """
     from alma.discovery.semantic_scholar import fetch_authors_batch
 
@@ -606,7 +702,7 @@ def prefetch_s2_authors(rows: list[sqlite3.Row] | tuple[sqlite3.Row, ...]) -> di
         if (sid := str(row["semantic_scholar_id"] or "").strip())
     ]
     if not sids:
-        return {}
+        return IdentifierFetchOutcome({}, frozenset(), frozenset(), 0)
     return fetch_authors_batch(list(dict.fromkeys(sids)))
 
 
@@ -614,13 +710,15 @@ def _hydrate_s2(
     conn: sqlite3.Connection,
     row: sqlite3.Row,
     purposes: tuple[str, ...],
-    s2_authors: dict[str, dict],
+    s2_outcome: IdentifierFetchOutcome,
 ) -> dict[str, Any]:
     """Apply one author's already-fetched S2 record. Performs no network I/O.
 
-    ``s2_authors`` comes from `prefetch_s2_authors` — keeping the fetch in the
+    ``s2_outcome`` comes from `prefetch_s2_authors` — keeping the fetch in the
     caller is what makes the batching possible, and it also keeps this function
-    free of network I/O so its `write_section` can never wrap a request.
+    free of network I/O so its `write_section` can never wrap a request. Only an
+    id S2 answered with a null row is "not found"; an id whose call failed stays
+    retryable.
     """
     author_id = str(row["id"])
     lookup_key = _lookup_key(S2_SOURCE, row)
@@ -641,11 +739,26 @@ def _hydrate_s2(
                 )
         return {"source": S2_SOURCE, "status": TERMINAL_NO_MATCH_STATUS, "filled": []}
 
-    data = s2_authors.get(sid)
+    data = s2_outcome.rows_by_requested_id.get(sid)
     # One gated write window opened AFTER the S2 fetch — everything below is
-    # local-only (no further network), including the no-data terminal branch.
+    # local-only (no further network), including the no-data branches.
     filled_by_purpose: dict[str, list[str]] = {}
     with write_section(conn, label="author hydrate: s2"):
+        if sid in s2_outcome.retryable_ids:
+            # The call failed (outage, rate limit, refused key, broken field
+            # contract): S2 said nothing about this author, so retry later.
+            for purpose in purposes:
+                _upsert_enrichment_status(
+                    conn,
+                    author_id=author_id,
+                    source=S2_SOURCE,
+                    purpose=purpose,
+                    lookup_key=lookup_key,
+                    fields_key=fields_key,
+                    status=RETRYABLE_STATUS,
+                    reason="semantic_scholar_request_failed",
+                )
+            return {"source": S2_SOURCE, "status": RETRYABLE_STATUS, "filled": []}
         if not data:
             for purpose in purposes:
                 _upsert_enrichment_status(
@@ -661,13 +774,9 @@ def _hydrate_s2(
             return {"source": S2_SOURCE, "status": TERMINAL_NO_MATCH_STATUS, "filled": []}
 
         if PROFILE_PURPOSE in purposes:
-            profile = {
-                "display_name": data.get("name"),
-                "citedby": data.get("citationCount"),
-                "h_index": data.get("hIndex"),
-                "works_count": data.get("paperCount"),
-            }
-            result = apply_author_profile_update(conn, author_id, profile)
+            result = apply_author_profile_update(
+                conn, author_id, author_from_s2(data, observed_at=_utcnow_iso())
+            )
             filled = list(result.get("updated") or [])
             filled_by_purpose[PROFILE_PURPOSE] = filled
             _upsert_enrichment_status(
@@ -681,20 +790,6 @@ def _hydrate_s2(
                 fields_requested=["name", "citationCount", "hIndex", "paperCount"],
                 fields_filled=filled,
             )
-        if ALIASES_PURPOSE in purposes:
-            aliases = [str(a).strip() for a in (data.get("aliases") or []) if str(a).strip()]
-            _upsert_enrichment_status(
-                conn,
-                author_id=author_id,
-                source=S2_SOURCE,
-                purpose=ALIASES_PURPOSE,
-                lookup_key=lookup_key,
-                fields_key=fields_key,
-                status="enriched" if aliases else "unchanged",
-                fields_requested=["aliases"],
-                fields_filled=["aliases"] if aliases else [],
-            )
-            filled_by_purpose[ALIASES_PURPOSE] = ["aliases"] if aliases else []
     return {"source": S2_SOURCE, "status": "ok", "filled": filled_by_purpose}
 
 
@@ -738,7 +833,13 @@ def _hydrate_orcid(conn: sqlite3.Connection, row: sqlite3.Row, purposes: tuple[s
             return {"source": ORCID_SOURCE, "status": TERMINAL_NO_MATCH_STATUS, "filled": []}
 
         if PROFILE_PURPOSE in purposes:
-            filled = ["other_names"] if record.other_names else []
+            from alma.application.author_profile import claim_record_identifiers
+
+            # The Google Scholar id comes only from the person's own ORCID links
+            # (ledger 106 step 6e), written through the one ownership rule.
+            filled = (["other_names"] if record.value("other_names") else []) + [
+                column for column in claim_record_identifiers(conn, author_id, record) if column == "scholar_id"
+            ]
             _upsert_enrichment_status(
                 conn,
                 author_id=author_id,
@@ -747,29 +848,15 @@ def _hydrate_orcid(conn: sqlite3.Connection, row: sqlite3.Row, purposes: tuple[s
                 lookup_key=lookup_key,
                 fields_key=fields_key,
                 status="enriched" if filled else "unchanged",
-                fields_requested=["person.name", "person.other_names", "person.addresses"],
+                fields_requested=["person.name", "person.other_names", "person.researcher-urls"],
                 fields_filled=filled,
             )
             filled_by_purpose[PROFILE_PURPOSE] = filled
 
         if AFFILIATION_PURPOSE in purposes:
-            evidence_count = 0
-            _clear_affiliation_evidence(conn, author_id=author_id, source=ORCID_SOURCE)
-            for affiliation in record.affiliations:
-                if _insert_affiliation_evidence(
-                    conn,
-                    author_id=author_id,
-                    source=ORCID_SOURCE,
-                    institution_name=affiliation.institution_name,
-                    institution_ror=affiliation.institution_ror,
-                    role=affiliation.role,
-                    start_date=affiliation.start_date,
-                    end_date=affiliation.end_date,
-                    is_current=affiliation.is_current,
-                    evidence_url=affiliation.evidence_url or f"https://orcid.org/{orcid}",
-                    confidence=1.0 if affiliation.role == "employment" else 0.72,
-                ):
-                    evidence_count += 1
+            evidence_count = _write_institution_evidence(
+                conn, author_id=author_id, source=ORCID_SOURCE, institutions=record.value("institution_history") or ()
+            )
             filled = ["affiliation_evidence"] if evidence_count else []
             _upsert_enrichment_status(
                 conn,
@@ -786,34 +873,36 @@ def _hydrate_orcid(conn: sqlite3.Connection, row: sqlite3.Row, purposes: tuple[s
     return {"source": ORCID_SOURCE, "status": "ok", "filled": filled_by_purpose}
 
 
-def _fetch_crossref_affiliations(orcid: str) -> list[str] | None:
+def _fetch_crossref_affiliations(orcid: str) -> list[str]:
+    """Affiliation names on the author's recent Crossref works.
+
+    A failed request raises `SourceRequestError`; the dispatcher keeps the
+    author retryable with the shared clock (ledger 106 step 6a).
+    """
     from alma.core.http_sources import get_source_http_client
 
     normalized = normalize_orcid(orcid or "")
     if not normalized:
         return []
-    try:
-        resp = get_source_http_client(CROSSREF_SOURCE).get(
-            "/works",
-            params={
-                "filter": f"orcid:{normalized}",
-                "rows": 20,
-                "select": "DOI,title,author,issued",
-                "sort": "published",
-                "order": "desc",
-            },
-            timeout=25,
-        )
-    except Exception as exc:
-        logger.debug("Crossref author-affiliation fetch failed for %s: %s", normalized, exc)
-        return None
-    if resp.status_code != 200:
-        logger.debug("Crossref author-affiliation fetch returned HTTP %d", resp.status_code)
-        return None
-    try:
-        items = (((resp.json() or {}).get("message") or {}).get("items")) or []
-    except Exception:
-        return None
+    payload = request_json(
+        get_source_http_client(CROSSREF_SOURCE),
+        "/works",
+        source=CROSSREF_SOURCE,
+        what=f"Crossref works for ORCID {normalized}",
+        params={
+            "filter": f"orcid:{normalized}",
+            "rows": 20,
+            "select": "DOI,title,author,issued",
+            "sort": "published",
+            "order": "desc",
+        },
+        timeout=25,
+        miss_statuses=(),
+    )
+    message = payload.get("message") if isinstance(payload, dict) else None
+    items = message.get("items") if isinstance(message, dict) else None
+    if not isinstance(items, list):
+        raise SourceRequestError(f"Crossref works for ORCID {normalized}: no items list", source=CROSSREF_SOURCE)
     out: list[str] = []
     for item in items:
         for author in (item or {}).get("author") or []:
@@ -852,37 +941,17 @@ def _hydrate_crossref(conn: sqlite3.Connection, row: sqlite3.Row, purposes: tupl
 
     names = _fetch_crossref_affiliations(orcid)
     # One gated write window opened AFTER the Crossref fetch — everything below
-    # is local-only (no further network), including the fetch-failed branch.
+    # is local-only (no further network). A failed fetch raised above.
     with write_section(conn, label="author hydrate: crossref"):
-        if names is None:
-            _upsert_enrichment_status(
-                conn,
-                author_id=author_id,
-                source=CROSSREF_SOURCE,
-                purpose=AFFILIATION_PURPOSE,
-                lookup_key=lookup_key,
-                fields_key=fields_key,
-                status=RETRYABLE_STATUS,
-                reason="crossref_fetch_failed",
-                fields_requested=["works.author.affiliation"],
-                fields_filled=[],
-            )
-            return {"source": CROSSREF_SOURCE, "status": RETRYABLE_STATUS, "filled": {}}
-
-        evidence_count = 0
-        _clear_affiliation_evidence(conn, author_id=author_id, source=CROSSREF_SOURCE)
-        for name in names:
-            if _insert_affiliation_evidence(
-                conn,
-                author_id=author_id,
-                source=CROSSREF_SOURCE,
-                institution_name=name,
-                role="recent_authorship",
-                is_current=False,
-                evidence_url=f"https://orcid.org/{orcid}",
-                confidence=0.54,
-            ):
-                evidence_count += 1
+        evidence_count = _write_institution_evidence(
+            conn,
+            author_id=author_id,
+            source=CROSSREF_SOURCE,
+            institutions=(
+                AuthorInstitution(name=name, role="recent_authorship", evidence_url=f"https://orcid.org/{orcid}")
+                for name in names
+            ),
+        )
         filled = ["affiliation_evidence"] if evidence_count else []
         _upsert_enrichment_status(
             conn,
@@ -904,12 +973,12 @@ def hydrate_author_metadata(
     *,
     sources: tuple[str, ...] = (OPENALEX_SOURCE, ORCID_SOURCE, S2_SOURCE, CROSSREF_SOURCE),
     purposes: tuple[str, ...] = (PROFILE_PURPOSE, AFFILIATION_PURPOSE, ALIASES_PURPOSE),
-    s2_authors: dict[str, dict] | None = None,
+    s2_outcome: IdentifierFetchOutcome | None = None,
 ) -> dict[str, Any]:
     """Best-effort metadata hydration for one author.
 
-    ``s2_authors`` is a pre-fetched `authorId -> record` map from
-    `prefetch_s2_authors`. The batch sweep passes one map covering the whole
+    ``s2_outcome`` is the pre-fetched `/author/batch` outcome from
+    `prefetch_s2_authors`. The batch sweep passes one outcome covering the whole
     phase so S2 is hit once instead of once per author; a single-author caller
     omits it and gets a batch of one.
     """
@@ -918,8 +987,12 @@ def hydrate_author_metadata(
     row = _author_row(conn, author_key)
     if row is None:
         return {"author_id": author_key, "success": False, "message": "author_not_found"}
-    if s2_authors is None:
-        s2_authors = prefetch_s2_authors([row]) if S2_SOURCE in sources else {}
+    if s2_outcome is None:
+        s2_outcome = (
+            prefetch_s2_authors([row])
+            if S2_SOURCE in sources
+            else IdentifierFetchOutcome({}, frozenset(), frozenset(), 0)
+        )
 
     results: dict[str, Any] = {}
     evidence_touched = False
@@ -931,7 +1004,7 @@ def hydrate_author_metadata(
             if source == OPENALEX_SOURCE:
                 result = _hydrate_openalex(conn, row, allowed_purposes)
             elif source == S2_SOURCE:
-                result = _hydrate_s2(conn, row, allowed_purposes, s2_authors)
+                result = _hydrate_s2(conn, row, allowed_purposes, s2_outcome)
             elif source == ORCID_SOURCE:
                 result = _hydrate_orcid(conn, row, allowed_purposes)
             elif source == CROSSREF_SOURCE:
@@ -948,6 +1021,11 @@ def hydrate_author_metadata(
             # and the writer lock is never held across the NEXT source's fetch.
         except Exception as exc:
             logger.warning("Author hydration failed for %s via %s: %s", author_key, source, exc)
+            # A failed provider request is "not now": the shared reason and clock
+            # (a 429 comes back sooner). Anything else keeps the default cadence.
+            reason, retry_after = (
+                source_error_retry(exc) if isinstance(exc, SourceRequestError) else (str(exc), None)
+            )
             lookup_key = _lookup_key(source, row)
             # Gated write of the retryable error statuses — the failed _hydrate_*
             # has already returned, so no network is in flight under the gate.
@@ -961,9 +1039,10 @@ def hydrate_author_metadata(
                         lookup_key=lookup_key,
                         fields_key=_fields_key(source),
                         status=RETRYABLE_STATUS,
-                        reason=str(exc),
+                        reason=reason,
+                        retry_after=retry_after,
                     )
-            results[source] = {"source": source, "status": RETRYABLE_STATUS, "error": str(exc)}
+            results[source] = {"source": source, "status": RETRYABLE_STATUS, "error": reason}
 
     # Final display-affiliation recompute (local aggregation over the evidence
     # just written), gated. Skipped entirely when no evidence changed — there is
@@ -1293,15 +1372,27 @@ def run_author_metadata_rehydration(
             # Gather the whole phase's S2 ids and spend ONE request on them,
             # before the per-author loop. At S2's 1 req/s a 200-author phase
             # was 200 seconds of pure round-trip; batched it is one.
-            phase_s2_authors: dict[str, dict] = {}
+            phase_s2_outcome: IdentifierFetchOutcome | None = None
             if source == S2_SOURCE and rows:
-                phase_s2_authors = prefetch_s2_authors(rows)
+                phase_s2_outcome = prefetch_s2_authors(rows)
                 if add_job_log:
+                    found = len(phase_s2_outcome.rows_by_requested_id)
+                    retry = len(phase_s2_outcome.retryable_ids)
                     add_job_log(
                         jid,
-                        f"Prefetched {len(phase_s2_authors)} Semantic Scholar author record(s) in one batch",
+                        (
+                            f"Semantic Scholar: {found} author record(s) in one batch, "
+                            f"{len(phase_s2_outcome.not_found_ids)} not found, {retry} left to retry"
+                        ),
                         step=f"{phase_name}_phase_prefetch",
-                        data={"authors": len(rows), "records": len(phase_s2_authors)},
+                        level="WARNING" if retry else "INFO",
+                        data={
+                            "authors": len(rows),
+                            "records": found,
+                            "not_found": len(phase_s2_outcome.not_found_ids),
+                            "retryable": retry,
+                            "requests": phase_s2_outcome.request_count,
+                        },
                     )
             for row in rows:
                 if is_cancellation_requested and is_cancellation_requested(jid):
@@ -1315,7 +1406,7 @@ def run_author_metadata_rehydration(
                         raise RuntimeError("Operation cancelled")
                 author_id = str(row["id"])
                 result = hydrate_author_metadata(
-                    conn, author_id, sources=(source,), s2_authors=phase_s2_authors
+                    conn, author_id, sources=(source,), s2_outcome=phase_s2_outcome
                 )
                 processed += 1
                 summary[f"{source}.processed"] += 1

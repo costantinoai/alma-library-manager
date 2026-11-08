@@ -72,6 +72,7 @@ from datetime import timedelta
 
 from alma.ai.embedding_sources import EMBEDDING_SOURCE_SEMANTIC_SCHOLAR
 from alma.core.db_write import write_section
+from alma.core.fetch_outcome import SourceRequestError
 from alma.core.fetch_pipeline import (
     FetchError,
     FetchStage,
@@ -85,8 +86,12 @@ from alma.core.utils import canonical_lookup_doi
 from alma.core.utils import title_tokens as _title_tokens
 from alma.core.utils import utcnow_iso as _utcnow_iso
 from alma.discovery import semantic_scholar
-from alma.openalex.client import _normalize_openalex_work_id
-from alma.services.retry_policy import TRANSIENT_RETRY_AFTER
+from alma.openalex.client import _normalize_openalex_work_id, search_works_by_title
+from alma.services.retry_policy import (
+    RATE_LIMITED_RETRY_AFTER,
+    TRANSIENT_RETRY_AFTER,
+    source_error_retry,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -426,14 +431,13 @@ def _fetch_openalex_title_match(
 ) -> tuple[dict | None, float]:
     """FETCH (worker): OpenAlex ``/works?search`` → best raw work + score.
 
-    Requests the FULL works projection (``_search_work_candidates`` ⇒
+    Requests the FULL works projection (``search_works_by_title`` ⇒
     ``_WORKS_SELECT_FIELDS``), so the returned work already carries
     abstract/authorships/topics/references — the writer fills ALL of it in
-    one shot, with no Phase-1 re-fetch (B1). NO DB writes here.
+    one shot, with no Phase-1 re-fetch (B1). A failed request raises
+    `SourceRequestError` (never an empty answer). NO DB writes here.
     """
-    from alma.library.enrichment import _search_work_candidates
-
-    candidates = _search_work_candidates(
+    candidates = search_works_by_title(
         title[:TITLE_RESOLUTION_QUERY_MAX_CHARS],
         per_page=TITLE_RESOLUTION_MAX_RESULTS,
     )
@@ -450,8 +454,8 @@ def _fetch_openalex_title_match(
 
 def _fetch_s2_title_match(
     title: str, local_year: int | None
-) -> tuple[dict | None, float, bool]:
-    """FETCH (worker): S2 ``/paper/search/match`` → (candidate, score, rate_limited).
+) -> tuple[dict | None, float]:
+    """FETCH (worker): S2 ``/paper/search/match`` → (candidate, score).
 
     Uses the purpose-built title-match endpoint rather than relevance search:
     this is the one-call-per-paper corpus sweep, so it is the highest-volume S2
@@ -462,27 +466,30 @@ def _fetch_s2_title_match(
     `matchScore` is deliberately ignored — it is unbounded (131.8 on an exact
     title) and not comparable across queries, so acceptance stays with the
     local Jaccard 0.92 / |Δyear| ≤ 1 contract in `_pick_best_candidate`.
+    A failed request raises `SourceRequestError` (never an empty answer).
     """
-    try:
-        row = semantic_scholar.match_paper_by_title(title[:TITLE_RESOLUTION_QUERY_MAX_CHARS])
-        candidates = [c for c in (semantic_scholar.s2_to_candidate(row),) if c] if row else []
-    except semantic_scholar.SemanticScholarBatchError as exc:
-        if getattr(exc, "status_code", None) == 429:
-            return None, 0.0, True
-        return None, 0.0, False
-    except Exception as exc:  # transient/search error → treat as no-match this run
-        logger.debug("title-resolution S2 search failed: %s", exc)
-        return None, 0.0, False
+    row = semantic_scholar.match_paper_by_title(title[:TITLE_RESOLUTION_QUERY_MAX_CHARS])
+    candidates = [c for c in (semantic_scholar.s2_to_candidate(row),) if c] if row else []
     if not candidates:
-        return None, 0.0, False
-    best, score = _pick_best_candidate(
+        return None, 0.0
+    return _pick_best_candidate(
         candidates,
         title=title,
         local_year=local_year,
         title_key="title",
         year_key="year",
     )
-    return best, score, False
+
+
+def _retryable_result(base: dict, source: str, reason: str, retry_after: timedelta) -> dict:
+    """A stage result the writer stamps retryable: the source never answered.
+
+    Carrying ``retry_after`` is what marks it: the miss routers send it straight
+    to the writer, never on to the other source (whose clean miss would then be
+    stamped terminal although this source never looked).
+    """
+    return {**base, "source": source, "resolved": False, "reason": reason,
+            "retry_after": retry_after}
 
 
 # ----------------------------------------------------------------------
@@ -509,9 +516,10 @@ def _fetch_s2_stage(row: sqlite3.Row) -> dict:
         return {**base, "source": "none", "resolved": False, "reason": "empty_title"}
 
     local_year = _local_year(row)
-    best_s2, s2_score, rate_limited = _fetch_s2_title_match(title, local_year)
-    if rate_limited:
-        return {**base, "source": "s2", "resolved": False, "reason": "rate_limited"}
+    try:
+        best_s2, s2_score = _fetch_s2_title_match(title, local_year)
+    except SourceRequestError as exc:
+        return _retryable_result(base, "s2", *source_error_retry(exc))
     if best_s2 is not None:
         return {**base, "source": "s2", "resolved": True,
                 "candidate": best_s2, "score": round(s2_score, 4)}
@@ -521,10 +529,14 @@ def _fetch_s2_stage(row: sqlite3.Row) -> dict:
 def _advance_after_s2(row: sqlite3.Row, result: dict) -> sqlite3.Row | None:
     """Miss router for the S2 stage: hand the row to the OpenAlex fallback
     stage ONLY on a genuine S2 miss. A hit, an empty-title terminal, or a
-    rate-limited retryable goes straight to the writer. (``FetchError`` is
+    failed request (retryable) goes straight to the writer. (``FetchError`` is
     routed to the writer by the pipeline itself — a network error is not a
     content miss.)"""
-    if result.get("resolved") or result.get("reason") in {"empty_title", "rate_limited"}:
+    if (
+        result.get("resolved")
+        or result.get("reason") == "empty_title"
+        or result.get("retry_after") is not None
+    ):
         return None
     return row
 
@@ -563,13 +575,18 @@ def _fetch_openalex_stage(
         from alma.openalex.http import SEARCH_COST_CREDITS, get_client
 
         if get_client().budget_drained(reserve=SEARCH_COST_CREDITS + RESERVED_USER_CALLS):
-            return {**base, "source": "openalex", "resolved": False,
-                    "reason": "fallback_budget_exhausted"}
+            return _retryable_result(base, "openalex", "fallback_budget_exhausted",
+                                     RATE_LIMITED_RETRY_AFTER)
         if not fallback_gate.acquire():
-            return {**base, "source": "openalex", "resolved": False,
-                    "reason": "fallback_budget_exhausted"}
+            return _retryable_result(base, "openalex", "fallback_budget_exhausted",
+                                     RATE_LIMITED_RETRY_AFTER)
 
-    best_oa, oa_score = _fetch_openalex_title_match(title, local_year)
+    try:
+        best_oa, oa_score = _fetch_openalex_title_match(title, local_year)
+    except SourceRequestError as exc:
+        if exc.rate_limited and fallback_gate is not None:
+            fallback_gate.block()  # first 429: stop spending paid calls this run
+        return _retryable_result(base, "openalex", *source_error_retry(exc))
     if best_oa is not None:
         return {**base, "source": "openalex", "resolved": True,
                 "work": best_oa, "score": round(oa_score, 4)}
@@ -580,7 +597,11 @@ def _fetch_openalex_stage(
 def _advance_after_openalex(row: sqlite3.Row, result: dict) -> sqlite3.Row | None:
     """Miss router for the PRIMARY OpenAlex stage (OpenAlex-first order):
     hand the row to the free S2 stage ONLY on a genuine OpenAlex miss."""
-    if result.get("resolved") or result.get("reason") == "empty_title":
+    if (
+        result.get("resolved")
+        or result.get("reason") == "empty_title"
+        or result.get("retry_after") is not None
+    ):
         return None
     return row
 
@@ -910,12 +931,12 @@ def _write_title_results(
                 _clear_terminal_status_row(conn, paper_id=paper_id, model=model)
                 _stamp(paper_id, title, "enriched",
                        f"title_match:{r.get('source')}:{r.get('score')}", fields, None)
-            elif r.get("reason") in ("rate_limited", "fallback_budget_exhausted"):
-                # Retryable, never terminal: rate-limited means the source
-                # said "not now"; budget-exhausted means OpenAlex never saw
-                # the title this run. Both re-enter the pool after the TTL.
+            elif r.get("retry_after") is not None:
+                # Retryable, never terminal: the source failed or said "not
+                # now", or the paid budget ran out before OpenAlex saw the
+                # title. Re-enters the pool after the stage's clock.
                 _stamp(paper_id, title, _RETRYABLE_STATUS, str(r.get("reason")), [],
-                       timedelta(minutes=10))
+                       r["retry_after"])
                 counters["errors"] += 1
             else:
                 # Genuine no-match: sticky terminal so we never re-fetch this

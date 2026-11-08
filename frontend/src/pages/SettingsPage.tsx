@@ -125,7 +125,6 @@ export function SettingsPage() {
     openalex_api_key: '',
     semantic_scholar_api_key: '',
     id_resolution_semantic_scholar_enabled: true,
-    id_resolution_orcid_enabled: true,
     id_resolution_scholar_scrape_auto_enabled: false,
     id_resolution_scholar_scrape_manual_enabled: false,
   })

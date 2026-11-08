@@ -13,7 +13,6 @@ import { SubPanel } from '@/components/ui/sub-panel'
 
 const identifierSchema = z.object({
   id_resolution_semantic_scholar_enabled: z.boolean(),
-  id_resolution_orcid_enabled: z.boolean(),
   id_resolution_scholar_scrape_auto_enabled: z.boolean(),
   id_resolution_scholar_scrape_manual_enabled: z.boolean(),
 })
@@ -41,14 +40,9 @@ interface Toggle {
 const TOGGLES: Toggle[] = [
   {
     name: 'id_resolution_semantic_scholar_enabled',
-    title: 'Semantic Scholar bridge',
-    description: 'Use Semantic Scholar API to bridge OpenAlex/ORCID to Scholar IDs.',
-    tone: 'default',
-  },
-  {
-    name: 'id_resolution_orcid_enabled',
-    title: 'ORCID link lookup',
-    description: 'Parse ORCID public researcher links for Scholar profile URLs.',
+    title: 'Semantic Scholar author id',
+    description:
+      "When an author's OpenAlex id is known, read their Semantic Scholar author id from their own papers (one Semantic Scholar request).",
     tone: 'default',
   },
   {
@@ -78,7 +72,6 @@ export function IdentifierResolutionCard({
     resolver: zodResolver(identifierSchema),
     defaultValues: {
       id_resolution_semantic_scholar_enabled: !!formData.id_resolution_semantic_scholar_enabled,
-      id_resolution_orcid_enabled: !!formData.id_resolution_orcid_enabled,
       id_resolution_scholar_scrape_auto_enabled:
         !!formData.id_resolution_scholar_scrape_auto_enabled,
       id_resolution_scholar_scrape_manual_enabled:
@@ -89,7 +82,6 @@ export function IdentifierResolutionCard({
   useEffect(() => {
     form.reset({
       id_resolution_semantic_scholar_enabled: !!formData.id_resolution_semantic_scholar_enabled,
-      id_resolution_orcid_enabled: !!formData.id_resolution_orcid_enabled,
       id_resolution_scholar_scrape_auto_enabled:
         !!formData.id_resolution_scholar_scrape_auto_enabled,
       id_resolution_scholar_scrape_manual_enabled:
@@ -98,7 +90,6 @@ export function IdentifierResolutionCard({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     formData.id_resolution_semantic_scholar_enabled,
-    formData.id_resolution_orcid_enabled,
     formData.id_resolution_scholar_scrape_auto_enabled,
     formData.id_resolution_scholar_scrape_manual_enabled,
   ])
@@ -109,7 +100,6 @@ export function IdentifierResolutionCard({
         ...prev,
         id_resolution_semantic_scholar_enabled:
           !!values.id_resolution_semantic_scholar_enabled,
-        id_resolution_orcid_enabled: !!values.id_resolution_orcid_enabled,
         id_resolution_scholar_scrape_auto_enabled:
           !!values.id_resolution_scholar_scrape_auto_enabled,
         id_resolution_scholar_scrape_manual_enabled:

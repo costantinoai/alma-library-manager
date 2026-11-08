@@ -447,7 +447,7 @@ def build_discovery_frontier(
                 lambda: semantic_scholar.recommend_for_paper(
                     seed_id,
                     limit=max(20, int(per_query_limit)),
-                    pool=semantic_scholar.RECOMMENDATION_POOL_ALL,
+                    pool=semantic_scholar.RECOMMENDATION_POOL_CS_ALL_YEARS,
                 )
             )
             if answered:
@@ -731,7 +731,7 @@ def fill_frontier_vectors(
     )
     now = utcnow().isoformat()
     vector_updates: list[tuple[bytes, str, str, str, str]] = []
-    for requested_id, paper in outcome.papers_by_requested_id.items():
+    for requested_id, paper in outcome.rows_by_requested_id.items():
         vector = semantic_scholar.extract_specter2_vector(paper)
         if not vector:
             continue

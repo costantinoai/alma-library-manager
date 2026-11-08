@@ -335,6 +335,8 @@ def schedule_followed_author_historical_backfill(
     author_id: str,
     *,
     trigger: str = "follow",
+    parent_job_id: str | None = None,
+    identity_checked: bool = False,
 ) -> dict | None:
     """Queue a full-history author refresh for a followed author.
 
@@ -378,6 +380,7 @@ def schedule_followed_author_historical_backfill(
         updated_at=started_at,
         operation_key=operation_key,
         trigger_source=trigger,
+        parent_job_id=parent_job_id,
         message=f"Queued historical backfill for followed author {author_key}",
         current_author=author_key,
     )
@@ -398,6 +401,7 @@ def schedule_followed_author_historical_backfill(
                 author_key,
                 mode="deep",
                 job_id=job_id,
+                identity_checked=identity_checked,
             )
             add_job_log(
                 job_id,

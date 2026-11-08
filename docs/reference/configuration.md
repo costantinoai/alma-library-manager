@@ -184,7 +184,6 @@ Auto-created on first run. The committed example is
   "from_year": null,
   "slack_channel": null,
   "id_resolution_semantic_scholar_enabled": true,
-  "id_resolution_orcid_enabled": true,
   "id_resolution_scholar_scrape_auto_enabled": false,
   "id_resolution_scholar_scrape_manual_enabled": false
 }

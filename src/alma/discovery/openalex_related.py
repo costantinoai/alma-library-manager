@@ -15,9 +15,7 @@ from alma.openalex.client import (
     _WORKS_SELECT_FIELDS,
     _normalize_work,
     batch_fetch_works_by_openalex_ids,
-)
-from alma.openalex.client import (
-    batch_fetch_recent_works_for_authors as _client_batch_author_works,
+    complete_capped_authorships,
 )
 from alma.openalex.http import get_client
 
@@ -143,7 +141,7 @@ def _work_to_result(work: dict, score: float) -> dict | None:
     if not title:
         return None
 
-    return {
+    result = {
         "openalex_id": (str(normalized.get("openalex_id") or "").rstrip("/").split("/")[-1] if normalized.get("openalex_id") else ""),
         "title": title,
         "authors": str(normalized.get("authors") or "").strip(),
@@ -164,11 +162,15 @@ def _work_to_result(work: dict, score: float) -> dict | None:
         "fwci": normalized.get("fwci"),
         "cited_by_percentile": normalized.get("cited_by_percentile") or {},
         "open_access": normalized.get("open_access") or {},
-        "is_retracted": bool(normalized.get("is_retracted")),
         "language": normalized.get("language"),
         "type": normalized.get("type"),
         "counts_by_year": normalized.get("counts_by_year") or [],
     }
+    # Only a stated retraction flag is a feature: the ranker's `available`
+    # test is key presence (`features.py`), so "unknown" leaves the key out.
+    if normalized.get("is_retracted") is not None:
+        result["is_retracted"] = bool(normalized["is_retracted"])
+    return result
 
 
 def fetch_related_works(
@@ -356,7 +358,7 @@ def search_works(
             logger.debug("OpenAlex query search returned HTTP %d", resp.status_code)
             return []
 
-        works = (resp.json() or {}).get("results") or []
+        works = complete_capped_authorships((resp.json() or {}).get("results") or [])
         results: list[dict] = []
         total = max(len(works), 1)
         for i, w in enumerate(works):
@@ -538,7 +540,7 @@ def fetch_recent_works_for_source(
             )
             return []
 
-        works = (resp.json() or {}).get("results") or []
+        works = complete_capped_authorships((resp.json() or {}).get("results") or [])
         results: list[dict] = []
         for i, w in enumerate(works):
             mapped = _work_to_result(w, rank_score(i, len(works)))
@@ -608,57 +610,3 @@ def search_sources(query: str, limit: int = 10) -> list[dict]:
             }
         )
     return out
-
-
-def batch_fetch_recent_works_for_authors(
-    author_ids: list[str],
-    from_year: int | None = None,
-    per_author_limit: int = 10,
-) -> dict[str, list[dict]]:
-    """Fetch recent works for multiple authors in a single batched operation.
-
-    Wraps :func:`alma.openalex.client.batch_fetch_recent_works_for_authors`
-    and normalizes each returned work into the standard result format used
-    by the discovery engine.
-
-    Args:
-        author_ids: List of OpenAlex author IDs (bare or URL form).
-        from_year: Only include works published from this year onwards.
-        per_author_limit: Maximum works to keep per author.
-
-    Returns:
-        Dict mapping author ID -> list of result dicts with keys:
-        title, authors, url, doi, score, year, journal, cited_by_count.
-        Authors with no works are omitted.
-    """
-    if not author_ids:
-        return {}
-
-    # Discovery reads several sources per lens and must not lose the whole deck
-    # because one of them refused. This is the ONE place that decides to degrade:
-    # the client raises (task 85), we log loudly and this strategy contributes
-    # nothing. Callers that need the failure to be visible to the user — Feed's
-    # monitors — call the client directly instead.
-    try:
-        raw_map = _client_batch_author_works(
-            author_ids,
-            from_year=from_year,
-            per_author_limit=per_author_limit,
-        )
-    except Exception as exc:
-        logger.warning("Batch author works fetch failed, this strategy yields nothing: %s", exc)
-        return {}
-
-    result: dict[str, list[dict]] = {}
-    for aid, works in raw_map.items():
-        mapped: list[dict] = []
-        for i, w in enumerate(works):
-            item = _work_to_result(w, rank_score(i, len(works)))
-            if item:
-                mapped.append(item)
-        # Sort by score descending (position-based)
-        mapped.sort(key=lambda x: x["score"], reverse=True)
-        if mapped:
-            result[aid] = mapped
-
-    return result

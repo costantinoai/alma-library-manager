@@ -382,25 +382,11 @@ def save_updated_cache(
     )
     logger.debug(f"Updating cache for author {author_id}.")
     try:
-        update_cache = getattr(args, "update_cache", False)
-        if update_cache:
-            # For update_cache=True, remove papers associated with this author
-            try:
-                conn.execute(
-                    """DELETE FROM papers WHERE id IN (
-                           SELECT paper_id FROM publication_authors
-                           WHERE openalex_id = ?
-                       )""",
-                    (author_id,),
-                )
-                conn.execute(
-                    "DELETE FROM publication_authors WHERE openalex_id = ?",
-                    (author_id,),
-                )
-            except Exception:
-                pass
-
-
+        # `update_cache` only widens WHICH publications are re-fetched (see
+        # `fetch_publications_by_id`). Writing is always add-or-fill: a refresh
+        # never deletes papers or their author links (D3). The old block here
+        # deleted every paper linked to the author, Library papers included,
+        # and swallowed any error.
         from alma.core.utils import resolve_existing_paper_id
 
         fetched_iso = utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')

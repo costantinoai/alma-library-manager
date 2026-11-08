@@ -2,12 +2,22 @@ import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Loader2, Search } from 'lucide-react'
 
-import { api, getApiErrorMessage, type Author } from '@/api/client'
+import {
+  api,
+  getApiErrorMessage,
+  setAuthorIdentifiers,
+  waitForAuthorLookup,
+  type Author,
+  type JobEnvelope,
+} from '@/api/client'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { useAcceptUnidentified } from '@/components/authors/useAcceptUnidentified'
-import { useToast, errorToast } from '@/hooks/useToast'
+import { useToast } from '@/hooks/useToast'
+import { describeIdentityOutcome, type IdentityOutcomeMessage } from '@/lib/activity'
 import { authorActionFailed } from '@/lib/authorActions'
+import { formatDayTime } from '@/lib/format'
+import { parseAlmaTimestamp } from '@/lib/utils'
 import { invalidateAfterAuthorChange } from '@/lib/queryHelpers'
 import { Alert } from '@/components/ui/alert'
 
@@ -29,15 +39,13 @@ interface ScholarCandidate {
 
 interface CandidatesResponse {
   openalex: OpenAlexCandidate[]
-  scholar: ScholarCandidate[]
   resolved?: { orcid?: string | null } | null
-  // Backend bounds the online lookup with a hard deadline; true ⇒ it gave up
-  // before finishing (upstream rate-limited) so the UI shows a Retry instead of
-  // a permanent spinner.
-  timed_out?: boolean
-  // OpenAlex daily API quota is drained — its calls fail fast, so the OpenAlex
-  // column is empty for that reason (Scholar/S2 still runs). Shown as a note.
-  openalex_cap_reached?: boolean
+  /** When the stored candidates were looked up; null: never (offer "Look up"). */
+  looked_up_at?: string | null
+  /** A lookup still running for this author (the tab polls until it ends). */
+  lookup_job_id?: string | null
+  /** Sources the last lookup could not ask (an empty column then means "not asked"). */
+  source_errors?: string[]
   scholar_manual_search_enabled?: boolean
   scholar_auto_scrape_enabled?: boolean
 }
@@ -60,21 +68,54 @@ export function AuthorIdentifierResolution({ author, onAccepted }: AuthorIdentif
   const [openalexId, setOpenalexId] = useState(author.openalex_id ?? '')
   const [scholarId, setScholarId] = useState(author.scholar_id ?? '')
   const [orcid, setOrcid] = useState(author.orcid ?? '')
+  // A background lookup can store new ids while this tab is open (the panel refetches the
+  // author): a field the person has not edited follows the stored value; an edit is kept.
+  const stored = { openalex: author.openalex_id ?? '', scholar: author.scholar_id ?? '', orcid: author.orcid ?? '' }
+  const [seenStored, setSeenStored] = useState(stored)
+  if (seenStored.openalex !== stored.openalex || seenStored.scholar !== stored.scholar || seenStored.orcid !== stored.orcid) {
+    setSeenStored(stored)
+    if (openalexId === seenStored.openalex) setOpenalexId(stored.openalex)
+    if (scholarId === seenStored.scholar) setScholarId(stored.scholar)
+    if (orcid === seenStored.orcid) setOrcid(stored.orcid)
+  }
   const [manualScholarCandidates, setManualScholarCandidates] = useState<ScholarCandidate[]>([])
 
+  const [outcome, setOutcome] = useState<IdentityOutcomeMessage | null>(null)
+
+  // A pure read of what the last identity lookup stored; polls while one runs.
   const candidateQuery = useQuery({
     queryKey: ['author-id-candidates', author.id],
     queryFn: () =>
       api.get<CandidatesResponse>(
         `/authors/${encodeURIComponent(author.id)}/id-candidates`,
       ),
+    refetchInterval: (query) => (query.state.data?.lookup_job_id ? 2000 : false),
   })
 
+  // "Look up" / "Look again": THE identity job, then read what it stored.
+  const lookupMutation = useMutation({
+    mutationFn: async () => {
+      const envelope = await api.post<JobEnvelope>(
+        `/authors/${encodeURIComponent(author.id)}/identity-profile-refresh`,
+      )
+      return waitForAuthorLookup(envelope)
+    },
+    onSuccess: (result) => {
+      void invalidateAfterAuthorChange(queryClient, author.id)
+      void candidateQuery.refetch()
+      if (result) setOutcome(describeIdentityOutcome(author.name, result.identity))
+    },
+    onError: (err) => authorActionFailed(queryClient, 'Could not look up this author', err),
+  })
+
+  // The Scholar scrape runs as a background job (opt-in setting); wait for its result.
   const manualScholarSearchMutation = useMutation({
-    mutationFn: () =>
-      api.post<{ candidates: ScholarCandidate[] }>(
+    mutationFn: async () => {
+      const envelope = await api.post<JobEnvelope>(
         `/authors/${encodeURIComponent(author.id)}/search-scholar`,
-      ),
+      )
+      return (await waitForAuthorLookup<{ candidates: ScholarCandidate[] }>(envelope)) ?? { candidates: [] }
+    },
     onSuccess: (data) => {
       setManualScholarCandidates(data.candidates ?? [])
       if ((data.candidates ?? []).length === 0) {
@@ -84,19 +125,24 @@ export function AuthorIdentifierResolution({ author, onAccepted }: AuthorIdentif
         })
       }
     },
-    onError: () =>
-      errorToast(
-        'Manual Scholar search failed',
-        'Google Scholar scraping failed or is disabled in settings.',
-      ),
+    onError: (err) => authorActionFailed(queryClient, 'Manual Scholar search failed', err),
   })
 
+  // The one identifier save; the identity job checks what was typed and the tab
+  // waits for its verdict (a mistyped id is flagged, not refused in the request).
   const confirmMutation = useMutation({
-    mutationFn: (payload: { openalex_id?: string; scholar_id?: string; orcid?: string }) =>
-      api.post(`/authors/${encodeURIComponent(author.id)}/confirm-identifiers`, payload),
-    onSuccess: () => {
+    mutationFn: async (payload: { openalex_id?: string; scholar_id?: string; orcid?: string }) => {
+      const saved = await setAuthorIdentifiers(author.id, payload)
+      return waitForAuthorLookup(saved.lookup)
+    },
+    onSuccess: (result) => {
       void invalidateAfterAuthorChange(queryClient, author.id)
-      toast({ title: 'Identifiers updated', description: 'Author identifiers saved.' })
+      void candidateQuery.refetch()
+      setOutcome(
+        result
+          ? describeIdentityOutcome(author.name, result.identity)
+          : { title: 'Identifiers saved', description: 'Author identifiers saved.', tone: 'success' },
+      )
     },
     onError: (err) => authorActionFailed(queryClient, 'Could not save identifiers', err),
   })
@@ -121,35 +167,42 @@ export function AuthorIdentifierResolution({ author, onAccepted }: AuthorIdentif
           </Button>
         </Alert>
       ) : null}
-      {candidateQuery.data?.timed_out ? (
-        <Alert variant="warning" layout="row" className="justify-between gap-3 px-2 py-1.5">
-          <p className="text-xs text-warning-700">
-            Online candidate search timed out (a source is likely rate-limiting).
-            No candidates this time — retry in a moment.
-          </p>
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => candidateQuery.refetch()}
-            disabled={candidateQuery.isFetching}
-          >
-            {candidateQuery.isFetching ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : null}
-            Retry
-          </Button>
+      {outcome ? (
+        <Alert variant={outcome.tone} className="px-3 py-2">
+          <p className="text-xs font-medium">{outcome.title}</p>
+          <p className="text-xs">{outcome.description}</p>
         </Alert>
       ) : null}
+      <div className="flex items-center justify-between gap-3">
+        <p className="text-xs text-slate-500">
+          {candidateQuery.data?.lookup_job_id || lookupMutation.isPending
+            ? 'Looking this author up…'
+            : candidateQuery.data?.looked_up_at
+              ? `Candidates from the lookup of ${formatDayTime(parseAlmaTimestamp(candidateQuery.data.looked_up_at))}.`
+              : 'Not looked up yet.'}
+          {(candidateQuery.data?.source_errors ?? []).length > 0
+            ? ` Could not ask: ${(candidateQuery.data?.source_errors ?? []).join('; ')}.`
+            : ''}
+        </p>
+        <Button
+          size="sm"
+          variant="outline"
+          className="shrink-0"
+          onClick={() => lookupMutation.mutate()}
+          disabled={lookupMutation.isPending || !!candidateQuery.data?.lookup_job_id}
+        >
+          {lookupMutation.isPending || candidateQuery.data?.lookup_job_id ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          ) : (
+            <Search className="h-3.5 w-3.5" />
+          )}
+          {candidateQuery.data?.looked_up_at ? 'Look again' : 'Look up'}
+        </Button>
+      </div>
       <section>
         <p className="mb-2 text-xs font-medium uppercase tracking-wide text-slate-500">
           OpenAlex candidates
         </p>
-        {candidateQuery.data?.openalex_cap_reached ? (
-          <p className="mb-2 text-caption text-warning-700">
-            OpenAlex daily API limit reached — online OpenAlex matches are
-            unavailable until the quota resets (around 00:00 UTC).
-          </p>
-        ) : null}
         {candidateQuery.isLoading ? (
           <p className="text-xs text-slate-400">Loading candidates...</p>
         ) : (
@@ -170,7 +223,7 @@ export function AuthorIdentifierResolution({ author, onAccepted }: AuthorIdentif
                 </Button>
               </div>
             ))}
-            {candidateQuery.data && candidateQuery.data.openalex.length === 0 ? (
+            {candidateQuery.data?.looked_up_at && candidateQuery.data.openalex.length === 0 ? (
               <p className="text-xs text-slate-400">
                 No OpenAlex candidates. Paste an identifier, merge a duplicate, or choose
                 Can&apos;t identify.
@@ -183,7 +236,7 @@ export function AuthorIdentifierResolution({ author, onAccepted }: AuthorIdentif
       <section>
         <div className="mb-2 flex items-center justify-between">
           <p className="text-xs font-medium uppercase tracking-wide text-slate-500">
-            Scholar candidates (API)
+            Google Scholar
           </p>
           {candidateQuery.data?.scholar_manual_search_enabled ? (
             <Button
@@ -202,23 +255,6 @@ export function AuthorIdentifierResolution({ author, onAccepted }: AuthorIdentif
           ) : null}
         </div>
         <div className="space-y-2">
-          {(candidateQuery.data?.scholar ?? []).slice(0, 3).map((c) => (
-            <div
-              key={c.scholar_id}
-              className="flex items-center justify-between gap-3 rounded-control border border-divider px-2 py-1.5"
-            >
-              <div className="min-w-0">
-                <p className="truncate text-xs font-medium text-slate-700">{c.display_name}</p>
-                <p className="truncate text-caption text-slate-500">
-                  {c.scholar_id} · score {c.score}
-                  {c.source ? ` · ${c.source}` : ''}
-                </p>
-              </div>
-              <Button size="sm" variant="outline" onClick={() => setScholarId(c.scholar_id)}>
-                Use
-              </Button>
-            </div>
-          ))}
           {manualScholarCandidates.length > 0 ? (
             <>
               <p className="pt-1 text-xs font-medium text-warning-700">Manual scrape results</p>
@@ -242,9 +278,10 @@ export function AuthorIdentifierResolution({ author, onAccepted }: AuthorIdentif
               ))}
             </>
           ) : null}
-          {(candidateQuery.data?.scholar ?? []).length === 0 &&
-          manualScholarCandidates.length === 0 ? (
-            <p className="text-xs text-slate-400">No Scholar candidates.</p>
+          {manualScholarCandidates.length === 0 ? (
+            <p className="text-xs text-slate-400">
+              A Google Scholar id comes from the author&apos;s ORCID profile links, or paste one below.
+            </p>
           ) : null}
         </div>
         {candidateQuery.data?.scholar_manual_search_enabled ? (

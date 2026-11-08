@@ -47,7 +47,9 @@ from typing import Any
 
 from alma.ai.embedding_sources import EMBEDDING_SOURCE_SEMANTIC_SCHOLAR
 from alma.core.author_identity import canonical_author_oid
+from alma.core.author_record import AuthorRecord
 from alma.core.db_write import commit_unless_gated, write_section
+from alma.core.fetch_outcome import SourceRequestError
 from alma.core.operations.batch_outcome import batch_outcome
 from alma.core.paper_groups import is_standalone_paper
 from alma.core.sql_helpers import standalone_paper_sql
@@ -597,7 +599,7 @@ def refresh_author_works_and_vectors(
     *,
     ctx: Any | None = None,
     full_refetch: bool = False,
-    profile_cache: dict | None = None,
+    profile_cache: dict[str, AuthorRecord] | None = None,
 ) -> dict:
     """Fetch all works + SPECTER2 vectors for one author.
 
@@ -611,12 +613,10 @@ def refresh_author_works_and_vectors(
     author's counts and the shortcut would cache stale coverage.
 
     `profile_cache` is an optional mapping from normalized OpenAlex
-    author ID → curated profile dict (same shape as
-    `openalex_client.fetch_author_profile`). When the lookup hits, we
-    skip Phase 1's per-author profile HTTP call. Bulk callers like
-    `backfill_all_resolved_authors` use this to collapse N profile
-    fetches into a couple of pipe-filter batches via
-    `openalex_client.batch_get_author_profiles`.
+    author ID → `AuthorRecord`. When the lookup hits, we skip Phase 1's
+    per-author profile call. Bulk callers like `backfill_all_resolved_authors`
+    collapse N profile fetches into a few list calls through the one
+    author lookup (`openalex_client.fetch_authors_outcome`).
     """
 
     from alma.api.deps import open_db_connection
@@ -634,7 +634,7 @@ def refresh_author_works_and_vectors(
         "skipped": False,
         # Pass the OpenAlex profile we already fetched in Phase 1 back to
         # the caller. Lets `_refresh_author_cache_impl` skip a second
-        # `fetch_author_profile` round-trip per author on bulk deep refresh.
+        # profile round-trip per author on bulk deep refresh.
         "profile": None,
     }
 
@@ -664,14 +664,15 @@ def refresh_author_works_and_vectors(
         else:
             _log("profile", "Fetching author profile")
             try:
-                profile = openalex_client.fetch_author_profile(oid_norm)
-            except Exception as exc:
+                profile = openalex_client.fetch_author_record(oid_norm)
+            except SourceRequestError as exc:
+                # No declared count: the works are paginated in full below.
                 logger.warning("author profile fetch failed for %s: %s", oid_norm, exc)
                 profile = None
         # Stash before the early-return shortcut so callers always get
         # the profile we paid for, even when we skip pagination.
         summary["profile"] = profile
-        declared = int((profile or {}).get("works_count") or 0)
+        declared = int((profile.value("works_count") if profile is not None else 0) or 0)
 
         existing_rows = conn.execute(
             """
@@ -773,7 +774,7 @@ def refresh_author_works_and_vectors(
                         conn,
                         paper_id=paper_id,
                         openalex_id=oid_norm,
-                        display_name=str((profile or {}).get("display_name") or "").strip(),
+                        display_name=str((profile.value("name") if profile is not None else "") or "").strip(),
                         work=work,
                     )
 
@@ -1265,15 +1266,17 @@ def backfill_all_resolved_authors(
     total = len(candidates)
 
     # Pre-flight: pipe-filter every candidate's profile into ONE cache so each
-    # per-author run below skips its own `fetch_author_profile` roundtrip
+    # per-author run below skips its own profile roundtrip
     # (ceil(N/50) batched calls instead of N per-author calls). Failure is non-fatal: on a cache miss
     # `refresh_author_works_and_vectors` falls back to the per-author fetch.
-    profile_cache: dict = {}
+    profile_cache: dict[str, AuthorRecord] = {}
     if candidates:
         try:
-            profile_cache = openalex_client.batch_get_author_profiles(
-                candidates, batch_size=50, max_workers=4
-            )
+            prefetched = openalex_client.fetch_authors_outcome(candidates, batch_size=50, max_workers=4)
+            profile_cache = {
+                openalex_client._normalize_openalex_author_id(k): rec
+                for k, rec in prefetched.rows_by_requested_id.items()
+            }
         except Exception as exc:
             logger.warning(
                 "author-works profile pre-fetch failed (falling back per-author): %s",

@@ -102,8 +102,15 @@ _NOT_BOOKKEEPING = " AND ".join(
 
 
 def _operations_fingerprint_extra(conn: sqlite3.Connection) -> str:
-    """Inputs of the operations plan that no SQL aggregate can see."""
-    return profile_fingerprint(conn)
+    """Inputs of the operations plan that no SQL aggregate can see.
+
+    The compute profile (light/full, task 113) and the maintenance registry's
+    contract (ledger 104): a profile change, or a reclassified, relabelled or
+    re-ordered task, rebuilds the stored plan on the next read.
+    """
+    from alma.services import maintenance
+
+    return f"{profile_fingerprint(conn)}|{maintenance.registry_contract_digest()}"
 
 
 mv.register(
