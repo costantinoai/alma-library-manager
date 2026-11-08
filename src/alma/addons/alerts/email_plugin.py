@@ -6,9 +6,10 @@ import asyncio
 import sqlite3
 from typing import Annotated
 
-from pydantic import BaseModel, Field
+from pydantic import Field
 
-from alma.plugins.configs import StrictPluginConfig
+from alma.core.secrets import SECRET_SMTP_PASSWORD
+from alma.plugins.configs import StrictPluginConfig, settings_backed_config
 from alma.plugins.manifest import SEND, PluginManifest
 
 
@@ -54,42 +55,27 @@ class EmailConfig(StrictPluginConfig):
     )
 
 
-def read_config(_db: sqlite3.Connection | None) -> EmailConfig:
-    from alma.config import get_setting
-    from alma.core.secrets import SECRET_SMTP_PASSWORD, get_secret, mask_secret
+#: The flat settings keys Email has always stored its fields under. They stay,
+#: so existing profiles need no migration; the shared reader maps them.
+_SETTING_KEYS = {
+    "host": "smtp_host",
+    "port": "smtp_port",
+    "username": "smtp_username",
+    "from_address": "smtp_from",
+    "recipients": "smtp_to",
+    "use_tls": "smtp_use_tls",
+}
 
-    return EmailConfig(
-        host=str(get_setting("smtp_host") or ""),
-        port=int(get_setting("smtp_port", 587) or 587),
-        username=str(get_setting("smtp_username") or ""),
-        password=mask_secret(get_secret(SECRET_SMTP_PASSWORD), suffix=4) or "",
-        from_address=str(get_setting("smtp_from") or ""),
-        recipients=str(get_setting("smtp_to") or ""),
-        use_tls=bool(get_setting("smtp_use_tls", True)),
-    )
-
-
-def write_config(_db: sqlite3.Connection | None, config: BaseModel) -> None:
-    from alma.config import update_settings
-    from alma.core.secrets import SECRET_SMTP_PASSWORD, delete_secret, set_secret
-
-    parsed = EmailConfig.model_validate(config)
-    password = parsed.password.strip()
-    if not password.startswith("****"):
-        if password:
-            set_secret(SECRET_SMTP_PASSWORD, password)
-        else:
-            delete_secret(SECRET_SMTP_PASSWORD)
-    update_settings(
-        {
-            "smtp_host": parsed.host.strip() or None,
-            "smtp_port": parsed.port,
-            "smtp_username": parsed.username.strip() or None,
-            "smtp_from": parsed.from_address.strip() or None,
-            "smtp_to": parsed.recipients.strip() or None,
-            "smtp_use_tls": parsed.use_tls,
-        }
-    )
+# The ONE reader (and writer) of Email's settings. Settings → Plugins → Email
+# shows `read_config`, and `mailer.get_email_notifier` builds the sender from
+# it, so what Settings shows is what sends. The password lives in the secret
+# store and reads back masked.
+read_config, write_config = settings_backed_config(
+    "email",
+    EmailConfig,
+    secrets={"password": SECRET_SMTP_PASSWORD},
+    keys=_SETTING_KEYS,
+)
 
 
 def status(_db: sqlite3.Connection | None) -> dict:

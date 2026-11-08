@@ -69,22 +69,12 @@ provider**, including the dependency environment path.
 
 ### Email / SMTP
 
-The email digest channel (sibling of Slack). Normally configured from
-**Settings → Plugins → Email**; these env vars override the stored
-settings for headless setups.
-
-| Variable | Default | Purpose |
-|---|---|---|
-| `SMTP_HOST` | *(unset)* | SMTP server host. Email delivery is off until this, the From address, and at least one recipient are set. |
-| `SMTP_PORT` | `587` | SMTP port. `587` = STARTTLS, `465` = implicit TLS (chosen automatically from the port). |
-| `SMTP_USERNAME` | *(unset)* | SMTP auth username. Leave unset for an unauthenticated relay. |
-| `SMTP_PASSWORD` | *(unset)* | SMTP auth password. Overrides the `smtp.password` secret store entry. |
-| `SMTP_FROM` | *(falls back to `SMTP_USERNAME`)* | From address on digest emails. |
-| `SMTP_TO` | *(unset)* | Recipient list, separated by commas, semicolons, or newlines. |
-
-`SMTP_USE_TLS` has no env var — the STARTTLS toggle lives only in
-`settings.json` (`smtp_use_tls`, default `true`) and is ignored on
-port 465.
+The email digest channel (sibling of Slack) has no environment variables. It
+is configured in **Settings → Plugins → Email**, which writes `smtp_host`,
+`smtp_port`, `smtp_username`, `smtp_from`, `smtp_to` and `smtp_use_tls` to
+`settings.json` and the password to the secret store (`smtp.password`). The
+sender reads exactly those values. The `SMTP_*` overrides were removed on
+2026-11-08: they made Settings show one server while mail went to another.
 
 ### Scheduler
 
@@ -171,7 +161,7 @@ Settings cards (so they never land in `settings.json`):
 | Key | Set from | Holds |
 |---|---|---|
 | `slack.bot_token` | Settings → Plugins → Slack | Slack bot OAuth token. |
-| `smtp.password` | Settings → Plugins → Email | SMTP auth password (overridable by `SMTP_PASSWORD`). |
+| `smtp.password` | Settings → Plugins → Email | SMTP auth password. |
 | `semantic_scholar.api_key` | Settings → External APIs | Semantic Scholar API key. |
 | `openalex.api_key` | Settings → External APIs | OpenAlex API key. |
 | `zotero.api_key` | Settings → External APIs | Zotero API key. |

@@ -34,10 +34,11 @@ Everything except the password is written to `data/settings.json` (`smtp_host`,
 masked value in place to keep the stored password; clearing the field deletes
 it.
 
-Each field also accepts an environment-variable override for a headless setup:
-`SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_FROM`, `SMTP_TO`,
-`SMTP_PASSWORD`. See the
-[Configuration reference](../reference/configuration.md#email-smtp).
+What this page shows is what sends: Settings and the sender read the same
+settings and secret, through one reader. There are no `SMTP_*` environment
+overrides (removed 2026-11-08: with one set, Settings showed one server while
+the digests went to another). A headless setup writes the same keys into
+`data/settings.json` and the password into the secret store.
 
 !!! tip "App passwords"
     Most providers refuse your account password over SMTP. Generate an

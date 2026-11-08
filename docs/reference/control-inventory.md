@@ -282,12 +282,12 @@ Stored in `settings.json`, through `alma.config`. `PUT /api/v1/settings` writes 
 | `id_resolution_scholar_scrape_manual_enabled` | `src/alma/config.py` | `False` | `routes.authors` resolver options | Google Scholar scraping from the Authors page. | Authors needing review on Health. | Settings: Identifier Resolution | live |
 | `slack_channel` | `src/alma/config.py` | `None` | `get_slack_channel`, `plugins.slack` | Channel of Slack alerts. | Alert history. | Settings: Plugins, Slack | live |
 | `slack_inbox_channel` | `src/alma/config.py` | `None` | `SlackInboxChannel`, `plugins.slack` | Channel ALMa reads for Inbox capture. Empty means capture off. | Inbox ledger. | Settings: Plugins, Slack | live |
-| `smtp_host` | `src/alma/addons/alerts/__init__.py` | `None` | `get_smtp_host`, `plugins.email` | Mail server for alert digests. | Alert history. | Settings: Plugins, Email, while Alerts is on | live |
-| `smtp_port` | `src/alma/addons/alerts/__init__.py` | `587` | `get_smtp_port`, `plugins.email` | Mail server port. | Alert history. | Settings: Plugins, Email, while Alerts is on | live |
-| `smtp_username` | `src/alma/addons/alerts/__init__.py` | `None` | `get_smtp_username`, `plugins.email` | Mail login name, and the sender when `smtp_from` is empty. | Alert history. | Settings: Plugins, Email, while Alerts is on | live |
-| `smtp_from` | `src/alma/addons/alerts/__init__.py` | `None` | `get_smtp_from`, `plugins.email` | Sender address. | Alert history. | Settings: Plugins, Email, while Alerts is on | live |
-| `smtp_to` | `src/alma/addons/alerts/__init__.py` | `None` | `get_smtp_recipients`, `plugins.email` | Digest recipients. | Alert history. | Settings: Plugins, Email, while Alerts is on | live |
-| `smtp_use_tls` | `src/alma/addons/alerts/__init__.py` | `True` | `get_smtp_use_tls`, `plugins.email` | STARTTLS. | Alert history. | Settings: Plugins, Email, while Alerts is on | live |
+| `smtp_host` | `src/alma/addons/alerts/__init__.py` | `None` | `email_plugin.read_config`, `get_email_notifier` | Mail server for alert digests. | Alert history. | Settings: Plugins, Email, while Alerts is on | live |
+| `smtp_port` | `src/alma/addons/alerts/__init__.py` | `587` | `email_plugin.read_config`, `get_email_notifier` | Mail server port. | Alert history. | Settings: Plugins, Email, while Alerts is on | live |
+| `smtp_username` | `src/alma/addons/alerts/__init__.py` | `None` | `email_plugin.read_config`, `get_email_notifier` | Mail login name, and the sender when `smtp_from` is empty. | Alert history. | Settings: Plugins, Email, while Alerts is on | live |
+| `smtp_from` | `src/alma/addons/alerts/__init__.py` | `None` | `email_plugin.read_config`, `get_email_notifier` | Sender address. | Alert history. | Settings: Plugins, Email, while Alerts is on | live |
+| `smtp_to` | `src/alma/addons/alerts/__init__.py` | `None` | `email_plugin.read_config`, `get_email_notifier` | Digest recipients. | Alert history. | Settings: Plugins, Email, while Alerts is on | live |
+| `smtp_use_tls` | `src/alma/addons/alerts/__init__.py` | `True` | `email_plugin.read_config`, `get_email_notifier` | STARTTLS. | Alert history. | Settings: Plugins, Email, while Alerts is on | live |
 | `plugins.slack.enabled` | `src/alma/config.py` | `False` | `PluginManifest.is_enabled` | Activates Slack delivery and capture. Saved credentials alone do nothing. | Plugin status. | Settings: Plugins | live |
 | `plugins.email.enabled` | `src/alma/addons/alerts/__init__.py` | `False` | `PluginManifest.is_enabled` | Activates email delivery. A switch inside Alerts: it does nothing while Alerts is off. | Plugin status. | Settings: Plugins, while Alerts is on | live |
 | `plugins.open_access.enabled` | `src/alma/config.py` | `False` | `PluginManifest.is_enabled` | Activates open-access PDF finding. | PDF attempts in Activity. | Settings: Plugins | live |
@@ -379,12 +379,6 @@ Secrets are listed by name and purpose only.
 | `SLACK_API_TOKEN` | `src/alma/config.py` | unset | `get_slack_token` | Alias of `SLACK_TOKEN`. Secret. | no measure | env | live |
 | `SLACK_CHANNEL` | `src/alma/config.py` | unset | `get_slack_channel`, `slack.client` | Alert channel, wins over the setting. | Alert history. | env; `.env` | live |
 | `SLACK_DEFAULT_CHANNEL` | `src/alma/config.py` | unset | `get_slack_channel` | Alias of `SLACK_CHANNEL`. | no measure | env | live |
-| `SMTP_HOST` | `src/alma/addons/alerts/mailer.py` | unset | `get_smtp_host` | Mail server, wins over the setting. | Alert history. | env | live |
-| `SMTP_PORT` | `src/alma/addons/alerts/mailer.py` | `587` | `get_smtp_port` | Mail port. | Alert history. | env | live |
-| `SMTP_USERNAME` | `src/alma/addons/alerts/mailer.py` | unset | `get_smtp_username` | Mail login. | Alert history. | env | live |
-| `SMTP_PASSWORD` | `src/alma/addons/alerts/mailer.py` | unset | `get_smtp_password` | Mail password. Secret. | Alert history. | env | live |
-| `SMTP_FROM` | `src/alma/addons/alerts/mailer.py` | unset | `get_smtp_from` | Sender address. | Alert history. | env | live |
-| `SMTP_TO` | `src/alma/addons/alerts/mailer.py` | unset | `get_smtp_recipients` | Recipients. | Alert history. | env | live |
 
 ### Deployment files
 

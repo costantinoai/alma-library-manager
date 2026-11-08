@@ -15,14 +15,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import re
 import ssl
 from email.message import EmailMessage
 from email.utils import formataddr
 from html import escape
 
-from alma.config import get_setting
 from alma.core.author_names import parse_author_names
 from alma.core.url_safety import web_link
 
@@ -299,53 +297,14 @@ class EmailNotifier:
         return "\n".join(lines)
 
 
-def get_smtp_host() -> str | None:
-    """SMTP server host. Env ``SMTP_HOST`` → ``smtp_host`` setting."""
-    return os.getenv("SMTP_HOST") or get_setting("smtp_host") or None
-
-
-def get_smtp_port() -> int:
-    """SMTP port (default 587 = STARTTLS). Env ``SMTP_PORT`` → setting."""
-    raw = os.getenv("SMTP_PORT") or get_setting("smtp_port") or 587
-    try:
-        return int(raw)
-    except (TypeError, ValueError):
-        return 587
-
-
-def get_smtp_username() -> str | None:
-    """SMTP auth username. Env ``SMTP_USERNAME`` → ``smtp_username`` setting."""
-    return os.getenv("SMTP_USERNAME") or get_setting("smtp_username") or None
-
-
-def get_smtp_from() -> str | None:
-    """From address. Env ``SMTP_FROM`` → ``smtp_from`` setting → username."""
-    return os.getenv("SMTP_FROM") or get_setting("smtp_from") or get_smtp_username() or None
-
-
-def get_smtp_recipients() -> list[str]:
-    """Digest recipients, parsed from a comma/semicolon/newline list.
-
-    Env ``SMTP_TO`` → ``smtp_to`` setting.
-    """
-    raw = os.getenv("SMTP_TO") or get_setting("smtp_to") or ""
-    parts = re.split(r"[,;\n]+", str(raw))
+def parse_recipients(raw: str | None) -> list[str]:
+    """Recipient addresses from a comma, semicolon or newline separated list."""
+    parts = re.split(r"[,;\n]+", str(raw or ""))
     return [p.strip() for p in parts if p.strip()]
 
 
-def get_smtp_use_tls() -> bool:
-    """Whether to use STARTTLS (default True). ``smtp_use_tls`` setting."""
-    val = get_setting("smtp_use_tls", True)
-    if isinstance(val, str):
-        return val.strip().lower() not in ("0", "false", "no", "")
-    return bool(val)
-
-
 def get_smtp_password() -> str | None:
-    """SMTP password. Env ``SMTP_PASSWORD`` → unified secret store."""
-    env_pw = os.getenv("SMTP_PASSWORD")
-    if env_pw:
-        return env_pw
+    """SMTP password, from the secret store, where Settings saves it."""
     try:
         from alma.core.secrets import SECRET_SMTP_PASSWORD, get_secret
 
@@ -355,17 +314,26 @@ def get_smtp_password() -> str | None:
 
 
 def get_email_notifier() -> EmailNotifier:
-    """Build an :class:`EmailNotifier` from current config / secret store.
+    """Build an :class:`EmailNotifier` from the Email plugin's settings.
+
+    The fields come from the plugin's ONE settings reader
+    (``email_plugin.read_config``), the one Settings → Plugins → Email shows,
+    and the password from the secret store. There is no environment override
+    any more: ``SMTP_*`` variables made Settings show one server while the
+    digests went to another (removed 2026-11-08).
 
     Returns a dry-run notifier (``is_configured == False``) when SMTP isn't
     fully set up — exactly the graceful pattern of :func:`get_slack_notifier`.
     """
+    from alma.addons.alerts.email_plugin import read_config
+
+    config = read_config(None)
     return EmailNotifier(
-        host=get_smtp_host(),
-        port=get_smtp_port(),
-        username=get_smtp_username(),
+        host=config.host,
+        port=config.port,
+        username=config.username,
         password=get_smtp_password(),
-        from_addr=get_smtp_from(),
-        recipients=get_smtp_recipients(),
-        use_tls=get_smtp_use_tls(),
+        from_addr=config.from_address,
+        recipients=parse_recipients(config.recipients),
+        use_tls=config.use_tls,
     )
