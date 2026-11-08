@@ -286,10 +286,27 @@ The intervals come from one table, `services/background_cadence.py`, applied
 when a job registers and again when the [compute profile](../concepts/light-mode.md)
 changes (that change is an Activity row listing the intervals it applied).
 
+A restart does not restart a job's clock. Every interval job is due one interval
+after its last run that finished its check (`completed` or `noop` in
+`scheduler.periodic.<job>`; Feed counts its own full refreshes, manual ones
+included), not one interval after the start
+(`scheduler.anchored_next_run`, used by `register_interval_job` for every
+interval job). A job that is overdue, or never ran, catches up once
+`CATCH_UP_DELAY_S` (60 s) after the start plus 30 s per job registered before
+it (`CATCH_UP_STAGGER_S`), so overdue jobs start one after another. A `failed`
+or `cancelled` last run does not count, so that job catches up too. A caller
+that passes its own first run keeps it (the taste-cache warm-up's 90 s).
+
 Every run of a scheduled job is an Activity row while it runs:
 `periodic_<job>_<id>`, operation `scheduler.periodic.<job>`, trigger
 `scheduler`. It ends `completed` when the job did work, `noop` when it found
-nothing to do and `failed` when the job raised or something it started failed.
+nothing to do or was held, and `failed` when the job raised or something it
+started failed. A held run says by what: the runner reports each refusal or
+deferral (an idle gate, a daily cap, a prerequisite still draining, scheduled
+network work that is off) through `scheduler.note_periodic_skip`, and the row's
+message names it instead of "nothing to do". Every reason is also listed under
+`result.skipped`, including on a run that did other work. A held run has no
+status of its own: it is a `noop`, folded and pruned like the others.
 The operations the job writes during the run name the run as their parent, so
 Activity nests them under it. The Activity panel folds `noop` runs behind
 "N idle runs". ALMa keeps the newest 20 `noop` rows per job and prunes older
@@ -333,9 +350,11 @@ shared pool republishes it into. So an unattended run stops while your headroom
 is intact instead of spending the pool to zero once it is under way. The
 metadata, title-resolution and S2 sweeps additionally yield mid-run through
 their cancel tripwire, which stops them at the same number. A refused run opens no
-Activity row: the reason is in the log, and Health's API budget card says when
-the profile holds scheduled network work. A guard test fails on any periodic
-job that is neither declared nor classified as local.
+Activity row of its own: its periodic run's row names the refusal
+(`log_scheduled_refusal`), and Health's API budget card says when the profile
+holds scheduled network work. A guard test fails on any periodic job that is
+neither declared nor classified as local, and on a runner that asks a gate
+without reporting its refusal (`tests/test_periodic_skip_reasons.py`).
 
 ### Orphaned-sweep resume
 

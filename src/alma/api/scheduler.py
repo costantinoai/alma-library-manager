@@ -953,7 +953,9 @@ def _cadence_jobs() -> dict[str, tuple]:
 def register_cadence_job(sched, job_id: str, *, conn=None, next_run_time: datetime | None = None) -> int:
     """(Re-)register one cadence job at the interval in force now; returns it (0 = off).
 
-    ``next_run_time`` sets the first run (default: one interval from now).
+    ``next_run_time`` sets the first run; by default the job is due one interval
+    after its last finished run (:func:`anchored_next_run`), so a restart never
+    restarts its clock.
     """
     from alma.services.background_cadence import CADENCES, interval_for
 
@@ -1038,6 +1040,24 @@ def current_periodic_run_id() -> str | None:
     return str(run["op_id"]) if run else None
 
 
+def note_periodic_skip(reason: str, *, level: int = logging.INFO) -> None:
+    """Say why this periodic run, or one part of it, did not do its work.
+
+    The one way a runner reports a refusal or a deferral (an idle gate, a daily
+    cap, a prerequisite still draining, network work that is off): the reason
+    is logged and goes into the run's own Activity row, as its message when the
+    run did nothing else and always under ``result.skipped``
+    (:func:`_periodic_envelope`). Without it the row said "nothing to do" while
+    the work was there and held (owner's rule: every skip has its reason in
+    Activity). Outside a periodic run (a direct call) it is only logged.
+    """
+    run = _PERIODIC_RUN.get()
+    # The run id names the job in the log (``periodic_<job>_<hex>``).
+    logger.log(level, "%s held: %s", run["op_id"] if run else "periodic job", reason)
+    if run is not None:
+        run["skipped"].append(str(reason))  # type: ignore[union-attr]
+
+
 def prune_noop_rows(operation_key: str, *, keep: int = NOOP_ROWS_KEPT) -> int:
     """Keep only the newest ``keep`` ``noop`` rows of ``operation_key`` (Activity and memory).
 
@@ -1082,7 +1102,13 @@ def _periodic_envelope(job_id: str, name: str, func: Callable[..., object]) -> C
     - ``failed`` when the runner raised or an operation it started failed;
     - ``completed`` when it started or finished work (a row it wrote, or a
       returned ``{"status": "completed", ...}``);
-    - ``noop`` when there was nothing to do; older ``noop`` rows are pruned.
+    - ``noop`` when there was nothing to do, or when the work was held: then
+      the message names what held it (:func:`note_periodic_skip`); older
+      ``noop`` rows are pruned.
+
+    Whatever the runner held is also listed under ``result.skipped``. There is
+    no separate status for a held run: Activity folds and prunes ``noop`` rows,
+    and the reason is in the row either way.
 
     Rows the runner writes while it runs name this row as their parent
     (:func:`set_job_status`), so Activity nests them under it. The wrapper is
@@ -1099,7 +1125,7 @@ def _periodic_envelope(job_id: str, name: str, func: Callable[..., object]) -> C
             _run_once(op_id, args, kwargs)
 
     def _run_once(op_id: str, args: tuple, kwargs: dict) -> None:
-        run_state: dict[str, object] = {"op_id": op_id, "children": {}}
+        run_state: dict[str, object] = {"op_id": op_id, "children": {}, "skipped": []}
         token = _PERIODIC_RUN.set(run_state)
         outcome: object = None
         try:
@@ -1134,22 +1160,23 @@ def _periodic_envelope(job_id: str, name: str, func: Callable[..., object]) -> C
             _PERIODIC_RUN.reset(token)
 
         children: dict[str, str] = dict(run_state["children"])  # type: ignore[arg-type]
+        skipped: list[str] = list(run_state["skipped"])  # type: ignore[call-overload]
         reported = outcome if isinstance(outcome, dict) else {}
         failed = sorted(child for child, status in children.items() if status == "failed")
         worked = sorted(child for child, status in children.items() if status != "noop")
         status = str(reported.get("status") or "")
+        # A run that did nothing because it was held says by what, in the
+        # runner's own words (`note_periodic_skip`), never "nothing to do".
+        idle = f"{name}: " + "; ".join(skipped) if skipped else f"{name}: nothing to do"
         if failed or status == "failed":
             status = "failed"
             message = reported.get("message") or f"{name}: {len(failed)} operation(s) failed"
         elif status not in {"completed", "noop"}:
             status = "completed" if worked else "noop"
-            message = (
-                f"{name}: {len(worked)} operation(s)" if worked else f"{name}: nothing to do"
-            )
+            message = f"{name}: {len(worked)} operation(s)" if worked else idle
         else:
-            message = reported.get("message") or (
-                f"{name}: done" if status == "completed" else f"{name}: nothing to do"
-            )
+            message = reported.get("message") or (f"{name}: done" if status == "completed" else idle)
+        error = "; ".join(failed) if failed else (str(message) if status == "failed" else None)
         set_job_status(
             op_id,
             status=status,
@@ -1157,9 +1184,10 @@ def _periodic_envelope(job_id: str, name: str, func: Callable[..., object]) -> C
             message=str(message),
             result={
                 "operations": children,
+                **({"skipped": skipped} if skipped else {}),
                 **({"result": reported.get("result")} if reported.get("result") is not None else {}),
             },
-            **({"error": "; ".join(failed)} if failed else {}),
+            **({"error": error} if error else {}),
         )
         if status == "noop":
             prune_noop_rows(operation_key)
@@ -1190,6 +1218,7 @@ def register_interval_job(
     interval_hours: int = 0,
     interval_minutes: int = 0,
     next_run_time: datetime | None = None,
+    anchor_keys: tuple[str, ...] | None = None,
 ) -> bool:
     """Register (or remove) an interval-triggered job from one place.
 
@@ -1203,8 +1232,13 @@ def register_interval_job(
     the first such job: a phone capture that took an hour to appear would not
     feel like a capture at all, so it polls on a minutes cadence. Exactly one of
     the two should be set; ``interval_minutes`` wins if both are.
-    ``next_run_time`` preserves a caller's durable cadence across restarts;
-    other callers retain APScheduler's default first run after one interval.
+
+    The first run is due one interval after the job's last finished run
+    (:func:`anchored_next_run`; ``anchor_keys`` names the Activity rows that
+    count, by default the job's own periodic runs), never one interval after
+    this registration: a process that restarts more often than the interval
+    would otherwise postpone the job forever. An explicit ``next_run_time``
+    from the caller wins.
     """
     try:
         sched.remove_job(job_id)
@@ -1217,13 +1251,14 @@ def register_interval_job(
     hours = int(interval_hours or 0)
     if enabled and (minutes > 0 or hours > 0):
         trigger = IntervalTrigger(minutes=minutes) if minutes > 0 else IntervalTrigger(hours=hours)
+        interval = timedelta(minutes=minutes) if minutes > 0 else timedelta(hours=hours)
         _add_periodic_job(
             sched,
             func,
             job_id=job_id,
             name=name,
             trigger=trigger,
-            **({"next_run_time": next_run_time} if next_run_time is not None else {}),
+            next_run_time=next_run_time or anchored_next_run(job_id, interval, anchor_keys=anchor_keys),
         )
         with _job_lock:
             _job_meta[job_id] = {
@@ -1239,35 +1274,68 @@ def register_interval_job(
     return False
 
 
-def _feed_refresh_next_run(interval_hours: int) -> datetime:
-    """Keep Feed's first due time anchored to its last successful full refresh.
+#: An overdue periodic job (or one that never ran) catches up this long after it
+#: is registered, so the start itself (bootstrap, the first page loads) is not
+#: competing with every overdue job in the same second.
+CATCH_UP_DELAY_S = 60
+#: Each anchored job takes the next slot of this width after the delay, so the
+#: jobs one restart finds overdue start one after another, not all at once.
+CATCH_UP_STAGGER_S = 30
+#: Slot of each anchored job, in the order this process first registered it.
+_catch_up_slots: dict[str, int] = {}
+#: Feed's full refreshes, manual or periodic: either one satisfies its cadence.
+FEED_REFRESH_OPERATION_KEYS = ("feed.refresh_inbox", "feed.refresh_periodic")
 
-    A fresh interval starts at registration time, so restarting more often
-    than the interval could postpone Feed forever. Manual full refreshes also
-    satisfy the cadence. An overdue or never-refreshed Feed catches up once;
-    the registered runner still applies the normal network admission gate.
+
+def catch_up_delay(job_id: str) -> timedelta:
+    """How long after registration an overdue ``job_id`` catches up (its stagger slot)."""
+    with _job_lock:
+        slot = _catch_up_slots.setdefault(job_id, len(_catch_up_slots))
+    return timedelta(seconds=CATCH_UP_DELAY_S + CATCH_UP_STAGGER_S * slot)
+
+
+def anchored_next_run(
+    job_id: str, interval: timedelta, *, anchor_keys: tuple[str, ...] | None = None
+) -> datetime:
+    """When a periodic job is next due: one interval after its last finished run.
+
+    APScheduler starts an interval at registration, so a process that restarts
+    more often than the interval would postpone the job forever (a light-mode
+    Pi restarted by every image update never reached its 7-day calibration
+    tick). The clock is anchored to Activity instead: the newest row of
+    ``anchor_keys`` (default: the job's own periodic runs,
+    ``scheduler.periodic.<job_id>``) that ended ``completed`` or ``noop``, the
+    statuses of a run that finished its check (a run held by a gate is a
+    ``noop`` with its reason, as at any tick). A ``failed`` run, or a
+    ``cancelled`` one (a run the restart killed ends so), does not count. A job that is overdue or
+    never ran catches up once, :func:`catch_up_delay` after now. Its runner
+    still applies its own gates.
     """
     now = utcnow()
-    last_refresh = None
+    keys = anchor_keys or (f"{PERIODIC_OPERATION_PREFIX}{job_id}",)
+    last_run = None
     try:
         from alma.api.deps import open_db_connection
 
         conn = open_db_connection()
         try:
+            marks = ",".join("?" * len(keys))
             row = conn.execute(
-                """SELECT finished_at FROM operation_status
-                   WHERE operation_key IN ('feed.refresh_inbox', 'feed.refresh_periodic')
+                f"""SELECT finished_at FROM operation_status
+                   WHERE operation_key IN ({marks})
                      AND status IN ('completed', 'noop') AND finished_at IS NOT NULL
-                   ORDER BY julianday(finished_at) DESC LIMIT 1"""
+                   ORDER BY julianday(finished_at) DESC LIMIT 1""",
+                keys,
             ).fetchone()
             if row:
-                last_refresh = _parse_activity_time(row["finished_at"])
+                last_run = _parse_activity_time(row["finished_at"])
         finally:
             conn.close()
     except Exception as exc:
-        logger.warning("Feed cadence history unavailable (%s); scheduling catch-up", type(exc).__name__)
-    due = last_refresh + timedelta(hours=interval_hours) if last_refresh else now
-    return max(now, due).replace(tzinfo=timezone.utc)
+        logger.warning("%s: run history unavailable (%s); scheduling a catch-up", job_id, type(exc).__name__)
+    catch_up = now + catch_up_delay(job_id)
+    due = last_run + interval if last_run else catch_up
+    return max(catch_up, due).replace(tzinfo=timezone.utc)
 
 
 # ---------------------------------------------------------------------------
@@ -1517,15 +1585,17 @@ def scheduled_network_refusal(
 
 
 def log_scheduled_refusal(label: str, refusal: tuple[str, str]) -> None:
-    """Log why a scheduled network run did not start, at the right level.
+    """Report why a scheduled network run did not start: in its Activity row and the log.
 
-    The profile refusal is static for the life of the process and announced once
-    at startup (`setup_scheduler`), so repeating it every tick is DEBUG. The
-    other two change with the day and are worth reading in the log.
+    Goes through :func:`note_periodic_skip`, so the periodic run's row names
+    the refusal. The profile refusal is static for the life of the process and
+    announced once at startup (`setup_scheduler`), so repeating it in the log
+    every tick is DEBUG. The other two change with the day and are worth
+    reading in the log.
     """
     code, message = refusal
     level = logging.DEBUG if code == BG_UNATTENDED_OFF else logging.INFO
-    logger.log(level, "%s not started: %s", label, message)
+    note_periodic_skip(f"{label} not started: {message}", level=level)
 
 
 def scheduled_network_job(
@@ -2158,7 +2228,7 @@ def refresh_author_suggestions_periodic() -> None:
     try:
         ok, reason = may_background_run(conn, exclude_operation_key=operation_key)
         if not ok:
-            logger.debug("author suggestion refresh skipped: %s", reason)
+            note_periodic_skip(f"author suggestion refresh deferred: {reason}")
             return
 
         sources = (
@@ -2550,7 +2620,7 @@ def refresh_feed_inbox_periodic() -> None:
     ignores `running` on a terminal row, so the row kept the `started_at` of its
     first run, and `latest_feed_fetch_window` would have read a five-week window.
     """
-    job_id = f"periodic_feed_refresh_{uuid.uuid4().hex[:10]}"
+    job_id = periodic_run_job_id("periodic_feed_refresh")
     operation_key = "feed.refresh_periodic"
     set_job_status(
         job_id,
@@ -2791,7 +2861,7 @@ def db_maintenance_periodic() -> None:
         )
 
 
-def drain_pending_hydration_periodic() -> None:
+def drain_pending_hydration_periodic() -> dict | None:
     """Restart-recovery + residual drain for the durable hydration ledgers
     (task-29 Checkpoint D — durable coalescing dispatcher).
 
@@ -2810,10 +2880,9 @@ def drain_pending_hydration_periodic() -> None:
     """
     from alma.api.deps import open_db_connection
 
-    try:
-        conn = open_db_connection()
-    except Exception:
-        return
+    # No database, no drain: that is a failure the periodic run records, not a
+    # quiet "nothing to do".
+    conn = open_db_connection()
     try:
 
         def _pending(table: str) -> int:
@@ -2868,20 +2937,25 @@ def drain_pending_hydration_periodic() -> None:
         metadata_work = False
         authors_pending = 0
 
+    # Each branch is independent: one that fails does not stop the others, and
+    # the run ends `failed` with every failure named instead of "nothing to do".
+    failures: list[str] = []
     if metadata_work:
         try:
             from alma.services.corpus_rehydrate import schedule_pending_hydration_sweep
 
             schedule_pending_hydration_sweep(reason="coverage_drain")
-        except Exception:
+        except Exception as exc:
             logger.exception("coverage hydration drain (papers) failed to schedule")
+            failures.append(f"paper hydration sweep not scheduled: {type(exc).__name__}: {exc}")
     if authors_pending:
         try:
             from alma.services.author_hydrate import schedule_pending_author_hydration_sweep
 
             schedule_pending_author_hydration_sweep(reason="restart_drain")
-        except Exception:
+        except Exception as exc:
             logger.exception("restart hydration drain (authors) failed to schedule")
+            failures.append(f"author hydration sweep not scheduled: {type(exc).__name__}: {exc}")
 
     # Re-arm a deferred post-hydration vector chain (41.2). A background metadata
     # run that yielded on `paused_for_user` / `credit_limit` skips its S2-vector
@@ -2901,17 +2975,22 @@ def drain_pending_hydration_periodic() -> None:
 
         conn2 = open_db_connection()
         try:
-            ok, _reason = may_background_run(conn2)
-            if ok and network_refusal is None and is_post_hydration_chain_pending(conn2):
-                chain = schedule_post_hydration_chain(conn2, trigger_reason="chain_rearm")
-                # Duty discharged when we armed the S2 fetch OR there is
-                # nothing left to chain — clear the marker either way.
-                if chain.get("scheduled_jobs") or chain.get("skipped") == "no_candidates":
-                    run_write_unit(
-                        conn2,
-                        lambda: clear_post_hydration_chain_pending(conn2),
-                        label="clear post-hydration chain pending",
-                    )
+            ok, reason = may_background_run(conn2)
+            if not ok:
+                note_periodic_skip(f"vector chain re-arm and local fill check deferred: {reason}")
+            elif is_post_hydration_chain_pending(conn2):
+                if network_refusal is not None:
+                    log_scheduled_refusal("S2 vector chain re-arm", network_refusal)
+                else:
+                    chain = schedule_post_hydration_chain(conn2, trigger_reason="chain_rearm")
+                    # Duty discharged when we armed the S2 fetch OR there is
+                    # nothing left to chain — clear the marker either way.
+                    if chain.get("scheduled_jobs") or chain.get("skipped") == "no_candidates":
+                        run_write_unit(
+                            conn2,
+                            lambda: clear_post_hydration_chain_pending(conn2),
+                            label="clear post-hydration chain pending",
+                        )
             # Coverage-driven LOCAL convergence (task 47 P9): fill has-abstract
             # papers still missing an active-model vector that the ledger-driven
             # chain misses — papers whose S2 stage cleared the ledger BEFORE the
@@ -2924,8 +3003,12 @@ def drain_pending_hydration_periodic() -> None:
                 schedule_post_s2_chain(conn2, trigger_reason="coverage_sweep")
         finally:
             conn2.close()
-    except Exception:
+    except Exception as exc:
         logger.exception("post-hydration chain re-arm / coverage sweep failed")
+        failures.append(f"vector chain re-arm or local fill check failed: {type(exc).__name__}: {exc}")
+    if failures:
+        return {"status": "failed", "message": "Pending hydration drain: " + "; ".join(failures)}
+    return None
 
 
 # ===================================================================
@@ -3141,7 +3224,12 @@ def set_job_status(job_id: str, **kwargs) -> None:
         existing_status = str(status.get("status") or "").lower()
         incoming_status = str(kwargs.get("status") or "").lower() if "status" in kwargs else ""
         if existing_status in _TERMINAL_STATUSES and incoming_status in _ACTIVE_STATUSES:
-            logger.debug(
+            # Inside a periodic run this is a runner reusing a fixed id: its
+            # new run would vanish from Activity, so say so above debug
+            # (`periodic_run_job_id` names a fresh row; guard:
+            # tests/test_periodic_run_id_guard.py).
+            logger.log(
+                logging.WARNING if periodic_run is not None else logging.DEBUG,
                 "Ignoring active-status regression for terminal job %s (%s -> %s)",
                 job_id,
                 existing_status,
@@ -3526,9 +3614,9 @@ def reschedule_feed_refresh(enabled: bool, interval_hours: int) -> None:
         description=f"Refreshes the feed inbox every {interval_hours}h",
         enabled=enabled,
         interval_hours=interval_hours,
-        next_run_time=(
-            _feed_refresh_next_run(interval_hours) if enabled and interval_hours > 0 else None
-        ),
+        # A manual full refresh satisfies the cadence too, and a refused
+        # periodic run writes no Feed row, so Feed anchors on its own rows.
+        anchor_keys=FEED_REFRESH_OPERATION_KEYS,
     )
 
 

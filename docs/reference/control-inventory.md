@@ -429,7 +429,7 @@ Set by the platform or the test runner. Nobody tunes these.
 
 ## Scheduled jobs
 
-Registered in `setup_scheduler`. Network jobs also pass `scheduled_network_refusal`: the profile must allow it, the network must be on, and the provider must hold the reserve.
+Registered in `setup_scheduler`. Network jobs also pass `scheduled_network_refusal`: the profile must allow it, the network must be on, and the provider must hold the reserve. An interval job is due one interval after its last finished run, so a restart does not restart its clock (`anchored_next_run`); an overdue job, or one that never ran, catches up `CATCH_UP_DELAY_S` (60 s) after the start plus `CATCH_UP_STAGGER_S` (30 s) per job registered before it. A run held by a gate or a cap is a `noop` whose message names what held it (`note_periodic_skip`).
 
 <!-- inventory: job -->
 | Control | Defined in | Default | Read by | Controls | Calibrate | Exposed | Status |

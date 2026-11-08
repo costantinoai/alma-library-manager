@@ -2870,16 +2870,21 @@ def maintenance_repair_periodic() -> None:
     admission, ``scheduled_network_refusal``: on a dev or worktree profile, or
     with outbound access off, they are held and only local tasks run (task 85).
     """
-    if str(os.getenv(ENV_DISABLE, "")).strip().lower() in {"1", "true", "yes", "on"}:
-        logger.info("idle maintenance: disabled via %s", ENV_DISABLE)
-        return
-
-    from alma.api.deps import open_db_connection
     from alma.api.scheduler import (
         find_active_job,
         log_scheduled_refusal,
+        note_periodic_skip,
         scheduled_network_refusal,
     )
+
+    # Every task that has work but is held this tick says why, through
+    # `note_periodic_skip`: the run's Activity row then names it instead of
+    # reading "nothing to do".
+    if str(os.getenv(ENV_DISABLE, "")).strip().lower() in {"1", "true", "yes", "on"}:
+        note_periodic_skip(f"idle maintenance is switched off by {ENV_DISABLE}")
+        return
+
+    from alma.api.deps import open_db_connection
 
     conn = open_db_connection()
     try:
@@ -2906,7 +2911,7 @@ def maintenance_repair_periodic() -> None:
                 continue
             blocker = _task_availability_blocker(conn, task)
             if blocker:
-                logger.info("idle maintenance: %s blocked — %s", task.key, blocker["message"])
+                note_periodic_skip(f"{task.label}: blocked: {blocker['message']}")
                 continue
             if task.sources and network_refusal is not None:
                 network_held = True
@@ -2915,32 +2920,29 @@ def maintenance_repair_periodic() -> None:
             # spending a tick on work the user just walked away from.
             paused_until = get_task_user_pause(conn, task)
             if paused_until is not None:
-                logger.info(
-                    "idle maintenance: %s paused by user until %s",
-                    task.key,
-                    paused_until.isoformat(),
-                )
+                note_periodic_skip(f"{task.label}: paused by you until {paused_until.isoformat()}")
                 continue
             try:
                 pending = task_pending_count(conn, task, payload)
             except MaintenanceAssessmentError:
                 # The count boundary logged the cause. Other independent tasks
                 # may still run, but this task has no measured repair pool.
+                note_periodic_skip(f"{task.label}: held, its pending work could not be measured")
                 continue
             if pending <= 0:
                 continue
             try:
                 used_today = _healer_used_today(conn, task.operation_key)
-            except sqlite3.Error:
+            except sqlite3.Error as exc:
                 # Unknown spend is not zero spend. Skip rather than run an
                 # unattended network task with an unenforceable daily cap.
-                logger.exception(
-                    "idle maintenance: %s skipped — daily cap usage unreadable", task.key
-                )
+                logger.exception("idle maintenance: %s daily cap usage unreadable", task.key)
+                note_periodic_skip(f"{task.label}: held, its daily cap usage is unreadable ({exc})")
                 continue
-            remaining = get_task_auto_daily_cap(conn, task) - used_today
+            daily_cap = get_task_auto_daily_cap(conn, task)
+            remaining = daily_cap - used_today
             if remaining <= 0:
-                logger.info("idle maintenance: %s hit its daily cap", task.key)
+                note_periodic_skip(f"{task.label}: daily cap reached ({used_today}/{daily_cap} today)")
                 continue
             # Don't queue a network op with no external-API budget left — skip it
             # this tick with a clear log (another enabled task may still qualify).
@@ -2956,20 +2958,20 @@ def maintenance_repair_periodic() -> None:
                     health_payload=payload,
                 )
             except MaintenanceAssessmentError:
-                continue  # prerequisite eligibility is unknown
+                note_periodic_skip(f"{task.label}: held, its prerequisites could not be assessed")
+                continue
             cap_message = _provider_daily_cap_block(auto_plan)
             if cap_message:
-                logger.info("idle maintenance: %s", cap_message)
+                note_periodic_skip(f"{task.label}: {cap_message}")
                 continue
             # Ordering gate: never auto-run a step ahead of an unfinished required
             # prerequisite. The upstream step drains on earlier ticks; this one
             # becomes eligible once it does — so auto ops wait for one another.
             blocking = _blocking_prerequisites(conn, task, payload)
             if blocking:
-                logger.info(
-                    "idle maintenance: deferring %s — waiting on prerequisite(s) %s",
-                    task.key,
-                    ", ".join(f"{b.key} ({task_pending_count(conn, b, payload)} pending)" for b in blocking),
+                note_periodic_skip(
+                    f"{task.label}: waiting on prerequisite(s) "
+                    + ", ".join(f"{b.key} ({task_pending_count(conn, b, payload)} pending)" for b in blocking)
                 )
                 continue
             rank = _worst_severity_rank(payload, task.health_dimensions)
@@ -2991,7 +2993,7 @@ def maintenance_repair_periodic() -> None:
 
         admitted, reason = may_background_run(conn)
         if not admitted:
-            logger.info("idle maintenance: deferring tick — %s", reason)
+            note_periodic_skip(f"idle maintenance deferred: {reason}")
             return
 
         # Worst severity first, then the larger remaining budget.
@@ -3015,8 +3017,8 @@ def maintenance_repair_periodic() -> None:
             remaining,
             job_id,
         )
-    except Exception:
-        logger.exception("Fatal error in maintenance_repair_periodic")
+    # A crash propagates: the periodic run records it as `failed` with the
+    # error, where a swallowed one read "nothing to do".
     finally:
         try:
             conn.close()

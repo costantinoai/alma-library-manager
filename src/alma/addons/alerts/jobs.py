@@ -26,9 +26,13 @@ def evaluate_scheduled_alerts() -> None:
     """Sweep all enabled, non-manual digests and evaluate due ones."""
     from alma.addons.alerts import service as alerts_app
     from alma.api.deps import open_db_connection
-    from alma.api.scheduler import add_job_log, set_job_status
+    from alma.api.scheduler import add_job_log, periodic_run_job_id, set_job_status
 
-    job_id = "periodic_alert_evaluation"
+    # A fresh row per sweep, like the core periodic runners: a fixed id could
+    # not restart (`set_job_status` ignores `running` after a terminal status
+    # and keeps the first `started_at`), and an existing row keeps its parent,
+    # so the sweep never nested under its periodic run again.
+    job_id = periodic_run_job_id("periodic_alert_evaluation")
     operation_key = "alerts.evaluate_scheduled"
     set_job_status(
         job_id,
@@ -47,9 +51,11 @@ def evaluate_scheduled_alerts() -> None:
                 "SELECT * FROM alerts WHERE enabled = 1 AND schedule != 'manual'"
             ).fetchall()
         except sqlite3.OperationalError as exc:
-            logger.warning("Cannot query alerts table (may not exist yet): %s", exc)
+            # The add-on creates its tables when it is switched on, and this job
+            # runs only while it is on: an unreadable table is a failure, and the
+            # row must end, not stay `running`.
             conn.close()
-            return
+            raise RuntimeError(f"Cannot read the alerts table: {exc}") from exc
 
         now = utcnow()
         evaluated_count = 0
