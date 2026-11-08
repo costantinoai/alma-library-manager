@@ -75,11 +75,13 @@ logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
 
 ACCEPTED_CONFIDENCE = 0.70
+#: What the identity writer answers when a result was no answer (an outage): the row is untouched.
+KEPT_OUTAGE = "kept_outage"
 
 #: The rung that settled the OpenAlex id, and the confidence it carries.
 METHOD_CONFIDENCE = {
     "orcid_direct": 1.00,  # the OpenAlex id and the ORCID confirm each other
-    "openalex_provided": 0.95,  # a known id OpenAlex confirmed (or could not be asked about)
+    "openalex_provided": 0.95,  # a known id OpenAlex confirmed
     "scholar_bridge": 0.90,
     "title_overlap": 0.80,  # a title sample is the same paper and names the author
     "local_authorship": 0.70,  # the corpus's own authorships under this name
@@ -120,6 +122,9 @@ class AuthorResolutionResult:
     record: AuthorRecord | None = None
     #: A known OpenAlex id OpenAlex answered "no such author" for.
     openalex_id_gone: str | None = None
+    #: A known OpenAlex id OpenAlex could not be asked about (an outage): kept,
+    #: never confirmed, so the status is ``error`` (release audit F11).
+    openalex_unchecked: str | None = None
     #: Provider requests that failed. Nothing found + any failure = ``error``.
     source_errors: list[SourceRequestError] = field(default_factory=list)
 
@@ -130,6 +135,14 @@ class AuthorResolutionResult:
     @property
     def accepted(self) -> bool:
         return self.status == "resolved_auto"
+
+    @property
+    def outage(self) -> bool:
+        """``error`` only because a source could not be asked: no answer, nothing to store.
+
+        A dead OpenAlex id (``openalex_id_gone``) is an answer, not an outage.
+        """
+        return self.status == "error" and bool(self.source_errors) and not self.openalex_id_gone
 
     @property
     def reason(self) -> str:
@@ -306,10 +319,14 @@ def resolve_author_identity(
             }
         ]
     elif oa:
-        # Known id, OpenAlex could not be asked: keep it, unconfirmed.
-        result.method = "openalex_provided"
+        # Known id, OpenAlex could not be asked: nothing is decided about it. The
+        # status is `error` (retryable), never "resolved": a stored id OpenAlex
+        # once said is gone must not read as confirmed during an outage (F11).
+        result.openalex_unchecked = oa
         result.evidence.append(
-            ResolutionEvidence(source="openalex_provided", detail=f"Known OpenAlex author {oa} (not re-checked)", score=0.95)
+            ResolutionEvidence(
+                source="openalex_unchecked", detail=f"Known OpenAlex author {oa} (not re-checked: OpenAlex could not be asked)"
+            )
         )
 
     # 3b. local, after the lookup: an ORCID the profile itself lacks.
@@ -399,9 +416,10 @@ def resolve_author_identity(
     if result.method in METHOD_CONFIDENCE and oa and not result.confidence:
         result.confidence = METHOD_CONFIDENCE[result.method]
 
-    # 6. The S2 author id, from the author's own DOI-identified papers.
+    # 6. The S2 author id, from the author's own DOI-identified papers. Not for an
+    # id OpenAlex could not confirm: that result is not stored, so the batch would be spent for nothing.
     if use_semantic_scholar and oa and not result.semantic_scholar_id and name:
-        dois = _own_paper_dois(db, oa)
+        dois = [] if result.openalex_unchecked else _own_paper_dois(db, oa)
         if dois:
             result.semantic_scholar_id = ask(
                 "s2:own_dois", lambda: _s2_author_id_from_dois(dois, name), None
@@ -424,13 +442,17 @@ def identity_status(result: AuthorResolutionResult) -> str:
     - ``needs_manual_review``: an id, some confidence, candidates nobody could
       choose between (OpenAlex keeps Horace B Barlow as two profiles), or two
       ORCIDs for one person;
-    - ``error``: nothing found while a source could not be asked, or a known
-      OpenAlex id that OpenAlex no longer has and nothing replaced;
+    - ``error``: nothing found while a source could not be asked, a known
+      OpenAlex id OpenAlex could not be asked about (not re-checked, so not
+      confirmed), or a known OpenAlex id that OpenAlex no longer has and
+      nothing replaced;
     - ``no_match``: every source answered and nobody fits.
     """
     has_id = bool(result.openalex_id or result.scholar_id)
     if result.conflict:
         return "needs_manual_review"
+    if result.openalex_unchecked:
+        return "error"
     if result.openalex_id_gone:
         # The stored id is dead and the row keeps it: someone picks the successor.
         return "needs_manual_review" if (has_id or result.openalex_candidates) else "error"
@@ -556,16 +578,20 @@ def _title_candidates(
 # -- Persistence ---------------------------------------------------------------
 
 
-def sticky_resolution_status(db: sqlite3.Connection, author_id: str, status: str) -> str:
+def sticky_resolution_status(db: sqlite3.Connection, author_id: str, status: str, *, contradiction: bool) -> str:
     """The status to write, keeping a person's verdict.
 
     ``dismissed`` is the terminal answer to an identity gap. A later unattended
     retry that finds nothing again must not reopen it, or the author comes back
     to the attention list. Only a real identity replaces it.
 
-    ``resolved_manual`` (ids a person typed) stays when the identity job
-    confirms them (``resolved_auto``); a failed check (error, conflict, review)
-    still replaces it, so a mistyped id is flagged on the author.
+    ``resolved_manual`` (ids a person typed) stays unless the check found a
+    ``contradiction``: a typed OpenAlex id OpenAlex no longer has, an ORCID
+    conflict, or an id another author holds. Then the new status replaces it,
+    so a mistyped id is flagged on the author. A ladder that merely could not
+    confirm (only a Scholar id saved, an ORCID OpenAlex has no profile for) is
+    not a contradiction (release audit F16). ``contradiction`` is required so no
+    caller can forget to say.
     """
     if status == "resolved_manual":
         return status
@@ -573,9 +599,11 @@ def sticky_resolution_status(db: sqlite3.Connection, author_id: str, status: str
         "SELECT id_resolution_status FROM authors WHERE id = ?", (author_id,)
     ).fetchone()
     current = row[0] if row else None
-    if status == "resolved_auto":
-        return "resolved_manual" if current == "resolved_manual" else status
-    return "dismissed" if current == "dismissed" else status
+    if current == "resolved_manual" and (status == "resolved_auto" or not contradiction):
+        return "resolved_manual"
+    if current == "dismissed" and status != "resolved_auto":
+        return "dismissed"
+    return status
 
 
 def persist_identity_result(
@@ -596,12 +624,19 @@ def persist_identity_result(
     the record is the row's own author (a merge redirect can name another
     cluster), and the hydration ledger for every id the row just gained.
 
+    A result that is ``error`` only because sources could not be asked
+    (``result.outage``) is no answer: the row is left exactly as it was (ids,
+    status, method, reason, evidence) and the return says ``kept_outage``, for
+    every caller alike (release audit F4). A dead OpenAlex id is an answer and
+    is stored. The status goes through :func:`sticky_resolution_status`, with
+    the contradictions this result carries.
+
     No network; a helper, not a write unit: it commits through
     ``commit_unless_gated`` (a no-op inside the caller's unit). A database
     error propagates (it used to be logged and dropped). Returns what it did,
-    for the caller's Activity log: ``status`` written, ``refused``
-    ({column: owner}), ``gained`` (columns), ``profile`` (the writer's summary or
-    None).
+    for the caller's Activity log: ``status`` written (or ``kept_outage``),
+    ``refused`` ({column: owner}), ``gained`` (columns), ``profile`` (the
+    writer's summary or None).
     """
     from alma.application.author_profile import apply_author_profile_update, identifier_owner
     from alma.services.author_hydrate import enqueue_pending_author_hydration
@@ -613,6 +648,9 @@ def persist_identity_result(
     ).fetchone()
     if before is None:
         raise LookupError(f"author {author_id} does not exist")
+    if result.outage:
+        logger.info("Identity of %s not changed: %s", author_id, result.reason)
+        return {"status": KEPT_OUTAGE, "refused": {}, "gained": [], "profile": None}
 
     wanted = {
         "openalex_id": normalize_openalex_id(result.openalex_id or "") or None,
@@ -651,7 +689,9 @@ def persist_identity_result(
             f"duplicate openalex_id {wanted['openalex_id']}: already assigned to "
             f"'{owner_name[0] if owner_name else '?'}' ({refused['openalex_id']}); {reason}"
         )[:1000]
-    status = sticky_resolution_status(db, author_id, status)
+    status = sticky_resolution_status(
+        db, author_id, status, contradiction=bool(result.openalex_id_gone or result.conflict or refused)
+    )
     updates.extend(
         [
             "id_resolution_status = ?",

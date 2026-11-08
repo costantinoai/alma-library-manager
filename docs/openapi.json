@@ -1638,7 +1638,7 @@
           "authors"
         ],
         "summary": "Discover OpenAlex split profiles via ORCID",
-        "description": "Looks up the author's ORCID on OpenAlex and queries every OpenAlex author profile sharing that ORCID. ORCID is person-level and verified, so co-occurrence is high-confidence evidence of a split profile. Returns the alias list for the user to merge via /merge-profiles. Read-only — does not modify any rows.",
+        "description": "Looks up the author's ORCID on OpenAlex and queries every OpenAlex author profile sharing that ORCID. ORCID is person-level and verified, so co-occurrence is high-confidence evidence of a split profile. Runs as a background job in Activity (one per author); its result carries the alias list for the user to merge via /merge-profiles. Read-only — does not modify any rows.",
         "operationId": "discover_author_aliases_api_v1_authors__author_id__discover_aliases_post",
         "security": [
           {
@@ -2284,97 +2284,6 @@
         }
       }
     },
-    "/api/v1/authors/{author_id}/confirm-identifiers": {
-      "post": {
-        "tags": [
-          "authors"
-        ],
-        "summary": "Manually confirm identifiers for an author",
-        "operationId": "confirm_identifiers_for_author_api_v1_authors__author_id__confirm_identifiers_post",
-        "security": [
-          {
-            "HTTPBearer": []
-          }
-        ],
-        "parameters": [
-          {
-            "name": "author_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Author Id"
-            }
-          },
-          {
-            "name": "x-api-key",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-Api-Key"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ConfirmIdentifiersRequest"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "401": {
-            "description": "Unauthorized",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "Internal Server Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "/api/v1/authors/resolve-identifiers": {
       "post": {
         "tags": [
@@ -2865,6 +2774,7 @@
           "authors"
         ],
         "summary": "Repair author identifiers and refreshability",
+        "description": "Repair one author's identifiers and refreshability, always as a background job in Activity.",
         "operationId": "repair_author_api_v1_authors__author_id__repair_post",
         "security": [
           {
@@ -2880,24 +2790,6 @@
               "type": "string",
               "title": "Author Id"
             }
-          },
-          {
-            "name": "background",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "boolean"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Run as a background Activity job when the scheduler is enabled",
-              "title": "Background"
-            },
-            "description": "Run as a background Activity job when the scheduler is enabled"
           },
           {
             "name": "x-api-key",
@@ -3507,18 +3399,6 @@
               "type": "string",
               "title": "Author Id"
             }
-          },
-          {
-            "name": "background",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "description": "Run as background job and track in Activity",
-              "default": true,
-              "title": "Background"
-            },
-            "description": "Run as background job and track in Activity"
           },
           {
             "name": "x-api-key",
@@ -21672,61 +21552,6 @@
         ],
         "title": "ComputeEmbeddingsResponse",
         "description": "Response body for POST /compute-embeddings."
-      },
-      "ConfirmIdentifiersRequest": {
-        "properties": {
-          "openalex_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Openalex Id"
-          },
-          "scholar_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Scholar Id"
-          },
-          "orcid": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Orcid"
-          },
-          "status": {
-            "type": "string",
-            "title": "Status",
-            "default": "resolved_manual"
-          },
-          "reason": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Reason"
-          }
-        },
-        "type": "object",
-        "title": "ConfirmIdentifiersRequest"
       },
       "ConfirmStagedImportResponse": {
         "properties": {

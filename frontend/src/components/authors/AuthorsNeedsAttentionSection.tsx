@@ -42,7 +42,7 @@ import { ConfirmDialog } from '@/components/library'
 import { DeleteAuthorButton } from '@/components/authors/DeleteAuthorButton'
 import { resolvedBadgeSpec } from '@/components/authors/authorResolvedBadgeSpec'
 import type { AuthorAttentionRouter } from '@/components/authors/useAuthorAttentionRouter'
-import { useToast, errorToast } from '@/hooks/useToast'
+import { useToast } from '@/hooks/useToast'
 import { describeIdentityOutcome, type IdentityOutcomeMessage } from '@/lib/activity'
 import { authorActionFailed } from '@/lib/authorActions'
 import { invalidateAfterAuthorChange } from '@/lib/queryHelpers'
@@ -297,12 +297,13 @@ export function ReviewProfilesDialog({
   }, [activeAuthorId])
 
   const discoverMutation = useMutation({
-    mutationFn: () => discoverAuthorAliases(row!.author_id),
+    // A background job: wait for its result (a failed lookup fails the job, see onError).
+    mutationFn: async () =>
+      waitForAuthorLookup<DiscoverAliasesResponse>(await discoverAuthorAliases(row!.author_id)),
     onSuccess: (data) => {
+      if (!data) return
       setOrcidDiscovery(data)
-      if (data.lookup_error) {
-        errorToast('ORCID lookup failed', `${data.lookup_error}. Nothing was checked, try again.`)
-      } else if (!data.orcid) {
+      if (!data.orcid) {
         toast({
           title: 'No ORCID on OpenAlex',
           description:

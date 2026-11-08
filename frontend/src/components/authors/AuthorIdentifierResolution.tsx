@@ -13,7 +13,7 @@ import {
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { useAcceptUnidentified } from '@/components/authors/useAcceptUnidentified'
-import { useToast, errorToast } from '@/hooks/useToast'
+import { useToast } from '@/hooks/useToast'
 import { describeIdentityOutcome, type IdentityOutcomeMessage } from '@/lib/activity'
 import { authorActionFailed } from '@/lib/authorActions'
 import { formatDayTime } from '@/lib/format'
@@ -125,11 +125,7 @@ export function AuthorIdentifierResolution({ author, onAccepted }: AuthorIdentif
         })
       }
     },
-    onError: () =>
-      errorToast(
-        'Manual Scholar search failed',
-        'Google Scholar scraping failed or is disabled in settings.',
-      ),
+    onError: (err) => authorActionFailed(queryClient, 'Manual Scholar search failed', err),
   })
 
   // The one identifier save; the identity job checks what was typed and the tab

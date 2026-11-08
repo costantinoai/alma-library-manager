@@ -201,8 +201,24 @@ export interface WaitForJobOptions {
 }
 
 /**
+ * `waitForJob` stopped waiting, the job did not stop: it may still be running
+ * and succeed. A timeout is not a failure, so callers can say so
+ * (`authorActionFailed`), instead of "Could not …".
+ */
+export class JobWaitTimeout extends Error {
+  readonly jobId: string
+
+  constructor(jobId: string) {
+    super(`Job ${jobId} is still running; its result will show in Activity`)
+    this.name = 'JobWaitTimeout'
+    this.jobId = jobId
+  }
+}
+
+/**
  * Poll `GET /activity/{job_id}` until the job reaches a terminal state and
- * return its `result` payload. Rejects on `failed` / `cancelled` / timeout.
+ * return its `result` payload. Rejects on `failed` / `cancelled`, and with a
+ * `JobWaitTimeout` when the wait runs out while the job is still going.
  *
  * The default poll interval is 500ms (fast enough for interactive search,
  * cheap because each poll is a single indexed lookup) and the default timeout
@@ -227,7 +243,7 @@ export async function waitForJob<T>(jobId: string, opts: WaitForJobOptions = {})
     opts.onProgress?.(st)
     await new Promise<void>((resolve) => setTimeout(resolve, intervalMs))
   }
-  throw new Error(`Timeout waiting for job ${jobId}`)
+  throw new JobWaitTimeout(jobId)
 }
 
 /**
@@ -860,7 +876,11 @@ export interface IdentityLookupResult {
   identity?: IdentityLookupOutcome
 }
 
-/** Wait for an author lookup job (the identity job, or a background follow) and return its result; null without a job. */
+/**
+ * Wait for an author lookup job (the identity job, or a background follow) and
+ * return its result; null without a job. After 180 s it rejects with a
+ * `JobWaitTimeout`: the lookup keeps running, `authorActionFailed` says so.
+ */
 export function waitForAuthorLookup<T = IdentityLookupResult>(
   lookup: { job_id?: string | null } | null | undefined,
 ): Promise<T | null> {
@@ -961,7 +981,6 @@ export interface Settings {
   api_call_delay?: string
   database?: string
   id_resolution_semantic_scholar_enabled?: boolean
-  id_resolution_orcid_enabled?: boolean
   id_resolution_scholar_scrape_auto_enabled?: boolean
   id_resolution_scholar_scrape_manual_enabled?: boolean
 }
@@ -3093,8 +3112,6 @@ export interface DiscoverAliasesResponse {
   primary_display_name: string
   primary_openalex_id: string
   orcid: string | null
-  /** The lookup itself failed: this says nothing about the ORCID. */
-  lookup_error?: string
   aliases: Array<{
     openalex_id: string
     display_name: string
@@ -3107,9 +3124,12 @@ export interface DiscoverAliasesResponse {
   }>
 }
 
-export function discoverAuthorAliases(
-  authorId: string,
-): Promise<DiscoverAliasesResponse> {
+/**
+ * Look for the author's split OpenAlex profiles: a background job (one per
+ * author). Wait on it with `waitForAuthorLookup<DiscoverAliasesResponse>`; a
+ * failed OpenAlex lookup fails the job with the reason.
+ */
+export function discoverAuthorAliases(authorId: string): Promise<JobEnvelope> {
   return api.post(`/authors/${encodeURIComponent(authorId)}/discover-aliases`)
 }
 
@@ -3221,17 +3241,8 @@ export interface ActivityOperationResponse {
   processed?: number
 }
 
-export interface RepairAuthorResponse extends ActivityOperationResponse {
-  author_id?: string
-  repaired_fields?: string[]
-  openalex_id?: string | null
-  scholar_id?: string | null
-  refreshed?: boolean
-  refresh_result?: Record<string, unknown> | null
-  resolution?: Record<string, unknown>
-}
-
-export function repairAuthor(authorId: string): Promise<RepairAuthorResponse> {
+/** Repair one author's identifiers: always a background job; Activity shows its result. */
+export function repairAuthor(authorId: string): Promise<JobEnvelope> {
   return api.post(`/authors/${encodeURIComponent(authorId)}/repair`)
 }
 

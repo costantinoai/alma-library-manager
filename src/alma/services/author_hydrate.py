@@ -99,13 +99,28 @@ OPENALEX_AUTHOR_FIELDS_KEY = (
     "openalex_authors:"
     + hashlib.sha1(OPENALEX_AUTHOR_SELECT.encode("utf-8")).hexdigest()[:12]
 )
-ORCID_FIELDS_KEY = "orcid_record_v1"
+# v2: the profile purpose reads `researcher-urls` and writes the Google Scholar
+# id (ledger 106 step 6e). A v1 profile stamp never read them;
+# `reconcile_author_ledger` re-asks those once.
+ORCID_FIELDS_KEY = "orcid_record_v2"
 # v2: `aliases` left the S2 author projection (2026-11-07). Under v1 every
 # `/author/batch` call answered 400 and each author was stamped "not found";
 # `reconcile_author_ledger` retries those v1 stamps once.
 S2_AUTHOR_FIELDS_KEY = "s2_author_v2"
-_S2_AUTHOR_FIELDS_KEY_BROKEN = "s2_author_v1"
 CROSSREF_AUTHOR_FIELDS_KEY = "crossref_author_orcid_v1"
+
+#: Ledger stamps written under a contract that has since changed, re-asked ONCE
+#: by `reconcile_author_ledger`: (source, purpose, old fields key, statuses,
+#: reason or None for any, why). A row re-armed to `pending` is fetched under
+#: the current key, so it never matches again. Add a line here when a source's
+#: contract changes what a settled row would have read; never a second re-arm.
+_OLD_CONTRACT_STAMPS: tuple[tuple[str, str, str, tuple[str, ...], str | None, str], ...] = (
+    # Every S2 author batch 400'd on `aliases`; each author was stamped not found.
+    ("semantic_scholar", "profile", "s2_author_v1", ("terminal_no_match",), "semantic_scholar_author_not_found",
+     "rearmed_after_s2_aliases_fix"),
+    # The ORCID profile purpose did not read researcher-urls, so no Scholar id.
+    ("orcid", "profile", "orcid_record_v1", ("enriched", "unchanged"), None, "rearmed_for_orcid_researcher_urls"),
+)
 
 SOURCE_PURPOSES: dict[str, tuple[str, ...]] = {
     OPENALEX_SOURCE: (PROFILE_PURPOSE, AFFILIATION_PURPOSE, ALIASES_PURPOSE),
@@ -127,11 +142,13 @@ def reconcile_author_ledger(conn: sqlite3.Connection) -> dict[str, int]:
       `SOURCE_PURPOSES` (today: S2 `aliases`) is work no selector picks; a pending
       one made the drain schedule empty sweeps forever. Such rows describe work
       ALMa no longer does, so they are deleted, whatever their state.
-    - **Retry the S2 "not found" stamps of the broken contract once.** Under
+    - **Re-ask stamps of an old contract once** (`_OLD_CONTRACT_STAMPS`). Under
       `s2_author_v1` every S2 author batch failed on `aliases` and each author was
-      stamped `terminal_no_match` ("semantic_scholar_author_not_found"). A genuine
-      v1 miss cannot be told apart from a poisoned one, so all v1 not-found stamps
-      go back to `pending` once; the next fetch writes them under the current key.
+      stamped `terminal_no_match` ("semantic_scholar_author_not_found"); a genuine
+      v1 miss cannot be told apart from a poisoned one. Under `orcid_record_v1`
+      the profile purpose never read the ORCID researcher links (the Scholar id).
+      Those rows go back to `pending` once; the next fetch writes them under the
+      current key.
 
     Returns the counts; the caller logs them. Writes through `write_section`; no
     network.
@@ -150,23 +167,27 @@ def reconcile_author_ledger(conn: sqlite3.Connection) -> dict[str, int]:
             """,
             (*SOURCE_PURPOSES.keys(), WORKS_PURPOSE, *served_params),
         ).rowcount
-        rearmed = conn.execute(
-            """
-            UPDATE author_enrichment_status
-            SET status = ?, reason = 'rearmed_after_s2_aliases_fix', attempts = 0,
-                next_retry_at = NULL, updated_at = ?
-            WHERE source = ? AND purpose = ? AND fields_key = ?
-              AND status = ? AND reason = 'semantic_scholar_author_not_found'
-            """,
-            (
-                PENDING_STATUS,
-                _utcnow_iso(),
-                S2_SOURCE,
-                PROFILE_PURPOSE,
-                _S2_AUTHOR_FIELDS_KEY_BROKEN,
-                TERMINAL_NO_MATCH_STATUS,
-            ),
-        ).rowcount
+        rearmed = 0
+        for source, purpose, old_key, statuses, reason, why in _OLD_CONTRACT_STAMPS:
+            reason_clause = "AND reason = ?" if reason is not None else ""
+            rearmed += conn.execute(
+                f"""
+                UPDATE author_enrichment_status
+                SET status = ?, reason = ?, attempts = 0, next_retry_at = NULL, updated_at = ?
+                WHERE source = ? AND purpose = ? AND fields_key = ?
+                  AND status IN ({','.join('?' for _ in statuses)}) {reason_clause}
+                """,
+                (
+                    PENDING_STATUS,
+                    why,
+                    _utcnow_iso(),
+                    source,
+                    purpose,
+                    old_key,
+                    *statuses,
+                    *([reason] if reason is not None else []),
+                ),
+            ).rowcount or 0
     return {"retired_unserved": int(retired or 0), "rearmed_old_contract": int(rearmed or 0)}
 
 
@@ -355,6 +376,21 @@ def record_author_works_outcome(
             retry_after=WORKS_RETRY_AFTER,
         )
     return len(rows)
+
+
+def has_author_works_outcome(conn: sqlite3.Connection, author_id: str) -> bool:
+    """Whether a works fetch outcome (any status) was ever stamped for this author row.
+
+    False means nobody ever fetched the author's works: the works lane has
+    nothing of its own for this author yet. A pure read.
+    """
+    return (
+        conn.execute(
+            "SELECT 1 FROM author_enrichment_status WHERE author_id = ? AND source = ? AND purpose = ? LIMIT 1",
+            (author_id, OPENALEX_SOURCE, WORKS_PURPOSE),
+        ).fetchone()
+        is not None
+    )
 
 
 def authors_needing_works_sql() -> str:

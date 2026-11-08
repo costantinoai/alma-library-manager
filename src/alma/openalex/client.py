@@ -1574,130 +1574,90 @@ def resolve_openalex_candidates_from_scholar(
     *,
     intent: ScholarIntent = "auto",
 ) -> list[dict[str, object]]:
-    """Resolve OpenAlex author candidates using Google Scholar metadata (name, affiliation, and one work).
+    """OpenAlex author candidates for a Google Scholar profile: the identity ladder's Scholar rung.
 
     Returns no candidates, with no contact, unless `scholarly_client` allows
     this ``intent`` (D14). ``manual`` is for a person asking; everything else is
     ``auto``.
 
-    Strategy:
-    1. Use `scholarly` to fetch author name, affiliation, and at least one publication title.
-    2. Query OpenAlex `works` endpoint with the publication title.
-    3. Collect authors from matching works whose names align with the Scholar author's name.
-    4. For each candidate OpenAlex author, fetch ORCID and last_known_institution.
-    5. Compute a simple confidence score and return candidates.
+    1. Read the Scholar profile: name, affiliation, one publication title.
+    2. Ask THE title search (`search_works_by_title`) for that title; a hit
+       counts only when the papers' title rule (`_accept_match`) says it is the
+       same paper.
+    3. On those works, keep the authors THE name rule (`_author_name_alignment`)
+       says carry the Scholar name; an affiliation match adds a point.
+    4. No work matched: the one author search by name.
 
-    Returns a list of candidates sorted by score desc.
+    Every failure is a source error the ladder records (``retryable``), never
+    "nobody": a Scholar profile that could not be read raises
+    `SourceRequestError` (``google_scholar``); a failed OpenAlex search raises
+    its own. Network-off and quota refusals propagate. Top 3, best first.
     """
-    name = None
-    affiliation = None
-    sample_title = None
-    candidates: dict[str, dict[str, object]] = {}
+    from alma.core.resolution import _author_name_alignment
+    from alma.services.title_resolution import _accept_match
 
-    # Step 1: fetch from Scholar
     _sch = scholarly_client(intent)
     if _sch is None:
         return []
+    # 1. The Scholar profile. `scholarly` raises its own exceptions for blocks,
+    # captchas and timeouts: each is "could not ask", not "no such profile".
     try:
-        a = _sch.search_author_id(scholar_id)
-        a = _sch.fill(a)
-        name = (a or {}).get("name")
-        affiliation = (a or {}).get("affiliation") or (a or {}).get("organization")
-        pubs = (a or {}).get("publications") or []
-        if isinstance(pubs, list) and pubs:
-            # Prefer the most recent filled pub title; otherwise first available title
-            try:
-                # Sometimes need to fill a publication to get full title; but we avoid network here
-                sample_title = (pubs[0] or {}).get("bib", {}).get("title")
-            except Exception:
-                sample_title = None
-    except Exception as e:
-        logger.warning(f"Scholar fetch failed for {scholar_id}: {e}")
+        profile = _sch.fill(_sch.search_author_id(scholar_id)) or {}
+    except ExternalAccessError:
+        raise
+    except Exception as exc:
+        raise SourceRequestError(
+            f"Google Scholar profile {scholar_id} could not be read: {type(exc).__name__}: {exc}",
+            source="google_scholar",
+        ) from exc
+    name = str(profile.get("name") or "").strip()
+    affiliation = str(profile.get("affiliation") or profile.get("organization") or "").strip()
+    pubs = profile.get("publications") or []
+    first = pubs[0] if isinstance(pubs, list) and pubs and isinstance(pubs[0], dict) else {}
+    sample_title = str((first.get("bib") or {}).get("title") or "").strip()
 
-    # No sample title? Still try author search fallback
-    client = get_client()
-    if sample_title:
-        try:
-            params = {
-                "search": sample_title,
-                "per-page": 25,
-                "select": ",".join([
-                    "id",
-                    "display_name",
-                    "authorships",
-                    "primary_location",
-                    "doi",
-                ]),
+    candidates: dict[str, dict[str, object]] = {}
+    if sample_title and name:
+        # 2 + 3. THE title search; a failure raises (the ladder records it).
+        for work in search_works_by_title(sample_title, per_page=5):
+            w_title = str(work.get("display_name") or work.get("title") or "")
+            same_paper, _similarity = _accept_match(sample_title, None, w_title, None)
+            if not same_paper:
+                continue
+            matched = {
+                "title": w_title,
+                "id": work.get("id"),
+                "doi": work.get("doi"),
+                "url": (work.get("primary_location") or {}).get("landing_page_url") or (work.get("id") or ""),
             }
-            r = client.get("/works", params=params, timeout=30)
-            r.raise_for_status()
-            works = (r.json() or {}).get("results", []) or []
-            for w in works:
-                w_title = (w or {}).get("display_name") or ""
-                # Accept loose match if title contains our sample substring (case-insensitive)
-                if sample_title and sample_title.lower() not in (w_title or "").lower():
+            for authorship in work.get("authorships") or []:
+                author = (authorship or {}).get("author") or {}
+                aid = str(author.get("id") or "").strip()
+                aname = str(author.get("display_name") or "").strip()
+                alignment = _author_name_alignment(name, aname)
+                if not aid or alignment <= 0.0:
+                    continue  # the name rule says this is someone else (a co-author)
+                inst_names = [
+                    str(i.get("display_name") or "").strip()
+                    for i in (authorship.get("institutions") or [])
+                    if isinstance(i, dict)
+                ]
+                inst_hit = bool(affiliation) and any(affiliation.lower() in n.lower() for n in inst_names if n)
+                score = round(1.0 + 3.0 * alignment + (1.0 if inst_hit else 0.0), 3)
+                if aid in candidates:
+                    candidates[aid]["score"] = round(float(candidates[aid]["score"]) + score, 3)  # seen again
                     continue
-                authorships = (w or {}).get("authorships") or []
-                for a in authorships:
-                    auth = (a or {}).get("author") or {}
-                    aid = (auth.get("id") or "").strip()
-                    aname = (auth.get("display_name") or "").strip()
-                    if not aid or not aname:
-                        continue
+                candidates[aid] = {
+                    "openalex_id": aid,
+                    "display_name": aname,
+                    "orcid": None,
+                    "institution": inst_names[0] if inst_names else "",
+                    "matched_work": matched,
+                    "name_alignment": round(alignment, 3),
+                    "score": score,
+                }
 
-                    # FILTER: Only include authors whose name matches the Scholar author
-                    # Skip co-authors with unrelated names
-                    if not name:
-                        continue
-
-                    scholar_last = name.split()[-1].lower() if name else ""
-                    candidate_last = aname.split()[-1].lower() if aname else ""
-
-                    # Skip if last names don't match at all
-                    if scholar_last and candidate_last and scholar_last != candidate_last:
-                        continue
-
-                    # Name alignment scoring (only for candidates that pass the filter)
-                    score = 1
-                    if name and aname and aname.lower() == name.lower():
-                        score += 3  # Exact match
-                    elif name and aname and (name.split()[0].lower() in aname.lower()):
-                        score += 2  # First name match
-                    # Institution overlap heuristic
-                    insts = (a.get("institutions") or [])
-                    inst_names = [ (i.get("display_name") or "").strip() for i in insts if isinstance(i, dict) ]
-                    inst_hit = False
-                    if affiliation:
-                        for nm in inst_names:
-                            if nm and affiliation.lower() in nm.lower():
-                                inst_hit = True
-                                break
-                    if inst_hit:
-                        score += 1
-                    # Matched work is the one we used
-                    matched = {
-                        "title": w_title,
-                        "id": (w or {}).get("id"),
-                        "doi": (w or {}).get("doi"),
-                        "url": ((w or {}).get("primary_location") or {}).get("landing_page_url") or ((w or {}).get("id") or ""),
-                    }
-                    if aid not in candidates:
-                        candidates[aid] = {
-                            "openalex_id": aid,
-                            "display_name": aname,
-                            "orcid": None,
-                            "institution": inst_names[0] if inst_names else "",
-                            "matched_work": matched,
-                            "score": score,
-                        }
-                    else:
-                        # Boost score if we see the same author again
-                        candidates[aid]["score"] = int(candidates[aid]["score"]) + score
-        except Exception as e:
-            logger.warning(f"OpenAlex works search failed for '{sample_title}': {e}")
-
-    # Fallback: author search by name only, through the one author search. A
-    # failed search raises; the identity resolver records it (ledger 106 step 6a).
+    # 4. No work matched: the one author search by name (a failure raises).
     if not candidates and name:
         for rec in search_authors(name, per_page=10):
             aid = rec.ids.get(OPENALEX)
@@ -1715,12 +1675,9 @@ def resolve_openalex_candidates_from_scholar(
     # candidates once, through the one author lookup (ledger 106 step 6b).
     out: list[dict[str, object]] = []
     for aid, cand in candidates.items():
-        normalized_aid = _normalize_openalex_author_id(aid)
-        cand["openalex_url"] = f"https://openalex.org/{normalized_aid}"
+        cand["openalex_url"] = f"https://openalex.org/{_normalize_openalex_author_id(aid)}"
         out.append(cand)
-
-    out.sort(key=lambda x: int(x.get("score") or 0), reverse=True)
-    # Return only top 3 candidates to avoid overwhelming the user with irrelevant matches
+    out.sort(key=lambda x: float(x.get("score") or 0), reverse=True)
     return out[:3]
 
 

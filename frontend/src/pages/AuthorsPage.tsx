@@ -35,6 +35,7 @@ import {
 } from '@/components/authors/AuthorsNeedsAttentionSection'
 import { useAuthorAttentionRouter } from '@/components/authors/useAuthorAttentionRouter'
 import { describeIdentityOutcome } from '@/lib/activity'
+import { authorActionFailed } from '@/lib/authorActions'
 import { invalidateQueries } from '@/lib/queryHelpers'
 import { buildHashRoute, useHashRoute } from '@/lib/hashRoute'
 import { cn } from '@/lib/utils'
@@ -151,7 +152,7 @@ export function AuthorsPage() {
           void invalidateQueries(queryClient, ['authors'], ['library-followed-authors'], ['author-detail'])
           if (result) toast(describeIdentityOutcome(created.name, result.identity))
         })
-        .catch((err) => errorToast(`Could not look up ${created.name}`, getApiErrorMessage(err)))
+        .catch((err) => authorActionFailed(queryClient, `Could not look up ${created.name}`, err))
     },
     onError: (err, payload) => {
       // Name WHO failed and WHY — the backend detail carries the specific

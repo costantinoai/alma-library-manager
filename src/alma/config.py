@@ -90,7 +90,6 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # dedicated channel is simply nicer — digests bury the links you send.
     "slack_inbox_channel": None,
     "id_resolution_semantic_scholar_enabled": True,
-    "id_resolution_orcid_enabled": True,
     # Google Scholar scraping is opt-in and OFF by default everywhere (D14):
     # auto AND manual scrape both default False, alongside the openalex backend
     # default above. Scholar serves abstracts/identity some venues hide, but it

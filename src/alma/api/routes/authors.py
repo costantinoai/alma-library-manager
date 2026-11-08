@@ -22,7 +22,7 @@ from alma.api.deps import (  # internal helpers for path resolution
     normalize_author_id,
     open_db_connection,
 )
-from alma.api.helpers import background_mode_requested, raise_internal
+from alma.api.helpers import raise_internal
 from alma.api.models import (
     AuthorCreate,
     AuthorCreateResponse,
@@ -229,7 +229,6 @@ def _id_resolution_settings() -> dict[str, bool]:
     cfg = get_all_settings()
     return {
         "semantic_scholar_enabled": bool(cfg.get("id_resolution_semantic_scholar_enabled", True)),
-        "orcid_enabled": bool(cfg.get("id_resolution_orcid_enabled", True)),
         "scholar_scrape_auto_enabled": bool(cfg.get("id_resolution_scholar_scrape_auto_enabled", False)),
         "scholar_scrape_manual_enabled": bool(cfg.get("id_resolution_scholar_scrape_manual_enabled", False)),
     }
@@ -311,9 +310,10 @@ def _resolve_and_persist_author_identity(
     )
     # Nothing found while a source could not be asked (outage, 429): the
     # resolver says `error`, never `no_match` (ledger 106 step 6a). The job fails
-    # loudly and the row keeps its state; a later refresh asks again. A stored id
-    # OpenAlex answered "no such author" for is an answer, persisted below.
-    if identity.status == "error" and not identity.openalex_id_gone:
+    # loudly and the row keeps its state (the writer would keep it too); a later
+    # refresh asks again. A stored id OpenAlex answered "no such author" for is
+    # an answer, persisted below.
+    if identity.outage:
         failed = ", ".join(sorted({str(e.source) for e in identity.source_errors})) or "a source"
         raise RuntimeError(f"Could not ask {failed}. Nothing was changed, try again later.")
 
@@ -604,10 +604,16 @@ def _set_resolution_status(
     status_value: str,
     reason: str,
 ) -> None:
+    """Write a status where no resolution exists (the resolver raised), through the one sticky rule.
+
+    A crash found no contradiction, so a person's verdict (`resolved_manual`,
+    `dismissed`) stays. Everywhere a resolution exists, THE identity writer
+    (`persist_identity_result`) writes the status, nothing else.
+    """
     status_norm = (status_value or "unresolved").strip().lower()
     if status_norm not in _RESOLUTION_STATUSES:
         status_norm = "unresolved"
-    status_norm = sticky_resolution_status(db, author_id, status_norm)
+    status_norm = sticky_resolution_status(db, author_id, status_norm, contradiction=False)
     db.execute(
         """
         UPDATE authors
@@ -2665,7 +2671,8 @@ def undo_not_same_person(
         "Looks up the author's ORCID on OpenAlex and queries every "
         "OpenAlex author profile sharing that ORCID. ORCID is "
         "person-level and verified, so co-occurrence is high-"
-        "confidence evidence of a split profile. Returns the alias "
+        "confidence evidence of a split profile. Runs as a background "
+        "job in Activity (one per author); its result carries the alias "
         "list for the user to merge via /merge-profiles. Read-only — "
         "does not modify any rows."
     ),
@@ -2675,7 +2682,23 @@ def discover_author_aliases(
     db: sqlite3.Connection = Depends(get_db),
     _user: dict = Depends(get_current_user),
 ):
-    from alma.application.author_merge import annotate_discovered_aliases, discover_aliases_via_orcid
+    """Find this author's split OpenAlex profiles, as a background job (no provider call in the request).
+
+    The request checks the author and its OpenAlex id; the job asks OpenAlex
+    and annotates each alias (merge by row or by id, or refused). A failed
+    OpenAlex lookup fails the job with the reason: nothing was checked.
+    """
+    from alma.api.scheduler import (
+        activity_envelope,
+        add_job_log,
+        find_active_job,
+        schedule_immediate,
+        set_job_status,
+    )
+    from alma.application.author_merge import (
+        annotate_discovered_aliases,
+        discover_aliases_via_orcid,
+    )
 
     row = db.execute(
         "SELECT id, name, openalex_id FROM authors WHERE id = ?", (author_id,),
@@ -2688,11 +2711,37 @@ def discover_author_aliases(
             status_code=400,
             detail="Author has no OpenAlex ID — set one first via /identifiers",
         )
-    summary = discover_aliases_via_orcid(primary_oid)
-    summary["aliases"] = annotate_discovered_aliases(db, author_id, summary["aliases"])
-    summary["primary_author_id"] = author_id
-    summary["primary_display_name"] = str(row["name"] or "")
-    return summary
+    name = str(row["name"] or author_id)
+    operation_key = f"authors.discover_aliases:{normalize_author_id(author_id)}"
+    existing = find_active_job(operation_key)
+    if existing:
+        return activity_envelope(
+            str(existing.get("job_id") or ""), status="already_running", operation_key=operation_key,
+            message=f"Already looking for other profiles of {name}",
+        )
+    job_id = f"author_discover_aliases_{uuid.uuid4().hex[:10]}"
+    set_job_status(job_id, status="queued", operation_key=operation_key, trigger_source="user",
+                   started_at=utcnow().isoformat(), message=f"Looking for other profiles of {name}")
+
+    def _runner() -> dict:
+        summary = discover_aliases_via_orcid(primary_oid)  # network first, no connection held
+        if summary.get("lookup_error"):
+            raise RuntimeError(f"Could not ask OpenAlex: {summary['lookup_error']}. Nothing was checked, try again.")
+        conn = open_db_connection()
+        try:
+            summary["aliases"] = annotate_discovered_aliases(conn, author_id, summary["aliases"])
+        finally:
+            conn.close()
+        summary["primary_author_id"] = author_id
+        summary["primary_display_name"] = name
+        add_job_log(job_id, f"ORCID aliases for {name}: {len(summary['aliases'])}", step="discover_aliases",
+                    data={"orcid": summary.get("orcid"), "count": len(summary["aliases"])})
+        return summary
+
+    schedule_immediate(job_id, _runner)
+    return _immediate_job_response(
+        job_id, operation_key=operation_key, queued_message=f"Looking for other profiles of {name}"
+    )
 
 
 @router.get(
@@ -3479,13 +3528,11 @@ def history_backfill_author(
 )
 def repair_author(
     author_id: str,
-    background: bool | None = Query(
-        default=None,
-        description="Run as a background Activity job when the scheduler is enabled",
-    ),
     db: sqlite3.Connection = Depends(get_db),
     user: dict = Depends(get_current_user),
 ):
+    """Repair one author's identifiers and refreshability, always as a background job in Activity."""
+
     def _run_repair(conn: sqlite3.Connection) -> dict[str, Any]:
         db = conn
         row = db.execute(
@@ -3571,30 +3618,8 @@ def repair_author(
             except Exception as exc:
                 resolution_notes.append(f"refresh_failed:{type(exc).__name__}")
 
-        # Terminal status write — gated unit (the refresh above ran on a clean
-        # connection and committed its own writes).
-        with write_section(db, label="repair_author final status"):
-            if repaired_fields:
-                _set_resolution_status(
-                    db,
-                    author_id,
-                    resolution.status if resolution.status in _RESOLUTION_STATUSES else "resolved_auto",
-                    "; ".join(note for note in resolution_notes if note) or "Repaired author identifiers",
-                )
-            elif current_openalex:
-                _set_resolution_status(
-                    db,
-                    author_id,
-                    resolution.status if resolution.status in _RESOLUTION_STATUSES else "resolved_manual",
-                    "; ".join(note for note in resolution_notes if note) or "Author already refreshable",
-                )
-            else:
-                _set_resolution_status(
-                    db,
-                    author_id,
-                    "needs_manual_review",
-                    "; ".join(note for note in resolution_notes if note) or "Automatic repair could not resolve a refreshable bridge",
-                )
+        # No second status write: THE identity writer above stored the status
+        # through the one sticky rule, and it stands (release audit F3).
 
         return {
             "author_id": author_id,
@@ -3604,17 +3629,16 @@ def repair_author(
             "refreshed": refreshed,
             "refresh_result": refresh_result,
             "status": "completed" if repaired_fields or refreshed else ("needs_manual_review" if not current_openalex else "noop"),
+            "notes": resolution_notes,
             "resolution": {
                 "status": resolution.status,
+                "written": written["status"],  # what the row holds now (`kept_outage`: untouched)
                 "reason": resolution.reason,
                 "confidence": resolution.confidence,
             },
         }
 
     try:
-        if not background_mode_requested(background):
-            return _run_repair(db)
-
         row = db.execute("SELECT name FROM authors WHERE id = ?", (author_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Author not found")
@@ -3977,11 +4001,56 @@ def identity_profile_refresh_author(
     db: sqlite3.Connection = Depends(get_db),
     user: dict = Depends(get_current_user),
 ):
-    """Look the author up again (identity + profile), always as a background job in Activity."""
-    row = db.execute("SELECT name FROM authors WHERE id = ?", (author_id,)).fetchone()
+    """Look the author up again (identity + profile), always as a background job in Activity.
+
+    A followed author whose works were never fetched (Add author's lookup failed,
+    so its backfill never ran) gets the works backfill after this lookup too.
+    """
+    from alma.services.author_hydrate import has_author_works_outcome
+
+    row = db.execute("SELECT name, author_type FROM authors WHERE id = ?", (author_id,)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Author not found")
-    return _schedule_identity_lookup(author_id, author_name=row["name"] or author_id)
+    then_backfill = str(row["author_type"] or "") == "followed" and not has_author_works_outcome(db, author_id)
+    return _schedule_identity_lookup(author_id, author_name=row["name"] or author_id, then_backfill=then_backfill)
+
+
+#: Identity lookups that can still be told to start the works backfill when they
+#: end: job id -> wanted. An entry lives from scheduling until the runner decides
+#: (`_finish_identity_lookup`); a joining ask that wants the backfill sets it.
+_LOOKUP_WANTS_BACKFILL: dict[str, bool] = {}
+_LOOKUP_BACKFILL_LOCK = threading.Lock()
+
+
+def _finish_identity_lookup(job_id: str, author_id: str, result: dict | None) -> dict | None:
+    """The end of THE identity job: close it to joins, then queue the works backfill if one was asked for.
+
+    ``result`` is None when the lookup failed: nothing is queued (the failure is
+    the job's). The backfill needs an OpenAlex id and runs as this job's child,
+    without asking the ladder again. Returns the backfill envelope or None.
+    """
+    with _LOOKUP_BACKFILL_LOCK:
+        wanted = _LOOKUP_WANTS_BACKFILL.pop(job_id, False)
+    if not (wanted and result and (result.get("identity") or {}).get("openalex_id")):
+        return None
+    return schedule_followed_author_historical_backfill(
+        author_id, trigger="identity_lookup", parent_job_id=job_id, identity_checked=True
+    )
+
+
+def _ask_running_lookup_for_backfill(job_id: str, author_id: str, *, parent_job_id: str | None) -> None:
+    """A second ask that wants the works backfill joins the running lookup without losing it.
+
+    The running job is told, and queues the backfill when it ends. A job that can
+    no longer be told (past its decision point, or not started by this process)
+    gets the backfill queued now; that backfill checks the identity itself.
+    """
+    with _LOOKUP_BACKFILL_LOCK:
+        told = job_id in _LOOKUP_WANTS_BACKFILL
+        if told:
+            _LOOKUP_WANTS_BACKFILL[job_id] = True
+    if not told:
+        schedule_followed_author_historical_backfill(author_id, trigger="identity_lookup", parent_job_id=parent_job_id)
 
 
 def _schedule_identity_lookup(
@@ -3996,7 +4065,9 @@ def _schedule_identity_lookup(
 
     ``then_backfill``: a newly followed author's works backfill runs next, as
     this job's child in Activity and without asking the ladder again, once the
-    author has an OpenAlex id (Add author by ORCID only gets it here).
+    author has an OpenAlex id (Add author by ORCID only gets it here). A second
+    ask that wants it while this job runs joins and still gets it
+    (`_ask_running_lookup_for_backfill`).
 
     Every route that needs a provider lookup for an author (Retry, Add author,
     follow from a paper without an author id, the identifier saves, the
@@ -4016,14 +4087,20 @@ def _schedule_identity_lookup(
     operation_key = f"authors.identity_profile_refresh:{normalize_author_id(author_id)}"
     existing = find_active_job(operation_key)
     if existing:
+        running_id = str(existing.get("job_id") or "")
+        if then_backfill:
+            _ask_running_lookup_for_backfill(running_id, author_id, parent_job_id=parent_job_id)
         return activity_envelope(
-            str(existing.get("job_id") or ""),
+            running_id,
             status="already_running",
             operation_key=operation_key,
             message=f"Already looking up {author_name}",
         )
 
     job_id = f"author_identity_profile_{uuid.uuid4().hex[:10]}"
+    # Registered before the job is visible, so any join that finds it can tell it.
+    with _LOOKUP_BACKFILL_LOCK:
+        _LOOKUP_WANTS_BACKFILL[job_id] = then_backfill
     set_job_status(
         job_id,
         status="queued",
@@ -4036,15 +4113,18 @@ def _schedule_identity_lookup(
     add_job_log(job_id, f"Queued identity/profile lookup for {author_name}", step="queued")
 
     def _runner() -> dict:
-        conn = open_db_connection()
+        result: dict | None = None
         try:
-            result = _refresh_author_identity_profile_impl(conn, author_id, job_id=job_id)
+            conn = open_db_connection()
+            try:
+                result = _refresh_author_identity_profile_impl(conn, author_id, job_id=job_id)
+            finally:
+                conn.close()
         finally:
-            conn.close()
-        if then_backfill and (result.get("identity") or {}).get("openalex_id"):
-            result["backfill"] = schedule_followed_author_historical_backfill(
-                author_id, trigger="identity_lookup", parent_job_id=job_id, identity_checked=True
-            )
+            # Closes the job to joins even when the lookup failed (then nothing is queued).
+            backfill = _finish_identity_lookup(job_id, author_id, result)
+        if backfill:
+            result["backfill"] = backfill
         return result
 
     schedule_immediate(job_id, _runner)
@@ -4063,11 +4143,10 @@ def _schedule_identity_lookup(
 )
 def deep_refresh_author(
     author_id: str,
-    background: bool = Query(True, description="Run as background job and track in Activity"),
     db: sqlite3.Connection = Depends(get_db),
     user: dict = Depends(get_current_user),
 ):
-    """Deep refresh: full re-fetch of all publications ignoring ``last_fetched_at``.
+    """Deep refresh: full re-fetch of all publications ignoring ``last_fetched_at``, always a background job.
 
     This always uses the configured ``from_year`` from settings (not the
     last-fetched timestamp), ensuring a complete re-fetch of the author's publication history.
@@ -4079,14 +4158,6 @@ def deep_refresh_author(
         schedule_immediate,
         set_job_status,
     )
-
-    if not background:
-        try:
-            return _refresh_author_cache_impl(db, author_id, mode="deep")
-        except HTTPException:
-            raise
-        except Exception as e:
-            raise_internal(f"Deep refresh failed for author {author_id}", e)
 
     row = db.execute("SELECT name FROM authors WHERE id = ?", (author_id,)).fetchone()
     if not row:

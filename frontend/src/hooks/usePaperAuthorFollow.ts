@@ -8,7 +8,8 @@ import {
   waitForAuthorLookup,
   type AuthorFollowFromPaperResult,
 } from '@/api/client'
-import { useToast, errorToast} from '@/hooks/useToast'
+import { useToast, errorToast } from '@/hooks/useToast'
+import { authorActionFailed } from '@/lib/authorActions'
 import { invalidateQueries } from '@/lib/queryHelpers'
 import { normalizeAuthorName } from '@/lib/utils'
 
@@ -82,9 +83,7 @@ export function usePaperAuthorFollow() {
         description: `${data.author?.name ?? authorName} will contribute to Feed on the next refresh.`,
       })
     },
-    onError: (err) => {
-      errorToast('Could not follow author', err instanceof Error ? err.message : undefined)
-    },
+    onError: (err) => authorActionFailed(queryClient, 'Could not follow author', err),
     onSettled: () => {
       setPendingAuthorName(null)
     },
