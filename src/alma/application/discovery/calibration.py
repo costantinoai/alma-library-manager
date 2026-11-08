@@ -38,6 +38,7 @@ declared fallback priors. The explanation says so (``calibration`` is ``None``).
 from __future__ import annotations
 
 import logging
+import math
 import random
 import sqlite3
 from dataclasses import dataclass, field
@@ -46,7 +47,8 @@ from typing import Any
 from alma.ai.graph_versions import with_version
 from alma.application import materialized_views as mv
 from alma.core.scoring_math import interpolate_calibration
-from alma.core.sql_helpers import standalone_paper_sql, unjudged_candidate_sql
+from alma.core.sql_helpers import standalone_paper_sql, taste_paper_sql, unjudged_candidate_sql
+from alma.core.time import utcnow
 
 logger = logging.getLogger(__name__)
 
@@ -302,23 +304,61 @@ def build_scoring_calibration(conn: sqlite3.Connection) -> dict[str, Any]:
     }
 
 
-# When to rebuild: when the corpus or the Library changed SIGNIFICANTLY, not on
-# every save. The build scores hundreds of papers, so a fingerprint that moved
-# on each new vector would refit constantly for a table that would not change.
-# Each input is bucketed to a step that plausibly shifts a percentile table:
-# the Library by 5 papers, the embedding set by 250 vectors or a new day of
-# writes, feedback by 10 events, plus the model and the build version. A
-# rebuild is also deduped and served-stale-meanwhile by the view layer.
-_FINGERPRINT_SQL = with_version(
-    f"""
-    SELECT (SELECT COUNT(*) / 250 FROM publication_embeddings),
-           (SELECT COALESCE(SUBSTR(MAX(created_at), 1, 10), '') FROM publication_embeddings),
-           (SELECT COALESCE(value, '') FROM discovery_settings WHERE key = 'embedding_model'),
-           (SELECT COUNT(*) / 5 FROM papers WHERE {standalone_paper_sql('papers')} AND status = 'library'),
-           (SELECT COUNT(*) / 10 FROM feedback_events)
-    """,
-    CALIBRATION_VERSION,
-)
+# When to rebuild: when what the fit READS grew enough to move a percentile, or
+# the fit is old; never on vector traffic alone. The build scores hundreds of
+# papers (2.5-8 min per refit on the owner's corpus). The old fingerprint also
+# moved on every new day of vector writes and counted every model's vectors:
+# on the 1 Nov prod copy 2 of 5 refits moved nothing but that day (ledger 108
+# step 3). What the fit reads, and how each part is keyed:
+#
+# * the labels (standalone taste papers, i.e. the Library and papers rated up,
+#   plus feedback events) and the active model's vector pool, each by its size
+#   on a geometric scale, one step per GROWTH_STEP. Adding dn values to n moves
+#   any percentile by at most dn / (n + dn), so within a step no table entry
+#   moves by more than ~5 points: one verdict does not refit, and a vector
+#   rewritten in place or stored for another model moves nothing. A labelled
+#   paper's own vector enters through the pool step, not row by row;
+# * the embedding model;
+# * a maximum age, so what is not keyed (growth inside a step, papers enriched
+#   in place, citation ages) cannot keep a fit stale forever.
+#
+# A rebuild is deduped and served-stale-meanwhile by the view layer.
+
+#: Growth that refits, for the labels and for the vector pool: 5 % (~48 labels
+#: and ~730 vectors on the 1 Nov prod copy).
+GROWTH_STEP = 1.05
+
+#: A fit is refit at the first check after each boundary of this period, even
+#: when nothing it keys on moved: at most this old plus one check interval. Two
+#: light-mode timer ticks (168 h), so a Pi pays an age-only refit at most every
+#: other tick. Owner-confirmed 2026-11-08.
+MAX_AGE_DAYS = 14
+
+_FINGERPRINT_SQL = with_version("SELECT 'fit inputs: see _fit_inputs_fingerprint'", CALIBRATION_VERSION)
+
+_LABELS_SQL = f"""
+    SELECT (SELECT COUNT(*) FROM papers p WHERE {taste_paper_sql('p')} AND {standalone_paper_sql('p')})
+         + (SELECT COUNT(*) FROM feedback_events)
+"""
+
+
+def growth_step(count: int) -> int:
+    """``count`` on the GROWTH_STEP scale: it moves once per 5 % growth or shrinkage."""
+    return math.floor(math.log(count) / math.log(GROWTH_STEP)) if count > 0 else -1
+
+
+def _fit_inputs_fingerprint(conn: sqlite3.Connection) -> str:
+    """What the fit reads, as the view's content fingerprint. Pure reads."""
+    from alma.discovery.similarity import get_active_embedding_model
+
+    model = get_active_embedding_model(conn)
+    labels = int(conn.execute(_LABELS_SQL).fetchone()[0])
+    pool = int(
+        conn.execute("SELECT COUNT(*) FROM publication_embeddings WHERE model = ?", (model,)).fetchone()[0]
+    )
+    age_period = utcnow().toordinal() // MAX_AGE_DAYS
+    return repr((model, growth_step(labels), growth_step(pool), age_period))
+
 
 mv.register(
     mv.View(
@@ -326,6 +366,7 @@ mv.register(
         fingerprint_sql=_FINGERPRINT_SQL,
         build_fn=build_scoring_calibration,
         operation_key="materialize.scoring.calibration",
+        fingerprint_extra=_fit_inputs_fingerprint,
     )
 )
 

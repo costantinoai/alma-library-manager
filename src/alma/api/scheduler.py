@@ -2493,9 +2493,9 @@ def scoring_calibration_refresh_periodic() -> dict:
     """Freshness owner for ``scoring:calibration``.
 
     The derived scoring calibration (corpus percentile tables + family priors)
-    must follow the library as it grows: its fingerprint moves when the
-    embedding set, the Library or the feedback history changed SIGNIFICANTLY
-    (bucketed — see `calibration._FINGERPRINT_SQL`). A lens refresh already
+    must follow the library as it grows: its fingerprint moves when the labels
+    or the vector pool the fit reads grew by a 5 % step, or the fit reached its
+    maximum age (see `calibration._fit_inputs_fingerprint`). A lens refresh already
     checks it on the way in; this tick catches drift between refreshes so a
     long-idle install does not score its next deck against a stale corpus.
     `mv.get` is the whole logic: one cheap fingerprint SELECT when nothing
