@@ -8,6 +8,7 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Any
 
+from alma.core.db_write import write_section
 from alma.core.redaction import redact_sensitive_text
 from alma.core.sql_helpers import standalone_paper_sql
 from alma.core.time import utcnow
@@ -936,7 +937,9 @@ async def evaluate_digest(
 
     Two phases, per the SQLite write discipline: phase 1 gathers matches and
     performs every network send WITHOUT touching the DB; phase 2 records
-    dedup rows / history / last_evaluated_at. The caller owns the commit.
+    dedup rows / history / last_evaluated_at in ONE gated write section and
+    commits it. The caller holds no transaction and commits nothing; it must
+    not call this from inside a write unit (the network phase would hold it).
     """
     alert_row = db.execute("SELECT * FROM alerts WHERE id = ?", (digest_id,)).fetchone()
     if not alert_row:
@@ -1025,45 +1028,53 @@ async def evaluate_digest(
             }
 
     # ── Phase 2: record (writes only, network done) ────────────────────────
-    now = utcnow().isoformat()
-    for channel_name in channels:
-        ch_result = channel_results.get(channel_name, {"status": "unknown", "error": None})
-        new_papers = new_by_channel.get(channel_name, [])
-        if ch_result["status"] == "sent":
-            for key, _paper in new_papers:
-                db.execute(
-                    """
-                    INSERT OR IGNORE INTO alerted_publications (id, alert_id, paper_id, channel, alerted_at)
-                    VALUES (?, ?, ?, ?, ?)
-                    """,
-                    (uuid.uuid4().hex, digest_id, key, channel_name, now),
+    # One gated write section (writer gate + BEGIN IMMEDIATE), committed here.
+    # The callers used to commit this on their own ungated connection with a
+    # raw or retried commit: a DEFERRED transaction outside the gate that could
+    # lose the read->write upgrade race and drop the dedup rows after the
+    # message had already gone out. Phase 1 did the network I/O, so the
+    # section holds no network, and nesting it inside another write unit is
+    # refused loudly (NestedWriteUnitError) instead of committing early.
+    with write_section(db, label=f"alerts.evaluate_digest record: {digest_id}"):
+        now = utcnow().isoformat()
+        for channel_name in channels:
+            ch_result = channel_results.get(channel_name, {"status": "unknown", "error": None})
+            new_papers = new_by_channel.get(channel_name, [])
+            if ch_result["status"] == "sent":
+                for key, _paper in new_papers:
+                    db.execute(
+                        """
+                        INSERT OR IGNORE INTO alerted_publications (id, alert_id, paper_id, channel, alerted_at)
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (uuid.uuid4().hex, digest_id, key, channel_name, now),
+                    )
+            error_msg = redact_sensitive_text(ch_result.get("error") or "") or None
+            db.execute(
+                """
+                INSERT INTO alert_history (
+                    id, alert_id, channel, sent_at, status, publications, publication_count, message_preview, error_message
                 )
-        error_msg = redact_sensitive_text(ch_result.get("error") or "") or None
-        db.execute(
-            """
-            INSERT INTO alert_history (
-                id, alert_id, channel, sent_at, status, publications, publication_count, message_preview, error_message
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                uuid.uuid4().hex,
-                digest_id,
-                channel_name,
-                now,
-                ch_result["status"],
-                json.dumps([key for key, _ in new_papers]),
-                len(new_papers),
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
                 (
-                    f"Sent {len(new_papers)} papers via {channel_name}"
-                    if ch_result["status"] == "sent"
-                    else f"{ch_result['status']}: {error_msg or 'no new papers'}"
+                    uuid.uuid4().hex,
+                    digest_id,
+                    channel_name,
+                    now,
+                    ch_result["status"],
+                    json.dumps([key for key, _ in new_papers]),
+                    len(new_papers),
+                    (
+                        f"Sent {len(new_papers)} papers via {channel_name}"
+                        if ch_result["status"] == "sent"
+                        else f"{ch_result['status']}: {error_msg or 'no new papers'}"
+                    ),
+                    error_msg,
                 ),
-                error_msg,
-            ),
-        )
+            )
 
-    db.execute("UPDATE alerts SET last_evaluated_at = ? WHERE id = ?", (now, digest_id))
+        db.execute("UPDATE alerts SET last_evaluated_at = ? WHERE id = ?", (now, digest_id))
 
     # Top-level counters are DISTINCT papers across channels; per-channel
     # detail lives in channel_results.

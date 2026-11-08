@@ -164,8 +164,10 @@ def _schedule_paper_enrichment(paper_id: str) -> None:
         conn = None
         try:
             conn = open_db_connection()
+            # `enrich_publication` commits its own writes in gated write
+            # sections (resolved and not-resolved alike); nothing is left for
+            # this runner to commit.
             summary = enrich_publication(paper_id, conn)
-            conn.commit()
             set_job_status(
                 job_id,
                 status="completed",

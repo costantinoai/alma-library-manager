@@ -682,20 +682,10 @@ def evaluate_alert(
             else:
                 msg = f"Evaluated alert '{alert_name}': {new} new, {sent} sent"
 
-            # `open_db_connection` does NOT auto-commit (unlike `get_db`).
-            # `evaluate_digest` writes to `alerted_publications`,
-            # `alert_history`, and `alerts.last_evaluated_at`; without an
-            # explicit commit those writes vanish when the connection
-            # closes, breaking per-alert dedup.
-            worker_db.commit()
+            # Nothing to commit here: `evaluate_digest` records its dedup rows,
+            # history and `last_evaluated_at` in its own gated write section.
             ok = bool(statuses) and all(value in ("sent", "empty") for value in statuses)
             return {**evaluated, "ok": ok, "message": msg}
-        except Exception:
-            try:
-                worker_db.rollback()
-            except Exception:
-                pass
-            raise
         finally:
             try:
                 worker_db.close()

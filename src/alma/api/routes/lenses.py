@@ -377,7 +377,9 @@ def refresh_lens(
                 ctx=ctx,
                 rebuild_branches=rebuild_branches,
             )
-            runner_conn.commit()
+            # No commit here: the refresh writes its materialization and its
+            # deck swap in its own gated write sections and leaves no
+            # transaction open on this connection.
 
             if result is None:
                 # Race: lens deleted between the pre-check and the runner.
