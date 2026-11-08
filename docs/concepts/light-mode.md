@@ -77,7 +77,8 @@ with no topic word in its title or authors cannot outscore the ones the index
 finds, and when a topic has too few of those the lane reads every paper, as
 before, and says so in Activity. For the same 69,000 papers on the laptop the
 lane took 0.4–0.5 s instead of 6.7–6.8 s, with the same 50 candidates for each
-of three lenses. <!-- 113: Pi run 3 numbers -->
+of three lenses. On the Raspberry Pi, with 65,519 papers, the index was built
+in 54 s and the keyword lane then took 7.4–17.5 s, well inside its limit.
 
 Ranking quality, from the outcome evaluation (your past verdicts replayed on a
 temporal holdout; AUC, where 0.5 is a coin flip; 95% interval in brackets):
