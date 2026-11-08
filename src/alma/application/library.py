@@ -11,6 +11,7 @@ import sqlite3
 import uuid
 
 from alma.application import paper_actions
+from alma.core import addons
 from alma.core.components import resolve_component
 from alma.core.paper_groups import (
     absorb_paper_group,
@@ -1858,9 +1859,10 @@ def add_papers_to_collection(
 # Tags — the one owner of tag rows and tag assignments
 # ============================================================================
 #
-# The Library's tag routes and the auto tagger add-on write through these, so
-# the five-tag limit and the Library-only rule (D5) are spelled once. Each
-# writer runs inside the caller's write unit and commits nothing.
+# The Library's tag routes, the tag merge route and the auto tagger add-on
+# write through these, so the five-tag limit and the Library-only rule (D5) are
+# spelled once. Each writer runs inside the caller's write unit and commits
+# nothing.
 
 #: A paper holds at most this many tags.
 MAX_TAGS_PER_PAPER = 5
@@ -1936,3 +1938,48 @@ def assign_tag(db: sqlite3.Connection, paper_id: str, tag_id: str) -> bool:
     )
     return True
 
+
+def delete_tag(db: sqlite3.Connection, tag_id: str) -> bool:
+    """Delete a tag and every assignment of it. Returns False when there is no such tag."""
+    db.execute("DELETE FROM publication_tags WHERE tag_id = ?", (tag_id,))
+    return db.execute("DELETE FROM tags WHERE id = ?", (tag_id,)).rowcount > 0
+
+
+def merge_tags(
+    db: sqlite3.Connection, source_tag_id: str, target_tag_id: str
+) -> tuple[sqlite3.Row, sqlite3.Row]:
+    """Fold the source tag into the target and delete the source.
+
+    Every paper that held the source holds the target afterwards, once: a paper
+    that held both keeps a single link. A merge swaps one tag for another on
+    each paper, so no paper gains a tag and ``MAX_TAGS_PER_PAPER`` cannot be
+    crossed; a paper at the limit is merged like any other. Present add-ons
+    move their own rows (``addons.tag_merged``) inside the same unit, before
+    the source row goes.
+
+    Returns the ``(source, target)`` rows (``id``, ``name``). Raises
+    ``ValueError`` when the ids are the same and ``LookupError`` when either
+    tag is missing, both before writing.
+    """
+    if source_tag_id == target_tag_id:
+        raise ValueError("source_tag_id and target_tag_id must differ")
+    source = db.execute("SELECT id, name FROM tags WHERE id = ?", (source_tag_id,)).fetchone()
+    target = db.execute("SELECT id, name FROM tags WHERE id = ?", (target_tag_id,)).fetchone()
+    if source is None or target is None:
+        raise LookupError("Source or target tag not found")
+
+    # Give every holder of the source the target (the primary key drops the
+    # link a paper already has), then take the source links away.
+    db.execute(
+        """
+        INSERT OR IGNORE INTO publication_tags (paper_id, tag_id)
+        SELECT paper_id, ?
+        FROM publication_tags
+        WHERE tag_id = ?
+        """,
+        (target_tag_id, source_tag_id),
+    )
+    db.execute("DELETE FROM publication_tags WHERE tag_id = ?", (source_tag_id,))
+    addons.tag_merged(db, source, target)
+    db.execute("DELETE FROM tags WHERE id = ?", (source_tag_id,))
+    return source, target

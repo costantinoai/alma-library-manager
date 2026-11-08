@@ -690,12 +690,7 @@ def delete_tag(
     db: sqlite3.Connection = Depends(get_db),
 ):
     """Delete a tag and cascade-remove its publication assignments."""
-    def _persist() -> int:
-        cursor = db.execute("DELETE FROM tags WHERE id = ?", (tag_id,))
-        db.execute("DELETE FROM publication_tags WHERE tag_id = ?", (tag_id,))
-        return cursor.rowcount
-
-    if run_write_unit(db, _persist, label="tag_delete") == 0:
+    if not run_write_unit(db, lambda: library_app.delete_tag(db, tag_id), label="tag_delete"):
         raise HTTPException(status_code=404, detail="Tag not found")
 
 

@@ -1,9 +1,19 @@
-/** Real isolated app: canonical ingest, Settings repair, Activity and responsive saves. */
+/** Real isolated app: seeded version pair, Settings repair, Activity and responsive saves.
+ *
+ * Needs ALMA_E2E_DB, the isolated instance's scholar.db: the version pair is
+ * written there by a test-only helper (see seedLibraryVersions below).
+ */
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright'
 const base = process.env.ALMA_URL ?? 'http://127.0.0.1:5194'
 const api = process.env.ALMA_API ?? 'http://127.0.0.1:8022/api/v1'
 const shotDir = process.env.ALMA_SHOT_DIR ?? '/tmp'
+const e2eDb = process.env.ALMA_E2E_DB
+const python = process.env.ALMA_PYTHON ?? 'python3'
+const seedHelper = fileURLToPath(new URL('./helpers/seed_library_versions.py', import.meta.url))
+assert.ok(e2eDb, 'set ALMA_E2E_DB to the isolated instance\'s scholar.db')
 async function request(path, body, method = 'POST') {
   const response = await fetch(`${api}${path}`, body === undefined ? {} : {
     method, headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body),
@@ -11,15 +21,22 @@ async function request(path, body, method = 'POST') {
   assert.ok(response.ok, `${path}: ${response.status} ${await response.clone().text()}`)
   return response.json()
 }
-// Save a paper from bare metadata through the canonical save route (Find & Add's
-// `/library/import/search/save`, action `add`). The `link` carries no DOI, arXiv
-// or OpenAlex id, so nothing is resolved upstream: the paper lands from the
-// `candidate` metadata and the fixture needs no network.
-async function savePaper(candidate) {
-  const saved = await request('/library/import/search/save', {
-    action: 'add', link: 'https://example.invalid/alma-e2e-fixture', candidate,
-  })
-  return {...saved, id: saved.paper_id}
+// TEST-ONLY seed. A published paper and its preprint as two Library rows is the
+// state the repair exists for, and no API creates it any more: a second save of
+// the same title and year resolves to the first row, and ingest folds a
+// preprint into its journal paper. The helper writes the two rows straight into
+// the database of the instance this spec drives. It refuses a prod profile and
+// any file whose fingerprint differs from the one /extension/ping reports.
+async function seedLibraryVersions({title, year, publishedDoi, preprintDoi}) {
+  const {instance} = await request('/extension/ping')
+  const out = execFileSync(python, [
+    seedHelper, '--db', e2eDb,
+    '--profile', instance.profile, '--fingerprint', instance.db_fingerprint,
+    '--title', title, '--year', String(year),
+    '--published-doi', publishedDoi, '--preprint-doi', preprintDoi,
+  ], {encoding: 'utf8'})
+  const ids = JSON.parse(out)
+  return {published: {id: ids.published_id}, pre: {id: ids.preprint_id}}
 }
 async function settle(jobId, tries = 90) {
   for (let i = 0; i < tries; i++) {
@@ -40,13 +57,11 @@ try {
   page.on('pageerror', e => errors.push(String(e)))
   const nonce = Date.now()
   const title = `Paper group browser proof ${nonce}`
-  // Order matters. A preprint arriving AFTER its published version is the case
-  // ingest cannot settle — promotion runs for the row being written, and a
-  // preprint never absorbs a journal — so the pair is left for the repair to
-  // merge. (The other order is covered by the ingest tests.)
-  const published = await savePaper({title, doi:`10.1000/${nonce}`, year:2026})
+  // Two Library rows of one work: the journal paper and its bioRxiv preprint.
+  const {published, pre} = await seedLibraryVersions({
+    title, year:2026, publishedDoi:`10.1000/${nonce}`, preprintDoi:`10.1101/${nonce}`,
+  })
   await request(`/papers/${published.id}/action`, {action:'love', surface:'library'})
-  const pre = await savePaper({title, doi:`10.1101/${nonce}`, year:2026})
   // Notes have ONE writer: PUT /library/saved/{id}.
   await request(`/library/saved/${pre.id}?notes=${encodeURIComponent('Preserve this note')}`, {}, 'PUT')
   // Reading state has ONE writer: PATCH /library/papers/{id}/reading-status.

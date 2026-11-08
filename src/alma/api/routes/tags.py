@@ -9,7 +9,7 @@ from pydantic import BaseModel
 
 from alma.api.deps import get_current_user, get_db
 from alma.api.helpers import raise_internal
-from alma.core import addons
+from alma.application import library as library_app
 from alma.core.db_write import run_write_unit
 
 logger = logging.getLogger(__name__)
@@ -174,27 +174,14 @@ def merge_tags(
     if source_tag_id == target_tag_id:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="source_tag_id and target_tag_id must differ")
 
-    source = db.execute("SELECT id, name FROM tags WHERE id = ?", (source_tag_id,)).fetchone()
-    target = db.execute("SELECT id, name FROM tags WHERE id = ?", (target_tag_id,)).fetchone()
-    if source is None or target is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Source or target tag not found")
-
-    def _persist() -> None:
-        db.execute(
-            """
-            INSERT OR IGNORE INTO publication_tags (paper_id, tag_id)
-            SELECT paper_id, ?
-            FROM publication_tags
-            WHERE tag_id = ?
-            """,
-            (target_tag_id, source_tag_id),
+    try:
+        source, target = run_write_unit(
+            db,
+            lambda: library_app.merge_tags(db, source_tag_id, target_tag_id),
+            label="tag_merge",
         )
-        db.execute("DELETE FROM publication_tags WHERE tag_id = ?", (source_tag_id,))
-
-        addons.tag_merged(db, source, target)
-        db.execute("DELETE FROM tags WHERE id = ?", (source_tag_id,))
-
-    run_write_unit(db, _persist, label="tag_merge")
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
     return {
         "success": True,
