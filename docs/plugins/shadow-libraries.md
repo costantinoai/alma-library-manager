@@ -94,7 +94,7 @@ curl -s $B/config \
   | jq '.config + {scihub_mirrors: "https://sci-net.xyz, https://sci-hub.ru, https://sci-hub.su, https://sci-hub.box, https://sci-hub.ren, https://sci-hub.al, https://sci-hub.ee"}' \
   | curl -s -X PUT $B/config -H 'Content-Type: application/json' -d @-
 curl -s -X PUT $B/enabled -H 'Content-Type: application/json' -d '{"enabled": true}'
-curl -s -X POST $B/test   # → an Activity job
+curl -s -X POST http://127.0.0.1:8000/api/v1/settings/connections/shadow_libraries/check   # → an Activity job
 ```
 
 Follow the test with `GET /api/v1/activity/<job_id>`: its `result.results`

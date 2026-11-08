@@ -614,8 +614,8 @@ def refresh_author_works_and_vectors(
     author ID → curated profile dict (same shape as
     `openalex_client.fetch_author_profile`). When the lookup hits, we
     skip Phase 1's per-author profile HTTP call. Bulk callers like
-    `_deep_refresh_all_impl` use this to collapse N profile fetches
-    into a couple of pipe-filter batches via
+    `backfill_all_resolved_authors` use this to collapse N profile
+    fetches into a couple of pipe-filter batches via
     `openalex_client.batch_get_author_profiles`.
     """
 
@@ -652,8 +652,8 @@ def refresh_author_works_and_vectors(
     try:
 
         # Phase 1: fetch declared works_count and compare. Pre-batched
-        # caches (e.g. `_deep_refresh_all_impl`'s pipe-filter pre-flight)
-        # win first — saves one OpenAlex roundtrip per author. Falls
+        # caches (e.g. `backfill_all_resolved_authors`'s pipe-filter
+        # pre-flight) win first — saves one OpenAlex roundtrip per author. Falls
         # back to a per-author fetch on cache miss / cache absent.
         cached_profile = None
         if isinstance(profile_cache, dict) and profile_cache:
@@ -1266,8 +1266,7 @@ def backfill_all_resolved_authors(
 
     # Pre-flight: pipe-filter every candidate's profile into ONE cache so each
     # per-author run below skips its own `fetch_author_profile` roundtrip
-    # (mirrors `_deep_refresh_all_impl`'s pre-fetch — ceil(N/50) batched calls
-    # instead of N per-author calls). Failure is non-fatal: on a cache miss
+    # (ceil(N/50) batched calls instead of N per-author calls). Failure is non-fatal: on a cache miss
     # `refresh_author_works_and_vectors` falls back to the per-author fetch.
     profile_cache: dict = {}
     if candidates:

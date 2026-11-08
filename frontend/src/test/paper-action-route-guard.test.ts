@@ -9,10 +9,11 @@ import { join, relative, sep } from 'node:path'
  * /library/import/search/save) for a remote one. Both apply the backend's
  * rating map AND its feedback signal.
  *
- * `POST /library/saved` sets membership + a hand-picked star value and records
+ * `POST /library/saved` set membership + a hand-picked star value and recorded
  * no signal. Three components used it for valence buttons (Author panel
  * Like/Love, Reading list Save at 0★, Library "Like similar" at 0★), so those
- * likes never reached Discovery. No frontend code may post there now.
+ * likes never reached Discovery. The backend route is gone (2026-11-08); this
+ * guard keeps a frontend caller from coming back.
  */
 const ROOT = join(process.cwd(), 'src')
 

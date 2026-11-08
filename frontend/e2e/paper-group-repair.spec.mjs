@@ -11,6 +11,16 @@ async function request(path, body, method = 'POST') {
   assert.ok(response.ok, `${path}: ${response.status} ${await response.clone().text()}`)
   return response.json()
 }
+// Save a paper from bare metadata through the canonical save route (Find & Add's
+// `/library/import/search/save`, action `add`). The `link` carries no DOI, arXiv
+// or OpenAlex id, so nothing is resolved upstream: the paper lands from the
+// `candidate` metadata and the fixture needs no network.
+async function savePaper(candidate) {
+  const saved = await request('/library/import/search/save', {
+    action: 'add', link: 'https://example.invalid/alma-e2e-fixture', candidate,
+  })
+  return {...saved, id: saved.paper_id}
+}
 async function settle(jobId, tries = 90) {
   for (let i = 0; i < tries; i++) {
     const job = (await request('/activity')).find(j => j.job_id === jobId)
@@ -34,8 +44,11 @@ try {
   // ingest cannot settle — promotion runs for the row being written, and a
   // preprint never absorbs a journal — so the pair is left for the repair to
   // merge. (The other order is covered by the ingest tests.)
-  const published = await request('/library/saved', {title, doi:`10.1000/${nonce}`, year:2026, rating:5})
-  const pre = await request('/library/saved', {title, doi:`10.1101/${nonce}`, year:2026, notes:'Preserve this note'})
+  const published = await savePaper({title, doi:`10.1000/${nonce}`, year:2026})
+  await request(`/papers/${published.id}/action`, {action:'love', surface:'library'})
+  const pre = await savePaper({title, doi:`10.1101/${nonce}`, year:2026})
+  // Notes have ONE writer: PUT /library/saved/{id}.
+  await request(`/library/saved/${pre.id}?notes=${encodeURIComponent('Preserve this note')}`, {}, 'PUT')
   // Reading state has ONE writer: PATCH /library/papers/{id}/reading-status.
   await request(`/library/papers/${pre.id}/reading-status`, {reading_status:'reading'}, 'PATCH')
   assert.notEqual(published.id, pre.id, 'distinct DOI must create a second row')

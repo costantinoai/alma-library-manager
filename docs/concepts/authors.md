@@ -351,9 +351,9 @@ slow.
 GET    /api/v1/authors
 POST   /api/v1/authors                          # add
 DELETE /api/v1/authors/{id}                     # unfollow
-POST   /api/v1/authors/{id}/refresh
-POST   /api/v1/authors/deep-refresh-all
-POST   /api/v1/authors/{id}/resolve-identifiers
+POST   /api/v1/authors/{id}/deep-refresh
+POST   /api/v1/authors/{id}/repair              # resolve identifiers
+POST   /api/v1/health/operations/{key}/run      # bulk: author_metadata, author_works, corpus_backfill_stale
 POST   /api/v1/authors/{id}/merge-profiles
 GET    /api/v1/authors/suggestions              # multi-source
 

@@ -1,4 +1,4 @@
-"""Discovery API endpoints: recommendations, manual search, and settings."""
+"""Discovery API endpoints: recommendations and settings."""
 
 import hashlib
 import json
@@ -8,7 +8,6 @@ import uuid
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
 
 from alma.api.deps import get_current_user, get_db, open_db_connection
 from alma.api.helpers import raise_internal
@@ -25,7 +24,6 @@ from alma.api.models import (
     DiscoverySourcePolicy,
     DiscoverySources,
     DiscoveryWeights,
-    PaperResponse,
     RecommendationExplainResponse,
     SimilarityRequest,
     SimilarityResponse,
@@ -137,23 +135,6 @@ def _upsert_setting(db: sqlite3.Connection, key: str, value: str) -> None:
     discovery_app.upsert_setting(db, key, value)
 
 
-class ManualSearchRequest(BaseModel):
-    query: str = Field(
-        ...,
-        min_length=1,
-        description="Search string, title, author:..., DOI, OpenAlex URL/ID, or paper link",
-    )
-    limit: int = Field(default=20, ge=1, le=100)
-
-
-class ManualAddRequest(BaseModel):
-    openalex_id: str | None = None
-    doi: str | None = None
-    link: str | None = None
-    title: str | None = None
-    query: str | None = None
-
-
 def _parse_breakdown(raw: str | None) -> dict | None:
     """Parse a JSON score_breakdown string into a dict, returning None on failure."""
     if not raw:
@@ -180,27 +161,6 @@ def _build_explain_breakdown(raw: str | None) -> dict[str, Any] | None:
 # ===================================================================
 # Discovery Settings
 # ===================================================================
-
-@router.get(
-    "/status",
-    summary="Discovery refresh status",
-)
-def get_discovery_status(
-    db: sqlite3.Connection = Depends(get_db),
-):
-    """Return lightweight discovery status, including the last successful refresh.
-
-    ``new_count`` and recommendation ``is_new`` use this same refresh window.
-    """
-    try:
-        _, last = discovery_app.latest_discovery_refresh_window(db)
-        return {
-            "last_refresh_at": last,
-            "new_count": discovery_app.count_new_discovery_recommendations(db),
-        }
-    except Exception as exc:
-        raise_internal("Failed to read discovery status", exc)
-
 
 @router.get(
     "/settings",
@@ -651,148 +611,6 @@ def clear_similarity_cache(
 
 
 # ===================================================================
-# Manual Discovery Search / Add
-# ===================================================================
-
-@router.post(
-    "/manual-search",
-    summary="Search online sources by query/title/author/link (Activity-backed)",
-)
-def manual_discovery_search(
-    req: ManualSearchRequest,
-):
-    """Queue a multi-source online search as an Activity job and return its envelope.
-
-    Fans out across OpenAlex, Semantic Scholar, Crossref, arXiv, and bioRxiv
-    via the shared ``search_online_sources`` stack and returns deduplicated
-    results ranked by query relevance (cross-source RRF + query-text match;
-    personal fit rides along as chip data). Runs on the APS scheduler pool so the
-    request thread is released before the remote round-trips. Frontend
-    callers poll ``GET /activity/{job_id}`` and read the ``result`` payload
-    once the status turns ``completed``.
-    """
-    from alma.api.scheduler import (
-        activity_envelope,
-        find_active_job,
-        schedule_immediate,
-        set_job_status,
-    )
-
-    query = (req.query or "").strip()
-    if not query:
-        raise HTTPException(status_code=400, detail="query is required")
-
-    operation_key = f"discovery.manual_search:{hashlib.sha1(query.encode()).hexdigest()[:10]}"
-    existing = find_active_job(operation_key)
-    if existing:
-        return activity_envelope(
-            str(existing.get("job_id") or ""),
-            status="already_running",
-            operation_key=operation_key,
-            message="Manual search already running for this query",
-        )
-
-    job_id = f"manual_search_{uuid.uuid4().hex[:10]}"
-    set_job_status(
-        job_id,
-        status="queued",
-        operation_key=operation_key,
-        trigger_source="user",
-        started_at=utcnow().isoformat(),
-        message=f"Searching online sources for '{query[:80]}'",
-    )
-
-    def _runner():
-        try:
-            from alma.application.openalex_manual import search_online_sources
-
-            conn = open_db_connection()
-            try:
-                items = search_online_sources(conn, query, limit=req.limit)
-            finally:
-                conn.close()
-            set_job_status(
-                job_id,
-                status="completed",
-                finished_at=utcnow().isoformat(),
-                processed=len(items),
-                total=len(items),
-                message=f"Found {len(items)} results",
-                result={"query": query, "total": len(items), "items": items},
-            )
-        except Exception as exc:  # pragma: no cover - runner crash path
-            logger.error("Manual discovery search failed: %s", exc)
-            set_job_status(
-                job_id,
-                status="failed",
-                finished_at=utcnow().isoformat(),
-                message="Manual discovery search failed",
-                error=str(exc),
-            )
-
-    schedule_immediate(job_id, _runner)
-    return activity_envelope(
-        job_id,
-        status="queued",
-        operation_key=operation_key,
-        message=f"Queued online search for '{query[:80]}'",
-    )
-
-
-@router.post(
-    "/manual-search/add",
-    response_model=PaperResponse,
-    summary="Add a manually discovered paper to library",
-)
-def manual_discovery_add(
-    req: ManualAddRequest,
-    db: sqlite3.Connection = Depends(get_db),
-    user: dict = Depends(get_current_user),
-):
-    """Resolve one external paper and upsert it into local library."""
-    runner = OperationRunner(db)
-    captured: dict = {}
-
-    def _handler(_ctx):
-        from alma.application.openalex_manual import add_work_to_library
-
-        out = add_work_to_library(
-            db,
-            openalex_id=req.openalex_id,
-            doi=req.doi,
-            link=req.link,
-            title=req.title,
-            query=req.query,
-            added_from="discovery_manual",
-        )
-        captured["paper"] = out
-        return OperationOutcome(
-            status="completed",
-            message="Paper added to library",
-            result={"paper_id": out.get("id"), "match_source": out.get("match_source")},
-        )
-
-    try:
-        runner.run(
-            operation_key="discovery.manual_add",
-            handler=_handler,
-            trigger_source="user",
-            actor=str(user.get("username") or "api_user"),
-            queued=False,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise_internal("Manual discovery add failed", exc)
-
-    paper = dict(captured.get("paper") or {})
-    paper.pop("match_source", None)
-    return PaperResponse(**paper)
-
-
-# ===================================================================
 # Recommendations
 # ===================================================================
 
@@ -868,68 +686,3 @@ def explain_recommendation(
         breakdown=breakdown_response,
         explanation=None,
     )
-
-
-@router.post(
-    "/frontier/rebuild",
-    summary="Rebuild the candidate frontier",
-)
-def rebuild_frontier(
-    _user: dict = Depends(get_current_user),
-):
-    """Build the citation/query frontier on demand.
-
-    The frontier is what lets Discovery return a paper the corpus has never
-    held: works cited by the Library that we hold no row for, plus query and
-    taste leads, each carrying an S2 vector so the dense lane can reach it.
-    Until now it was built only by the periodic citation-graph job, so a fresh
-    install had an empty frontier and a dense lane that could only re-rank
-    papers already in the corpus.
-
-    Runs in the background on its own connection: the three phases each make
-    network calls, and a request connection may not hold a write txn across
-    those (CLAUDE.md → SQLite write discipline).
-    """
-    from alma.api.scheduler import (
-        activity_envelope,
-        find_active_job,
-        schedule_immediate,
-        set_job_status,
-    )
-    from alma.application.discovery.frontier import run_frontier_maintenance
-
-    operation_key = "discovery.frontier.rebuild"
-    existing = find_active_job(operation_key)
-    if existing:
-        return activity_envelope(
-            str(existing.get("job_id") or ""),
-            status="already_running",
-            operation_key=operation_key,
-            message="Frontier rebuild already running",
-        )
-
-    job_id = f"frontier_rebuild_{uuid.uuid4().hex[:10]}"
-    set_job_status(
-        job_id,
-        status="queued",
-        operation_key=operation_key,
-        trigger_source="user",
-        started_at=utcnow().isoformat(),
-        message="Rebuilding the candidate frontier",
-    )
-
-    def _runner() -> dict:
-        bg_conn = open_db_connection()
-        try:
-            return run_frontier_maintenance(bg_conn, job_id=job_id)
-        finally:
-            bg_conn.close()
-
-    schedule_immediate(job_id, _runner)
-    return activity_envelope(
-        job_id,
-        status="queued",
-        operation_key=operation_key,
-        message="Frontier rebuild queued",
-    )
-

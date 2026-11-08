@@ -2696,7 +2696,8 @@ def maintain_citation_graph_periodic() -> None:
             commit_with_retry(conn, label="citation graph reference backfill")
 
             # The three frontier phases and the commit between each network
-            # phase live in ONE place, shared with the manual rebuild button.
+            # phase live in ONE place, shared with the Health task
+            # `discovery_frontier` (the on-demand rebuild).
             result = {
                 "references": references,
                 **run_frontier_maintenance(conn, job_id=job_id),

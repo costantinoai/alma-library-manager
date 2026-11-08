@@ -210,7 +210,7 @@ curl -X POST http://localhost:8000/api/v1/authors \
 curl -X POST http://localhost:8000/api/v1/authors/A1234567890/deep-refresh
 
 # resolve identifiers
-curl -X POST http://localhost:8000/api/v1/authors/A1234567890/resolve-identifiers
+curl -X POST http://localhost:8000/api/v1/authors/A1234567890/repair
 ```
 
 See the [REST API](../reference/api.md#authors) for the full set.

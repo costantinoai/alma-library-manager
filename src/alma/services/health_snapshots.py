@@ -53,11 +53,9 @@ _PURE_POST_PREFIXES = (
 )
 _PURE_POST_PATHS = frozenset(
     {
-        "/api/v1/library/import/search",
         "/api/v1/library/import/search/authors",
         "/api/v1/library/import/search/authors/top-works",
         "/api/v1/library/import/search/stream",
-        "/api/v1/discovery/manual-search",
         "/api/v1/discovery/similar",
         "/api/v1/health/refresh",
     }

@@ -40,7 +40,6 @@ profile.
 | Discovery branches | clustered (HDBSCAN/UMAP) | built from words | built from words |
 | Scoring calibration | rebuilt on its timer and when a refresh finds it stale | its timer only (weekly) | same as light mode |
 | Auto-tagger | words and embeddings | words only | words only |
-| Semantic search API (`POST /api/v1/papers/semantic-search`) | yes | answers 409 "AI is off (light mode)" | same as light mode |
 | Shown in the app: AI settings card, vector weight, embedding coverage on Health and Home, the local-embedding repair, Insights vector statistics | yes | hidden | hidden |
 | `torch`, `transformers`, `hdbscan`, `umap` | installed and used | installed, never imported | not installed |
 

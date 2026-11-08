@@ -549,6 +549,18 @@ def _run_reference_graph(job_id: str, cap: int, target_paper_ids=None, params=No
     return result
 
 
+def _run_discovery_frontier(job_id: str, cap: int, target_paper_ids=None, params=None):
+    """Discovery frontier rebuild (derived): the three-phase build
+    (bibliographic coupling → query/taste leads → S2 vectors) on demand, so a
+    fresh install does not wait for the periodic citation-graph job before the
+    dense lane can reach papers the corpus has never held. One pass; the phases
+    own their bounds, so ``cap`` is the operation unit's single run."""
+    from alma.application.discovery.frontier import run_frontier_maintenance
+
+    with _maintenance_conn() as conn:
+        return run_frontier_maintenance(conn, job_id=job_id)
+
+
 
 
 
@@ -671,6 +683,15 @@ def _count_reference_graph(conn: sqlite3.Connection, params=None) -> int:
         """
     ).fetchone()
     return int((row["n"] if row else 0) or 0)
+
+
+def _count_discovery_frontier(conn: sqlite3.Connection, params=None) -> int:
+    """Works the Library cites that are neither in the corpus nor live frontier
+    leads: what the coupling phase would add first. Informational for a
+    one-pass task; the rebuild runs whenever invoked."""
+    from alma.application.discovery.frontier import coupling_candidates
+
+    return len(coupling_candidates(conn))
 
 
 def _count_paper_group_reconcile(conn: sqlite3.Connection, params=None) -> int:
@@ -1416,6 +1437,39 @@ REGISTRY: dict[str, MaintenanceTask] = {
             default_auto_daily_cap=250,
             auto_chunk_size=100,
             sources=(SOURCE_OPENALEX,),
+        ),
+        MaintenanceTask(
+            key="discovery_frontier",
+            label="Rebuild the Discovery frontier",
+            description=(
+                "Build the leads Discovery can reach beyond the corpus: works your "
+                "Library cites that ALMa holds no row for, query and taste leads, and "
+                "their Semantic Scholar vectors. The periodic citation-graph job runs "
+                "the same build; run it here on a fresh install or after a large "
+                "import instead of waiting for the schedule."
+            ),
+            health_dimensions=(),
+            candidate_path="",
+            # The maintenance lane (`graphs`, serialized, like the periodic
+            # citation-graph job that runs the same build), never the
+            # user-product `discovery` namespace the old route used.
+            operation_key="graphs.frontier_rebuild",
+            job_id_prefix="maint_discovery_frontier",
+            cost=COST_NETWORK,
+            runner=_run_discovery_frontier,
+            stage=MaintenanceStage.DERIVED,
+            order=92,
+            unit=MaintenanceUnit.OPERATION,
+            target_kind=TargetKind.NONE,
+            supports_targets=False,
+            optional=True,
+            routine=True,
+            count_fn=_count_discovery_frontier,
+            default_manual_limit=1,
+            max_manual_limit=1,
+            default_auto_daily_cap=1,
+            max_auto_daily_cap=1,
+            sources=(SOURCE_OPENALEX, SOURCE_SEMANTIC_SCHOLAR),
         ),
         MaintenanceTask(
             key="topic_normalize",

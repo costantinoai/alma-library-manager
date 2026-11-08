@@ -394,8 +394,9 @@ def batch_get_author_profiles(
     can swap a per-author fetch for a `cache.get(oid)` lookup with no
     other code changes.
 
-    Why: `_deep_refresh_all_impl` hits hundreds of authors; a single
-    pre-flight batched roundtrip pays for itself many times over.
+    Why: a bulk author sweep (`backfill_all_resolved_authors`) hits
+    hundreds of authors; a single pre-flight batched roundtrip pays for
+    itself many times over.
     """
     raw_ids = list({_normalize_openalex_author_id(aid) for aid in openalex_author_ids if aid})
     raw_ids = [aid for aid in raw_ids if aid]

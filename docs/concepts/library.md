@@ -124,7 +124,7 @@ The Saved tab supports row selection for bulk actions:
 
 ```
 GET    /api/v1/library/saved              # list saved papers
-POST   /api/v1/library/saved              # save a paper
+POST   /api/v1/papers/{id}/action         # save a paper: {"action": "add"}
 PUT    /api/v1/library/saved/{id}         # update notes / rating
 DELETE /api/v1/library/saved/{id}         # remove (soft)
 

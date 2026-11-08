@@ -85,7 +85,6 @@ sender reads exactly those values. The `SMTP_*` overrides were removed on
 | `ALMA_UNATTENDED_NETWORK` | on for the `prod` profile, off otherwise | May the scheduler start work that calls external services on its own (feed / discovery / suggestion / citation-graph refreshes, the hydration drain's sweeps, Health auto-repair tasks that fetch). Every profile shares one provider key, so a dev or worktree copy seeded from prod would otherwise spend the same daily quota again. `1` turns it on for a copy, `0` holds it in prod. Runs you start by hand are never affected. |
 | `ALERT_CHECK_INTERVAL_HOURS` | `1` | How often the alert dispatcher runs. |
 | `INBOX_SWEEP_INTERVAL_MINUTES` | `5` (light: `15`) | How often ALMa polls your [Inbox](../concepts/inbox.md) capture channels. Minutes, not hours — this is the phone→ALMa loop, so latency is the experience. `0` disables the sweep. Costs one API call per configured channel per sweep, and returns immediately when no channel is set up. |
-| `ALMA_DEEP_REFRESH_WORKERS` | `4` | Concurrency for the per-author deep-refresh fan-out (clamped 1–16). |
 | `SCHOLAR_RETRY_DELAYS` | `20,40,60` | Comma-separated retry backoff (seconds) for external fetches. |
 | `ALMA_AUTHOR_SUGGESTION_REFRESH_INTERVAL_HOURS` | `6` (light: `24`) | How often suggested authors are recomputed in the background. |
 | `ALMA_HYDRATION_DRAIN_INTERVAL_MINUTES` | `15` (light: `360`) | How often the pending-hydration ledger is drained (the sweep that fills missing metadata, abstracts and identifiers). |

@@ -92,9 +92,9 @@ measurement model:
 | Entry point | Actual path | Relationship to the lens lifecycle |
 |---|---|---|
 | `POST /discovery/similar` | `routes/discovery.py` → `discovery/engine.py::discover_similar_with_meta`; OpenAlex related/citing and S2 per-paper recommendations, then a local dense fallback if network yields nothing; cached by selected seed IDs. | Used from Discovery and Library. It can fetch live external papers, but has no lens/branch context, deck snapshot or exposed branch-local outcome. Treat as a distinct similarity tool or route its leads into the shared acquisition/evidence contract. |
-| `POST /discovery/manual-search` and `/manual-search/add` | Background `openalex_manual.search_online_sources` with cross-source query fusion; selected result is added to Library. | Explicit user search, not automatic branch discovery. Frontend API functions exist but no current frontend caller was found. Reuse canonical identity, metadata and action boundaries; do not quietly train a branch from an unscoped manual addition. |
+| `POST /discovery/manual-search` and `/manual-search/add` (**removed 2026-11-08**) | Background `openalex_manual.search_online_sources` with cross-source query fusion; selected result is added to Library. | Explicit user search, not automatic branch discovery. No frontend caller; cut in favour of Find & Add (`/library/import/search/stream` and `/library/import/search/save`). |
 | `GET /discovery/recommendations/{id}/explain` | Generic recommendation read/management beside `/lenses/{id}/recommendations`. | Audit which consumer still needs the generic list/clear/seen semantics; the lens route is the Discovery page's deck read. One deck policy and one explanation source should serve both, avoiding divergent visibility or score rules. |
-| `GET/PUT /discovery/settings`, branch preview, frontier rebuild, calibration and outcome diagnostics | Settings write through one route; preview and diagnostic reads have their own cached/background jobs. | Maintain a control-to-effect registry. A slider should identify the stage it changes and show the measured result; a diagnostic fit must never silently become an online branch weight. |
+| `GET/PUT /discovery/settings`, branch preview, frontier rebuild (now the Health task `discovery_frontier`), calibration and outcome diagnostics | Settings write through one route; preview and diagnostic reads have their own cached/background jobs. | Maintain a control-to-effect registry. A slider should identify the stage it changes and show the measured result; a diagnostic fit must never silently become an online branch weight. |
 
 Manual search, generic recommendations and similarity need an
 explicit product decision: a separate tool may remain separate, but any
@@ -179,7 +179,7 @@ Prefix `/api/v1/discovery`, file `api/routes/discovery.py`:
 
 | Line | Method and path | Handler | Note |
 |---:|---|---|---|
-| 212 | GET `/status` | `get_discovery_status` | Read. |
+| 212 | GET `/status` | `get_discovery_status` | Read. Removed 2026-11-08: `GET /bootstrap` carries the count. |
 | 233 | GET `/settings` | `get_discovery_settings` | Read. |
 | 248 | GET `/outcome-evaluation` | `get_outcome_evaluation` | Read of a stored view. |
 | 281 | POST `/outcome-evaluation/refresh` | `refresh_outcome_evaluation` | Queues the view. |
@@ -187,11 +187,11 @@ Prefix `/api/v1/discovery`, file `api/routes/discovery.py`:
 | 415 | POST `/settings/reset` | `reset_discovery_settings` | Writer. |
 | 525 | POST `/similar` | `discover_similar` | Live network, no lens or branch context, no exposure row. |
 | 670 | POST `/similarity-cache/clear` | `clear_similarity_cache` | Writer. |
-| 721 | POST `/manual-search` | `manual_discovery_search` | Background network job. No frontend caller of `manualDiscoverySearch`. |
-| 806 | POST `/manual-search/add` | `manual_discovery_add` | Writer. No frontend caller of `manualDiscoveryAdd`. |
+| 721 | POST `/manual-search` | `manual_discovery_search` | Background network job. No frontend caller of `manualDiscoverySearch`. Removed 2026-11-08. |
+| 806 | POST `/manual-search/add` | `manual_discovery_add` | Writer. No frontend caller of `manualDiscoveryAdd`. Removed 2026-11-08. |
 | 863 | POST `/impressions` | `record_discovery_impressions` | Visible cards; all or nothing per batch. |
 | 951 | GET `/recommendations/{rec_id}/explain` | `explain_recommendation` | Read. |
-| 1031 | POST `/frontier/rebuild` | `rebuild_frontier` | The manual acquisition trigger. |
+| 1031 | POST `/frontier/rebuild` | `rebuild_frontier` | The manual acquisition trigger. Removed 2026-11-08: the Health task `discovery_frontier` runs it. |
 
 Prefix `/api/v1/lenses`, file `api/routes/lenses.py`:
 

@@ -89,11 +89,10 @@ runtime code.
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/api/v1/plugins` | All manifests, capabilities, schema, activation, and status |
-| `GET` | `/api/v1/plugins/{id}` | One manifest |
 | `PUT` | `/api/v1/plugins/{id}/enabled` | Activate/deactivate without deleting config |
 | `GET` | `/api/v1/plugins/{id}/config` | Read validated config with masked secrets |
 | `PUT` | `/api/v1/plugins/{id}/config` | Strictly validate and replace config |
-| `POST` | `/api/v1/plugins/{id}/test` | Run the manifest test through Activity |
+| `POST` | `/api/v1/settings/connections/{id}/check` | Run the manifest test through Activity (the same check Settings runs) |
 | `POST` | `/api/v1/inbox/sweep` | Core Inbox action: poll active receive adapters |
 
 The same Pydantic model validates writes and produces `config_schema`; the

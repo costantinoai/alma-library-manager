@@ -267,19 +267,6 @@ def _build_ai_feature_registry(
             action="Compute Missing" if active_provider_available and not embedding_ready else None,
         ),
         _feature(
-            feature_id="semantic_search",
-            group="library",
-            label="Semantic search",
-            status="ready" if active_provider_available and embedding_ready else ("available" if active_provider_available else "fallback"),
-            dependency="embedding_provider",
-            detail=(
-                "Library search can embed queries and compare against active-model vectors."
-                if active_provider_available and embedding_ready
-                else "Search remains keyword-first unless a live provider can embed the query."
-            ),
-            action="Configure Embedding Provider" if not active_provider_available else None,
-        ),
-        _feature(
             feature_id="graph_projection",
             group="discovery",
             label="Clustering",
@@ -305,7 +292,6 @@ def _build_ai_feature_registry(
     group_labels = {
         "embeddings": "Embeddings",
         "discovery": "Discovery",
-        "library": "Library",
         "feedback": "Feedback Learning",
     }
     groups = [
@@ -1169,66 +1155,6 @@ def compute_embeddings(
         operation_key=env.get("operation_key"),
         scope=normalized_scope,
         message=env.get("message") or f"Embedding computation started with provider '{active_provider.name}'",
-    )
-
-
-@router.post("/backfill-s2-vectors", response_model=ComputeEmbeddingsResponse)
-def backfill_s2_vectors(
-    limit: int = Query(5000, ge=1, le=5000),
-    db: sqlite3.Connection = Depends(get_db),
-    _user: dict = Depends(get_current_user),
-) -> ComputeEmbeddingsResponse:
-    """Fetch missing API-sourced Semantic Scholar SPECTER2 vectors."""
-    from alma.api.scheduler import (
-        activity_envelope,
-        find_active_job,
-        schedule_immediate,
-        set_job_status,
-    )
-
-    operation_key = "ai.backfill_s2_vectors"
-    existing = find_active_job(operation_key)
-    if existing:
-        env = activity_envelope(
-            str(existing.get("job_id") or ""),
-            status="already_running",
-            operation_key=operation_key,
-            message="S2/SPECTER2 vector fetch already running",
-        )
-        return ComputeEmbeddingsResponse(
-            job_id=env["job_id"],
-            operation_id=env.get("operation_id"),
-            status=env.get("status"),
-            activity_url=env.get("activity_url"),
-            operation_key=env.get("operation_key"),
-            scope="s2_specter2",
-            message=env.get("message") or "S2/SPECTER2 vector fetch already running",
-        )
-
-    job_id = f"backfill_s2_vectors_{uuid.uuid4().hex[:8]}"
-    set_job_status(
-        job_id,
-        status="queued",
-        operation_key=operation_key,
-        trigger_source="user",
-        message="S2/SPECTER2 vector fetch queued; remote API only, no local AI compute",
-        started_at=utcnow().isoformat(),
-    )
-    schedule_immediate(job_id, _run_s2_vector_backfill, job_id, int(limit))
-    env = activity_envelope(
-        job_id,
-        status="queued",
-        operation_key=operation_key,
-        message="S2/SPECTER2 vector fetch started; remote API only, no local AI compute",
-    )
-    return ComputeEmbeddingsResponse(
-        job_id=env["job_id"],
-        operation_id=env.get("operation_id"),
-        status=env.get("status"),
-        activity_url=env.get("activity_url"),
-        operation_key=env.get("operation_key"),
-        scope="s2_specter2",
-        message=env.get("message") or "S2/SPECTER2 vector fetch started",
     )
 
 

@@ -15,7 +15,6 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 from alma.api.deps import get_current_user, get_db
 from alma.api.models import ErrorResponse, PluginConfigResponse, PluginInfo
-from alma.application import connection_status
 from alma.core.redaction import redact_sensitive_text
 
 logger = logging.getLogger(__name__)
@@ -134,58 +133,3 @@ def update_plugin_config(
     except ValidationError as exc:
         raise HTTPException(status_code=422, detail=exc.errors()) from exc
     return PluginConfigResponse(plugin_id=plugin_id, config=config)
-
-
-@router.post(
-    "/{plugin_id}/test",
-    summary="Test an integration",
-    description=(
-        "Runs the integration manifest's registered connectivity test through "
-        "the Activity envelope and the same transport used in production. It "
-        "posts and sends nothing, and its verdict is what Settings and Home show "
-        "for this plugin. 409 when the plugin is switched off or the network is "
-        "off, because the test really does reach the service."
-    ),
-)
-def test_plugin_connection(
-    plugin_id: str,
-    db: sqlite3.Connection = Depends(get_db),
-    user: dict = Depends(get_current_user),
-) -> dict:
-    manifest = _manifest_or_404(plugin_id)
-    if not manifest.has_connection_test():
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Plugin '{plugin_id}' has no connectivity test",
-        )
-    # Activation first, and a status of its own: 400 already means "you have
-    # not finished setting this up", which is the opposite problem.
-    if not manifest.is_enabled():
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=(
-                f"{manifest.display_name} is switched off. Switch it on in "
-                "Settings → Plugins before testing it."
-            ),
-        )
-
-    current_status = manifest.status()
-    if not current_status.get("configured"):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=(f"{manifest.display_name} is not configured. Finish it in Settings → Plugins."),
-        )
-    if manifest.can("send") and not current_status.get("can_send"):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=(
-                f"{manifest.display_name} has no outbound target. Finish it in Settings → Plugins."
-            ),
-        )
-
-    try:
-        return connection_status.start_check(
-            db, plugin_id, actor=str(user.get("username") or "api_user")
-        )
-    except connection_status.CheckRefusedError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc

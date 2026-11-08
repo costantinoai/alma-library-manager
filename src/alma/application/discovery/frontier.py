@@ -119,9 +119,11 @@ def run_frontier_maintenance(
 ) -> dict[str, dict[str, int]]:
     """THE frontier build sequence: coupling → discovery queries → vectors.
 
-    One owner, two triggers. The periodic scheduler job and the manual
-    ``POST /discovery/frontier/rebuild`` button both call this, so the order of
-    the three phases and the commit discipline between them are stated once.
+    One owner, two triggers. The periodic citation-graph job and the Health
+    task ``discovery_frontier`` (run on demand through
+    ``POST /health/operations/discovery_frontier/run``) both call this, so the
+    order of the three phases and the commit discipline between them are
+    stated once.
 
     Each phase gathers over HTTP with no transaction open and then performs one
     bounded write. The commit BETWEEN phases is not cosmetic: it closes the

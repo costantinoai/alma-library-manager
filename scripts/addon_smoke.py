@@ -34,7 +34,6 @@ CORE_READS = (
     "/api/v1/feed/status",
     "/api/v1/lenses",
     "/api/v1/discovery/settings",
-    "/api/v1/discovery/status",
     "/api/v1/authors",
     "/api/v1/authors/suggestions",
     "/api/v1/authors/needs-attention",

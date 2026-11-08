@@ -321,32 +321,3 @@ def _health_payload(db: sqlite3.Connection) -> dict:
     from alma.services.health_snapshots import stored_planning_payload
 
     return stored_planning_payload(db)
-
-
-@router.get(
-    "/threads",
-    summary="Dump all backend thread stacks (diagnostic)",
-    description=(
-        "Read-only diagnostic for write-lock stalls: returns every live "
-        "thread's name + current stack so the holder of the SQLite writer "
-        "(or the process writer gate) can be identified while reads still "
-        "flow. No DB access — usable even when the writer is wedged."
-    ),
-)
-def dump_thread_stacks():
-    import sys
-    import threading
-    import traceback
-
-    frames = sys._current_frames()
-    out = []
-    for thread in threading.enumerate():
-        frame = frames.get(thread.ident)
-        out.append(
-            {
-                "name": thread.name,
-                "daemon": thread.daemon,
-                "stack": traceback.format_stack(frame) if frame else [],
-            }
-        )
-    return {"threads": out}

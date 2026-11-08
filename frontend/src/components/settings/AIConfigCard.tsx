@@ -551,7 +551,7 @@ export function AIConfigCard() {
       <SettingsCard
         icon={Brain}
         title="AI & Embeddings"
-        description="Configure AI providers for semantic search and clustering. All AI features are optional."
+        description="Configure AI providers for semantic ranking and clustering. All AI features are optional."
         roomy
       >
         <form className="space-y-6" onSubmit={onSubmit}>
@@ -566,8 +566,8 @@ export function AIConfigCard() {
                     </span>
                     <TierHint
                       items={[
-                        'Semantic search',
                         'Discovery vector channel',
+                        'Semantic ranking',
                       ]}
                     />
                   </div>

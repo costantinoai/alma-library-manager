@@ -141,7 +141,7 @@ class OnlineSearchSaveRequest(BaseModel):
         default=None,
         description=(
             "Full multi-source search candidate (fields as returned by "
-            "`/library/import/search`). Used as a fallback when OpenAlex "
+            "`/library/import/search/stream`). Used as a fallback when OpenAlex "
             "cannot resolve the paper but another source (Semantic Scholar, "
             "Crossref, arXiv, bioRxiv) already provided full metadata."
         ),
@@ -1090,55 +1090,6 @@ def resolve_imported_publications_openalex(
 # ===================================================================
 
 @router.post(
-    "/import/search",
-    summary="Search online sources (OpenAlex + S2 + Crossref + arXiv + bioRxiv)",
-    description=(
-        "Return a list of papers matching the query across all enabled "
-        "discovery sources, ranked by query relevance (cross-source RRF + "
-        "query-text match — search-engine semantics). Results are "
-        "cross-source deduplicated (canonical triple) and each is decorated "
-        "with `in_library`, `paper_id`, `sources` (provenance chip), "
-        "`relevance`, and a personal `like_score` for the why-chips. "
-        "No writes."
-    ),
-)
-def online_source_search(
-    req: OnlineSearchRequest,
-    db: sqlite3.Connection = Depends(get_db),
-    _user: dict = Depends(get_current_user),
-):
-    from alma.application.openalex_manual import search_online_sources
-
-    try:
-        items = search_online_sources(
-            db,
-            req.query,
-            limit=req.limit,
-            from_year=req.year_min,
-        )
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.warning("Online source search failed for query=%r: %s", req.query, exc)
-        raise HTTPException(
-            status_code=502,
-            detail="Upstream search failed. Try again or refine the query.",
-        ) from exc
-
-    if req.year_min is not None:
-        items = [it for it in items if (it.get("year") or 0) >= req.year_min]
-    if req.year_max is not None:
-        items = [it for it in items if (it.get("year") or 0) <= req.year_max]
-
-    return {
-        "query": req.query,
-        "filters": {"year_min": req.year_min, "year_max": req.year_max},
-        "total": len(items),
-        "items": items,
-    }
-
-
-@router.post(
     "/import/search/authors",
     response_model=list[OnlineAuthorSearchResult],
     summary="Search OpenAlex /authors for the Find & Add author scope",
@@ -1201,13 +1152,18 @@ def author_top_cited_works(
 
 @router.post(
     "/import/search/stream",
-    summary="Streaming variant of /import/search (NDJSON, per-source events)",
+    summary="Search online sources (OpenAlex + S2 + Crossref + arXiv + bioRxiv), streamed as NDJSON",
     description=(
-        "Same fan-out as `/import/search` but yields per-source events as "
-        "each lane returns so the UI can render skeletons → partial results "
-        "→ final query-relevance-ranked list incrementally. Each newline-"
-        "delimited JSON object carries a `type` field — `source_pending`, "
-        "`source_partial`, `source_timeout`, `source_error`, or `final`."
+        "The one online paper search (Find & Add). Fans out across every "
+        "enabled discovery source and yields per-source events as each lane "
+        "returns, so the UI renders skeletons → partial results → the final "
+        "query-relevance-ranked list (cross-source RRF + query-text match) "
+        "incrementally. Results are cross-source deduplicated and decorated "
+        "with `in_library`, `paper_id` and `sources`. Each newline-delimited "
+        "JSON object carries a `type` field — `source_pending`, "
+        "`source_partial`, `source_timeout`, `source_error`, `final`, then "
+        "`personal_fit` (the same items with `like_score` for the why-chips) "
+        "or `personal_fit_error`. No writes."
     ),
 )
 def online_source_search_stream(

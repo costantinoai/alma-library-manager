@@ -60,6 +60,7 @@ Structural candidates or warning/critical dimensions become full repair cards.
 | 80 | Compute local embeddings | repair | S2 vectors |
 | 85 | Recompute author centroids | routine | embeddings |
 | 90 | Backfill reference graph | repair | metadata |
+| 92 | Rebuild the Discovery frontier | routine, optional | — |
 | 94 | Normalize topics | routine | metadata |
 | 100 | Garbage-collect orphan authors | routine, destructive/manual | embeddings |
 | 110 | Database housekeeping | routine | — |

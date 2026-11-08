@@ -211,6 +211,7 @@ Defaults for the per-task keys above. Every task starts with `auto_enabled` off.
 | `library_dedup` | `src/alma/services/maintenance.py` | daily 1, manual 1, max 1, destructive | `run_task_now` | Deduplicates the Library. Manual only. | Health page. | Health page, repair card | live |
 | `author_centroids` | `src/alma/services/maintenance.py` | daily 1000, manual 500, max 5000 | `maintenance_repair_periodic`, `run_task_now` | Recomputes author centroids. | Health page. | Health page, repair card | live |
 | `reference_graph` | `src/alma/services/maintenance.py` | daily 250, manual 250, max 5000 | `maintenance_repair_periodic`, `run_task_now` | Backfills references. | Health page. | Health page, repair card | live |
+| `discovery_frontier` | `src/alma/services/maintenance.py` | daily 1, manual 1, max 1 | `maintenance_repair_periodic`, `run_task_now` | Rebuilds the Discovery frontier on demand: coupling, query and taste leads, Semantic Scholar vectors. The periodic citation-graph job runs the same build. | Health page; Job result: frontier sizes. | Health page, routine tools | live |
 | `topic_normalize` | `src/alma/services/maintenance.py` | daily 1, manual 1, max 1 | `maintenance_repair_periodic`, `run_task_now` | Normalizes topics. | Health page. | Health page, repair card | live |
 | `housekeeping` | `src/alma/services/maintenance.py` | daily 1, manual 1, max 1 | `maintenance_repair_periodic`, `run_task_now` | Database housekeeping. | Health page. | Health page, repair card | live |
 
@@ -357,7 +358,6 @@ Names and purposes only. They live in the secret store and can also come from th
 | `ALMA_HEALTH_SNAPSHOT_INTERVAL_MINUTES` | `src/alma/services/background_cadence.py` | unset (30; light 120) | `interval_for` | Minutes between forced full rebuilds of the Health snapshots; wins over the setting. 0 stops the timer. Floor 5. | Idle CPU on small machines; staleness on Health. | env | live |
 | `ALMA_OPERATION_LOG_RETENTION_DAYS` | `src/alma/api/scheduler.py` | `30` | `_operation_log_retention_days` | Days of `operation_logs` kept. | Database size. | env | live |
 | `ALMA_BACKUP_RETAIN` | `src/alma/api/routes/library_mgmt.py` | `5` | `_backup_retain_count` | Backups kept on disk. | no measure | env | live |
-| `ALMA_DEEP_REFRESH_WORKERS` | `src/alma/api/routes/authors.py` | `4` | deep-refresh worker count, clamped 1 to 16 | Parallel authors in a deep refresh. | Job result: lock errors mean lower. | env | live |
 | `ALMA_DEFAULT_AI_PROVIDER` | `src/alma/api/deps.py` | follows the environment | `default_ai_provider`, migration | Forces the first-run embedding provider. | Health embedding coverage. | env | live |
 | `SCHOLAR_RETRY_DELAYS` | `src/alma/core/fetcher.py` | `20,40,60` | module load of `core.fetcher` | Retry delays of the legacy Scholar scraper. | no measure | env | live |
 

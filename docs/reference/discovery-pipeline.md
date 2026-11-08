@@ -352,7 +352,9 @@ three-phase sequence (bibliographic coupling → query/taste leads → S2 vector
 fill) and of the commit between phases — each phase gathers over HTTP with no
 transaction open, writes, then commits before the next phase's network calls
 begin. Two callers, one implementation: the periodic citation-graph job, and
-`POST /discovery/frontier/rebuild` for building it on demand. Until 2026-07-27
+the Health task **Rebuild the Discovery frontier** (`discovery_frontier`, run
+through `POST /health/operations/discovery_frontier/run`) for building it on
+demand. Until 2026-07-27
 only the periodic job existed, so a machine that had never hit that schedule had
 an empty frontier and a dense lane that could only re-rank the corpus. First
 build on the dev corpus: **0 → 479 leads, 394 with vectors.**

@@ -154,8 +154,8 @@ Every Slack-touching call runs through the canonical
 | Endpoint | Operation key |
 |---|---|
 | `POST /alerts/{id}/evaluate` | `alerts.evaluate:<alert_id>` |
-| `POST /plugins/slack/test` | `integrations.slack.test` |
-| `POST /plugins/email/test` | `integrations.email.test` |
+| `POST /settings/connections/slack/check` | `integrations.slack.test` |
+| `POST /settings/connections/email/check` | `integrations.email.test` |
 | Periodic sweep | `alerts.evaluate_scheduled` |
 | One digest inside the sweep | `alerts.evaluate:<alert_id>`, child of the sweep's row |
 
@@ -284,8 +284,8 @@ GET    /api/v1/alerts/history
 GET    /api/v1/alerts/templates             # one-click suggestions
 
 # Channel tests
-POST   /api/v1/plugins/slack/test           # returns JobEnvelope
-POST   /api/v1/plugins/email/test           # logs in to the SMTP server, sends nothing
+POST   /api/v1/settings/connections/slack/check   # returns JobEnvelope
+POST   /api/v1/settings/connections/email/check   # logs in to the SMTP server, sends nothing
 ```
 
 For the request/response shapes see the [API reference](../reference/api.md).

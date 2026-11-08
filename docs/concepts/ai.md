@@ -152,7 +152,7 @@ The current setup makes that impossible:
 ```
 POST /api/v1/ai/configure            # set default providers
 POST /api/v1/ai/compute-embeddings   # local SPECTER2 over missing
-POST /api/v1/ai/backfill-s2-vectors  # fetch from S2 in bulk
+POST /api/v1/health/operations/s2_vector/run  # fetch S2 vectors in bulk (Health task)
 DELETE /api/v1/ai/embeddings/inactive  # drop vectors not used by the active model
 GET  /api/v1/ai/status               # current model + runtime status
 ```

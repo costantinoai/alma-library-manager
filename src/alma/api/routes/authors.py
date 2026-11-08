@@ -2,12 +2,10 @@
 
 import json
 import logging
-import os
 import re
 import sqlite3
-import threading
 import uuid
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeout
 from datetime import datetime
 from difflib import SequenceMatcher
@@ -42,15 +40,12 @@ from alma.application.followed_authors import (
 )
 from alma.config import get_all_settings, get_fetch_year
 from alma.core.backend import fetch_publications_by_id
-from alma.core.concurrency import bounded_thread_pool
-from alma.core.db_retry import commit_with_retry
 from alma.core.db_write import run_write_unit, write_section
 from alma.core.identifier_resolution import (
     resolve_scholar_candidates_from_sources,
     scholar_url_for_id,
 )
 from alma.core.operations import OperationOutcome, OperationRunner
-from alma.core.operations.batch_outcome import batch_outcome
 from alma.core.resolution import (
     get_author_sample_titles as _shared_get_author_sample_titles,
 )
@@ -60,7 +55,6 @@ from alma.core.resolution import (
     summarize_author_resolution,
 )
 from alma.core.scholar_access import ScholarIntent, scholarly_client
-from alma.core.sql_helpers import standalone_paper_sql
 from alma.core.time import utcnow
 from alma.core.utils import (
     canonical_lookup_doi,
@@ -128,38 +122,6 @@ def _log_author_action(
         result={"author_id": author_id, **(data or {})},
         job_id=job_id or f"author_action_{uuid.uuid4().hex[:10]}",
     )
-
-def _deep_refresh_max_workers_default() -> int:
-    """Resolve the deep-refresh concurrency cap from the env, with a
-    safe default.
-
-    Default is 4 — sweet spot between OpenAlex politeness (≈10 req/s
-    recommended for the polite pool) and SQLite WAL contention. Every
-    worker holds its own connection and
-    `refresh_author_works_and_vectors` already commits between phases,
-    so 4 parallel writers don't stall on the busy_timeout.
-
-    Override via `ALMA_DEEP_REFRESH_WORKERS=N`. Clamped to [1, 16].
-    """
-    raw = os.environ.get("ALMA_DEEP_REFRESH_WORKERS", "").strip()
-    if not raw:
-        return 4
-    try:
-        n = int(raw)
-    except ValueError:
-        return 4
-    return max(1, min(16, n))
-
-
-_DEEP_REFRESH_MAX_WORKERS = _deep_refresh_max_workers_default()
-
-# Explicit budget for the admin "process every eligible row in one run" sweep
-# endpoints (refresh-all / dedup-all / gc-all / rehydrate-all). The bounded
-# maintenance runners now take a REQUIRED limit (no hidden unbounded mode); these
-# routes intentionally process the whole eligible set, so they pass this explicit,
-# greppable full-sweep budget rather than relying on a None default. It matches
-# the runners' internal 100k clamp ceiling, i.e. "all" for a single-user corpus.
-_FULL_SWEEP_BUDGET = 100_000
 
 
 _RESOLUTION_STATUSES = {
@@ -530,7 +492,6 @@ def _apply_author_profile_from_openalex(
     openalex_id: str | None,
     author_name: str,
     job_id: str | None = None,
-    profile_cache: dict | None = None,
     preloaded_profile: dict | None = None,
 ) -> dict[str, Any]:
     """Fetch or reuse one OpenAlex profile and persist it through the canonical writer."""
@@ -540,8 +501,6 @@ def _apply_author_profile_from_openalex(
     profile = None
     if preloaded_profile is not None:
         profile = preloaded_profile
-    elif isinstance(profile_cache, dict) and profile_cache and openalex_id:
-        profile = profile_cache.get(_norm_oaid(openalex_id))
     elif openalex_id:
         from alma.openalex.client import fetch_author_profile
 
@@ -878,28 +837,8 @@ def _refresh_author_cache_impl(
     *,
     mode: str,
     job_id: str | None = None,
-    profile_cache: dict[str, dict[str, Any]] | None = None,
-    is_batch_member: bool = False,
 ) -> dict:
-    """Run incremental/deep refresh for one author.
-
-    `profile_cache` is an optional mapping from normalized OpenAlex
-    author ID → profile dict (same shape as `fetch_author_profile`).
-    Bulk callers pre-fetch this via
-    `openalex_client.batch_get_author_profiles` and pass it down so
-    every per-author profile call collapses into one pipe-filter
-    roundtrip per ~50 authors.
-
-    `is_batch_member=True` flags that this call is one of N parallel
-    workers under `_deep_refresh_all_impl`. In that mode the inner
-    progress-forwarding ctx becomes a no-op for `set_job_status` —
-    otherwise 4 workers all stomp on the same job row's
-    processed/total/current_author/message fields, clobbering the
-    aggregator's authoritative `X/Y · Z done · S skipped · F err`
-    progress line. Add-only `add_job_log` entries (refresh_start,
-    identity_resolution, refresh_route_openalex…) still fire so each
-    author leaves an audit trail in `operation_logs`.
-    """
+    """Run incremental/deep refresh for one author."""
     from alma.api.scheduler import add_job_log, is_cancellation_requested, set_job_status
 
     if job_id and is_cancellation_requested(job_id):
@@ -949,8 +888,8 @@ def _refresh_author_cache_impl(
     used_modern_backfill = False
     # Profile fetched inside `refresh_author_works_and_vectors` (Phase 1)
     # — reused below to avoid a second `fetch_author_profile` round-trip
-    # per author on bulk deep refresh. None when modern backfill didn't
-    # run or its profile fetch errored.
+    # per author. None when modern backfill didn't run or its profile
+    # fetch errored.
     backfill_profile: dict | None = None
     openalex_failure: Exception | None = None
     if openalex_id:
@@ -959,15 +898,10 @@ def _refresh_author_cache_impl(
             from alma.application.author_backfill import refresh_author_works_and_vectors
 
             class _DeepRefreshCtx:
-                """Forwards backfill progress to operation_status via set_job_status.
-
-                In batch mode (parallel deep_refresh_all), this becomes a
-                no-op so concurrent workers don't clobber the aggregator's
-                authoritative progress line.
-                """
+                """Forwards backfill progress to operation_status via set_job_status."""
 
                 def log_step(self, step, *, message=None, processed=None, total=None, **_):
-                    if not job_id or is_batch_member:
+                    if not job_id:
                         return
                     try:
                         set_job_status(
@@ -992,7 +926,6 @@ def _refresh_author_cache_impl(
                 author_openalex_id=openalex_id,
                 ctx=_DeepRefreshCtx(),
                 full_refetch=(mode == "deep"),
-                profile_cache=profile_cache,
             )
             used_modern_backfill = True
             backfill_profile = backfill_summary.get("profile") if isinstance(backfill_summary, dict) else None
@@ -1089,7 +1022,6 @@ def _refresh_author_cache_impl(
                 openalex_id=openalex_id,
                 author_name=str(author_name or "").strip() or author_id,
                 job_id=job_id,
-                profile_cache=profile_cache,
                 preloaded_profile=backfill_profile,
             )
         except Exception as e:
@@ -1269,360 +1201,6 @@ def _refresh_author_identity_profile_impl(
         "message": f"Identity/profile refresh done for {author_name}: {total_count} total",
     }
 
-
-def _deep_refresh_all_impl(
-    db: sqlite3.Connection,
-    *,
-    job_id: str | None = None,
-    scope: str = "corpus",
-    limit: int,
-) -> dict:
-    """Run full deep refresh for all refreshable authors.
-
-    DRY contract (2026-04-24): the per-author iteration funnels through
-    `_refresh_author_cache_impl` — the **exact** pipeline the popup's
-    "Refresh author" button uses. That runs (1) hierarchical identity
-    resolution + persistence of method/confidence/evidence, (2) works +
-    SPECTER2 vectors backfill via `refresh_author_works_and_vectors`
-    (modern path) with Scholar fallback, (3) profile refresh via
-    `apply_author_profile_update` (name, affiliation, institutions,
-    citedby, h_index, works_count, interests, cited_by_year, orcid),
-    (4) author centroid recompute.
-
-    Scope (`library` / `followed` / `corpus`) narrows the author pool so
-    the user can keep heavy full-corpus runs separate from fast
-    library-only sweeps.
-
-    Concurrency (2026-04-25): authors are processed in parallel via a
-    `ThreadPoolExecutor` with `_DEEP_REFRESH_MAX_WORKERS` workers. Each
-    worker opens its own SQLite connection (WAL-friendly) and the
-    OpenAlex `requests.Session` is thread-safe, so the wall-clock win
-    is roughly Nx workers minus rate-limit / centroid-recompute
-    serialisation. The caller's `db` connection is only used for the
-    initial author roll-up read.
-
-    Per-unit contract (lesson "Bulk background jobs must commit per unit
-    of work"): every worker opens/closes its own transactions, the
-    aggregator emits `set_job_status(processed, total, current_author)`
-    under a lock + a digest `add_job_log` every 25 completions, and
-    per-author failures are absorbed so a single bad OpenAlex fetch
-    doesn't abort the batch.
-    """
-    from alma.api.scheduler import add_job_log, is_cancellation_requested, set_job_status
-
-    # Author-pool selection lives in author_lifecycle so the Health maintenance
-    # ``refresh_authors`` count/ETA shares exactly this definition (DRY — one
-    # source of truth for "which authors does scope X touch").
-    from alma.application.author_lifecycle import select_authors_for_scope
-
-    scope = (scope or "followed").strip().lower()
-    rows = select_authors_for_scope(db, scope)
-    eligible = len(rows)
-    # One total budget (REQUIRED, explicit): bound the author pool to the run's
-    # cap — the unit is one author. The maintenance tick passes the registry cap;
-    # the admin route passes its full-sweep budget. Scope picks the pool, the cap
-    # bounds how many of it this run touches. There is no unbounded mode.
-    cap = max(1, int(limit))
-    if len(rows) > cap:
-        rows = rows[:cap]
-    total = len(rows)
-    if total == 0:
-        if job_id:
-            add_job_log(job_id, f"No authors found for deep refresh (scope={scope})", step="preflight")
-        return {"success": True, "total": 0, "refreshed": 0, "skipped": 0, "failed": 0, "failures": [], "scope": scope, "eligible": eligible}
-
-    refreshed = 0
-    skipped = 0
-    failed = 0
-    failures: list[dict] = []
-    processed = 0
-
-    if job_id:
-        bounded = f" (capped from {eligible} eligible)" if eligible > total else ""
-        add_job_log(
-            job_id,
-            f"Deep refresh all started for {total} authors (scope={scope}){bounded}",
-            step="preflight",
-        )
-        set_job_status(
-            job_id,
-            status="running",
-            processed=0,
-            total=total,
-            message=f"Deep refreshing {total} authors ({scope})",
-        )
-
-    # Release any pending writes on the caller's connection before we
-    # spawn workers — each worker opens its own connection, but if the
-    # caller is mid-transaction here we'd hold a writer lock that
-    # serialises every worker behind us. commit_with_retry flushes with
-    # transient-lock retry instead of a raw, un-retried commit.
-    commit_with_retry(db, label="deep_refresh_all preflight flush")
-
-    # Pre-classify rows. Only truly malformed rows (empty id) are
-    # skipped up-front; import-only placeholders without upstream IDs
-    # are *kept* so the inner identity-resolution cascade gets a
-    # chance to find their OpenAlex ID by searching by name across the
-    # papers we already have for them (`resolve_identity_hierarchical`
-    # → `resolve_openalex_candidates_from_metadata`, which queries
-    # OpenAlex works by title and inspects each work's `authorships`
-    # to match the placeholder's display name).
-    work_items: list[tuple[str, str, str | None]] = []
-    for row in rows:
-        author_id = (row["id"] or "").strip()
-        author_name = row["name"] or author_id
-        author_oid = (row["openalex_id"] or "").strip() or None
-        if not author_id:
-            skipped += 1
-            processed += 1
-            if job_id:
-                add_job_log(job_id, "Skipped author row with empty id", level="WARNING", step="skip")
-            continue
-        work_items.append((author_id, author_name, author_oid))
-
-    # Workers that started without an upstream ID are tracked here so
-    # we can report how many got resolved this run. Set comprehension
-    # is fine — `author_id` is unique per row.
-    needs_upstream = {aid for aid, _, oid in work_items if not oid}
-    resolved_upstream = 0
-
-    # Pre-flight: pipe-filter every refreshable author's profile into
-    # one cache so each worker skips its own per-author profile fetch.
-    # Cuts 1 OpenAlex roundtrip per author down to ~1 batched call per
-    # 50 authors. Failure is non-fatal — workers fall back to per-author
-    # fetches via the existing path.
-    profile_cache: dict[str, dict[str, Any]] = {}
-    cache_oids = [oid for _, _, oid in work_items if oid]
-    if cache_oids:
-        try:
-            from alma.openalex.client import batch_get_author_profiles
-
-            t_pre = utcnow()
-            profile_cache = batch_get_author_profiles(cache_oids, batch_size=50, max_workers=4)
-            if job_id:
-                add_job_log(
-                    job_id,
-                    (
-                        f"Pre-fetched {len(profile_cache)}/{len(cache_oids)} author profiles "
-                        f"in batched pipe-filter calls "
-                        f"({(utcnow() - t_pre).total_seconds():.1f}s)"
-                    ),
-                    step="profile_prefetch",
-                )
-        except Exception as exc:
-            logger.warning("Profile pre-fetch failed (workers will fall back per-author): %s", exc)
-            if job_id:
-                add_job_log(
-                    job_id,
-                    f"Profile pre-fetch failed: {exc} — workers will fetch per-author",
-                    level="WARNING",
-                    step="profile_prefetch",
-                )
-            profile_cache = {}
-
-    progress_lock = threading.Lock()
-    cancelled = False
-
-    def _run_one_author(author_id: str, author_name: str) -> tuple[str, str, str, Exception | None, bool]:
-        """Worker body: open a private DB connection and refresh one author.
-
-        Each worker thread holds its own SQLite connection so the per-author
-        commits inside `_refresh_author_cache_impl` don't stall behind the
-        caller's connection. Returns a (status, author_id, author_name,
-        exception?, gained_upstream) tuple for the aggregator on the main
-        thread. `gained_upstream` is True when the author started without
-        an OpenAlex ID and identity resolution found one.
-        """
-        nonlocal cancelled
-        # Cheap pre-flight cancel check — once a cancel is requested we
-        # let already-queued workers no-op out so the pool drains fast.
-        if cancelled or (job_id and is_cancellation_requested(job_id)):
-            cancelled = True
-            return ("cancelled", author_id, author_name, None, False)
-        worker_db = open_db_connection()
-        try:
-            # DRY: same pipeline as the popup "Refresh author" button —
-            # hierarchical identity resolve → works backfill (OpenAlex or
-            # Scholar fallback) → profile update → centroid recompute.
-            # Runs on the worker's own connection;
-            # `profile_cache` lets backfill skip its own profile fetch.
-            # `is_batch_member=True` mutes the inner ctx so workers
-            # don't clobber the aggregator's job-row progress fields.
-            _refresh_author_cache_impl(
-                worker_db,
-                author_id,
-                mode="deep",
-                job_id=job_id,
-                profile_cache=profile_cache,
-                is_batch_member=True,
-            )
-            # Did identity resolution land an OpenAlex ID where there
-            # was none before? Re-read the row on the worker's
-            # connection — `_refresh_author_cache_impl` commits the
-            # resolved ID before backfill runs, so this read is post-
-            # commit and never holds a writer lock.
-            gained = False
-            if author_id in needs_upstream:
-                row = worker_db.execute(
-                    "SELECT openalex_id FROM authors WHERE id = ?", (author_id,),
-                ).fetchone()
-                gained = bool(row and (row["openalex_id"] or "").strip())
-            return ("ok", author_id, author_name, None, gained)
-        except Exception as exc:
-            try:
-                if worker_db.in_transaction:
-                    worker_db.rollback()
-            except Exception:
-                pass
-            return ("fail", author_id, author_name, exc, False)
-        finally:
-            try:
-                worker_db.close()
-            except Exception:
-                pass
-
-    with bounded_thread_pool(
-        _DEEP_REFRESH_MAX_WORKERS,
-        thread_name_prefix="deep-refresh",
-    ) as executor:
-        futures = {
-            executor.submit(_run_one_author, aid, an): (aid, an)
-            for aid, an, _ in work_items
-        }
-        for fut in as_completed(futures):
-            aid, an = futures[fut]
-            if fut.cancelled():
-                status, exc, gained = "cancelled", None, False
-            else:
-                status, aid, an, exc, gained = fut.result()
-            with progress_lock:
-                cancel_requested = bool(job_id and is_cancellation_requested(job_id))
-                if cancel_requested:
-                    cancelled = True
-                    for pending in futures:
-                        if not pending.done():
-                            pending.cancel()
-                processed += 1
-                if status == "ok":
-                    refreshed += 1
-                    if gained:
-                        resolved_upstream += 1
-                        if job_id:
-                            add_job_log(
-                                job_id,
-                                f"Resolved upstream OpenAlex ID for {an} via paper authorships",
-                                step="upstream_resolved",
-                                data={"author_id": aid, "name": an},
-                            )
-                elif status == "fail":
-                    failed += 1
-                    failure = {"author_id": aid, "name": an, "error": str(exc)}
-                    failures.append(failure)
-                    logger.warning("Deep refresh failed for %s (%s): %s", an, aid, exc)
-                    if job_id:
-                        add_job_log(
-                            job_id,
-                            f"Failed author {an} ({aid}): {exc}",
-                            level="ERROR",
-                            step="author_error",
-                            data=failure,
-                        )
-                elif status == "cancelled":
-                    # Worker bailed because cancellation was requested.
-                    # We still tick `processed` so the progress bar
-                    # finishes counting — and surface a cancelled-summary
-                    # below.
-                    pass
-
-                if job_id and status != "cancelled" and not cancelled:
-                    set_job_status(
-                        job_id,
-                        status="running",
-                        processed=processed,
-                        total=total,
-                        current_author=an,
-                        message=(
-                            f"{processed}/{total} · {refreshed} done · "
-                            f"{resolved_upstream} resolved · "
-                            f"{skipped} skipped · {failed} err"
-                        ),
-                    )
-                if job_id and (processed % 25 == 0 or processed == total):
-                    add_job_log(
-                        job_id,
-                        (
-                            f"Progress {processed}/{total} · "
-                            f"{refreshed} refreshed · "
-                            f"{resolved_upstream} upstream IDs resolved · "
-                            f"{skipped} skipped · {failed} failed"
-                        ),
-                        step="progress",
-                    )
-
-    if cancelled:
-        cancel_summary = {
-            "success": False,
-            "total": total,
-            "refreshed": refreshed,
-            "resolved_upstream": resolved_upstream,
-            "skipped": skipped,
-            "failed": failed,
-            "cancelled": True,
-            "processed": processed,
-            "failures": failures[:25],
-            "scope": scope,
-        }
-        if job_id:
-            set_job_status(
-                job_id,
-                status="cancelled",
-                finished_at=utcnow().isoformat(),
-                processed=processed,
-                total=total,
-                message="Deep refresh all cancelled by user",
-                result=cancel_summary,
-            )
-            add_job_log(
-                job_id,
-                "Cancellation requested; pool drained",
-                step="cancelled",
-                data=cancel_summary,
-            )
-        return cancel_summary
-
-    # Final flush of the orchestrator connection (workers committed on their own).
-    commit_with_retry(db, label="deep_refresh_all final flush")
-    summary = {
-        "success": failed == 0,
-        "total": total,
-        "refreshed": refreshed,
-        "resolved_upstream": resolved_upstream,
-        "skipped": skipped,
-        "failed": failed,
-        "failures": failures[:25],
-        "scope": scope,
-        # Terminal-state message — see scheduler `_wrapped` contract.
-        "message": (
-            f"Deep refresh all ({scope}): "
-            f"{refreshed} refreshed · "
-            f"{resolved_upstream} upstream IDs resolved · "
-            f"{skipped} skipped · {failed} failed "
-            f"({total} total)"
-        ),
-        "batch": batch_outcome(attempted=refreshed + failed, failed=failed, noun="authors"),
-    }
-    if job_id:
-        add_job_log(
-            job_id,
-            (
-                f"Deep refresh all finished (refreshed={refreshed}, "
-                f"resolved_upstream={resolved_upstream}, skipped={skipped}, "
-                f"failed={failed}, scope={scope})"
-            ),
-            step="done",
-            data=summary,
-        )
-    return summary
 
 @router.get(
     "",
@@ -3210,21 +2788,6 @@ class ConfirmIdentifiersRequest(BaseModel):
     reason: str | None = None
 
 
-class ResolveIdentifiersRequest(BaseModel):
-    limit: int = 200
-    only_unresolved: bool = True
-    background: bool = True
-    scope: str = Field(
-        "corpus",
-        description=(
-            "Which authors to run resolution on: "
-            "`library` (authors linked to Library papers), "
-            "`followed` (followed authors only), "
-            "`corpus` (every author row)."
-        ),
-    )
-
-
 def _resolve_identifiers_bulk_optimized(
     db: sqlite3.Connection,
     authors: list[tuple[str, str]],
@@ -3605,121 +3168,6 @@ def confirm_identifiers_for_author(
         "status": status_value,
         "lookup": _lookup_missing_openalex(db, user, author_id, current["openalex_id"]),
     }
-
-
-@router.post(
-    "/resolve-identifiers",
-    summary="Resolve OpenAlex/Scholar IDs for authors",
-)
-def resolve_identifiers_bulk(
-    req: ResolveIdentifiersRequest,
-    db: sqlite3.Connection = Depends(get_db),
-    user: dict = Depends(get_current_user),
-):
-    limit = max(1, min(int(req.limit or 200), 5000))
-
-    scope = (req.scope or "corpus").strip().lower()
-    if scope not in {"library", "followed", "corpus"}:
-        scope = "corpus"
-
-    scope_join_clauses: dict[str, str] = {
-        "library": (
-            "INNER JOIN publication_authors pa ON lower(pa.openalex_id) = lower(a.openalex_id) "
-            f"INNER JOIN papers p ON p.id = pa.paper_id AND p.status = 'library' AND {standalone_paper_sql('p')}"
-        ),
-        "followed": "INNER JOIN followed_authors fa ON fa.author_id = a.id",
-        "corpus": "",
-    }
-    scope_join = scope_join_clauses[scope]
-
-    unresolved_filter = (
-        "AND COALESCE(a.id_resolution_status, '') IN ('', 'unresolved', 'needs_manual_review', 'no_match', 'error')"
-        if req.only_unresolved
-        else ""
-    )
-
-    sql = f"""
-        SELECT DISTINCT a.id AS id, a.name AS name
-        FROM authors a
-        {scope_join}
-        WHERE 1=1
-        {unresolved_filter}
-        ORDER BY a.name
-        LIMIT ?
-    """
-    rows = db.execute(sql, (limit,)).fetchall()
-
-    authors_list = [(r["id"], r["name"]) for r in rows]
-    total = len(authors_list)
-
-    if total == 0:
-        return {"status": "noop", "message": "No authors to resolve", "summary": {"total": 0}}
-
-    # ── Synchronous mode ──
-    if not req.background:
-        job_id = f"resolve_ids_sync_{uuid.uuid4().hex[:8]}"
-        summary = _resolve_identifiers_bulk_optimized(db, authors_list, job_id)
-        return {"status": "completed", "summary": summary}
-
-    # ── Background mode (Activity Panel) ──
-    from alma.api.scheduler import (
-        activity_envelope,
-        add_job_log,
-        find_active_job,
-        schedule_immediate,
-        set_job_status,
-    )
-
-    operation_key = "authors.resolve_identifiers"
-    existing = find_active_job(operation_key)
-    if existing:
-        return activity_envelope(
-            str(existing.get("job_id") or ""),
-            status="already_running",
-            operation_key=operation_key,
-            message="Author identifier resolution already running",
-            total=total,
-        )
-
-    job_id = f"resolve_ids_{uuid.uuid4().hex[:10]}"
-    set_job_status(
-        job_id,
-        status="queued",
-        operation_key=operation_key,
-        trigger_source="user",
-        started_at=utcnow().isoformat(),
-        processed=0,
-        total=total,
-        message=f"Queued identifier resolution for {total} authors",
-    )
-    add_job_log(job_id, f"Queued identifier resolution for {total} authors", step="queued")
-
-    def _bg():
-        conn = open_db_connection()
-        try:
-            set_job_status(job_id, status="running", message="Resolving author identifiers")
-            summary = _resolve_identifiers_bulk_optimized(conn, authors_list, job_id)
-            set_job_status(
-                job_id,
-                status="completed",
-                processed=total,
-                total=total,
-                message="Author identifier resolution completed",
-                result=summary,
-            )
-        except Exception as exc:
-            add_job_log(job_id, f"Resolve job failed: {exc}", level="ERROR", step="failed")
-            set_job_status(job_id, status="failed", message=f"Author identifier resolution failed: {exc}")
-        finally:
-            conn.close()
-
-    schedule_immediate(job_id, _bg)
-    return _immediate_job_response(
-        job_id,
-        operation_key=operation_key,
-        queued_message=f"Queued identifier resolution for {total} authors",
-        extra={"total": total},
-    )
 
 
 @router.get(
@@ -4209,105 +3657,6 @@ def repair_author(
         raise
     except Exception as e:
         raise_internal(f"Failed to repair author {author_id}", e)
-
-
-@router.post(
-    "/deep-refresh-all",
-    summary="Deep refresh all refreshable authors",
-    description=(
-        "Full refresh pipeline for every selected author: hierarchical "
-        "identity resolution → OpenAlex profile update (name, affiliation, "
-        "institutions, citations, h-index, works_count, topics, "
-        "cited_by_year, ORCID) → works + SPECTER2 vectors backfill → "
-        "SPECTER2 centroid recompute. Same code the popup 'Refresh "
-        "author' button runs — just iterated over the author pool. "
-        "Imported-only placeholder authors without any upstream ID are "
-        "skipped automatically."
-    ),
-)
-def deep_refresh_all_authors(
-    scope: str = Query(
-        "followed",
-        description="followed | needs_metadata | followed_plus_library | library | corpus",
-    ),
-    background: bool = Query(True, description="Run as background job and track in Activity"),
-    db: sqlite3.Connection = Depends(get_db),
-    user: dict = Depends(get_current_user),
-):
-    """Deep refresh every author matching ``scope``.
-
-    Scope:
-    - ``followed`` (default) — rows in ``followed_authors``.
-    - ``needs_metadata`` — active authors with identity-resolution
-      issues, followed authors missing OpenAlex, or OpenAlex-backed
-      profiles missing ORCID/profile fields.
-    - ``followed_plus_library`` — followed authors PLUS every co-author
-      of any paper currently in the library. Surfaces the
-      adjacent-author signal Discovery uses, without sweeping the long
-      tail of orphaned placeholder rows.
-    - ``library`` — every co-author of any saved library paper (drops
-      followed-only authors who have no library paper).
-    - ``corpus`` — every active author row. Available via API for
-      power use; not exposed in the Settings UI.
-    """
-    from alma.api.scheduler import (
-        activity_envelope,
-        add_job_log,
-        find_active_job,
-        schedule_immediate,
-        set_job_status,
-    )
-
-    scope_value = (scope or "followed").strip().lower()
-    if scope_value not in {"library", "followed", "needs_metadata", "followed_plus_library", "corpus"}:
-        scope_value = "followed"
-
-    if not background:
-        try:
-            return _deep_refresh_all_impl(db, scope=scope_value, limit=_FULL_SWEEP_BUDGET)
-        except Exception as e:
-            raise_internal("Deep refresh all failed", e)
-
-    # One active job per (operation, scope) — a fast library-only sweep
-    # shouldn't block a concurrent corpus-wide run (or vice versa).
-    operation_key = f"authors.deep_refresh_all:{scope_value}"
-    existing = find_active_job(operation_key)
-    if existing:
-        return activity_envelope(
-            str(existing.get("job_id") or ""),
-            status="already_running",
-            operation_key=operation_key,
-            message=f"Deep refresh-all already running (scope={scope_value})",
-        )
-
-    job_id = f"authors_deep_refresh_all_{uuid.uuid4().hex[:10]}"
-    set_job_status(
-        job_id,
-        status="queued",
-        operation_key=operation_key,
-        trigger_source="user",
-        started_at=utcnow().isoformat(),
-        message=f"Queued deep refresh for all authors (scope={scope_value})",
-    )
-    add_job_log(
-        job_id,
-        f"Queued deep refresh for all authors (scope={scope_value})",
-        step="queued",
-    )
-
-    def _runner() -> dict:
-        conn = open_db_connection()
-        try:
-            return _deep_refresh_all_impl(conn, job_id=job_id, scope=scope_value, limit=_FULL_SWEEP_BUDGET)
-        finally:
-            conn.close()
-
-    schedule_immediate(job_id, _runner)
-    return _immediate_job_response(
-        job_id,
-        operation_key=operation_key,
-        queued_message=f"Queued deep refresh for all authors (scope={scope_value})",
-    )
 
 
 @router.get(

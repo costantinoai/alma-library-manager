@@ -1,6 +1,5 @@
 """Paper query API endpoints."""
 
-import hashlib
 import json
 import logging
 import os
@@ -11,7 +10,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from alma.api.deps import get_current_user, get_db, get_plugin_registry
 from alma.api.helpers import raise_internal, row_to_paper_response, stage_pdf_upload
@@ -23,7 +22,6 @@ from alma.application.pdfs import jobs as pdf_jobs
 from alma.application.pdfs import service as pdf_service
 from alma.application.pdfs import store as pdf_store
 from alma.core.db_write import run_write_unit
-from alma.core.operations.activity import record_foreground_action
 from alma.core.operations.activity import record_foreground_action
 from alma.core.paper_groups import (
     PaperGroupIntegrityError,
@@ -47,14 +45,6 @@ router = APIRouter(
         500: {"model": ErrorResponse, "description": "Internal Server Error"},
     }
 )
-
-
-class SemanticPaperSearchRequest(BaseModel):
-    """Explicit semantic paper search request."""
-
-    query: str = Field(..., min_length=1, description="Short semantic search query")
-    scope: str = Field("library", description="Search scope: library | all")
-    limit: int = Field(20, ge=1, le=100, description="Maximum semantic results")
 
 
 class PaperActionRequest(BaseModel):
@@ -112,7 +102,6 @@ def query_publications(
     max_year: int | None = Query(None, description="Maximum year (inclusive)"),
     min_citations: int | None = Query(None, description="Minimum citations"),
     search: str | None = Query(None, description="Search in title and abstract"),
-    semantic: bool = Query(False, description="Enable semantic search (requires AI provider)"),
     order: str | None = Query(
         None,
         description="Sort order: citations | recent | title | rating | authors | journal | status | added_at",
@@ -146,12 +135,6 @@ def query_publications(
         curl "http://localhost:8000/api/v1/papers?search=neural+networks"
         ```
     """
-    if semantic and search:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Semantic search uses live AI inference and must run through an Activity-backed AI action.",
-        )
-
     try:
         # Build dynamic query. Exclude preprint rows that merged into a
         # published journal twin (see `alma.application.preprint_dedup`)
@@ -300,344 +283,6 @@ def query_publications(
 
     except Exception as e:
         raise_internal("Failed to query papers", e)
-
-
-@router.post(
-    "/semantic-search",
-    summary="Run explicit SPECTER2 semantic paper search",
-    description=(
-        "Embed a short query with the SPECTER2 adhoc-query adapter and compare "
-        "against cached S2/SPECTER2 paper vectors. Runs through Activity because "
-        "query embedding is live AI inference."
-    ),
-)
-def semantic_paper_search(
-    body: SemanticPaperSearchRequest,
-    db: sqlite3.Connection = Depends(get_db),
-    user: dict = Depends(get_current_user),
-) -> dict:
-    """Queue an explicit SPECTER2 semantic search job."""
-    from alma.api.scheduler import (
-        activity_envelope,
-        find_active_job,
-        schedule_immediate,
-        set_job_status,
-    )
-
-    from alma.ai.providers import light_mode_reason
-
-    light = light_mode_reason(db)
-    if light:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=light)
-    query = " ".join(str(body.query or "").strip().split())
-    if not query:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="query is required")
-    scope = str(body.scope or "library").strip().lower()
-    if scope not in {"library", "all"}:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="scope must be 'library' or 'all'")
-    limit = max(1, min(int(body.limit or 20), 100))
-
-    key_hash = hashlib.sha1(f"{scope}|{limit}|{query.lower()}".encode()).hexdigest()[:16]
-    operation_key = f"papers.semantic_search.{key_hash}"
-    existing = find_active_job(operation_key)
-    if existing:
-        return activity_envelope(
-            str(existing.get("job_id") or ""),
-            status="already_running",
-            operation_key=operation_key,
-            message="SPECTER2 semantic search already running",
-        )
-
-    job_id = f"papers_semantic_search_{uuid.uuid4().hex[:8]}"
-    set_job_status(
-        job_id,
-        status="queued",
-        operation_key=operation_key,
-        trigger_source="user",
-        message="SPECTER2 semantic search queued; query embedding may use CPU/GPU",
-        started_at=utcnow().isoformat(),
-        total=limit,
-        processed=0,
-    )
-    schedule_immediate(job_id, _run_semantic_paper_search, job_id, query, scope, limit)
-    return activity_envelope(
-        job_id,
-        status="queued",
-        operation_key=operation_key,
-        message="SPECTER2 semantic search queued",
-    )
-
-
-def _run_semantic_paper_search(job_id: str, query: str, scope: str, limit: int) -> None:
-    """Background worker for explicit SPECTER2 semantic search."""
-    from alma.ai.environment import activate_dependency_environment
-    from alma.ai.semantic_search import (
-        SPECTER2_ADHOC_QUERY_ADAPTER,
-        specter2_semantic_search,
-    )
-    from alma.api.deps import open_db_connection
-    from alma.api.scheduler import add_job_log, set_job_status
-    from alma.discovery.semantic_scholar import S2_SPECTER2_MODEL
-
-    conn = open_db_connection()
-    try:
-        set_job_status(
-            job_id,
-            status="running",
-            processed=0,
-            total=limit,
-            message="Embedding query with SPECTER2 adhoc-query adapter",
-        )
-        dep_env = activate_dependency_environment(conn)
-        add_job_log(
-            job_id,
-            "Dependency environment resolved",
-            step="environment",
-            data={
-                "selected_python_executable": dep_env.selected_python_executable,
-                "backend_python_executable": dep_env.as_dict().get("backend_python_executable"),
-                "python_version_match": dep_env.as_dict().get("python_version_match"),
-            },
-        )
-
-        vector_count = conn.execute(
-            f"""
-            SELECT COUNT(*) AS c
-            FROM publication_embeddings pe
-            JOIN papers p ON p.id = pe.paper_id
-            WHERE pe.model = ?
-              AND {standalone_paper_sql('p')}
-            """,
-            (S2_SPECTER2_MODEL,),
-        ).fetchone()["c"]
-        if int(vector_count or 0) <= 0:
-            set_job_status(
-                job_id,
-                status="completed",
-                processed=0,
-                total=0,
-                message="No cached S2/SPECTER2 paper vectors are available",
-                result={
-                    "query": query,
-                    "scope": scope,
-                    "count": 0,
-                    "items": [],
-                    "embedding_model": S2_SPECTER2_MODEL,
-                    "query_model": SPECTER2_ADHOC_QUERY_ADAPTER,
-                },
-                finished_at=utcnow().isoformat(),
-            )
-            return
-
-        rows = specter2_semantic_search(query, conn, scope=scope, limit=limit)
-        items = []
-        for row in rows:
-            paper = row_to_paper_response(row).model_dump()
-            items.append(
-                {
-                    "paper": paper,
-                    "score": round(float(row.get("score") or 0.0), 4),
-                    "match_type": row.get("match_type") or "semantic",
-                    "embedding_model": row.get("embedding_model") or S2_SPECTER2_MODEL,
-                    "query_model": row.get("query_model") or SPECTER2_ADHOC_QUERY_ADAPTER,
-                }
-            )
-        add_job_log(
-            job_id,
-            "SPECTER2 semantic search complete",
-            step="summary",
-            data={
-                "query": query,
-                "scope": scope,
-                "results": len(items),
-                "searched_vectors": int(vector_count or 0),
-                "embedding_model": S2_SPECTER2_MODEL,
-                "query_model": SPECTER2_ADHOC_QUERY_ADAPTER,
-            },
-        )
-        set_job_status(
-            job_id,
-            status="completed",
-            processed=len(items),
-            total=limit,
-            message=f"SPECTER2 semantic search returned {len(items)} result(s)",
-            result={
-                "query": query,
-                "scope": scope,
-                "count": len(items),
-                "items": items,
-                "embedding_model": S2_SPECTER2_MODEL,
-                "query_model": SPECTER2_ADHOC_QUERY_ADAPTER,
-            },
-            finished_at=utcnow().isoformat(),
-        )
-    except Exception as exc:
-        message = str(exc)
-        if "Local SPECTER2 requires" in message:
-            message = (
-                "SPECTER2 semantic search requires adapters, transformers, torch, and numpy "
-                "inside the selected AI environment."
-            )
-        add_job_log(
-            job_id,
-            message,
-            level="ERROR",
-            step="semantic_search_error",
-            data={"raw_error": str(exc)},
-        )
-        set_job_status(
-            job_id,
-            status="failed",
-            error=str(exc),
-            message=message,
-            finished_at=utcnow().isoformat(),
-        )
-    finally:
-        conn.close()
-
-
-@router.get(
-    "/stats",
-    summary="Get paper statistics",
-    description="Get aggregate statistics about papers in the database.",
-)
-def get_publication_stats(
-    min_year: int | None = Query(None, description="Minimum publication year to include"),
-    max_year: int | None = Query(None, description="Maximum publication year to include"),
-    top_limit: int = Query(10, ge=1, le=100, description="Top authors/papers limit"),
-    db: sqlite3.Connection = Depends(get_db),
-    user: dict = Depends(get_current_user),
-):
-    """Get aggregate paper statistics.
-
-    Args:
-        min_year: Filter stats to papers from this year (inclusive)
-        max_year: Filter stats to papers up to this year (inclusive)
-        top_limit: How many entries to return for top lists
-
-    Returns:
-        dict with counts, per-year distribution, top-cited papers, and
-        top authors by citations within the provided year window.
-    """
-    try:
-        # Common WHERE clause parts (bound to papers alias `p`)
-        where_parts = [standalone_paper_sql("p")]
-        params: list = []
-        if min_year is not None:
-            where_parts.append("p.year >= ?")
-            params.append(min_year)
-        if max_year is not None:
-            where_parts.append("p.year <= ?")
-            params.append(max_year)
-        where = " AND ".join(where_parts)
-
-        # Total papers/citations (single pass)
-        totals = db.execute(
-            f"""
-            SELECT COUNT(*) AS count, COALESCE(SUM(p.cited_by_count), 0) AS total
-            FROM papers p
-            WHERE {where}
-            """,
-            params,
-        ).fetchone()
-        total_pubs = totals["count"] or 0
-        total_citations = totals["total"] or 0
-
-        total_authors = db.execute("SELECT COUNT(*) AS c FROM authors").fetchone()["c"] or 0
-
-        # Papers by year (no limit by default; return ascending years for chart readability)
-        cursor = db.execute(
-            f"""
-               SELECT year, COUNT(*) as count
-               FROM papers p
-               WHERE p.year IS NOT NULL AND {where}
-               GROUP BY year
-               ORDER BY year ASC
-            """,
-            params,
-        )
-        by_year = [dict(row) for row in cursor.fetchall()]
-
-        # Top cited papers (within window)
-        cursor = db.execute(
-            f"""
-               SELECT p.title AS title, COALESCE(p.cited_by_count,0) AS citations, p.year AS year
-               FROM papers p
-               WHERE {where}
-               ORDER BY citations DESC
-               LIMIT ?
-            """,
-            [*params, top_limit],
-        )
-        top_cited = [dict(row) for row in cursor.fetchall()]
-
-        # Top authors by citations (within window).
-        # publication_authors carries (paper_id, openalex_id) as a primary
-        # key with display_name always populated, so we aggregate on
-        # openalex_id and read the display name straight off the paper row.
-        # We intentionally do NOT join to ``authors``: the partial unique
-        # index on ``lower(openalex_id)`` can't be used for an equality join
-        # on a function, so the planner scans authors on every group (~2s on
-        # the real DB). The openalex_id is the stable handle the UI drills
-        # into anyway.
-        cursor = db.execute(
-            f"""
-               SELECT
-                   pa.openalex_id AS author_id,
-                   MAX(pa.display_name) AS name,
-                   COALESCE(SUM(p.cited_by_count), 0) AS citations,
-                   COUNT(*) AS publications
-               FROM publication_authors pa
-               JOIN papers p ON p.id = pa.paper_id
-               WHERE {where} AND pa.openalex_id IS NOT NULL
-                 AND TRIM(pa.openalex_id) <> ''
-               GROUP BY pa.openalex_id
-               ORDER BY citations DESC
-               LIMIT ?
-            """,
-            [*params, top_limit],
-        )
-        top_authors = [
-            {
-                "author_id": row["author_id"],
-                "name": row["name"],
-                "citations": row["citations"] or 0,
-                "publications": row["publications"] or 0,
-            }
-            for row in cursor.fetchall()
-        ]
-
-        # Top journals by publication count (and citations) within window
-        # We ignore empty or NULL journal entries for this aggregation.
-        cursor = db.execute(
-            f"""
-               SELECT p.journal AS journal, COUNT(*) AS publications, COALESCE(SUM(p.cited_by_count),0) AS citations
-               FROM papers p
-               WHERE {where} AND p.journal IS NOT NULL AND TRIM(p.journal) <> ''
-               GROUP BY p.journal
-               ORDER BY publications DESC, citations DESC
-               LIMIT ?
-            """,
-            [*params, top_limit],
-        )
-        top_journals = [
-            {"journal": row["journal"], "publications": row["publications"], "citations": row["citations"]}
-            for row in cursor.fetchall()
-        ]
-
-        # Shape response to a simpler schema expected by tests/consumers
-        return {
-            "total_publications": total_pubs,
-            "total_citations": total_citations,
-            "total_authors": total_authors,
-            "by_year": by_year,
-            "top_cited": top_cited,
-            "top_authors": top_authors,
-            "top_journals": top_journals,
-        }
-
-    except Exception as e:
-        raise_internal("Failed to retrieve paper statistics", e)
 
 
 @router.post(

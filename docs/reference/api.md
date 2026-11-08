@@ -116,7 +116,7 @@ parameters and response shapes.
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/library/saved` | List saved papers (search, sort, paginate) |
-| `POST` | `/library/saved` | Save a paper to Library |
+| — | *(save to Library)* | Use `POST /papers/{id}/action` with `action=add` |
 | `PUT` | `/library/saved/{id}` | Update notes / rating |
 | `DELETE` | `/library/saved/{id}` | Soft-remove from Library |
 | `GET` | `/library/reading-queue` | Reading-list view |
@@ -139,7 +139,7 @@ parameters and response shapes.
 | `POST` | `/library/import/zotero` | Pull a Zotero library |
 | `POST` | `/library/import/zotero/rdf` | Upload a Zotero RDF export |
 | `POST` | `/library/import/zotero/collections` | List Zotero collections (preview) |
-| `POST` | `/library/import/search` | Online OpenAlex search |
+| `POST` | `/library/import/search/stream` | Find & Add online search across OpenAlex, Semantic Scholar, Crossref, arXiv and bioRxiv, streamed as NDJSON per-source events; no writes |
 | `POST` | `/library/import/search/save` | Save an online search result |
 | `POST` | `/library/import/resolve-openalex` | Re-resolve unresolved imports |
 | `POST` | `/library/import/enrich` | Enrich resolved imports |
@@ -203,15 +203,12 @@ rest.
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/discovery/status` | Refresh status |
 | `GET` `PUT` `POST` | `/discovery/settings[/…]` | Weight + behaviour config; `GET` also serves `effective_weights` (what the ranker uses after rescaling + mode) and `reference_score` (the all-average paper's score) |
 | `GET` | `/discovery/outcome-evaluation` | Stored answer to "does the ranker's order predict what you kept?": `state` (`not_built` / `not_ready` / `ready`), AUC + 95% interval + verdict for kept-vs-rejected and kept-vs-random-corpus, `current` (false when weights / Library / calibration moved since), and `rebuilding`. Pure read; never computes |
 | `POST` | `/discovery/outcome-evaluation/refresh[?force=true]` | 202 + `job_id`; queues the background evaluation when its inputs moved (always with `force`). Also requested by a weights save / reset and by the periodic scoring tick |
 | — | *(single-item actions)* | Use `POST /papers/{id}/action` with `surface=discovery`, `scope_ref=<recommendation id>`. |
 | `GET` | `/discovery/recommendations/{id}/explain` | Score breakdown |
 | `POST` | `/discovery/similar` | "Find papers like these" |
-| `POST` | `/discovery/manual-search` | Cross-source paper search |
-| `POST` | `/discovery/manual-search/add` | Save a manual-search result |
 
 ### Discovery lenses
 
@@ -233,12 +230,10 @@ rest.
 | `GET` | `/authors/{id}/publications` | Author's papers in our corpus |
 | `GET` | `/authors/{id}/openalex-works` | Page through OpenAlex bibliography |
 | `POST` | `/authors/{id}/deep-refresh` | Full re-fetch |
-| `POST` | `/authors/deep-refresh-all` | Bulk deep refresh; `scope=needs_metadata` targets identity/profile gaps for Settings maintenance |
 | `GET` | `/authors/{id}/affiliations` | Read affiliation evidence and the current display-affiliation decision |
 | `POST` | `/authors/{id}/history-backfill` | Historical corpus backfill |
 | `POST` | `/authors/{id}/repair` | Repair identifiers |
 | `GET` | `/authors/{id}/id-candidates` | Identifier candidates |
-| `POST` | `/authors/resolve-identifiers` | Resolve OpenAlex / Scholar IDs |
 | `POST` | `/authors/{id}/confirm-identifiers` | Manually confirm IDs |
 | `POST` | `/authors/{id}/search-scholar` | Manual Google Scholar search |
 | `POST` | `/authors/follow-from-paper` | Follow author seen on a paper card |
@@ -318,9 +313,24 @@ Delivery dedup (`alerted_publications`) is keyed per
 | `GET` | `/ai/status` | Selected providers + runtime state |
 | `POST` | `/ai/configure` | Choose providers / models |
 | `POST` | `/ai/recheck-environment` | Re-introspect runtime |
-| `POST` | `/ai/backfill-s2-vectors` | Bulk fetch SPECTER2 from S2 |
 | `POST` | `/ai/compute-embeddings` | Local SPECTER2 fallback |
 | `DELETE` | `/ai/embeddings/inactive` | Drop unused vectors |
+
+### Health maintenance
+
+Bulk repairs and rebuilds are Health tasks, one route for all of them. The
+task keys are listed by `GET /health/operations`; among them `s2_vector`
+(fetch Semantic Scholar vectors), `author_metadata`, `author_works`,
+`corpus_backfill_stale` (bulk author refresh) and `discovery_frontier`
+(rebuild the Discovery frontier).
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/health/operations` | Every task by stage: pending count, readiness, config, last run |
+| `GET` | `/health/operations/{key}/estimate` | Pending count and ETA for chosen controls; starts nothing |
+| `POST` | `/health/operations/{key}/run` | Run one task now as an Activity job |
+| `POST` | `/health/operations/{key}/config` | Set the task's auto-repair and limits |
+| `POST` | `/health/operations/{key}/resume` | Lift the cooldown a manual stop put on the task |
 
 ### Activity & operations
 
@@ -385,7 +395,6 @@ remaining steps rendered as children inside one envelope.
 | `POST` | `/papers/{id}/same-as` | Join two rows as one work, from the paper popup |
 | `DELETE` | `/papers/{id}/kept-separate/{other_id}` | Lift a split, so the two rows may merge again |
 | `POST` | `/papers/{id}/action` | **THE paper-action route.** Every surface — Feed, Discovery, Inbox, Library, onboarding — applies `add`/`save`, `like`, `love`, `dislike`, `dismiss`, `defer`, `read`, `undo` here, so "what does Like mean" has one answer. `surface` records where the user acted. `surface=feed\|discovery` additionally require `scope_ref` (the feed item / recommendation id): they settle THAT row, so a dismiss in one lens never mutes the paper in another. `undo` takes `undo_aspect`: `membership`, `rating`, `reading`, `all`, `last` (reverse the newest action, what every toast's Undo sends) or `inbox` (undo of `defer`, no valence); with `surface=feed\|discovery` it reverses that row's Dismiss. Response carries the shared `status`/`rating` plus the adapter's own echo under `surface_result`. |
-| `GET` | `/papers/stats` | Top topics / journals / institutions |
 | `GET` | `/papers/{id}/prior-works` | Papers this paper cites |
 | `GET` | `/papers/{id}/derivative-works` | Papers that cite this one |
 | `GET` | `/search` | Global search (papers + authors + collections) |
@@ -395,7 +404,6 @@ remaining steps rendered as children inside one envelope.
 | `GET` | `/plugins/{id}/config` | Read validated configuration with masked secrets |
 | `PUT` | `/plugins/{id}/config` | Strictly validate and replace integration configuration |
 | `PUT` | `/plugins/{id}/enabled` | Activate/deactivate while retaining config |
-| `POST` | `/plugins/{id}/test` | Run the manifest's production-transport test through Activity |
 
 ### Browser connector (extension)
 

@@ -247,13 +247,14 @@ and builds that copy.
 ## What "off" means
 
 Off is enforced by `PluginManifest` itself, not by the call sites, so the next
-caller cannot forget it (`POST /plugins/{id}/test` did, and a deactivated Slack
-posted real messages for it). While a plugin is off:
+caller cannot forget it (the old `POST /plugins/{id}/test` did, and a
+deactivated Slack posted real messages for it). While a plugin is off:
 
 - `inbound_channel()` returns `None` — quietly. Off is absence, not a fault, so
   nothing is logged; a factory that *raises* still leaves a warning.
-- `send_alert()` and `test_connection()` raise `PluginDisabledError`; the test
-  route answers **409** before it ever reaches the transport.
+- `send_alert()` and `test_connection()` raise `PluginDisabledError`; the check
+  route (`POST /settings/connections/{id}/check`) answers **409** before it
+  ever reaches the transport.
 - `enabled_delivery_plugins()` and `can_deliver_alerts()` exclude it.
 
 What a disabled plugin still does, deliberately: describe itself, keep its
