@@ -85,7 +85,7 @@ the UI cannot describe a formula the scorer is not running.
 | `retrieval` | 0.14 | 0.75 · max(RRF over the four channels) + 0.25 · (channels that agreed / 4) |
 | `author` | 0 | `author_affinity` |
 | `lexical` | 0.066 | 0.45 word + 0.35 char n-gram + 0.20 key term − 0.5 · overlap with passed-on papers |
-| `recency` | 0 | `recency_boost` |
+| `recency` | 0.05 | `recency_boost` |
 | `citation` | 0.12 | 0.50 `citation_quality` + 0.10 log-ratio(`fwci`) + 0.20 noisy-OR(coupling, co-citation) + 0.20 max(PPR library, PPR loved) |
 | `feedback` | 0.09 | `feedback_adj` |
 | `preference` | 0.09 | `preference_affinity` |
@@ -125,6 +125,15 @@ What the measurement said, and why three families default to zero:
 * **`topic` added nothing over `semantic`**, and **`recency` pointed the wrong
   way** against rejected papers (rejections are recent too: they come from the
   Feed).
+
+Recency is **0.05** since ledger 109 (2026-11-08). The fit above read "recent"
+as "rejected" because Feed and Discovery show new papers: an artefact of what
+ALMa showed, not taste. Measured on exposure-free ground truth instead (Library
+papers added from outside ALMa and the works the owner's own papers cite, 352
+papers), 0.05 costs −0.006 [−0.020, +0.011] in Library-lens recall and gives
+the deck about 16 % papers aged 0–1 instead of 9 % (the owner's target is about
+15 %); 0.10 cost −0.020 [−0.040, +0.000]. Migration 59 moves installs still on
+the previous defaults; any other stored value is left alone.
 
 Zero is a default, not a removal: the sliders remain, and the evaluation
 re-runs on any install

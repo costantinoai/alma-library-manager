@@ -132,7 +132,7 @@ canonical identity, provenance and scope contracts.
 
 The default score weights are retrieval **0.14**, semantic/lexical together
 **0.51** (87% semantic), citation **0.12**, feedback **0.09**,
-preference **0.09**, venue **0.05**, and topic/author/recency **0**.
+preference **0.09**, venue **0.05**, recency **0.05** (ledger 109), and topic/author **0**.
 The weights were fitted to separate historical Library papers from rejected
 and random corpus papers, not to predict future branch-specific usefulness.
 The `recommendation_mode` changes some family weights, while branch temperature

@@ -22,6 +22,14 @@ from alma.discovery.semantic_scholar import S2_SPECTER2_MODEL
 #   * topic overlap adds nothing beyond the embedding; recency points the wrong
 #     way against rejected papers.
 # Zero is a fitted value, not an omission: the sliders bring any family back.
+#
+# Recency 0.05 (ledger 109, owner 2026-11-08): the fit above set recency to 0
+# because the papers you rejected came from Feed and Discovery, which show new
+# papers, so "recent" looked like "rejected": an artefact of what ALMa showed.
+# Against exposure-free ground truth (your Library adds from outside ALMa and the
+# works your own papers cite, 352 papers) 0.05 costs -0.006 [-0.020, +0.011] in
+# Discovery recall and gives the deck about 16 % papers aged 0-1 instead of 9 %,
+# the owner's target of about 15 %. 0.10 cost -0.020 [-0.040, +0.000].
 # `source_relevance`, `feedback_adj` and `preference_affinity` cannot be
 # measured offline (no retrieval evidence; they read the very events under
 # test), so they keep their previous share.
@@ -31,7 +39,7 @@ DEFAULT_SIGNAL_WEIGHTS: dict[str, float] = {
     "text_similarity": 0.51,
     "author_affinity": 0.0,
     "journal_affinity": 0.05,
-    "recency_boost": 0.0,
+    "recency_boost": 0.05,
     "citation_quality": 0.12,
     "feedback_adj": 0.09,
     "preference_affinity": 0.09,

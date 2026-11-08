@@ -2038,6 +2038,34 @@ def _m_0057_paper_same_work(conn: sqlite3.Connection) -> None:
         conn.execute(PREPRINT_YEAR_INDEX_SQL)
 
 
+def _m_0059_recency_default_005(conn: sqlite3.Connection) -> None:
+    """Installs still on the built-in weights get the new Recency default, 0.05 (ledger 109, 2026-11-08).
+
+    Default weights are written into `discovery_settings` on first run, so a new
+    default in code reaches nobody who already has a database (see migration 41).
+    Only an install whose nine stored weights are EXACTLY the previous defaults
+    moves, and only its Recency weight; any other value is a choice the user made
+    and is left alone.
+    """
+    previous = {
+        "source_relevance": 0.14, "topic_score": 0.0, "text_similarity": 0.51,
+        "author_affinity": 0.0, "journal_affinity": 0.05, "recency_boost": 0.0,
+        "citation_quality": 0.12, "feedback_adj": 0.09, "preference_affinity": 0.09,
+    }  # fmt: skip
+    if not _table_exists(conn, "discovery_settings"):
+        return
+    stored = {
+        str(r[0])[len("weights."):]: r[1]
+        for r in conn.execute("SELECT key, value FROM discovery_settings WHERE key LIKE 'weights.%'")
+    }
+    try:
+        untouched = all(abs(float(stored[key]) - value) < 1e-9 for key, value in previous.items())
+    except (KeyError, TypeError, ValueError):
+        return  # missing or unparseable: not the previous defaults
+    if untouched:
+        conn.execute("UPDATE discovery_settings SET value = '0.05' WHERE key = 'weights.recency_boost'")
+
+
 def _m_0058_hold_reconcile_for_the_repair(conn: sqlite3.Connection) -> None:
     """Deploying makes no bulk merge. A stored opt-in would outlive the new default.
 
@@ -2111,6 +2139,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (56, "author_merges", _m_0056_author_merges),
     (57, "paper_same_work", _m_0057_paper_same_work),
     (58, "hold_reconcile_for_the_repair", _m_0058_hold_reconcile_for_the_repair),
+    (59, "recency_default_005", _m_0059_recency_default_005),
 ]
 
 #: The schema version a fully-migrated (or freshly-bootstrapped) DB carries.

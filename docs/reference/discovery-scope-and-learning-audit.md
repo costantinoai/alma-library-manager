@@ -118,7 +118,7 @@ than borrowing another branch's preferences.
 |---|---|---|
 | `lens.max_seeds` (500 default; clamped 50–5,000) | `_load_seed_papers_for_lens` truncates global/collection membership by rating then citations, and topic/tag membership by citations. | This changes lens structure and retrieval context, and excludes the long tail. Remove the fixed count; represent every eligible member. Done 2026-10-30, see below. |
 | Branch temperature | `_resolve_branch_temperature` prefers per-lens override, then global `branches.temperature`, then a mode-based fallback. Since the global default exists, the rank mode usually does not determine temperature. `_build_seed_branches` changes core/explore topic counts and jumps from nearest to farthest cluster at 0.5; query planning also switches a word at 0.4. | It is neither a smooth semantic-distance control nor a deck exploration share. Replace with a measurable reach policy and keep structural resolution independent. |
-| Rank `recommendation_mode` | `explore` and `exploit` multiply family weights before normalization; default author and recency are zero, so multipliers on them do nothing. The mode does not change the selector's fixed four random exploration slots. | Remove or unify with the reach policy after measuring impact; do not advertise it as actual exploratory coverage. |
+| Rank `recommendation_mode` | `explore` and `exploit` multiply family weights before normalization; default author is zero and recency 0.05, so multipliers on them do little. The mode does not change the selector's fixed four random exploration slots. | Remove or unify with the reach policy after measuring impact; do not advertise it as actual exploratory coverage. |
 | Branch count and coverage | Branch display defaults to six; external retrieval processes only the first four active branches. Lexical and graph lanes use lens-wide seeds, and graph PPR uses global Library/Loved seeds. | Every active branch needs a nonzero candidate budget and its own browsable, paginated stream. Avoid a shared 50-card ceiling and hidden first-four cutoff. |
 | Candidate/deck limits | Each of four retrieval lanes receives the refresh `limit` (50 by default); after full scoring the workflow stages only the top 200 and builds a deck of at most the requested limit. `build_slate` cannot recover a branch absent from that scored top 200. | Replace one global cut with bounded per-branch pools, paginated result persistence and transparent coverage metrics. Bound work and writes per chunk, rather than excluding long-tail branches. |
 | Automatic branch lifecycle | Smoothed positive share (six pseudo-observations, 60-day window, 30-day decay) yields 0.3–1.8 allocation weight; at ≤0.65 core/explore topics swap and at ≤0.55 the branch auto-mutes. Cold branches get 1.15. | Selected, sparse outcomes should not erase structural coverage. Retire automatic mute/rotation; constrain adaptation above an explicit exploration floor. |
@@ -213,8 +213,8 @@ proximity and citation retrieval share a family or pipeline; author/venue/topic
 affinities overlap with the feedback/preference projections. The ranker groups
 some atoms with `max` or `noisy_or` and imputes missing families to a corpus
 prior, which avoids simple missing-data punishment but does not establish that
-these families are independent or branch-scoped. Default topic, author and
-recency family weights are zero; venue remains 0.05, citation 0.12, retrieval
+these families are independent or branch-scoped. Default topic and author
+family weights are zero, recency 0.05 (ledger 109); venue remains 0.05, citation 0.12, retrieval
 0.14, feedback 0.09, preference 0.09, and text similarity 0.51 split 87%/13%
 between semantic/lexical. Thus the nominally broad control surface mostly
 reorders by semantic proximity and overlapping global taste. The previous
