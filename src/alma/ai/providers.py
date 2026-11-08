@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 from alma.ai.environment import activate_dependency_environment
 from alma.ai.import_state import module_available
-from alma.core.time import utcnow
+from alma.core.settings_helpers import upsert_discovery_setting
 
 logger = logging.getLogger(__name__)
 
@@ -114,13 +114,6 @@ def _read_setting(conn: sqlite3.Connection, key: str, default: str = "") -> str:
     return default
 
 
-def _write_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
-    conn.execute(
-        "INSERT OR REPLACE INTO discovery_settings (key, value, updated_at) VALUES (?, ?, ?)",
-        (key, value, utcnow().isoformat()),
-    )
-
-
 def configured_provider_name(conn: sqlite3.Connection) -> str:
     """The stored choice, whether or not that provider can run."""
     return _read_setting(conn, "ai.provider", "none").strip().lower() or "none"
@@ -138,7 +131,7 @@ def expected_embedding_model(conn: sqlite3.Connection) -> str:
 
 def sync_embedding_model(conn: sqlite3.Connection) -> None:
     """Make ``embedding_model`` follow the provider. The caller owns the unit."""
-    _write_setting(conn, "embedding_model", expected_embedding_model(conn))
+    upsert_discovery_setting(conn, "embedding_model", expected_embedding_model(conn))
 
 
 def get_active_provider(conn: sqlite3.Connection) -> LocalEmbeddingProvider | None:

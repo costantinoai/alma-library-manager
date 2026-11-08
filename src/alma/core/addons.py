@@ -45,6 +45,7 @@ from alma.config import (
     get_setting,
     update_settings,
 )
+from alma.core.settings_helpers import delete_discovery_settings, upsert_discovery_setting
 
 logger = logging.getLogger(__name__)
 
@@ -325,14 +326,7 @@ def ensure_schema(conn: sqlite3.Connection, addon_id: str) -> bool:
                 migrate(conn)
         for statement in addon.ddl:
             conn.execute(statement)
-        conn.execute(
-            """
-            INSERT INTO discovery_settings (key, value, updated_at)
-            VALUES (?, ?, CURRENT_TIMESTAMP)
-            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-            """,
-            (schema_key(addon_id), str(addon.schema_version)),
-        )
+        upsert_discovery_setting(conn, schema_key(addon_id), str(addon.schema_version))
 
     run_write_unit(conn, _apply, label=f"addon schema {addon_id}")
     return True
@@ -550,7 +544,7 @@ def drop_tables(conn: sqlite3.Connection, addon_id: str) -> list[str]:
         if table in existing:
             conn.execute(f"DROP TABLE {table}")  # noqa: S608 -- manifest, `_SQL_NAME`
             dropped.append(table)
-    conn.execute("DELETE FROM discovery_settings WHERE key = ?", (schema_key(addon_id),))
+    delete_discovery_settings(conn, schema_key(addon_id))
     return dropped
 
 

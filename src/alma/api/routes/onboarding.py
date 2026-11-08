@@ -33,13 +33,13 @@ from pydantic import BaseModel, Field
 from alma.api.deps import get_current_user, get_db
 from alma.application import library as library_app
 from alma.application import walkthroughs
-from alma.application.discovery.lens_crud import upsert_setting
 from alma.application.followed_authors import (
     apply_follow_state,
     resolve_canonical_author_id,
     schedule_followed_author_historical_backfill,
 )
 from alma.core.db_write import run_write_unit
+from alma.core.settings_helpers import delete_discovery_settings, upsert_discovery_setting
 from alma.core.sql_helpers import standalone_paper_sql
 from alma.core.utils import normalize_orcid
 from alma.openalex.client import (
@@ -210,9 +210,9 @@ def set_onboarding_profile(
 
     def _persist() -> None:
         if name:
-            upsert_setting(db, _USER_NAME_KEY, name)
+            upsert_discovery_setting(db, _USER_NAME_KEY, name)
         else:
-            db.execute("DELETE FROM discovery_settings WHERE key = ?", (_USER_NAME_KEY,))
+            delete_discovery_settings(db, _USER_NAME_KEY)
 
     run_write_unit(db, _persist, label="onboarding_profile")
 

@@ -28,6 +28,7 @@ from alma.application.signal_projection import load_last_save_rowids
 from alma.core.db_write import commit_unless_gated, run_write_unit
 from alma.core.paper_groups import resolve_action_paper_id
 from alma.core.scoring_math import age_decay, clamp
+from alma.core.settings_helpers import upsert_discovery_setting
 from alma.core.sql_helpers import standalone_paper_sql
 from alma.core.time import utcnow
 from alma.discovery.defaults import (
@@ -304,15 +305,12 @@ def read_settings(db: sqlite3.Connection) -> dict[str, str]:
 
 
 def upsert_setting(db: sqlite3.Connection, key: str, value: str) -> None:
-    """Insert or update one discovery setting row."""
-    db.execute(
-        """
-        INSERT INTO discovery_settings (key, value, updated_at)
-        VALUES (?, ?, CURRENT_TIMESTAMP)
-        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-        """,
-        (key, value),
-    )
+    """Insert or update one discovery setting row. The caller owns the write unit.
+
+    The application-layer name for the one writer,
+    :func:`alma.core.settings_helpers.upsert_discovery_setting`.
+    """
+    upsert_discovery_setting(db, key, value)
 
 
 def reset_settings_to_defaults(db: sqlite3.Connection) -> None:

@@ -36,6 +36,7 @@ from alma.core.settings_helpers import (
 from alma.core.settings_helpers import (
     setting_int as _setting_int,
 )
+from alma.core.settings_helpers import upsert_discovery_setting
 from alma.core.sql_helpers import standalone_paper_sql
 from alma.core.time import utcnow
 from alma.core.utils import (
@@ -886,14 +887,7 @@ def count_new_feed_items(
 def mark_feed_seen(db: sqlite3.Connection, *, when: str | None = None) -> str:
     """Stamp "the user has now looked at the Feed". Caller owns the write unit."""
     stamp = when or utcnow().isoformat()
-    db.execute(
-        """
-        INSERT INTO discovery_settings (key, value, updated_at)
-        VALUES (?, ?, CURRENT_TIMESTAMP)
-        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-        """,
-        (FEED_LAST_SEEN_KEY, stamp),
-    )
+    upsert_discovery_setting(db, FEED_LAST_SEEN_KEY, stamp)
     return stamp
 
 
@@ -2303,9 +2297,7 @@ def refresh_feed_inbox(db: sqlite3.Connection, *, ctx=None) -> dict:
     previous_runs = int(discovery_settings.get("feed.drop_runs") or 0)
     runs = previous_runs + 1 if failures == 0 and monitor_app.lost_yield(summary) else 0
     with write_section(db, label="feed refresh health"):
-        from alma.application.discovery.lens_crud import upsert_setting
-
-        upsert_setting(db, "feed.drop_runs", str(runs))
+        upsert_discovery_setting(db, "feed.drop_runs", str(runs))
     summary["drop_runs"] = runs
     _, message = feed_refresh_outcome(summary)
     _log("refresh_outcome", message, data=redact_sensitive_data(summary))

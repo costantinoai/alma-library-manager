@@ -30,7 +30,7 @@ import json
 import sqlite3
 from dataclasses import dataclass
 
-from alma.application.discovery.lens_crud import upsert_setting
+from alma.core.settings_helpers import delete_discovery_settings, upsert_discovery_setting
 from alma.core.time import utcnow
 
 WELCOME_ID = "welcome"
@@ -101,7 +101,7 @@ def _write_record(
     source: str,
 ) -> None:
     """Upsert one record. The caller owns the write unit."""
-    upsert_setting(
+    upsert_discovery_setting(
         db,
         f"{KEY_PREFIX}{walkthrough_id}",
         json.dumps(
@@ -234,8 +234,5 @@ def migrate_walkthrough_state(conn: sqlite3.Connection) -> int:
             )
             written += 1
 
-    conn.execute(
-        "DELETE FROM discovery_settings WHERE key IN (?, ?)",
-        (_LEGACY_COMPLETED_KEY, _LEGACY_COMPLETED_AT_KEY),
-    )
+    delete_discovery_settings(conn, _LEGACY_COMPLETED_KEY, _LEGACY_COMPLETED_AT_KEY)
     return written

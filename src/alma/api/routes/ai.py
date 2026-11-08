@@ -20,6 +20,7 @@ from alma.ai.environment import (
 from alma.api.deps import get_current_user, get_db
 from alma.api.helpers import table_exists
 from alma.core.db_write import run_write_unit
+from alma.core.settings_helpers import upsert_discovery_setting
 from alma.core.sql_helpers import standalone_paper_sql
 from alma.core.time import utcnow
 from alma.services.health import embedding_coverage
@@ -107,14 +108,6 @@ def _read_setting(conn: sqlite3.Connection, key: str, default: str = "") -> str:
     except sqlite3.OperationalError:
         pass
     return default
-
-
-def _write_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
-    """Write a single value into the discovery_settings table."""
-    conn.execute(
-        "INSERT OR REPLACE INTO discovery_settings (key, value, updated_at) VALUES (?, ?, ?)",
-        (key, value, utcnow().isoformat()),
-    )
 
 
 def _build_dependency_setup_suggestions(
@@ -1020,7 +1013,7 @@ def ai_configure(
                     status_code=400,
                     detail=f"Invalid embedding provider. Expected one of: {', '.join(PROVIDERS)}",
                 )
-            _write_setting(db, "ai.provider", provider)
+            upsert_discovery_setting(db, "ai.provider", provider)
 
         if body.local_model is not None:
             if body.local_model not in LOCAL_MODELS:
@@ -1028,7 +1021,7 @@ def ai_configure(
                     status_code=400,
                     detail=f"Unknown local model: {body.local_model}. Valid: {', '.join(LOCAL_MODELS.keys())}",
                 )
-            _write_setting(db, "ai.local_model", body.local_model)
+            upsert_discovery_setting(db, "ai.local_model", body.local_model)
 
         # `embedding_model` is the single string every read path filters
         # publication_embeddings by, so a provider or model change re-derives
@@ -1052,8 +1045,8 @@ def ai_configure(
             if next_type == "system":
                 next_path = ""
 
-            _write_setting(db, "ai.python_env_type", next_type)
-            _write_setting(db, "ai.python_env_path", next_path)
+            upsert_discovery_setting(db, "ai.python_env_type", next_type)
+            upsert_discovery_setting(db, "ai.python_env_path", next_path)
 
     run_write_unit(db, _persist_ai_settings, label="ai_configure")
 

@@ -27,6 +27,8 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Generic, TypeVar
 
+from alma.core.settings_helpers import upsert_discovery_setting
+
 T = TypeVar("T")
 
 _CURSOR_KEY_PREFIX = "rotation."
@@ -137,13 +139,4 @@ def save_cursors(db: sqlite3.Connection, windows: Iterable[RotationWindow]) -> N
     for window in windows:
         if window.cursor_after == window.cursor_before:
             continue
-        db.execute(
-            """
-            INSERT INTO discovery_settings (key, value, updated_at)
-            VALUES (?, ?, datetime('now'))
-            ON CONFLICT(key) DO UPDATE SET
-                value = excluded.value,
-                updated_at = excluded.updated_at
-            """,
-            (f"{_CURSOR_KEY_PREFIX}{window.name}", window.cursor_after),
-        )
+        upsert_discovery_setting(db, f"{_CURSOR_KEY_PREFIX}{window.name}", window.cursor_after)
