@@ -2570,10 +2570,16 @@ def scoring_calibration_refresh_periodic() -> dict:
     long-idle install does not score its next deck against a stale corpus.
     `mv.get` is the whole logic: one cheap fingerprint SELECT when nothing
     moved, a deduped background rebuild when something did.
+
+    Once the calibration is settled it asks for what reads the ranker through
+    it: the outcome evaluation, and a rescore of the Feed items in view whose
+    score came from another ranker or calibration version
+    (`feed.request_stale_feed_rescore`, a pure read when the Feed is current).
     """
     job_id = "periodic_scoring_calibration"
     try:
         from alma.api.deps import open_db_connection
+        from alma.application import feed as feed_app
         from alma.application import materialized_views as mv
         from alma.application.discovery.calibration import CALIBRATION_VIEW_KEY
         from alma.application.discovery.outcome_eval import request_outcome_eval_refresh
@@ -2590,13 +2596,20 @@ def scoring_calibration_refresh_periodic() -> dict:
             if envelope.get("stale") or envelope.get("rebuilding"):
                 logger.info("Scoring calibration inputs changed; rebuild enqueued")
                 return {"status": "completed", "message": "Scoring calibration inputs changed: rebuild queued"}
-            # The outcome evaluation reads the ranker THROUGH the calibration,
-            # so it waits for a settled one: a run against tables about to be
-            # replaced would be redone on the next tick.
+            # The outcome evaluation and the Feed scores read the ranker THROUGH
+            # the calibration, so they wait for a settled one: work against
+            # tables about to be replaced would be redone on the next tick.
+            queued: list[str] = []
             if request_outcome_eval_refresh(conn):
                 logger.info("Ranker outcome evaluation inputs changed; re-run enqueued")
-                return {"status": "completed", "message": "Ranker outcome evaluation inputs changed: re-run queued"}
-            return {"status": "noop", "message": "Scoring calibration and outcome evaluation are current"}
+                queued.append("Ranker outcome evaluation inputs changed: re-run queued")
+            rescore = feed_app.request_stale_feed_rescore(conn, trigger_source="auto:scoring_calibration_refresh")
+            if rescore:
+                logger.info("Feed rescore enqueued: %d items (%s)", rescore["items"], rescore["reason"])
+                queued.append(f"Feed rescore queued for {rescore['items']} items: {rescore['reason']}")
+            if queued:
+                return {"status": "completed", "message": "; ".join(queued)}
+            return {"status": "noop", "message": "Scoring calibration, outcome evaluation and Feed scores are current"}
         finally:
             conn.close()
     except Exception as exc:  # noqa: BLE001 — advisory freshness, never kill the tick
@@ -3498,10 +3511,13 @@ def schedule_immediate(job_id: str, func, *args, **kwargs) -> bool:
             )
         result = func(*args, **kwargs)
         st_after = get_job_status(job_id) or {}
-        if st_after.get("cancel_requested") or st_after.get("status") in (
-            "cancelling",
-            "cancelled",
-        ):
+        # A cancel is what someone ASKED for (`cancel_requested`, set by the
+        # Stop button or a kill). A `cancelled` row the runner wrote on its own
+        # is that runner's ending and is kept below like `completed`/`failed`:
+        # reading it as a user cancel stamped `cancel_requested` and replaced the
+        # runner's message with "Operation cancelled" (ledger 109 live check: a
+        # sweep that paused for the user read as stopped by the user).
+        if st_after.get("cancel_requested") or st_after.get("status") == "cancelling":
             cancel_result = {
                 "success": False,
                 "cancelled": True,
@@ -3519,7 +3535,7 @@ def schedule_immediate(job_id: str, func, *args, **kwargs) -> bool:
                 message="Operation cancelled",
                 result=cancel_result,
             )
-        elif st_after.get("status") not in ("completed", "failed"):
+        elif st_after.get("status") not in _TERMINAL_STATUSES:
             # Terminal-message contract: prefer a runner-provided
             # `message` in the return dict; otherwise fall back to a
             # bland default.  Pre-2026-04-25 we read whatever

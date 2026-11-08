@@ -160,10 +160,13 @@ def list_feed_items(
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     since_days: int = Query(
-        default=60,
+        default=feed_app.FEED_INBOX_DAYS,
         ge=1,
         le=3650,
-        description="Restrict to items published (or fetched) within the last N days. Defaults to 60.",
+        description=(
+            "Restrict to items published (or fetched) within the last N days. "
+            f"Defaults to {feed_app.FEED_INBOX_DAYS}."
+        ),
     ),
     hide_library: bool = Query(
         False,

@@ -1906,14 +1906,24 @@ def run_corpus_metadata_rehydration(
         for start in range(0, total, batch_size):
             if is_cancellation_requested(job_id):
                 # Nothing pending on `conn`: the previous batch's write_section
-                # already committed. Just report cancellation and return.
-                #
-                # Name WHY. This early return bypasses the tail that stamps
-                # `abort_reason` from `_yield_sink`, so a background yield used to
-                # surface in Activity as a bare "Operation cancelled" — reading
-                # like the user cancelled it, with no clue that the sweep paused
-                # for user activity or the API credit reserve.
-                stop_message = _yield_sink.get("message") or "Corpus metadata rehydration cancelled"
+                # already committed.
+                if _yield_sink:
+                    # A background yield (paused for the user, or the credit
+                    # reserve) is a pause, not a cancel. Leave the loop: the later
+                    # phases see the same sticky probe and skip, and the tail
+                    # ends the run the way every other pause ends — `completed`,
+                    # the pause message, `abort_reason`, the chain skipped and
+                    # re-armed. Returning here as `cancelled` read in Activity as
+                    # if the user had stopped it (ledger 109 live check).
+                    add_job_log(
+                        job_id,
+                        _yield_sink.get("message", "Paused"),
+                        step="yielded",
+                        data={"processed": processed, "total": total, "abort_reason": _yield_sink.get("reason", "")},
+                    )
+                    break
+                # A user cancel: report it and return.
+                stop_message = "Corpus metadata rehydration cancelled"
                 set_job_status(
                     job_id,
                     status="cancelled",
@@ -1922,12 +1932,11 @@ def run_corpus_metadata_rehydration(
                     message=stop_message,
                     finished_at=_utcnow_iso(),
                 )
-                add_job_log(job_id, stop_message, step="yielded" if _yield_sink else "cancelled")
+                add_job_log(job_id, stop_message, step="cancelled")
                 return {
                     **dict(summary),
                     "field_counts": dict(field_counts),
                     "cancelled": True,
-                    "abort_reason": _yield_sink.get("reason", ""),
                     "message": stop_message,
                 }
 

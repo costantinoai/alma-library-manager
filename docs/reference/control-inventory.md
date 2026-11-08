@@ -427,7 +427,7 @@ Registered in `setup_scheduler`. Network jobs also pass `scheduled_network_refus
 | `refresh_recommendations` | `src/alma/api/scheduler.py` | off, 6 h when on | `refresh_recommendations_periodic` | Refreshes active lenses. | Home Connections rail. | Discovery page; Settings | live |
 | `refresh_feed_inbox` | `src/alma/api/scheduler.py` | off, 6 h when on | `refresh_feed_inbox_periodic` | Refreshes the Feed. | Feed refresh result. | Feed page | live |
 | `inbox_capture_sweep` | `src/alma/api/scheduler.py` | every 5 min (light 15), `INBOX_SWEEP_INTERVAL_MINUTES` | `inbox_capture_sweep_periodic` | Polls capture channels. | Inbox ledger. | env | live |
-| `scoring_calibration_refresh` | `src/alma/api/scheduler.py` | 12 h (light 168 h), `schedule.scoring_calibration_interval_hours` | `scoring_calibration_refresh_periodic` | Rebuilds scoring calibration when inputs moved, and asks for the outcome evaluation. | `calibration` in a score explanation. | nowhere | live |
+| `scoring_calibration_refresh` | `src/alma/api/scheduler.py` | 12 h (light 168 h), `schedule.scoring_calibration_interval_hours` | `scoring_calibration_refresh_periodic` | Rebuilds scoring calibration when inputs moved; once it is settled, asks for the outcome evaluation and a rescore of Feed scores from an older ranker or calibration version. | `calibration` in a score explanation. | nowhere | live |
 | `maintain_citation_graph` | `src/alma/api/scheduler.py` | 24 h (light 72 h), `schedule.graph_maintenance_interval_hours` | `maintain_citation_graph_periodic` | Backfills 500 references, then runs the frontier passes. | Job result. | Settings | live |
 | `db_maintenance` | `src/alma/api/scheduler.py` | cron 04:30 UTC | `db_maintenance_periodic` | Vacuum and log retention. | Database size. | nowhere | live |
 | `maintenance_repair` | `src/alma/api/scheduler.py` | hourly (light 6 h), `ALMA_IDLE_MAINTENANCE_INTERVAL_HOURS` | `maintenance_repair_periodic` | The idle healer. | Health page. | env; Health page | live |
@@ -647,7 +647,7 @@ Registered in `setup_scheduler`. Network jobs also pass `scheduled_network_refus
 |---|---|---|---|---|---|---|---|
 | `FEED_NEW_LOOKBACK_HOURS` | `src/alma/application/feed.py` | `24` | `feed_new_window` | What counts as new in the Feed the first time. | no measure | nowhere | live |
 | `ZERO_YIELD_WARNING_RUNS` | `src/alma/application/feed_monitors.py` | `3` | `_monitor_health`, `feed_refresh_outcome` | Empty runs before a monitor warns. | Feed refresh result. | nowhere | live |
-| `FEED_INBOX_DAYS` | `src/alma/application/home.py` | `60` | `home._window` | Feed window of the Home counts. Also the default `since_days` of the Feed, written separately in `feed.py`. | no measure | nowhere | live |
+| `FEED_INBOX_DAYS` | `src/alma/application/feed.py` | `60` | `home._window`, `GET /feed` default `since_days`, `count_new_feed_items`, `feed_view_cutoff` (stale-score rescore) | The Feed's view window, and the window of the Home counts. The Feed page still sends `since_days: 60` itself (`FeedPage.tsx`). | no measure | nowhere | live |
 | `RECENT_DAYS` | `src/alma/application/home.py` | `7` | `home._window` | Window of the Home recent counts. | no measure | nowhere | live |
 | `HIGHLIGHT_LIMIT` | `src/alma/application/home.py` | `4` | `_select_highlights` | Highlights on Home. | no measure | nowhere | live |
 | `READING_PREVIEW_LIMIT` | `src/alma/application/home.py` | `10` | `build_daily_brief` | Reading items loaded for Home. | no measure | nowhere | live |

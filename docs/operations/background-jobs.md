@@ -94,7 +94,10 @@ only reacts when control returns to Python.
 The scheduler enforces cancellation centrally: once `cancel_requested=true`
 is recorded, later progress updates cannot move the job back to `running`,
 and a job that returns after a cancel request is finalized as `cancelled`
-rather than `completed`. Activity status/log checkpoints raise the
+rather than `completed`. Only a request makes a stop: a runner that ends its
+own row `cancelled` without one keeps its message and `cancel_requested=0`
+(`schedule_immediate` no longer rewrites it to "Operation cancelled").
+Activity status/log checkpoints raise the
 cancellation exception on the hard path (never on the graceful one — that
 would abort the runner from outside and defeat the point). Runners should
 still check `is_cancellation_requested()` inside long inner loops and
@@ -160,7 +163,10 @@ business.
 (`paused_for_user` — see the yield rules under
 [Concurrency](#concurrency-rules)) it writes **no** cooldown. The healer
 picks the work back up on its next tick once the prioritised operation is
-done and the app is idle again.
+done and the app is idle again. The paused run's row ends `completed` with
+the pause message (`Paused for user activity (…); will resume when idle`) and
+`result.abort_reason = paused_for_user`, whichever phase it paused in: it
+never reads as a stop.
 
 **3. Superseded work is absorbed, not re-run.** Nothing anywhere stores a
 "resume job X" intent. Every resume path recomputes
@@ -281,6 +287,13 @@ Some jobs run on a schedule, not just on demand:
 | Scoring calibration | every 12 h (light: 7 days) | Settings `schedule.scoring_calibration_interval_hours` |
 | Citation graph maintenance | every 24 h (light: 3 days) | Settings `schedule.graph_maintenance_interval_hours` |
 | Taste caches warm-up (author and feedback signals, author suggestions) | 90 s after start, then every 10 min (light: 15 min), and at once when a read found them older than the corpus | none |
+
+Once the calibration is settled, the scoring calibration check also asks for
+what reads the ranker through it: the outcome evaluation, and one rescore of the
+Feed items in view whose score came from another ranker or calibration version
+(`feed.rescore_stale`, a child of the check's row; see
+[Feed](../concepts/feed.md#scores-follow-the-ranker)). Both are pure reads when
+nothing moved.
 
 The intervals come from one table, `services/background_cadence.py`, applied
 when a job registers and again when the [compute profile](../concepts/light-mode.md)

@@ -71,6 +71,27 @@ When `publication_date` is missing, ALMa falls back to
 order correctly. There is no `YYYY-01-01` fabrication for missing
 dates.
 
+## Scores follow the ranker
+
+Each Feed item is scored when it arrives, by the same ranker Discovery uses; its
+score breakdown records the ranker version and the calibration version it
+was read through. When either changes (a release bumps the ranker, or the
+calibration is rebuilt for a new build version), the items still in the
+60-day view are rescored once:
+
+* every Feed scoring pass (a refresh, one monitor's refresh) takes the
+  unscored new items **and** the new items in view whose score names another
+  version (`feed.score_feed_items`);
+* the scoring calibration check, once the calibration is settled, queues one
+  background operation `feed.rescore_stale` when such items exist. Its
+  Activity row is a child of the check, names what moved (`Rescored N Feed
+  items: ranker <old> (n) → <current>; calibration <old> (n) → <current>`) and
+  how many could not be scored.
+
+A rescored item carries the current versions, so the next pass leaves it
+alone. Items you acted on (saved, rated, dismissed) and items out of view
+keep the score they had.
+
 ## Hiding what you've already dealt with
 
 **Unsaved only** (in the control bar) hides papers already saved to your

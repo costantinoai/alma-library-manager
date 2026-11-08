@@ -29,7 +29,6 @@ from alma.services import health as health_service
 logger = logging.getLogger(__name__)
 
 RECENT_DAYS = 7
-FEED_INBOX_DAYS = 60
 # One full tile row on the widest Home grid (4 columns). Fewer is fine —
 # Home never pads a row with filler it can't justify.
 HIGHLIGHT_LIMIT = 4
@@ -78,7 +77,7 @@ def _window(
         tzinfo=zone,
     )
     inbox_midnight = datetime.combine(
-        local_date - timedelta(days=FEED_INBOX_DAYS),
+        local_date - timedelta(days=feed_app.FEED_INBOX_DAYS),
         time.min,
         tzinfo=zone,
     )
