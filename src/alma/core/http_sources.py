@@ -130,6 +130,9 @@ def trusted_egress_proxy() -> str | None:
     through the proxy; the local DNS resolve, the IP pin and the peer check are
     skipped because the proxy, not this process, resolves and connects. URL
     rules still apply and literal non-public IP addresses are still refused.
+    Every guarded session goes through the proxy, a curl session's own options
+    included (:func:`_route_through_proxy`), or its request is refused: none may
+    connect directly with those checks off.
     Unset (the default), every guarded check runs exactly as before.
 
     Raises ``RuntimeError`` for a malformed value; startup calls this so a typo
@@ -159,6 +162,62 @@ def _refuse_literal_private_host(host: str) -> None:
         return  # a name: the proxy resolves it and enforces its ACL
     if not address.is_global:
         raise UnsafeUrlError("Refused: a non-public address")
+
+
+def _proxy_route_error(session: Any) -> Exception:
+    """The loud refusal of a guarded request whose session would not use the proxy."""
+    from alma.core.url_safety import UnsafeUrlError
+
+    logger.error(
+        "Refused a guarded request: its %s session would not go through %s",
+        type(session).__name__,
+        TRUSTED_EGRESS_PROXY_ENV,
+    )
+    return UnsafeUrlError("Refused: this request would not go through the trusted egress proxy")
+
+
+def _route_through_proxy(session: Any, proxy: str) -> None:
+    """Point a guarded session at the trusted egress proxy, whatever its transport.
+
+    In proxy mode the checks that need a direct connection (resolve, pin, peer
+    check) are off because the proxy resolves and connects, so a request that
+    leaves any other way leaves with no check at all. ``requests`` follows
+    ``proxies``. curl_cffi applies a session's ``curl_options`` AFTER its
+    ``proxies``, so an option there wins: ``NOPROXY "*"``, which the
+    shadow-library sessions set to keep environment proxies off their direct,
+    pinned connections, sent every request around the proxy. The proxy is
+    therefore also set as a curl option and ``NOPROXY`` cleared. A transport
+    that is neither cannot be pointed at the proxy from here: refused.
+    """
+    session.trust_env = False
+    session.proxies = {"http": proxy, "https": proxy}
+    if isinstance(session, requests.Session):
+        return
+    if hasattr(session, "curl_options"):
+        from curl_cffi import CurlOpt
+
+        session.curl_options = {**(session.curl_options or {}), CurlOpt.PROXY: proxy, CurlOpt.NOPROXY: ""}
+        return
+    raise _proxy_route_error(session)
+
+
+def _check_proxy_route(session: Any, proxy: str) -> None:
+    """Before every proxied guarded request: refuse unless ``session`` still goes through ``proxy``.
+
+    The session is configured once (:func:`_route_through_proxy`); this catches
+    one changed afterwards, or built before the proxy was set.
+    """
+    routed = session.proxies == {"http": proxy, "https": proxy} and not session.trust_env
+    if routed and not isinstance(session, requests.Session):
+        options = getattr(session, "curl_options", None)
+        if options is None:
+            routed = False
+        else:
+            from curl_cffi import CurlOpt
+
+            routed = options.get(CurlOpt.PROXY) == proxy and not options.get(CurlOpt.NOPROXY)
+    if not routed:
+        raise _proxy_route_error(session)
 
 
 class ResponseTooLargeError(requests.exceptions.RequestException):
@@ -678,9 +737,10 @@ class SourceHttpClient:
             if proxy:
                 # The operator's proxy resolves and connects (see
                 # `trusted_egress_proxy`): no environment proxies, no pinning
-                # adapter, every guarded request goes through it.
-                session.trust_env = False
-                session.proxies = {"http": proxy, "https": proxy}
+                # adapter, every guarded request goes through it, whatever the
+                # transport (a curl session's own options included), or the
+                # session is refused.
+                _route_through_proxy(session, proxy)
             elif self._policy.guard_addresses and isinstance(session, requests.Session):
                 # No environment proxies, and every connection vetted (a curl
                 # session is pinned per request in `_pinned` instead).
@@ -1036,9 +1096,11 @@ class SourceHttpClient:
         for _hop in range(GUARDED_MAX_REDIRECTS + 1):
             if proxy:
                 # The proxy resolves and enforces the private-address ACL; this
-                # process neither resolves nor pins, and has no peer to check.
+                # process neither resolves nor pins, and has no peer to check,
+                # so the request must go through the proxy and nowhere else.
                 vetted = vet_url(url, resolve=False)
                 _refuse_literal_private_host(vetted.host)
+                _check_proxy_route(self._session(), proxy)
                 response = self._send(current_method, vetted.url, stream=True, allow_redirects=False, pin=None, **send)
             else:
                 vetted = vet_url(url)

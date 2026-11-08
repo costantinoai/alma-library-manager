@@ -339,8 +339,10 @@ ALMA_TRUSTED_EGRESS_PROXY=http://proxy:3128
 `HTTP(S)_PROXY` covers the API clients. `ALMA_TRUSTED_EGRESS_PROXY` covers the
 guarded fetches (PDF and shadow-library sources): they then go through the
 proxy without a local DNS lookup, IP pin or peer check, because the proxy does
-those; literal private IP addresses are still refused. Unset, every guard runs
-as usual. A malformed value stops startup.
+those; literal private IP addresses are still refused. This includes the
+shadow-library mirrors' browser-like (curl) sessions: a guarded request that
+would not go through the proxy is refused, never sent directly. Unset, every
+guard runs as usual. A malformed value stops startup.
 
 ### GPU acceleration
 
