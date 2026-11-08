@@ -26,7 +26,7 @@ import logging
 import sqlite3
 from typing import Any
 
-from alma.core.author_record import AuthorRecord
+from alma.core.author_record import OPENALEX, AuthorRecord
 from alma.core.db_write import commit_unless_gated
 from alma.core.time import utcnow
 
@@ -60,9 +60,10 @@ def apply_author_profile_update(
       incoming value only overwrites when the current row is NULL or
       empty. Prevents a transient OpenAlex miss from blanking a name
       we already have.
-    * **Numerics** (citedby, h_index, works_count) — MAX-based: only
-      upgrades. Monotonic counters from OpenAlex can temporarily dip
-      during their rebuild windows; MAX keeps us on the high-water mark.
+    * **Numerics** (citedby, h_index, works_count) — owned by OpenAlex for
+      any author with an OpenAlex id, MAX-based within it (its counters can
+      dip during rebuild windows). Another source only fills an empty
+      counter, and only for an author OpenAlex does not know.
     * **Topics / interests** — COALESCE, formatted as JSON.
     * **Institutions / cited_by_year** — replaced wholesale when
       OpenAlex returned a non-empty payload; left alone otherwise.
@@ -132,20 +133,27 @@ def apply_author_profile_update(
                     owner["id"] if isinstance(owner, sqlite3.Row) else owner[0],
                 )
 
-    # Monotonic counters — MAX only upgrades. A 0 from a transient OA
-    # outage can't zero our h-index / citations.
-    def _monotonic(col: str, value: Any) -> None:
-        try:
-            numeric = int(value or 0)
-        except (TypeError, ValueError):
-            return
-        fields.append(f"{col} = MAX(COALESCE({col}, 0), ?)")
-        params.append(numeric)
-        changed.append(col)
-
+    # Counters belong to ONE source (ledger 106 step 6c). OpenAlex owns them for
+    # any author it has a profile for: its numbers only go up (MAX), so a dip
+    # during its rebuild windows cannot zero them. Another source (S2) counts a
+    # different corpus: taking the larger of the two would mix them, and a
+    # wrong match would stick, so it only fills a counter that is still empty,
+    # and only for an author OpenAlex does not know.
+    owned_by_openalex = profile.source == OPENALEX or bool(
+        (db.execute("SELECT openalex_id FROM authors WHERE id = ?", (author_key,)).fetchone() or [""])[0]
+    )
     for column, name in (("citedby", "cited_by"), ("h_index", "h_index"), ("works_count", "works_count")):
-        if profile.value(name) is not None:
-            _monotonic(column, profile.value(name))
+        value = profile.value(name)
+        if not isinstance(value, int):
+            continue
+        if profile.source == OPENALEX:
+            fields.append(f"{column} = MAX(COALESCE({column}, 0), ?)")
+        elif not owned_by_openalex:
+            fields.append(f"{column} = COALESCE(NULLIF({column}, 0), ?)")
+        else:
+            continue
+        params.append(value)
+        changed.append(column)
 
     # Topics — overwrite with fresh JSON when non-empty, preserve otherwise.
     interests = list(profile.value("topics") or ())

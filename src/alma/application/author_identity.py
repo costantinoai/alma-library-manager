@@ -44,7 +44,7 @@ from alma.core.resolution import (
     resolve_author_identity,
 )
 from alma.core.time import utcnow
-from alma.core.utils import normalize_orcid
+from alma.core.utils import normalize_doi, normalize_orcid
 
 logger = logging.getLogger(__name__)
 
@@ -327,32 +327,70 @@ def resolve_identity_hierarchical(
 
     # Semantic Scholar authorId (not just preprint IDs) — fetch if we
     # already have an OpenAlex id so the bundle is complete for downstream
-    # consumers that key on S2.
+    # consumers that key on S2. Bridged through a paper both sides identify:
+    # the S2 match must carry the DOI of one of this author's own papers.
     if use_semantic_scholar and bundle.openalex_id and bundle.semantic_scholar_id is None:
         try:
             bundle.semantic_scholar_id = _lookup_s2_author_id(
-                bundle.author_name or "", resolved_titles, source_errors=bundle.source_errors
+                bundle.author_name or "",
+                resolved_titles,
+                own_dois=_own_paper_dois(db, bundle.openalex_id),
+                source_errors=bundle.source_errors,
             )
         except Exception as exc:
             logger.debug("S2 authorId lookup failed: %s", exc)
 
-    if bundle.confidence >= accepted_confidence and (bundle.openalex_id or bundle.scholar_id):
-        bundle.accepted = True
-        bundle.status = "resolved_auto"
-    elif bundle.openalex_id or bundle.scholar_id or bundle.confidence > 0:
-        bundle.status = "needs_manual_review"
-    elif bundle.source_errors:
-        bundle.status = "error"  # nothing found, but a source could not be asked
-    else:
-        bundle.status = "no_match"
+    bundle.status = identity_status(
+        bundle, core_status=core_result.status, accepted_confidence=accepted_confidence
+    )
+    bundle.accepted = bundle.status == "resolved_auto"
 
     return bundle
 
 
+def identity_status(bundle: HierarchicalIdentity, *, core_status: str, accepted_confidence: float) -> str:
+    """The one rule from a scored bundle to an author's resolution status.
+
+    - ``resolved_auto``: confident and an id to stand on;
+    - ``needs_manual_review``: an id, some confidence, or candidates the core
+      resolver could not choose between. Before, a core answer of "two
+      candidates, too close to call" (OpenAlex keeps Horace B Barlow as two
+      profiles) had no id and no confidence and was flattened to ``no_match``,
+      so the candidates never reached review (ledger 106 step 6d);
+    - ``error``: nothing found while a source could not be asked (6a);
+    - ``no_match``: every source answered and nobody fits.
+    """
+    if bundle.confidence >= accepted_confidence and (bundle.openalex_id or bundle.scholar_id):
+        return "resolved_auto"
+    if bundle.openalex_id or bundle.scholar_id or bundle.confidence > 0 or core_status == "needs_manual_review":
+        return "needs_manual_review"
+    if bundle.source_errors:
+        return "error"
+    return "no_match"
+
+
+def _own_paper_dois(db: sqlite3.Connection, openalex_id: str) -> frozenset[str]:
+    """Normalised DOIs of the papers this OpenAlex author is listed on locally."""
+    rows = db.execute(
+        "SELECT DISTINCT p.doi FROM publication_authors pa JOIN papers p ON p.id = pa.paper_id "
+        "WHERE lower(pa.openalex_id) = lower(?) AND COALESCE(p.doi, '') <> ''",
+        (openalex_id,),
+    ).fetchall()
+    return frozenset(d for d in ((normalize_doi(r[0]) or "").lower() for r in rows) if d)
+
+
 def _lookup_s2_author_id(
-    author_name: str, sample_titles: list[str], *, source_errors: list[SourceRequestError]
+    author_name: str,
+    sample_titles: list[str],
+    *,
+    own_dois: frozenset[str],
+    source_errors: list[SourceRequestError],
 ) -> str | None:
-    """Best-effort S2 authorId lookup from a paper-title round-trip.
+    """S2 authorId from a paper both sides identify (ledger 106 steps 6c/6d).
+
+    A title match plus an exact name was too weak a bridge to store (a wrong
+    id would feed S2 numbers into the profile): the S2 paper must also carry
+    the DOI of one of the author's own papers (``own_dois``). No own DOI, no id.
 
     Requires the RAW S2 row: it reads `authors[].authorId`, and ALMa's
     normalized candidate flattens `authors` to a comma-joined *string*. Against
@@ -360,7 +398,7 @@ def _lookup_s2_author_id(
     raised `AttributeError`, which the caller swallowed — so this lookup could
     never succeed whenever the search actually returned something.
     """
-    if not author_name or not sample_titles:
+    if not author_name or not sample_titles or not own_dois:
         return None
     try:
         from alma.discovery.semantic_scholar import match_paper_by_title
@@ -376,6 +414,9 @@ def _lookup_s2_author_id(
             continue
         if not paper:
             continue
+        external = paper.get("externalIds") if isinstance(paper.get("externalIds"), dict) else {}
+        if (normalize_doi(str(external.get("DOI") or "")) or "").lower() not in own_dois:
+            continue  # not provably one of this author's papers
         for a in paper.get("authors") or []:
             if not isinstance(a, dict):
                 continue
@@ -404,6 +445,15 @@ def sticky_resolution_status(db: sqlite3.Connection, author_id: str, status: str
     return "dismissed" if row and row[0] == "dismissed" else status
 
 
+def _identifier_owner(db: sqlite3.Connection, column: str, value: str, author_id: str) -> str | None:
+    """The other author row holding this identifier, if any (case-insensitive)."""
+    row = db.execute(
+        f"SELECT id FROM authors WHERE lower(trim({column})) = lower(?) AND id != ? LIMIT 1",  # noqa: S608 (fixed columns)
+        (value, author_id),
+    ).fetchone()
+    return (row["id"] if isinstance(row, sqlite3.Row) else row[0]) if row else None
+
+
 def persist_identity_result(
     db: sqlite3.Connection,
     author_id: str,
@@ -429,29 +479,23 @@ def persist_identity_result(
     if result.scholar_id:
         updates.append("scholar_id = COALESCE(NULLIF(scholar_id, ''), ?)")
         params.append(result.scholar_id)
-    if result.orcid:
-        normalized_orcid = normalize_orcid(result.orcid)
-        if normalized_orcid:
-            owner = db.execute(
-                """
-                SELECT id
-                FROM authors
-                WHERE lower(trim(orcid)) = lower(?)
-                  AND id != ?
-                LIMIT 1
-                """,
-                (normalized_orcid, author_id),
-            ).fetchone()
-            if owner:
-                logger.warning(
-                    "Skipping ORCID %s for %s during identity persistence; already owned by %s",
-                    normalized_orcid,
-                    author_id,
-                    owner["id"] if isinstance(owner, sqlite3.Row) else owner[0],
-                )
-            else:
-                updates.append("orcid = COALESCE(NULLIF(orcid, ''), ?)")
-                params.append(normalized_orcid)
+    # Identifiers another author already holds are not copied (the way out is
+    # a merge, not a second owner). The S2 author id is kept too (ledger 106
+    # step 6c): the S2 hydration lane reads it, and only merges wrote it before.
+    for column, value, label in (
+        ("orcid", normalize_orcid(result.orcid) if result.orcid else None, "ORCID"),
+        ("semantic_scholar_id", str(result.semantic_scholar_id or "").strip() or None, "S2 author id"),
+    ):
+        if not value:
+            continue
+        owner = _identifier_owner(db, column, value, author_id)
+        if owner:
+            logger.warning(
+                "Skipping %s %s for %s during identity persistence; already owned by %s", label, value, author_id, owner
+            )
+            continue
+        updates.append(f"{column} = COALESCE(NULLIF({column}, ''), ?)")
+        params.append(value)
 
     updates.extend(
         [
