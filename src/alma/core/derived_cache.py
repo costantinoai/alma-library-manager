@@ -13,6 +13,14 @@ each rebuilt them per request, sometimes two at the same time (task 100).
 - its **TTL** ends: a bound on staleness for the inputs a fingerprint does not
   cover (time decay, background enrichment).
 
+A caller may split off a **soft fingerprint**: inputs whose change can be
+served late (the taste caches use it for background corpus growth). When only
+the soft part moved and the caller passes ``on_stale``, the current value is
+returned at once and ``on_stale()`` asks for a rebuild in the background
+(stale-while-revalidate). That rebuild runs inside :meth:`DerivedCache.strict`,
+where a soft change rebuilds like any other. Without ``on_stale`` (no one to
+rebuild in the background) a soft change rebuilds in place.
+
 Builds are **single-flight**: while one thread builds a key, every other caller
 of that key waits for that build and then takes its result, instead of
 starting a second copy of the same work.
@@ -24,18 +32,24 @@ starts cold, which is correct: nothing here is a source of truth.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import threading
 import time
-from collections.abc import Callable, Hashable
+from collections.abc import Callable, Hashable, Iterator
 from dataclasses import dataclass
 from typing import Any, Generic, TypeVar
 
 T = TypeVar("T")
 
+#: True inside :meth:`DerivedCache.strict`: no value is served stale.
+_STRICT: contextvars.ContextVar[bool] = contextvars.ContextVar("derived_cache_strict", default=False)
+
 
 @dataclass
 class _Entry(Generic[T]):
     fingerprint: Hashable
+    soft: Hashable
     built_at: float
     value: T
 
@@ -71,25 +85,50 @@ class DerivedCache:
         fingerprint: Callable[[], Hashable],
         build: Callable[[], T],
         ttl_s: float,
+        soft_fingerprint: Callable[[], Hashable] | None = None,
+        on_stale: Callable[[], None] | None = None,
     ) -> T:
         """Return the value for ``key``, building it at most once at a time.
 
-        ``fingerprint`` runs on every call and must be cheap. ``build`` runs
-        only on a miss, under the key's lock; a caller that waited on that lock
-        re-checks and takes the value the other thread just built.
+        ``fingerprint`` (and ``soft_fingerprint``) run on every call and must be
+        cheap. ``build`` runs only on a miss, under the key's lock; a caller
+        that waited on that lock re-checks and takes the value the other thread
+        just built. When only ``soft_fingerprint`` moved, ``on_stale`` is given
+        and this is not a :meth:`strict` read, the current value is returned
+        without waiting and ``on_stale()`` is called to have it rebuilt in the
+        background.
         """
         current = fingerprint()
+        soft = soft_fingerprint() if soft_fingerprint is not None else None
         entry = self._fresh(key, current, ttl_s)
         if entry is not None:
-            return entry.value
+            if entry.soft == soft:
+                return entry.value
+            if on_stale is not None and not _STRICT.get():
+                on_stale()
+                return entry.value
         with self._lock_for(key):
             entry = self._fresh(key, current, ttl_s)
-            if entry is not None:
+            if entry is not None and entry.soft == soft:
                 return entry.value
             value = build()
             self.builds += 1
-            self._entries[key] = _Entry(fingerprint=current, built_at=time.monotonic(), value=value)
+            self._entries[key] = _Entry(fingerprint=current, soft=soft, built_at=time.monotonic(), value=value)
             return value
+
+    @staticmethod
+    @contextlib.contextmanager
+    def strict() -> Iterator[None]:
+        """Within this block every ``get`` rebuilds on any change, soft or not.
+
+        The background rebuild a stale read asked for runs here, so it replaces
+        the stale value instead of reading it back.
+        """
+        token = _STRICT.set(True)
+        try:
+            yield
+        finally:
+            _STRICT.reset(token)
 
     def invalidate(self, key: Hashable) -> None:
         """Forget one value: the next ``get`` rebuilds it (an explicit recheck)."""

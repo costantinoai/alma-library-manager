@@ -950,8 +950,11 @@ def _cadence_jobs() -> dict[str, tuple]:
     }
 
 
-def register_cadence_job(sched, job_id: str, *, conn=None) -> int:
-    """(Re-)register one cadence job at the interval in force now; returns it (0 = off)."""
+def register_cadence_job(sched, job_id: str, *, conn=None, next_run_time: datetime | None = None) -> int:
+    """(Re-)register one cadence job at the interval in force now; returns it (0 = off).
+
+    ``next_run_time`` sets the first run (default: one interval from now).
+    """
     from alma.services.background_cadence import CADENCES, interval_for
 
     runner, name, description = _cadence_jobs()[job_id]
@@ -964,6 +967,7 @@ def register_cadence_job(sched, job_id: str, *, conn=None) -> int:
         name=name,
         description=description.format(interval=interval, unit=cadence.unit),
         enabled=interval > 0,
+        next_run_time=next_run_time,
         **({"interval_minutes": interval} if cadence.unit == "minutes" else {"interval_hours": interval}),
     )
     return interval
@@ -1955,19 +1959,22 @@ def setup_scheduler() -> None:
     # the durable cache TTL every few hours; actual network work normally runs
     # once per day (the cache default TTL is 24h).
     register_cadence_job(sched, "refresh_author_suggestions")
-    # The suggestion list lives in memory: warm it once after a start so the
-    # first Authors visit reads it instead of building it (task 100).
-    _add_periodic_job(
+    # The taste caches (author signals, feedback signals, the Authors page's
+    # suggestion rails) live in memory, so a start begins cold: the warm job's
+    # first run is 90 s after the start (it was 10 minutes, and a separate
+    # start-up job warmed only the suggestion rails, so the first lens refresh
+    # built the rest cold; ledger 111 item 8). Afterwards it runs on its cadence
+    # and whenever a read found a cache older than the corpus
+    # (`_request_taste_warm`), so a lens refresh does not build them cold:
+    # 78.6 s on a Pi.
+    register_cadence_job(
         sched,
-        warm_author_suggestions_once,
-        job_id="warm_author_suggestions",
-        name="Warm author suggestions",
-        trigger=DateTrigger(run_date=datetime.now(timezone.utc) + timedelta(seconds=90)),
+        "warm_taste_caches",
+        next_run_time=datetime.now(timezone.utc) + timedelta(seconds=_TASTE_WARM_START_DELAY_S),
     )
-    # The taste caches (author signals, feedback signals, suggestion rails) are
-    # rebuilt in the background after a change, so a lens refresh does not build
-    # them cold: 78.6 s on a Pi (ledger 111 item 8).
-    register_cadence_job(sched, "warm_taste_caches")
+    from alma.core.sql_helpers import set_taste_warm_requester
+
+    set_taste_warm_requester(_request_taste_warm)
 
     # -- Discovery recommendation refresh (interval, opt-in) --------------
     # Runs only when the page/Settings toggle (schedule.refresh_enabled) is on
@@ -2060,7 +2067,11 @@ def setup_scheduler() -> None:
 def shutdown_scheduler() -> None:
     """Gracefully shut down the scheduler."""
     global _scheduler, _scheduler_start_error
+    from alma.core.sql_helpers import set_taste_warm_requester
+
     _scheduler_start_error = None
+    # No warm job any more: a stale taste-cache read rebuilds in place again.
+    set_taste_warm_requester(None)
     if _scheduler is not None:
         try:
             _scheduler.shutdown(wait=False)
@@ -2089,35 +2100,41 @@ def _warm_author_suggestions(conn) -> int | None:
         return None
 
 
-def warm_author_suggestions_once() -> None:
-    """One-off job after a start: build the cached suggestion list, in Activity."""
-    from alma.api.deps import open_db_connection
+#: Seconds after a start before the taste caches are first warmed: clear of the
+#: start-up reap and bootstrap reads, early enough to beat a first lens refresh.
+_TASTE_WARM_START_DELAY_S = 90
+#: A stale taste-cache read asks for the warm job at most this often: a lens
+#: refresh reads the caches several times, and one rebuild serves them all.
+_TASTE_WARM_REQUEST_MIN_S = 60
+_taste_warm_request_lock = threading.Lock()
+_last_taste_warm_request = 0.0
 
-    job_id = f"authors_suggestions_warm_{uuid.uuid4().hex[:8]}"
-    set_job_status(
-        job_id,
-        status="running",
-        operation_key="authors.suggestions_warm",
-        trigger_source="scheduler",
-        started_at=utcnow().isoformat(),
-        message="Preparing author suggestions for the Authors page",
-    )
-    conn = open_db_connection()
+
+def _request_taste_warm() -> None:
+    """A taste-cache read served a value older than the corpus: run the warm job now.
+
+    Registered with ``core.sql_helpers.set_taste_warm_requester`` at start. It
+    only moves the ``warm_taste_caches`` job's next run (in memory, no database
+    write), so it is safe from any reader, even one inside a write unit. The
+    run itself is a periodic Activity row like every other.
+    """
+    global _last_taste_warm_request
+    now = time.monotonic()
+    with _taste_warm_request_lock:
+        if now - _last_taste_warm_request < _TASTE_WARM_REQUEST_MIN_S:
+            return
+        _last_taste_warm_request = now
+    from apscheduler.jobstores.base import JobLookupError
+
+    sched = get_running_scheduler()
     try:
-        count = _warm_author_suggestions(conn)
-    finally:
-        conn.close()
-    set_job_status(
-        job_id,
-        status="completed" if count is not None else "failed",
-        finished_at=utcnow().isoformat(),
-        message=(
-            f"Author suggestions ready ({count})"
-            if count is not None
-            else "Author suggestions could not be prepared; the Authors page builds them on open"
-        ),
-        result={"suggestions": count},
-    )
+        if sched is None:
+            raise JobLookupError("warm_taste_caches")
+        sched.modify_job("warm_taste_caches", next_run_time=datetime.now(timezone.utc))
+    except JobLookupError:
+        # Cadence off or the scheduler is down: the read keeps the value it
+        # has, and the TTL bounds how stale it can get.
+        logger.info("A taste cache is older than the corpus, but the warm job is not scheduled")
 
 
 #: The limit the Authors page asks for (`AUTHOR_SUGGESTION_FETCH_COUNT`).

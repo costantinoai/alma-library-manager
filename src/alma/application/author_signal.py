@@ -724,10 +724,11 @@ def cached_author_signal_context(db: sqlite3.Connection) -> AuthorSignalContext:
     context per request, and the neighbourhood pass alone is a full-corpus
     graph query (seconds on a laptop, minutes on a Pi, task 100). The cached
     context is complete: the neighbourhood and the centroids of every author
-    in the corpus are loaded before it is stored. It is rebuilt when
-    :func:`~alma.core.sql_helpers.taste_cache_fingerprint` moves (taste or corpus
-    growth) or after ``TASTE_CACHE_TTL_S``, and :func:`warm_taste_caches` rebuilds
-    it in the background so a lens refresh rarely meets it cold.
+    in the corpus are loaded before it is stored. It follows
+    :func:`~alma.core.sql_helpers.cached_taste_value`: a taste change rebuilds it
+    on the next read; corpus growth is served from the current copy while
+    :func:`warm_taste_caches` rebuilds it in the background, so a lens refresh
+    meets it cold only right after a start.
 
     The caller gets a copy bound to its own connection, so ``load_centroids``
     can still fetch an author the corpus does not hold; what it fetches is
@@ -851,12 +852,15 @@ def warm_taste_caches(db: sqlite3.Connection, *, author_suggestion_limit: int | 
 
     before = DERIVED.builds
     started = time.perf_counter()
-    build_discovery_author_affinity(db)
-    cached_projected_paper_signals(db)
-    if author_suggestion_limit:
-        from alma.application.authors import list_author_suggestions
+    # Strict: this IS the background rebuild a stale read asked for, so a
+    # value older than the corpus is rebuilt here, never served back.
+    with DERIVED.strict():
+        build_discovery_author_affinity(db)
+        cached_projected_paper_signals(db)
+        if author_suggestion_limit:
+            from alma.application.authors import list_author_suggestions
 
-        list_author_suggestions(db, limit=author_suggestion_limit)
+            list_author_suggestions(db, limit=author_suggestion_limit)
     rebuilt = DERIVED.builds - before
     seconds = round(time.perf_counter() - started, 1)
     if rebuilt <= 0:

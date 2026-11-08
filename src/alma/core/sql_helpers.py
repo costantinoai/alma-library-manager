@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 
 from alma.core.components import not_component_sql
 
@@ -174,8 +174,8 @@ _TASTE_FINGERPRINT_QUERIES = (
 #: How long a cache of a taste-derived value may lag what its fingerprint does
 #: not see: the time decay of feedback (half-lives of 120 days and more, so six
 #: hours move a decayed signal by less than 0.2 %) and rows rewritten in place.
-#: Taste changes and corpus growth invalidate at once (`taste_cache_fingerprint`).
-#: It was 15 minutes, which made almost every lens refresh on a Raspberry Pi
+#: A taste change invalidates at once; corpus growth is served late while the
+#: background job rebuilds (`cached_taste_value`). It was 15 minutes, which made almost every lens refresh on a Raspberry Pi
 #: rebuild the author-signal context from cold: 78.6 s there, 6-8 s on a laptop
 #: (Pi run 3, 2026-11-08).
 TASTE_CACHE_TTL_S = 6 * 60 * 60
@@ -238,24 +238,45 @@ def taste_cache_fingerprint(conn: sqlite3.Connection) -> tuple:
     return (taste_state_fingerprint(conn), corpus_growth_fingerprint(conn))
 
 
+#: Who rebuilds the taste caches in the background when a read found one older
+#: than the corpus (the scheduler registers its warm job at start). None in a
+#: process without a scheduler: a stale read then rebuilds in place.
+_taste_warm_requester: Callable[[], None] | None = None
+
+
+def set_taste_warm_requester(requester: Callable[[], None] | None) -> None:
+    """Register the callable that has the taste caches rebuilt in the background."""
+    global _taste_warm_requester
+    _taste_warm_requester = requester
+
+
 def cached_taste_value(conn: sqlite3.Connection, name: str, build, *, key: tuple = (), inputs_stamp=None):
     """The one way to cache a value derived from the user's taste and the corpus.
 
-    Process-wide (``core.derived_cache.DERIVED``), one build at a time, rebuilt
-    when :func:`taste_cache_fingerprint` moves, when ``inputs_stamp()`` (what the
-    value reads beyond taste and corpus growth) moves, or after
-    ``TASTE_CACHE_TTL_S``. ``key`` separates variants of one value (a limit, a
-    walk's parameters). The author-signal context, the discovery author
-    affinity, the projected paper signals, the personalised PageRank walks and
-    the author suggestion rails all go through here, so they invalidate on the
-    same events; ``author_signal.warm_taste_caches`` rebuilds them in the
-    background after a change.
+    Process-wide (``core.derived_cache.DERIVED``), one build at a time. ``key``
+    separates variants of one value (a limit, a walk's parameters). The
+    author-signal context, the discovery author affinity, the projected paper
+    signals, the personalised PageRank walks and the author suggestion rails
+    all go through here, so they invalidate on the same events:
+
+    - a **taste change** (:func:`taste_state_fingerprint`: ratings, Library,
+      feedback, follows) rebuilds at once: your own action shows in the next
+      refresh;
+    - **corpus growth** (:func:`corpus_growth_fingerprint`) and ``inputs_stamp()``
+      (what the value reads beyond taste and growth) are served late: the read
+      returns the current value without waiting and asks the background job
+      (``author_signal.warm_taste_caches``) to rebuild now. A single vector
+      landing used to make the next lens refresh rebuild cold (2.2 s on a
+      laptop, tens of seconds on a Pi; laptop run new109b, 2026-11-08);
+    - ``TASTE_CACHE_TTL_S`` bounds everything else.
     """
     from alma.core.derived_cache import DERIVED, database_key
 
     return DERIVED.get(
         (name, *key, database_key(conn)),
-        fingerprint=lambda: (taste_cache_fingerprint(conn), inputs_stamp() if inputs_stamp else None),
+        fingerprint=lambda: taste_state_fingerprint(conn),
+        soft_fingerprint=lambda: (corpus_growth_fingerprint(conn), inputs_stamp() if inputs_stamp else None),
+        on_stale=_taste_warm_requester,
         build=build,
         ttl_s=TASTE_CACHE_TTL_S,
     )

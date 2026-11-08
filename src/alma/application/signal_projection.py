@@ -345,8 +345,9 @@ def cached_projected_paper_signals(db: sqlite3.Connection) -> ProjectedPaperSign
 
     Every preference profile (search, feed scoring, lens refresh) and the
     author signal read the same projection; each used to rebuild it per call
-    (task 100). It is rebuilt when ``core.sql_helpers.taste_cache_fingerprint``
-    moves or after ``TASTE_CACHE_TTL_S``. Callers must treat the result as read-only.
+    (task 100). It follows ``core.sql_helpers.cached_taste_value`` (taste change:
+    rebuilt on the next read; corpus growth: rebuilt in the background).
+    Callers must treat the result as read-only.
     """
     from alma.core.sql_helpers import cached_taste_value
 

@@ -280,7 +280,7 @@ Some jobs run on a schedule, not just on demand:
 | Idle maintenance healer | every hour (light: 6 h) | `ALMA_IDLE_MAINTENANCE_INTERVAL_HOURS` |
 | Scoring calibration | every 12 h (light: 7 days) | Settings `schedule.scoring_calibration_interval_hours` |
 | Citation graph maintenance | every 24 h (light: 3 days) | Settings `schedule.graph_maintenance_interval_hours` |
-| Author suggestions warm-up | once, 90 s after start | none (an Activity row `authors.suggestions_warm`) |
+| Taste caches warm-up (author and feedback signals, author suggestions) | 90 s after start, then every 10 min (light: 15 min), and at once when a read found them older than the corpus | none |
 
 The intervals come from one table, `services/background_cadence.py`, applied
 when a job registers and again when the [compute profile](../concepts/light-mode.md)
