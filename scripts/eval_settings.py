@@ -149,6 +149,19 @@ def wilson_interval(hits: int, n: int, z: float = 1.96) -> tuple[float, float]:
     return (max(0.0, centre - half), min(1.0, centre + half))
 
 
+def work_key(openalex_id: str | None, doi: str | None, title: str | None, paper_id: str) -> str:
+    """The identity of a work across database copies: OpenAlex id, else DOI, else normalised title, else the row id."""
+    from alma.core.utils import normalize_doi, normalize_openalex_id, normalize_title_key
+
+    if openalex_id and normalize_openalex_id(openalex_id):
+        return "oa:" + normalize_openalex_id(openalex_id).upper()
+    if doi and normalize_doi(doi):
+        return "doi:" + str(normalize_doi(doi)).lower()
+    if title and normalize_title_key(title):
+        return "t:" + normalize_title_key(title)
+    return "id:" + str(paper_id)
+
+
 def paired_difference(a: list[int], b: list[int]) -> dict[str, Any]:
     """Recall difference a − b over the SAME held-out papers, with a paired bootstrap 95% interval."""
     n = len(a)
@@ -386,11 +399,15 @@ def run_child(spec: dict[str, Any]) -> None:
         "SELECT id FROM suggestion_sets WHERE lens_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1", (lens["id"],)
     ).fetchone()
     rows = conn.execute(
-        "SELECT paper_id, source_type FROM recommendations WHERE suggestion_set_id = ? ORDER BY rank LIMIT ?",
+        "SELECT r.paper_id, r.source_type, p.openalex_id, p.doi, p.title FROM recommendations r "
+        "LEFT JOIN papers p ON p.id = r.paper_id WHERE r.suggestion_set_id = ? ORDER BY r.rank LIMIT ?",
         (latest["id"], spec["k"]),
     ).fetchall() if latest else []
     rank_of = {r["paper_id"]: (i + 1, r["source_type"]) for i, r in enumerate(rows)}
     result["top_k"] = [r["paper_id"] for r in rows]
+    # Decks are compared by WORK: a candidate the refresh adds from outside the corpus gets a new paper id in every
+    # run, so two identical decks compared by id looked half different (ledger 109: 23/50 by id, 46/50 by work).
+    result["top_k_works"] = [work_key(r["openalex_id"], r["doi"], r["title"], r["paper_id"]) for r in rows]
     if latest:
         # The refresh's own accounting (why a slate is shorter than K, e.g. skipped_duplicate_at_save).
         summary = conn.execute("SELECT retrieval_summary FROM suggestion_sets WHERE id = ?", (latest["id"],)).fetchone()
@@ -544,7 +561,7 @@ def aggregate(variants: list[Variant], runs: dict[str, list[dict]], k: int) -> d
     for v in variants:
         s = summary[v.name]
         s["vs_baseline"] = paired_difference(hit_vectors[v.name], hit_vectors[baseline])
-        overlaps = [len(set(runs[v.name][f]["top_k"]) & set(runs[baseline][f]["top_k"])) for f in usable]
+        overlaps = [len(set(runs[v.name][f]["top_k_works"]) & set(runs[baseline][f]["top_k_works"])) for f in usable]
         s["top_k_overlap_with_baseline"] = round(sum(overlaps) / max(1, len(overlaps)), 1)
     return {"baseline": baseline, "k": k, "folds_total": n_folds, "folds_used": usable, "failures": failures,
             "variants": summary}
@@ -618,7 +635,7 @@ def render_report(meta: dict[str, Any], agg: dict[str, Any]) -> str:
     if agg.get("failures"):
         out.append("")
     out += [
-            "| variant | found | recall [95% CI] | MRR | vs baseline [95% CI] | found by lane | top-k overlap with baseline |",
+            "| variant | found | recall [95% CI] | MRR | vs baseline [95% CI] | found by lane | top-k overlap with baseline (same works) |",
             "|---|---|---|---|---|---|---|"]
     for name, s in rows.items():
         lo, hi = s["recall_ci95"]
