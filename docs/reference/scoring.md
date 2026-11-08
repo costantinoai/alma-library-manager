@@ -373,14 +373,19 @@ Range: 0…1.
 
 ### `recency_boost`
 
-A small boost for newer papers, decaying linearly:
+A small boost for newer papers, decaying linearly with the publication year:
 
 $$
 \text{recency}(c) =
-\max(0, 1 - \frac{\text{years\_since}(c)}{R})
+\mathrm{clip}_{[0,1]}\!\left(1 - \frac{\text{current\_year} - \text{year}(c)}{R}\right)
 $$
 
-where $R$ is `discovery.limits.recency_window_years` (default 10).
+where $R$ is `discovery.limits.recency_window_years` (default 10). It counts
+calendar years: with the default window a paper from this year reads 1, one
+from last year 0.9, and a forthcoming one is clipped to 1. The year comes from
+`year`, else from the first four digits of `publication_date`; a paper with
+neither is not measured, and the Recency family takes its corpus prior. Its
+default weight is 0.05 (see the defaults above).
 
 Range: 0…1.
 
@@ -414,6 +419,12 @@ citations reads 0.49 (it used to read 0, last of all), a 20-year-old
 paper with 5,000 citations 0.94, and one with 10 citations 0.43. A paper
 of unknown age is read against the plateau. Measured on a 17,820-paper
 library, the median paper reads 0.49 and the 90th percentile 0.73.
+
+The change is ranker `discovery-v9-citations-for-age`. With it the Citation
+family's corpus prior (`prior_mean`, used when the family cannot be measured)
+was re-measured and moved from 0.199 to 0.257, and `CALIBRATION_VERSION`
+moved to `2026.11-1`, so stored calibrations rebuild. The curve's five
+constants are listed in the [control inventory](control-inventory.md#ranking).
 
 Range: 0…1.
 

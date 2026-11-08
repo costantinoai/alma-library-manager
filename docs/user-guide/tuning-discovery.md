@@ -76,40 +76,41 @@ Discovery counters both:
 Every signal that feeds the ranker is weighted, normalized to sum to
 1.0, and configurable. **Settings → Discovery weights** exposes the
 ten signals documented in [Scoring formulas](../reference/scoring.md).
-The defaults give roughly:
+The defaults (Balanced mode) give roughly:
 
 | Signal | Default share |
 |---|---|
-| `topic` | ~18% |
-| `retrieval` | ~14% |
-| `author` | ~14% |
-| `semantic` (SPECTER2 embeddings) | ~13% |
-| `recency` | ~9% |
+| `semantic` (SPECTER2 embeddings) | ~42% |
+| `retrieval` | ~13% |
+| `citation` (citations for the paper's age, field impact, citation graph) | ~11% |
 | `feedback` | ~9% |
 | `preference` | ~9% |
-| `lexical` (terminology overlap) | ~5% |
-| `citation` | ~5% |
+| `lexical` (terminology overlap) | ~6% |
+| `recency` | ~5% |
 | `venue` | ~5% |
+| `topic` | 0 |
+| `author` | 0 |
 
-So a perfect SPECTER2 cosine of 1.00 contributes at most ~13% of the
-final score — it influences the ranking but does not dominate it.
+The defaults were fitted on a real library's outcomes, not picked:
+similarity carries the ranking, and topic and author added nothing or
+pointed the wrong way, so they start at 0 and their sliders bring them back
+([why](../reference/scoring.md#the-defaults-are-fitted-to-outcomes-not-chosen-2026-09-18)).
 One slider, **Semantic + Lexical** (`weights.text_similarity`), drives
-both text families: `semantic` takes 70% of it and `lexical` 30%.
+both text families: `semantic` takes 87% of it and `lexical` 13%.
 Lower it to make text matter less, raise it to make it dominate.
 The ranker re-normalizes against the budget every refresh.
 
-Shares are shown for a paper where **everything** is measured. A family
-with nothing to measure — no journal, no citation count, no embedding
-yet — is dropped and the rest are rescaled, so a thin-metadata paper is
-scored on what is actually known about it rather than being charged for
-the blank columns.
+The shares do not change from paper to paper. A family with nothing to
+measure (no journal, no citation count, no embedding yet) keeps its
+share and takes its corpus average, so not knowing something neither
+helps nor hurts a paper ([why](../reference/scoring.md#the-score)).
 
 Common adjustments:
 
 | Goal | Adjustment |
 |---|---|
 | More recent papers | Raise **Recency**. Or switch mode to **Explore**, which multiplies recency by 1.5× and halves author, venue and citation. |
-| Less old-hit citation bias | Lower **Citation**. |
+| Less pull toward highly cited papers | Lower **Citation**. Citations are already read for a paper's age, so a new paper is not held back by having none yet. |
 | Stronger influence from your ratings | Raise **Feedback** and **Preference**. |
 | Fewer same-author recommendations | Lower **Author** (the diversity cap already prevents >2/author in the top-K, so usually no further tuning needed). |
 | Less semantic dominance | Lower **Semantic + Lexical**. |
