@@ -1296,7 +1296,7 @@ def prune_alert_history(
     """Delete alert_history rows older than the retention window.
 
     Returns the number of rows removed. Called from the hourly scheduled-
-    alerts sweep; the caller owns the commit.
+    alerts sweep inside its write section, which owns the commit.
     """
     retention_days = max(int(retention_days), _ALERT_HISTORY_RETENTION_FLOOR_DAYS)
     cutoff = ((now or utcnow()) - timedelta(days=retention_days)).isoformat()
@@ -1357,63 +1357,13 @@ def _evaluate_rule(
         author_ref = str(config.get("author_id") or config.get("openalex_id") or "").strip()
         if not author_ref:
             return []
-        author_name = ""
-        openalex_id = author_ref
-        if _table_exists(db, "authors"):
-            resolved = db.execute(
-                """
-                SELECT id, name, openalex_id
-                FROM authors
-                WHERE id = ? OR openalex_id = ?
-                LIMIT 1
-                """,
-                (author_ref, author_ref),
-            ).fetchone()
-            if resolved:
-                author_name = str(resolved["name"] or "").strip()
-                openalex_id = str(resolved["openalex_id"] or openalex_id).strip()
+        # Who the author is and what they wrote is core's question, answered
+        # once in `application.authors`: case-folded ids, the corpus fallback
+        # for the authors who have no curated row, the display-name and legacy
+        # matches. The rule used to ask it its own way and got other papers.
+        from alma.application.authors import list_author_publications
 
-        if _table_exists(db, "publication_authors") and openalex_id:
-            where_clauses: list[str] = ["pa.openalex_id = ?"]
-            params: list[object] = [openalex_id]
-            if author_name:
-                where_clauses.append("lower(trim(pa.display_name)) = lower(trim(?))")
-                params.append(author_name)
-            rows = db.execute(
-                f"""
-                SELECT DISTINCT p.*
-                FROM papers p
-                JOIN publication_authors pa ON pa.paper_id = p.id
-                WHERE ({" OR ".join(where_clauses)})
-                  AND {standalone_paper_sql("p")}
-                ORDER BY COALESCE(p.year, 0) DESC, COALESCE(p.cited_by_count, 0) DESC
-                LIMIT 500
-                """,
-                params,
-            ).fetchall()
-            matches = [dict(r) for r in rows]
-            if matches:
-                return matches
-
-        if not _table_exists(db, "papers"):
-            return []
-        where_clauses = ["p.author_id = ?", "p.added_from = ?"]
-        params = [author_ref, author_ref]
-        if author_name:
-            where_clauses.append("lower(COALESCE(p.authors, '')) LIKE lower(?)")
-            params.append(f"%{author_name}%")
-        rows = db.execute(
-            f"""
-            SELECT DISTINCT p.*
-            FROM papers p
-            WHERE ({" OR ".join(where_clauses)})
-              AND {standalone_paper_sql("p")}
-            ORDER BY COALESCE(p.year, 0) DESC, COALESCE(p.cited_by_count, 0) DESC
-            LIMIT 500
-            """,
-            params,
-        ).fetchall()
-        return [dict(r) for r in rows]
+        return list_author_publications(db, author_ref, order="recent", limit=500) or []
 
     if rule_type == "collection":
         collection_ref = str(
