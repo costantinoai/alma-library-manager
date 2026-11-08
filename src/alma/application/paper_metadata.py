@@ -11,6 +11,7 @@ import json
 import sqlite3
 from typing import Any
 
+from alma.core.paper_field_state import authorships_incomplete
 from alma.core.time import utcnow
 from alma.core.utils import normalize_doi
 from alma.openalex.client import _normalize_openalex_work_id, upsert_work_sidecars
@@ -88,7 +89,10 @@ def merge_openalex_work_metadata(
     Returns a compact summary with changed field names and write counts.
     Paper columns are updated only when a value is missing, has improved
     precision, or OpenAlex is the authoritative source for that scalar.
-    Structured sidecars are populated only when currently absent.
+    Structured sidecars are populated only when currently absent, with one
+    exception: an author list marked cut (`core.paper_field_state`, release
+    audit M1) is replaced by the incoming list, which closes the mark when it
+    is complete and moves its retry clock when it is still cut.
     """
     row = conn.execute("SELECT * FROM papers WHERE id = ?", (paper_id,)).fetchone()
     if row is None:
@@ -240,8 +244,9 @@ def merge_openalex_work_metadata(
             sidecar_payload["topics"] = topics
         if institutions and counts["institutions"] <= 0:
             sidecar_payload["institutions"] = institutions
-        if authorships and counts["authorships"] <= 0:
+        if authorships and (counts["authorships"] <= 0 or authorships_incomplete(conn, paper_id)):
             sidecar_payload["authorships"] = authorships
+            sidecar_payload["authorships_incomplete"] = work.get("authorships_incomplete")
         if referenced_works and counts["references"] <= 0:
             sidecar_payload["referenced_works"] = referenced_works
         if sidecar_payload:

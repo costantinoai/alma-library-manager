@@ -434,6 +434,51 @@ def work_belongs_to_paper(conn: sqlite3.Connection, paper_id: str, work_id: str 
     return not have or have == want
 
 
+def _write_authorships(
+    conn: sqlite3.Connection,
+    paper_id: str,
+    authorships: list[dict],
+    *,
+    work_id: str | None,
+    incomplete: bool | None,
+) -> int:
+    """Store one work's author list and keep its "incomplete" mark truthful (M1).
+
+    A cut list never replaces a stored list at least as long: it adds nothing,
+    and a complete list must not shrink to 100. If the stored list is itself
+    marked cut, that is one more failed completion, so its clock moves.
+    """
+    from alma.core.paper_field_state import (
+        authorships_incomplete,
+        clear_authorships_incomplete,
+        mark_authorships_incomplete,
+    )
+
+    wid = _normalize_openalex_work_id(str(work_id or "").strip()).lower()
+    lookup_key = f"openalex:{wid}" if wid else ""
+    if incomplete:
+        stored = conn.execute(
+            "SELECT COUNT(*) FROM publication_authors WHERE paper_id = ?", (paper_id,)
+        ).fetchone()[0]
+        if int(stored or 0) >= len(authorships):
+            if authorships_incomplete(conn, paper_id):
+                mark_authorships_incomplete(conn, paper_id, lookup_key=lookup_key)
+            return 0
+        written = _upsert_authorships(conn, paper_id, authorships)
+        mark_authorships_incomplete(conn, paper_id, lookup_key=lookup_key)
+        logger.warning(
+            "Stored %d of a cut author list for paper %s (OpenAlex %s); marked for a re-ask",
+            written,
+            paper_id,
+            work_id,
+        )
+        return written
+    written = _upsert_authorships(conn, paper_id, authorships)
+    if incomplete is False:
+        clear_authorships_incomplete(conn, paper_id)
+    return written
+
+
 def upsert_work_sidecars(
     conn: sqlite3.Connection,
     paper_id: str,
@@ -443,6 +488,7 @@ def upsert_work_sidecars(
     institutions: list[dict] | None = None,
     authorships: list[dict] | None = None,
     referenced_works: list[str] | None = None,
+    authorships_incomplete: bool | None = None,
 ) -> dict[str, int]:
     """Persist structured per-paper enrichment sidecars when available.
 
@@ -450,6 +496,15 @@ def upsert_work_sidecars(
     the work these rows come from. When the paper is a different work, nothing
     is written and the refusal is logged as an error with both ids
     (`work_belongs_to_paper`); the summary carries ``refused = 1``.
+
+    ``authorships_incomplete`` (`_normalize_work`'s flag) says whether
+    ``authorships`` is the whole list. ``True``: a cut list (list answer capped
+    at 100, completion failed); it is stored unless the stored list is at least
+    as long, and the paper is marked for a re-ask with a retry clock
+    (`core.paper_field_state`). ``False``: the whole list; it is stored and an
+    open mark is closed. ``None``: read from the list (`_normalize_work` tags
+    each entry of a cut list with ``CUT_LIST_ENTRY_KEY``), so a caller that
+    passes only the list is covered; an untagged list leaves the mark as it is.
 
     A merged version or component gets none: a monitor re-delivers those works on
     every refresh, and the group repair would delete the rows again.
@@ -477,7 +532,14 @@ def upsert_work_sidecars(
         _upsert_institutions(conn, paper_id, institutions)
         summary["institutions"] = len(institutions or [])
     if authorships is not None:
-        summary["authorships"] = _upsert_authorships(conn, paper_id, authorships)
+        if authorships_incomplete is None and any(
+            isinstance(a, dict) and a.get(CUT_LIST_ENTRY_KEY) for a in authorships
+        ):
+            # The caller passed no flag; the list itself says it is cut.
+            authorships_incomplete = True
+        summary["authorships"] = _write_authorships(
+            conn, paper_id, authorships, work_id=work_id, incomplete=authorships_incomplete
+        )
     if referenced_works is not None:
         summary["references"] = _upsert_referenced_works(conn, paper_id, referenced_works)
     return summary
@@ -704,6 +766,7 @@ def _upsert_single_paper(conn: sqlite3.Connection, w: dict) -> str | None:
             institutions=institutions,
             authorships=authorships,
             referenced_works=referenced_works,
+            authorships_incomplete=w.get("authorships_incomplete"),
         )
 
     try:
@@ -1753,9 +1816,14 @@ _WORKS_SCORING_SELECT = ",".join([
 #: and 100 in a list answer. OpenAlex serves no flag or count for this
 #: (``is_authors_truncated`` is accepted in ``select`` and never returned).
 OPENALEX_LIST_AUTHORSHIP_CAP = 100
-#: Set on a listed work whose capped author list could not be completed. The
-#: ingest reader turns it into authorships INCOMPLETE (retry), never "complete".
+#: Set on a listed work whose capped author list could not be completed.
+#: `_normalize_work` carries it as ``authorships_incomplete``; the sidecar
+#: writer stores the listed authors and marks the paper for a re-ask
+#: (`core.paper_field_state`), never as the whole list.
 AUTHORSHIPS_CAPPED_KEY = "_alma_authorships_capped"
+#: Set by `_normalize_work` on every authorship of such a work, so the sidecar
+#: writer sees "cut" from the list alone, whatever the caller passes on.
+CUT_LIST_ENTRY_KEY = "from_cut_list"
 
 
 def complete_capped_authorships(works: list[dict]) -> list[dict]:
@@ -1956,7 +2024,10 @@ def _normalize_work(w: dict) -> dict:
             if isinstance(c, dict) and (c.get("display_name") or "").strip()
         ]
 
-    # Structured authorships (preserves OpenAlex author IDs, ORCIDs, etc.)
+    # Structured authorships (preserves OpenAlex author IDs, ORCIDs, etc.).
+    # A cut list tags every entry (`CUT_LIST_ENTRY_KEY`): callers copy the list
+    # alone into the sidecar writer, so the tag must travel with it.
+    cut_list = bool((w or {}).get(AUTHORSHIPS_CAPPED_KEY))
     structured_authorships = []
     for a in authorships:
         author_obj = a.get("author") or {}
@@ -1980,6 +2051,7 @@ def _normalize_work(w: dict) -> dict:
                 for si in (a.get("institutions") or [])
                 if (si.get("id") or si.get("display_name"))
             ],
+            **({CUT_LIST_ENTRY_KEY: True} if cut_list else {}),
         })
 
     # Open access info. Absent stays absent ({}): an unrequested or missing
@@ -2018,6 +2090,9 @@ def _normalize_work(w: dict) -> dict:
         "title": title,
         "authors": auths,
         "authorships": structured_authorships,
+        # True when the list answer cut the authors at 100 and the single-work
+        # completion failed (`complete_capped_authorships`): a partial list.
+        "authorships_incomplete": cut_list,
         "abstract": abstract or "",
         "year": year,
         "publication_date": pub_date,
@@ -2053,10 +2128,12 @@ def _normalize_work(w: dict) -> dict:
             if "referenced_works" in (w or {})
             else None
         ),
-        "referenced_works_count": (w or {}).get("referenced_works_count") or 0,
+        # Counts: None = OpenAlex did not say (not selected or missing); only a
+        # stated value, 0 included, may overwrite a stored count.
+        "referenced_works_count": (w or {}).get("referenced_works_count"),
         "biblio": biblio,
-        "institutions_distinct_count": (w or {}).get("institutions_distinct_count") or 0,
-        "countries_distinct_count": (w or {}).get("countries_distinct_count") or 0,
+        "institutions_distinct_count": (w or {}).get("institutions_distinct_count"),
+        "countries_distinct_count": (w or {}).get("countries_distinct_count"),
         "sdgs": [
             {
                 "display_name": (s.get("display_name") or "").strip(),
