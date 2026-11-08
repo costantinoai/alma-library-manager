@@ -42,16 +42,21 @@ def _schedule_config(alert: dict) -> dict:
 def _delivery_message(name: str, evaluated: dict) -> tuple[bool, str, str | None]:
     """``(ok, message, error)`` for one evaluation, from its per-channel results.
 
-    ``ok`` only when every channel either sent or had nothing new. A skipped
-    channel (switched off, not set up, unknown) delivered nothing it should
-    have, so it fails the evaluation like a refused send; each keeps its reason.
+    ``ok`` only when every channel either sent or had nothing new; each other
+    channel keeps its reason. A digest where NO channel could deliver (none
+    ticked, or every one skipped) is held by the runner, not failed
+    (:func:`_held_without_channel`).
     """
     sent = int(evaluated.get("papers_sent") or 0)
     new = int(evaluated.get("papers_new") or 0)
     channel_results = evaluated.get("channel_results") or {}
     results = channel_results if isinstance(channel_results, dict) else {}
     statuses = [str(result.get("status") or "") for result in results.values()]
-    ok = bool(statuses) and all(value in ("sent", "empty") for value in statuses)
+    # A switched-off or unset channel ("skipped") is the user's choice, not a
+    # refused send: the evaluation is ok when no channel failed and at least one
+    # active channel sent or had nothing new. All skipped (or none) is held by
+    # the runner.
+    ok = "failed" not in statuses and any(value in ("sent", "empty") for value in statuses)
     problems = [
         f"{channel}: {result.get('error') or result.get('status')}"
         for channel, result in results.items()
@@ -59,10 +64,11 @@ def _delivery_message(name: str, evaluated: dict) -> tuple[bool, str, str | None
     ]
     error = "; ".join(problems) or (None if statuses else "the alert has no delivery channel")
 
+    skipped_note = f" (skipped: {error})" if ok and error else ""
     if ok and sent:
-        message = f"Sent {sent} new paper(s) for '{name}'"
+        message = f"Sent {sent} new paper(s) for '{name}'{skipped_note}"
     elif ok:
-        message = f"No new papers for '{name}'"
+        message = f"No new papers for '{name}'{skipped_note}"
     elif sent:
         message = f"Sent {sent} new paper(s) for '{name}', but delivery failed on {error}"
     elif "failed" in statuses:
@@ -72,6 +78,14 @@ def _delivery_message(name: str, evaluated: dict) -> tuple[bool, str, str | None
     else:
         message = f"Evaluated alert '{name}': {new} new, {sent} sent; {error}"
     return ok, message, error
+
+
+def _held_without_channel(evaluated: dict) -> bool:
+    """True when no channel sent or refused: none ticked, or each one skipped."""
+    channel_results = evaluated.get("channel_results") or {}
+    results = channel_results if isinstance(channel_results, dict) else {}
+    statuses = [str(result.get("status") or "") for result in results.values()]
+    return all(value == "skipped" for value in statuses)
 
 
 def run_alert_evaluation(
@@ -126,8 +140,9 @@ def run_alert_evaluation(
         **lineage,
     )
 
-    conn = open_db_connection()
+    conn = None
     try:
+        conn = open_db_connection()
         alert_row = conn.execute(
             "SELECT name, schedule, schedule_config FROM alerts WHERE id = ?", (alert_id,)
         ).fetchone()
@@ -150,7 +165,8 @@ def run_alert_evaluation(
             {"alert_id": alert_id, "ok": False, "message": message, "retry_at": None},
         )
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
     if alert is None or evaluated is None:
         message = f"Alert {alert_id} not found"
@@ -163,6 +179,18 @@ def run_alert_evaluation(
 
     name = str(alert.get("name") or alert_id)
     ok, message, error = _delivery_message(name, evaluated)
+    if not ok and _held_without_channel(evaluated):
+        # No channel could deliver (none ticked, or each switched off / not set
+        # up): nothing was refused and nothing is retried until a channel is
+        # active, so this run is held with its reason, not a failed delivery.
+        # Health names a digest without an active sender separately.
+        message = f"Digest '{name}' held: no active delivery channel ({error})"
+        return _end(
+            "noop",
+            message,
+            None,
+            {**evaluated, "ok": False, "held": True, "message": message, "retry_at": None},
+        )
     retry_at: str | None = None
     if not ok:
         slot = alerts_app.next_slot(
@@ -265,7 +293,7 @@ def evaluate_scheduled_alerts() -> None:
                 parent_job_id=job_id,
             )
             evaluated += 1
-            failed += 0 if outcome.get("ok") else 1
+            failed += 0 if (outcome.get("ok") or outcome.get("held")) else 1
             sent_total += int(outcome.get("papers_sent") or 0)
             failed_papers += int(outcome.get("papers_failed") or 0)
 
