@@ -67,14 +67,12 @@ provider**, including the dependency environment path.
 | `SLACK_TOKEN` | Slack bot OAuth token. |
 | `SLACK_CHANNEL` | Default channel for digests. |
 
-### Email / SMTP
+### Email
 
-The email digest channel (sibling of Slack) has no environment variables. It
-is configured in **Settings → Plugins → Email**, which writes `smtp_host`,
-`smtp_port`, `smtp_username`, `smtp_from`, `smtp_to` and `smtp_use_tls` to
-`settings.json` and the password to the secret store (`smtp.password`). The
-sender reads exactly those values. The `SMTP_*` overrides were removed on
-2026-11-08: they made Settings show one server while mail went to another.
+Email delivery is not in this release. Its code is kept on the git branch
+`feature/email-addon`, to return later as an add-on. Settings schema v4 removes
+its switch, its server settings and its stored password from an upgraded
+profile.
 
 ### Scheduler
 
@@ -127,7 +125,6 @@ Integration activation uses the forward settings schema:
 |---|---|---|
 | `settings_schema_version` | integer | Current settings document schema; startup migrates then validates it |
 | `plugins.slack.enabled` | boolean | Allow Slack Alert delivery and Inbox polling |
-| `plugins.email.enabled` | boolean | Allow SMTP Alert delivery |
 
 Activation is independent of configuration. Turning a plugin off retains every
 field and secret. Existing configured integrations are activated by the
@@ -160,7 +157,6 @@ Settings cards (so they never land in `settings.json`):
 | Key | Set from | Holds |
 |---|---|---|
 | `slack.bot_token` | Settings → Plugins → Slack | Slack bot OAuth token. |
-| `smtp.password` | Settings → Plugins → Email | SMTP auth password. |
 | `semantic_scholar.api_key` | Settings → External APIs | Semantic Scholar API key. |
 | `openalex.api_key` | Settings → External APIs | OpenAlex API key. |
 | `zotero.api_key` | Settings → External APIs | Zotero API key. |
@@ -215,7 +211,6 @@ Settings page.
 | Settings → Discovery weights → Feed monitor defaults | `discovery_settings` (`feed.*`) |
 | None, written by jobs | `discovery_settings` (`rotation.*`): the ring position of each rotating network budget, see `core/rotation.py` |
 | Settings → Plugins | Secret store for credentials; `settings.json` for non-secret integration config and activation |
-| Settings → Plugins → Email | `settings.json` (`smtp_host`, `smtp_port`, `smtp_username`, `smtp_from`, `smtp_to`, `smtp_use_tls`) and secret store (`smtp.password`) |
 | Settings → Data & system → Corpus Explorer | (no setting; opens modal) |
 | Settings → Data & system → Backup / restore | (no setting; runs operations) |
 

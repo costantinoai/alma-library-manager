@@ -899,8 +899,8 @@ def _gather_digest_matches(
     """Shared evaluate/dry-run read phase.
 
     Returns (assigned enabled rules, deduped matches, per-channel NEW papers).
-    Dedup is per (alert, channel) — a paper delivered on Slack stays eligible
-    for email until email actually receives it.
+    Dedup is per (alert, channel) — a paper delivered on one channel stays
+    eligible for another until that channel actually receives it.
     """
     channels = _loads(alert["channels"]) or []
     rule_rows = _get_assigned_enabled_rules(alert["id"], db)

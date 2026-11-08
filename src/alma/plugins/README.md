@@ -18,8 +18,9 @@ mapping, direction status, transport callbacks, and exported `PluginManifest`.
 `registry.PLUGINS` is the list of core integrations. There is no auto-discovery.
 
 An add-on may bring its own integration through the `plugins` field of its
-manifest: Email lives in `alma/addons/alerts/email_plugin.py`. The registry reads
-those per call, so such an integration exists only while its add-on is on, and
+manifest. None does today: Email did, and is kept on the branch
+`feature/email-addon` for a future add-on. The registry reads those per call,
+so such an integration exists only while its add-on is on, and
 `plugins.<id>.enabled` stays a separate switch inside it.
 
 The core seams are intentionally different:

@@ -54,7 +54,7 @@ _PROJECT_ROOT_MARKERS = ("settings.json", "pyproject.toml", "docker-compose.yml"
 DEFAULT_SETTINGS: dict[str, Any] = {
     # Forward-only settings schema. Startup runs the matching migrator and
     # validator before any plugin can be consumed.
-    "settings_schema_version": 3,
+    "settings_schema_version": 4,
     "plugins.slack.enabled": False,
     # Paper-PDF sources (task 81). Off until the user switches them on; the
     # shadow libraries are a separate, explicit opt-in.
@@ -530,7 +530,10 @@ def migrate_settings_schema() -> None:
     adds global outbound-network policy. Existing installs migrate enabled so
     upgrading does not silently change connectivity. Version 3 adds the
     paper-PDF source plugins, OFF — a new capability is never switched on by
-    an upgrade.
+    an upgrade. Version 4 removes Email delivery, which left this line (kept on
+    the branch ``feature/email-addon`` for a future add-on): its switch, its
+    server fields and its stored password go, so no credential outlives the
+    code that could show or delete it.
     """
     raw = get_all_settings()
     try:
@@ -579,6 +582,34 @@ def migrate_settings_schema() -> None:
                 "plugins.shadow_libraries.enabled": False,
             }
         )
+        version = 3
+    if version == 3:
+        from alma.core.secrets import delete_secret, get_secret, secret_store_readable
+
+        delete_settings_keys(
+            [
+                "plugins.email.enabled",
+                "smtp_host",
+                "smtp_port",
+                "smtp_username",
+                "smtp_from",
+                "smtp_to",
+                "smtp_use_tls",
+                # The plaintext password of a profile older than the secret store.
+                "smtp_password",
+            ]
+        )
+        delete_secret("smtp.password")
+        if not secret_store_readable():
+            raise RuntimeError(
+                "settings schema 3->4 migration: the secret store could not be read, so the SMTP "
+                "password cannot be confirmed deleted; fix or remove secrets.json and restart"
+            )
+        if get_secret("smtp.password") is not None:
+            raise RuntimeError(
+                "settings schema 3->4 migration: SMTP password is still in the secret store after deletion"
+            )
+        update_settings({"settings_schema_version": 4})
 
 
 def activation_setting_key(plugin_id: str) -> str:

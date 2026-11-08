@@ -201,8 +201,9 @@ instead, and needs no settings migration.
 ## Add-ons
 
 An integration adapts one outside service. An add-on is a whole optional feature:
-its routes, jobs, tables, settings and page. Alerts is one, and its Email integration
-lives inside it. The Auto tagger has no page. The test for what belongs in core is mechanical (D27): delete the
+its routes, jobs, tables, settings and page. Alerts is one. An add-on may also
+bring its own integration: Email did, inside Alerts, and is kept on the branch
+`feature/email-addon` to return as an add-on. The Auto tagger has no page. The test for what belongs in core is mechanical (D27): delete the
 folder and Feed, Discovery, Authors and Library still work.
 
 One add-on is one folder, `src/alma/addons/<id>/`, whose `__init__.py` declares
@@ -263,8 +264,8 @@ configuration (deactivating never deletes credentials), and report its
 say "set up, but off". A `status_factory` is therefore held to a contract:
 **local, cheap, side-effect-free** — read settings and secrets, build no
 transport, open no socket, import no network library (`tests/
-test_plugin_activation_gate.py` asserts that listing plugins loads neither
-`slack_sdk` nor `smtplib`). Anything that probes the outside world belongs in
+test_plugin_activation_gate.py` asserts that listing plugins does not load
+`slack_sdk`). Anything that probes the outside world belongs in
 `connection_tester`.
 
 Add the integration's Settings icon only if a specific icon exists; the generic

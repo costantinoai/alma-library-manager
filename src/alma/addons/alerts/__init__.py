@@ -1,4 +1,4 @@
-"""Alerts: rule-based digests of new papers, sent by Slack or email.
+"""Alerts: rule-based digests of new papers, delivered by a send integration (Slack).
 
 This file is the manifest and stays light. Everything heavy sits behind the lazy
 callables below, because core reaches this module while it is still importing.
@@ -11,6 +11,7 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
+from alma.addons.alerts.migrations import MIGRATIONS, SCHEMA_VERSION
 from alma.addons.alerts.schema import DDL, TABLES, has_user_data
 from alma.core.addons import AddOn, JobSpec
 from alma.core.job_policy import JobClass, JobPolicy, ResourceKind
@@ -30,12 +31,6 @@ def _routers() -> Sequence[tuple[Any, str, Sequence[str]]]:
     from alma.addons.alerts.routes import router
 
     return ((router, "/api/v1/alerts", ("alerts",)),)
-
-
-def _plugins() -> Sequence[Any]:
-    from alma.addons.alerts.email_plugin import EMAIL_PLUGIN
-
-    return (EMAIL_PLUGIN,)
 
 
 def _evaluate_scheduled_alerts() -> None:
@@ -77,7 +72,7 @@ def _nav_badge(db: sqlite3.Connection) -> int:
 ADDON = AddOn(
     id="alerts",
     name="Alerts",
-    description="Scheduled digests of new papers from your rules, sent by Slack or email.",
+    description="Scheduled digests of new papers from your rules, sent by Slack.",
     docs_path="concepts/alerts/",
     has_user_data=has_user_data,
     routers=_routers,
@@ -93,18 +88,9 @@ ADDON = AddOn(
     job_policies=lambda: _JOB_POLICIES,
     ddl=DDL,
     tables=TABLES,
+    schema_version=SCHEMA_VERSION,
+    migrations=MIGRATIONS,
     paper_tables=(("alerted_publications", True), ("alert_history", False)),
-    settings_defaults={
-        "plugins.email.enabled": False,
-        "smtp_host": None,
-        "smtp_port": 587,
-        "smtp_username": None,
-        "smtp_from": None,
-        "smtp_to": None,
-        "smtp_use_tls": True,
-    },
-    secret_keys=("smtp.password",),
-    plugins=_plugins,
     home_counts=_home_counts,
     home_pills=_home_pills,
     health_checks=_health_checks,

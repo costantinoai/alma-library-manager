@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ExternalLink, FileSearch, LibraryBig, Mail, MessageSquare, PlugZap } from 'lucide-react'
+import { ExternalLink, FileSearch, LibraryBig, MessageSquare, PlugZap } from 'lucide-react'
 
 import {
   getApiErrorMessage,
@@ -29,7 +29,6 @@ import { invalidateQueries } from '@/lib/queryHelpers'
 /** Identity glyph per plugin — which one it is, never how good it is. */
 const ICONS = {
   slack: MessageSquare,
-  email: Mail,
   open_access: FileSearch,
   shadow_libraries: LibraryBig,
 } as const

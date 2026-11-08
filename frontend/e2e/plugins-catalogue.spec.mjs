@@ -7,7 +7,7 @@
  * Then that switching one on reveals its setup, reads its config exactly once,
  * and that switching it off again puts it away.
  *
- * Works on any profile. Email exists only inside Alerts, so Alerts goes on first;
+ * Works on any profile. The last check reads the Alerts delivery picker, so Alerts goes on first;
  * every plugin is then switched off through the API, and everything is put back
  * as it was at the end, also after a failure.
  * Run:  ALMA_URL=http://127.0.0.1:5198 npm run e2e:plugins
@@ -30,7 +30,7 @@ const put = (path, enabled) =>
   })
 const list = (path) => fetch(`${API}${path}`).then((r) => r.json())
 
-// What this profile had on, to restore. Alerts first: Email is one of its plugins.
+// What this profile had on, to restore. Alerts first: the last check visits its page.
 const addonsBefore = await list('/addons')
 const alertsWasOn = addonsBefore.find((a) => a.id === 'alerts')?.enabled === true
 await put('/addons/alerts', true)
@@ -57,8 +57,8 @@ await page.waitForTimeout(500)
 // One row per shipped plugin, each with its own switch.
 const switches = card.getByRole('switch')
 const rowCount = await switches.count()
-check(rowCount >= 4, `the catalogue lists every plugin as a row (${rowCount})`)
-for (const name of ['Slack', 'Email', 'Open-access PDFs', 'Shadow libraries']) {
+check(rowCount >= 3, `the catalogue lists every plugin as a row (${rowCount})`)
+for (const name of ['Slack', 'Open-access PDFs', 'Shadow libraries']) {
   check((await card.getByLabel(`Switch on ${name}`).count()) === 1, `${name} has a row, switched off`)
 }
 check(

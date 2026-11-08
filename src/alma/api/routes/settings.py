@@ -544,7 +544,7 @@ def update_settings(payload: SettingsModel):
         _write_settings(data)
         # Ensure plaintext credential keys are absent from settings.json.
         config_delete_settings_keys(
-            ["slack_token", "openalex_api_key", "semantic_scholar_api_key", "smtp_password"]
+            ["slack_token", "openalex_api_key", "semantic_scholar_api_key"]
         )
 
         # Validate DB path can be accessed using the resolved absolute path

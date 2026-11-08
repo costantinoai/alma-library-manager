@@ -19,7 +19,7 @@ to watch."
 
 ```
    feed_monitors ─┐
-                  ├─► Alert (digest) ─► schedule fires ─► Slack / email
+                  ├─► Alert (digest) ─► schedule fires ─► Slack
    alert_rules  ──┘
 ```
 
@@ -155,7 +155,6 @@ Every Slack-touching call runs through the canonical
 |---|---|
 | `POST /alerts/{id}/evaluate` | `alerts.evaluate:<alert_id>` |
 | `POST /settings/connections/slack/check` | `integrations.slack.test` |
-| `POST /settings/connections/email/check` | `integrations.email.test` |
 | Periodic sweep | `alerts.evaluate_scheduled` |
 | One digest inside the sweep | `alerts.evaluate:<alert_id>`, child of the sweep's row |
 
@@ -187,9 +186,9 @@ returns the running `job_id` with `already_running: true`.
 
 ## Delivery integrations
 
-Two working integrations: **Slack** and **Email**. An Alert delivers to
-whichever active send-capable manifests are checked on its `channels` list;
-each integration receives the same matched-paper set independently. The
+One working integration: **Slack**. An Alert delivers to whichever active
+send-capable manifests are checked on its `channels` list; each integration
+receives the same matched-paper set independently. The
 frontend discovers those choices from `alma.plugins.registry`, and the API
 rejects unknown or receive-only ids before they reach durable Alert state.
 
@@ -207,18 +206,18 @@ resolved to an ID at send time and cached for the lifetime of the
 process, so a wrong name produces a precise `channel_not_found` in the
 Activity row rather than a generic "API failed."
 
-### Email
+It is configured in **Settings → Plugins**, on its own page:
+[Slack](../plugins/slack.md).
 
-`EmailNotifier` (`alma.addons.alerts.mailer`) is a stdlib `smtplib` sender
-that mirrors `SlackNotifier`: an `is_configured` gate (host + from +
-recipients), an async `send_paper_alert`, a `send_test_message`, and a
-`test_connection` handshake. It renders the same paper-dict shape Slack
-does into a combined HTML + plaintext email, capped at **50 papers per
-email**. Transport is STARTTLS on port 587 (the default) or implicit
-TLS on port 465.
+### Email (not in this release)
 
-Both are configured in **Settings → Plugins**, each on its own page:
-[Slack](../plugins/slack.md), [Email](../plugins/email.md).
+Email delivery is not shipped in this line. Its code (the mail sender, its
+Settings page and its tests) is kept on the git branch `feature/email-addon`,
+to return later as an add-on. On upgrade, Alerts schema v2 removes `email` from
+every digest's channel list, and settings schema v4 removes Email's server
+settings and its stored password. A digest left with no channel stays enabled, and
+Health reports it until you tick Slack or switch the digest off. Past `email`
+rows in History are kept.
 
 ## Current limits
 
@@ -248,8 +247,8 @@ alerted_publications      (id, alert_id, paper_id, alerted_at)
                           -- UNIQUE(alert_id, paper_id)
 ```
 
-`channels` is a JSON array of channel names; the implemented values
-are `slack` and `email` (an alert may list either or both).
+`channels` is a JSON array of send-integration ids; the implemented value
+is `slack`. The API refuses any id no send integration serves.
 
 `rule_config` is a JSON blob; for `feed_monitor` rules it must
 include `monitor_id` (or `monitor_name`). `max_age_days` (default
@@ -285,7 +284,6 @@ GET    /api/v1/alerts/templates             # one-click suggestions
 
 # Channel tests
 POST   /api/v1/settings/connections/slack/check   # returns JobEnvelope
-POST   /api/v1/settings/connections/email/check   # logs in to the SMTP server, sends nothing
 ```
 
 For the request/response shapes see the [API reference](../reference/api.md).

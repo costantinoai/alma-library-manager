@@ -1,23 +1,24 @@
 ---
 title: Setting up alerts
-description: Build a digest from your feed monitors, deliver it through Slack or email, and verify it end to end.
+description: Build a digest from your feed monitors, deliver it through Slack, and verify it end to end.
 ---
 
 # Setting up alerts
 
-Alerts deliver new papers from your monitors to Slack or email on a
-schedule (or on demand). The whole flow lives inside ALMa — there's no
+Alerts deliver new papers from your monitors to Slack on a schedule (or
+on demand). The whole flow lives inside ALMa — there's no
 `.env` hand-editing.
 
 ## 1. Set up a delivery channel
 
-Alerts is an add-on: switch it on in **Settings → Add-ons**. Delivery is a plugin. Set up at least one — or both, and
-tick both on a digest:
+Alerts is an add-on: switch it on in **Settings → Add-ons**. Delivery is a plugin:
 
 * **[Slack](../plugins/slack.md)** — digests posted to a channel or a DM.
-* **[Email](../plugins/email.md)** — digests over SMTP.
 
-Each page ends with a connection test. Get that test green before going on: a
+Email delivery is not in this release. Its code is kept on the git branch
+`feature/email-addon`, to return later as an add-on.
+
+The plugin page ends with a connection test. Get that test green before going on: a
 digest whose channels are all unconfigured or switched off evaluates and
 delivers nothing.
 
@@ -44,7 +45,7 @@ Discovery branches. Clicking **Create Automation** creates the rule
 an orphan rule), after which the suggestion disappears — it can't
 become a duplicate factory. Suggestions are delivery-aware: they
 propose exactly the channels you have configured, and the card is
-empty until at least one channel (Slack or email) is set up.
+empty until a channel (Slack) is set up.
 
 ## 3. Create a rule
 
@@ -85,16 +86,16 @@ A **digest** (UI label) / **alert** (data-model label) is the
 delivery config. **Alerts → Digests tab → + Create Digest**:
 
 - **Name** — what shows up in the message header and history.
-- **Channels** — tick **Slack**, **Email**, or both. Each ticked
-  channel gets the same matched-paper set; an unconfigured channel is
-  skipped (recorded as `skipped` in the digest's channel results).
+- **Channels** — tick **Slack**. Each ticked channel gets the same
+  matched-paper set; an unconfigured channel is skipped (recorded as
+  `skipped` in the digest's channel results).
 - **Schedule** — `manual`, `daily`, or `weekly`.
   - For daily: set the time of day (UTC).
   - For weekly: set the day and time of day (UTC).
 - **Rules** — assign one or more of the rules from step 3.
 - **Enabled** — on.
 
-Leaving both channels unticked is allowed but warned about, in the
+Leaving every channel unticked is allowed but warned about, in the
 dialog and on the card: such a digest evaluates and delivers
 nothing.
 
@@ -102,8 +103,7 @@ Save. The digest card shows its schedule, a **next-run** line for
 scheduled digests (when the hourly sweep can next fire it — hidden
 while the digest is disabled), and after the first evaluation a
 **last-outcome chip** (the *worst* channel outcome of the latest
-run, so a failed email is never hidden behind a successful Slack
-send). Clicking the chip opens the History tab pre-filtered to that
+run, so a failed channel is never hidden behind a successful one). Clicking the chip opens the History tab pre-filtered to that
 digest.
 
 ## 5. Fire it
@@ -123,9 +123,9 @@ Two ways:
 Either way, every paper that a channel actually receives is
 recorded in `alerted_publications` **for that digest and that
 channel**, and will not be re-sent there. Dedup is per-channel: if
-Slack delivered but email failed, the papers stay eligible for
-email and go out on the next fire — the Slack success doesn't
-consume them.
+one channel delivered and another failed, the papers stay eligible
+for the failed one and go out there on the next fire — the success
+doesn't consume them.
 
 ## What lands in Slack
 
@@ -209,12 +209,10 @@ When a digest fires (manually or on schedule), ALMa runs:
    paper's "alert_source" strings with ", ".
 4. Compute each channel's NEW set: papers not yet in
    alerted_publications for this (digest, channel).
-5. For each channel on the digest ("slack" and/or "email"):
+5. For each channel on the digest ("slack"):
      - slack: resolve the channel string -> Slack ID, render
        Block-Kit blocks, chunk into messages of <=15 papers each,
        and POST chat.postMessage requiring ok=true on every chunk.
-     - email: render one HTML+text digest (capped at 50 papers) and
-       send it over SMTP via EmailNotifier.
      An unconfigured channel is recorded as "skipped" and does not
      block the others.
 6. AFTER all sends (writes never straddle network I/O): for every
@@ -234,9 +232,8 @@ of starting a duplicate.
 **A channel's connection test fails.**
 
 That is a plugin problem, not an alert one. The Activity row carries
-the precise error; each plugin page lists them —
-[Slack](../plugins/slack.md#troubleshooting),
-[Email](../plugins/email.md#check-it-works).
+the precise error; the plugin page lists them —
+[Slack](../plugins/slack.md#troubleshooting).
 
 **Evaluate completes but `papers_new = 0` and you expected papers.**
 
@@ -284,7 +281,7 @@ a wrong rule and want to backfill), delete the relevant
 DELETE FROM alerted_publications WHERE alert_id = '<digest_id>';
 -- or one channel only (dedup is per-channel):
 DELETE FROM alerted_publications
- WHERE alert_id = '<digest_id>' AND channel = 'email';
+ WHERE alert_id = '<digest_id>' AND channel = 'slack';
 ```
 
 The next fire will treat every eligible paper as new again.

@@ -200,7 +200,7 @@ def vet_url(raw: str, *, base: str = "", resolve: bool = True) -> VettedUrl:
 def web_link(raw: object) -> str:
     """Return ``raw`` if it is an http(s) link fit to put in an output, else ``""``.
 
-    For links ALMa writes into email and Slack, where no framework blocks
+    For links ALMa writes into messages (Slack), where no framework blocks
     `javascript:`. It checks the scheme only and does no DNS: the reader's own
     client opens the link, so the SSRF rules of :func:`vet_url` do not apply.
     Control characters are removed first, as browsers do, so `java\\tscript:`

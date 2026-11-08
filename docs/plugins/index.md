@@ -1,6 +1,6 @@
 ---
 title: Plugins
-description: The four optional adapters ALMa ships — what each one does, and the rules that apply to all of them.
+description: The three optional adapters ALMa ships — what each one does, and the rules that apply to all of them.
 ---
 
 # Plugins
@@ -9,17 +9,18 @@ The Inbox and a paper's PDF work as part of the app, and Alerts is an add-on you
 switch on in **Settings → Add-ons**. A plugin is only the optional adapter that
 connects one of them to an outside service. Nothing here is required to use ALMa.
 
-Four ship with it:
+Three ship with it:
 
 | Plugin | What it adds | Used by |
 |---|---|---|
 | **[Slack](slack.md)** | Posts alert digests to a channel or a DM, and captures papers you send from your phone | [Alerts](../concepts/alerts.md), [Inbox](../concepts/inbox.md) |
-| **[Email](email.md)** | Sends alert digests over SMTP | [Alerts](../concepts/alerts.md) |
 | **[Open-access PDFs](open-access-pdfs.md)** | Finds a paper's PDF from arXiv, PubMed Central, OpenAlex, Unpaywall, Crossref, the publisher's page and Semantic Scholar | [Paper PDFs](../user-guide/reading-pdfs.md) |
 | **[Shadow libraries](shadow-libraries.md)** | Tries the Sci-Hub and Anna's Archive mirrors you add, after every open-access source has failed | [Paper PDFs](../user-guide/reading-pdfs.md) |
 
-They all live in one place: **Settings → Plugins**. Email belongs to Alerts, so
-it appears there only while Alerts is on.
+They all live in one place: **Settings → Plugins**.
+
+Email delivery for Alerts is not in this release. Its code is kept on the git
+branch `feature/email-addon`, to return later as an add-on.
 
 ## What is true of every plugin
 

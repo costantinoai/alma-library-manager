@@ -36,7 +36,7 @@ export function AlertsPage() {
       <PageIntro
         icon={BellRing}
         lede="Get told when papers you care about appear."
-        detail="A rule says what to watch; a digest delivers it to Slack or email on your schedule."
+        detail="A rule says what to watch; a digest delivers it to Slack on your schedule."
         guide={{
           summary: 'Rules detect papers; digests deliver them on a schedule.',
           children: (
@@ -44,8 +44,8 @@ export function AlertsPage() {
               <p>
                 A <strong>rule</strong> describes what to watch — an author, a feed monitor, a
                 collection, keywords, a Discovery lens… A rule on its own does nothing: it must be
-                assigned to a <strong>digest</strong>, which owns the delivery side (Slack / email
-                channels and a manual, daily, or weekly schedule).
+                assigned to a <strong>digest</strong>, which owns the delivery side (the send
+                integrations it uses, Slack today, and a manual, daily, or weekly schedule).
               </p>
               <p className="mt-2">
                 When a digest runs, it combines the papers matched by all of its rules, drops

@@ -160,7 +160,7 @@ severity dot and owner name are visible; metric, explanation, and check time
 live on hover.
 
 Home names capabilities, not providers, so it never labels either pill
-“Slack”, “SMTP”, or another provider. Their provider-independent state is:
+“Slack” or another provider. Their provider-independent state is:
 
 - green — at least one supporting integration is configured, active, and
   working;

@@ -15,7 +15,6 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 SECRET_SLACK_BOT_TOKEN = "slack.bot_token"
-SECRET_SMTP_PASSWORD = "smtp.password"
 SECRET_SEMANTIC_SCHOLAR_API_KEY = "semantic_scholar.api_key"
 SECRET_ZOTERO_API_KEY = "zotero.api_key"
 # OpenAlex was briefly removed from the secret store (2026-04-24) over a
@@ -31,12 +30,11 @@ SECRET_OPENALEX_API_KEY = "openalex.api_key"
 # Anna's Archive member key (shadow-libraries PDF plugin, task 81).
 SECRET_ANNAS_ARCHIVE_KEY = "annas_archive.member_key"
 # Keys the stamps `application.connection_status` leaves in the ledger, so a
-# snapshot of the ledger alone cannot be brute-forced for a weak SMTP password.
+# snapshot of the ledger alone cannot be brute-forced for a weak password.
 SECRET_CONNECTION_STAMP_SALT = "connections.stamp_salt"
 
 _SECRET_KEYS = {
     SECRET_SLACK_BOT_TOKEN,
-    SECRET_SMTP_PASSWORD,
     SECRET_SEMANTIC_SCHOLAR_API_KEY,
     SECRET_ZOTERO_API_KEY,
     SECRET_OPENALEX_API_KEY,
@@ -111,6 +109,23 @@ def _write_store(data: dict[str, str]) -> None:
         os.chmod(path, 0o600)
     except Exception:
         pass
+
+
+def secret_store_readable() -> bool:
+    """True when the secret store is absent or parses as a JSON object.
+
+    ``_read_store`` treats an unreadable store as empty (with a warning), so a
+    caller that must PROVE a secret is gone (a migration deleting one) checks
+    this first: on a corrupt store, ``get_secret`` returning None proves nothing.
+    """
+    path = _resolve_store_path()
+    if not path.exists():
+        return True
+    with _LOCK:
+        try:
+            return isinstance(json.loads(path.read_text(encoding="utf-8")), dict)
+        except (OSError, ValueError):
+            return False
 
 
 def get_secret(secret_key: str) -> str | None:

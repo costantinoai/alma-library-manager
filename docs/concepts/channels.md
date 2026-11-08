@@ -7,8 +7,7 @@ description: How optional plugins connect Alerts, the Inbox and paper PDFs to ou
 
 **The Inbox and a paper's PDF are core ALMa features; Alerts is an add-on.** None
 of them depends on an external service being connected. Integration plugins are
-the adapters that let those features reach outside — to Slack, to an SMTP server,
-to a PDF host.
+the adapters that let those features reach outside — to Slack, to a PDF host.
 
 Each plugin declares which of three capabilities it implements:
 
@@ -18,10 +17,11 @@ Each plugin declares which of three capabilities it implements:
 | `receive` | [Inbox](inbox.md) resolves papers, lands corpus rows, deduplicates, and owns triage | Fetch external messages and acknowledge outcomes |
 | `pdf_source` | [Paper PDFs](../user-guide/reading-pdfs.md) runs the sources in order, verifies the file against the paper, and stores it | Contribute candidate sources and fetch a file from each |
 
-Four ship: [Slack](../plugins/slack.md) (`send` + `receive`),
-[Email](../plugins/email.md) (`send`, part of the Alerts add-on), and two PDF sources,
-[Open-access PDFs](../plugins/open-access-pdfs.md) and
-[Shadow libraries](../plugins/shadow-libraries.md). One Slack activation
+Three ship: [Slack](../plugins/slack.md) (`send` + `receive`) and two PDF
+sources, [Open-access PDFs](../plugins/open-access-pdfs.md) and
+[Shadow libraries](../plugins/shadow-libraries.md). Email (`send`) is not in this
+release: its code is kept on the git branch `feature/email-addon`, to return
+later as an add-on. One Slack activation
 controls both of its directions because they share one integration and one
 credential; status still reports each direction separately.
 

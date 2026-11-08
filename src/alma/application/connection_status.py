@@ -317,7 +317,7 @@ def config_stamp(parts: tuple[str, ...], *, create: bool = False) -> str | None:
     """A keyed digest of what a check tested, or None when no key exists yet.
 
     Keyed because the ledger is exported in JSON snapshots and may hold the
-    digest of a low-entropy SMTP password: a plain hash could be brute-forced
+    digest of a low-entropy password: a plain hash could be brute-forced
     from a snapshot alone. The key sits in the secret store, out of the ledger.
     """
     salt = get_secret(SECRET_CONNECTION_STAMP_SALT)

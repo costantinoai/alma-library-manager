@@ -259,7 +259,7 @@ An add-on is a folder under `src/alma/addons/` listed in `ADDON_MODULES` (`src/a
 <!-- inventory: addon -->
 | Control | Defined in | Default | Read by | Controls | Calibrate | Exposed | Status |
 |---|---|---|---|---|---|---|---|
-| `plugins.alerts.enabled` | `src/alma/addons/alerts/__init__.py` | `False`, or `True` when `alerts` or `alert_rules` has rows | `addons.is_enabled`, `require_addon` | Everything Alerts does: routes, the sweep, the sidebar entry, Home figure and pill, the Health check, and the Email plugin. | no measure | Settings: Add-ons | live |
+| `plugins.alerts.enabled` | `src/alma/addons/alerts/__init__.py` | `False`, or `True` when `alerts` or `alert_rules` has rows | `addons.is_enabled`, `require_addon` | Everything Alerts does: routes, the sweep, the sidebar entry, Home figure and pill, and the Health check. | no measure | Settings: Add-ons | live |
 | `plugins.auto_tagger.enabled` | `src/alma/addons/auto_tagger/__init__.py` | `False`, or `True` when `tag_suggestions` has rows | `addons.is_enabled`, `require_addon` | Tag suggestions: `/tags/suggestions/*`, and the suggestion panel under Library, Tags, Tune tags. Merging tags stays core. | no measure | Settings: Add-ons | live |
 
 ## App settings
@@ -269,7 +269,7 @@ Stored in `settings.json`, through `alma.config`. `PUT /api/v1/settings` writes 
 <!-- inventory: app -->
 | Control | Defined in | Default | Read by | Controls | Calibrate | Exposed | Status |
 |---|---|---|---|---|---|---|---|
-| `settings_schema_version` | `src/alma/config.py` | `3` | `migrate_settings_schema`, `validate_settings_schema` | Migration marker. Not for tuning. | no measure | nowhere | live |
+| `settings_schema_version` | `src/alma/config.py` | `4` | `migrate_settings_schema`, `validate_settings_schema` | Migration marker. Not for tuning. | no measure | nowhere | live |
 | `network_access_enabled` | `src/alma/config.py` | `True` | `core.network_policy.network_access_enabled`, `require_network_access` | Master switch for all outbound traffic. Off fails each call before it leaves. | Health network status. | Settings: External APIs; Health | live |
 | `backend` | `src/alma/config.py` | `openalex` | `get_backend`, `get_fetch_year`, `core.backend` | Where author fetches go. `scholar` is the legacy scraping backend and turns `fetch_full_history` off. | no measure | Settings: Backend | live |
 | `openalex_email` | `src/alma/config.py` | `None` | `get_openalex_email`, `get_contact_email` | Contact address sent to OpenAlex and used for User-Agent, Crossref and Unpaywall. | Crossref drops to 1 request a second with no contact address. | Settings: External APIs, OpenAlex | live |
@@ -283,14 +283,7 @@ Stored in `settings.json`, through `alma.config`. `PUT /api/v1/settings` writes 
 | `id_resolution_scholar_scrape_manual_enabled` | `src/alma/config.py` | `False` | `routes.authors` resolver options | Google Scholar scraping from the Authors page. | Authors needing review on Health. | Settings: Identifier Resolution | live |
 | `slack_channel` | `src/alma/config.py` | `None` | `get_slack_channel`, `plugins.slack` | Channel of Slack alerts. | Alert history. | Settings: Plugins, Slack | live |
 | `slack_inbox_channel` | `src/alma/config.py` | `None` | `SlackInboxChannel`, `plugins.slack` | Channel ALMa reads for Inbox capture. Empty means capture off. | Inbox ledger. | Settings: Plugins, Slack | live |
-| `smtp_host` | `src/alma/addons/alerts/__init__.py` | `None` | `email_plugin.read_config`, `get_email_notifier` | Mail server for alert digests. | Alert history. | Settings: Plugins, Email, while Alerts is on | live |
-| `smtp_port` | `src/alma/addons/alerts/__init__.py` | `587` | `email_plugin.read_config`, `get_email_notifier` | Mail server port. | Alert history. | Settings: Plugins, Email, while Alerts is on | live |
-| `smtp_username` | `src/alma/addons/alerts/__init__.py` | `None` | `email_plugin.read_config`, `get_email_notifier` | Mail login name, and the sender when `smtp_from` is empty. | Alert history. | Settings: Plugins, Email, while Alerts is on | live |
-| `smtp_from` | `src/alma/addons/alerts/__init__.py` | `None` | `email_plugin.read_config`, `get_email_notifier` | Sender address. | Alert history. | Settings: Plugins, Email, while Alerts is on | live |
-| `smtp_to` | `src/alma/addons/alerts/__init__.py` | `None` | `email_plugin.read_config`, `get_email_notifier` | Digest recipients. | Alert history. | Settings: Plugins, Email, while Alerts is on | live |
-| `smtp_use_tls` | `src/alma/addons/alerts/__init__.py` | `True` | `email_plugin.read_config`, `get_email_notifier` | STARTTLS. | Alert history. | Settings: Plugins, Email, while Alerts is on | live |
 | `plugins.slack.enabled` | `src/alma/config.py` | `False` | `PluginManifest.is_enabled` | Activates Slack delivery and capture. Saved credentials alone do nothing. | Plugin status. | Settings: Plugins | live |
-| `plugins.email.enabled` | `src/alma/addons/alerts/__init__.py` | `False` | `PluginManifest.is_enabled` | Activates email delivery. A switch inside Alerts: it does nothing while Alerts is off. | Plugin status. | Settings: Plugins, while Alerts is on | live |
 | `plugins.open_access.enabled` | `src/alma/config.py` | `False` | `PluginManifest.is_enabled` | Activates open-access PDF finding. | PDF attempts in Activity. | Settings: Plugins | live |
 | `plugins.open_access.use_openalex_content` | `src/alma/config.py` | `False` | `plugins.open_access._sources` | Adds OpenAlex cached PDFs as a last resort, at 100 credits a PDF. | Quota readout. | Settings: Plugins, advanced | live |
 | `plugins.shadow_libraries.enabled` | `src/alma/config.py` | `False` | `PluginManifest.is_enabled` | Activates shadow-library PDF finding. | PDF attempts in Activity. | Settings: Plugins | live |
@@ -310,7 +303,6 @@ Names and purposes only. They live in the secret store and can also come from th
 | `SECRET_OPENALEX_API_KEY` | `src/alma/core/secrets.py` | unset | `get_openalex_api_key` | OpenAlex API key. Without it, 100 credits a day, so Settings reads it as required while the backend is OpenAlex. | Settings connection state, on save or Check; quota readout. | Settings: External APIs | live |
 | `SECRET_SEMANTIC_SCHOLAR_API_KEY` | `src/alma/core/secrets.py` | unset | `get_semantic_scholar_api_key` | Semantic Scholar API key. | Settings connection state, on save or Check. | Settings: External APIs | live |
 | `SECRET_SLACK_BOT_TOKEN` | `src/alma/core/secrets.py` | unset | `get_slack_token` | Slack bot token. | Settings connection state, read-only `auth.test`. | Settings: Plugins, Slack | live |
-| `SECRET_SMTP_PASSWORD` | `src/alma/core/secrets.py` | unset | `get_smtp_password` | Mail password. | Settings connection state, SMTP login, no mail sent. | Settings: Plugins, Email, while Alerts is on | live |
 | `SECRET_ANNAS_ARCHIVE_KEY` | `src/alma/core/secrets.py` | unset | `plugins.shadow_libraries._settings` | Anna's Archive member key. | Plugin Test button. | Settings: Plugins, advanced | live |
 | `SECRET_CONNECTION_STAMP_SALT` | `src/alma/core/secrets.py` | created on first check | `application.connection_status.config_stamp` | Keys the digest that ties a check to the value it tested. Not set by hand. Losing it reads every row as Set, not checked. | Settings connection state. | internal | live |
 
@@ -671,7 +663,6 @@ Registered in `setup_scheduler`. Network jobs also pass `scheduled_network_refus
 | `DEFAULT_LIBRARY_RATING` | `src/alma/application/library.py` | `3` | `add_to_library` | Rating of a plain save. | no measure | nowhere | live |
 | `ALERT_HISTORY_RETENTION_DAYS` | `src/alma/addons/alerts/service.py` | `180` | `prune_alert_history` | How long alert history stays. Floor 90. | no measure | nowhere | live |
 | `_FAILURE_WINDOW_DAYS` | `src/alma/addons/alerts/surfaces.py` | `30` | `delivery_check` | How far back a failed digest run still reads as a current problem on Health. | Alert history. | nowhere | live |
-| `_MAX_PAPERS_PER_EMAIL` | `src/alma/addons/alerts/mailer.py` | `50` | email digest sender in `alerts.mailer` | Papers per email. | no measure | nowhere | live |
 | `_MAX_PAPERS_PER_MESSAGE` | `src/alma/slack/client.py` | `15` | Slack digest sender in `slack.client` | Papers per Slack message. | no measure | nowhere | live |
 | `FETCH_LIMIT` | `src/alma/services/inbox_channels/slack.py` | `100` | `fetch` | Messages read per sweep. The rest waits for the next. | Inbox ledger. | nowhere | live |
 

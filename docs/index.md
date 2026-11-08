@@ -92,7 +92,7 @@ recommends papers adjacent to the Library (probabilistic, ranked).
 Every save, rating, removal, and tracked interaction strengthens the
 feedback loop that tunes Discovery over time. **Analytics** inside
 the Library charts how it is spread. **Alerts**, an add-on you switch
-on, turns rules into Slack or email digests.
+on, turns rules into Slack digests.
 
 ## License
 

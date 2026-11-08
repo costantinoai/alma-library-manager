@@ -150,7 +150,6 @@ nav:
   - Plugins:
       - plugins/index.md
       - Slack: plugins/slack.md
-      - Email: plugins/email.md
       - Open-access PDFs: plugins/open-access-pdfs.md
       - Shadow libraries: plugins/shadow-libraries.md
   - Reference:

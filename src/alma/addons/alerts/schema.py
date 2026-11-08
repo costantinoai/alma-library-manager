@@ -16,7 +16,8 @@ TABLES: tuple[str, ...] = (
 
 #: Current shape, so a database that already has these tables is left as it is.
 #: A database old enough to predate per-channel dedup is upgraded by core
-#: migration 28, which stays frozen and is guarded on the table existing.
+#: migration 28, which stays frozen and is guarded on the table existing. Row
+#: changes between add-on versions live in ``migrations.py``.
 DDL: tuple[str, ...] = (
     """CREATE TABLE IF NOT EXISTS alert_rules (
         id TEXT PRIMARY KEY,

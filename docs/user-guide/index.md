@@ -43,7 +43,7 @@ Concept pages explain *what* something is. The pages here explain
 
 -   **[Setting up alerts](setting-up-alerts.md)**
 
-    Build a digest from rules and deliver it to Slack or email.
+    Build a digest from rules and deliver it to Slack.
 
 -   **[Reading PDFs](reading-pdfs.md)**
 
@@ -52,7 +52,7 @@ Concept pages explain *what* something is. The pages here explain
 
 -   **[Plugins](../plugins/index.md)**
 
-    Slack, email and the two PDF sources — each switched on and set
-    up on its own page.
+    Slack and the two PDF sources — each switched on and set up on
+    its own page.
 
 </div>

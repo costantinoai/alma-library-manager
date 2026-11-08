@@ -64,7 +64,7 @@ else assumes you've read it.
 
     ---
 
-    Composable rules delivered as Slack or email digests.
+    Composable rules delivered as Slack digests.
 
 -   :material-chip:{ .lg .middle } **[AI capabilities](ai.md)**
 
