@@ -1156,14 +1156,10 @@ def online_author_search(
 ):
     from alma.application.openalex_manual import search_authors_online
 
-    try:
-        return search_authors_online(db, req.query, limit=req.limit)
-    except Exception as exc:
-        logger.warning("Online author search failed for query=%r: %s", req.query, exc)
-        raise HTTPException(
-            status_code=502,
-            detail="Upstream author search failed.",
-        ) from exc
+    # No local catch-all: the app's handlers answer a failed OpenAlex search
+    # with 502 naming OpenAlex, a network-off refusal with 409, and anything
+    # else as the bug it is (ledger 106 step 6b).
+    return search_authors_online(db, req.query, limit=req.limit)
 
 
 class AuthorTopWorksRequest(BaseModel):
