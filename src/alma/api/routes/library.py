@@ -39,7 +39,6 @@ from alma.core.time import utcnow
 from alma.services import health as health_service
 
 logger = logging.getLogger(__name__)
-MAX_TAGS_PER_PAPER = 5
 
 router = APIRouter(
     dependencies=[Depends(get_current_user)],
@@ -47,31 +46,14 @@ router = APIRouter(
 )
 
 
-def _paper_tag_count(db: sqlite3.Connection, paper_id: str) -> int:
-    if not table_exists(db, "publication_tags"):
-        return 0
-    row = db.execute(
-        "SELECT COUNT(DISTINCT tag_id) AS c FROM publication_tags WHERE paper_id = ?",
-        (paper_id,),
-    ).fetchone()
-    return int((row["c"] if row else 0) or 0)
-
-
 def _require_library_paper(db: sqlite3.Connection, paper_id: str) -> str:
-    """Raise unless the paper is in the saved Library."""
-    root_id = resolve_action_paper_id(db, paper_id)
-    paper = db.execute(
-        "SELECT id, status FROM papers WHERE id = ?",
-        (root_id,),
-    ).fetchone()
-    if not paper:
-        raise HTTPException(status_code=404, detail="Paper not found")
-    if str(paper["status"] or "") != library_app.LIBRARY_STATUS:
-        raise HTTPException(
-            status_code=400,
-            detail="Only saved Library papers can use Library organization actions",
-        )
-    return str(root_id)
+    """HTTP face of ``library_app.require_library_paper``: 404 missing, 400 not in Library."""
+    try:
+        return library_app.require_library_paper(db, paper_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 def _ensure_topic_alias_table(db: sqlite3.Connection) -> None:
@@ -807,14 +789,8 @@ def create_tag(
 ):
     """Create a new tag."""
     try:
-        tid = uuid.uuid4().hex
-        run_write_unit(
-            db,
-            lambda: db.execute(
-                "INSERT INTO tags (id, name, color) VALUES (?, ?, ?)",
-                (tid, req.name, req.color),
-            ),
-            label="tag_create",
+        tid = run_write_unit(
+            db, lambda: library_app.create_tag(db, req.name, req.color), label="tag_create"
         )
         return TagResponse(id=tid, name=req.name, color=req.color)
     except sqlite3.IntegrityError:
@@ -861,27 +837,15 @@ def assign_tag(
     if not tag:
         raise HTTPException(status_code=404, detail="Tag not found")
     root_id = _require_library_paper(db, body.paper_id)
-    existing = db.execute(
-        "SELECT 1 FROM publication_tags WHERE paper_id = ? AND tag_id = ?",
-        (root_id, body.tag_id),
-    ).fetchone()
-    if existing:
-        raise HTTPException(status_code=409, detail="Tag already assigned to this paper")
-    if _paper_tag_count(db, root_id) >= MAX_TAGS_PER_PAPER:
-        raise HTTPException(
-            status_code=409,
-            detail=f"Each paper may have at most {MAX_TAGS_PER_PAPER} tags",
-        )
     try:
-        run_write_unit(
-            db,
-            lambda: db.execute(
-                "INSERT INTO publication_tags (paper_id, tag_id) VALUES (?, ?)",
-                (root_id, body.tag_id),
-            ),
-            label="tag_assign",
+        assigned = run_write_unit(
+            db, lambda: library_app.assign_tag(db, root_id, body.tag_id), label="tag_assign"
         )
+    except library_app.TagLimitError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except sqlite3.IntegrityError:
+        assigned = False
+    if not assigned:
         raise HTTPException(status_code=409, detail="Tag already assigned to this paper")
     return {"paper_id": root_id, "tag_id": body.tag_id}
 

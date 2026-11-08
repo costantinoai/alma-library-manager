@@ -413,9 +413,16 @@ def suggest_tags(
 
 
 def bulk_suggest_tags(conn: sqlite3.Connection, progress_callback=None) -> dict:
-    """Generate tag suggestions for all papers that don't have suggestions yet.
+    """Generate tag suggestions for saved Library papers that have none yet.
 
-    Stores results in the ``tag_suggestions`` table.
+    Stores results in the ``tag_suggestions`` table. Tags organise saved
+    Library papers only (D5), and a dedup twin or a component is not a paper of
+    its own, so the candidates are the standalone Library papers, read with the
+    same predicates core uses (``LIBRARY_STATUS``, ``standalone_paper_sql``).
+
+    A paper whose suggestions fail is counted in ``errors`` and the run goes
+    on. Anything else (the candidate query, a cancellation raised by
+    ``progress_callback``) propagates to the caller, which ends the job.
 
     Args:
         conn: Open SQLite connection to the publications database.
@@ -423,60 +430,59 @@ def bulk_suggest_tags(conn: sqlite3.Connection, progress_callback=None) -> dict:
     Returns:
         Dict with keys: total (int), generated (int), errors (int).
     """
-    total = 0
+    from alma.application.library import LIBRARY_STATUS
+    from alma.core.sql_helpers import standalone_paper_sql
+
     generated = 0
     errors = 0
 
-    try:
-        # Find papers that have no suggestions yet
-        pubs = conn.execute(
-            """
-            SELECT p.id AS paper_id
-            FROM papers p
-            WHERE NOT EXISTS (
-                SELECT 1 FROM tag_suggestions ts
-                WHERE ts.paper_id = p.id
+    pubs = conn.execute(
+        f"""
+        SELECT p.id AS paper_id
+        FROM papers p
+        WHERE p.status = ?
+          AND {standalone_paper_sql("p")}
+          AND NOT EXISTS (
+            SELECT 1 FROM tag_suggestions ts
+            WHERE ts.paper_id = p.id
+          )
+        """,
+        (LIBRARY_STATUS,),
+    ).fetchall()
+
+    total = len(pubs)
+    now = utcnow().isoformat()
+
+    for idx, pub_row in enumerate(pubs, start=1):
+        pid = pub_row["paper_id"]
+
+        try:
+            # Inference (embedding cosine / TF-IDF) runs OUTSIDE the writer
+            # gate — it is the slow, CPU-heavy part. Only the short INSERT
+            # window per paper is gated (BEGIN IMMEDIATE + writer gate).
+            suggestions = suggest_tags(pid, conn, max_tags=5)
+
+            if suggestions:
+                with write_section(conn, label="auto_tagger suggestions"):
+                    for s in suggestions:
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO tag_suggestions
+                                (paper_id, tag, tag_id, confidence, source, created_at)
+                            VALUES (?, ?, ?, ?, ?, ?)
+                            """,
+                            (pid, s["tag"], s["tag_id"], s["confidence"], s["source"], now),
+                        )
+                generated += 1
+
+        except Exception as exc:
+            logger.warning(
+                "Failed to generate tag suggestions for %s: %s",
+                pid, exc,
             )
-            """
-        ).fetchall()
+            errors += 1
 
-        total = len(pubs)
-        now = utcnow().isoformat()
-
-        for idx, pub_row in enumerate(pubs, start=1):
-            pid = pub_row["paper_id"]
-
-            try:
-                # Inference (embedding cosine / TF-IDF) runs OUTSIDE the writer
-                # gate — it is the slow, CPU-heavy part. Only the short INSERT
-                # window per paper is gated (BEGIN IMMEDIATE + writer gate).
-                suggestions = suggest_tags(pid, conn, max_tags=5)
-
-                if suggestions:
-                    with write_section(conn, label="auto_tagger suggestions"):
-                        for s in suggestions:
-                            conn.execute(
-                                """
-                                INSERT OR IGNORE INTO tag_suggestions
-                                    (paper_id, tag, tag_id, confidence, source, created_at)
-                                VALUES (?, ?, ?, ?, ?, ?)
-                                """,
-                                (pid, s["tag"], s["tag_id"], s["confidence"], s["source"], now),
-                            )
-                    generated += 1
-
-            except Exception as exc:
-                logger.warning(
-                    "Failed to generate tag suggestions for %s: %s",
-                    pid, exc,
-                )
-                errors += 1
-
-            if progress_callback and (idx == 1 or idx % 25 == 0 or idx == total):
-                progress_callback(idx, total, generated, errors, pid)
-
-    except Exception as exc:
-        logger.exception("Bulk tag suggestion failed: %s", exc)
-        errors += 1
+        if progress_callback and (idx == 1 or idx % 25 == 0 or idx == total):
+            progress_callback(idx, total, generated, errors, pid)
 
     return {"total": total, "generated": generated, "errors": errors}

@@ -13,8 +13,9 @@ from pydantic import BaseModel, Field
 
 from alma.api.deps import get_current_user, get_db, open_db_connection
 from alma.api.helpers import raise_internal
-from alma.api.routes.library import MAX_TAGS_PER_PAPER, _paper_tag_count
+from alma.application import library as library_app
 from alma.core.db_write import run_write_unit
+from alma.core.operations.activity import record_foreground_action
 from alma.core.time import utcnow
 
 logger = logging.getLogger(__name__)
@@ -228,8 +229,11 @@ def accept_tag_suggestion(
 ) -> dict:
     """Accept a tag suggestion.
 
-    Looks up the suggestion, creates a real tag assignment in
-    publication_tags, and marks the suggestion as accepted.
+    Tags organise saved Library papers only (D5), so the paper must be one,
+    exactly as for the Library's own tag picker. The tag is found or created
+    and assigned through the core tag owner (``application.library``), and the
+    suggestion is marked accepted, in one write unit. One Activity row records
+    the action.
 
     Args:
         paper_id: Paper UUID identifier.
@@ -240,83 +244,50 @@ def accept_tag_suggestion(
     """
     tag_name = body.tag
 
-    # Find the suggestion
     suggestion = db.execute(
-        "SELECT * FROM tag_suggestions WHERE paper_id = ? AND tag = ?",
+        "SELECT tag_id FROM tag_suggestions WHERE paper_id = ? AND tag = ?",
         (paper_id, tag_name),
     ).fetchone()
-
     if suggestion is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"No suggestion found for tag '{tag_name}'",
         )
 
-    # Resolve the tag_id (existing) or decide to create one — all reads, so
-    # they stay outside the write unit.
-    tag_id = suggestion["tag_id"]
+    try:
+        root_id = library_app.require_library_paper(db, paper_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
-    if tag_id:
-        # Verify the tag still exists
-        tag_row = db.execute("SELECT id FROM tags WHERE id = ?", (tag_id,)).fetchone()
-        if tag_row is None:
-            tag_id = None
-
-    create_tag = False
-    if not tag_id:
-        # Try to find existing tag by name
-        tag_row = db.execute("SELECT id FROM tags WHERE name = ?", (tag_name,)).fetchone()
-        if tag_row:
-            tag_id = tag_row["id"]
-        else:
-            # New tag — generate the id now, create it inside the unit.
-            tag_id = uuid.uuid4().hex
-            create_tag = True
-
-    # Verify paper exists
-    pub_row = db.execute(
-        "SELECT id FROM papers WHERE id = ?",
-        (paper_id,),
-    ).fetchone()
-
-    if pub_row is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Publication not found",
-        )
-
-    existing_assignment = db.execute(
-        "SELECT 1 FROM publication_tags WHERE paper_id = ? AND tag_id = ?",
-        (paper_id, tag_id),
-    ).fetchone()
-    if existing_assignment is None and _paper_tag_count(db, paper_id) >= MAX_TAGS_PER_PAPER:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"Each paper may have at most {MAX_TAGS_PER_PAPER} tags",
-        )
-
-    def _persist() -> None:
-        # One atomic unit: create the tag (if new), assign it, and mark the
-        # suggestion accepted — so a retry never leaves an orphan tag row.
-        if create_tag:
-            db.execute(
-                "INSERT INTO tags (id, name) VALUES (?, ?)",
-                (tag_id, tag_name),
-            )
-        db.execute(
-            "INSERT OR IGNORE INTO publication_tags (paper_id, tag_id) VALUES (?, ?)",
-            (paper_id, tag_id),
-        )
+    def _persist() -> str:
+        # One atomic unit: find or create the tag, assign it, mark the
+        # suggestion accepted. A refusal (the five-tag limit) leaves nothing.
+        tag_id = suggestion["tag_id"]
+        if not tag_id or db.execute("SELECT 1 FROM tags WHERE id = ?", (tag_id,)).fetchone() is None:
+            tag_id = library_app.find_or_create_tag(db, tag_name)
+        library_app.assign_tag(db, root_id, tag_id)
         db.execute(
             "UPDATE tag_suggestions SET accepted = 1 WHERE paper_id = ? AND tag = ?",
             (paper_id, tag_name),
         )
+        return tag_id
 
-    run_write_unit(db, _persist, label="tag_accept_suggestion")
+    try:
+        tag_id = run_write_unit(db, _persist, label="tag_accept_suggestion")
+    except library_app.TagLimitError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
+    record_foreground_action(
+        db,
+        operation_key="tags.suggestion.accept",
+        message=f"Accepted the suggested tag '{tag_name}'",
+        result={"paper_id": root_id, "tag": tag_name, "tag_id": tag_id},
+    )
     return {
         "success": True,
-        "paper_id": paper_id,
+        "paper_id": root_id,
         "tag": tag_name,
         "tag_id": tag_id,
     }
@@ -352,6 +323,12 @@ def dismiss_tag_suggestion(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"No suggestion found for tag '{tag}'",
         )
+    record_foreground_action(
+        db,
+        operation_key="tags.suggestion.dismiss",
+        message=f"Dismissed the suggested tag '{tag}'",
+        result={"paper_id": paper_id, "tag": tag},
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -365,7 +342,13 @@ def _run_bulk_tag_suggestions(job_id: str) -> None:
     Opens its own database connection (since this runs in a scheduler
     thread, not a FastAPI request context).
     """
-    from alma.api.scheduler import add_job_log, is_cancellation_requested, set_job_status
+    from alma.api.scheduler import (
+        JobCancelled,
+        add_job_log,
+        is_cancellation_requested,
+        set_job_status,
+    )
+    from alma.core.operations.batch_outcome import batch_outcome
 
     try:
         from alma.config import get_db_path
@@ -420,19 +403,30 @@ def _run_bulk_tag_suggestions(job_id: str) -> None:
         add_job_log(job_id, "Starting AI tag suggestion generation", step="tag_suggestion_start")
         result = bulk_suggest_tags(conn, progress_callback=_progress)
 
+        # A batch outcome: papers whose suggestions failed make the run
+        # partial, and a run where every paper failed ends failed.
         set_job_status(
             job_id,
             status="completed",
             message=(
-                f"Completed: {result['generated']} papers tagged out of "
+                f"{result['generated']} papers got suggestions out of "
                 f"{result['total']} ({result['errors']} errors)"
             ),
             total=result["total"],
             generated=result["generated"],
             errors=result["errors"],
             finished_at=utcnow().isoformat(),
+            result={
+                **result,
+                "batch": batch_outcome(
+                    attempted=result["total"], failed=result["errors"], noun="papers"
+                ),
+            },
         )
 
+    except JobCancelled:
+        # `schedule_immediate` ends the row as cancelled.
+        raise
     except Exception as exc:
         logger.exception("Bulk tag suggestion job %s failed: %s", job_id, exc)
         set_job_status(

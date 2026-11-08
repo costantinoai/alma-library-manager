@@ -1855,12 +1855,84 @@ def add_papers_to_collection(
 
 
 # ============================================================================
-# Tags
+# Tags — the one owner of tag rows and tag assignments
 # ============================================================================
+#
+# The Library's tag routes and the auto tagger add-on write through these, so
+# the five-tag limit and the Library-only rule (D5) are spelled once. Each
+# writer runs inside the caller's write unit and commits nothing.
 
-def create_tag(db: sqlite3.Connection, name: str, color: str = "#6B7280") -> str:
-    """Create a tag. Returns the tag ID."""
-    tag_id = str(uuid.uuid4())
+#: A paper holds at most this many tags.
+MAX_TAGS_PER_PAPER = 5
+DEFAULT_TAG_COLOR = "#6B7280"
+
+
+class TagLimitError(ValueError):
+    """The paper already holds ``MAX_TAGS_PER_PAPER`` tags."""
+
+
+def require_library_paper(db: sqlite3.Connection, paper_id: str) -> str:
+    """The standalone root of ``paper_id``, which must be a saved Library paper.
+
+    Tags, collections and the other organisation primitives apply only to saved
+    Library papers (D5). Raises ``LookupError`` when there is no such paper (or
+    it is a subordinate row with no actionable root) and ``ValueError`` when it
+    is not in the Library.
+    """
+    root_id = _action_root(db, paper_id)
+    row = (
+        db.execute("SELECT status FROM papers WHERE id = ?", (root_id,)).fetchone()
+        if root_id
+        else None
+    )
+    if row is None:
+        raise LookupError("Paper not found")
+    if str(row[0] or "") != LIBRARY_STATUS:
+        raise ValueError("Only saved Library papers can use Library organization actions")
+    return str(root_id)
+
+
+def paper_tag_count(db: sqlite3.Connection, paper_id: str) -> int:
+    """How many distinct tags ``paper_id`` holds."""
+    row = db.execute(
+        "SELECT COUNT(DISTINCT tag_id) FROM publication_tags WHERE paper_id = ?",
+        (paper_id,),
+    ).fetchone()
+    return int((row[0] if row else 0) or 0)
+
+
+def create_tag(db: sqlite3.Connection, name: str, color: str | None = DEFAULT_TAG_COLOR) -> str:
+    """Create a tag row and return its id. Raises ``sqlite3.IntegrityError`` on a taken name."""
+    tag_id = uuid.uuid4().hex
     db.execute("INSERT INTO tags (id, name, color) VALUES (?, ?, ?)", (tag_id, name, color))
     return tag_id
+
+
+def find_or_create_tag(db: sqlite3.Connection, name: str, color: str | None = DEFAULT_TAG_COLOR) -> str:
+    """The id of the tag named exactly ``name``, created when there is none."""
+    row = db.execute("SELECT id FROM tags WHERE name = ?", (name,)).fetchone()
+    return str(row[0]) if row else create_tag(db, name, color)
+
+
+def assign_tag(db: sqlite3.Connection, paper_id: str, tag_id: str) -> bool:
+    """Assign a tag to a paper: THE writer of ``publication_tags`` assignments.
+
+    Returns False when the paper already holds the tag. Raises ``TagLimitError``
+    when it already holds ``MAX_TAGS_PER_PAPER`` others, before writing. It does
+    not check Library membership: a caller acting for the user resolves the
+    paper with :func:`require_library_paper` first.
+    """
+    held = db.execute(
+        "SELECT 1 FROM publication_tags WHERE paper_id = ? AND tag_id = ?",
+        (paper_id, tag_id),
+    ).fetchone()
+    if held:
+        return False
+    if paper_tag_count(db, paper_id) >= MAX_TAGS_PER_PAPER:
+        raise TagLimitError(f"Each paper may have at most {MAX_TAGS_PER_PAPER} tags")
+    db.execute(
+        "INSERT INTO publication_tags (paper_id, tag_id) VALUES (?, ?)",
+        (paper_id, tag_id),
+    )
+    return True
 
