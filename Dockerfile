@@ -40,6 +40,9 @@
 # -----------------------------------------------------------------------------
 # Stage 1: Frontend — Build the React SPA
 # -----------------------------------------------------------------------------
+# The image variant (see above). Declared before the first FROM so the last stage can be chosen by it.
+ARG VARIANT=normal
+
 FROM node:20-slim AS frontend
 
 WORKDIR /frontend
@@ -237,3 +240,20 @@ CMD ["python", "-m", "uvicorn", "alma.api.app:app", \
      "--workers", "1", \
      "--proxy-headers", \
      "--forwarded-allow-ips", "*"]
+
+# -----------------------------------------------------------------------------
+# Per-variant tail. The last stage is what a plain `docker build` ships, so the
+# variant picks it. `-lite` (small hosts such as a Raspberry Pi) caps glibc's
+# malloc arenas: by default every thread may get its own arena, and freed memory
+# stays in them. Measured in a Pi-shaped container (2 CPUs, 2 GiB, 69k papers;
+# lens refresh, search, Feed and Health): the app held 921 MiB after 5 minutes
+# idle by default and 560 MiB with the cap, peaking at 936 vs 606 MiB, with the
+# same timings (Pi run 3 follow-up, 2026-11-08). The normal image is not capped
+# until a run shows the cap does not slow its multi-threaded AI work.
+# -----------------------------------------------------------------------------
+FROM runtime AS runtime-normal
+
+FROM runtime AS runtime-lite
+ENV MALLOC_ARENA_MAX=2
+
+FROM runtime-${VARIANT}

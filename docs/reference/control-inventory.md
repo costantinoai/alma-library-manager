@@ -402,6 +402,7 @@ Read by Docker Compose or the image build, not by Python.
 | `VARIANT` | `Dockerfile` | `normal` | Build stage | Same, seen by the Dockerfile. | no measure | build arg | live |
 | `TORCH_VARIANT` | `Dockerfile` | `cpu` | Build stage | Same, seen by the Dockerfile. | no measure | build arg | live |
 | `NUMBA_DISABLE_JITCACHE` | `docker-compose.yml` | `1` | numba | Avoids JIT cache trouble on the container filesystem. | no measure | compose | live |
+| `MALLOC_ARENA_MAX` | `Dockerfile` | `2` in the `-lite` image, unset in the normal one | glibc | Caps malloc arenas so memory freed after a job goes back to use: in a Pi-shaped container the app held 560 MiB after idle instead of 921 MiB. | Container memory after idle (cgroup anon). | Dockerfile | live |
 | `NUMBA_CACHE_DIR` | `Dockerfile` | `/app/data/.numba-cache` | numba | Cache folder on the data volume. | no measure | Dockerfile | live |
 | `PYTHONDONTWRITEBYTECODE` | `docker-compose.yml` | `1` | Python | No bytecode files on a read-only image. | no measure | compose; Dockerfile | live |
 | `PYTHONUNBUFFERED` | `docker-compose.yml` | `1` | Python | Unbuffered logs. | no measure | compose; Dockerfile | live |
