@@ -2343,9 +2343,9 @@ def list_author_suggestions(
     cached = cached_taste_value(
         db,
         "author_suggestions",
-        lambda: _compute_author_suggestions(db, limit=limit),
+        lambda conn, rail_limit: _compute_author_suggestions(conn, limit=rail_limit),
         key=(int(limit),),
-        inputs_stamp=lambda: _suggestion_inputs_stamp(db),
+        inputs_stamp=_suggestion_inputs_stamp,
     )
     return copy.deepcopy(cached)
 

@@ -113,9 +113,9 @@ def compute_ppr_variants(
     cached = cached_taste_value(
         db,
         "ppr_variants",
-        lambda: _compute_ppr_variants(db, seed_scopes=seed_scopes, alpha=alpha, top_k=top_k),
+        lambda conn, scopes, walk_alpha, k: _compute_ppr_variants(conn, seed_scopes=scopes, alpha=walk_alpha, top_k=k),
         key=(tuple(seed_scopes), float(alpha), int(top_k)),
-        inputs_stamp=lambda: _ppr_inputs_stamp(db),
+        inputs_stamp=_ppr_inputs_stamp,
     )
     return {scope: dict(scores) for scope, scores in cached.items()}
 

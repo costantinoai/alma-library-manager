@@ -159,15 +159,9 @@ async def lifespan(app: FastAPI):
         logger.error("Failed to start scheduler: %s", e, exc_info=True)
         record_scheduler_start_failure(e)
 
-    # Serve persisted snapshots immediately. A corpus-wide assessment must
-    # not hold application startup (and every HTTP request) behind its work.
-    # Reuse the same background coordinator as mutation/periodic refreshes.
-    try:
-        from alma.services.health_snapshots import request_refresh
-
-        request_refresh(delay_seconds=0)
-    except Exception as e:
-        logger.warning(f"Failed to queue the Health snapshot refresh: {e}")
+    # Persisted Health snapshots are served at once; the ONE start-up rebuild
+    # behind them (the periodic floor when it is due, else the fingerprint-gated
+    # refresh) is chosen and queued by `setup_scheduler`, never here as well.
 
     # One-time fill of the title index for papers that predate it (a
     # background operation in Activity; the triggers keep it current after).

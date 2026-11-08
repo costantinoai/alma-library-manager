@@ -81,15 +81,12 @@ new suggestion.
 ## Refreshing
 
 New works from the authors you follow arrive through their Feed monitors
-(refresh the Feed, or switch on Feed auto-refresh in Settings). Two manual
-refresh paths:
+(refresh the Feed, or switch on Feed auto-refresh in Settings). For one
+author, **deep refresh** re-pulls the full bibliography: use it after schema
+changes or if you suspect drift. Followed authors that need it are refreshed
+in bulk by the Health author tasks.
 
-* **Per-author deep refresh** — re-pulls the full bibliography.
-  Use this after schema changes or if you suspect drift.
-* **Deep refresh all** — bulk equivalent of the above. Heavy; runs
-  for several minutes on a large follow list.
-
-All three are Activity-backed and report per-author progress.
+Both are Activity-backed and report per-author progress.
 
 ## Metadata and affiliation hydration
 

@@ -334,10 +334,6 @@ Most heavy author-side operations run in the background and surface
 in the Activity panel:
 
 * **Refresh author** — pull latest works.
-* **Refresh authors with scope** — bulk refresh for all followed,
-  all tracked, or a custom selection.
-* **Deep refresh all** — fully re-pull every author's works (used
-  after schema changes).
 * **Dedup preprint↔journal twins** — runs the twin engine across
   the corpus.
 

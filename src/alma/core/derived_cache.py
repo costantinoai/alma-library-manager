@@ -15,11 +15,16 @@ each rebuilt them per request, sometimes two at the same time (task 100).
 
 A caller may split off a **soft fingerprint**: inputs whose change can be
 served late (the taste caches use it for background corpus growth). When only
-the soft part moved and the caller passes ``on_stale``, the current value is
-returned at once and ``on_stale()`` asks for a rebuild in the background
-(stale-while-revalidate). That rebuild runs inside :meth:`DerivedCache.strict`,
-where a soft change rebuilds like any other. Without ``on_stale`` (no one to
-rebuild in the background) a soft change rebuilds in place.
+the soft part moved and the caller passes a :class:`Revalidation`, the current
+value is returned at once (stale-while-revalidate): the cache records the key
+with its revalidation and wakes the background job, which calls
+:meth:`DerivedCache.rebuild_pending` on its own connection. That rebuilds
+exactly the values reads were served stale, inside :meth:`DerivedCache.strict`,
+where a soft change rebuilds like any other. The cache's record is the one list
+of what needs a rebuild: the job keeps no list of its own that could miss a
+value (release audit 7d, N1: PPR walks and suggestion rails at other limits
+were served stale for up to 6 h). Without a revalidation (no one to rebuild in
+the background) a soft change rebuilds in place.
 
 Builds are **single-flight**: while one thread builds a key, every other caller
 of that key waits for that build and then takes its result, instead of
@@ -46,6 +51,23 @@ T = TypeVar("T")
 _STRICT: contextvars.ContextVar[bool] = contextvars.ContextVar("derived_cache_strict", default=False)
 
 
+@dataclass(frozen=True)
+class Revalidation:
+    """How a value served stale is rebuilt later, by the background job.
+
+    ``database`` is the database the stale read used (:func:`database_key`);
+    only a job reading that database rebuilds it. ``rebuild(conn)`` re-reads
+    the value on the JOB's connection: it takes the connection as its argument
+    and holds none of its own, so the request connection the stale read used
+    (closed by then, or owned by another thread) is never touched again.
+    ``request()`` wakes the background job.
+    """
+
+    database: str
+    rebuild: Callable[[Any], object]
+    request: Callable[[], None]
+
+
 @dataclass
 class _Entry(Generic[T]):
     fingerprint: Hashable
@@ -59,6 +81,8 @@ class DerivedCache:
 
     def __init__(self) -> None:
         self._entries: dict[Hashable, _Entry[Any]] = {}
+        #: Keys a read was served stale, with how to rebuild each (see `get`).
+        self._pending: dict[Hashable, Revalidation] = {}
         self._locks: dict[Hashable, threading.Lock] = {}
         self._guard = threading.Lock()
         self.builds = 0  # how many builds ran; read by tests and diagnostics
@@ -86,17 +110,18 @@ class DerivedCache:
         build: Callable[[], T],
         ttl_s: float,
         soft_fingerprint: Callable[[], Hashable] | None = None,
-        on_stale: Callable[[], None] | None = None,
+        revalidate: Revalidation | None = None,
     ) -> T:
         """Return the value for ``key``, building it at most once at a time.
 
         ``fingerprint`` (and ``soft_fingerprint``) run on every call and must be
         cheap. ``build`` runs only on a miss, under the key's lock; a caller
         that waited on that lock re-checks and takes the value the other thread
-        just built. When only ``soft_fingerprint`` moved, ``on_stale`` is given
-        and this is not a :meth:`strict` read, the current value is returned
-        without waiting and ``on_stale()`` is called to have it rebuilt in the
-        background.
+        just built. When only ``soft_fingerprint`` moved, ``revalidate`` is
+        given and this is not a :meth:`strict` read, the current value is
+        returned without waiting: the key is recorded with ``revalidate`` (what
+        :meth:`rebuild_pending` rebuilds) and ``revalidate.request()`` wakes the
+        background job. A value is served stale only with its rebuild recorded.
         """
         current = fingerprint()
         soft = soft_fingerprint() if soft_fingerprint is not None else None
@@ -104,8 +129,10 @@ class DerivedCache:
         if entry is not None:
             if entry.soft == soft:
                 return entry.value
-            if on_stale is not None and not _STRICT.get():
-                on_stale()
+            if revalidate is not None and not _STRICT.get():
+                with self._guard:
+                    self._pending[key] = revalidate
+                revalidate.request()
                 return entry.value
         with self._lock_for(key):
             entry = self._fresh(key, current, ttl_s)
@@ -113,8 +140,57 @@ class DerivedCache:
                 return entry.value
             value = build()
             self.builds += 1
-            self._entries[key] = _Entry(fingerprint=current, soft=soft, built_at=time.monotonic(), value=value)
+            with self._guard:
+                self._entries[key] = _Entry(fingerprint=current, soft=soft, built_at=time.monotonic(), value=value)
+                # Rebuilt here: a background rebuild asked for earlier is done.
+                self._pending.pop(key, None)
             return value
+
+    def rebuild_pending(self, conn, *, passes: int = 2) -> int:
+        """Rebuild, on ``conn``, every value of its database a read was served stale.
+
+        The background job a stale read woke calls this with its OWN
+        connection. Each recorded value is re-read inside :meth:`strict`, so a
+        stale one is rebuilt; one rebuilt in the meantime costs only its
+        fingerprints. Returns how many builds ran.
+
+        A read served stale while this runs is recorded like any other. The
+        scheduler drops the wake-up such a read sends to a job that is still
+        running (``max_instances=1``), so a second pass takes what arrived
+        during the first (release audit 7d, n9). What arrives after that stays
+        recorded for the job's next run. A rebuild that raises stays recorded
+        too (retried on the next run, never served as current); the others
+        still run, then the first failure is raised so the job ends ``failed``.
+        """
+        database = database_key(conn)
+        before = self.builds
+        failed: dict[Hashable, BaseException] = {}
+        for _ in range(max(1, int(passes))):
+            # Take ownership of this database's records: a read served stale
+            # from now on records its key again, for the next pass or run.
+            with self._guard:
+                todo = [
+                    (key, self._pending.pop(key))
+                    for key in list(self._pending)
+                    if self._pending[key].database == database and key not in failed
+                ]
+            if not todo:
+                break
+            with self.strict():
+                for key, revalidation in todo:
+                    try:
+                        revalidation.rebuild(conn)
+                    except Exception as exc:  # noqa: BLE001 - re-raised after the others ran
+                        failed[key] = exc
+                        with self._guard:
+                            self._pending.setdefault(key, revalidation)
+        if failed:
+            first = next(iter(failed.values()))
+            raise RuntimeError(
+                f"{len(failed)} cached value(s) could not be rebuilt: "
+                + ", ".join(str(key[0] if isinstance(key, tuple) and key else key) for key in failed)
+            ) from first
+        return self.builds - before
 
     @staticmethod
     @contextlib.contextmanager
@@ -134,11 +210,13 @@ class DerivedCache:
         """Forget one value: the next ``get`` rebuilds it (an explicit recheck)."""
         with self._guard:
             self._entries.pop(key, None)
+            self._pending.pop(key, None)
 
     def clear(self) -> None:
         """Forget every value (tests, or after a restore swapped the database)."""
         with self._guard:
             self._entries.clear()
+            self._pending.clear()
 
 
 def database_key(conn) -> str:

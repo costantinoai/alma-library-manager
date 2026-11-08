@@ -42,6 +42,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from alma.application import materialized_views as mv
+from alma.application.discovery.frontier import DEFAULT_BUILD_LIMIT as FRONTIER_WINDOW
 from alma.core.operations.batch_outcome import batch_outcome
 from alma.core.time import utcnow
 from alma.services import health as health_service
@@ -687,8 +688,9 @@ def _count_reference_graph(conn: sqlite3.Connection, params=None) -> int:
 
 def _count_discovery_frontier(conn: sqlite3.Connection, params=None) -> int:
     """Works the Library cites that are neither in the corpus nor live frontier
-    leads: what the coupling phase would add first. Informational for a
-    one-pass task; the rebuild runs whenever invoked."""
+    leads: the whole backlog not yet cached. One run looks up one rotating
+    window of ``FRONTIER_WINDOW`` of them, so this count can need several runs;
+    the task's description says so on the Health card."""
     from alma.application.discovery.frontier import coupling_candidates
 
     return len(coupling_candidates(conn))
@@ -1444,9 +1446,11 @@ REGISTRY: dict[str, MaintenanceTask] = {
             description=(
                 "Build the leads Discovery can reach beyond the corpus: works your "
                 "Library cites that ALMa holds no row for, query and taste leads, and "
-                "their Semantic Scholar vectors. The periodic citation-graph job runs "
-                "the same build; run it here on a fresh install or after a large "
-                "import instead of waiting for the schedule."
+                "their Semantic Scholar vectors. Pending counts the cited works not "
+                f"yet cached; one run looks up one window of up to {FRONTIER_WINDOW:,} "
+                "of them, so a large count takes several runs. The periodic "
+                "citation-graph job runs the same build; run it here on a fresh "
+                "install or after a large import instead of waiting for the schedule."
             ),
             health_dimensions=(),
             candidate_path="",
@@ -2885,24 +2889,34 @@ def _worst_severity_rank(payload: dict[str, Any], dim_keys: tuple[str, ...]) -> 
 
 def _blocking_prerequisites(
     conn: sqlite3.Connection, task: MaintenanceTask, payload: dict[str, Any]
-) -> list[MaintenanceTask]:
-    """Required prerequisites of ``task`` that still have pending work — the
-    reason it isn't ready to run yet. Empty ⇒ prerequisites satisfied.
+) -> list[str]:
+    """Why ``task`` isn't ready to run yet: one reason per required prerequisite
+    that still has pending work (``"<key> (N pending)"``) or whose pending work
+    could not be measured. Empty ⇒ prerequisites satisfied.
 
     Same "out of order" condition the operations list applies for its ``blocked``
     readiness + warning banner (required dependency with pending > 0; there it
     reads precomputed dependency rows). Manual runs are warned by that banner but
     never blocked; the idle healer calls THIS as a hard ordering gate so auto runs
     wait for one another — both share one definition of out-of-order.
+
+    An unmeasurable prerequisite holds THIS task only (its count boundary logged
+    the cause): the healer's other, independent tasks are still considered in the
+    same tick, as for a task whose own count fails (release audit 7d, n4).
     """
-    blocking: list[MaintenanceTask] = []
+    blocking: list[str] = []
     for dependency in profile_prerequisites(conn, task):
         # Manual-gate deps can never self-resolve — advisory, not blocking
         # (they would deadlock the auto ordering gate forever).
         if dependency.optional or dependency.manual_gate:
             continue
-        if task_pending_count(conn, dependency, payload) > 0:
-            blocking.append(dependency)
+        try:
+            pending = task_pending_count(conn, dependency, payload)
+        except MaintenanceAssessmentError:
+            blocking.append(f"{dependency.key} (its pending work could not be measured)")
+            continue
+        if pending > 0:
+            blocking.append(f"{dependency.key} ({pending} pending)")
     return blocking
 
 
@@ -2951,8 +2965,11 @@ def maintenance_repair_periodic() -> None:
         # A task that calls an external source is network work the clock is
         # starting, so it needs the scheduler's admission (profile + network
         # switch). The provider budget is the plan's quota check further down.
-        # Asked once per tick; local tasks are unaffected by the answer.
-        network_refusal = scheduled_network_refusal(conn, budget_source=None)
+        # Asked at most once per tick, and only for a network task that is
+        # opted in: a refusal asked for is then a hold to report, never a
+        # question nobody needed (the 7d n5 runtime guard relies on it).
+        network_refusal: tuple[str, str] | None = None
+        network_asked = False
         network_held = False
 
         # Build the candidate set: enabled tasks with pending work, remaining
@@ -2971,9 +2988,12 @@ def maintenance_repair_periodic() -> None:
             if blocker:
                 note_periodic_skip(f"{task.label}: blocked: {blocker['message']}")
                 continue
-            if task.sources and network_refusal is not None:
-                network_held = True
-                continue
+            if task.sources:
+                if not network_asked:
+                    network_refusal, network_asked = scheduled_network_refusal(conn, budget_source=None), True
+                if network_refusal is not None:
+                    network_held = True
+                    continue
             # A manual stop means "not now" — honour the cooldown before
             # spending a tick on work the user just walked away from.
             paused_until = get_task_user_pause(conn, task)
@@ -3027,10 +3047,7 @@ def maintenance_repair_periodic() -> None:
             # becomes eligible once it does — so auto ops wait for one another.
             blocking = _blocking_prerequisites(conn, task, payload)
             if blocking:
-                note_periodic_skip(
-                    f"{task.label}: waiting on prerequisite(s) "
-                    + ", ".join(f"{b.key} ({task_pending_count(conn, b, payload)} pending)" for b in blocking)
-                )
+                note_periodic_skip(f"{task.label}: waiting on prerequisite(s) " + ", ".join(blocking))
                 continue
             rank = _worst_severity_rank(payload, task.health_dimensions)
             candidates.append((rank, remaining, task))

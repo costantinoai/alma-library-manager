@@ -286,7 +286,7 @@ Some jobs run on a schedule, not just on demand:
 | Idle maintenance healer | every hour (light: 6 h) | `ALMA_IDLE_MAINTENANCE_INTERVAL_HOURS` |
 | Scoring calibration | every 12 h (light: 7 days) | Settings `schedule.scoring_calibration_interval_hours` |
 | Citation graph maintenance | every 24 h (light: 3 days) | Settings `schedule.graph_maintenance_interval_hours` |
-| Taste caches warm-up (author and feedback signals, author suggestions) | 90 s after start, then every 10 min (light: 15 min), and at once when a read found them older than the corpus | none |
+| Taste caches warm-up (author and feedback signals, author suggestions, PPR walks, any value a read was served stale) | 90 s after start, then every 10 min (light: 15 min), and at once when a read found one older than the corpus | none |
 
 Once the calibration is settled, the scoring calibration check also asks for
 what reads the ranker through it: the outcome evaluation, and one rescore of the
@@ -304,11 +304,42 @@ after its last run that finished its check (`completed` or `noop` in
 `scheduler.periodic.<job>`; Feed counts its own full refreshes, manual ones
 included), not one interval after the start
 (`scheduler.anchored_next_run`, used by `register_interval_job` for every
-interval job). A job that is overdue, or never ran, catches up once
-`CATCH_UP_DELAY_S` (60 s) after the start plus 30 s per job registered before
-it (`CATCH_UP_STAGGER_S`), so overdue jobs start one after another. A `failed`
-or `cancelled` last run does not count, so that job catches up too. A caller
-that passes its own first run keeps it (the taste-cache warm-up's 90 s).
+interval job). Three kinds of run do not count, so the job is owed its run again:
+
+- a `failed` or `cancelled` run (a run the restart killed ends `cancelled`);
+- a run held by a gate: a `noop` whose result lists `skipped` reasons. In the
+  running process it simply runs again at its normal tick, never sooner; at the
+  next start it catches up instead of waiting a full interval from the held run;
+- a run that started an operation which then ended `failed` or `cancelled` (its
+  child row). The calibration tick ends `completed` as soon as it has queued the
+  refit; a refit that fails afterwards no longer keeps the light profile's
+  7-day clock.
+
+A job that is overdue, or never ran, catches up once, in the **catch-up lane**
+(`scheduler._CatchUpLane`): the first catch-up starts `CATCH_UP_DELAY_S` (60 s)
+after its registration, and each next one starts only when the previous
+catch-up's run has ended, in registration order. The first start of a release,
+which finds every job without history, therefore runs its catch-ups one at a
+time, not ten within five minutes on a small machine. Operations a catch-up
+queued (a sweep, a rebuild) run on their own and do not hold the lane. A waiting
+job keeps its normal tick as a backstop, so a lane stuck behind a run that never
+ends costs one interval, and a short-cadence job whose tick comes first simply
+runs then. After its catch-up every job keeps its normal interval. A caller that
+passes its own first run keeps it (the taste-cache warm-up's 90 s).
+
+A start queues ONE Health rebuild, at once (`setup_scheduler`). When the Health
+floor is due (overdue, or it never ran), that rebuild is the floor's own run:
+forced, in its own periodic row, so it anchors the floor's clock for the next
+start. Otherwise it is the fingerprint-gated refresh, and the floor keeps its
+clock. The floor therefore never queues in the lane and never follows the
+start-up rebuild with a second forced one.
+
+The taste-cache warm-up rebuilds what the cache itself recorded: every value a
+read was served stale while the corpus grew (author signals, feedback signals,
+the PPR walks of every lens refresh, the suggestion rails at any limit, and any
+value added later through `cached_taste_value`), plus the values the first lens
+refresh and the Authors page need. A value read stale while a warm-up runs is
+taken by a second pass of the same run, or by the next run; nothing is dropped.
 
 Every run of a scheduled job is an Activity row while it runs:
 `periodic_<job>_<id>`, operation `scheduler.periodic.<job>`, trigger

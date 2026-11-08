@@ -237,9 +237,9 @@ def apply_follow_state(
     transaction self-deadlocks: the job envelope's ``find_active_job`` →
     ``reap_orphan_jobs`` writes through the scheduler's OWN connection,
     which then blocks on the very write lock this transaction still holds
-    (caught live 2026-06-05 via /health/threads; same rule as the
-    author-merge tail — sweeps are scheduled post-commit, see
-    ``author_merge.merge_author_profiles``).
+    (caught live 2026-06-05 in a thread dump, which ``py-spy dump`` takes
+    now; same rule as the author-merge tail — sweeps are scheduled
+    post-commit, see ``author_merge.merge_author_profiles``).
     """
     ensure_followed_author_contract(db)
     # ``followed_authors`` is the primary key in this module; the other

@@ -1749,12 +1749,9 @@ def score_feed_items(db: sqlite3.Connection, *, ctx=None) -> int:
     # Pure read of the followed set for source_relevance. Legacy-row
     # canonicalization is a mutation/maintenance concern, not a scoring-path
     # one (43.1) — never write here.
-    followed_ids: set[str] = set()
-    try:
-        fa_rows = db.execute("SELECT author_id FROM followed_authors").fetchall()
-        followed_ids = {r["author_id"] for r in fa_rows}
-    except Exception:
-        pass
+    # An error here propagates: read as "nobody followed", it scored every
+    # Feed paper without its source relevance (release audit 7d, n5 guard).
+    followed_ids: set[str] = {r["author_id"] for r in db.execute("SELECT author_id FROM followed_authors").fetchall()}
 
     # ── Candidate embeddings ──
     # Scoring needs the candidate's OWN vector, not just the library centroids:

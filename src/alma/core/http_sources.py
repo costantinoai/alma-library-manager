@@ -255,32 +255,42 @@ def _read_capped(response: Any, max_bytes: int) -> Any:
 
 @contextmanager
 def _pinned(session: Any, pin: VettedUrl | None) -> Iterator[None]:
-    """For this one request, make a curl session connect only to ``pin.addresses``.
+    """For this one request, bound a curl session by the budget and pin it to ``pin``.
 
-    ``CURLOPT_RESOLVE`` is set on the (thread-local) session's own options and
-    restored afterwards. Every request of a guarded curl session is pinned:
-    its persistent handle caches DNS and reuses connections by host name, so
-    one unpinned call could leave a rebound address behind. A ``requests``
-    session is pinned by its :class:`GuardedAdapter` instead.
+    Two options on the (thread-local) session's own options, restored
+    afterwards; a ``requests`` session needs neither (its socket is watched by
+    the deadline, and its :class:`GuardedAdapter` pins it):
+
+    - **the budget**, on every curl request, pinned or proxied: curl_cffi's
+      stream mode sets only a low-speed limit, which a peer sending a byte a
+      second never trips, and the deadline's watchdog cannot see curl's
+      sockets. A request through the trusted egress proxy (no pin) had no
+      deadline at all (release audit 7d, n11);
+    - **the pin** (``CURLOPT_RESOLVE``), when ``pin`` is given: connect only to
+      the vetted addresses. Every request of a guarded curl session that does
+      not go through the proxy is pinned: its persistent handle caches DNS and
+      reuses connections by host name, so one unpinned call could leave a
+      rebound address behind.
     """
-    if pin is None or not hasattr(session, "curl_options"):
+    if not hasattr(session, "curl_options"):
         yield
         return
     from curl_cffi import CurlOpt
 
-    addresses = ",".join(f"[{address}]" if ":" in address else address for address in pin.addresses)
     saved = session.curl_options
-    options = {**(saved or {}), CurlOpt.RESOLVE: [f"{pin.host}:{pin.port}:{addresses}"]}
+    options = {**(saved or {})}
     remaining = remaining_timeout()
     if remaining is not None:
-        # curl_cffi stream mode otherwise sets only a LOW_SPEED timeout. curl
-        # must outlast the budget, or the fetch fails while the budget still has
-        # time left and reads as a transport failure. It counts in whole
-        # milliseconds and rounds its elapsed time up, so one to the budget's
-        # own round-up: seen firing 0.3 ms early with only the round-up.
+        # curl must outlast the budget, or the fetch fails while the budget
+        # still has time left and reads as a transport failure. It counts in
+        # whole milliseconds and rounds its elapsed time up, so one to the
+        # budget's own round-up: seen firing 0.3 ms early with only the round-up.
         budget_ms = math.ceil(remaining * 1000) + 1
         options[CurlOpt.TIMEOUT_MS] = budget_ms
         options[CurlOpt.CONNECTTIMEOUT_MS] = budget_ms
+    if pin is not None:
+        addresses = ",".join(f"[{address}]" if ":" in address else address for address in pin.addresses)
+        options[CurlOpt.RESOLVE] = [f"{pin.host}:{pin.port}:{addresses}"]
     session.curl_options = options
     try:
         yield

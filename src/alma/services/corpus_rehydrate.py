@@ -3508,7 +3508,8 @@ def enqueue_pending_hydration(
         # author-backfill works-upsert section). The envelope persists job
         # status through the scheduler's OWN connection, which would block
         # on the very write lock the calling thread holds — a same-thread
-        # self-deadlock (caught live 2026-06-05 via /health/threads).
+        # self-deadlock (caught live 2026-06-05 in a thread dump, which
+        # `py-spy dump` takes now).
         # run_after_gate_release runs it immediately when no gate is held.
         from alma.core.db_write import run_after_gate_release
 

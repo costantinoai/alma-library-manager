@@ -188,6 +188,8 @@ class Reading:
     source: Literal["saved", "environment"] | None = None
     #: Why no check exists. Set means the dependency stays `unverified`, honestly.
     no_check_reason: str | None = None
+    #: Why a check of what is set would prove nothing. Set, the check is refused with it.
+    check_refused: str | None = None
     #: Replaces "Set, not checked" for a value there is nothing to check about.
     set_label: str | None = None
     fields: tuple[FieldReading, ...] = ()
@@ -370,6 +372,7 @@ def _record(
             connection.check is not None
             and reading.is_set
             and not reading.off
+            and not reading.check_refused
             and network_access_enabled()
         ),
         "checked_at": checked_at,
@@ -494,6 +497,10 @@ def assess_connection(
 
     if reading.no_check_reason is not None:
         return out("unverified", reading.no_check_reason)
+    if reading.check_refused is not None:
+        # Same words as the refused POST /check, so the card says why there is
+        # no check button instead of "changed since the last check".
+        return out("unverified", reading.check_refused)
     if last is not None:
         return out("unverified", "Changed since the last check.")
     return out("unverified", reading.never_checked_detail)
@@ -873,6 +880,11 @@ def _plugin_reading(manifest: Any, db: sqlite3.Connection) -> Reading:
         if empty
         else str(status.get("missing") or "Finish its setup below.")
     )
+    # A check tests the directions that have a target. A sender with no
+    # outbound target and nothing else to test would be checked against
+    # nowhere, so the check is refused. Receive-only or fetch-only stays
+    # checkable: the check tests that direction.
+    sends_nowhere = manifest.can("send") and bool(status.get("configured")) and not can
     secrets_in_use = manifest.secret_values() if manifest.secret_values else ()
     return Reading(
         is_set=is_set,
@@ -886,6 +898,12 @@ def _plugin_reading(manifest: Any, db: sqlite3.Connection) -> Reading:
             None
             if manifest.has_connection_test()
             else "It has no test. A failure shows on the paper you asked for."
+        ),
+        check_refused=(
+            f"{manifest.display_name} has no outbound target, so a check would "
+            f"test sending to nowhere. {missing}"
+            if sends_nowhere
+            else None
         ),
         fields=fields,
     )
@@ -1038,6 +1056,8 @@ def start_check(db: sqlite3.Connection, connection_id: str, *, actor: str = "api
     reading = connection.read(db)
     if reading.off:
         raise CheckRefusedError(409, f"{connection.label} is switched off.")
+    if reading.check_refused:
+        raise CheckRefusedError(400, reading.check_refused)
     if not reading.is_set:
         raise CheckRefusedError(400, f"{connection.label} is not set, so there is nothing to check.")
     if not network_access_enabled():

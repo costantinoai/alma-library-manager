@@ -8,6 +8,7 @@ from collections.abc import Callable
 
 from alma.ai.embedding_sources import source_for_provider_name
 from alma.core.db_write import write_section
+from alma.core.network_policy import UnattendedNetworkRefusedError
 from alma.core.operations.batch_outcome import batch_outcome
 from alma.core.sql_helpers import standalone_paper_sql
 from alma.core.time import utcnow
@@ -90,8 +91,24 @@ def run_embedding_computation(
                 step="preflight",
                 data=provider_runtime,
             )
-        except Exception:
-            pass
+        except UnattendedNetworkRefusedError as held:
+            # The model is not cached and this run may not download it (the
+            # loader logged the refusal as a step). Held like a background
+            # yield: retryable, nothing failed (release audit 7d, n10).
+            set_job_status(
+                job_id,
+                status="completed",
+                message=f"Embedding computation held: {held}",
+                finished_at=utcnow().isoformat(),
+                result={"success": True, "yielded": True, "abort_reason": held.code, "processed": 0},
+            )
+            return
+        except Exception as exc:
+            # Diagnostics only: the preflight below loads the provider again
+            # and fails the job loudly if it really cannot.
+            add_job_log(
+                job_id, f"Embedding device not resolved: {type(exc).__name__}: {exc}", level="WARNING", step="preflight"
+            )
 
         try:
             probe = provider.embed(["embedding preflight"])

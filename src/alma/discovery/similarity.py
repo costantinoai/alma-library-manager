@@ -683,7 +683,10 @@ class SpecterEmbedder:
         with backoff. Only a model that is not fully cached is downloaded, and a
         download is outbound traffic, so it passes the network policy first: with
         network access off the load ends in a logged
-        ``NetworkAccessDisabledError``, never a silent fallback.
+        ``NetworkAccessDisabledError``, never a silent fallback. In an operation
+        nobody asked for at that moment (the clock and the chains it starts) the
+        download also needs the scheduler's admission, and the operation logs the
+        download or the refusal (``scheduler.admit_operation_download``).
         """
         if self._model is None or self._tokenizer is None:
             try:
@@ -699,6 +702,7 @@ class SpecterEmbedder:
             if not _NUMPY_AVAILABLE:
                 raise RuntimeError("Local SPECTER2 requires numpy")
 
+            from alma.api.scheduler import admit_operation_download
             from alma.core.network_policy import NetworkAccessDisabledError, require_network_access
 
             try:
@@ -717,6 +721,9 @@ class SpecterEmbedder:
                         cache_miss,
                     )
                     raise
+                # Raises UnattendedNetworkRefusedError (logged in the operation)
+                # when the operation was not asked for and may not go online.
+                admit_operation_download(f"Local SPECTER2 model {self._model_name} (adapter {self._adapter_name})")
                 logger.info(
                     "Local SPECTER2 (%s, adapter %s) is not in the local model cache (%s); "
                     "downloading it from the Hugging Face hub",

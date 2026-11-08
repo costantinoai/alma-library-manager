@@ -736,15 +736,17 @@ def cached_author_signal_context(db: sqlite3.Connection) -> AuthorSignalContext:
     """
     from alma.core.sql_helpers import cached_taste_value
 
-    def _build() -> AuthorSignalContext:
-        ctx = build_author_signal_context(db)
-        ctx.load_centroids(list(ctx.names_by_oid.keys()))
-        ctx.ensure_neighborhood()
-        ctx._db = None  # the stored copy must not keep a request's connection
-        return ctx
-
-    shared = cached_taste_value(db, "author_signal_context", _build)
+    shared = cached_taste_value(db, "author_signal_context", _build_shared_author_signal_context)
     return replace(shared, _db=db)
+
+
+def _build_shared_author_signal_context(conn: sqlite3.Connection) -> AuthorSignalContext:
+    """The complete context stored in the cache (see ``cached_author_signal_context``)."""
+    ctx = build_author_signal_context(conn)
+    ctx.load_centroids(list(ctx.names_by_oid.keys()))
+    ctx.ensure_neighborhood()
+    ctx._db = None  # the stored copy must not keep the connection it was built on
+    return ctx
 
 
 # ---------------------------------------------------------------------------
@@ -828,23 +830,28 @@ def build_discovery_author_affinity(
     return cached_taste_value(
         db,
         "discovery_author_affinity",
-        lambda: _affinity_from_context(cached_author_signal_context(db)),
+        lambda conn: _affinity_from_context(cached_author_signal_context(conn)),
     )
 
 
 def warm_taste_caches(db: sqlite3.Connection, *, author_suggestion_limit: int | None = None) -> dict:
-    """Rebuild the cached taste-derived values that are stale, in the background.
+    """Rebuild the cached taste-derived values in the background, on ``db``.
 
-    A lens refresh, a search and Feed scoring read the discovery author
-    affinity, which reads the author-signal context, which reads the projected
-    paper signals. Built cold inside a lens refresh this took 78.6 s on a
-    Raspberry Pi (Pi run 3, 2026-11-08); here it is built after a change,
-    between refreshes. With ``author_suggestion_limit`` the Authors page's
-    suggestion rails (same cache entry point) are warmed too. Only reads: no
-    write, no lock.
+    Two jobs in one run, both reads only (no write, no lock):
 
-    Returns the periodic envelope's outcome: ``noop`` when every value is
-    current, ``completed`` with how many values were rebuilt and the seconds.
+    1. **Every value a read was served stale**, whoever read it: the cache
+       records each one with how to rebuild it (``DERIVED.rebuild_pending``),
+       so a PPR walk, a suggestion rail at any limit or a value added later is
+       rebuilt with no list here to keep in step (release audit 7d, N1).
+    2. **The values the first lens refresh and the Authors page need**, built
+       ahead of their first read: the discovery author affinity (and through it
+       the author-signal context), the projected paper signals and, with
+       ``author_suggestion_limit``, the Authors page's suggestion rails. A start
+       begins cold and the TTL expires them; built cold inside a lens refresh
+       they took 78.6 s on a Raspberry Pi (Pi run 3, 2026-11-08).
+
+    Returns the periodic envelope's outcome: ``noop`` when nothing needed a
+    rebuild, ``completed`` with how many values were rebuilt and the seconds.
     """
     import time
 
@@ -852,8 +859,8 @@ def warm_taste_caches(db: sqlite3.Connection, *, author_suggestion_limit: int | 
 
     before = DERIVED.builds
     started = time.perf_counter()
-    # Strict: this IS the background rebuild a stale read asked for, so a
-    # value older than the corpus is rebuilt here, never served back.
+    # Strict: this IS the background rebuild, so a value older than the corpus
+    # is rebuilt here, never served back.
     with DERIVED.strict():
         build_discovery_author_affinity(db)
         cached_projected_paper_signals(db)
@@ -861,6 +868,7 @@ def warm_taste_caches(db: sqlite3.Connection, *, author_suggestion_limit: int | 
             from alma.application.authors import list_author_suggestions
 
             list_author_suggestions(db, limit=author_suggestion_limit)
+    DERIVED.rebuild_pending(db)
     rebuilt = DERIVED.builds - before
     seconds = round(time.perf_counter() - started, 1)
     if rebuilt <= 0:

@@ -1499,7 +1499,6 @@ export function listPapers(params?: {
   hasTags?: boolean
   authorId?: string
   search?: string
-  semantic?: boolean
   year?: number
   minYear?: number
   maxYear?: number
@@ -1518,7 +1517,6 @@ export function listPapers(params?: {
   if (params?.hasTags != null) qs.set('has_tags', String(params.hasTags))
   if (params?.authorId) qs.set('author_id', params.authorId)
   if (params?.search) qs.set('search', params.search)
-  if (params?.semantic) qs.set('semantic', 'true')
   if (params?.year != null) qs.set('year', String(params.year))
   if (params?.minYear != null) qs.set('min_year', String(params.minYear))
   if (params?.maxYear != null) qs.set('max_year', String(params.maxYear))
@@ -3968,7 +3966,7 @@ export function onlineImportSave(body: {
   query?: string
   /** Full candidate dict — fallback when OpenAlex alone cannot resolve the paper
    *  (e.g. a Semantic Scholar-only result). Pass the item as returned by
-   *  `onlineImportSearch`. */
+   *  `onlineImportSearchStream`. */
   candidate?: OnlineSearchItem
   /** Optional local collection name. When set and the paper lands in Library
    *  (add/like/love), the collection is created/found and the paper added to

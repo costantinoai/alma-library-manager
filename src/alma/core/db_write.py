@@ -133,8 +133,9 @@ def run_after_gate_release(
     1. **The process writer gate is held by this thread** — we are inside a
        :func:`run_write_unit` / :func:`write_section`. Defer ``fn`` to the
        drain that runs right after the unit commits. (Caught live 2026-06-05
-       via /health/threads: ``_upsert_single_paper`` scheduling a hydration
-       sweep from inside a gated works-upsert section.)
+       in a thread dump, which ``py-spy dump`` takes now:
+       ``_upsert_single_paper`` scheduling a hydration sweep from inside a
+       gated works-upsert section.)
     2. **An open transaction on the caller's own connection**, with no gate
        held. A writer that bypasses the gate — a legacy standalone helper, the
        importer's ``_create_library_paper`` path, a route writing straight on

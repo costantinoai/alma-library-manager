@@ -351,7 +351,7 @@ def cached_projected_paper_signals(db: sqlite3.Connection) -> ProjectedPaperSign
     """
     from alma.core.sql_helpers import cached_taste_value
 
-    return cached_taste_value(db, "projected_paper_signals", lambda: load_projected_paper_signals(db))
+    return cached_taste_value(db, "projected_paper_signals", load_projected_paper_signals)
 
 
 def _add_rating_signals(

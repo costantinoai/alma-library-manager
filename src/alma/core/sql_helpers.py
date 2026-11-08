@@ -9,6 +9,8 @@ shipping everywhere.
 
 from __future__ import annotations
 
+import functools
+import inspect
 import json
 import sqlite3
 from collections.abc import Callable, Iterable
@@ -254,32 +256,79 @@ def cached_taste_value(conn: sqlite3.Connection, name: str, build, *, key: tuple
     """The one way to cache a value derived from the user's taste and the corpus.
 
     Process-wide (``core.derived_cache.DERIVED``), one build at a time. ``key``
-    separates variants of one value (a limit, a walk's parameters). The
-    author-signal context, the discovery author affinity, the projected paper
-    signals, the personalised PageRank walks and the author suggestion rails
-    all go through here, so they invalidate on the same events:
+    separates variants of one value (a limit, a walk's parameters) and is what
+    the value is built from: ``build(conn, *key)``. The author-signal context,
+    the discovery author affinity, the projected paper signals, the
+    personalised PageRank walks and the author suggestion rails all go through
+    here, so they invalidate on the same events:
 
     - a **taste change** (:func:`taste_state_fingerprint`: ratings, Library,
       feedback, follows) rebuilds at once: your own action shows in the next
       refresh;
-    - **corpus growth** (:func:`corpus_growth_fingerprint`) and ``inputs_stamp()``
-      (what the value reads beyond taste and growth) are served late: the read
-      returns the current value without waiting and asks the background job
-      (``author_signal.warm_taste_caches``) to rebuild now. A single vector
-      landing used to make the next lens refresh rebuild cold (2.2 s on a
-      laptop, tens of seconds on a Pi; laptop run new109b, 2026-11-08);
+    - **corpus growth** (:func:`corpus_growth_fingerprint`) and
+      ``inputs_stamp(conn)`` (what the value reads beyond taste and growth) are
+      served late: the read returns the current value without waiting, and the
+      cache records the value for the background job
+      (``author_signal.warm_taste_caches``), which rebuilds every value a read
+      was served stale, whoever read it. A single vector landing used to make
+      the next lens refresh rebuild cold (2.2 s on a laptop, tens of seconds on
+      a Pi; laptop run new109b, 2026-11-08);
     - ``TASTE_CACHE_TTL_S`` bounds everything else.
-    """
-    from alma.core.derived_cache import DERIVED, database_key
 
+    ``build`` and ``inputs_stamp`` take the connection they run on and close
+    over nothing (checked here, so misuse fails on the first read): the job
+    re-reads a value on ITS OWN connection with the same two functions, and a
+    function holding the stale read's request connection would reuse a
+    connection that is closed by then or owned by another thread.
+    """
+    from alma.core.derived_cache import DERIVED, Revalidation, database_key
+
+    _require_connection_free(build, name, "build")
+    if inputs_stamp is not None:
+        _require_connection_free(inputs_stamp, name, "inputs_stamp")
+    database = database_key(conn)
+    requester = _taste_warm_requester
     return DERIVED.get(
-        (name, *key, database_key(conn)),
+        (name, *key, database),
         fingerprint=lambda: taste_state_fingerprint(conn),
-        soft_fingerprint=lambda: (corpus_growth_fingerprint(conn), inputs_stamp() if inputs_stamp else None),
-        on_stale=_taste_warm_requester,
-        build=build,
+        soft_fingerprint=lambda: (corpus_growth_fingerprint(conn), inputs_stamp(conn) if inputs_stamp else None),
+        revalidate=None
+        if requester is None
+        else Revalidation(
+            database=database,
+            rebuild=functools.partial(_reread_taste_value, name, build, key, inputs_stamp),
+            request=requester,
+        ),
+        build=lambda: build(conn, *key),
         ttl_s=TASTE_CACHE_TTL_S,
     )
+
+
+def _reread_taste_value(name: str, build, key: tuple, inputs_stamp, conn: sqlite3.Connection):
+    """Read one taste value again on ``conn`` (the warm job's): its rebuild when it is stale."""
+    return cached_taste_value(conn, name, build, key=key, inputs_stamp=inputs_stamp)
+
+
+def _require_connection_free(func, name: str, role: str) -> None:
+    """Refuse a taste-value function that carries state of its own (see `cached_taste_value`).
+
+    A plain function (``def`` or ``lambda``) that closes over nothing and has no
+    connection as a default value: everything it needs comes in its arguments.
+    A closure, a ``functools.partial`` or a bound method could hold the request
+    connection the background rebuild must not reuse.
+    """
+    defaults = (
+        (*(func.__defaults__ or ()), *((func.__kwdefaults__ or {}).values())) if inspect.isfunction(func) else ()
+    )
+    if (
+        not inspect.isfunction(func)
+        or func.__closure__
+        or any(isinstance(value, sqlite3.Connection) for value in defaults)
+    ):
+        raise TypeError(
+            f"cached taste value {name!r}: {role} must be a plain function of the connection "
+            f"(and the key) that closes over nothing; got {func!r}"
+        )
 
 
 def unjudged_candidate_sql(alias: str = "p") -> str:

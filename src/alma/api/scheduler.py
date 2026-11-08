@@ -1120,9 +1120,14 @@ def _periodic_envelope(job_id: str, name: str, func: Callable[..., object]) -> C
     @functools.wraps(func)
     def run(*args, **kwargs) -> None:
         op_id = f"periodic_{job_id}_{uuid.uuid4().hex[:8]}"
-        # This thread is the run's worker for as long as its row can be active.
-        with owns_job_thread(op_id):
-            _run_once(op_id, args, kwargs)
+        try:
+            # This thread is the run's worker for as long as its row can be active.
+            with owns_job_thread(op_id):
+                _run_once(op_id, args, kwargs)
+        finally:
+            # This job caught up, whatever the outcome: the next overdue job in
+            # the catch-up lane may start (`_CatchUpLane`).
+            _CATCH_UP_LANE.settle(job_id)
 
     def _run_once(op_id: str, args: tuple, kwargs: dict) -> None:
         run_state: dict[str, object] = {"op_id": op_id, "children": {}, "skipped": []}
@@ -1237,8 +1242,11 @@ def register_interval_job(
     (:func:`anchored_next_run`; ``anchor_keys`` names the Activity rows that
     count, by default the job's own periodic runs), never one interval after
     this registration: a process that restarts more often than the interval
-    would otherwise postpone the job forever. An explicit ``next_run_time``
-    from the caller wins.
+    would otherwise postpone the job forever. A job that is overdue, or never
+    ran, catches up once through the catch-up lane (:class:`_CatchUpLane`):
+    the overdue jobs of one start run one after another, not together. An
+    explicit ``next_run_time`` from the caller wins, outside the lane (the
+    taste-cache warm-up's 90 s, the Health floor run as the start-up rebuild).
     """
     try:
         sched.remove_job(job_id)
@@ -1252,13 +1260,18 @@ def register_interval_job(
     if enabled and (minutes > 0 or hours > 0):
         trigger = IntervalTrigger(minutes=minutes) if minutes > 0 else IntervalTrigger(hours=hours)
         interval = timedelta(minutes=minutes) if minutes > 0 else timedelta(hours=hours)
+        due = next_run_time or anchored_next_run(job_id, interval, anchor_keys=anchor_keys)
+        if due is None:
+            due = _CATCH_UP_LANE.enqueue(sched, job_id, interval)
+        else:
+            _CATCH_UP_LANE.settle(job_id)  # due on its own clock: no catch-up owed
         _add_periodic_job(
             sched,
             func,
             job_id=job_id,
             name=name,
             trigger=trigger,
-            next_run_time=next_run_time or anchored_next_run(job_id, interval, anchor_keys=anchor_keys),
+            next_run_time=due,
         )
         with _job_lock:
             _job_meta[job_id] = {
@@ -1270,46 +1283,121 @@ def register_interval_job(
         logger.info("Registered %s job (interval=%s)", job_id, cadence)
         return True
 
+    _CATCH_UP_LANE.settle(job_id)  # off: nothing to catch up
     logger.info("%s disabled (auto-refresh opt-in OFF)", job_id)
     return False
 
 
 #: An overdue periodic job (or one that never ran) catches up this long after it
 #: is registered, so the start itself (bootstrap, the first page loads) is not
-#: competing with every overdue job in the same second.
+#: competing with the catch-ups. Only the first catch-up waits for it: the next
+#: one starts when the one before it has finished (`_CatchUpLane`).
 CATCH_UP_DELAY_S = 60
-#: Each anchored job takes the next slot of this width after the delay, so the
-#: jobs one restart finds overdue start one after another, not all at once.
-CATCH_UP_STAGGER_S = 30
-#: Slot of each anchored job, in the order this process first registered it.
-_catch_up_slots: dict[str, int] = {}
 #: Feed's full refreshes, manual or periodic: either one satisfies its cadence.
 FEED_REFRESH_OPERATION_KEYS = ("feed.refresh_inbox", "feed.refresh_periodic")
 
 
-def catch_up_delay(job_id: str) -> timedelta:
-    """How long after registration an overdue ``job_id`` catches up (its stagger slot)."""
-    with _job_lock:
-        slot = _catch_up_slots.setdefault(job_id, len(_catch_up_slots))
-    return timedelta(seconds=CATCH_UP_DELAY_S + CATCH_UP_STAGGER_S * slot)
+class _CatchUpLane:
+    """Overdue periodic jobs catch up ONE AFTER ANOTHER, in registration order.
+
+    A start finds every interval job that is overdue or never ran due at once
+    (the first start of a release has no periodic rows at all), and on a 4-core,
+    2 GiB Pi a 30 s stagger only staggered their starts: about ten jobs ran
+    together on top of the start-up Health rebuild, the title-index build and the
+    cold taste-cache build (release audit 7d, N2). In the lane, the first
+    catch-up is due :data:`CATCH_UP_DELAY_S` after its registration, and each
+    next one is released when the run before it has ended (its periodic
+    envelope calls :meth:`settle`, whatever the outcome).
+
+    A waiting job keeps its normal tick (one interval after its registration)
+    as a backstop: if the lane stalls behind a run that never ends, it still
+    runs, and a short-cadence job whose tick comes first simply runs then and
+    leaves the lane. Runs go through APScheduler as always, so a job never
+    runs twice at once. After its catch-up a job keeps its normal interval.
+    The lane belongs to one scheduler: a new scheduler starts an empty lane.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._sched: object | None = None
+        self._head: str | None = None  # released, not yet ended
+        self._waiting: list[str] = []
+
+    def enqueue(self, sched, job_id: str, interval: timedelta) -> datetime:
+        """When the overdue ``job_id`` is due: soon if the lane is free, else at its backstop."""
+        now = utcnow().replace(tzinfo=timezone.utc)
+        with self._lock:
+            if sched is not self._sched:
+                self._sched, self._head, self._waiting = sched, None, []
+            if job_id in self._waiting:
+                self._waiting.remove(job_id)
+            if self._head in (None, job_id):
+                self._head = job_id
+                return now + timedelta(seconds=CATCH_UP_DELAY_S)
+            self._waiting.append(job_id)
+        return now + interval
+
+    def settle(self, job_id: str) -> None:
+        """``job_id`` caught up (a run ended) or owes none (removed, re-registered on its clock).
+
+        When it held the lane, the next waiting job is released to run now.
+        """
+        with self._lock:
+            if job_id in self._waiting:
+                self._waiting.remove(job_id)
+                return
+            if self._head != job_id:
+                return
+            self._head = self._waiting.pop(0) if self._waiting else None
+            released, sched = self._head, self._sched
+        if released is None:
+            return
+        try:
+            sched.modify_job(released, next_run_time=utcnow().replace(tzinfo=timezone.utc))  # type: ignore[union-attr]
+            logger.info("Catch-up of %s released after %s", released, job_id)
+        except Exception as exc:
+            # Removed meanwhile (switched off): nothing to run, go on to the next.
+            logger.info("Catch-up of %s dropped (%s)", released, type(exc).__name__)
+            self.settle(released)
+
+    def pending(self) -> list[str]:
+        """The lane in order: the released job first, then the waiting ones (diagnostics, tests)."""
+        with self._lock:
+            return ([self._head] if self._head else []) + list(self._waiting)
+
+
+_CATCH_UP_LANE = _CatchUpLane()
 
 
 def anchored_next_run(
     job_id: str, interval: timedelta, *, anchor_keys: tuple[str, ...] | None = None
-) -> datetime:
+) -> datetime | None:
     """When a periodic job is next due: one interval after its last finished run.
+
+    ``None`` when the job is overdue or never ran: it owes a catch-up, which
+    :func:`register_interval_job` runs through the catch-up lane.
 
     APScheduler starts an interval at registration, so a process that restarts
     more often than the interval would postpone the job forever (a light-mode
     Pi restarted by every image update never reached its 7-day calibration
     tick). The clock is anchored to Activity instead: the newest row of
     ``anchor_keys`` (default: the job's own periodic runs,
-    ``scheduler.periodic.<job_id>``) that ended ``completed`` or ``noop``, the
-    statuses of a run that finished its check (a run held by a gate is a
-    ``noop`` with its reason, as at any tick). A ``failed`` run, or a
-    ``cancelled`` one (a run the restart killed ends so), does not count. A job that is overdue or
-    never ran catches up once, :func:`catch_up_delay` after now. Its runner
-    still applies its own gates.
+    ``scheduler.periodic.<job_id>``) that finished its check. That is a row
+    that ended ``completed`` or ``noop``, except
+
+    - a run held by a gate: a ``noop`` whose result lists ``skipped`` reasons
+      (:func:`note_periodic_skip`). It did not do its check, so a held
+      catch-up is owed again at the next start instead of pushing the job a
+      full interval (release audit 7d, N2). Within a process the held job runs
+      again at its normal tick, never sooner: nothing re-reads the anchor
+      until the next registration;
+    - a run that started an operation which then ended ``failed`` or
+      ``cancelled`` (its child row, ``parent_job_id``): the calibration tick
+      ends ``completed`` once it has QUEUED its refit, and a refit that failed
+      afterwards left the week-long light clock anchored (audit 7d, n3).
+
+    A ``failed`` or ``cancelled`` run (a run the restart killed ends so) does
+    not count either. The runner still applies its own gates when it runs.
     """
     now = utcnow()
     keys = anchor_keys or (f"{PERIODIC_OPERATION_PREFIX}{job_id}",)
@@ -1321,10 +1409,21 @@ def anchored_next_run(
         try:
             marks = ",".join("?" * len(keys))
             row = conn.execute(
-                f"""SELECT finished_at FROM operation_status
-                   WHERE operation_key IN ({marks})
-                     AND status IN ('completed', 'noop') AND finished_at IS NOT NULL
-                   ORDER BY julianday(finished_at) DESC LIMIT 1""",
+                f"""SELECT o.finished_at FROM operation_status o
+                   WHERE o.operation_key IN ({marks})
+                     AND o.status IN ('completed', 'noop') AND o.finished_at IS NOT NULL
+                     AND NOT (
+                       o.status = 'noop'
+                       AND CASE WHEN json_valid(o.result_json)
+                                THEN json_extract(o.result_json, '$.skipped') END IS NOT NULL
+                     )
+                     AND NOT EXISTS (
+                       SELECT 1 FROM operation_status c
+                       WHERE c.status IN ('failed', 'cancelled')
+                         AND CASE WHEN json_valid(c.metadata_json)
+                                  THEN json_extract(c.metadata_json, '$.parent_job_id') END = o.job_id
+                     )
+                   ORDER BY julianday(o.finished_at) DESC LIMIT 1""",
                 keys,
             ).fetchone()
             if row:
@@ -1333,9 +1432,9 @@ def anchored_next_run(
             conn.close()
     except Exception as exc:
         logger.warning("%s: run history unavailable (%s); scheduling a catch-up", job_id, type(exc).__name__)
-    catch_up = now + catch_up_delay(job_id)
-    due = last_run + interval if last_run else catch_up
-    return max(catch_up, due).replace(tzinfo=timezone.utc)
+    if last_run is None or last_run + interval <= now:
+        return None
+    return (last_run + interval).replace(tzinfo=timezone.utc)
 
 
 # ---------------------------------------------------------------------------
@@ -1582,6 +1681,62 @@ def scheduled_network_refusal(
     if budget_source:
         return _budget_refusal(conn, budget_source)
     return None
+
+
+def _is_unattended_trigger(trigger_source: str | None) -> bool:
+    """Work nobody asked for at that moment: the clock (``scheduler``,
+    ``system``) and the chains it starts (``auto``, ``auto:...``)."""
+    trigger = str(trigger_source or "")
+    return trigger in ("scheduler", "system", "auto") or trigger.startswith("auto:")
+
+
+def _current_thread_job_id() -> str | None:
+    """The Activity operation this thread is running, if any (the newest one it registered)."""
+    ident = threading.get_ident()
+    with _job_lock:
+        owned = [job_id for job_id, owner in _job_threads.items() if owner == ident]
+    return owned[-1] if owned else None
+
+
+def admit_operation_download(source: str) -> None:
+    """Admit a download the operation on this thread is about to start, and log it there.
+
+    A loader asks this right before it downloads what is not cached (the local
+    SPECTER2 model from the Hugging Face hub), after the global network switch
+    (``require_network_access``). A download is outbound network work, so in an
+    operation nobody asked for at that moment (:func:`_is_unattended_trigger`:
+    the clock and the chains it starts, such as the hydration drain's local
+    fill) it needs :func:`scheduled_network_refusal`, like every run the clock
+    starts (release audit 7d, n10). The operation logs the download, or the
+    refusal, as an Activity step. A request thread (no operation) and a user's
+    operation are the user's own action: nothing more is asked.
+
+    Raises ``UnattendedNetworkRefusedError`` with the reason when refused.
+    """
+    job_id = _current_thread_job_id()
+    if job_id is None:
+        return
+    trigger = get_job_trigger_source(job_id)
+    if _is_unattended_trigger(trigger):
+        from alma.api.deps import open_db_connection
+        from alma.core.network_policy import UnattendedNetworkRefusedError
+
+        conn = open_db_connection()
+        try:
+            refusal = scheduled_network_refusal(conn, budget_source=None)
+        finally:
+            conn.close()
+        if refusal is not None:
+            code, reason = refusal
+            message = f"{source} not downloaded: {reason}"
+            add_job_log(
+                job_id, message, level="WARNING", step="download_refused",
+                data={"source": source, "reason": code, "trigger_source": trigger},
+            )
+            raise UnattendedNetworkRefusedError(message, code=code)
+    add_job_log(
+        job_id, f"Downloading {source}", step="download", data={"source": source, "trigger_source": trigger}
+    )
 
 
 def log_scheduled_refusal(label: str, refusal: tuple[str, str]) -> None:
@@ -1989,10 +2144,27 @@ def setup_scheduler() -> None:
         )
 
     # -- Durable Health snapshots -----------------------------------------
-    # Health routes are pure stored reads. Startup warms the three dependent
-    # snapshots before serving; keep a periodic floor in case a process died
-    # between a mutation and its debounced rebuild.
-    register_cadence_job(sched, "health_snapshot_periodic")
+    # Health routes are pure stored reads; ONE rebuild at start warms the three
+    # dependent snapshots, queued here at once. When the periodic floor is due
+    # (overdue, or it never ran), that rebuild is the floor's own run: forced,
+    # in its periodic row, so it anchors the floor's clock for the next start.
+    # Otherwise it is the fingerprint-gated refresh and the floor keeps its
+    # clock. Never both: the floor used to catch up 60 s after a separate
+    # start-up rebuild and force every view again (release audit 7d, N2). The
+    # floor stays for a process that died between a mutation and its debounced
+    # rebuild.
+    from alma.services.background_cadence import interval_for
+    from alma.services.health_snapshots import request_refresh
+
+    floor_minutes = interval_for("health_snapshot_periodic")
+    floor_due = floor_minutes > 0 and (
+        anchored_next_run("health_snapshot_periodic", timedelta(minutes=floor_minutes)) is None
+    )
+    register_cadence_job(
+        sched, "health_snapshot_periodic", next_run_time=datetime.now(timezone.utc) if floor_due else None
+    )
+    if not floor_due:
+        request_refresh(delay_seconds=0)
 
     # -- Orphan reap sweep (interval) ---------------------------------------
     # The startup reap above only sees rows that were ALREADY 300 s stale when
@@ -2156,20 +2328,6 @@ def shutdown_scheduler() -> None:
 # ===================================================================
 
 
-def _warm_author_suggestions(conn) -> int | None:
-    """Build the Authors page's suggestion list now, in the background, so the
-    page reads a ready cache (`authors.list_author_suggestions`, task 100).
-    Cheap when the cached list is still current. Returns how many suggestions
-    the list holds, or None when the build failed (logged)."""
-    from alma.application.authors import list_author_suggestions
-
-    try:
-        return len(list_author_suggestions(conn, limit=AUTHOR_SUGGESTION_PAGE_LIMIT))
-    except Exception:
-        logger.warning("Warming author suggestions failed", exc_info=True)
-        return None
-
-
 #: Seconds after a start before the taste caches are first warmed: clear of the
 #: start-up reap and bootstrap reads, early enough to beat a first lens refresh.
 _TASTE_WARM_START_DELAY_S = 90
@@ -2186,7 +2344,11 @@ def _request_taste_warm() -> None:
     Registered with ``core.sql_helpers.set_taste_warm_requester`` at start. It
     only moves the ``warm_taste_caches`` job's next run (in memory, no database
     write), so it is safe from any reader, even one inside a write unit. The
-    run itself is a periodic Activity row like every other.
+    run itself is a periodic Activity row like every other. What to rebuild is
+    not carried here: the cache records every value it served stale, and the
+    run rebuilds those. A request sent while a run is in progress is dropped by
+    the scheduler (one instance at a time), but its record is not: the run
+    takes it in a second pass (``DERIVED.rebuild_pending``), or the next run does.
     """
     global _last_taste_warm_request
     now = time.monotonic()
@@ -2247,7 +2409,6 @@ def refresh_author_suggestions_periodic() -> None:
             if author_network.is_cache_stale(conn, source)
         ]
         if not stale:
-            _warm_author_suggestions(conn)
             return
 
         set_job_status(
@@ -2313,7 +2474,10 @@ def refresh_author_suggestions_periodic() -> None:
             message="Author suggestions refreshed",
             result=results,
         )
-        _warm_author_suggestions(conn)
+        # The refreshed network caches move the rails' inputs: have the one
+        # warm route rebuild them now (`warm_taste_caches`), so the Authors page
+        # reads a ready list. A non-strict read here would get the old list back.
+        _request_taste_warm()
     except Exception as exc:
         logger.exception("Periodic author suggestion refresh failed")
         set_job_status(
@@ -2502,9 +2666,11 @@ def inbox_capture_sweep_periodic() -> dict | None:
         if not available_channels():
             logger.debug("Inbox capture sweep skipped: no channels configured")
             return {"status": "noop", "message": "Inbox capture sweep: no capture channel configured"}
-    except Exception as exc:  # pragma: no cover - defensive
-        logger.debug("Inbox capture sweep skipped: %s", exc)
-        return {"status": "noop", "message": f"Inbox capture sweep skipped: {exc}"}
+    except Exception as exc:
+        # The channels could not even be listed: the sweep failed, it did not
+        # find nothing to do (release audit 7e F18, caught by the 7d n5 guard).
+        logger.exception("Inbox capture sweep could not list its channels")
+        return {"status": "failed", "message": f"Inbox capture sweep failed: could not list its channels: {exc}"}
 
     started_at = utcnow().isoformat()
     try:
