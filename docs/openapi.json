@@ -25262,20 +25262,7 @@
               }
             ],
             "title": "Id Resolution Semantic Scholar Enabled",
-            "description": "Use Semantic Scholar API for Scholar ID resolution",
-            "default": true
-          },
-          "id_resolution_orcid_enabled": {
-            "anyOf": [
-              {
-                "type": "boolean"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Id Resolution Orcid Enabled",
-            "description": "Use ORCID public API researcher links for Scholar ID resolution",
+            "description": "Use the Semantic Scholar author-id step of the identity lookup (one batch of the author's papers)",
             "default": true
           },
           "id_resolution_scholar_scrape_auto_enabled": {

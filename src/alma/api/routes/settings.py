@@ -244,11 +244,7 @@ class SettingsModel(BaseModel):
     # Identifier resolution strategy settings
     id_resolution_semantic_scholar_enabled: bool | None = Field(
         True,
-        description="Use Semantic Scholar API for Scholar ID resolution",
-    )
-    id_resolution_orcid_enabled: bool | None = Field(
-        True,
-        description="Use ORCID public API researcher links for Scholar ID resolution",
+        description="Use the Semantic Scholar author-id step of the identity lookup (one batch of the author's papers)",
     )
     id_resolution_scholar_scrape_auto_enabled: bool | None = Field(
         False,
@@ -348,7 +344,6 @@ def get_settings():
         id_resolution_semantic_scholar_enabled=bool(
             raw.get("id_resolution_semantic_scholar_enabled", True)
         ),
-        id_resolution_orcid_enabled=bool(raw.get("id_resolution_orcid_enabled", True)),
         id_resolution_scholar_scrape_auto_enabled=bool(
             raw.get("id_resolution_scholar_scrape_auto_enabled", False)
         ),
