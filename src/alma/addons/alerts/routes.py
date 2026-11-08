@@ -1,6 +1,5 @@
 """Alerts API endpoints: rules, delivery configs, evaluation, and history."""
 
-import asyncio
 import logging
 import sqlite3
 
@@ -88,6 +87,7 @@ def create_rule(
             handler=_handler,
             trigger_source="user",
             actor=str(user.get("username") or "api_user"),
+            write_unit=True,
         )
         created = alerts_app.get_rule(db, str((op.get("result") or {}).get("rule_id") or ""))
         if created is None:
@@ -137,6 +137,7 @@ def update_rule(
             handler=_handler,
             trigger_source="user",
             actor=str(user.get("username") or "api_user"),
+            write_unit=True,
         )
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
@@ -179,6 +180,7 @@ def delete_rule(
         handler=_handler,
         trigger_source="user",
         actor=str(user.get("username") or "api_user"),
+        write_unit=True,
     )
     if op["status"] == "noop":
         raise HTTPException(status_code=404, detail="Alert rule not found")
@@ -214,6 +216,7 @@ def toggle_rule(
         handler=_handler,
         trigger_source="user",
         actor=str(user.get("username") or "api_user"),
+        write_unit=True,
     )
     if op["status"] == "noop":
         raise HTTPException(status_code=404, detail="Alert rule not found")
@@ -345,6 +348,7 @@ def apply_alert_template(
         handler=_handler,
         trigger_source="user",
         actor=str(user.get("username") or "api_user"),
+        write_unit=True,
     )
     if op["status"] == "noop":
         raise HTTPException(status_code=404, detail="Alert template not found or already applied")
@@ -405,6 +409,7 @@ def create_alert(
         handler=_handler,
         trigger_source="user",
         actor=str(user.get("username") or "api_user"),
+        write_unit=True,
     )
     created = alerts_app.get_alert(db, str((op.get("result") or {}).get("alert_id") or ""))
     if created is None:
@@ -458,6 +463,7 @@ def update_alert(
         handler=_handler,
         trigger_source="user",
         actor=str(user.get("username") or "api_user"),
+        write_unit=True,
     )
     if op["status"] == "noop":
         raise HTTPException(status_code=404, detail="Alert not found")
@@ -495,6 +501,7 @@ def delete_alert(
         handler=_handler,
         trigger_source="user",
         actor=str(user.get("username") or "api_user"),
+        write_unit=True,
     )
     if op["status"] == "noop":
         raise HTTPException(status_code=404, detail="Alert not found")
@@ -535,6 +542,7 @@ def assign_rules(
         handler=_handler,
         trigger_source="user",
         actor=str(user.get("username") or "api_user"),
+        write_unit=True,
     )
     if op["status"] == "noop":
         raise HTTPException(status_code=404, detail="Alert not found")
@@ -574,6 +582,7 @@ def unassign_rule(
         handler=_handler,
         trigger_source="user",
         actor=str(user.get("username") or "api_user"),
+        write_unit=True,
     )
     if op["status"] == "noop":
         raise HTTPException(status_code=404, detail="Assignment not found")
@@ -595,20 +604,23 @@ def evaluate_alert(
 ):
     """Queue a digest evaluation and return the canonical activity envelope.
 
-    The actual rule matching, deduplication, and Slack delivery run on the
-    scheduler thread pool so the request thread is released in ~100 ms.
-    Progress flows into ``operation_status``; the frontend polls
-    ``GET /activity/{job_id}`` and reads ``result`` once the job completes.
+    The evaluation runs on the scheduler thread pool through
+    ``jobs.run_alert_evaluation``, the same runner the scheduled sweep uses, so
+    the request thread is released at once. Progress and the outcome flow into
+    ``operation_status``; the frontend polls ``GET /activity/{job_id}``.
 
     Conforms to the activity-envelope pattern (`lessons.md:1027`):
     1. Validate input synchronously -> fast 4xx for missing alert.
-    2. Dedupe with ``find_active_job`` so concurrent clicks don't double-send.
-    3. ``_runner`` opens its own connection (per `lessons.md:1042`).
-    4. Returns the envelope; result lands in ``operation_status.result``.
+    2. Dedupe with ``find_active_job`` so concurrent clicks don't double-send
+       (the key is the runner's, so a click during the sweep's evaluation of
+       the same digest joins it too).
+    3. The runner opens its own connection (per `lessons.md:1042`).
+    4. Returns the envelope; the result lands in ``operation_status.result``.
     """
     import uuid as _uuid
+    from functools import partial
 
-    from alma.api.deps import open_db_connection
+    from alma.addons.alerts.jobs import run_alert_evaluation
     from alma.api.scheduler import (
         activity_envelope,
         find_active_job,
@@ -633,66 +645,19 @@ def evaluate_alert(
         )
 
     job_id = f"alerts_evaluate_{alert_id[:10]}_{_uuid.uuid4().hex[:8]}"
-    actor = str(user.get("username") or "api_user")
     set_job_status(
         job_id,
         status="queued",
         operation_key=operation_key,
         trigger_source="user",
-        actor=actor,
+        actor=str(user.get("username") or "api_user"),
         started_at=utcnow().isoformat(),
         message=f"Evaluating alert '{alert_name}'",
     )
-
-    def _runner() -> dict:
-        # Open a fresh connection for the worker thread. Reusing the
-        # request-scoped handle from the scheduler thread is the bug
-        # `lessons.md:1042` warns about.
-        worker_db = open_db_connection()
-        try:
-            set_job_status(
-                job_id,
-                status="running",
-                message=f"Querying rules for '{alert_name}'",
-            )
-            evaluated = asyncio.run(
-                alerts_app.evaluate_digest(worker_db, alert_id, trigger_source="user")
-            )
-            if evaluated is None:
-                return {
-                    "ok": False,
-                    "message": f"Alert '{alert_name}' not found",
-                }
-            sent = int(evaluated.get("papers_sent") or 0)
-            new = int(evaluated.get("papers_new") or 0)
-            channel_results = evaluated.get("channel_results") or {}
-            results = list(channel_results.values()) if isinstance(channel_results, dict) else []
-            statuses = [str(result.get("status") or "") for result in results]
-
-            if sent:
-                msg = f"Sent {sent} new paper(s) for '{alert_name}'"
-            elif statuses and all(value == "empty" for value in statuses):
-                msg = f"No new papers for '{alert_name}'"
-            elif "failed" in statuses:
-                failed = next(result for result in results if result.get("status") == "failed")
-                msg = f"Digest delivery failed for '{alert_name}': {failed.get('error')}"
-            elif "skipped" in statuses:
-                skipped = next(result for result in results if result.get("status") == "skipped")
-                msg = f"Digest delivery skipped for '{alert_name}': {skipped.get('error')}"
-            else:
-                msg = f"Evaluated alert '{alert_name}': {new} new, {sent} sent"
-
-            # Nothing to commit here: `evaluate_digest` records its dedup rows,
-            # history and `last_evaluated_at` in its own gated write section.
-            ok = bool(statuses) and all(value in ("sent", "empty") for value in statuses)
-            return {**evaluated, "ok": ok, "message": msg}
-        finally:
-            try:
-                worker_db.close()
-            except Exception:
-                pass
-
-    schedule_immediate(job_id, _runner)
+    # `partial`: `schedule_immediate` takes `job_id` itself, positionally.
+    schedule_immediate(
+        job_id, partial(run_alert_evaluation, alert_id, job_id=job_id, trigger_source="user")
+    )
     return activity_envelope(
         job_id,
         status="queued",

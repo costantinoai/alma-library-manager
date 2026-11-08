@@ -157,6 +157,7 @@ Every Slack-touching call runs through the canonical
 | `POST /plugins/slack/test` | `integrations.slack.test` |
 | `POST /plugins/email/test` | `integrations.email.test` |
 | Periodic sweep | `alerts.evaluate_scheduled` |
+| One digest inside the sweep | `alerts.evaluate:<alert_id>`, child of the sweep's row |
 
 The HTTP request returns in ~100 ms with a `JobEnvelope`
 (`{ job_id, status: "queued", operation_key, … }`). The actual
@@ -165,9 +166,24 @@ evaluation runs on the scheduler thread pool; progress lands in
 from queued → running → completed (or failed) with a punch-line
 terminal message like *"Sent 7 new paper(s) for 'Weekly digest'"*.
 
+One runner evaluates a digest, whatever started it
+(`alma.addons.alerts.jobs.run_alert_evaluation`). The manual button
+schedules it; the sweep calls it once per due digest, and each of those
+evaluations is its own Activity row nested under the sweep.
+
+An evaluation ends **completed** when every channel sent or had nothing
+new, and **failed** when a channel refused the send or was skipped
+(switched off, not set up), with each channel's reason as the error.
+A failed delivery records no dedup row, so its papers go out again at
+the digest's next slot; the row says when (`result.retry_at`, and
+*"Undelivered papers are retried at the next slot, …"*). A manual digest
+retries at the next evaluation. The sweep's own row ends *completed*
+when every due digest delivered, *"Partial: N of M alerts done, K failed"*
+when some failed, and **failed** when all of them did.
+
 Concurrent re-fires of the same alert dedupe via `find_active_job`:
-clicking "Evaluate" twice returns the same `job_id` on the second
-call, with `status: "already_running"`.
+clicking "Evaluate" twice, or while the sweep is evaluating that digest,
+returns the running `job_id` with `already_running: true`.
 
 ## Delivery integrations
 
