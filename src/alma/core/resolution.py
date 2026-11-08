@@ -1,13 +1,11 @@
-"""Shared author and paper resolution backbone.
+"""Shared author-matching helpers and the (legacy) paper resolver.
 
-This module centralizes the identity-matching logic used by:
-- author creation and repair
-- followed-author historical backfill
-- OpenAlex-backed author refresh
-- library/import enrichment
-
-The goal is to avoid route-local heuristics and make upstream resolution
-deterministic, inspectable, and reusable.
+The author identity ladder lives in ``application/author_identity.py`` (ledger
+106 step 6d): THE resolver. This module keeps the matching helpers it reuses
+(local authorship candidates, the one name-alignment rule, candidate merge,
+hydration and pick) and ``resolve_paper_openalex_work``, a second paper
+resolver that folds into ``application/ingest.resolve_identities`` next
+(ledger 106, owner order "6d first, then (i), (ii)").
 """
 
 from __future__ import annotations
@@ -15,17 +13,13 @@ from __future__ import annotations
 import logging
 import re
 import sqlite3
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
-from typing import Any, TypeVar
+from typing import Any
 
 from alma.core.author_names import parse_author_names
 from alma.core.fetch_outcome import SourceRequestError
-from alma.core.identifier_resolution import (
-    normalize_orcid,
-    resolve_scholar_candidates_from_sources,
-)
+from alma.core.identifier_resolution import normalize_orcid
 from alma.core.utils import normalize_doi
 from alma.core.utils import normalize_text as _normalize_text
 from alma.discovery.semantic_scholar import search_papers as search_semantic_papers
@@ -34,17 +28,12 @@ from alma.openalex.client import (
     _normalize_work,
     batch_fetch_works_by_dois,
     batch_fetch_works_by_openalex_ids,
-    fetch_author_record,
     fetch_authors_outcome,
-    resolve_openalex_candidates_from_metadata,
-    resolve_openalex_candidates_from_scholar,
-    search_authors,
     search_works_by_title,
 )
 from alma.openalex.http import get_client
 
 logger = logging.getLogger(__name__)
-_T = TypeVar("_T")
 
 # Flip interactive title resolution to the free-but-slow S2-first order when
 # fewer than this many OpenAlex credits remain (paid `?search` ≈ 0.3 s/paper
@@ -58,35 +47,6 @@ class ResolutionEvidence:
     detail: str
     score: float = 0.0
     payload: dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass(slots=True)
-class AuthorResolutionResult:
-    author_name: str | None
-    openalex_id: str | None
-    scholar_id: str | None
-    orcid: str | None
-    status: str
-    confidence: float
-    reason: str
-    evidence: list[ResolutionEvidence] = field(default_factory=list)
-    openalex_candidates: list[dict[str, Any]] = field(default_factory=list)
-    scholar_candidates: list[dict[str, Any]] = field(default_factory=list)
-    openalex_profile: dict[str, Any] | None = None
-    #: Provider requests that failed (outage, 429). With no identity found the
-    #: status is then ``error`` (ask again later), never ``no_match``.
-    source_errors: list[SourceRequestError] = field(default_factory=list)
-
-    @property
-    def updates(self) -> dict[str, Any]:
-        out: dict[str, Any] = {}
-        if self.openalex_id:
-            out["openalex_id"] = self.openalex_id
-        if self.scholar_id:
-            out["scholar_id"] = self.scholar_id
-        if self.orcid:
-            out["orcid"] = self.orcid
-        return out
 
 
 @dataclass(slots=True)
@@ -464,270 +424,6 @@ def _hydrate_openalex_author_candidates(
 
     out.sort(key=lambda candidate: float(candidate.get("score") or 0.0), reverse=True)
     return out
-
-
-def resolve_author_identity(
-    db: sqlite3.Connection,
-    *,
-    author_id: str | None = None,
-    author_name: str | None = None,
-    openalex_id: str | None = None,
-    scholar_id: str | None = None,
-    orcid: str | None = None,
-    sample_titles: list[str] | None = None,
-    use_semantic_scholar: bool = True,
-    use_orcid: bool = True,
-    use_scholar_scrape_auto: bool = False,
-) -> AuthorResolutionResult:
-    """Resolve a robust author identity bundle from local and upstream sources."""
-    resolved_name = str(author_name or "").strip()
-    resolved_openalex_id = _normalize_openalex_author_id(str(openalex_id or ""))
-    resolved_scholar_id = str(scholar_id or "").strip() or None
-    resolved_orcid = normalize_orcid(orcid)
-    evidence: list[ResolutionEvidence] = []
-    # Every provider step goes through `ask`: a failed request (outage, 429) is
-    # recorded, so "found nothing" is only said when every source answered
-    # (ledger 106 step 6a). Network-off / quota refusals still stop the run.
-    source_errors: list[SourceRequestError] = []
-
-    def ask(step: Callable[[], _T], default: _T) -> _T:
-        try:
-            return step()
-        except SourceRequestError as exc:
-            logger.warning("Author identity %s: %s", resolved_name or author_id or "?", exc)
-            source_errors.append(exc)
-            return default
-
-    if author_id and (not resolved_name or not resolved_openalex_id or not sample_titles):
-        row = db.execute(
-            "SELECT name, openalex_id, orcid, scholar_id FROM authors WHERE id = ?",
-            (str(author_id).strip(),),
-        ).fetchone()
-        if row:
-            if not resolved_name:
-                resolved_name = str(row["name"] or "").strip()
-            if not resolved_openalex_id:
-                resolved_openalex_id = _normalize_openalex_author_id(str(row["openalex_id"] or ""))
-            if not resolved_orcid:
-                resolved_orcid = normalize_orcid(str(row["orcid"] or ""))
-            if not resolved_scholar_id:
-                resolved_scholar_id = str(row["scholar_id"] or "").strip() or None
-
-    titles = [str(title or "").strip() for title in (sample_titles or []) if str(title or "").strip()]
-    if not titles and author_id:
-        titles = get_author_sample_titles(
-            db,
-            str(author_id).strip(),
-            author_name=resolved_name,
-            openalex_id=resolved_openalex_id,
-            limit=4,
-        )
-
-    openalex_candidates: list[dict[str, Any]] = []
-
-    if resolved_openalex_id:
-        openalex_candidates.append(
-            {
-                "openalex_id": resolved_openalex_id,
-                "display_name": resolved_name,
-                "score": 12.0,
-                "source": "provided_openalex",
-            }
-        )
-        evidence.append(
-            ResolutionEvidence(
-                source="provided_openalex",
-                detail=f"Caller supplied OpenAlex author id {resolved_openalex_id}",
-                score=12.0,
-            )
-        )
-
-    if resolved_orcid:
-        candidate = ask(lambda: fetch_author_record(resolved_orcid, by="orcid"), None)
-        if candidate is not None and candidate.ids.get("openalex"):
-            openalex_candidates.append(
-                {
-                    "openalex_id": candidate.ids["openalex"],
-                    "display_name": candidate.value("name") or "",
-                    "score": 11.5,
-                    "source": "orcid_openalex",
-                    "orcid": resolved_orcid,
-                }
-            )
-            evidence.append(
-                ResolutionEvidence(
-                    source="orcid_openalex",
-                    detail=f"ORCID {resolved_orcid} resolved directly to OpenAlex",
-                    score=11.5,
-                )
-            )
-
-    if resolved_scholar_id:
-        scholar_to_openalex = ask(lambda: resolve_openalex_candidates_from_scholar(resolved_scholar_id), [])
-        for candidate in scholar_to_openalex:
-            normalized_id = _normalize_openalex_author_id(str(candidate.get("openalex_id") or candidate.get("id") or ""))
-            openalex_candidates.append(
-                {
-                    "openalex_id": normalized_id,
-                    "display_name": str(candidate.get("display_name") or "").strip(),
-                    "orcid": normalize_orcid(str(candidate.get("orcid") or "")),
-                    "institution": str(candidate.get("institution") or "").strip(),
-                    "score": float(candidate.get("score") or 0.0) + 2.5,
-                    "source": "scholar_openalex_bridge",
-                }
-            )
-
-    if resolved_name:
-        openalex_candidates.extend(
-            _local_authorship_candidates(
-                db,
-                author_id=author_id,
-                author_name=resolved_name,
-                known_openalex_id=resolved_openalex_id,
-            )
-        )
-        if titles:
-            metadata_candidates = ask(lambda: resolve_openalex_candidates_from_metadata(resolved_name, titles), [])
-            for candidate in metadata_candidates:
-                candidate = dict(candidate)
-                candidate["source"] = "openalex_metadata"
-                openalex_candidates.append(candidate)
-        else:
-            by_name = ask(lambda: search_authors(resolved_name, per_page=1), [])
-            fallback_by_name = by_name[0].ids.get("openalex") if by_name else None
-            if fallback_by_name:
-                openalex_candidates.append(
-                    {
-                        "openalex_id": fallback_by_name,
-                        "display_name": resolved_name,
-                        "score": 4.5,
-                        "source": "openalex_name_search",
-                    }
-                )
-
-    openalex_candidates = _hydrate_openalex_author_candidates(
-        _merge_openalex_candidates(openalex_candidates),
-        resolved_name or None,
-        source_errors=source_errors,
-    )
-    top_openalex = _pick_top_candidate(openalex_candidates, min_score=5.0, min_margin=1.25)
-    if top_openalex and _should_accept_openalex_candidate(top_openalex, resolved_name):
-        resolved_openalex_id = _normalize_openalex_author_id(str(top_openalex.get("openalex_id") or ""))
-        if not resolved_name:
-            resolved_name = str(top_openalex.get("display_name") or "").strip()
-        if not resolved_orcid:
-            resolved_orcid = normalize_orcid(str(top_openalex.get("orcid") or ""))
-        evidence.append(
-            ResolutionEvidence(
-                source=str(top_openalex.get("source") or "openalex"),
-                detail=f"Selected OpenAlex author {resolved_openalex_id}",
-                score=float(top_openalex.get("score") or 0.0),
-                payload={"display_name": str(top_openalex.get("display_name") or "").strip()},
-            )
-        )
-    elif openalex_candidates:
-        top_rejected = openalex_candidates[0]
-        evidence.append(
-            ResolutionEvidence(
-                source="openalex_ambiguous",
-                detail="OpenAlex candidates found but identity confidence was too low",
-                score=float(top_rejected.get("score") or 0.0),
-                payload={
-                    "top_openalex_id": str(top_rejected.get("openalex_id") or "").strip(),
-                    "top_display_name": str(top_rejected.get("display_name") or "").strip(),
-                    "name_alignment": float(top_rejected.get("name_alignment") or 0.0),
-                },
-            )
-        )
-
-    scholar_candidates = ask(
-        lambda: resolve_scholar_candidates_from_sources(
-            resolved_name,
-            openalex_id=resolved_openalex_id or None,
-            orcid=resolved_orcid or None,
-            sample_titles=titles,
-            use_semantic_scholar=use_semantic_scholar,
-            use_orcid=use_orcid,
-        ),
-        [],
-    ) if resolved_name else []
-    if use_scholar_scrape_auto:
-        # Scrape fallback remains outside this module on purpose.
-        logger.debug("Scholar scrape fallback requested but not handled in core resolver")
-
-    top_scholar = _pick_top_candidate(scholar_candidates, min_score=5.5, min_margin=1.0)
-    if top_scholar:
-        resolved_scholar_id = str(top_scholar.get("scholar_id") or "").strip() or resolved_scholar_id
-        evidence.append(
-            ResolutionEvidence(
-                source=str(top_scholar.get("source") or "semantic_scholar"),
-                detail=f"Resolved Scholar id {resolved_scholar_id}",
-                score=float(top_scholar.get("score") or 0.0),
-            )
-        )
-
-    if resolved_openalex_id and not resolved_name:
-        named = ask(lambda: fetch_author_record(resolved_openalex_id), None)
-        resolved_name = (named.value("name") if named is not None else None) or resolved_name
-
-    openalex_profile = None
-    if top_openalex:
-        openalex_profile = dict(top_openalex)
-
-    confidence = 0.0
-    if top_openalex:
-        confidence = max(confidence, min(1.0, float(top_openalex.get("score") or 0.0) / 12.0))
-    if top_scholar:
-        confidence = max(confidence, min(1.0, float(top_scholar.get("score") or 0.0) / 10.0))
-    if resolved_orcid and resolved_openalex_id:
-        confidence = max(confidence, 0.95)
-
-    if resolved_openalex_id or resolved_scholar_id:
-        status = "resolved_auto"
-    elif openalex_candidates or scholar_candidates:
-        status = "needs_manual_review"
-    elif source_errors:
-        status = "error"  # nothing found, but not everyone was asked: retry later
-    else:
-        status = "no_match"
-
-    reason_parts = [e.detail for e in evidence[:4]]
-    if source_errors:
-        failed = sorted({f"{e.source} HTTP {e.status_code}" if e.status_code else e.source for e in source_errors})
-        reason_parts.append(f"Could not ask {', '.join(failed)}")
-    if not reason_parts:
-        if resolved_name:
-            reason_parts.append(f"No confident identity match found for {resolved_name}")
-        else:
-            reason_parts.append("No confident identity match found")
-
-    return AuthorResolutionResult(
-        author_name=resolved_name or None,
-        openalex_id=resolved_openalex_id or None,
-        scholar_id=resolved_scholar_id or None,
-        orcid=resolved_orcid or None,
-        status=status,
-        confidence=round(confidence, 3),
-        reason="; ".join(reason_parts)[:1000],
-        evidence=evidence,
-        openalex_candidates=openalex_candidates[:5],
-        scholar_candidates=scholar_candidates[:5],
-        openalex_profile=openalex_profile,
-        source_errors=source_errors,
-    )
-
-
-def summarize_author_resolution(result: AuthorResolutionResult) -> str:
-    parts = [result.reason]
-    if result.confidence:
-        parts.append(f"confidence={result.confidence:.2f}")
-    if result.openalex_id:
-        parts.append(f"openalex={result.openalex_id}")
-    if result.scholar_id:
-        parts.append(f"scholar={result.scholar_id}")
-    if result.orcid:
-        parts.append(f"orcid={result.orcid}")
-    return "; ".join([part for part in parts if part])[:1000]
 
 
 def _title_variants(title: str) -> list[str]:

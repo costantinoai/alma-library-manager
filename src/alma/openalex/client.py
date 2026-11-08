@@ -13,7 +13,6 @@ import logging
 import re
 import sqlite3
 from collections.abc import Callable, Iterable
-from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 
@@ -42,9 +41,6 @@ from alma.core.utils import (
     normalize_openalex_id,
     normalize_orcid,
     utcnow_iso,
-)
-from alma.core.utils import (
-    normalize_text as _normalize_text,
 )
 from alma.openalex.http import get_client
 
@@ -2092,101 +2088,3 @@ def _normalize_work(w: dict) -> dict:
             if isinstance(s, dict) and (s.get("display_name") or "").strip()
         ],
     }
-
-
-def resolve_openalex_candidates_from_metadata(
-    author_name: str,
-    sample_titles: list[str],
-    per_title: int = 5,
-) -> list[dict[str, object]]:
-    """Resolve OpenAlex author candidates from local author name + paper titles.
-
-    Each title goes through THE OpenAlex title search (`search_works_by_title`),
-    so a failed search raises `SourceRequestError` and the identity resolver
-    records it instead of reading "nobody wrote these" (ledger 106 step 6a).
-    """
-    name = (author_name or "").strip()
-    titles = [t.strip() for t in (sample_titles or []) if (t or "").strip()][:3]
-    if not name or not titles:
-        return []
-
-    def _title_similarity(a: str, b: str) -> float:
-        an = _normalize_text(a)
-        bn = _normalize_text(b)
-        if not an or not bn:
-            return 0.0
-        if an == bn:
-            return 1.0
-        if an in bn or bn in an:
-            return 0.9
-        return SequenceMatcher(None, an, bn).ratio()
-
-    def _name_match_strength(target_name: str, candidate_name: str) -> float:
-        t = _normalize_text(target_name)
-        c = _normalize_text(candidate_name)
-        if not t or not c:
-            return 0.0
-        if t == c:
-            return 1.0
-        t_parts = t.split()
-        c_parts = c.split()
-        if not t_parts or not c_parts:
-            return 0.0
-        t_last = t_parts[-1]
-        c_last = c_parts[-1]
-        if t_last != c_last:
-            return 0.0
-        t_first = t_parts[0]
-        c_first = c_parts[0]
-        if t_first == c_first:
-            return 0.9
-        if t_first[:1] and c_first[:1] and t_first[:1] == c_first[:1]:
-            return 0.7
-        return 0.55
-
-    candidates: dict[str, dict[str, object]] = {}
-    for title in titles:
-        works = search_works_by_title(title, per_page=max(1, min(int(per_title), 10)))
-        for work in works:
-            work_title = (work.get("display_name") or "").strip()
-            sim = _title_similarity(title, work_title)
-            if sim < 0.55:
-                continue
-            title_points = max(1.0, round(sim * 6, 2))
-            cites = int(work.get("cited_by_count") or 0)
-            cite_points = min(2.0, cites / 400.0)
-            for auth in (work.get("authorships") or []):
-                author = (auth or {}).get("author") or {}
-                aid_raw = (author.get("id") or "").strip()
-                aname = (author.get("display_name") or "").strip()
-                aid = _normalize_openalex_author_id(aid_raw)
-                if not aid or not aname:
-                    continue
-                name_strength = _name_match_strength(name, aname)
-                if name_strength <= 0:
-                    continue
-                score_add = title_points + cite_points + (name_strength * 4.0)
-                bucket = candidates.setdefault(
-                    aid,
-                    {
-                        "openalex_id": aid,
-                        "display_name": aname,
-                        "score": 0.0,
-                        "matches": 0,
-                        "matched_titles": [],
-                        "orcid": None,
-                        "institution": "",
-                    },
-                )
-                bucket["score"] = float(bucket["score"]) + score_add
-                bucket["matches"] = int(bucket["matches"]) + 1
-                mt = bucket["matched_titles"]
-                if isinstance(mt, list) and title not in mt:
-                    mt.append(title)
-
-    if not candidates:
-        return []
-
-    # The identity resolver decorates its merged top candidates once, through
-    # the one author lookup (ledger 106 step 6b): no profile fetch here.
-    return sorted(candidates.values(), key=lambda x: float(x.get("score") or 0.0), reverse=True)[:5]

@@ -1,31 +1,43 @@
-"""Hierarchical author-identity resolver.
+"""The one author-identity resolver and its writer (ledger 106 step 6d).
 
-Single responsibility: given one partial author record (any combination
-of ``author_name`` / ``openalex_id`` / ``scholar_id`` / ``orcid`` /
-``sample_titles``), return a scored identity bundle that an upstream
-caller can persist on the ``authors`` row.
+ONE route: every caller (follow from a paper, create, the bulk identifier job,
+the id-candidates preview, repair, refresh, the works backfill) asks
+:func:`resolve_author_identity` and stores the answer with
+:func:`persist_identity_result`. Before, a core resolver, a "hierarchical"
+wrapper around it and five writers each did part of this, and only one caller
+got the S2 id and the status rule.
 
-This module layers a tiered, auditable cascade on top of the existing
-``core.resolution.resolve_author_identity`` backbone. The older resolver
-produced a ``status`` + ``confidence`` but didn't expose which tier
-fired or preserve cross-source evidence from preprint venues (arXiv /
-bioRxiv / psyRxiv). This one does both, so the Settings UI can surface
-"resolved via ORCID" / "resolved via preprint coauthor overlap" /
-"needs manual review" with calibrated confidences.
+The resolver is a ladder of identity bridges, cheapest and most certain first.
+A rung runs only while the rungs before it left its question open, and every
+rung records its outcome in ``steps`` (``found``, ``not_found``,
+``retryable``, ``conflict``, ``skipped``), so a missing link stops cleanly and
+an outage is never read as "nobody":
 
-Tiers, in priority order:
+1. ``known``     the ids the caller and the author row already hold (free);
+2. ``openalex``  ONE author lookup: by OpenAlex id when one is known (the answer
+                 also proves the id still exists), else by ORCID. A record whose
+                 ORCID contradicts a stated one is a conflict, sent to review;
+3. ``local``     the author's own paper authorships, already in the corpus
+                 (free): an OpenAlex id for a stated ORCID before the lookup,
+                 an ORCID for an OpenAlex profile that has none, each only when
+                 the authorships agree on exactly one (OpenAlex sometimes stamps
+                 two ORCIDs on one profile);
+4. ``scholar``   the Google Scholar bridge, only with a Scholar id (6e decides
+                 the lane);
+5. ``name``      only while no OpenAlex id is known: local exact-name
+                 authorships first; then, if they do not settle it, title
+                 sampling validated by the papers' title rule (the hit must be
+                 the same paper and must name the author) or, without titles,
+                 the name search, which alone never resolves anyone;
+6. ``s2``        the S2 author id once the OpenAlex id is known: ONE S2 paper
+                 batch of the author's own DOIs through the one S2 transport and
+                 the one S2 paper reader; the S2 author named on those papers.
+                 It replaced up to nine S2 title searches per author;
+7. ``scholar_candidates``  S2 author search + ORCID person (6e decides).
 
-    1.00  ``orcid_direct``          ORCID + OpenAlex match via the one author lookup (``fetch_author_record``, by ORCID)
-    0.95  ``openalex_provided``     Caller supplied a valid OpenAlex author id
-    0.90  ``scholar_bridge``        Google Scholar → OpenAlex via bridge
-    0.85  ``semantic_scholar``      S2 paper match surfaces preprint externalIds
-    0.80  ``title_overlap``         Name match + ≥ 3 titles in S2/OA hit
-    0.70  ``coauthor_overlap``      Name match + ≥ 3 coauthors overlap
-    0.60  ``name_affiliation``      Name match + affiliation token overlap
-   <0.60  ``needs_manual_review``   No tier crossed — surface for human review
-
-Accepted threshold is 0.70. Below that we persist the top candidate
-with ``id_resolution_status = 'needs_manual_review'`` and flag in the UI.
+Status is ONE rule, :func:`identity_status`. The method names the rung that
+settled the OpenAlex id, with a fixed confidence, so the UI says "resolved via
+ORCID" truthfully.
 """
 
 from __future__ import annotations
@@ -33,398 +45,524 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypeVar
 
+from alma.core.author_record import OPENALEX, AuthorRecord
 from alma.core.db_write import commit_unless_gated
 from alma.core.fetch_outcome import SourceRequestError
 from alma.core.resolution import (
-    AuthorResolutionResult,
+    ResolutionEvidence,
+    _author_name_alignment,
+    _hydrate_openalex_author_candidates,
+    _local_authorship_candidates,
+    _merge_openalex_candidates,
+    _pick_top_candidate,
+    _should_accept_openalex_candidate,
     get_author_sample_titles,
-    resolve_author_identity,
 )
 from alma.core.time import utcnow
-from alma.core.utils import normalize_doi, normalize_orcid
+from alma.core.utils import normalize_doi, normalize_openalex_id, normalize_orcid
 
 logger = logging.getLogger(__name__)
 
+_T = TypeVar("_T")
+
 ACCEPTED_CONFIDENCE = 0.70
 
+#: The rung that settled the OpenAlex id, and the confidence it carries.
+METHOD_CONFIDENCE = {
+    "orcid_direct": 1.00,  # the OpenAlex id and the ORCID confirm each other
+    "openalex_provided": 0.95,  # a known id OpenAlex confirmed (or could not be asked about)
+    "scholar_bridge": 0.90,
+    "title_overlap": 0.80,  # a title sample is the same paper and names the author
+    "local_authorship": 0.70,  # the corpus's own authorships under this name
+    "name_search": 0.60,  # never enough alone: review
+}
+
+#: Candidate source → the method it stands for when chosen.
+_METHOD_BY_SOURCE = (
+    ("scholar_openalex_bridge", "scholar_bridge"),
+    ("openalex_metadata", "title_overlap"),
+    ("local_authorship", "local_authorship"),
+    ("openalex_name_search", "name_search"),
+)
+
+#: How many of the author's own DOIs the S2 rung sends in its one batch.
+_S2_BRIDGE_DOIS = 10
+#: The S2 paper projection the S2 rung needs: ids to check the paper, authors to read.
+_S2_BRIDGE_FIELDS = ("paperId", "externalIds", "authors")
+
 
 @dataclass(slots=True)
-class IdentityEvidence:
-    """A single piece of identity evidence contributed by one source."""
-
-    source: str
-    detail: str
-    confidence: float
-    payload: dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass(slots=True)
-class HierarchicalIdentity:
-    """Scored identity bundle ready for persistence."""
+class AuthorResolutionResult:
+    """What the ladder learned about one author, rung by rung."""
 
     author_name: str | None = None
     openalex_id: str | None = None
-    scholar_id: str | None = None
     orcid: str | None = None
     semantic_scholar_id: str | None = None
-    preprint_ids: dict[str, str] = field(default_factory=dict)  # {"arxiv": "...", "biorxiv": "..."}
+    scholar_id: str | None = None
+    status: str = "no_match"  # resolved_auto / needs_manual_review / error / no_match
     method: str = "none"
     confidence: float = 0.0
-    status: str = "no_match"  # resolved_auto / needs_manual_review / no_match / error
-    accepted: bool = False
-    evidence: list[IdentityEvidence] = field(default_factory=list)
-    #: Provider requests that failed during resolution (ledger 106 step 6a).
-    #: Nothing found + any failure = ``error`` (ask again), never ``no_match``.
+    evidence: list[ResolutionEvidence] = field(default_factory=list)
+    #: ``(rung, outcome)`` in the order asked.
+    steps: list[tuple[str, str]] = field(default_factory=list)
+    openalex_candidates: list[dict[str, Any]] = field(default_factory=list)
+    scholar_candidates: list[dict[str, Any]] = field(default_factory=list)
+    #: OpenAlex's record of the chosen author: the profile writer's input.
+    record: AuthorRecord | None = None
+    #: A known OpenAlex id OpenAlex answered "no such author" for.
+    openalex_id_gone: str | None = None
+    #: Provider requests that failed. Nothing found + any failure = ``error``.
     source_errors: list[SourceRequestError] = field(default_factory=list)
+
+    @property
+    def conflict(self) -> bool:
+        return any(outcome == "conflict" for _, outcome in self.steps)
+
+    @property
+    def accepted(self) -> bool:
+        return self.status == "resolved_auto"
+
+    @property
+    def reason(self) -> str:
+        """The one human-readable reason stored with the status."""
+        parts = [e.detail for e in self.evidence[:4] if e.detail]
+        if self.openalex_id_gone:
+            parts.append(f"OpenAlex has no author {self.openalex_id_gone}")
+        if self.source_errors:
+            failed = sorted(
+                {f"{e.source} HTTP {e.status_code}" if e.status_code else e.source for e in self.source_errors}
+            )
+            parts.append(f"Could not ask {', '.join(failed)}")
+        if not parts:
+            who = f" for {self.author_name}" if self.author_name else ""
+            parts.append(f"No confident identity match found{who}")
+        if self.confidence:
+            parts.append(f"confidence={self.confidence:.2f}")
+        for label, value in (
+            ("openalex", self.openalex_id),
+            ("orcid", self.orcid),
+            ("s2", self.semantic_scholar_id),
+            ("scholar", self.scholar_id),
+        ):
+            if value:
+                parts.append(f"{label}={value}")
+        return "; ".join(parts)[:1000]
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "author_name": self.author_name,
             "openalex_id": self.openalex_id,
-            "scholar_id": self.scholar_id,
             "orcid": self.orcid,
             "semantic_scholar_id": self.semantic_scholar_id,
-            "preprint_ids": self.preprint_ids,
+            "scholar_id": self.scholar_id,
+            "status": self.status,
             "method": self.method,
             "confidence": round(self.confidence, 3),
-            "status": self.status,
             "accepted": self.accepted,
+            "steps": [list(step) for step in self.steps],
+            "openalex_id_gone": self.openalex_id_gone,
             "source_errors": [str(e) for e in self.source_errors],
             "evidence": [
-                {
-                    "source": e.source,
-                    "detail": e.detail,
-                    "confidence": round(e.confidence, 3),
-                    "payload": e.payload,
-                }
+                {"source": e.source, "detail": e.detail, "score": round(float(e.score or 0.0), 3), "payload": e.payload}
                 for e in self.evidence
             ],
         }
 
 
-# -- Preprint triangulation -----------------------------------------------------
+# -- The ladder ----------------------------------------------------------------
 
 
-_PREPRINT_EXTERNAL_IDS = {
-    "ArXiv": "arxiv",
-    "BioRxiv": "biorxiv",
-    "PsyRxiv": "psyrxiv",
-    "PsyArXiv": "psyrxiv",
-    "MedRxiv": "medrxiv",
-    "ChemRxiv": "chemrxiv",
-}
-
-
-def _preprint_hints_from_titles(
-    author_name: str,
-    sample_titles: list[str],
-    *,
-    source_errors: list[SourceRequestError],
-    max_papers: int = 6,
-) -> tuple[dict[str, str], list[IdentityEvidence]]:
-    """Query Semantic Scholar for sample titles, extract preprint external IDs.
-
-    S2 stores arXiv / bioRxiv / psyRxiv / medRxiv / chemRxiv identifiers
-    in ``externalIds`` when the record originated from a preprint server.
-    This gives us a second axis of author confirmation: if every title
-    in ``sample_titles`` that resolves on S2 lists the same author as a
-    preprint contributor, we gain preprint-level triangulation evidence.
-    """
-    evidence: list[IdentityEvidence] = []
-    preprint_ids: dict[str, str] = {}
-    if not sample_titles:
-        return preprint_ids, evidence
-
-    try:
-        from alma.discovery.semantic_scholar import match_paper_by_title
-    except Exception as exc:
-        logger.debug("S2 preprint search unavailable: %s", exc)
-        return preprint_ids, evidence
-
-    normalized_author = (author_name or "").strip().lower()
-    titles_to_try = list(sample_titles[:max_papers])
-    matches = 0
-
-    for title in titles_to_try:
-        if not title:
-            continue
-        # `/paper/search/match` returns the RAW S2 row, which is what this
-        # function needs: it reads `externalIds` for preprint identifiers. The
-        # old `search_papers` path returned ALMa's normalized candidate, which
-        # has no `externalIds` key at all — so `ext_ids` was always `{}` and
-        # this loop never extracted a single preprint id.
-        try:
-            best = match_paper_by_title(title)
-        except SourceRequestError as exc:
-            logger.debug("S2 title match failed for %r: %s", title[:40], exc)
-            source_errors.append(exc)
-            continue
-        if not best:
-            continue
-
-        # Extract preprint external IDs.
-        ext_ids = best.get("externalIds") or {}
-        if not isinstance(ext_ids, dict):
-            continue
-        for s2_name, our_name in _PREPRINT_EXTERNAL_IDS.items():
-            raw = str(ext_ids.get(s2_name) or "").strip()
-            if raw and our_name not in preprint_ids:
-                preprint_ids[our_name] = raw
-
-        # Confirm the S2 paper lists our author. Raw rows carry `authors` as a
-        # list of `{authorId, name}` dicts, not a flattened string.
-        authors_csv = ", ".join(
-            str(a.get("name") or "")
-            for a in (best.get("authors") or [])
-            if isinstance(a, dict)
-        ).lower()
-        if normalized_author and normalized_author in authors_csv:
-            matches += 1
-
-    if preprint_ids or matches:
-        evidence.append(
-            IdentityEvidence(
-                source="semantic_scholar_preprint",
-                detail=(
-                    f"S2 confirmed {matches}/{len(titles_to_try)} sample titles; "
-                    f"preprint IDs: {', '.join(preprint_ids.keys()) or 'none'}"
-                ),
-                confidence=min(0.85, 0.4 + 0.15 * matches),
-                payload={"preprint_ids": preprint_ids, "sample_hits": matches},
-            )
-        )
-    return preprint_ids, evidence
-
-
-# -- Tier cascade --------------------------------------------------------------
-
-
-def _tier_from_core_result(result: AuthorResolutionResult) -> tuple[str, float]:
-    """Map the core resolver's evidence trail to an explicit tier + confidence.
-
-    The core resolver already produced a 0-1 confidence. We re-label it
-    with an explicit tier name so the UI can render "resolved via ORCID"
-    vs "resolved via title overlap" accurately. If two sources
-    contributed, the higher-confidence tier wins.
-    """
-    sources = {str(e.source or "") for e in result.evidence}
-    confidence = float(result.confidence or 0.0)
-
-    if "orcid_openalex" in sources or (result.orcid and result.openalex_id and confidence >= 0.90):
-        return "orcid_direct", max(confidence, 1.00 if confidence >= 0.9 else confidence)
-    if "provided_openalex" in sources:
-        return "openalex_provided", max(confidence, 0.95)
-    if "scholar_openalex_bridge" in sources:
-        return "scholar_bridge", max(confidence, 0.90)
-    if "openalex_metadata" in sources:
-        return "title_overlap", max(confidence, 0.80)
-    if "local_authorship" in sources:
-        return "coauthor_overlap", max(confidence, 0.70)
-    if "openalex_name_search" in sources:
-        return "name_affiliation", max(confidence, 0.60)
-    return "none", confidence
-
-
-def resolve_identity_hierarchical(
+def resolve_author_identity(
     db: sqlite3.Connection,
     *,
     author_id: str | None = None,
     author_name: str | None = None,
     openalex_id: str | None = None,
-    scholar_id: str | None = None,
     orcid: str | None = None,
+    scholar_id: str | None = None,
     sample_titles: list[str] | None = None,
     use_semantic_scholar: bool = True,
     use_orcid: bool = True,
-    use_preprints: bool = True,
-    accepted_confidence: float = ACCEPTED_CONFIDENCE,
-) -> HierarchicalIdentity:
-    """Run the full tiered cascade and return a scored identity bundle.
+) -> AuthorResolutionResult:
+    """Resolve one author through the identity ladder (module docstring). Network only, no writes.
 
-    Callers that already have an ``author_id`` in the local ``authors``
-    table can pass it — the helper will fill in ``author_name`` and
-    ``sample_titles`` from the database when the caller doesn't supply
-    them.
-
-    This delegates the heavy candidate enumeration to the existing
-    ``resolve_author_identity`` in ``core.resolution``, then layers
-    preprint triangulation and tier re-labelling on top. Returns a
-    fully-formed :class:`HierarchicalIdentity` ready for
-    :func:`persist_identity_result`.
+    ``use_semantic_scholar`` gates the S2 rungs, ``use_orcid`` the ORCID person
+    lookup. A network-off or quota refusal propagates (nothing is decided);
+    a failed provider request is recorded and the ladder goes on.
     """
-    resolved_titles = list(sample_titles or [])
-    if author_id and not resolved_titles:
+    from alma.openalex.client import fetch_author_record
+
+    result = AuthorResolutionResult()
+
+    def ask(step: str, call: Callable[[], _T], default: _T) -> _T:
+        """Run one provider step; record its outcome, keep a failure instead of reading it as "nothing"."""
         try:
-            resolved_titles = get_author_sample_titles(
-                db,
-                str(author_id).strip(),
-                author_name=author_name,
-                openalex_id=openalex_id,
-                limit=6,
+            value = call()
+        except SourceRequestError as exc:
+            logger.warning("Author identity %s: %s", name or author_id or "?", exc)
+            result.source_errors.append(exc)
+            result.steps.append((step, "retryable"))
+            return default
+        result.steps.append((step, "found" if value else "not_found"))
+        return value
+
+    # 1. known: the caller's ids first, the row fills the gaps.
+    name = str(author_name or "").strip()
+    oa = normalize_openalex_id(openalex_id or "")
+    stated_orcid = normalize_orcid(orcid) or ""
+    scholar = str(scholar_id or "").strip()
+    if author_id:
+        row = db.execute(
+            "SELECT name, openalex_id, orcid, scholar_id, semantic_scholar_id FROM authors WHERE id = ?",
+            (str(author_id).strip(),),
+        ).fetchone()
+        if row:
+            name = name or str(row["name"] or "").strip()
+            oa = oa or normalize_openalex_id(str(row["openalex_id"] or ""))
+            stated_orcid = stated_orcid or normalize_orcid(str(row["orcid"] or "")) or ""
+            scholar = scholar or str(row["scholar_id"] or "").strip()
+            result.semantic_scholar_id = str(row["semantic_scholar_id"] or "").strip() or None
+    result.steps.append(("known", "found" if (oa or stated_orcid or scholar) else "not_found"))
+
+    # 3a. local, before the lookup: an OpenAlex id for a stated ORCID.
+    if not oa and stated_orcid:
+        oa = _openalex_from_orcid_authorships(db, stated_orcid) or ""
+        result.steps.append(("local:openalex_by_orcid", "found" if oa else "not_found"))
+
+    # 2. ONE OpenAlex lookup: by id when known, else by ORCID.
+    record: AuthorRecord | None = None
+    if oa:
+        record = ask("openalex:id", lambda: fetch_author_record(oa), None)
+        if record is None and result.steps[-1][1] == "not_found":
+            result.openalex_id_gone = oa  # OpenAlex no longer has it: never trust it at full confidence
+            oa = ""
+    if not oa and stated_orcid and record is None:
+        record = ask("openalex:orcid", lambda: fetch_author_record(stated_orcid, by="orcid"), None)
+    if record is not None:
+        oa = record.ids.get(OPENALEX) or oa
+        record_orcid = normalize_orcid(record.ids.get("orcid") or "") or ""
+        if stated_orcid and record_orcid and record_orcid != stated_orcid:
+            # Two ORCIDs for one person: keep both stored ids, decide nothing.
+            result.steps.append(("openalex:orcid_check", "conflict"))
+            result.evidence.append(
+                ResolutionEvidence(
+                    source="orcid_conflict",
+                    detail=f"OpenAlex {oa} carries ORCID {record_orcid}, the author has {stated_orcid}",
+                    payload={"openalex_id": oa, "openalex_orcid": record_orcid, "stated_orcid": stated_orcid},
+                )
             )
-        except Exception as exc:
-            logger.debug("sample-title enrichment failed for %s: %s", author_id, exc)
-            resolved_titles = []
-
-    # No catch-all here: a crash or a network-off refusal used to become a
-    # persisted `no_match`. It now fails the caller's job loudly and nothing is
-    # written; failed provider requests come back in `source_errors`.
-    core_result = resolve_author_identity(
-        db,
-        author_id=author_id,
-        author_name=author_name,
-        openalex_id=openalex_id,
-        scholar_id=scholar_id,
-        orcid=orcid,
-        sample_titles=resolved_titles,
-        use_semantic_scholar=use_semantic_scholar,
-        use_orcid=use_orcid,
-    )
-
-    method, confidence = _tier_from_core_result(core_result)
-
-    bundle = HierarchicalIdentity(
-        source_errors=list(core_result.source_errors),
-        author_name=core_result.author_name,
-        openalex_id=core_result.openalex_id,
-        scholar_id=core_result.scholar_id,
-        orcid=core_result.orcid,
-        method=method,
-        confidence=confidence,
-        evidence=[
-            IdentityEvidence(
-                source=str(e.source),
-                detail=str(e.detail),
-                confidence=min(1.0, float(e.score or 0.0) / 12.0),
-                payload=dict(e.payload or {}),
+        else:
+            confirmed = bool(record_orcid) or result.steps[-1][0] == "openalex:orcid"
+            result.method = "orcid_direct" if confirmed else "openalex_provided"
+            result.evidence.append(
+                ResolutionEvidence(
+                    source=result.method,
+                    detail=(
+                        f"ORCID {record_orcid or stated_orcid} and OpenAlex {oa} confirm each other"
+                        if confirmed
+                        else f"OpenAlex confirms author {oa}"
+                    ),
+                    score=METHOD_CONFIDENCE[result.method],
+                )
             )
-            for e in core_result.evidence
-        ],
-    )
+        result.record = record
+        name = name or (record.value("name") or "")
+        stated_orcid = stated_orcid or record_orcid
+        # The confirmed author is the one candidate (the id-candidates preview shows it).
+        result.openalex_candidates = [
+            {
+                "openalex_id": oa,
+                "display_name": record.value("name") or name,
+                "orcid": record_orcid,
+                "institution": record.affiliation,
+                "works_count": record.value("works_count") or 0,
+                "cited_by_count": record.value("cited_by") or 0,
+                "topics": list(record.value("topics") or ()),
+                "score": 12.0,
+                "source": result.method if not result.conflict else "orcid_conflict",
+            }
+        ]
+    elif oa:
+        # Known id, OpenAlex could not be asked: keep it, unconfirmed.
+        result.method = "openalex_provided"
+        result.evidence.append(
+            ResolutionEvidence(source="openalex_provided", detail=f"Known OpenAlex author {oa} (not re-checked)", score=0.95)
+        )
 
-    # Preprint triangulation — independent signal that can upgrade the
-    # tier when the core resolver landed something weak but S2 confirms
-    # the same author on matching preprints.
-    if use_preprints and bundle.author_name:
-        try:
-            preprint_ids, preprint_evidence = _preprint_hints_from_titles(
-                bundle.author_name,
-                resolved_titles,
-                source_errors=bundle.source_errors,
+    # 3b. local, after the lookup: an ORCID the profile itself lacks.
+    if oa and not stated_orcid:
+        stated_orcid = _orcid_from_own_authorships(db, oa) or ""
+        result.steps.append(("local:orcid_by_openalex", "found" if stated_orcid else "not_found"))
+
+    # 4 + 5. Only while no OpenAlex id is known: Scholar bridge, then name evidence.
+    if not oa and not result.conflict:
+        candidates: list[dict[str, Any]] = []
+        if scholar:
+            from alma.openalex.client import resolve_openalex_candidates_from_scholar
+
+            for c in ask("scholar:openalex", lambda: resolve_openalex_candidates_from_scholar(scholar), []):
+                candidates.append(
+                    {
+                        "openalex_id": normalize_openalex_id(str(c.get("openalex_id") or c.get("id") or "")),
+                        "display_name": str(c.get("display_name") or "").strip(),
+                        "orcid": normalize_orcid(str(c.get("orcid") or "")),
+                        "institution": str(c.get("institution") or "").strip(),
+                        "score": float(c.get("score") or 0.0) + 2.5,
+                        "source": "scholar_openalex_bridge",
+                    }
+                )
+        if name:
+            candidates.extend(
+                _local_authorship_candidates(db, author_id=author_id, author_name=name, known_openalex_id=None)
             )
-            bundle.preprint_ids = preprint_ids
-            bundle.evidence.extend(preprint_evidence)
-            if preprint_evidence:
-                top = max(e.confidence for e in preprint_evidence)
-                bundle.confidence = max(bundle.confidence, top)
-                if bundle.method in {"none", "name_affiliation"} and top >= 0.70:
-                    bundle.method = "semantic_scholar"
-        except Exception as exc:
-            logger.debug("preprint triangulation failed: %s", exc)
+            settled = _pick_top_candidate(_merge_openalex_candidates(candidates), min_score=5.0, min_margin=1.25)
+            if not (settled and _should_accept_openalex_candidate(settled, name)):
+                titles = [t.strip() for t in (sample_titles or []) if (t or "").strip()]
+                if not titles and author_id:
+                    titles = get_author_sample_titles(db, str(author_id).strip(), author_name=name, limit=3)
+                if titles:
+                    candidates.extend(_title_candidates(name, titles[:3], ask))
+                else:
+                    from alma.openalex.client import search_authors
 
-    # Semantic Scholar authorId (not just preprint IDs) — fetch if we
-    # already have an OpenAlex id so the bundle is complete for downstream
-    # consumers that key on S2. Bridged through a paper both sides identify:
-    # the S2 match must carry the DOI of one of this author's own papers.
-    if use_semantic_scholar and bundle.openalex_id and bundle.semantic_scholar_id is None:
-        try:
-            bundle.semantic_scholar_id = _lookup_s2_author_id(
-                bundle.author_name or "",
-                resolved_titles,
-                own_dois=_own_paper_dois(db, bundle.openalex_id),
-                source_errors=bundle.source_errors,
+                    found = ask("openalex:name_search", lambda: search_authors(name, per_page=1), [])
+                    if found and found[0].ids.get(OPENALEX):
+                        candidates.append(
+                            {
+                                "openalex_id": found[0].ids[OPENALEX],
+                                "display_name": name,
+                                "score": 4.5,
+                                "source": "openalex_name_search",
+                            }
+                        )
+        result.openalex_candidates = _hydrate_openalex_author_candidates(
+            _merge_openalex_candidates(candidates), name or None, source_errors=result.source_errors
+        )
+        top = _pick_top_candidate(result.openalex_candidates, min_score=5.0, min_margin=1.25)
+        chosen_record = top.get("record") if top else None
+        for candidate in result.openalex_candidates:
+            candidate.pop("record", None)  # the result carries the chosen record; candidates stay plain data
+        if top and _should_accept_openalex_candidate(top, name):
+            oa = normalize_openalex_id(str(top.get("openalex_id") or ""))
+            sources = str(top.get("source") or "")
+            result.method = next((m for s, m in _METHOD_BY_SOURCE if s in sources), "name_search")
+            result.confidence = max(min(1.0, float(top.get("score") or 0.0) / 12.0), METHOD_CONFIDENCE[result.method])
+            result.record = chosen_record
+            name = name or str(top.get("display_name") or "").strip()
+            stated_orcid = stated_orcid or normalize_orcid(str(top.get("orcid") or "")) or ""
+            result.evidence.append(
+                ResolutionEvidence(
+                    source=sources or result.method,
+                    detail=f"Selected OpenAlex author {oa}",
+                    score=float(top.get("score") or 0.0),
+                    payload={"display_name": str(top.get("display_name") or "").strip()},
+                )
             )
-        except Exception as exc:
-            logger.debug("S2 authorId lookup failed: %s", exc)
+        elif result.openalex_candidates:
+            first = result.openalex_candidates[0]
+            result.confidence = min(1.0, float(first.get("score") or 0.0) / 12.0) if top else 0.0
+            result.evidence.append(
+                ResolutionEvidence(
+                    source="openalex_ambiguous",
+                    detail="OpenAlex candidates found but identity confidence was too low",
+                    score=float(first.get("score") or 0.0),
+                    payload={
+                        "top_openalex_id": str(first.get("openalex_id") or "").strip(),
+                        "top_display_name": str(first.get("display_name") or "").strip(),
+                        "name_alignment": float(first.get("name_alignment") or 0.0),
+                    },
+                )
+            )
+    if result.method in METHOD_CONFIDENCE and oa and not result.confidence:
+        result.confidence = METHOD_CONFIDENCE[result.method]
 
-    bundle.status = identity_status(
-        bundle, core_status=core_result.status, accepted_confidence=accepted_confidence
-    )
-    bundle.accepted = bundle.status == "resolved_auto"
+    # 6. The S2 author id, from the author's own DOI-identified papers.
+    if use_semantic_scholar and oa and not result.semantic_scholar_id and name:
+        dois = _own_paper_dois(db, oa)
+        if dois:
+            result.semantic_scholar_id = ask(
+                "s2:own_dois", lambda: _s2_author_id_from_dois(dois, name), None
+            )
+        else:
+            result.steps.append(("s2:own_dois", "skipped"))
 
-    return bundle
+    # 7. Scholar candidates (S2 author search + ORCID person). 6e decides this lane.
+    if name:
+        from alma.core.identifier_resolution import resolve_scholar_candidates_from_sources
+
+        result.scholar_candidates = ask(
+            "scholar:candidates",
+            lambda: resolve_scholar_candidates_from_sources(
+                name,
+                openalex_id=oa or None,
+                orcid=stated_orcid or None,
+                sample_titles=list(sample_titles or []),
+                use_semantic_scholar=use_semantic_scholar,
+                use_orcid=use_orcid,
+            ),
+            [],
+        )
+        top_scholar = _pick_top_candidate(result.scholar_candidates, min_score=5.5, min_margin=1.0)
+        if top_scholar and not scholar:
+            scholar = str(top_scholar.get("scholar_id") or "").strip()
+            result.evidence.append(
+                ResolutionEvidence(
+                    source=str(top_scholar.get("source") or "semantic_scholar"),
+                    detail=f"Resolved Scholar id {scholar}",
+                    score=float(top_scholar.get("score") or 0.0),
+                )
+            )
+            if not oa:
+                result.confidence = max(result.confidence, min(1.0, float(top_scholar.get("score") or 0.0) / 10.0))
+
+    result.author_name = name or None
+    result.openalex_id = oa or None
+    result.orcid = stated_orcid or None
+    result.scholar_id = scholar or None
+    result.status = identity_status(result)
+    return result
 
 
-def identity_status(bundle: HierarchicalIdentity, *, core_status: str, accepted_confidence: float) -> str:
-    """The one rule from a scored bundle to an author's resolution status.
+def identity_status(result: AuthorResolutionResult) -> str:
+    """The one rule from a resolution to an author's status.
 
-    - ``resolved_auto``: confident and an id to stand on;
-    - ``needs_manual_review``: an id, some confidence, or candidates the core
-      resolver could not choose between. Before, a core answer of "two
-      candidates, too close to call" (OpenAlex keeps Horace B Barlow as two
-      profiles) had no id and no confidence and was flattened to ``no_match``,
-      so the candidates never reached review (ledger 106 step 6d);
-    - ``error``: nothing found while a source could not be asked (6a);
+    - ``resolved_auto``: confident, an id to stand on, no conflict;
+    - ``needs_manual_review``: an id, some confidence, candidates nobody could
+      choose between (OpenAlex keeps Horace B Barlow as two profiles), or two
+      ORCIDs for one person;
+    - ``error``: nothing found while a source could not be asked, or a known
+      OpenAlex id that OpenAlex no longer has and nothing replaced;
     - ``no_match``: every source answered and nobody fits.
     """
-    if bundle.confidence >= accepted_confidence and (bundle.openalex_id or bundle.scholar_id):
-        return "resolved_auto"
-    if bundle.openalex_id or bundle.scholar_id or bundle.confidence > 0 or core_status == "needs_manual_review":
+    has_id = bool(result.openalex_id or result.scholar_id)
+    if result.conflict:
         return "needs_manual_review"
-    if bundle.source_errors:
+    if result.openalex_id_gone:
+        # The stored id is dead and the row keeps it: someone picks the successor.
+        return "needs_manual_review" if (has_id or result.openalex_candidates) else "error"
+    if result.confidence >= ACCEPTED_CONFIDENCE and has_id:
+        return "resolved_auto"
+    if has_id or result.confidence > 0 or result.openalex_candidates or result.scholar_candidates:
+        return "needs_manual_review"
+    if result.source_errors or result.openalex_id_gone:
         return "error"
     return "no_match"
 
 
-def _own_paper_dois(db: sqlite3.Connection, openalex_id: str) -> frozenset[str]:
-    """Normalised DOIs of the papers this OpenAlex author is listed on locally."""
+# -- Rungs ---------------------------------------------------------------------
+
+
+def _orcid_from_own_authorships(db: sqlite3.Connection, openalex_id: str) -> str | None:
+    """The ORCID this author's own authorships carry, only when they agree on exactly one."""
     rows = db.execute(
-        "SELECT DISTINCT p.doi FROM publication_authors pa JOIN papers p ON p.id = pa.paper_id "
-        "WHERE lower(pa.openalex_id) = lower(?) AND COALESCE(p.doi, '') <> ''",
+        "SELECT DISTINCT orcid FROM publication_authors WHERE lower(openalex_id) = lower(?) AND COALESCE(orcid, '') <> ''",
         (openalex_id,),
     ).fetchall()
-    return frozenset(d for d in ((normalize_doi(r[0]) or "").lower() for r in rows) if d)
+    found = {normalize_orcid(str(r[0])) for r in rows} - {None, ""}
+    return found.pop() if len(found) == 1 else None
 
 
-def _lookup_s2_author_id(
-    author_name: str,
-    sample_titles: list[str],
-    *,
-    own_dois: frozenset[str],
-    source_errors: list[SourceRequestError],
-) -> str | None:
-    """S2 authorId from a paper both sides identify (ledger 106 steps 6c/6d).
+def _openalex_from_orcid_authorships(db: sqlite3.Connection, orcid: str) -> str | None:
+    """The OpenAlex author id the corpus's authorships give this ORCID, only when they agree on exactly one."""
+    rows = db.execute(
+        "SELECT DISTINCT openalex_id FROM publication_authors WHERE orcid = ? AND COALESCE(openalex_id, '') <> ''",
+        (orcid,),
+    ).fetchall()
+    found = {normalize_openalex_id(str(r[0])) for r in rows} - {""}
+    return found.pop() if len(found) == 1 else None
 
-    A title match plus an exact name was too weak a bridge to store (a wrong
-    id would feed S2 numbers into the profile): the S2 paper must also carry
-    the DOI of one of the author's own papers (``own_dois``). No own DOI, no id.
 
-    Requires the RAW S2 row: it reads `authors[].authorId`, and ALMa's
-    normalized candidate flattens `authors` to a comma-joined *string*. Against
-    that shape `for a in paper["authors"]` iterated characters and `a.get(...)`
-    raised `AttributeError`, which the caller swallowed — so this lookup could
-    never succeed whenever the search actually returned something.
+def _own_paper_dois(db: sqlite3.Connection, openalex_id: str) -> list[str]:
+    """This OpenAlex author's own DOIs in the corpus, most cited first (at most ``_S2_BRIDGE_DOIS``)."""
+    rows = db.execute(
+        "SELECT p.doi FROM publication_authors pa JOIN papers p ON p.id = pa.paper_id "
+        "WHERE lower(pa.openalex_id) = lower(?) AND COALESCE(p.doi, '') <> '' "
+        "GROUP BY lower(p.doi) ORDER BY MAX(COALESCE(p.cited_by_count, 0)) DESC LIMIT ?",
+        (openalex_id, _S2_BRIDGE_DOIS),
+    ).fetchall()
+    return [d for d in (normalize_doi(r[0]) for r in rows) if d]
+
+
+def _s2_author_id_from_dois(dois: list[str], name: str) -> str | None:
+    """The S2 author named on the author's own papers, from ONE S2 paper batch.
+
+    Each paper is identified by its DOI on both sides, so no title search and
+    no guess: the S2 row must carry the requested DOI, and the S2 author must
+    carry the author's name (initials allowed). The id that most papers agree
+    on wins; a tie (S2 keeps this person as two profiles) answers None. A batch
+    that answered nothing because S2 failed raises, so the caller keeps the
+    author eligible instead of reading "no S2 profile".
     """
-    if not author_name or not sample_titles or not own_dois:
-        return None
-    try:
-        from alma.discovery.semantic_scholar import match_paper_by_title
-    except Exception:
-        return None
+    from alma.application.ingest import paper_from_s2
+    from alma.discovery.semantic_scholar import fetch_vectors_for_identifiers
 
-    needle = author_name.strip().lower()
-    for title in sample_titles[:3]:
-        try:
-            paper = match_paper_by_title(title)
-        except SourceRequestError as exc:
-            source_errors.append(exc)
-            continue
-        if not paper:
-            continue
-        external = paper.get("externalIds") if isinstance(paper.get("externalIds"), dict) else {}
-        if (normalize_doi(str(external.get("DOI") or "")) or "").lower() not in own_dois:
-            continue  # not provably one of this author's papers
-        for a in paper.get("authors") or []:
-            if not isinstance(a, dict):
+    requested = {f"DOI:{doi}": doi.lower() for doi in dois}
+    outcome = fetch_vectors_for_identifiers(list(requested), fields=",".join(_S2_BRIDGE_FIELDS))
+    observed_at = utcnow().isoformat()
+    votes: Counter[str] = Counter()
+    for asked, row in outcome.rows_by_requested_id.items():
+        paper = paper_from_s2(row, projection=_S2_BRIDGE_FIELDS, observed_at=observed_at)
+        if (paper.ids.get("doi") or "").lower() != requested.get(asked):
+            continue  # not provably the paper we asked for
+        named = {
+            a.ids["s2"] for a in (paper.authorships.value or ()) if a.ids.get("s2") and _author_name_alignment(name, a.name) >= 0.84
+        }
+        votes.update(named)
+    if not votes:
+        if outcome.retryable_ids:
+            raise SourceRequestError(
+                f"Semantic Scholar paper batch failed for {len(outcome.retryable_ids)} of {len(requested)} DOIs",
+                source="semantic_scholar",
+            )
+        return None
+    ranked = votes.most_common(2)
+    if len(ranked) > 1 and ranked[0][1] == ranked[1][1]:
+        return None
+    return ranked[0][0]
+
+
+def _title_candidates(
+    name: str, titles: list[str], ask: Callable[[str, Callable[[], Any], Any], Any]
+) -> list[dict[str, Any]]:
+    """OpenAlex authors from title samples, validated: last on the ladder, and paid.
+
+    A hit counts only when it is the same paper by the papers' one title rule
+    (`_accept_match`) and one of its authors carries the author's name (the one
+    name rule, `_author_name_alignment`, ≥ 0.86). Before, any work with 55 %
+    title similarity and a matching surname counted.
+    """
+    from alma.openalex.client import search_works_by_title
+    from alma.services.title_resolution import _accept_match
+
+    found: dict[str, dict[str, Any]] = {}
+    for title in titles:
+        for work in ask("openalex:title", lambda t=title: search_works_by_title(t, per_page=5), []):
+            same_paper, similarity = _accept_match(title, None, str(work.get("display_name") or work.get("title") or ""), None)
+            if not same_paper:
                 continue
-            if str(a.get("name") or "").strip().lower() == needle:
-                author_id = str(a.get("authorId") or "").strip()
-                if author_id:
-                    return author_id
-    return None
+            for authorship in work.get("authorships") or []:
+                author = (authorship or {}).get("author") or {}
+                aid = normalize_openalex_id(str(author.get("id") or ""))
+                alignment = _author_name_alignment(name, str(author.get("display_name") or ""))
+                if not aid or alignment < 0.86:
+                    continue
+                bucket = found.setdefault(
+                    aid,
+                    {"openalex_id": aid, "display_name": str(author.get("display_name") or ""), "score": 0.0,
+                     "name_alignment": round(alignment, 3), "matched_titles": [], "source": "openalex_metadata"},
+                )
+                bucket["score"] = round(
+                    float(bucket["score"]) + similarity * 6 + min(2.0, int(work.get("cited_by_count") or 0) / 400.0) + alignment * 4,
+                    3,
+                )
+                bucket["matched_titles"].append(title)
+    return sorted(found.values(), key=lambda c: float(c["score"]), reverse=True)
 
 
 # -- Persistence ---------------------------------------------------------------
@@ -445,86 +583,111 @@ def sticky_resolution_status(db: sqlite3.Connection, author_id: str, status: str
     return "dismissed" if row and row[0] == "dismissed" else status
 
 
-def _identifier_owner(db: sqlite3.Connection, column: str, value: str, author_id: str) -> str | None:
-    """The other author row holding this identifier, if any (case-insensitive)."""
-    row = db.execute(
-        f"SELECT id FROM authors WHERE lower(trim({column})) = lower(?) AND id != ? LIMIT 1",  # noqa: S608 (fixed columns)
-        (value, author_id),
-    ).fetchone()
-    return (row["id"] if isinstance(row, sqlite3.Row) else row[0]) if row else None
-
-
 def persist_identity_result(
     db: sqlite3.Connection,
     author_id: str,
-    result: HierarchicalIdentity,
+    result: AuthorResolutionResult,
     *,
     now: str | None = None,
-) -> None:
-    """Write the tier + confidence + evidence onto the ``authors`` row.
+) -> dict[str, Any]:
+    """THE identity writer: every resolution lands on its author row here, nowhere else.
 
-    The three ``id_resolution_*`` columns are guaranteed by the startup
-    schema (bootstrap DDL + ``core.migrations``). Evidence is serialised
-    as JSON so the UI can re-hydrate it without shipping a second join.
+    Writes, in one statement, the ids nobody else holds (``identifier_owner``,
+    the one ownership rule; an id another author holds is never copied, the way
+    out is a merge), the name when the row has none, and the status, method,
+    confidence, reason and evidence. An OpenAlex id another author holds sends
+    this one to review and the reason names the owner. Then, on the same
+    connection: the OpenAlex profile through the one profile writer, only when
+    the record is the row's own author (a merge redirect can name another
+    cluster), and the hydration ledger for every id the row just gained.
+
+    No network; a helper, not a write unit: it commits through
+    ``commit_unless_gated`` (a no-op inside the caller's unit). A database
+    error propagates (it used to be logged and dropped). Returns what it did,
+    for the caller's Activity log: ``status`` written, ``refused``
+    ({column: owner}), ``gained`` (columns), ``profile`` (the writer's summary or
+    None).
     """
-    timestamp = now or utcnow().isoformat()
-    evidence_blob = json.dumps(result.to_dict(), ensure_ascii=False)
+    from alma.application.author_profile import apply_author_profile_update, identifier_owner
+    from alma.services.author_hydrate import enqueue_pending_author_hydration
 
+    timestamp = now or utcnow().isoformat()
+    columns = ("openalex_id", "orcid", "semantic_scholar_id", "scholar_id")
+    before = db.execute(
+        f"SELECT {', '.join(columns)}, name FROM authors WHERE id = ?", (author_id,)  # noqa: S608 (fixed columns)
+    ).fetchone()
+    if before is None:
+        raise LookupError(f"author {author_id} does not exist")
+
+    wanted = {
+        "openalex_id": normalize_openalex_id(result.openalex_id or "") or None,
+        "orcid": normalize_orcid(result.orcid) if result.orcid else None,
+        "semantic_scholar_id": str(result.semantic_scholar_id or "").strip() or None,
+        "scholar_id": str(result.scholar_id or "").strip() or None,
+    }
     updates: list[str] = []
     params: list[Any] = []
-
-    if result.openalex_id:
-        updates.append("openalex_id = COALESCE(NULLIF(openalex_id, ''), ?)")
-        params.append(result.openalex_id)
-    if result.scholar_id:
-        updates.append("scholar_id = COALESCE(NULLIF(scholar_id, ''), ?)")
-        params.append(result.scholar_id)
-    # Identifiers another author already holds are not copied (the way out is
-    # a merge, not a second owner). The S2 author id is kept too (ledger 106
-    # step 6c): the S2 hydration lane reads it, and only merges wrote it before.
-    for column, value, label in (
-        ("orcid", normalize_orcid(result.orcid) if result.orcid else None, "ORCID"),
-        ("semantic_scholar_id", str(result.semantic_scholar_id or "").strip() or None, "S2 author id"),
-    ):
+    refused: dict[str, str] = {}
+    for column, value in wanted.items():
         if not value:
             continue
-        owner = _identifier_owner(db, column, value, author_id)
+        owner = identifier_owner(db, column, value, author_id)
         if owner:
-            logger.warning(
-                "Skipping %s %s for %s during identity persistence; already owned by %s", label, value, author_id, owner
-            )
+            logger.warning("Not copying %s %s to %s: author %s holds it", column, value, author_id, owner)
+            refused[column] = owner
             continue
         updates.append(f"{column} = COALESCE(NULLIF({column}, ''), ?)")
         params.append(value)
+    if result.author_name:
+        updates.append("name = COALESCE(NULLIF(name, ''), ?)")
+        params.append(result.author_name)
 
+    status, reason = result.status, result.reason
+    if "openalex_id" in refused:
+        owner_name = db.execute("SELECT name FROM authors WHERE id = ?", (refused["openalex_id"],)).fetchone()
+        status = "needs_manual_review"
+        reason = (
+            f"duplicate openalex_id {wanted['openalex_id']}: already assigned to "
+            f"'{owner_name[0] if owner_name else '?'}' ({refused['openalex_id']}); {reason}"
+        )[:1000]
+    status = sticky_resolution_status(db, author_id, status)
     updates.extend(
         [
             "id_resolution_status = ?",
             "id_resolution_method = ?",
             "id_resolution_confidence = ?",
+            "id_resolution_reason = ?",
             "id_resolution_evidence = ?",
             "id_resolution_updated_at = ?",
         ]
     )
     params.extend(
         [
-            sticky_resolution_status(db, author_id, result.status),
+            status,
             result.method,
             float(result.confidence or 0.0),
-            evidence_blob,
+            reason,
+            json.dumps(result.to_dict(), ensure_ascii=False),
             timestamp,
+            author_id,
         ]
     )
+    db.execute(f"UPDATE authors SET {', '.join(updates)} WHERE id = ?", params)  # noqa: S608 (fixed columns)
 
-    sql = f"UPDATE authors SET {', '.join(updates)} WHERE id = ?"
-    params.append(author_id)
-    try:
-        db.execute(sql, params)
-        # Caller-owns-transaction: no-op when persisted inside a gated unit
-        # (the caller commits the whole unit); commit standalone via the
-        # background-sweep callers. See db_write.commit_unless_gated.
-        commit_unless_gated(db, label="persist_identity_result")
-    except (sqlite3.IntegrityError, sqlite3.OperationalError) as exc:
-        logger.warning("persist_identity_result failed for %s: %s", author_id, exc)
+    after = db.execute(
+        f"SELECT {', '.join(columns)} FROM authors WHERE id = ?", (author_id,)  # noqa: S608 (fixed columns)
+    ).fetchone()
+    gained = [c for c in columns if not str(before[c] or "").strip() and str(after[c] or "").strip()]
 
-
+    profile = None
+    record = result.record
+    if record is not None and normalize_openalex_id(record.ids.get(OPENALEX) or "") == normalize_openalex_id(
+        str(after["openalex_id"] or "")
+    ):
+        profile = apply_author_profile_update(db, author_id, record)
+    if gained:
+        # Identifier acquisition is the author's equivalent of a paper insert: it
+        # joins the hydration lane now, not at a later maintenance sweep.
+        enqueue_pending_author_hydration(db, author_id, priority="low", reason="identity_resolved")
+    commit_unless_gated(db, label="persist_identity_result")
+    return {"status": status, "refused": refused, "gained": gained, "profile": profile}

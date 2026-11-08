@@ -34,7 +34,11 @@ from alma.api.models import (
     ErrorResponse,
 )
 from alma.application import authors as authors_app
-from alma.application.author_identity import sticky_resolution_status
+from alma.application.author_identity import (
+    persist_identity_result,
+    resolve_author_identity,
+    sticky_resolution_status,
+)
 from alma.application.author_merge import MergeRefused
 from alma.application.followed_authors import (
     apply_follow_state,
@@ -56,11 +60,7 @@ from alma.core.operations.batch_outcome import batch_outcome
 from alma.core.resolution import (
     get_author_sample_titles as _shared_get_author_sample_titles,
 )
-from alma.core.resolution import (
-    resolve_author_identity,
-    resolve_paper_openalex_work,
-    summarize_author_resolution,
-)
+from alma.core.resolution import resolve_paper_openalex_work
 from alma.core.scholar_access import ScholarIntent, scholarly_client
 from alma.core.sql_helpers import standalone_paper_sql
 from alma.core.time import utcnow
@@ -300,105 +300,6 @@ def _get_author_sample_titles(db: sqlite3.Connection, author_id: str, limit: int
     return _shared_get_author_sample_titles(db, author_id, limit=limit)
 
 
-def _apply_author_resolution_result(
-    db: sqlite3.Connection,
-    author_id: str,
-    result,
-) -> None:
-    """Persist a shared author-resolution result onto an author row."""
-    updates: list[str] = []
-    params: list[Any] = []
-
-    if result.author_name:
-        updates.append("name = COALESCE(NULLIF(name, ''), ?)")
-        params.append(result.author_name)
-    if result.openalex_id:
-        updates.append("openalex_id = COALESCE(NULLIF(openalex_id, ''), ?)")
-        params.append(_norm_oaid(result.openalex_id))
-    if result.scholar_id:
-        updates.append("scholar_id = COALESCE(NULLIF(scholar_id, ''), ?)")
-        params.append(result.scholar_id)
-    if result.orcid:
-        normalized_orcid = normalize_orcid(result.orcid)
-        if normalized_orcid:
-            owner = db.execute(
-                """
-                SELECT id
-                FROM authors
-                WHERE lower(trim(orcid)) = lower(?)
-                  AND id != ?
-                LIMIT 1
-                """,
-                (normalized_orcid, author_id),
-            ).fetchone()
-            if owner:
-                logger.warning(
-                    "Skipping ORCID %s for %s during author resolution; already owned by %s",
-                    normalized_orcid,
-                    author_id,
-                    owner["id"] if isinstance(owner, sqlite3.Row) else owner[0],
-                )
-            else:
-                updates.append("orcid = COALESCE(NULLIF(orcid, ''), ?)")
-                params.append(normalized_orcid)
-
-    updates.append("id_resolution_status = ?")
-    params.append(sticky_resolution_status(db, author_id, result.status))
-    updates.append("id_resolution_reason = ?")
-    params.append(summarize_author_resolution(result))
-    updates.append("id_resolution_updated_at = ?")
-    params.append(utcnow().isoformat())
-
-    params.append(author_id)
-    db.execute(f"UPDATE authors SET {', '.join(updates)} WHERE id = ?", tuple(params))
-    # The selected candidate's profile goes through THE profile writer (ledger 106
-    # step 6b): this function used to write a second, narrower copy of it.
-    record = (result.openalex_profile or {}).get("record")
-    if record is not None:
-        from alma.application.author_profile import apply_author_profile_update
-
-        apply_author_profile_update(db, author_id, record)
-    if result.openalex_id or result.scholar_id or result.orcid:
-        # Identifier acquisition is the author equivalent of a paper insert:
-        # durably join the normal hydration lane now, rather than requiring a
-        # later maintenance sweep to discover the new work.
-        from alma.services.author_hydrate import enqueue_pending_author_hydration
-
-        enqueue_pending_author_hydration(
-            db,
-            author_id,
-            priority="low",
-            reason="identity_resolved",
-        )
-
-
-def _summarize_hierarchical_identity(result) -> str:
-    """Build the persisted reason from the current hierarchical identity bundle."""
-    details = [
-        str(e.detail or "").strip()
-        for e in list(getattr(result, "evidence", []) or [])[:4]
-        if str(e.detail or "").strip()
-    ]
-    if not details:
-        if getattr(result, "author_name", None):
-            details.append(f"No confident identity match found for {result.author_name}")
-        else:
-            details.append("No confident identity match found")
-    confidence = float(getattr(result, "confidence", 0.0) or 0.0)
-    if confidence:
-        details.append(f"confidence={confidence:.2f}")
-    openalex_id = str(getattr(result, "openalex_id", "") or "").strip()
-    if openalex_id:
-        details.append(f"openalex={_norm_oaid(openalex_id)}")
-    scholar_id = str(getattr(result, "scholar_id", "") or "").strip()
-    if scholar_id:
-        details.append(f"scholar={scholar_id}")
-    orcid = normalize_orcid(str(getattr(result, "orcid", "") or "")) or ""
-    if orcid:
-        details.append(f"orcid={orcid}")
-    return "; ".join(details)[:1000]
-
-
 def _load_author_refresh_target(
     db: sqlite3.Connection,
     requested_author_id: str,
@@ -424,12 +325,13 @@ def _resolve_and_persist_author_identity(
     job_id: str | None = None,
     use_semantic_scholar_evidence: bool | None = None,
 ):
-    """Run the current identity resolver once and persist its own evidence."""
+    """Resolve the author through THE identity ladder once and persist the answer.
+
+    The ladder's one OpenAlex lookup also says whether a stored id still exists
+    (the separate existence probe is gone) and brings the profile record, which
+    the caller reuses instead of fetching it again (``record``).
+    """
     from alma.api.scheduler import add_job_log
-    from alma.application.author_identity import (
-        persist_identity_result,
-        resolve_identity_hierarchical,
-    )
 
     before_openalex = _norm_oaid(str(row["openalex_id"] or "").strip()) or None
     before_scholar = str(row["scholar_id"] or "").strip() or None
@@ -448,10 +350,7 @@ def _resolve_and_persist_author_identity(
             step="identity_scope",
             data={"use_semantic_scholar": False},
         )
-    # The resolver trusts a stored id at full confidence, so an id OpenAlex no
-    # longer has would read as resolved while nothing can ever be fetched.
-    dead_openalex = bool(before_openalex) and openalex_author_exists(before_openalex) is False
-    hierarchical = resolve_identity_hierarchical(
+    identity = resolve_author_identity(
         db,
         author_id=author_id,
         author_name=str(row["name"] or "").strip() or None,
@@ -460,36 +359,26 @@ def _resolve_and_persist_author_identity(
         orcid=before_orcid,
         use_semantic_scholar=semantic_scholar_enabled,
         use_orcid=_id_settings["orcid_enabled"],
-        use_preprints=semantic_scholar_enabled,
     )
     # Nothing found while a source could not be asked (outage, 429): the
     # resolver says `error`, never `no_match` (ledger 106 step 6a). The job fails
-    # loudly and the row keeps its state; a later refresh asks again.
-    if hierarchical.status == "error":
-        failed = ", ".join(sorted({str(e.source) for e in hierarchical.source_errors})) or "a source"
+    # loudly and the row keeps its state; a later refresh asks again. A stored id
+    # OpenAlex answered "no such author" for is an answer, persisted below.
+    if identity.status == "error" and not identity.openalex_id_gone:
+        failed = ", ".join(sorted({str(e.source) for e in identity.source_errors})) or "a source"
         raise RuntimeError(f"Could not ask {failed}. Nothing was changed, try again later.")
 
-    # Identity resolution (network) is done above — gate the two writes
-    # (evidence row + reason) as one IMMEDIATE unit. persist_identity_result
-    # uses commit_unless_gated, so it no-ops inside this section (we own the
-    # commit) instead of committing mid-unit.
+    # Network is done above; ONE gated unit writes ids, status, reason, evidence
+    # and the lookup's profile (THE identity writer).
     with write_section(db, label="resolve_and_persist_author_identity"):
-        persist_identity_result(db, author_id, hierarchical)
-        db.execute(
-            "UPDATE authors SET id_resolution_reason = ? WHERE id = ?",
-            (_summarize_hierarchical_identity(hierarchical), author_id),
-        )
-        if dead_openalex:
-            _set_resolution_status(
-                db, author_id, "error", f"OpenAlex has no author {before_openalex}."
-            )
+        written = persist_identity_result(db, author_id, identity)
 
     # What the row now holds, not what the resolver named: persistence keeps a stored
     # id, so a different one here would send the refresh to an identity no author
     # row owns, and the works outcome, which keys on the row, would match nothing.
-    after_openalex = before_openalex or _norm_oaid(str(hierarchical.openalex_id or "").strip()) or None
-    after_scholar = str(hierarchical.scholar_id or before_scholar or "").strip() or None
-    after_orcid = normalize_orcid(str(hierarchical.orcid or before_orcid or "")) or None
+    after_openalex = before_openalex or _norm_oaid(str(identity.openalex_id or "").strip()) or None
+    after_scholar = str(identity.scholar_id or before_scholar or "").strip() or None
+    after_orcid = normalize_orcid(str(identity.orcid or before_orcid or "")) or None
     identity_changed = (
         before_openalex != after_openalex
         or before_scholar != after_scholar
@@ -499,19 +388,18 @@ def _resolve_and_persist_author_identity(
     if job_id:
         add_job_log(
             job_id,
-            (
-                f"Identity resolution: method={hierarchical.method}, "
-                f"confidence={round(hierarchical.confidence, 3)}, "
-                f"status={hierarchical.status}"
-            ),
+            f"Identity resolution: method={identity.method}, confidence={round(identity.confidence, 3)}, status={identity.status}",
             step="identity_resolution",
-            data=hierarchical.to_dict(),
+            data={**identity.to_dict(), "written": written},
         )
 
     return {
-        "identity": hierarchical,
+        "identity": identity,
         "openalex_id": after_openalex,
         "identity_changed": identity_changed,
+        # The writer's profile summary when the lookup's record was the row's own
+        # author; None means the caller still has to refresh the profile.
+        "profile": written["profile"],
     }
 
 
@@ -1085,7 +973,7 @@ def _refresh_author_cache_impl(
     # update after their works landed.
     from alma.application.author_profile import refresh_author_centroid_safe
 
-    if openalex_id:
+    if openalex_id and identity_result["profile"] is None:  # the identity writer did not write it already
         try:
             _apply_author_profile_from_openalex(
                 db,
@@ -1199,7 +1087,7 @@ def _refresh_author_identity_profile_impl(
     )
     openalex_id = identity_result["openalex_id"] or (str(row["openalex_id"] or "").strip() or None)
 
-    if openalex_id:
+    if openalex_id and identity_result["profile"] is None:  # the identity writer did not write it already
         try:
             _apply_author_profile_from_openalex(
                 db,
@@ -1217,7 +1105,7 @@ def _refresh_author_identity_profile_impl(
                     level="WARNING",
                     step="profile_refresh",
                 )
-    elif job_id:
+    elif job_id and not openalex_id:
         add_job_log(
             job_id,
             f"Skipped profile refresh for {author_name}: no OpenAlex ID after identity resolution",
@@ -1366,11 +1254,10 @@ def _deep_refresh_all_impl(
     # Pre-classify rows. Only truly malformed rows (empty id) are
     # skipped up-front; import-only placeholders without upstream IDs
     # are *kept* so the inner identity-resolution cascade gets a
-    # chance to find their OpenAlex ID by searching by name across the
-    # papers we already have for them (`resolve_identity_hierarchical`
-    # → `resolve_openalex_candidates_from_metadata`, which queries
-    # OpenAlex works by title and inspects each work's `authorships`
-    # to match the placeholder's display name).
+    # chance to find their OpenAlex ID through the identity ladder's name
+    # rung (`application/author_identity.resolve_author_identity`): the
+    # corpus's own authorships under this name first, then validated
+    # title samples (same paper, author named on it).
     work_items: list[tuple[str, str, str | None]] = []
     for row in rows:
         author_id = (row["id"] or "").strip()
@@ -2007,14 +1894,13 @@ def follow_author_from_paper(
                 sample_titles=[str(paper_row["title"] or "").strip()],
                 use_semantic_scholar=settings["semantic_scholar_enabled"],
                 use_orcid=settings["orcid_enabled"],
-                use_scholar_scrape_auto=settings["scholar_scrape_auto_enabled"],
             )
             resolved_openalex = resolution.openalex_id or (_norm_oaid(matched_openalex) if matched_openalex else None)
             resolved_scholar = resolution.scholar_id or None
             resolved_orcid = resolution.orcid or matched_orcid
             primary_id = resolved_scholar or resolved_openalex or resolved_orcid
             status_value = resolution.status if resolution.status != "no_match" else "resolved_manual"
-            reason_value = summarize_author_resolution(resolution) or "Author followed from paper"
+            reason_value = resolution.reason or "Author followed from paper"
         if not primary_id:
             raise HTTPException(
                 status_code=422,
@@ -2042,7 +1928,7 @@ def follow_author_from_paper(
                 # resolution is None on the fast path (identity came straight from
                 # the paper authorship) — the background sweep enriches instead.
                 if resolution is not None:
-                    _apply_author_resolution_result(db, author_id, resolution)
+                    persist_identity_result(db, author_id, resolution)
                 db.execute(
                     """
                     UPDATE authors
@@ -2212,7 +2098,6 @@ def create_author(
                 orcid=orcid,
                 use_semantic_scholar=settings["semantic_scholar_enabled"],
                 use_orcid=settings["orcid_enabled"],
-                use_scholar_scrape_auto=settings["scholar_scrape_auto_enabled"],
             )
         except Exception as exc:
             logger.warning(
@@ -2244,7 +2129,7 @@ def create_author(
         name = name or primary_id
         now_iso = utcnow().isoformat()
         status_value = resolution.status if resolution.status != "no_match" else "resolved_manual"
-        reason_value = summarize_author_resolution(resolution) or "Author created"
+        reason_value = resolution.reason or "Author created"
 
         # One serialized write unit (process writer gate + BEGIN IMMEDIATE +
         # lock retry via run_write_unit). The existence checks live INSIDE
@@ -3290,39 +3175,17 @@ def _resolve_identifiers_bulk_optimized(
             )
 
             # Gate this author's write window (BEGIN IMMEDIATE + writer gate);
-            # the duplicate-check SELECT inside sees the unit's own snapshot.
+            # THE identity writer refuses an OpenAlex id another author holds
+            # and sends this one to review (it used to be checked here, again).
             with write_section(db, label="bulk id resolution"):
-                duplicate = False
-                resolved_openalex = _norm_oaid(str(resolution.openalex_id or ""))
-                if resolved_openalex:
-                    existing = db.execute(
-                        "SELECT id, name FROM authors WHERE lower(openalex_id) = lower(?) AND id != ?",
-                        (resolved_openalex, author_id),
-                    ).fetchone()
-                    if existing:
-                        duplicate = True
-                        _set_resolution_status(
-                            db,
-                            author_id,
-                            "needs_manual_review",
-                            f"duplicate openalex_id {resolved_openalex} — already assigned to '{existing['name']}' ({existing['id']})",
-                        )
-                        summary["duplicate"] += 1
-
-                if not duplicate:
-                    _apply_author_resolution_result(db, author_id, resolution)
-                    if resolution.openalex_profile:
-                        summary["enriched"] += 1
-                    if resolution.status == "resolved_auto":
-                        summary["resolved_auto"] += 1
-                    elif resolution.status == "needs_manual_review":
-                        summary["needs_manual_review"] += 1
-                    elif resolution.status == "no_match":
-                        summary["no_match"] += 1
-                    elif resolution.status == "error":
-                        summary["error"] += 1  # a source could not be asked: retried later
-                    else:
-                        summary["resolved_auto"] += 1 if resolution.updates else 0
+                written = persist_identity_result(db, author_id, resolution)
+            if "openalex_id" in written["refused"]:
+                summary["duplicate"] += 1
+            else:
+                if written["profile"] is not None:
+                    summary["enriched"] += 1
+                if written["status"] in ("resolved_auto", "needs_manual_review", "no_match", "error"):
+                    summary[written["status"]] += 1  # error: a source could not be asked, retried later
         except Exception as exc:
             summary["error"] += 1
             try:
@@ -4022,51 +3885,36 @@ def repair_author(
             sample_titles=_get_author_sample_titles(db, author_id, limit=6),
             use_semantic_scholar=settings["semantic_scholar_enabled"],
             use_orcid=settings["orcid_enabled"],
-            use_scholar_scrape_auto=settings["scholar_scrape_auto_enabled"],
         )
-
-        resolved_openalex = _norm_oaid(str(resolution.openalex_id or ""))
-        if resolved_openalex:
-            duplicate = db.execute(
-                "SELECT id, name FROM authors WHERE lower(openalex_id) = lower(?) AND id != ?",
-                (resolved_openalex, author_id),
-            ).fetchone()
-            if duplicate:
-                duplicate_id = duplicate["id"] if isinstance(duplicate, sqlite3.Row) else duplicate[0]
-                duplicate_name = duplicate["name"] if isinstance(duplicate, sqlite3.Row) else duplicate[1]
-                with write_section(db, label="repair_author duplicate"):
-                    _set_resolution_status(
-                        db,
-                        author_id,
-                        "needs_manual_review",
-                        f"duplicate openalex_id {resolved_openalex} — already assigned to '{duplicate_name}' ({duplicate_id})",
-                    )
-                return {
-                    "author_id": author_id,
-                    "repaired_fields": [],
-                    "openalex_id": current_openalex,
-                    "scholar_id": current_scholar,
-                    "refreshed": False,
-                    "refresh_result": None,
-                    "status": "needs_manual_review",
-                    "resolution": {
-                        "status": resolution.status,
-                        "reason": summarize_author_resolution(resolution),
-                        "confidence": resolution.confidence,
-                    },
-                }
 
         # Persist the resolution in its own gated unit BEFORE the refresh:
         # _refresh_author_cache_impl self-gates and rolls back any uncommitted
         # state on entry, so the resolution must already be committed (network
-        # for the resolution happened above, outside this section).
+        # for the resolution happened above, outside this section). THE identity
+        # writer refuses an OpenAlex id another author holds (review, owner named).
         with write_section(db, label="repair_author apply resolution"):
-            _apply_author_resolution_result(db, author_id, resolution)
+            written = persist_identity_result(db, author_id, resolution)
+        if "openalex_id" in written["refused"]:
+            return {
+                "author_id": author_id,
+                "repaired_fields": [],
+                "openalex_id": current_openalex,
+                "scholar_id": current_scholar,
+                "refreshed": False,
+                "refresh_result": None,
+                "status": "needs_manual_review",
+                "resolution": {
+                    "status": resolution.status,
+                    "reason": resolution.reason,
+                    "confidence": resolution.confidence,
+                },
+            }
+        stored = db.execute("SELECT openalex_id, scholar_id, orcid, name FROM authors WHERE id = ?", (author_id,)).fetchone()
         after_state = {
-            "openalex_id": _norm_oaid(str(resolution.openalex_id or current_openalex or "")) or None,
-            "scholar_id": str(resolution.scholar_id or current_scholar or "").strip() or None,
-            "orcid": str(resolution.orcid or current_orcid or "").strip() or None,
-            "name": str(resolution.author_name or current_name or "").strip() or None,
+            "openalex_id": _norm_oaid(str(stored["openalex_id"] or "")) or None,
+            "scholar_id": str(stored["scholar_id"] or "").strip() or None,
+            "orcid": str(stored["orcid"] or "").strip() or None,
+            "name": str(stored["name"] or "").strip() or None,
         }
         for field_name in ("openalex_id", "scholar_id", "orcid", "name"):
             if (before_state.get(field_name) or None) != (after_state.get(field_name) or None):
@@ -4075,7 +3923,7 @@ def repair_author(
         current_openalex = after_state["openalex_id"]
         current_scholar = after_state["scholar_id"]
         if resolution.reason:
-            resolution_notes.append(summarize_author_resolution(resolution))
+            resolution_notes.append(resolution.reason)
 
         refreshed = False
         refresh_result: dict | None = None
@@ -4121,7 +3969,7 @@ def repair_author(
             "status": "completed" if repaired_fields or refreshed else ("needs_manual_review" if not current_openalex else "noop"),
             "resolution": {
                 "status": resolution.status,
-                "reason": summarize_author_resolution(resolution),
+                "reason": resolution.reason,
                 "confidence": resolution.confidence,
             },
         }

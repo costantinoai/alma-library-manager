@@ -18,8 +18,6 @@ from alma.config import (
     get_fetch_year,
 )
 from alma.core.database import _init_authors_db
-from alma.core.resolution import resolve_author_identity, summarize_author_resolution
-from alma.core.time import utcnow
 from alma.openalex.client import fetch_works_for_author, upsert_papers
 
 
@@ -37,59 +35,6 @@ def _settings() -> dict:
     DEPRECATED: Use alma.config.get_all_settings() directly.
     """
     return get_all_settings()
-
-
-def _resolve_author_openalex_id(
-    db_path: str,
-    *,
-    author_id: str,
-    author_name: str,
-) -> str | None:
-    """Resolve and persist the best OpenAlex id for a local author row."""
-    conn = _init_authors_db(db_path)
-    try:
-        row = conn.execute(
-            "SELECT openalex_id FROM authors WHERE id = ?",
-            (author_id,),
-        ).fetchone()
-        existing_openalex_id = (row[0] if row and row[0] else "") or ""
-    finally:
-        conn.close()
-
-    if existing_openalex_id:
-        return existing_openalex_id
-
-    conn = _init_authors_db(db_path)
-    try:
-        resolution = resolve_author_identity(
-            conn,
-            author_id=author_id,
-            author_name=author_name,
-            openalex_id=existing_openalex_id or None,
-        )
-        resolved_openalex_id = resolution.openalex_id or None
-        if resolved_openalex_id:
-            conn.execute(
-                """
-                UPDATE authors
-                SET openalex_id = ?,
-                    id_resolution_status = ?,
-                    id_resolution_reason = ?,
-                    id_resolution_updated_at = ?
-                WHERE id = ?
-                """,
-                (
-                    resolved_openalex_id,
-                    resolution.status,
-                    summarize_author_resolution(resolution),
-                    utcnow().isoformat(),
-                    author_id,
-                ),
-            )
-            conn.commit()
-        return resolved_openalex_id
-    finally:
-        conn.close()
 
 
 def fetch_publications_by_id(
@@ -136,11 +81,11 @@ def fetch_publications_by_id(
     # If caller didn't specify, use centralized setting; otherwise keep explicit value
     if from_year is None:
         from_year = get_fetch_year()
-    openalex_id = existing_oa or _resolve_author_openalex_id(
-        authors_db_path,
-        author_id=author_id,
-        author_name=name,
-    )
+    # Identity is the identity ladder's job (application/author_identity.py),
+    # which the caller ran before reaching this fallback: without a stored
+    # OpenAlex id there is nothing to fetch here (this path used to run the
+    # resolver a second time and write the answer with a raw commit).
+    openalex_id = existing_oa
     if not openalex_id:
         return []
     works = fetch_works_for_author(openalex_id, from_year)

@@ -42,6 +42,27 @@ def _json_or_none(value: Any) -> str | None:
         return None
 
 
+#: The author columns that hold an external identity (one owner each).
+IDENTIFIER_COLUMNS = frozenset({"openalex_id", "orcid", "semantic_scholar_id", "scholar_id"})
+
+
+def identifier_owner(db: sqlite3.Connection, column: str, value: str, author_id: str) -> str | None:
+    """The OTHER author row that already holds this identifier, if any (case-insensitive).
+
+    THE ownership rule for every identifier write (ledger 106 step 6d): an id
+    another author holds is never copied, the way out is a merge. Before, the
+    resolution writer, the identity writer, the profile writer and two route
+    callers each had their own copy of this check.
+    """
+    if column not in IDENTIFIER_COLUMNS:
+        raise ValueError(f"not an identifier column: {column}")
+    row = db.execute(
+        f"SELECT id FROM authors WHERE lower(trim({column})) = lower(?) AND id != ? LIMIT 1",  # noqa: S608 (fixed set)
+        (value, author_id),
+    ).fetchone()
+    return (row["id"] if isinstance(row, sqlite3.Row) else row[0]) if row else None
+
+
 def apply_author_profile_update(
     db: sqlite3.Connection,
     author_id: str,
@@ -111,27 +132,13 @@ def apply_author_profile_update(
 
         normalized = normalize_orcid(orcid)
         if normalized:
-            owner = db.execute(
-                """
-                SELECT id, openalex_id, name
-                FROM authors
-                WHERE lower(trim(orcid)) = lower(?)
-                  AND id != ?
-                LIMIT 1
-                """,
-                (normalized, author_key),
-            ).fetchone()
+            owner = identifier_owner(db, "orcid", normalized, author_key)
             if owner is None:
                 fields.append("orcid = COALESCE(NULLIF(TRIM(orcid), ''), ?)")
                 params.append(normalized)
                 changed.append("orcid")
             else:
-                logger.warning(
-                    "Skipping ORCID %s for %s; already held by author %s",
-                    normalized,
-                    author_key,
-                    owner["id"] if isinstance(owner, sqlite3.Row) else owner[0],
-                )
+                logger.warning("Skipping ORCID %s for %s; already held by author %s", normalized, author_key, owner)
 
     # Counters belong to ONE source (ledger 106 step 6c). OpenAlex owns them for
     # any author it has a profile for: its numbers only go up (MAX), so a dip
