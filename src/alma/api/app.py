@@ -134,6 +134,11 @@ async def lifespan(app: FastAPI):
 
     init_db_schema()
 
+    # Outgoing-call ledger: the one writer of `source_calls`, on its own thread.
+    from alma.core.call_log import start_flusher
+
+    start_flusher()
+
     from alma.api.routes.backup import clear_stale_export_snapshots
 
     clear_stale_export_snapshots(get_db_path())
@@ -187,6 +192,10 @@ async def lifespan(app: FastAPI):
         shutdown_scheduler()
     except Exception as e:
         logger.warning(f"Scheduler shutdown error: {e}")
+    # After the scheduler, so the last calls its jobs made are written too.
+    from alma.core.call_log import stop_flusher
+
+    stop_flusher()
 
 
 # ============================================================================
@@ -327,8 +336,13 @@ async def log_requests(request: Request, call_next):
     if not request.headers.get("X-Alma-Poll") and is_user_activity_path(request.url.path):
         touch_user_activity()
 
-    # Process request
-    response = await call_next(request)
+    # Process request. Outgoing calls made while serving it are logged under
+    # this request in the outgoing-call ledger (`core.call_log`); a job it
+    # starts logs its own calls under its job id.
+    from alma.core.call_log import request_scope
+
+    with request_scope(request.method, request.url.path):
+        response = await call_next(request)
 
     # Health assessment is precomputed, never rebuilt by a GET. Successful
     # mutations debounce one background refresh through the shared coordinator;

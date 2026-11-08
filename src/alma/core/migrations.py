@@ -2080,6 +2080,20 @@ def _m_0058_hold_reconcile_for_the_repair(conn: sqlite3.Connection) -> None:
         )
 
 
+def _m_0060_source_calls(conn: sqlite3.Connection) -> None:
+    """The outgoing-call ledger (ledger 106 item i, 2026-11-08).
+
+    One row per HTTP attempt ALMa sends to an outside service, linked to its
+    Activity job. The statements are the owner's DDL (``core.call_log``), the
+    same ones the bootstrap runs, so a migrated database and a fresh one are
+    identical. Additive and repeat-safe; no data to move.
+    """
+    from alma.core.call_log import SOURCE_CALLS_DDL
+
+    for statement in SOURCE_CALLS_DDL:
+        conn.execute(statement)
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "papers_columns", _m_0001_papers_columns),
     (2, "papers_status_relabels", _m_0002_papers_status_relabels),
@@ -2140,6 +2154,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (57, "paper_same_work", _m_0057_paper_same_work),
     (58, "hold_reconcile_for_the_repair", _m_0058_hold_reconcile_for_the_repair),
     (59, "recency_default_005", _m_0059_recency_default_005),
+    (60, "source_calls", _m_0060_source_calls),
 ]
 
 #: The schema version a fully-migrated (or freshly-bootstrapped) DB carries.

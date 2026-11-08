@@ -191,6 +191,56 @@ def get_operation_logs(
     return entries
 
 
+@router.get(
+    "/{job_id}/calls",
+    summary="Outgoing calls of one operation",
+    description=(
+        "One row per HTTP attempt the operation sent to an outside service, oldest "
+        "first: source, endpoint (credentials stripped), status, latency, response "
+        "size, attempt, Retry-After, whether a key was sent and accepted, and the "
+        "start of the body for a failed call. Rows are written a few seconds after "
+        "the call and kept 14 days."
+    ),
+)
+def get_operation_calls(
+    job_id: str,
+    response: Response,
+    cursor: str | None = Query(None, description="Cursor for pagination"),
+    limit: int = Query(100, ge=1, le=500),
+    db: sqlite3.Connection = Depends(get_db),
+    user: dict = Depends(get_current_user),
+):
+    from alma.core.call_log import list_job_calls
+
+    try:
+        after_id = int(cursor) if cursor else None
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid cursor") from None
+    rows, next_after, has_more = list_job_calls(db, job_id, limit=limit, after_id=after_id)
+    response.headers["X-Has-More"] = "true" if has_more else "false"
+    if next_after is not None:
+        response.headers["X-Next-Cursor"] = str(next_after)
+    return rows
+
+
+@router.get(
+    "/{job_id}/calls/summary",
+    summary="Outgoing calls of one operation, counted per source",
+    description=(
+        "Per source: calls, failed, retries, 429s, calls with a key, calls whose "
+        "key was refused (401/403), total latency and response bytes."
+    ),
+)
+def get_operation_call_summary(
+    job_id: str,
+    db: sqlite3.Connection = Depends(get_db),
+    user: dict = Depends(get_current_user),
+):
+    from alma.core.call_log import job_call_summary
+
+    return job_call_summary(db, job_id)
+
+
 @router.delete(
     "/{job_id}",
     summary="Dismiss an operation from Activity",

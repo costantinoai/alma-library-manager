@@ -30,6 +30,7 @@ import { parseAlmaTimestamp } from '@/lib/utils'
 import { cn } from '@/lib/utils'
 import { SCRIM } from '@/components/ui/scrim'
 import { api } from '@/api/client'
+import { ActivityOutgoingCalls } from '@/components/ActivityOutgoingCalls'
 import { RowButton } from '@/components/ui/row-button'
 import { Button } from '@/components/ui/button'
 
@@ -1113,6 +1114,9 @@ function OperationDetailView({
           </details>
         </div>
       )}
+
+      {/* ── OUTGOING CALLS ── (hidden when the operation made none) */}
+      <ActivityOutgoingCalls jobId={job.job_id} active={active} />
 
       {/* ── LOG STREAM TOOLBAR ── */}
       <div className="sticky top-0 z-local flex flex-wrap items-center gap-2 border-b border-slate-200 bg-surface-cool-0/95 px-4 py-2 backdrop-blur">

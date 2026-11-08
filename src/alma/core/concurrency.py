@@ -41,6 +41,7 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
+from alma.core.call_log import CallOrigin, bind_origin, current_origin
 from alma.core.job_policy import policy_for
 
 # The running background job's nested fan-out budget, or None on the interactive
@@ -87,20 +88,22 @@ def bounded_max_workers(requested: int) -> int:
     return max(1, min(requested, int(budget)))
 
 
-def _publish_job_context(budget: int | None, reserve: int) -> None:
+def _publish_job_context(budget: int | None, reserve: int, origin: CallOrigin) -> None:
     """`ThreadPoolExecutor` initializer: re-bind the job's context in a worker
     thread, because contextvars don't cross the thread boundary.
 
-    Two values travel: the fan-out budget, so a *nested* `bounded_thread_pool`
-    created inside a fanned-out task inherits the same ceiling; and the
-    unattended run's credit reserve, so a worker's provider calls stop at the
-    same line the run itself would (task 85 — otherwise a fanned-out lane spends
-    the headroom its own run is protecting).
+    Three values travel: the fan-out budget, so a *nested* `bounded_thread_pool`
+    created inside a fanned-out task inherits the same ceiling; the unattended
+    run's credit reserve, so a worker's provider calls stop at the same line the
+    run itself would (task 85 — otherwise a fanned-out lane spends the headroom
+    its own run is protecting); and the caller of the outgoing calls (the job or
+    request), so a worker's calls are logged under it (`core.call_log`).
     """
     from alma.core.provider_quota import _background_reserve
 
     _job_fanout_budget.set(budget)
     _background_reserve.set(reserve)
+    bind_origin(origin)
 
 
 def bounded_thread_pool(
@@ -118,7 +121,8 @@ def bounded_thread_pool(
         max_workers=workers,
         thread_name_prefix=thread_name_prefix or "alma-fanout",
         # Propagate the job's context: the budget so nested pools stay capped,
-        # the reserve so fanned-out provider calls stop where the run would.
+        # the reserve so fanned-out provider calls stop where the run would,
+        # the caller so the workers' outgoing calls are logged under it.
         initializer=_publish_job_context,
-        initargs=(budget, active_background_reserve()),
+        initargs=(budget, active_background_reserve(), current_origin()),
     )

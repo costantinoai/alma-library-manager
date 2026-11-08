@@ -1513,6 +1513,13 @@ def init_db_schema() -> None:
                 "CREATE INDEX IF NOT EXISTS idx_operation_logs_job_time ON operation_logs(job_id, timestamp DESC)"
             )
 
+            # Outgoing-call ledger: one row per HTTP attempt to an outside
+            # service, linked to its Activity job (`core.call_log`).
+            from alma.core.call_log import SOURCE_CALLS_DDL
+
+            for statement in SOURCE_CALLS_DDL:
+                conn.execute(statement)
+
             # ==============================================================
             # CACHING: Library-derived artifact cache
             # ==============================================================

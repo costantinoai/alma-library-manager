@@ -148,10 +148,17 @@ def owns_job_thread(job_id: str):
     Health rebuild) must too: without it the orphan sweep and the in-flight
     checks see a row whose worker is quietly busy for over 300 s as ownerless,
     and close it while the work goes on (Codex review of ledger 113).
+
+    The block is also the job's scope in the outgoing-call ledger: every
+    request the thread sends meanwhile is logged under ``job_id``
+    (``core.call_log.job_scope``).
     """
+    from alma.core.call_log import job_scope
+
     _register_running_thread(job_id)
     try:
-        yield
+        with job_scope(job_id):
+            yield
     finally:
         _unregister_running_thread(job_id)
 
@@ -2769,13 +2776,14 @@ def _operation_log_retention_days() -> int:
         return 30
 
 
-def run_db_housekeeping(conn: sqlite3.Connection) -> dict[str, object]:
-    """Prune stale ``operation_logs`` + incremental-vacuum on an OPEN connection.
+def run_db_housekeeping(conn: sqlite3.Connection, *, job_id: str | None = None) -> dict[str, object]:
+    """Prune stale ``operation_logs`` and ``source_calls`` + incremental-vacuum on an OPEN connection.
 
     The single source of truth for the housekeeping pass, shared by the daily
     ``db_maintenance_periodic`` scheduler job and the on-demand ``housekeeping``
     maintenance task (task-29 Checkpoint C). Caller owns connection lifecycle
-    and Activity status; this just does the two cheap steps and reports counts.
+    and Activity status; this does the cheap steps and reports counts. With
+    ``job_id``, a step that deletes rows also writes its own Activity log line.
     """
     summary: dict[str, object] = {}
     # Operation log retention — committed in its own transaction so the VACUUM
@@ -2790,6 +2798,30 @@ def run_db_housekeeping(conn: sqlite3.Connection) -> dict[str, object]:
         summary["operation_logs_retention_days"] = retention_days
     except sqlite3.OperationalError as exc:
         logger.warning("operation_logs prune skipped: %s", exc)
+
+    # Outgoing-call ledger retention (owner, 2026-11-08: 14 days).
+    try:
+        from alma.core.call_log import SOURCE_CALL_RETENTION_DAYS, prune_source_calls
+
+        pruned = prune_source_calls(conn, older_than_days=SOURCE_CALL_RETENTION_DAYS)
+        summary["source_calls_pruned"] = pruned
+        summary["source_calls_retention_days"] = SOURCE_CALL_RETENTION_DAYS
+        if job_id:
+            add_job_log(
+                job_id,
+                f"Deleted {pruned} outgoing-call row(s) older than {SOURCE_CALL_RETENTION_DAYS} days",
+                step="source_calls_pruned",
+                data={"deleted": pruned, "retention_days": SOURCE_CALL_RETENTION_DAYS},
+            )
+    except sqlite3.Error as exc:
+        logger.warning("source_calls prune skipped: %s", exc)
+        if job_id:
+            add_job_log(
+                job_id,
+                f"Outgoing-call prune skipped: {type(exc).__name__}: {exc}",
+                step="source_calls_pruned",
+                level="warning",
+            )
 
     # Paper PDF files no row points at any more (a deleted paper, a merge that
     # kept the root's own file, an abandoned upload). Files only — no writes.
@@ -2845,7 +2877,7 @@ def db_maintenance_periodic() -> None:
 
         conn = open_db_connection()
         try:
-            summary = run_db_housekeeping(conn)
+            summary = run_db_housekeeping(conn, job_id=job_id)
         finally:
             conn.close()
         set_job_status(
@@ -3464,38 +3496,37 @@ def schedule_immediate(job_id: str, func, *args, **kwargs) -> bool:
     def _wrapped():
         # Register the worker thread *before* anything else so a concurrent
         # `kill_job_thread(job_id)` can inject JobCancelled even if the job
-        # is still in the pre-run set_job_status / DB roundtrip below.
-        _register_running_thread(job_id)
-        # Bound this job's nested fan-out (any ThreadPoolExecutor it spawns) to
-        # its policy budget for the duration of the runner. Visible only to
-        # `core.concurrency.bounded_thread_pool` calls on this worker thread, so
-        # interactive request-path fan-out is untouched. Resolved from the job's
-        # own operation_key — fail-open (no clamp) when unclassified.
-        operation_key = (get_job_status(job_id) or {}).get("operation_key")
-        try:
-            with enter_job_fanout(operation_key):
-                _run_job_body()
-        except JobCancelled:
-            set_job_status(
-                job_id,
-                status="cancelled",
-                cancel_requested=True,
-                finished_at=utcnow().isoformat(),
-                message="Operation cancelled",
-                result={"success": False, "cancelled": True},
-            )
-        except Exception as exc:
-            logger.exception("Immediate job %s failed: %s", job_id, exc)
-            set_job_status(
-                job_id,
-                status="failed",
-                finished_at=utcnow().isoformat(),
-                error=str(exc),
-                message=f"Failed: {str(exc)[:300]}",
-            )
-            raise
-        finally:
-            _unregister_running_thread(job_id)
+        # is still in the pre-run set_job_status / DB roundtrip below. The same
+        # block scopes the job's outgoing calls (`owns_job_thread`).
+        with owns_job_thread(job_id):
+            # Bound this job's nested fan-out (any ThreadPoolExecutor it spawns) to
+            # its policy budget for the duration of the runner. Visible only to
+            # `core.concurrency.bounded_thread_pool` calls on this worker thread, so
+            # interactive request-path fan-out is untouched. Resolved from the job's
+            # own operation_key — fail-open (no clamp) when unclassified.
+            operation_key = (get_job_status(job_id) or {}).get("operation_key")
+            try:
+                with enter_job_fanout(operation_key):
+                    _run_job_body()
+            except JobCancelled:
+                set_job_status(
+                    job_id,
+                    status="cancelled",
+                    cancel_requested=True,
+                    finished_at=utcnow().isoformat(),
+                    message="Operation cancelled",
+                    result={"success": False, "cancelled": True},
+                )
+            except Exception as exc:
+                logger.exception("Immediate job %s failed: %s", job_id, exc)
+                set_job_status(
+                    job_id,
+                    status="failed",
+                    finished_at=utcnow().isoformat(),
+                    error=str(exc),
+                    message=f"Failed: {str(exc)[:300]}",
+                )
+                raise
 
     def _run_job_body():
         # The actual run, executed inside the fan-out budget context above.
