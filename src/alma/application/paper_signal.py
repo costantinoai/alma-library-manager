@@ -528,11 +528,11 @@ def recompute_library_signal_scores(
     save or rating shifts the library centroid + topic weights, so every row's
     score can move. This is the single canonical writer of the column.
 
-    It runs OFF the read path (43.2). Homes:
-      * the mutation paths that invalidate the inputs — save / rate — call it
-        post-commit;
-      * the periodic recommendation refresh keeps it converged for indirect
-        invalidations (feedback, embedding/centroid fills).
+    It runs OFF the read path (43.2) and off every request: its one home is
+    the periodic recommendation refresh, which converges it after saves,
+    ratings, feedback and embedding/centroid fills. A whole-Library rescore
+    inside a rating request took up to 6.6 s under load (117 item 5e);
+    `tests/test_library_signal_rescore.py` keeps it out of requests.
 
     ``only_missing=True`` scores just never-computed rows (cheap fill for a
     freshly-saved paper); the default full recompute is for input-changing

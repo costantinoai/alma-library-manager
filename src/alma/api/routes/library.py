@@ -291,16 +291,8 @@ def update_saved_paper(
             )
 
     run_write_unit(db, _persist, label="library_update_saved")
-    # A rating change is a direct paper_signal input; refresh the cache
-    # post-commit, off the read path (43.2). Only when the rating actually
-    # changed — pure notes/metadata edits don't move the signal.
-    if rating is not None:
-        try:
-            from alma.application.paper_signal import recompute_library_signal_scores
-
-            recompute_library_signal_scores(db)
-        except Exception as exc:
-            logger.debug("signal recompute after rating skipped: %s", exc)
+    # No signal rescore here: like/add and this rating all leave the stored
+    # score to the periodic refresh (117 item 5e, owner 2026-11-27).
     updated = db.execute(
         "SELECT * FROM papers WHERE id = ?",
         (root_id,),
