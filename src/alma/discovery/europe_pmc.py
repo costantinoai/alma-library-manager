@@ -17,6 +17,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from alma.core.fetch_outcome import SourceRequestError, request_json
 from alma.core.http_sources import get_source_http_client
 from alma.core.scoring_math import rank_score
 from alma.core.utils import canonical_lookup_doi, normalize_doi
@@ -108,6 +109,11 @@ def search_works(
     ``from_year`` and ``open_access_only`` are pushed into the query string
     server-side rather than filtered locally, so the page we pay for is already
     the page we want.
+
+    ``[]`` only when Europe PMC answered with no match (or the query was
+    empty). A failed request (transport error, timeout, non-200, a body
+    without a ``resultList``) raises `SourceRequestError`, never "no results"
+    (ledger 106 item 3c); network-off and quota refusals propagate unchanged.
     """
     query = (query or "").strip()
     if not query:
@@ -129,23 +135,21 @@ def search_works(
         "pageSize": min(max(int(limit), 1), _MAX_PAGE_SIZE),
     }
 
-    try:
-        resp = get_source_http_client("europe_pmc").get("/search", params=params, timeout=20)
-        if resp.status_code != 200:
-            logger.warning(
-                "Europe PMC search returned HTTP %d for query %r",
-                resp.status_code,
-                query[:80],
-            )
-            return []
-        payload = resp.json() or {}
-    except Exception as exc:
-        logger.warning("Europe PMC search failed for %r: %s", query[:80], exc)
-        return []
-
-    rows = ((payload.get("resultList") or {}).get("result")) or []
+    payload = request_json(
+        get_source_http_client("europe_pmc"),
+        "/search",
+        source="europe_pmc",
+        what="Europe PMC search",
+        params=params,
+        timeout=20,
+        miss_statuses=(),
+    )
+    result_list = payload.get("resultList") if isinstance(payload, dict) else None
+    rows = result_list.get("result") if isinstance(result_list, dict) else None
+    if rows is None and isinstance(result_list, dict):
+        rows = []  # a `resultList` is an answer; no `result` inside it is no rows
     if not isinstance(rows, list):
-        return []
+        raise SourceRequestError("Europe PMC search answer has no resultList", source="europe_pmc")
 
     out: list[dict] = []
     total = max(len(rows), 1)

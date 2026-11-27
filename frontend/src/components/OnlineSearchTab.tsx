@@ -56,7 +56,7 @@ import {
 import { byWeightedDesc } from '@/lib/sort'
 import { PaperCard, type PaperCardPaper, SkeletonPaperCard } from '@/components/shared'
 import type { PaperReaction } from '@/components/discovery/PaperActionBar'
-import { toast, errorToast} from '@/hooks/useToast'
+import { toast, errorToast, stillRunningToast } from '@/hooks/useToast'
 import { useOfferUndo, usePaperUndo } from '@/hooks/usePaperUndo'
 import { usePaperVenueFollow } from '@/hooks/usePaperVenueFollow'
 import {
@@ -67,6 +67,7 @@ import {
   fetchAuthorTopCitedWorks,
   followAuthor,
   onlineAuthorSearch,
+  isStillRunning,
   onlineImportSave,
   onlineImportSearchStream,
   rejectAuthorSuggestion,
@@ -75,6 +76,7 @@ import {
   type AuthorSuggestion,
   type OnlineAuthorSearchResult,
   type OnlineSearchItem,
+  type SourceFailureKind,
   type ScoreBreakdown,
   type VenueSearchResult,
 } from '@/api/client'
@@ -97,6 +99,28 @@ interface SourceProgress {
   count: number
   ms?: number
   error?: string
+  kind?: SourceFailureKind
+}
+
+/** What a failed source shows next to its name. The backend names the kind
+ *  (`core/fetch_outcome.failure_kind`); the detail stays in the tooltip. */
+const FAILURE_KIND_LABEL: Record<SourceFailureKind, string> = {
+  unreachable: 'unreachable',
+  timeout: 'timeout',
+  rate_limited: 'rate-limited',
+  http_error: 'server error',
+  malformed: 'unreadable answer',
+  refused: 'not asked',
+  skipped: 'not asked',
+  internal: 'error',
+}
+
+function failureLabel(progress: SourceProgress): string {
+  const detail = progress.error ?? ''
+  // A skipped source says why in its detail (quota spent, 429 cooldown).
+  if (/429|rate.?limit/i.test(detail)) return 'rate-limited'
+  if (/quota/i.test(detail)) return 'quota spent'
+  return progress.kind ? FAILURE_KIND_LABEL[progress.kind] ?? 'error' : 'error'
 }
 
 // ---------------------------------------------------------------------------
@@ -412,6 +436,7 @@ export function OnlineSearchTab({
               count: 0,
               ms: event.ms,
               error: event.error,
+              kind: event.kind,
             },
           }))
         } else if (event.type === 'final') {
@@ -500,6 +525,13 @@ export function OnlineSearchTab({
           collection_name: collectionName.trim() || undefined,
           collection_ids: collectionIds,
         })
+        if (isStillRunning(resp)) {
+          // The job keeps going: the row stops spinning without claiming a
+          // state, and the result lands in Activity (and the lists, once it ends).
+          setRowStates((prev) => ({ ...prev, [key]: { ...(prev[key] ?? IDLE), pending: false } }))
+          stillRunningToast('Save still running')
+          return
+        }
         const before = rowStates[key] ?? IDLE
         setRowStates((prev) => ({
           ...prev,
@@ -840,12 +872,8 @@ export function OnlineSearchTab({
                 )}
                 {progress.status === 'timeout' && <span className="text-warning-500">· timeout</span>}
                 {progress.status === 'error' && (
-                  <span className="text-critical-500">
-                    {/* Fail-fast S2 lanes raise on HTTP 429 — name the
-                        condition instead of a generic "error". */}
-                    · {/429|rate.?limit/i.test(progress.error ?? '')
-                      ? 'rate-limited'
-                      : /quota/i.test(progress.error ?? '') ? 'quota spent' : 'error'}
+                  <span className="text-critical-500" title={progress.error}>
+                    · {failureLabel(progress)}
                   </span>
                 )}
               </span>

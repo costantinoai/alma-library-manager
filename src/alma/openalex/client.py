@@ -58,7 +58,7 @@ def _normalize_openalex_author_id(author_id: str) -> str:
     return normalize_openalex_id(author_id)
 
 
-def _normalize_openalex_work_id(work_id: str) -> str:
+def normalize_openalex_work_id(work_id: str) -> str:
     """Normalize an OpenAlex work ID by stripping URL prefixes."""
     if not work_id:
         return work_id
@@ -83,7 +83,7 @@ def _work_id_to_int(work_id: str) -> int | None:
     silently drop those rows rather than corrupting the references
     table with sentinel values.
     """
-    norm = _normalize_openalex_work_id(work_id or "")
+    norm = normalize_openalex_work_id(work_id or "")
     if not norm or len(norm) < 2 or norm[0] not in ("W", "w"):
         return None
     try:
@@ -426,11 +426,11 @@ def work_belongs_to_paper(conn: sqlite3.Connection, paper_id: str, work_id: str 
     and passes. Polluted author tables (one paper holding 200+ authors of other
     works) are what this stops from growing.
     """
-    want = _normalize_openalex_work_id(str(work_id or "").strip()).upper()
+    want = normalize_openalex_work_id(str(work_id or "").strip()).upper()
     if not want:
         return True
     row = conn.execute("SELECT openalex_id FROM papers WHERE id = ?", (paper_id,)).fetchone()
-    have = _normalize_openalex_work_id(str((row[0] if row else "") or "").strip()).upper()
+    have = normalize_openalex_work_id(str((row[0] if row else "") or "").strip()).upper()
     return not have or have == want
 
 
@@ -454,7 +454,7 @@ def _write_authorships(
         mark_authorships_incomplete,
     )
 
-    wid = _normalize_openalex_work_id(str(work_id or "").strip()).lower()
+    wid = normalize_openalex_work_id(str(work_id or "").strip()).lower()
     lookup_key = f"openalex:{wid}" if wid else ""
     if incomplete:
         stored = conn.execute(
@@ -573,7 +573,7 @@ def _upsert_single_paper(conn: sqlite3.Connection, w: dict) -> str | None:
     #    that resolved by DOI/title then set openalex_id to the bare
     #    form would hit `UNIQUE constraint failed: papers.openalex_id`
     #    against any row already storing the bare form.
-    openalex_id = _normalize_openalex_work_id((w.get("openalex_id") or "").strip()) or None
+    openalex_id = normalize_openalex_work_id((w.get("openalex_id") or "").strip()) or None
     doi = normalize_doi((w.get("doi") or "").strip()) or None
     url = (w.get("pub_url") or "").strip()
     journal = clean_display_text((w.get("journal") or "").strip())
@@ -1296,7 +1296,7 @@ def fetch_works_outcome(
     def key_of(value: str) -> str:
         if by == "doi":
             return (_norm_doi(value) or "").lower()
-        return _normalize_openalex_work_id(str(value or "")).upper()
+        return normalize_openalex_work_id(str(value or "")).upper()
 
     requested: dict[str, str] = {}  # normalised key -> the caller's own string
     for raw in ids:
@@ -1435,7 +1435,7 @@ def batch_fetch_works_by_openalex_ids(
     outcome callers that record a "no match" must use.
     """
     outcome = fetch_works_outcome(work_ids, by="openalex_id", batch_size=batch_size, max_workers=max_workers)
-    return {_normalize_openalex_work_id(k).upper(): w for k, w in outcome.rows_by_requested_id.items()}
+    return {normalize_openalex_work_id(k).upper(): w for k, w in outcome.rows_by_requested_id.items()}
 
 
 def batch_fetch_referenced_works_for_openalex_ids(
@@ -1447,7 +1447,7 @@ def batch_fetch_referenced_works_for_openalex_ids(
     clean_ids: list[str] = []
     seen: set[str] = set()
     for wid in work_ids:
-        value = _normalize_openalex_work_id(wid or "")
+        value = normalize_openalex_work_id(wid or "")
         key = value.lower()
         if not value or key in seen:
             continue
@@ -1476,11 +1476,11 @@ def batch_fetch_referenced_works_for_openalex_ids(
             if resp.status_code == 200:
                 out: dict[str, list[str]] = {}
                 for work in (resp.json() or {}).get("results") or []:
-                    work_id = _normalize_openalex_work_id(str(work.get("id") or ""))
+                    work_id = normalize_openalex_work_id(str(work.get("id") or ""))
                     if not work_id:
                         continue
                     ref_ids = [
-                        _normalize_openalex_work_id(str(ref_id or ""))
+                        normalize_openalex_work_id(str(ref_id or ""))
                         for ref_id in (work.get("referenced_works") or [])
                     ]
                     out[work_id] = [ref_id for ref_id in ref_ids if ref_id]
@@ -1580,7 +1580,7 @@ def backfill_missing_publication_references(
 
     openalex_to_papers: dict[str, list[str]] = {}
     for row in rows:
-        openalex_id = _normalize_openalex_work_id(str(row["openalex_id"] or ""))
+        openalex_id = normalize_openalex_work_id(str(row["openalex_id"] or ""))
         paper_id = str(row["id"] or "").strip()
         if not openalex_id or not paper_id:
             continue
@@ -1591,7 +1591,7 @@ def backfill_missing_publication_references(
         batch_size=batch_size,
         max_workers=max_workers,
     )
-    from alma.services.corpus_rehydrate import _write_ledger
+    from alma.services.corpus_rehydrate import write_ledger
 
     papers_updated = 0
     references_inserted = 0
@@ -1610,7 +1610,7 @@ def backfill_missing_publication_references(
                     # OpenAlex has the work but it lists ZERO references — terminal
                     # (42.1). Stamp it so the paper leaves the pool; without this it
                     # matches `pr.paper_id IS NULL` forever and the op never drains.
-                    _write_ledger(
+                    write_ledger(
                         conn,
                         paper_id=paper_id,
                         source=_REFERENCES_SOURCE,
@@ -1811,7 +1811,7 @@ def complete_capped_authorships(works: list[dict]) -> list[dict]:
     still_capped = 0
     for index in capped:
         listed = works[index]
-        work_id = _normalize_openalex_work_id(str(listed.get("id") or ""))
+        work_id = normalize_openalex_work_id(str(listed.get("id") or ""))
         full: dict | None = None
         if work_id:
             try:
@@ -1849,35 +1849,35 @@ def fetch_citing_works_for_openalex_id(
     caller is expected to push it through ``_normalize_work`` (or its
     equivalent) before persisting or returning to the UI.
 
-    Returns ``[]`` on empty input, network errors, or non-200 responses
-    so callers can fall back to local data without an exception.
+    Returns ``[]`` on empty input, a 404 or a valid empty answer. A failed
+    request (transport, timeout, other status, malformed answer) raises
+    `SourceRequestError`; network-off and quota refusals propagate.
     """
-    normalized = _normalize_openalex_work_id(work_id or "")
+    normalized = normalize_openalex_work_id(work_id or "")
     if not normalized:
         return []
     bounded = max(1, min(int(limit or 30), 200))
     sort_param = "cited_by_count:desc" if sort_by_citations else "publication_date:desc"
-    try:
-        client = get_client()
-        resp = client.get(
-            "/works",
-            params={
-                "filter": f"cites:{normalized}",
-                "per-page": bounded,
-                "sort": sort_param,
-                "select": _WORKS_SELECT_FIELDS,
-            },
-            timeout=30,
-        )
-    except Exception as exc:
-        logger.warning("OpenAlex cites:%s fetch failed: %s", normalized, exc)
+    what = f"OpenAlex cites:{normalized}"
+    payload = request_json(
+        get_client(),
+        "/works",
+        source="openalex",
+        what=what,
+        params={
+            "filter": f"cites:{normalized}",
+            "per-page": bounded,
+            "sort": sort_param,
+            "select": _WORKS_SELECT_FIELDS,
+        },
+        timeout=30,
+    )
+    if payload is None:
         return []
-    if resp.status_code != 200:
-        logger.warning(
-            "OpenAlex cites:%s returned %d", normalized, resp.status_code
-        )
-        return []
-    return complete_capped_authorships(list((resp.json() or {}).get("results") or []))
+    results = payload.get("results") if isinstance(payload, dict) else None
+    if not isinstance(results, list):
+        raise SourceRequestError(f"{what}: no results list", source="openalex")
+    return complete_capped_authorships(results)
 
 
 def fetch_referenced_works_for_openalex_id(
@@ -1889,24 +1889,43 @@ def fetch_referenced_works_for_openalex_id(
 
     Two-step: pull the seed's ``referenced_works`` list (just W-IDs),
     then batch-fetch each target's metadata via
-    ``batch_fetch_works_by_openalex_ids``. Capped at ``limit`` so we
+    ``fetch_works_outcome``. Capped at ``limit`` so we
     don't pull a 1000-citation review's full bibliography just to
     populate a sidebar.
 
-    Returns ``[]`` on empty input, network errors, or non-200 responses.
+    Returns ``[]`` on empty input, a 404 seed or a seed with no
+    references. A failed request for the seed or any target raises
+    `SourceRequestError`; network-off and quota refusals propagate.
     """
-    normalized = _normalize_openalex_work_id(work_id or "")
+    normalized = normalize_openalex_work_id(work_id or "")
     if not normalized:
         return []
-    refs_by_seed = batch_fetch_referenced_works_for_openalex_ids(
-        [normalized], batch_size=1, max_workers=1
+    what = f"OpenAlex references of {normalized}"
+    seed = request_json(
+        get_client(),
+        f"/works/{normalized}",
+        source="openalex",
+        what=what,
+        params={"select": "id,referenced_works"},
+        timeout=30,
     )
-    ref_ids = refs_by_seed.get(normalized, [])
+    if seed is None:
+        return []
+    raw_refs = seed.get("referenced_works") if isinstance(seed, dict) else None
+    if not isinstance(raw_refs, list):
+        raise SourceRequestError(f"{what}: no referenced_works list", source="openalex")
+    ref_ids = [r for r in (normalize_openalex_work_id(str(ref or "")) for ref in raw_refs) if r]
     if not ref_ids:
         return []
     bounded = max(1, min(int(limit or 30), 200))
     target_ids = ref_ids[:bounded]
-    works_by_id = batch_fetch_works_by_openalex_ids(target_ids)
+    outcome = fetch_works_outcome(target_ids, by="openalex_id")
+    if outcome.retryable_ids:
+        raise SourceRequestError(
+            f"{what}: {len(outcome.retryable_ids)} of {len(target_ids)} referenced works failed to fetch",
+            source="openalex",
+        )
+    works_by_id = outcome.rows_by_requested_id
     # Preserve the OpenAlex-declared reference order so the caller can
     # render the bibliography in publication order.
     return [
@@ -2078,9 +2097,9 @@ def _normalize_work(w: dict) -> dict:
         "keywords": keywords,
         "referenced_works": (
             [
-                _normalize_openalex_work_id(str(ref_id or ""))
+                normalize_openalex_work_id(str(ref_id or ""))
                 for ref_id in ((w or {}).get("referenced_works") or [])
-                if _normalize_openalex_work_id(str(ref_id or ""))
+                if normalize_openalex_work_id(str(ref_id or ""))
             ]
             if "referenced_works" in (w or {})
             else None

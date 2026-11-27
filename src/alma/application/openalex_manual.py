@@ -34,9 +34,9 @@ from alma.discovery.source_search import (
 from alma.openalex.client import (
     _WORKS_SELECT_FIELDS,
     _ensure_schema,
-    _normalize_openalex_work_id,
     _normalize_work,
     _upsert_single_paper,
+    normalize_openalex_work_id,
     search_authors,
 )
 from alma.openalex.http import get_client
@@ -138,7 +138,7 @@ def _fetch_work_by_openalex_id(openalex_work_id: str) -> dict | None:
     # `https://openalex.org/W…` URL), and the canonical path is also what
     # `_seed_sibling_resolve_cache` keys, so a preview-resolved work is a
     # guaranteed cache hit here.
-    wid = _normalize_openalex_work_id((openalex_work_id or "").strip()).upper()
+    wid = normalize_openalex_work_id((openalex_work_id or "").strip()).upper()
     if not wid:
         return None
     client = get_client()
@@ -737,6 +737,36 @@ def _decorate_candidates(db: sqlite3.Connection, candidates: list[dict]) -> list
     return decorated
 
 
+#: `failure_kind` words as a reader sees them in the "no source answered" line.
+_FAILURE_KIND_WORDS = {
+    "unreachable": "unreachable",
+    "timeout": "no answer in time",
+    "rate_limited": "rate-limited",
+    "http_error": "server error",
+    "malformed": "unreadable answer",
+    "refused": "not asked",
+    "skipped": "not asked",
+    "internal": "ALMa error",
+}
+
+
+def _no_source_answered_message(unanswered: list[tuple[str, str]]) -> str:
+    """The one line Find & add shows when every source failed.
+
+    Sources are grouped by failure kind; the per-source detail is already on
+    each ``source_error`` event and in the log. When nothing could even be
+    reached, the line says where to look.
+    """
+    by_kind: dict[str, list[str]] = {}
+    for source, kind in unanswered:
+        by_kind.setdefault(_FAILURE_KIND_WORDS.get(kind, "error"), []).append(source)
+    groups = "; ".join(f"{words}: {', '.join(sources)}" for words, sources in by_kind.items())
+    message = f"Search failed, no source answered ({groups})."
+    if {kind for _, kind in unanswered} <= {"unreachable", "timeout"}:
+        message += " Check the internet connection."
+    return message
+
+
 def stream_online_sources(
     db: sqlite3.Connection,
     query: str,
@@ -758,6 +788,14 @@ def stream_online_sources(
         {"type": "final", "items": [...ranked, dedup'd, Library state...], "total": <int>}
         {"type": "personal_fit", "items": [...the same items + like_score, score_breakdown...]}
         {"type": "personal_fit_error", "error": <str>}   # instead, when scoring failed
+        {"type": "error", "error": <str>}   # INSTEAD of `final`, when no source answered
+
+    Failure contract (ledger 106 item 3c): a source whose request failed ends
+    with ``source_error`` (or ``source_timeout``) and its reason. When every
+    attempted source failed, the stream ends with one ``error`` event naming
+    each source under its failure kind, and sends no ``final``: an outage must read
+    "search failed", never "no results". The Find & add tab already shows an
+    ``error`` event as its error state.
 
     Ranking contract (2026-06-04): `final` items are ordered by **query
     relevance** (`rank_by_query_relevance`: cross-source RRF + query-text
@@ -779,6 +817,8 @@ def stream_online_sources(
     source_settings = load_settings(db)
 
     raw_by_source: dict[str, list[dict]] = {}
+    # Sources that ended without an answer, each with its failure kind.
+    unanswered: list[tuple[str, str]] = []
 
     for event in stream_across_sources(
         raw_query,
@@ -809,8 +849,17 @@ def stream_online_sources(
                 "items": decorated,
                 "ms": event.get("ms"),
             }
-        elif ev_type in ("source_timeout", "source_error"):
+        elif ev_type == "source_error":
+            unanswered.append((str(event.get("source")), str(event.get("kind") or "error")))
             yield event
+        elif ev_type == "source_timeout":
+            unanswered.append((str(event.get("source")), "timeout"))
+            yield event
+
+    if unanswered and not raw_by_source:
+        # No source answered: an outage, not an empty result.
+        yield {"type": "error", "error": _no_source_answered_message(unanswered)}
+        return
 
     # Final pass: dedup across sources and rank by query relevance
     # (RRF + query-text match). The ranked list goes out as `final` at once:
@@ -1042,6 +1091,7 @@ def save_online_search_result(
     override_added_from: bool = False,
     collection_name: str | None = None,
     collection_ids: list[str] | None = None,
+    parent_job_id: str | None = None,
 ) -> dict:
     """Resolve a work + apply the shared add/like/love/dislike contract.
 
@@ -1082,6 +1132,10 @@ def save_online_search_result(
     runs INSIDE the same write unit, so the collection row + membership
     commit atomically with the library save. Ignored for dislike (nothing
     is saved to group).
+
+    ``parent_job_id`` — the background job running this save, forwarded to
+    ``add_to_library`` so the enrichment it schedules nests under that job
+    in Activity.
     """
     action = (action or "add").strip().lower()
     if action not in _ONLINE_SEARCH_ACTION_RATINGS:
@@ -1172,6 +1226,7 @@ def save_online_search_result(
                 added_from=added_from,
                 default_reading_status=default_reading_status,
                 override_added_from=override_added_from,
+                parent_job_id=parent_job_id,
             )
             for collection_id in selected_collection_ids:
                 library_app.insert_collection_item(db, collection_id, pid)

@@ -180,11 +180,11 @@ def paper_from_openalex(
         AUTHORSHIPS_CAPPED_KEY,
         _decode_abstract,
         _normalize_openalex_author_id,
-        _normalize_openalex_work_id,
+        normalize_openalex_work_id,
     )
 
     asked = _top_level(projection)
-    work_id = _normalize_openalex_work_id(str(raw.get("id") or ""))
+    work_id = normalize_openalex_work_id(str(raw.get("id") or ""))
     prov = Provenance("openalex", work_id or str(raw.get("doi") or ""), observed_at)
     rec = PaperRecord(source="openalex")
     if work_id:
@@ -264,7 +264,7 @@ def paper_from_openalex(
     # References: an empty list is a real "none" only when the advertised count is 0.
     if "referenced_works" in asked:
         refs = tuple(
-            _normalize_openalex_work_id(str(r)) for r in (raw.get("referenced_works") or []) if r
+            normalize_openalex_work_id(str(r)) for r in (raw.get("referenced_works") or []) if r
         )
         advertised = raw.get("referenced_works_count")
         if refs:

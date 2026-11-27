@@ -1381,15 +1381,15 @@ def _upsert_work(
     cheap pre-call `resolve_existing_paper_id` lookup.
     """
     from alma.openalex.client import (
-        _normalize_openalex_work_id,
         _upsert_single_paper,
+        normalize_openalex_work_id,
     )
 
     title = str(work.get("title") or "").strip()
     if not title:
         return None, False
 
-    oa_norm = _normalize_openalex_work_id(str(work.get("openalex_id") or "").strip()) or ""
+    oa_norm = normalize_openalex_work_id(str(work.get("openalex_id") or "").strip()) or ""
     doi_norm = normalize_doi(str(work.get("doi") or "").strip()) or ""
     year_raw = work.get("year")
     try:

@@ -12,6 +12,7 @@ from alma.ai.embedding_sources import EMBEDDING_SOURCE_SEMANTIC_SCHOLAR
 from alma.core.fetch_outcome import (
     IdentifierFetchOutcome,  # re-exported: callers import it from here
     SourceRequestError,
+    request_json,
 )
 from alma.core.http_sources import get_source_http_client
 from alma.core.network_policy import ExternalAccessError
@@ -806,69 +807,80 @@ def search_papers(
     Args:
         query: Search string (typically topic keywords).
         limit: Maximum number of results.
-        raise_on_rate_limit: When True, raises
-            ``SemanticScholarBatchError(status_code=429)`` after the
-            shared HTTP client exhausts its retries on a 429. Default
-            False preserves the legacy "silent empty list" behaviour
-            for non-critical callers (e.g. interactive search). The
-            hydration / vector-rescue paths pass True so a 429 marks
-            the work `retryable_error`, not `terminal_no_match`.
+        raise_on_rate_limit: Obsolete; kept so existing callers still bind.
+            Every failed request raises now (ledger 106 item 3c), a 429 as
+            ``SemanticScholarBatchError(status_code=429)``.
         max_retries: Per-call override of the shared client's retry
             budget. Interactive surfaces racing a lane deadline (Find &
             Add) pass a small value so congestion fails fast instead of
             sitting in the background-job backoff chain.
 
     Returns:
-        List of candidate dicts ready for ``_merge_candidate``. Empty
-        when no results, when the query was empty, or when a non-2xx
-        response was returned and `raise_on_rate_limit=False`.
+        List of candidate dicts ready for ``_merge_candidate``. ``[]`` only
+        when the query was empty or S2 answered with no match.
+
+    Raises:
+        SemanticScholarBatchError: (a `SourceRequestError`) the request failed:
+            transport error, timeout, a non-200 status (``status_code`` 429
+            when rate-limited) or a malformed body. Never read as "no results".
+        ExternalAccessError: network off / quota spent, unchanged.
     """
+    del raise_on_rate_limit  # every failure raises; see the docstring
     if not (query or "").strip():
         return []
 
+    body = _search_request(
+        "/paper/search",
+        params={
+            "query": query.strip(),
+            # Spec: `limit` must be <= 100, and the endpoint returns at most
+            # 1,000 relevance-ranked results in total across pagination.
+            "limit": min(limit, 100),
+            "fields": project_fields("paper.search"),
+        },
+        query=query,
+        timeout=15,
+        max_retries=max_retries,
+    )
+    results: list[dict] = []
+    total = max(len(body), 1)
+    for i, p in enumerate(body):
+        score = rank_score(i, total)
+        candidate = s2_to_candidate(p, score=score)
+        if candidate:
+            results.append(candidate)
+    return results
+
+
+def _search_request(endpoint: str, *, params: dict[str, Any], query: str, **kwargs: Any) -> list[dict]:
+    """One S2 search GET; returns the answer's ``data`` rows, or raises.
+
+    Shared by `search_papers` and `search_papers_bulk`. A transport error, a
+    timeout, a non-200 status (logged as a contract error) or a body without a
+    ``data`` list raises `SemanticScholarBatchError` (``status_code`` 429 when
+    rate-limited). A valid answer with no rows is ``[]``. Network-off and
+    quota refusals propagate unchanged.
+    """
     try:
-        resp = get_source_http_client("semantic_scholar").get(
-            "/paper/search",
-            params={
-                "query": query.strip(),
-                # Spec: `limit` must be <= 100, and the endpoint returns at most
-                # 1,000 relevance-ranked results in total across pagination.
-                "limit": min(limit, 100),
-                "fields": project_fields("paper.search"),
-            },
-            timeout=15,
-            max_retries=max_retries,
+        body = request_json(
+            get_source_http_client("semantic_scholar"),
+            endpoint,
+            source="semantic_scholar",
+            what=f"Semantic Scholar {endpoint} for {query[:60]!r}",
+            params=params,
+            miss_statuses=(),
+            on_error_response=lambda resp: log_contract_error(endpoint, resp, context=f"query={query[:60]!r}"),
+            **kwargs,
         )
-        if resp.status_code != 200:
-            log_contract_error("/paper/search", resp, context=f"query={query[:60]!r}")
-            if resp.status_code == 429 and raise_on_rate_limit:
-                raise SemanticScholarBatchError(
-                    f"Semantic Scholar /paper/search rate-limited "
-                    f"(HTTP 429) for query {query[:60]!r}",
-                    status_code=429,
-                )
-            logger.debug(
-                "Semantic Scholar search returned HTTP %d for query '%s'",
-                resp.status_code,
-                query[:80],
-            )
-            return []
-
-        papers = (resp.json() or {}).get("data") or []
-        results: list[dict] = []
-        total = max(len(papers), 1)
-        for i, p in enumerate(papers):
-            score = rank_score(i, total)
-            candidate = s2_to_candidate(p, score=score)
-            if candidate:
-                results.append(candidate)
-        return results
-
     except SemanticScholarBatchError:
         raise
-    except Exception as exc:
-        logger.warning("Semantic Scholar search failed: %s", exc)
-        return []
+    except SourceRequestError as exc:
+        # Re-typed so S2 callers keep catching the one S2 error class.
+        raise SemanticScholarBatchError(str(exc), status_code=exc.status_code) from exc
+    rows = body.get("data") if isinstance(body, dict) else None
+    if not isinstance(rows, list):
+        raise SemanticScholarBatchError(f"Semantic Scholar {endpoint} answer has no data list for {query[:60]!r}")
+    return [row for row in rows if isinstance(row, dict)]
 
 
 def search_papers_bulk(
@@ -900,6 +912,10 @@ def search_papers_bulk(
 
     All three are no-ops when left at their default (None / False), so
     existing callers see no change.
+
+    A failed search request raises `SemanticScholarBatchError` (see
+    `_search_request`); ``[]`` means S2 answered with no match. Network-off
+    and quota refusals propagate unchanged.
     """
     if not (query or "").strip():
         return []
@@ -949,69 +965,53 @@ def search_papers_bulk(
     if open_access_pdf:
         params["openAccessPdf"] = ""
 
-    try:
-        resp = get_source_http_client("semantic_scholar").get(
-            "/paper/search/bulk",
-            params=params,
-            timeout=20,
-        )
-        if resp.status_code != 200:
-            log_contract_error("/paper/search/bulk", resp, context=f"query={query[:60]!r}")
-            logger.debug(
-                "Semantic Scholar bulk search returned HTTP %d for query '%s'",
-                resp.status_code,
-                query[:80],
-            )
-            return []
-
-        papers = [row for row in ((resp.json() or {}).get("data") or []) if isinstance(row, dict)]
-        if not papers:
-            return []
-
-        # The pool arrives in publication-date order, which is NOT relevance.
-        # Reconstruct relevance locally from the text bulk already returned
-        # (title/abstract/authors are in BULK_FIELDS, so this is free) and keep
-        # the best matches — instead of taking the head of a date-sorted list.
-        query_norm, tokens = query_tokens(query)
-        ranked = sorted(
-            papers,
-            key=lambda row: query_match_score(query_norm, tokens, _match_view(row)),
-            reverse=True,
-        )
-
-        # Hydrate ONLY the slice we intend to return, in one `/paper/batch`.
-        # That call is what carries `tldr` and the SPECTER2 vector, which bulk
-        # cannot return at all — and hydrating at retrieval is what keeps the
-        # scorer from seeing a vector-less candidate (task 61 F2).
-        keep = max(1, int(limit))
-        shortlist = ranked[: min(len(ranked), max(keep, keep * 2))]
-        hydrated_by_id = fetch_papers_batch(
-            [str(row.get("paperId") or "").strip() for row in shortlist],
-            fields=FIELDS,
-        )
-
-        out: list[dict] = []
-        total = max(len(shortlist), 1)
-        for i, paper in enumerate(shortlist):
-            paper_id = str(paper.get("paperId") or "").strip()
-            if paper_id and paper_id in hydrated_by_id:
-                paper = hydrated_by_id[paper_id]
-            # Server-side `year` already applied; this is a belt-and-braces
-            # guard for rows whose year disagrees with publicationDate.
-            if from_year is not None:
-                year = paper.get("year")
-                try:
-                    if year is not None and int(year) < int(from_year):
-                        continue
-                except (TypeError, ValueError):
-                    pass
-            candidate = s2_to_candidate(paper, score=rank_score(i, total))
-            if candidate:
-                out.append(candidate)
-        return out[:keep]
-    except Exception as exc:
-        logger.warning("Semantic Scholar bulk search failed: %s", exc)
+    papers = _search_request("/paper/search/bulk", params=params, query=query, timeout=20)
+    if not papers:
         return []
+
+    # The pool arrives in publication-date order, which is NOT relevance.
+    # Reconstruct relevance locally from the text bulk already returned
+    # (title/abstract/authors are in BULK_FIELDS, so this is free) and keep
+    # the best matches — instead of taking the head of a date-sorted list.
+    query_norm, tokens = query_tokens(query)
+    ranked = sorted(
+        papers,
+        key=lambda row: query_match_score(query_norm, tokens, _match_view(row)),
+        reverse=True,
+    )
+
+    # Hydrate ONLY the slice we intend to return, in one `/paper/batch`.
+    # That call is what carries `tldr` and the SPECTER2 vector, which bulk
+    # cannot return at all — and hydrating at retrieval is what keeps the
+    # scorer from seeing a vector-less candidate (task 61 F2). Hydration is
+    # enrichment: an id the batch could not serve keeps its bulk row (the
+    # search itself answered), and the hydration sweep fills it later.
+    keep = max(1, int(limit))
+    shortlist = ranked[: min(len(ranked), max(keep, keep * 2))]
+    hydrated_by_id = fetch_papers_batch(
+        [str(row.get("paperId") or "").strip() for row in shortlist],
+        fields=FIELDS,
+    )
+
+    out: list[dict] = []
+    total = max(len(shortlist), 1)
+    for i, paper in enumerate(shortlist):
+        paper_id = str(paper.get("paperId") or "").strip()
+        if paper_id and paper_id in hydrated_by_id:
+            paper = hydrated_by_id[paper_id]
+        # Server-side `year` already applied; this is a belt-and-braces
+        # guard for rows whose year disagrees with publicationDate.
+        if from_year is not None:
+            year = paper.get("year")
+            try:
+                if year is not None and int(year) < int(from_year):
+                    continue
+            except (TypeError, ValueError):
+                pass
+        candidate = s2_to_candidate(paper, score=rank_score(i, total))
+        if candidate:
+            out.append(candidate)
+    return out[:keep]
 
 
 def fetch_related_papers(doi: str, limit: int = 20) -> list[dict]:

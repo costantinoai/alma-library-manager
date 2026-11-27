@@ -8,7 +8,9 @@ from time import perf_counter
 from typing import Any
 
 from alma.core.concurrency import bounded_thread_pool
+from alma.core.fetch_outcome import SourceRequestError, failure_kind
 from alma.core.http_sources import bind_source_diagnostics, get_source_http_client
+from alma.core.network_policy import ExternalAccessError, require_network_access
 from alma.core.scoring_math import clamp as _clamp
 from alma.core.scoring_math import query_match_score, rrf_weight
 from alma.core.scoring_math import query_tokens as build_query_tokens
@@ -448,19 +450,35 @@ def search_across_sources(
         timing and timeout info:
             ``per_source_ms``: {source_name: wall_clock_ms}
             ``timed_out_sources``: [source_name, ...]
+            ``failed_sources``: [{"source", "kind", "reason"}, ...] — every enabled
+                                source that gave no answer: its request
+                                failed, it missed the deadline, or it was
+                                skipped (quota spent, 429 cooldown).
             ``slowest_source``: (source_name, ms) of the slowest returned
                                 source (excludes timeouts).
+
+    Failure contract (ledger 106 item 3c): a source that failed is never read
+    as "no results". When some sources answered, their hits are returned and
+    the failed ones are listed in ``failed_sources``. When NO enabled source
+    answered, this raises `SourceRequestError` (``source="all"``) naming each
+    source and its reason. Network switched off raises
+    `NetworkAccessDisabledError` before anything is asked; an
+    `ExternalAccessError` from any source (quota refusal) propagates. ``[]``
+    means the sources answered and matched nothing (or the query was empty,
+    or the user disabled every source).
     """
     query = (query or "").strip()
     if not query:
         return []
 
+    require_network_access("discovery source search")
     enabled = resolve_source_policy(settings)
     if not any(enabled.values()):
         return []
 
     # Per-source limit is intentionally bounded to avoid request explosions.
     per_source_limit = max(3, min(25, limit))
+    skipped: list[tuple[str, str]] = []
     source_calls = _build_source_calls(
         query,
         per_source_limit=per_source_limit,
@@ -468,7 +486,11 @@ def search_across_sources(
         settings=settings,
         semantic_scholar_mode=semantic_scholar_mode,
         enabled=enabled,
+        skipped=skipped,
     )
+    failed_sources: list[dict[str, str]] = [
+        {"source": source_name, "kind": "skipped", "reason": reason} for source_name, reason in skipped
+    ]
 
     per_source_ms: dict[str, int] = {}
 
@@ -513,13 +535,30 @@ def search_across_sources(
             source_name = future_map[future]
             try:
                 items = future.result() or []
+            except ExternalAccessError:
+                raise  # network off / quota refusal: stops the caller
             except Exception as exc:
-                logger.debug("Source search failed (%s): %s", source_name, exc)
-                items = []
+                # Never read as "no results". A provider failure is recorded
+                # with its kind; anything else is ALMa's own fault and is
+                # logged with the trace.
+                kind = failure_kind(exc)
+                if kind == "internal":
+                    logger.warning("Source search crashed (%s): %s", source_name, exc, exc_info=exc)
+                else:
+                    logger.info("Source search failed (%s, %s): %s", source_name, kind, exc)
+                failed_sources.append({"source": source_name, "kind": kind, "reason": str(exc)})
+                continue
             results_by_source.append((source_name, items))
         for future in not_done:
             source_name = future_map[future]
             timed_out_sources.append(source_name)
+            failed_sources.append(
+                {
+                    "source": source_name,
+                    "kind": "timeout",
+                    "reason": f"no answer within the {deadline:.0f} s lane deadline",
+                }
+            )
             logger.debug(
                 "source %s did not return before lane deadline (%.1fs); dropped",
                 source_name,
@@ -538,9 +577,18 @@ def search_across_sources(
     if diagnostics is not None:
         diagnostics["per_source_ms"] = dict(per_source_ms)
         diagnostics["timed_out_sources"] = list(timed_out_sources)
+        diagnostics["failed_sources"] = list(failed_sources)
         if per_source_ms:
             slowest = max(per_source_ms.items(), key=lambda kv: kv[1])
             diagnostics["slowest_source"] = {"source": slowest[0], "duration_ms": slowest[1]}
+
+    if not results_by_source and failed_sources:
+        # Nobody answered: an outage, not an empty result.
+        raise SourceRequestError(
+            "Every search source failed: "
+            + "; ".join(f"{row['source']}: {row['reason']}" for row in failed_sources),
+            source="all",
+        )
 
     return _merge_candidates_from_sources(
         results_by_source,
@@ -569,7 +617,18 @@ def stream_across_sources(
         {"type": "source_pending",  "source": <name>}            # at lane start
         {"type": "source_complete", "source": <name>, "items": [...], "ms": <int>}
         {"type": "source_timeout",  "source": <name>, "ms": <int>}
-        {"type": "source_error",    "source": <name>, "error": <str>, "ms": <int>}
+        {"type": "source_error",    "source": <name>, "kind": <str>, "error": <str>, "ms": <int>}
+
+    ``kind`` is `core.fetch_outcome.failure_kind`'s one word (``unreachable``,
+    ``timeout``, ``rate_limited``, ``http_error``, ``malformed``, ``refused``,
+    ``internal``) or ``skipped`` for a source not asked (quota spent, 429
+    cooldown); ``error`` is the detail.
+
+    Every enabled source ends with exactly one event; a source whose request
+    failed (the adapters raise `SourceRequestError`, ledger 106 item 3c) ends
+    with ``source_error`` and its reason, never ``source_complete`` with no
+    items. Network switched off raises `NetworkAccessDisabledError` before the
+    first event.
 
     The caller is responsible for the candidate-merge / dedup / ranking
     layer; this function only fans out and yields raw items so the UI
@@ -580,6 +639,9 @@ def stream_across_sources(
     if not query:
         return
 
+    # Network off: raise before any event, so the caller shows "network is
+    # off" instead of an empty result list.
+    require_network_access("discovery source search")
     enabled = resolve_source_policy(settings)
     if not any(enabled.values()):
         return
@@ -605,7 +667,7 @@ def stream_across_sources(
         yield {"type": "source_pending", "source": source_name}
     # An enabled source skipped before it started ends at once, with its reason.
     for source_name, reason in skipped:
-        yield {"type": "source_error", "source": source_name, "error": reason, "ms": 0}
+        yield {"type": "source_error", "source": source_name, "kind": "skipped", "error": reason, "ms": 0}
 
     executor = bounded_thread_pool(
         max(1, min(6, len(source_calls))),
@@ -626,8 +688,13 @@ def stream_across_sources(
         try:
             items = future.result() or []
         except Exception as exc:
-            logger.debug("source %s errored: %s", source_name, exc)
-            return {"type": "source_error", "source": source_name, "error": str(exc), "ms": ms}
+            kind = failure_kind(exc)
+            if kind == "internal":
+                # Not a provider answer: ALMa's own fault, logged with the trace.
+                logger.warning("Source search crashed (%s): %s", source_name, exc, exc_info=exc)
+            else:
+                logger.info("Source search failed (%s, %s): %s", source_name, kind, exc)
+            return {"type": "source_error", "source": source_name, "kind": kind, "error": str(exc), "ms": ms}
         return {"type": "source_complete", "source": source_name, "items": items, "ms": ms}
 
     try:

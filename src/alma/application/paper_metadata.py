@@ -14,7 +14,7 @@ from typing import Any
 from alma.core.paper_field_state import authorships_incomplete
 from alma.core.time import utcnow
 from alma.core.utils import normalize_doi
-from alma.openalex.client import _normalize_openalex_work_id, upsert_work_sidecars
+from alma.openalex.client import normalize_openalex_work_id, upsert_work_sidecars
 
 
 def _text(value: Any) -> str:
@@ -138,7 +138,7 @@ def merge_openalex_work_metadata(
     abstract = _text(work.get("abstract"))
     url = _text(work.get("pub_url"))
     doi = normalize_doi(work.get("doi"))
-    openalex_id = _normalize_openalex_work_id(_text(work.get("openalex_id")))
+    openalex_id = normalize_openalex_work_id(_text(work.get("openalex_id")))
     year = _as_int(work.get("year"))
     publication_date = _text(work.get("publication_date"))
     citations = _as_int(work.get("num_citations"))

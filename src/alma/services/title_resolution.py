@@ -86,7 +86,7 @@ from alma.core.utils import canonical_lookup_doi
 from alma.core.utils import title_tokens as _title_tokens
 from alma.core.utils import utcnow_iso as _utcnow_iso
 from alma.discovery import semantic_scholar
-from alma.openalex.client import _normalize_openalex_work_id, search_works_by_title
+from alma.openalex.client import normalize_openalex_work_id, search_works_by_title
 from alma.services.retry_policy import (
     RATE_LIMITED_RETRY_AFTER,
     TRANSIENT_RETRY_AFTER,
@@ -714,7 +714,7 @@ def _apply_openalex_title_match(
     from alma.services.corpus_rehydrate import _upsert_enrichment_status, openalex_lookup_key
 
     oa_id_raw = str(raw_work.get("id") or "").strip()
-    oa_id = _normalize_openalex_work_id(oa_id_raw) if oa_id_raw else ""
+    oa_id = normalize_openalex_work_id(oa_id_raw) if oa_id_raw else ""
     new_doi = canonical_lookup_doi(str(raw_work.get("doi") or "")) or ""
 
     if oa_id:
@@ -783,7 +783,7 @@ def _apply_s2_title_match(
     from alma.services.corpus_rehydrate import (
         S2_SOURCE,
         _s2_lookup_key_for_values,
-        _write_ledger,
+        write_ledger,
     )
 
     new_s2_id = str(candidate.get("semantic_scholar_id") or "").strip()
@@ -851,7 +851,7 @@ def _apply_s2_title_match(
         "SELECT semantic_scholar_id, doi FROM papers WHERE id = ?", (paper_id,)
     ).fetchone()
     if id_row is not None:
-        _write_ledger(
+        write_ledger(
             conn,
             paper_id=paper_id,
             source=S2_SOURCE,
@@ -880,11 +880,11 @@ def _write_title_results(
     stale/non-fetchable title leaves the candidate pool and is not re-fetched
     next run (the eligibility predicate excludes these). NO network here.
     """
-    from alma.services.corpus_rehydrate import _write_ledger
+    from alma.services.corpus_rehydrate import write_ledger
 
     def _stamp(paper_id: str, title: str, status: str, reason: str,
                fields: list[str], retry_after) -> None:
-        _write_ledger(
+        write_ledger(
             conn,
             paper_id=paper_id,
             source=_TITLE_RESOLUTION_SOURCE,

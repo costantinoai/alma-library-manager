@@ -6,6 +6,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 
+from alma.core.fetch_outcome import SourceRequestError, request_json
 from alma.core.http_sources import get_source_http_client
 from alma.core.scoring_math import rank_score
 from alma.core.time import PartialDate, partial_date_from_parts
@@ -351,7 +352,14 @@ def search_works(
     limit: int = 20,
     from_year: int | None = None,
 ) -> list[dict]:
-    """Search Crossref works by free-text bibliographic query."""
+    """Search Crossref works by free-text bibliographic query.
+
+    ``[]`` only when Crossref answered with no match (or the query was empty).
+    A failed request (transport error, timeout, non-200, a body without a
+    ``message.items`` list) raises `SourceRequestError`: an outage is never
+    "no results" (ledger 106 item 3c). Network-off and quota refusals
+    (`ExternalAccessError`) propagate unchanged.
+    """
     query = (query or "").strip()
     if not query:
         return []
@@ -368,22 +376,25 @@ def search_works(
     if filters:
         params["filter"] = ",".join(filters)
 
-    try:
-        resp = get_source_http_client("crossref").get("/works", params=params, timeout=20)
-        if resp.status_code != 200:
-            logger.debug("Crossref query search returned HTTP %d", resp.status_code)
-            return []
-
-        items = (((resp.json() or {}).get("message") or {}).get("items")) or []
-        total = max(len(items), 1)
-        out: list[dict] = []
-        for idx, item in enumerate(items):
-            if not isinstance(item, dict):
-                continue
-            candidate = _crossref_to_candidate(item, rank_score(idx, total))
-            if candidate:
-                out.append(candidate)
-        return out
-    except Exception as exc:
-        logger.warning("Crossref query search failed: %s", exc)
-        return []
+    body = request_json(
+        get_source_http_client("crossref"),
+        "/works",
+        source="crossref",
+        what="Crossref work search",
+        params=params,
+        timeout=20,
+        miss_statuses=(),
+    )
+    message = body.get("message") if isinstance(body, dict) else None
+    items = message.get("items") if isinstance(message, dict) else None
+    if not isinstance(items, list):
+        raise SourceRequestError("Crossref work search answer has no items list", source="crossref")
+    total = max(len(items), 1)
+    out: list[dict] = []
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            continue
+        candidate = _crossref_to_candidate(item, rank_score(idx, total))
+        if candidate:
+            out.append(candidate)
+    return out

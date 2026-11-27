@@ -7,6 +7,7 @@ import re
 from datetime import datetime
 from time import monotonic
 
+from alma.core.fetch_outcome import SourceRequestError, request_json
 from alma.core.http_sources import get_source_http_client
 from alma.core.time import utcnow
 from alma.core.utils import normalize_doi
@@ -251,6 +252,12 @@ def _fetch_recent_window(server: str, interval: str) -> list[dict]:
     refresh shares ONE network pull instead of re-fetching identical pages —
     bioRxiv has no keyword endpoint, so all callers necessarily request the same
     window. The cache is query-independent (raw entries); callers re-rank locally.
+
+    Only a COMPLETE window is cached. A failed page (transport error, timeout,
+    non-200, a body without a ``collection`` list) raises `SourceRequestError`
+    and caches nothing, so the next caller asks again instead of reading an
+    outage as "no entries" for the TTL (ledger 106 item 3c). Network-off and
+    quota refusals propagate unchanged.
     """
     key = (server, interval)
     cached = _WINDOW_CACHE.get(key)
@@ -261,19 +268,25 @@ def _fetch_recent_window(server: str, interval: str) -> list[dict]:
     entries: list[dict] = []
     client = get_source_http_client("biorxiv")
     for cursor in _WINDOW_PAGE_CURSORS:
-        try:
-            resp = client.get(f"/details/{server}/{interval}/{cursor}/json", timeout=20)
-            if resp.status_code != 200:
-                logger.debug("bioRxiv window returned HTTP %d", resp.status_code)
-                break
-            page = (resp.json() or {}).get("collection") or []
-            if not page:
-                break
-            entries.extend(e for e in page if isinstance(e, dict))
-            if len(page) < 100:
-                break
-        except Exception as exc:
-            logger.warning("bioRxiv window fetch failed: %s", exc)
+        body = request_json(
+            client,
+            f"/details/{server}/{interval}/{cursor}/json",
+            source="biorxiv",
+            what=f"bioRxiv {server} window {interval} page {cursor}",
+            timeout=20,
+            miss_statuses=(),
+        )
+        page = body.get("collection") if isinstance(body, dict) else None
+        if page is None and isinstance(body, dict):
+            page = []  # an answer without `collection` holds no entries
+        if not isinstance(page, list):
+            raise SourceRequestError(
+                f"bioRxiv {server} window {interval} page {cursor} has no collection list", source="biorxiv"
+            )
+        if not page:
+            break
+        entries.extend(e for e in page if isinstance(e, dict))
+        if len(page) < 100:
             break
 
     _WINDOW_CACHE[key] = (now, entries)
@@ -292,6 +305,9 @@ def search_works(
     The recent window is fetched once per (server, interval) and shared across
     callers via `_fetch_recent_window`; this function only re-ranks it locally
     for `query`, so N monitors hitting bioRxiv in one refresh cost one pull.
+
+    ``[]`` only when the window answered and nothing in it matches. A failed
+    window fetch raises `SourceRequestError` (see `_fetch_recent_window`).
     """
     query = (query or "").strip()
     if not query:

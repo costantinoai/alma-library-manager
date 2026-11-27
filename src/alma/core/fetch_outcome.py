@@ -14,8 +14,18 @@ from typing import Any, Generic, TypeVar
 import requests
 
 from alma.core.network_policy import ExternalAccessError
+from alma.core.url_safety import AddressUnresolvedError
 
 R = TypeVar("R")
+
+#: What "the request did not get an answer" looks like at the transport: a
+#: `requests` exception, a deadline, or a provider host that does not resolve.
+#: Every adapter catches THIS tuple, so a new transport failure is added once.
+TRANSPORT_FAILURES: tuple[type[BaseException], ...] = (
+    requests.exceptions.RequestException,
+    TimeoutError,
+    AddressUnresolvedError,
+)
 
 
 @dataclass(frozen=True)
@@ -61,6 +71,48 @@ class SourceRequestError(RuntimeError):
         return self.status_code == 429
 
 
+def failure_kind(exc: BaseException) -> str:
+    """Name in one word why a provider gave no answer.
+
+    The word is what a surface shows next to the source; the exception's own
+    message stays the detail. One owner, so "unreachable" means the same in
+    Find & add, Feed and the logs.
+
+    - ``rate_limited``: HTTP 429.
+    - ``http_error``: any other failing status.
+    - ``timeout``: no answer in time.
+    - ``unreachable``: no connection (refused, no route, no DNS, proxy down).
+    - ``malformed``: the provider answered with a body ALMa cannot read.
+    - ``refused``: ALMa did not send it (network switched off, quota reserve).
+    - ``internal``: not a provider failure, ALMa's own fault.
+    """
+    if isinstance(exc, ExternalAccessError):
+        return "refused"
+    if isinstance(exc, SourceRequestError):
+        if exc.status_code == 429:
+            return "rate_limited"
+        if exc.status_code is not None:
+            return "http_error"
+        # No status and no cause: ALMa raised it on a body it could not read.
+        return "malformed" if exc.__cause__ is None else failure_kind(exc.__cause__)
+    if isinstance(exc, AddressUnresolvedError):
+        return "unreachable"
+    if isinstance(exc, (requests.exceptions.Timeout, TimeoutError)):
+        return "timeout"
+    if isinstance(exc, requests.exceptions.HTTPError):
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        return "rate_limited" if status == 429 else "http_error"
+    if isinstance(exc, requests.exceptions.ConnectionError):
+        return "unreachable"
+    # A body that does not parse (JSON, XML): `requests`' own JSON error is a
+    # ValueError too, so this comes before the generic transport case.
+    if isinstance(exc, (ValueError, SyntaxError)):
+        return "malformed"
+    if isinstance(exc, requests.exceptions.RequestException):
+        return "unreachable"
+    return "internal"
+
+
 def request_json(
     client: Any,
     path: str,
@@ -92,7 +144,7 @@ def request_json(
         resp = client.get(path, params=params, timeout=timeout, **kwargs)
     except ExternalAccessError:
         raise
-    except (requests.exceptions.RequestException, TimeoutError) as exc:
+    except TRANSPORT_FAILURES as exc:
         # Only a failed REQUEST is "not now". A local failure (a read-only
         # config folder, a bug) is not the provider's: it propagates, loud.
         status = getattr(getattr(exc, "response", None), "status_code", None)

@@ -6,7 +6,9 @@ import logging
 import xml.etree.ElementTree as ET
 from datetime import datetime
 
+from alma.core.fetch_outcome import TRANSPORT_FAILURES, SourceRequestError
 from alma.core.http_sources import get_source_http_client
+from alma.core.network_policy import ExternalAccessError
 from alma.core.scoring_math import rank_score
 from alma.core.utils import normalize_doi, normalize_title_key
 
@@ -70,22 +72,47 @@ def _entry_to_candidate(entry: ET.Element, score: float) -> dict | None:
 def _fetch_entries(params: dict) -> list[ET.Element]:
     """Issue one arXiv `/api/query` request and return its Atom entries.
 
-    Shared by `search_works` (free-text) and `fetch_abstract_by_id`
-    (id_list) so both reuse the same HTTP + XML-parse path. Returns an
-    empty list on any HTTP/parse failure (recovery is best-effort).
+    Shared by `search_works` (free-text) and the lookups
+    (`fetch_work_by_id`, `find_abstract_for_title`) so all reuse the same
+    HTTP + XML-parse path. ``[]`` means arXiv answered with no entry. A failed
+    request (transport error, timeout, non-200 status, a body that is not an
+    Atom feed) raises `SourceRequestError`, never an empty answer (ledger 106
+    item 3c). Network-off and quota refusals (`ExternalAccessError`) propagate
+    unchanged.
     """
     try:
         resp = get_source_http_client("arxiv").get("/api/query", params=params, timeout=20)
-        if resp.status_code != 200:
-            logger.debug("arXiv query returned HTTP %d", resp.status_code)
-            return []
+    except ExternalAccessError:
+        raise
+    except TRANSPORT_FAILURES as exc:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        raise SourceRequestError(f"arXiv query failed: {exc}", source="arxiv", status_code=status) from exc
+    if resp.status_code != 200:
+        raise SourceRequestError(
+            f"arXiv query HTTP {resp.status_code}", source="arxiv", status_code=resp.status_code
+        )
+    try:
         root = ET.fromstring(resp.text)
-        return root.findall("atom:entry", namespaces=_NS)
     except ET.ParseError as exc:
-        logger.warning("arXiv XML parse failed: %s", exc)
-        return []
-    except Exception as exc:
-        logger.warning("arXiv query failed: %s", exc)
+        raise SourceRequestError(f"arXiv query sent malformed XML: {exc}", source="arxiv") from exc
+    if root.tag != f"{{{_NS['atom']}}}feed":
+        raise SourceRequestError("arXiv query answer is not an Atom feed", source="arxiv")
+    return root.findall("atom:entry", namespaces=_NS)
+
+
+def _lookup_entries(params: dict) -> list[ET.Element]:
+    """`_fetch_entries` for the best-effort lookups (abstract recovery, PDF import).
+
+    Their callers read "nothing found" and try their next route, so a failed
+    request is logged as a FAILURE here (never as a miss) and reads as no
+    entry. They cannot yet record "not now" separately; that is their owners'
+    change (services/preprint_abstract.py, application/pdfs/service.py).
+    Network-off propagates unchanged.
+    """
+    try:
+        return _fetch_entries(params)
+    except SourceRequestError as exc:
+        logger.warning("arXiv lookup failed (not a miss): %s", exc)
         return []
 
 
@@ -95,7 +122,11 @@ def search_works(
     limit: int = 20,
     from_year: int | None = None,
 ) -> list[dict]:
-    """Search arXiv by free-text query."""
+    """Search arXiv by free-text query.
+
+    ``[]`` only when arXiv answered with no match (or the query was empty); a
+    failed request raises `SourceRequestError` (see `_fetch_entries`).
+    """
     query = (query or "").strip()
     if not query:
         return []
@@ -137,7 +168,7 @@ def fetch_work_by_id(arxiv_id: str) -> dict | None:
     arxiv_id = (arxiv_id or "").strip()
     if not arxiv_id:
         return None
-    for entry in _fetch_entries({"id_list": arxiv_id, "max_results": 1}):
+    for entry in _lookup_entries({"id_list": arxiv_id, "max_results": 1}):
         candidate = _entry_to_candidate(entry, 1.0)
         if candidate:
             candidate["doi"] = candidate.get("doi") or arxiv_doi(arxiv_id)
@@ -190,7 +221,7 @@ def find_abstract_for_title(
         "sortBy": "relevance",
         "sortOrder": "descending",
     }
-    for entry in _fetch_entries(params):
+    for entry in _lookup_entries(params):
         candidate = _entry_to_candidate(entry, 0.0)
         if not candidate or normalize_title_key(candidate.get("title")) != target_key:
             continue

@@ -17,6 +17,7 @@ from datetime import timedelta
 from typing import Any
 
 from alma.core.concurrency import bounded_thread_pool
+from alma.core.fetch_outcome import SourceRequestError
 from alma.core.http_sources import source_diagnostics_scope
 from alma.core.rotation import RotationWindow, load_cursor, save_cursors, take_window
 from alma.core.sql_helpers import standalone_paper_sql, taste_paper_sql, taste_papers_cte
@@ -320,12 +321,19 @@ def build_frontier(
 def _provider_lookup(fetch: Callable[[], list[dict] | None]) -> tuple[list[dict], bool]:
     """Run one provider lookup; return its rows and whether a provider answered.
 
-    The wrappers return ``[]`` for an empty result and for an outage alike, for
-    the sake of their other callers. The transport knows which it was, and that
-    is what a rotation has to act on.
+    A lookup that failed is "not answered", so its rotation window stays and
+    the next build asks again. Some wrappers still return ``[]`` for an outage
+    (the transport diagnostics tell which it was); the ones on the failure
+    contract raise `SourceRequestError`, and that is read here as the same
+    outcome, with the reason logged. Network-off and quota refusals
+    (`ExternalAccessError`) propagate: the build stops with that reason.
     """
     with source_diagnostics_scope() as lookup:
-        rows = fetch() or []
+        try:
+            rows = fetch() or []
+        except SourceRequestError as exc:
+            logger.info("Frontier lookup got no answer, window kept: %s", exc)
+            return [], False
     return rows, bool(rows) or lookup.answered
 
 

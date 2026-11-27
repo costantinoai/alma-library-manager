@@ -61,6 +61,15 @@ class UnsafeUrlError(ValueError):
     """A URL ALMa must not fetch. The message is ALMa's own words, never the URL."""
 
 
+class AddressUnresolvedError(UnsafeUrlError):
+    """The host name did not resolve, so nothing was sent.
+
+    Still a refusal (see `public_addresses`). It has its own type because for
+    a provider's fixed host it means "no way out" (no DNS, no network), which
+    callers report as an unreachable source, not as an unsafe URL.
+    """
+
+
 @dataclass(frozen=True)
 class VettedUrl:
     """A URL that passed :func:`vet_url`: send ``url``, connect only to ``addresses``."""
@@ -121,9 +130,9 @@ def public_addresses(host: str) -> tuple[str, ...]:
         try:
             addresses = _resolve(host)
         except (OSError, UnicodeError) as exc:
-            raise UnsafeUrlError("The address does not resolve") from exc
+            raise AddressUnresolvedError("The address does not resolve") from exc
     if not addresses:
-        raise UnsafeUrlError("The address does not resolve")
+        raise AddressUnresolvedError("The address does not resolve")
     for address in addresses:
         if not is_public_address(address):
             raise UnsafeUrlError("Refused: not a public internet address")

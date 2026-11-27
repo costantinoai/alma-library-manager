@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 
+from alma.core.fetch_outcome import SourceRequestError, request_json
 from alma.core.scoring_math import rank_score
 from alma.core.utils import normalize_doi
 from alma.openalex.client import (
@@ -336,13 +337,20 @@ def search_works(
         from_year: Optional lower publication-year bound (inclusive).
 
     Returns:
-        List of normalized candidate dicts.
+        List of normalized candidate dicts. ``[]`` only when OpenAlex answered
+        and matched nothing (or the query was empty).
+
+    Raises:
+        SourceRequestError: the request failed (transport error, timeout, a
+            non-200 status, a malformed body). An outage is "not now", never
+            "no results" (ledger 106 item 3c).
+        ExternalAccessError: network switched off or quota spent; propagates
+            unchanged and stops the caller.
     """
     query = (query or "").strip()
     if not query:
         return []
 
-    client = get_client()
     params: dict[str, object] = {
         "search": query,
         "per-page": min(limit, 100),
@@ -352,23 +360,36 @@ def search_works(
     if from_year:
         params["filter"] = f"from_publication_date:{from_year}-01-01"
 
-    try:
-        resp = client.get("/works", params=params, timeout=30)
-        if resp.status_code != 200:
-            logger.debug("OpenAlex query search returned HTTP %d", resp.status_code)
-            return []
+    body = request_json(
+        get_client(),
+        "/works",
+        source="openalex",
+        what="OpenAlex work search",
+        params=params,
+        timeout=30,
+        miss_statuses=(),
+    )
+    works = _results_list(body, what="OpenAlex work search")
+    works = complete_capped_authorships(works)
+    results: list[dict] = []
+    total = max(len(works), 1)
+    for i, w in enumerate(works):
+        mapped = _work_to_result(w, rank_score(i, total))
+        if mapped:
+            results.append(mapped)
+    return results
 
-        works = complete_capped_authorships((resp.json() or {}).get("results") or [])
-        results: list[dict] = []
-        total = max(len(works), 1)
-        for i, w in enumerate(works):
-            mapped = _work_to_result(w, rank_score(i, total))
-            if mapped:
-                results.append(mapped)
-        return results
-    except Exception as exc:
-        logger.warning("OpenAlex query search failed: %s", exc)
-        return []
+
+def _results_list(body: object, *, what: str) -> list[dict]:
+    """The ``results`` list of an OpenAlex list answer, or a raise.
+
+    A body that is not an object, or whose ``results`` is not a list, is a
+    malformed answer: `SourceRequestError`, never an empty result.
+    """
+    rows = body.get("results") if isinstance(body, dict) else None
+    if not isinstance(rows, list):
+        raise SourceRequestError(f"{what} answer has no results list", source="openalex")
+    return [row for row in rows if isinstance(row, dict)]
 
 
 def search_works_hybrid(
@@ -566,32 +587,34 @@ def search_sources(query: str, limit: int = 10) -> list[dict]:
 
     Returns:
         List of ``{source_id, display_name, works_count, issn_l, type,
-        summary_stats}`` dicts, best matches first. Empty list on failure.
+        summary_stats}`` dicts, best matches first. ``[]`` only when OpenAlex
+        answered with no match.
+
+    Raises:
+        SourceRequestError: the request failed (transport, timeout, non-200,
+            malformed body); the route turns it into a 502 naming OpenAlex.
+        ExternalAccessError: network off / quota spent, unchanged.
     """
     query = (query or "").strip()
     if not query:
         return []
 
-    client = get_client()
-    try:
-        resp = client.get(
-            "/sources",
-            params={
-                "search": query,
-                "per-page": min(max(1, limit), 25),
-                # Every field the follow UI reads must be projected (rule §4.5):
-                # display + works_count/summary_stats drive the big-venue nudge.
-                "select": "id,display_name,works_count,issn_l,type,summary_stats",
-            },
-            timeout=20,
-        )
-        if resp.status_code != 200:
-            logger.debug("OpenAlex sources search returned HTTP %d", resp.status_code)
-            return []
-        rows = (resp.json() or {}).get("results") or []
-    except Exception as exc:
-        logger.warning("OpenAlex sources search failed for '%s': %s", query, exc)
-        return []
+    body = request_json(
+        get_client(),
+        "/sources",
+        source="openalex",
+        what="OpenAlex sources search",
+        params={
+            "search": query,
+            "per-page": min(max(1, limit), 25),
+            # Every field the follow UI reads must be projected (rule §4.5):
+            # display + works_count/summary_stats drive the big-venue nudge.
+            "select": "id,display_name,works_count,issn_l,type,summary_stats",
+        },
+        timeout=20,
+        miss_statuses=(),
+    )
+    rows = _results_list(body, what="OpenAlex sources search")
 
     out: list[dict] = []
     for row in rows[:limit]:

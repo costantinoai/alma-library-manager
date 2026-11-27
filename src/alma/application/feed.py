@@ -1928,6 +1928,7 @@ def _run_monitor_source_search(
     temperature: float,
     search_limit: int,
     semantic_scholar_bulk: bool,
+    diagnostics: dict | None = None,
 ) -> list[dict]:
     """Fetch raw candidates for one monitor.
 
@@ -1936,6 +1937,13 @@ def _run_monitor_source_search(
     fan-out every other monitor type uses. This is the single seam both feed
     refresh call sites (full-inbox worker + single-monitor refresh) share, so
     the venue special-case can never drift between them.
+
+    Failures (ledger 106 item 3c): when every search source failed, the
+    fan-out raises `SourceRequestError` and both call sites mark the monitor
+    ``failed`` with that reason, never "noop". A partial outage returns the
+    hits that did arrive and lists the failed sources in
+    ``diagnostics["failed_sources"]`` (when ``diagnostics`` is given), which
+    the call sites copy into the monitor's result.
     """
     from alma.discovery import openalex_related, source_search
 
@@ -1963,7 +1971,20 @@ def _run_monitor_source_search(
         mode="core",
         temperature=temperature,
         semantic_scholar_mode="bulk" if semantic_scholar_bulk else "interactive",
+        diagnostics=diagnostics,
     )
+
+
+def _redacted_failed_sources(search_diagnostics: dict) -> list[dict[str, str]]:
+    """The sources a monitor search could not ask, as stored on the monitor.
+
+    Reads ``failed_sources`` from `search_across_sources` diagnostics; reasons
+    are redacted because they can carry request URLs (API keys).
+    """
+    return [
+        {"source": str(row.get("source") or ""), "reason": redact_sensitive_text(str(row.get("reason") or ""))}
+        for row in search_diagnostics.get("failed_sources") or []
+    ]
 
 
 def _read_monitor_refresh_settings(discovery_settings: dict):
@@ -2293,6 +2314,7 @@ def refresh_feed_inbox(db: sqlite3.Connection, *, ctx=None) -> dict:
                 return {"error_reason": redact_sensitive_text(str(exc))}
             if not monitor_query or not search_query:
                 return {"error_reason": "missing_query"}
+            search_diagnostics: dict = {}
             try:
                 search_limit_for_monitor = _monitor_search_limit(monitor, search_limit)
                 candidates = _run_monitor_source_search(
@@ -2303,8 +2325,11 @@ def refresh_feed_inbox(db: sqlite3.Connection, *, ctx=None) -> dict:
                     temperature=monitor_temperature,
                     search_limit=search_limit_for_monitor,
                     semantic_scholar_bulk=semantic_scholar_bulk,
+                    diagnostics=search_diagnostics,
                 )
             except Exception as exc:
+                # Every source failed (SourceRequestError), network off, or a
+                # bug: the monitor is marked failed with this reason below.
                 logger.debug("Non-author monitor refresh failed for %s: %s", monitor["label"], redact_sensitive_text(str(exc)))
                 return {"error_reason": redact_sensitive_text(str(exc))}
             candidates, filter_stats = _filter_monitor_candidates(
@@ -2319,6 +2344,7 @@ def refresh_feed_inbox(db: sqlite3.Connection, *, ctx=None) -> dict:
                 "search_limit": search_limit_for_monitor,
                 "candidates": candidates,
                 "filter_stats": filter_stats,
+                "failed_sources": _redacted_failed_sources(search_diagnostics),
             }
 
         # Phase A — concurrent network search. NB: the per-source HTTP
@@ -2428,6 +2454,7 @@ def refresh_feed_inbox(db: sqlite3.Connection, *, ctx=None) -> dict:
                 "search_query": search_query,
                 "search_limit": search_limit_for_monitor,
                 "source_counts": source_counts,
+                "failed_sources": plan["failed_sources"],
                 **filter_stats,
             }
             monitor_diagnostics.append(diag)
@@ -2762,15 +2789,42 @@ def refresh_feed_monitor(
                 data={"monitor_id": monitor["id"], "query": monitor_query, "search_query": search_query},
             )
             search_limit_for_monitor = _monitor_search_limit(monitor, search_limit)
-            candidates = _run_monitor_source_search(
-                monitor,
-                search_query,
-                from_year=from_year,
-                settings=search_settings,
-                temperature=monitor_temperature,
-                search_limit=search_limit_for_monitor,
-                semantic_scholar_bulk=semantic_scholar_bulk,
-            )
+            search_diagnostics: dict = {}
+            try:
+                candidates = _run_monitor_source_search(
+                    monitor,
+                    search_query,
+                    from_year=from_year,
+                    settings=search_settings,
+                    temperature=monitor_temperature,
+                    search_limit=search_limit_for_monitor,
+                    semantic_scholar_bulk=semantic_scholar_bulk,
+                    diagnostics=search_diagnostics,
+                )
+            except Exception as exc:
+                # Same outcome as the full refresh: every source failed
+                # (SourceRequestError), network off, or a bug marks THIS
+                # monitor failed with the reason, never "noop" (ledger 106 3c).
+                error_text = redact_sensitive_text(str(exc))
+                logger.warning("Monitor %s search failed: %s", monitor["id"], error_text)
+                diag = {
+                    "monitor_id": monitor["id"],
+                    "monitor_type": monitor["monitor_type"],
+                    "label": monitor["label"],
+                    "status": "failed",
+                    "reason": error_text,
+                    "papers_found": 0,
+                    "items_created": 0,
+                }
+                monitor_app.update_feed_monitor_result(
+                    db,
+                    str(monitor["id"]),
+                    status="failed",
+                    result=diag,
+                    error=error_text,
+                )
+                commit_with_retry(db, label="feed refresh")
+                return diag
             candidates, filter_stats = _filter_monitor_candidates(
                 monitor=monitor,
                 query=monitor_query,
@@ -2816,6 +2870,7 @@ def refresh_feed_monitor(
                 "search_query": search_query,
                 "search_limit": search_limit_for_monitor,
                 "source_counts": source_counts,
+                "failed_sources": _redacted_failed_sources(search_diagnostics),
                 **filter_stats,
             }
 

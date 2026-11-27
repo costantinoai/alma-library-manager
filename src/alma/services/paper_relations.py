@@ -19,7 +19,7 @@ from alma.core.sql_helpers import standalone_paper_sql
 from alma.core.time import utcnow
 from alma.core.utils import canonical_lookup_doi, normalize_doi
 from alma.discovery import biorxiv, crossref
-from alma.services.corpus_rehydrate import _write_ledger
+from alma.services.corpus_rehydrate import write_ledger
 
 logger = logging.getLogger(__name__)
 
@@ -78,7 +78,7 @@ def run_relation_sweep(conn: sqlite3.Connection, *, limit: int) -> dict[str, Any
             continue
         with write_section(conn, label="paper relations"):
             summary["links"] += record_paper_relations(conn, str(row["id"]), links, source="registry")
-            _write_ledger(
+            write_ledger(
                 conn,
                 paper_id=str(row["id"]),
                 source=SOURCE,
