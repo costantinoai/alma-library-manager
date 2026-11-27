@@ -157,3 +157,32 @@ export function useOfferUndo(lensId?: string | null) {
 
 /** A reading state as cards hold it; empty means not on the reading list. */
 type ReadingState = string | null | undefined
+
+/**
+ * Put a paper on the reading list or take it off: THE reading-list toggle of
+ * every card surface (Home, Feed). Membership-free and valence-free (D2): it
+ * writes `reading_status` only, through `updateReadingStatus`. The toast offers
+ * an Undo that restores the previous reading state. `onChanged` lets a surface
+ * refresh its own extra queries on top of the shared paper invalidation.
+ */
+export function useReadingListToggle(options: { lensId?: string | null; onChanged?: () => unknown } = {}) {
+  const qc = useQueryClient()
+  const { offerReadingUndo } = useOfferUndo(options.lensId)
+  const onChanged = options.onChanged
+  return useMutation({
+    mutationFn: ({ paperId, nextQueued }: { paperId: string; nextQueued: boolean }) =>
+      updateReadingStatus(paperId, nextQueued ? 'reading' : null),
+    onSuccess: async (_data, vars) => {
+      await invalidateAfterPaperMutation(qc, options.lensId ?? undefined)
+      await onChanged?.()
+      toast({
+        title: vars.nextQueued ? 'Added to reading list' : 'Removed from reading list',
+        description: vars.nextQueued
+          ? 'Parked for later — save, like, or love it once you’ve read it.'
+          : 'The paper is no longer on your reading list.',
+        action: offerReadingUndo(vars.paperId, vars.nextQueued ? null : 'reading'),
+      })
+    },
+    onError: (err) => errorToast('Reading list update failed', getApiErrorMessage(err)),
+  })
+}

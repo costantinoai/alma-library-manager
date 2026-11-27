@@ -10,12 +10,14 @@ const getHomeBrief = vi.fn()
 const applyPaperAction = vi.fn().mockResolvedValue({})
 const getCaptureAttentionMessages = vi.fn().mockResolvedValue([])
 const applyCaptureMessageAction = vi.fn().mockResolvedValue({ action: 'archive', status: 'archived' })
+const updateReadingStatus = vi.fn().mockResolvedValue({})
 vi.mock('@/api/client', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/api/client')>()),
   getHomeBrief: (...args: unknown[]) => getHomeBrief(...args),
   applyPaperAction: (...args: unknown[]) => applyPaperAction(...args),
   getCaptureAttentionMessages: (...args: unknown[]) => getCaptureAttentionMessages(...args),
   applyCaptureMessageAction: (...args: unknown[]) => applyCaptureMessageAction(...args),
+  updateReadingStatus: (...args: unknown[]) => updateReadingStatus(...args),
   listCollections: () => Promise.resolve([]),
 }))
 
@@ -266,6 +268,40 @@ describe('HomePage', () => {
     await waitFor(() =>
       expect(applyPaperAction).toHaveBeenCalledWith('i1', 'defer', { surface: 'inbox' }),
     )
+  })
+
+  it('queues Inbox papers and Picked-for-you papers on the reading list from Home', async () => {
+    // Reading list is orthogonal to triage (D2): Queue writes reading_status
+    // only, through the one reading-list route, and a queued paper shows Queued.
+    getHomeBrief.mockResolvedValue({
+      ...QUIET,
+      inbox: {
+        total: 1,
+        items: [{ id: 'i1', title: 'Sent from my phone', authors: 'Ada Lovelace' }],
+      },
+      highlights: [
+        {
+          kind: 'feed_paper',
+          period: 'today',
+          paper: { id: 'feed-1', title: 'A monitored result', reading_status: 'reading' },
+          reason: { kind: 'author', label: 'From followed author Ada Lovelace' },
+          monitor_id: 'm1',
+          monitor_type: 'author',
+        },
+      ],
+    })
+    renderHome()
+    expect(await screen.findByRole('heading', { name: 'Inbox' })).toBeInTheDocument()
+
+    const add = screen.getAllByRole('button', { name: /Add to reading list/i })
+    expect(add).toHaveLength(1)
+    fireEvent.click(add[0])
+    await waitFor(() => expect(updateReadingStatus).toHaveBeenCalledWith('i1', 'reading'))
+
+    // The pick is already on the list: its button reads Queued and takes it off.
+    fireEvent.click(screen.getByRole('button', { name: /Remove from reading list/i }))
+    await waitFor(() => expect(updateReadingStatus).toHaveBeenCalledWith('feed-1', null))
+    expect(applyPaperAction).not.toHaveBeenCalled()
   })
 
   it('shows reading continuity, and attention chips for nonzero kinds only', async () => {

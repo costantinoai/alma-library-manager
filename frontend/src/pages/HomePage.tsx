@@ -54,7 +54,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Surface } from '@/components/ui/surface'
 import { StatusBadge } from '@/components/ui/status-badge'
 import { errorToast, toast } from '@/hooks/useToast'
-import { useOfferUndo } from '@/hooks/usePaperUndo'
+import { useOfferUndo, useReadingListToggle } from '@/hooks/usePaperUndo'
 import { buildHashRoute, navigateTo, useHashRoute } from '@/lib/hashRoute'
 import { reactionFromRating } from '@/lib/reactions'
 import {
@@ -437,6 +437,11 @@ export function HomePage() {
   })
   const act = (paperId: string, action: OnboardingPaperAction) => () =>
     triage.mutate({ paperId, action })
+  // Reading list (D2): orthogonal to triage, so an Inbox paper stays in the
+  // Inbox and a pick stays picked; only its Queue button flips.
+  const readingList = useReadingListToggle()
+  const queueToggle = (paper: HomePaper) => () =>
+    readingList.mutate({ paperId: paper.id, nextQueued: paper.reading_status !== 'reading' })
 
   if (briefQuery.isLoading) {
     return (
@@ -722,8 +727,10 @@ export function HomePage() {
                 <PaperActionBar
                   compact
                   showLabels={false}
-                  disabled={triage.isPending}
+                  disabled={triage.isPending || readingList.isPending}
                   reaction={reactionFromRating(paper.rating)}
+                  onQueue={queueToggle(paper)}
+                  isQueued={paper.reading_status === 'reading'}
                   onAdd={act(paper.id, 'add')}
                   onLike={act(paper.id, 'like')}
                   onLove={act(paper.id, 'love')}
@@ -799,6 +806,15 @@ export function HomePage() {
               score={highlight.score ?? null}
               reason={highlight.reason.label}
               explanation={highlightExplanation(highlight)}
+              actions={
+                <PaperActionBar
+                  compact
+                  showLabels={false}
+                  disabled={readingList.isPending}
+                  onQueue={queueToggle(highlight.paper)}
+                  isQueued={highlight.paper.reading_status === 'reading'}
+                />
+              }
             />
             )
           }}

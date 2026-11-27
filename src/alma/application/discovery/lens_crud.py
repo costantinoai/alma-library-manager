@@ -223,7 +223,7 @@ def home_discovery_snapshot(
                 r.rank,
                 r.created_at,
                 p.id, p.title, p.authors, p.year, p.journal, p.abstract, p.tldr,
-                p.url, p.doi, p.status
+                p.url, p.doi, p.status, p.reading_status
             FROM latest_sets ls
             JOIN recommendations r ON r.suggestion_set_id = ls.id
             JOIN discovery_lenses l ON l.id = r.lens_id

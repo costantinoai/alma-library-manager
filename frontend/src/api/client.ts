@@ -4899,6 +4899,8 @@ export interface HomePaper {
   doi?: string | null
   status?: string | null
   rating?: number | null
+  /** The reading axis (D2): 'reading' means on the reading list. */
+  reading_status?: string | null
   /** Best available timestamp for reading-list ordering. */
   added_at?: string | null
   /** Capture provenance — Inbox items only, `null` for a paper that reached

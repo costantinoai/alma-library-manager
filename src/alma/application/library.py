@@ -833,7 +833,7 @@ def inbox_preview(db: sqlite3.Connection, *, limit: int = 10) -> dict:
     rows = db.execute(
         f"""
         SELECT p.id, p.title, p.authors, p.year, p.journal, p.abstract, p.tldr,
-               p.url, p.doi, p.status, p.rating,
+               p.url, p.doi, p.status, p.rating, p.reading_status,
                COALESCE(p.added_at, p.created_at) AS added_at,
                {capture_select}
         FROM papers p

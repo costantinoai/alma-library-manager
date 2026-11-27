@@ -29,7 +29,6 @@ import {
   markFeedSeen,
   refreshFeedInbox,
   removeFromLibrary,
-  updateReadingStatus,
   type FeedAction,
   type FeedInboxItem,
   type FeedItemStatus,
@@ -52,7 +51,7 @@ import { MetaLine, PageIntro } from '@/components/ui/page-intro'
 import { useToast, errorToast} from '@/hooks/useToast'
 import { usePaperAuthorFollow } from '@/hooks/usePaperAuthorFollow'
 import { usePaperVenueFollow } from '@/hooks/usePaperVenueFollow'
-import { useOfferUndo, usePaperUndo } from '@/hooks/usePaperUndo'
+import { useOfferUndo, usePaperUndo, useReadingListToggle } from '@/hooks/usePaperUndo'
 import { describeJobLaunch } from '@/lib/activity'
 import { buildHashRoute, navigateTo, useHashRoute } from '@/lib/hashRoute'
 import {
@@ -423,7 +422,7 @@ export function FeedPage() {
   })
 
   const undoMutation = usePaperUndo()
-  const { offerUndo, offerReadingUndo } = useOfferUndo()
+  const { offerUndo } = useOfferUndo()
 
   const actionMutation = useMutation({
     // One route for every Feed action. `scopeRef` is the feed item id: Feed
@@ -471,21 +470,7 @@ export function FeedPage() {
   // Reading list is orthogonal to library membership (D2 v3). Toggle
   // adds the paper to the reading list (reading_status='reading'); a
   // second click removes it. Writes no feedback signal — purely workflow.
-  const queueMutation = useMutation({
-    mutationFn: ({ paperId, nextQueued }: { paperId: string; nextQueued: boolean }) =>
-      updateReadingStatus(paperId, nextQueued ? 'reading' : null),
-    onSuccess: async (_data, vars) => {
-      await invalidateFeedWorkflowAction()
-      toast({
-        title: vars.nextQueued ? 'Added to reading list' : 'Removed from reading list',
-        description: vars.nextQueued
-          ? 'Parked for later — save, like, or love it once you’ve read it.'
-          : 'The paper is no longer on your reading list.',
-        action: offerReadingUndo(vars.paperId, vars.nextQueued ? null : 'reading'),
-      })
-    },
-    onError: (err) => errorToast('Reading list update failed', getApiErrorMessage(err)),
-  })
+  const queueMutation = useReadingListToggle({ onChanged: invalidateFeedWorkflowAction })
 
   // Library membership toggle (D2/D3): the Feed Save button adds to Library;
   // clicking it again removes the paper (soft transition to 'removed', which

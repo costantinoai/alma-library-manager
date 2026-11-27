@@ -195,6 +195,8 @@ def _paper(row: dict[str, Any]) -> dict[str, Any]:
         "url": row.get("url"),
         "doi": row.get("doi"),
         "status": row.get("status"),
+        # The reading axis (D2), so a tile can toggle Queue / Queued.
+        "reading_status": row.get("reading_status"),
         # Present only on the reading preview — highlight projections carry
         # their own period instead. Never fabricated.
         "added_at": row.get("added_at"),

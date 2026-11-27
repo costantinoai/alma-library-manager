@@ -1003,7 +1003,7 @@ def home_feed_snapshot(
             )
             SELECT
                 p.id, p.title, p.authors, p.year, p.journal, p.abstract, p.tldr,
-                p.url, p.doi, p.status, pp.first_seen, pp.relevance
+                p.url, p.doi, p.status, p.reading_status, pp.first_seen, pp.relevance
             FROM per_paper pp
             JOIN papers p ON p.id = pp.paper_id
             WHERE pp.first_seen >= ?

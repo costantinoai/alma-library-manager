@@ -231,6 +231,9 @@ export function PaperActionBar({
   collectionAction,
 }: PaperActionBarProps) {
   const showLabel = showLabels ?? !compact
+  // An icon-only bar (a Home tile, `showLabels={false}`) has no room for the
+  // group dividers: with Queue added they pushed Love onto a second row.
+  const showDividers = showLabels !== false
   const hasRemove = !!onDismiss
   const hasReactions = !!(onQueue || onAdd || onAddToCollection || collectionAction || onDislike || onLike || onLove)
   // Re-clicking an applied action toggles off only that button's effect via
@@ -257,7 +260,7 @@ export function PaperActionBar({
         />
       )}
 
-      {hasRemove && hasReactions && <div className="mx-0.5 h-4 w-px bg-control-edge" aria-hidden />}
+      {showDividers && hasRemove && hasReactions && <div className="mx-0.5 h-4 w-px bg-control-edge" aria-hidden />}
 
       {onQueue && (
         <ActionButton
@@ -315,7 +318,7 @@ export function PaperActionBar({
 
       {collectionAction}
 
-      {hasReactions && (onDislike || onLike || onLove) && (onQueue || onAdd || onAddToCollection || collectionAction) && (
+      {showDividers && hasReactions && (onDislike || onLike || onLove) && (onQueue || onAdd || onAddToCollection || collectionAction) && (
         <div className="mx-0.5 h-4 w-px bg-control-edge" aria-hidden />
       )}
 
