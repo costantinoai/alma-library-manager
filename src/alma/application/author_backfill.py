@@ -42,13 +42,18 @@ import sqlite3
 from collections import Counter
 from collections.abc import Callable
 from datetime import datetime, timezone
-from time import monotonic
 from typing import Any
 
 from alma.ai.embedding_sources import EMBEDDING_SOURCE_SEMANTIC_SCHOLAR
 from alma.core.author_identity import canonical_author_oid
 from alma.core.author_record import AuthorRecord
-from alma.core.db_write import commit_unless_gated, write_section
+from alma.core.db_write import (
+    NestedWriteUnitError,
+    commit_unless_gated,
+    gate_held_by_current_thread,
+    write_in_timed_sections,
+    write_section,
+)
 from alma.core.fetch_outcome import SourceRequestError
 from alma.core.operations.batch_outcome import batch_outcome
 from alma.core.paper_groups import is_standalone_paper
@@ -65,7 +70,6 @@ logger = logging.getLogger(__name__)
 
 
 _S2_BATCH_SIZE = 100
-_UPSERT_SECTION_SECONDS = 0.25
 _VECTOR_FIELDS = "paperId,externalIds,embedding.specter_v2"
 
 
@@ -117,35 +121,37 @@ def _settle_works_outcome(
 
 # -- centroid maintenance --------------------------------------------
 
-def refresh_author_centroid(
+def compute_author_centroid(
     conn: sqlite3.Connection,
     openalex_id: str,
     *,
     model: str | None = None,
-) -> bool:
-    """Recompute and UPSERT one author's centroid from their embeddings.
+) -> tuple[str, str, bytes | None, int] | None:
+    """Read and average one author's embeddings. Reads only, no write.
 
-    Returns True when a row was written (author had ≥1 embedded paper),
-    False otherwise. Safe to call during hot paths — fails silently if
-    numpy is unavailable or the tables are missing.
+    Returns ``(oid, model, centroid_blob, paper_count)``; the blob is ``None``
+    when the author has no usable embedding (the cached row must then go).
+    Returns ``None`` when there is nothing to decide (no id, no numpy, no
+    model, tables missing). Runs with the writer gate FREE: the read and the
+    mean are the slow part (117 item 5e: 7.6 s under the gate).
     """
 
     oid = str(openalex_id or "").strip().lower()
     if not oid:
-        return False
+        return None
     try:
         import numpy as np
     except ImportError:
-        return False
+        return None
     if model is None:
         try:
             from alma.discovery.similarity import get_active_embedding_model
 
             model = get_active_embedding_model(conn)
         except Exception:
-            return False
+            return None
     if not model:
-        return False
+        return None
     try:
         rows = conn.execute(
             f"""
@@ -160,7 +166,7 @@ def refresh_author_centroid(
             (model, oid),
         ).fetchall()
     except sqlite3.OperationalError:
-        return False
+        return None
     from alma.core.vector_blob import decode_vectors_uniform, encode_vector
 
     # Uniform decoder so a single rogue legacy-fp32 paper row can't
@@ -168,12 +174,21 @@ def refresh_author_centroid(
     # same shape" — see lessons.md "Vector blob storage dtype".
     matrix, _ = decode_vectors_uniform(row["embedding"] for row in rows)
     if matrix.size == 0:
+        return (oid, model, None, 0)
+    return (oid, model, encode_vector(np.mean(matrix, axis=0)), int(matrix.shape[0]))
+
+
+def _write_author_centroid(
+    conn: sqlite3.Connection, computed: tuple[str, str, bytes | None, int]
+) -> bool:
+    """Store one computed centroid (or drop it when the author has none)."""
+    oid, model, blob, count = computed
+    if blob is None:
         conn.execute(
             "DELETE FROM author_centroids WHERE author_openalex_id = ? AND model = ?",
             (oid, model),
         )
         return False
-    centroid = np.mean(matrix, axis=0)
     conn.execute(
         """
         INSERT INTO author_centroids
@@ -184,15 +199,29 @@ def refresh_author_centroid(
             paper_count = excluded.paper_count,
             updated_at = excluded.updated_at
         """,
-        (
-            oid,
-            model,
-            encode_vector(centroid),
-            int(matrix.shape[0]),
-            datetime.now(timezone.utc).isoformat(),
-        ),
+        (oid, model, blob, count, datetime.now(timezone.utc).isoformat()),
     )
     return True
+
+
+def refresh_author_centroid(
+    conn: sqlite3.Connection,
+    openalex_id: str,
+    *,
+    model: str | None = None,
+) -> bool:
+    """Recompute and UPSERT one author's centroid from their embeddings.
+
+    Returns True when a row was written (author had ≥1 embedded paper),
+    False otherwise. Safe to call during hot paths — fails silently if
+    numpy is unavailable or the tables are missing. One author only: a batch
+    goes through :func:`refresh_centroids_for_papers`, which computes first
+    and writes in one short section.
+    """
+    computed = compute_author_centroid(conn, openalex_id, model=model)
+    if computed is None:
+        return False
+    return _write_author_centroid(conn, computed)
 
 
 def refresh_centroids_for_papers(
@@ -206,10 +235,21 @@ def refresh_centroids_for_papers(
     Call this after a batch `publication_embeddings` insert so the
     cached centroids stay in lock-step with the embedding corpus.
     Returns the count of centroids updated.
+
+    Owns its write window (golden rule 1): every centroid is read and
+    averaged with the writer gate free, then all are stored in ONE short
+    section. Do not wrap it in a section: that would hold the gate across
+    the whole batch again (7.6 s in 117 item 5e) and raises
+    ``NestedWriteUnitError``.
     """
 
     if not paper_ids:
         return 0
+    if gate_held_by_current_thread():
+        raise NestedWriteUnitError(
+            "refresh_centroids_for_papers opens its own short write section; "
+            "call it after your unit, not inside it"
+        )
     placeholders = ",".join("?" * len(paper_ids))
     try:
         rows = conn.execute(
@@ -223,10 +263,17 @@ def refresh_centroids_for_papers(
         ).fetchall()
     except sqlite3.OperationalError:
         return 0
+    computed = [
+        c for row in rows if (c := compute_author_centroid(conn, row["oid"], model=model)) is not None
+    ]
+    if conn.in_transaction:
+        # Writes the caller left open would block the section; settle them.
+        commit_unless_gated(conn, label="author centroids pre-write")
     updated = 0
-    for row in rows:
-        if refresh_author_centroid(conn, row["oid"], model=model):
-            updated += 1
+    with write_section(conn, label="author centroids write"):
+        for item in computed:
+            if _write_author_centroid(conn, item):
+                updated += 1
     return updated
 
 
@@ -756,27 +803,25 @@ def refresh_author_works_and_vectors(
         # so a foreground write can wait out several windows in a row.
         now_iso = datetime.now(timezone.utc).isoformat()
         new_paper_ids: list[str] = []
-        next_work = 0
-        while next_work < len(works):
-            section_ends = monotonic() + _UPSERT_SECTION_SECONDS
-            with write_section(conn, label="author_backfill works upsert"):
-                while next_work < len(works) and monotonic() < section_ends:
-                    work = works[next_work]
-                    next_work += 1
-                    paper_id, is_new = _upsert_work(conn, work, now=now_iso)
-                    if paper_id is None:
-                        continue
-                    summary["papers_new" if is_new else "papers_updated"] += 1
-                    if is_new:
-                        new_paper_ids.append(paper_id)
-                    # Ensure publication_authors row for this author exists.
-                    _ensure_authorship_row(
-                        conn,
-                        paper_id=paper_id,
-                        openalex_id=oid_norm,
-                        display_name=str((profile.value("name") if profile is not None else "") or "").strip(),
-                        work=work,
-                    )
+        author_display = str((profile.value("name") if profile is not None else "") or "").strip()
+
+        def _write_work(work: dict) -> None:
+            paper_id, is_new = _upsert_work(conn, work, now=now_iso)
+            if paper_id is None:
+                return
+            summary["papers_new" if is_new else "papers_updated"] += 1
+            if is_new:
+                new_paper_ids.append(paper_id)
+            # Ensure publication_authors row for this author exists.
+            _ensure_authorship_row(
+                conn,
+                paper_id=paper_id,
+                openalex_id=oid_norm,
+                display_name=author_display,
+                work=work,
+            )
+
+        write_in_timed_sections(conn, works, _write_work, label="author_backfill works upsert")
 
         # Phase 4: identify papers still missing an S2-sourced SPECTER2
         # vector, then batch-fetch via Semantic Scholar. The vector model

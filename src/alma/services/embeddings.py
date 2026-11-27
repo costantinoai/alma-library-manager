@@ -385,14 +385,13 @@ def run_embedding_computation(
                             refresh_centroids_for_papers,
                         )
 
-                        # Local-only recompute (no network) — gate its own short
-                        # write window instead of a raw commit.
-                        with write_section(conn, label="embeddings centroid refresh"):
-                            refresh_centroids_for_papers(
-                                conn, inserted_paper_ids, model=storage_model
-                            )
+                        # The owner computes with the gate free, then writes in
+                        # one short section of its own (117 item 5e).
+                        refresh_centroids_for_papers(
+                            conn, inserted_paper_ids, model=storage_model
+                        )
                     except Exception:
-                        logger.debug(
+                        logger.warning(
                             "author centroid refresh skipped after batch insert",
                             exc_info=True,
                         )

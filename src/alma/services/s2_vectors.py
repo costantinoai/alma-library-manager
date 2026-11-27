@@ -767,14 +767,13 @@ def run_s2_vector_backfill(
                         refresh_centroids_for_papers,
                     )
 
-                    # Local-only recompute (no network) — gate its own short
-                    # write window instead of a raw commit.
-                    with write_section(conn, label="s2_vectors centroid refresh"):
-                        refresh_centroids_for_papers(
-                            conn, batch_inserted_paper_ids, model=model
-                        )
+                    # The owner computes with the gate free, then writes in
+                    # one short section of its own (117 item 5e).
+                    refresh_centroids_for_papers(
+                        conn, batch_inserted_paper_ids, model=model
+                    )
                 except Exception:
-                    logger.debug(
+                    logger.warning(
                         "author centroid refresh skipped after S2 batch",
                         exc_info=True,
                     )

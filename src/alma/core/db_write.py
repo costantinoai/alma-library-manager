@@ -62,7 +62,7 @@ import logging
 import sqlite3
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from typing import TypeVar
 
@@ -229,6 +229,78 @@ def _drain_deferred() -> None:
 # Gate waits longer than this are logged so sustained contention shows up
 # in the server log instead of presenting as intermittent mystery latency.
 _GATE_WAIT_LOG_THRESHOLD_S = 0.25
+# A unit holding the gate longer than this logs its own label: the waiters'
+# lines say that someone held it, this line says who (117 item 5e).
+_GATE_HOLD_LOG_THRESHOLD_S = 1.0
+
+# A BEGIN IMMEDIATE that waits longer than this means a connection writing
+# OUTSIDE the gate holds SQLite's lock while this thread holds the gate. A
+# watchdog snapshots the other threads WHILE the wait lasts, so the log names
+# the holder (117 item 5e: units "held" the gate 5-9 s stuck in BEGIN).
+_BEGIN_WAIT_LOG_THRESHOLD_S = 1.0
+_BEGIN_WAITS: dict[int, tuple[str, float]] = {}
+_BEGIN_WAITS_LOCK = threading.Lock()
+_BEGIN_WATCHDOG: threading.Thread | None = None
+
+
+def _other_thread_stacks(skip: set[int]) -> str:
+    """One line per other thread: its name and its innermost app frames."""
+    import sys
+    import traceback
+
+    names = {t.ident: t.name for t in threading.enumerate()}
+    lines = []
+    for ident, frame in sys._current_frames().items():
+        if ident in skip:
+            continue
+        own = [
+            f"{f.name}({f.filename.rsplit('/', 1)[-1]}:{f.lineno})"
+            for f in traceback.extract_stack(frame)
+            if "/lib/python3" not in f.filename
+        ]
+        if own:
+            lines.append(f"[{names.get(ident, ident)}] " + " > ".join(own[-4:]))
+    return "; ".join(lines) or "no other app thread"
+
+
+def _begin_watchdog() -> None:
+    reported: set[tuple[int, float]] = set()
+    tick = threading.Event()
+    while True:
+        tick.wait(min(0.25, _BEGIN_WAIT_LOG_THRESHOLD_S / 2))
+        now = time.monotonic()
+        with _BEGIN_WAITS_LOCK:
+            waits = dict(_BEGIN_WAITS)
+        for ident, (label, started) in waits.items():
+            if now - started > _BEGIN_WAIT_LOG_THRESHOLD_S and (ident, started) not in reported:
+                reported.add((ident, started))
+                logger.warning(
+                    "%s waited in BEGIN IMMEDIATE %.0fms with the writer gate held: a "
+                    "connection writing outside the gate holds SQLite's lock. Other "
+                    "threads now: %s",
+                    label,
+                    (now - started) * 1000,
+                    _other_thread_stacks({ident, threading.get_ident()}),
+                )
+        reported = {key for key in reported if key[0] in waits}
+
+
+def _begin_immediate(conn: sqlite3.Connection, label: str) -> None:
+    """``BEGIN IMMEDIATE`` with the slow-wait watchdog. The one BEGIN of this module."""
+    global _BEGIN_WATCHDOG
+    if _BEGIN_WATCHDOG is None or not _BEGIN_WATCHDOG.is_alive():
+        _BEGIN_WATCHDOG = threading.Thread(
+            target=_begin_watchdog, name="alma-begin-watchdog", daemon=True
+        )
+        _BEGIN_WATCHDOG.start()
+    ident = threading.get_ident()
+    with _BEGIN_WAITS_LOCK:
+        _BEGIN_WAITS[ident] = (label, time.monotonic())
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+    finally:
+        with _BEGIN_WAITS_LOCK:
+            _BEGIN_WAITS.pop(ident, None)
 
 
 class NestedWriteUnitError(RuntimeError):
@@ -280,15 +352,60 @@ def _writer_gate(label: str) -> Iterator[None]:
                     waited * 1000,
                 )
             _GATE_STATE.held = True
+            held_from = time.monotonic()
             try:
                 yield
             finally:
                 _GATE_STATE.held = False
+                held = time.monotonic() - held_from
+                if held > _GATE_HOLD_LOG_THRESHOLD_S:
+                    logger.warning(
+                        "%s held the writer gate %.0fms — every other write waited "
+                        "behind it; split the unit or gather outside it",
+                        label,
+                        held * 1000,
+                    )
     except BaseException:
         _GATE_STATE.deferred = []
         _GATE_STATE.deferred_keys = set()
         raise
     _drain_deferred()
+
+
+#: How long one batch section may hold the gate before it commits and lets a
+#: waiting foreground write in. Cut by time, not count: the same 25 works take
+#: 0.1 s on a quiet machine and 11 s under GIL contention (measured 2026-10-31).
+WRITE_SECTION_BUDGET_S = 0.25
+
+
+def write_in_timed_sections(
+    conn: sqlite3.Connection,
+    items: Iterable[T],
+    write_one: Callable[[T], object],
+    *,
+    label: str,
+    budget_s: float | None = None,
+) -> int:
+    """Write ``items`` one by one in writer-gated sections cut by time.
+
+    THE batch-write loop for gathered data: each section writes items until
+    ``budget_s`` (default :data:`WRITE_SECTION_BUDGET_S`) has passed, commits,
+    and releases the gate, so a foreground write waits at most about one
+    budget. Every section writes at least one item. ``write_one`` must be
+    local-only (no network, no inference). Returns the number written.
+    """
+    budget = WRITE_SECTION_BUDGET_S if budget_s is None else budget_s
+    pending = list(items)
+    done = 0
+    while done < len(pending):
+        ends = time.monotonic() + budget
+        with write_section(conn, label=label):
+            while done < len(pending):
+                write_one(pending[done])
+                done += 1
+                if time.monotonic() >= ends:
+                    break
+    return done
 
 
 def commit_unless_gated(conn: sqlite3.Connection, *, label: str = "db write") -> None:
@@ -371,7 +488,7 @@ def run_write_unit(
         # starts from a clean autocommit state — BEGIN IMMEDIATE would
         # otherwise raise "cannot start a transaction within a transaction".
         conn.rollback()
-        conn.execute("BEGIN IMMEDIATE")
+        _begin_immediate(conn, label)
         try:
             result = unit()
             conn.commit()
@@ -425,7 +542,7 @@ def write_section(
     """
     with _writer_gate(label):
         conn.rollback()
-        conn.execute("BEGIN IMMEDIATE")
+        _begin_immediate(conn, label)
         try:
             yield conn
             conn.commit()
