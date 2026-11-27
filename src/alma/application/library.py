@@ -109,15 +109,18 @@ def _needs_enrichment(db: sqlite3.Connection, paper_id: str) -> bool:
     return topic_row is None
 
 
-def _schedule_paper_enrichment(paper_id: str) -> None:
+def _schedule_paper_enrichment(paper_id: str, *, parent_job_id: str | None = None) -> None:
     """Queue an Activity-backed OpenAlex enrichment job for one paper.
 
     Dedupes via ``find_active_job`` so re-saving a paper doesn't enqueue
-    the same job twice. Silently no-ops when the scheduler isn't
-    available (unit-test contexts or subprocesses that don't import
-    ``alma.api.scheduler``). The job opens its own DB connection inside
-    the runner to avoid sharing the caller's transaction with the
-    scheduler thread.
+    the same job twice. When the scheduler isn't available (subprocesses
+    that don't import ``alma.api.scheduler``) or queueing fails, the save
+    stands and the failure is logged at error level. The job opens its own
+    DB connection inside the runner to avoid sharing the caller's
+    transaction with the scheduler thread.
+
+    ``parent_job_id`` names the job that saved the paper (the online-save
+    job, an import), so Activity nests this enrichment under it.
     """
     # Under pytest ``schedule_immediate`` runs the job inline, which would
     # make ``add_to_library`` call the real OpenAlex enrichment network
@@ -135,14 +138,16 @@ def _schedule_paper_enrichment(paper_id: str) -> None:
             set_job_status,
         )
         from alma.library.enrichment import enrich_publication
-    except Exception:
+    except Exception as exc:
+        logger.error("Library enrichment for %s not queued: scheduler unavailable (%s)", paper_id, exc)
         return
 
     operation_key = f"library.enrich:{paper_id}"
     try:
         if find_active_job(operation_key):
             return
-    except Exception:
+    except Exception as exc:
+        logger.error("Library enrichment for %s not queued: active-job check failed (%s)", paper_id, exc)
         return
 
     job_id = f"library_enrich_{uuid.uuid4().hex[:10]}"
@@ -157,8 +162,10 @@ def _schedule_paper_enrichment(paper_id: str) -> None:
             message=f"Enriching paper {paper_id[:8]} via OpenAlex",
             processed=0,
             total=1,
+            parent_job_id=parent_job_id,
         )
-    except Exception:
+    except Exception as exc:
+        logger.error("Library enrichment for %s not queued: status row failed (%s)", paper_id, exc)
         return
 
     def _runner():
@@ -192,8 +199,8 @@ def _schedule_paper_enrichment(paper_id: str) -> None:
                     message="Library enrichment failed",
                     error=str(exc),
                 )
-            except Exception:
-                pass
+            except Exception as status_exc:
+                logger.error("Library enrichment %s: failed status not recorded (%s)", job_id, status_exc)
         finally:
             if conn is not None:
                 try:
@@ -204,7 +211,7 @@ def _schedule_paper_enrichment(paper_id: str) -> None:
     try:
         schedule_immediate(job_id, _runner)
     except Exception as exc:
-        logger.debug("schedule_immediate for library.enrich failed: %s", exc)
+        logger.error("Library enrichment for %s not queued: schedule_immediate failed (%s)", paper_id, exc)
 
 
 def _table_exists(db: sqlite3.Connection, table: str) -> bool:
@@ -888,8 +895,12 @@ def add_to_library(
     added_from: str = "manual",
     default_reading_status: str | None = None,
     override_added_from: bool = False,
+    parent_job_id: str | None = None,
 ) -> bool:
     """Move a paper to library status.
+
+    ``parent_job_id`` is the background job doing this save, if any; the
+    enrichment job this save schedules names it as its parent in Activity.
 
     ``added_from`` is preserved when the row already has a non-empty value, so
     callers don't accidentally clobber earlier provenance (e.g. a feed-tracked
@@ -948,7 +959,7 @@ def add_to_library(
         # commit-then-schedule contract so the enrichment job's independent
         # connection sees the latest row.
         run_after_gate_release(
-            lambda pid=paper_id: _schedule_paper_enrichment(pid),
+            lambda pid=paper_id: _schedule_paper_enrichment(pid, parent_job_id=parent_job_id),
             conn=db,
             label="add_to_library",
         )

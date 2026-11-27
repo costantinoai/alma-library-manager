@@ -134,15 +134,15 @@ parameters and response shapes.
 
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/library/import/bibtex` | Upload a `.bib` file |
-| `POST` | `/library/import/bibtex/text` | Paste BibTeX text |
-| `POST` | `/library/import/zotero` | Pull a Zotero library |
-| `POST` | `/library/import/zotero/rdf` | Upload a Zotero RDF export |
+| `POST` | `/library/import/bibtex` | Upload a `.bib` file. Always an Activity job (envelope); the job result carries the counts. No synchronous mode |
+| `POST` | `/library/import/bibtex/text` | Paste BibTeX text. Always an Activity job, as above |
+| `POST` | `/library/import/zotero` | Pull a Zotero library. Always an Activity job: Zotero is never asked inside the request |
+| `POST` | `/library/import/zotero/rdf` | Upload a Zotero RDF export. Always an Activity job, as above |
 | `POST` | `/library/import/zotero/collections` | List Zotero collections (preview) |
 | `POST` | `/library/import/search/stream` | Find & Add online search across OpenAlex, Semantic Scholar, Crossref, arXiv and bioRxiv, streamed as NDJSON per-source events; no writes |
-| `POST` | `/library/import/search/save` | Save an online search result |
+| `POST` | `/library/import/search/save` | Save an online search result (add/like/love/dislike). Activity job (`imports.online_save:paper:<digest>`): the response is the envelope, the saved row (`paper_id, action, rating, status, match_source, added_from, title`) is the job `result`; nothing resolved fails the job with the reason. 400 for no identifier or an unknown action |
 | `POST` | `/library/import/resolve-openalex` | Re-resolve unresolved imports |
-| `POST` | `/library/import/enrich` | Enrich resolved imports |
+| `POST` | `/library/import/enrich` | Enrich unenriched imports. Always an Activity job (`imports.enrich_all`, envelope); no synchronous mode |
 | `GET` | `/library/import/unresolved` | Imports staging panel data |
 | `POST` | `/library/import/pdf?filename=` | Import a PDF (body = the file, `application/pdf`): match an existing paper first, else resolve online and save to Library, then keep the file. Activity envelope (`pdf.import:<upload_id>`) |
 | `POST` | `/library/import/pdf/uploads/{upload_id}` | Retry an unidentified PDF with `{doi}` or `{title}` (upload kept for a day) |
@@ -181,6 +181,7 @@ timer; these exist so the loop is observable and forceable. See
 | Method | Path | Purpose |
 |---|---|---|
 | `POST` | `/inbox/sweep` | Poll the capture channels now. Idempotent — messages are keyed `(channel, external_id)`, so pressing twice cannot duplicate a paper. 400 when no channel is configured. |
+| `POST` | `/inbox/messages/{id}/action` | Archive (`{"action":"archive"}`, answers at once) or retry a failed capture with `{"action":"retry","replacement_link":…}`: an Activity job (`inbox.capture.retry:<id>`, envelope) resolves the link and updates the record; the outcome is the job `result`, and a link that still resolves to nothing fails the job |
 
 Triage uses the canonical paper-action route: `POST /papers/{id}/action` with
 `{"action": "defer", "surface": "inbox"}` for the ✕ (leaves the Inbox writing no
@@ -395,8 +396,9 @@ remaining steps rendered as children inside one envelope.
 | `POST` | `/papers/{id}/same-as` | Join two rows as one work, from the paper popup |
 | `DELETE` | `/papers/{id}/kept-separate/{other_id}` | Lift a split, so the two rows may merge again |
 | `POST` | `/papers/{id}/action` | **THE paper-action route.** Every surface — Feed, Discovery, Inbox, Library, onboarding — applies `add`/`save`, `like`, `love`, `dislike`, `dismiss`, `defer`, `read`, `undo` here, so "what does Like mean" has one answer. `surface` records where the user acted. `surface=feed\|discovery` additionally require `scope_ref` (the feed item / recommendation id): they settle THAT row, so a dismiss in one lens never mutes the paper in another. `undo` takes `undo_aspect`: `membership`, `rating`, `reading`, `all`, `last` (reverse the newest action, what every toast's Undo sends) or `inbox` (undo of `defer`, no valence); with `surface=feed\|discovery` it reverses that row's Dismiss. Response carries the shared `status`/`rating` plus the adapter's own echo under `surface_result`. |
-| `GET` | `/papers/{id}/prior-works` | Papers this paper cites |
-| `GET` | `/papers/{id}/derivative-works` | Papers that cite this one |
+| `GET` | `/papers/{id}/prior-works` | Papers this paper cites. Pure read of the stored OpenAlex list; `status` is `fresh`, `stale` (served, refresh due), `missing` or `no_openalex_id`, with `fetched_at` |
+| `GET` | `/papers/{id}/derivative-works` | Papers that cite this one. Same pure read and `status` contract |
+| `POST` | `/papers/{id}/network-refresh?kind=prior\|derivative&force=` | Fetch that list from OpenAlex as an Activity job (`papers.network_refresh:<kind>:<id>`, envelope); `{job_id: null, status: "fresh"}` when the stored list is within 24 h; 409 without an OpenAlex id |
 | `GET` | `/search` | Global search (papers + authors + collections) |
 | `GET` | `/backup/export` | Export DB / JSON / BibTeX |
 | `GET` | `/bootstrap` | Frontend boot payload |
@@ -418,7 +420,7 @@ canonical path, `POST /extension/save`.
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/extension/ping` | Handshake + instance identity (`{profile, db_fingerprint}`); pure read |
-| `POST` | `/extension/lookup` | Membership check + metadata preview (read-only) |
+| `POST` | `/extension/lookup` | Membership check + metadata preview (read-only). For a paper already local, a failed provider preview keeps the local answer and adds `preview_error`; for an unknown paper it fails with 502 (provider) or 409 (network off) |
 | `POST` | `/extension/save` | `add` saves the open paper at 3 stars; `like` and `love` rate it 4 or 5 and save nothing. A connector older than contract 2 gets `400` on `like` and `love` |
 | `POST` | `/extension/undo` | Reverse a connector save |
 

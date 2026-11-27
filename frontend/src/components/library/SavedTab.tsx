@@ -25,6 +25,7 @@ import {
   getApiErrorMessage,
   listCollections,
   listSavedPapers,
+  isStillRunning,
   onlineImportSave,
   type Publication,
   type SimilarityResultItem,
@@ -55,7 +56,7 @@ import { StarRating } from '@/components/StarRating'
 import { DataTable } from '@/components/ui/data-table'
 import type { ColumnDef, SortingState } from '@tanstack/react-table'
 import { useDebounce } from '@/hooks/useDebounce'
-import { useToast, errorToast} from '@/hooks/useToast'
+import { useToast, errorToast, stillRunningToast } from '@/hooks/useToast'
 import { useOfferUndo, usePaperUndo } from '@/hooks/usePaperUndo'
 import { formatAuthorNames } from '@/lib/authorNames'
 import { reactionFromRating } from '@/lib/reactions'
@@ -405,6 +406,10 @@ export function SavedTab({ onOpenDetails }: SavedTabProps = {}) {
       ? applyPaperAction(item.paper_id, 'add', { surface: 'library' })
       : onlineImportSave({ action: 'add', doi: item.doi, link: item.url, title: item.title })
     save.then((result) => {
+      if (isStillRunning(result)) {
+        stillRunningToast('Save still running')
+        return
+      }
       void invalidateAfterPaperMutation(queryClient)
       const paperId = item.paper_id ?? result.paper_id
       toast({

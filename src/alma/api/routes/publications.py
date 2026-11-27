@@ -699,60 +699,74 @@ def _version_kind(row: sqlite3.Row) -> str:
 
 
 _NETWORK_CACHE_TTL_HOURS = 24
+#: The refresh job fetches the most the read can ask for (`limit` <= 100), so one
+#: cached payload serves every page size.
+_NETWORK_FETCH_LIMIT = 100
+_NETWORK_KINDS = ("prior", "derivative")
 
 
 def _network_cache_read(
     db: sqlite3.Connection, paper_id: str, direction: str
-) -> dict | None:
-    """Return the fresh cached T6b payload, or None when missing/stale."""
-    try:
-        row = db.execute(
-            "SELECT payload_json, expires_at FROM paper_network_cache "
-            "WHERE paper_id = ? AND direction = ?",
-            (paper_id, direction),
-        ).fetchone()
-    except sqlite3.OperationalError:
-        return None
+) -> tuple[str, dict | None, str | None]:
+    """Read the stored T6b payload: ``(state, payload, fetched_at)``. Pure read.
+
+    ``state`` is ``fresh`` (within the 24 h TTL), ``stale`` (expired, payload
+    still served so the tab shows what it knew) or ``missing`` (never fetched,
+    or a row that cannot be read). The table is created by bootstrap, so a
+    missing table is a real error.
+
+    A row whose payload is not a JSON object or whose expiry is not a date is
+    logged at error level and read as ``missing``: the tab asks for a fetch,
+    and the refresh job's ``INSERT OR REPLACE`` overwrites the bad row.
+    """
+    row = db.execute(
+        "SELECT payload_json, fetched_at, expires_at FROM paper_network_cache "
+        "WHERE paper_id = ? AND direction = ?",
+        (paper_id, direction),
+    ).fetchone()
     if not row:
-        return None
+        return "missing", None, None
     try:
-        expires = datetime.fromisoformat(str(row["expires_at"] or ""))
-    except ValueError:
-        return None
-    if expires < utcnow():
-        return None
-    try:
-        return json.loads(row["payload_json"] or "null")
-    except (json.JSONDecodeError, TypeError):
-        return None
+        payload = json.loads(row["payload_json"] or "null")
+        expires = datetime.fromisoformat(str(row["expires_at"]))
+        if not isinstance(payload, dict):
+            raise ValueError(f"payload is {type(payload).__name__}, not an object")
+    except ValueError as exc:  # JSONDecodeError is a ValueError
+        logger.error(
+            "paper_network_cache row %s/%s is unreadable, treated as missing: %s",
+            paper_id,
+            direction,
+            exc,
+        )
+        return "missing", None, None
+    state = "fresh" if expires >= utcnow() else "stale"
+    return state, payload, row["fetched_at"]
 
 
 def _network_cache_write(
     db: sqlite3.Connection, paper_id: str, direction: str, payload: dict
 ) -> None:
-    try:
-        now = utcnow()
-        params = (
-            paper_id,
-            direction,
-            now.isoformat(),
-            (now + timedelta(hours=_NETWORK_CACHE_TTL_HOURS)).isoformat(),
-            json.dumps(payload),
-        )
-        run_write_unit(
-            db,
-            lambda: db.execute(
-                """
-                INSERT OR REPLACE INTO paper_network_cache
-                    (paper_id, direction, fetched_at, expires_at, payload_json)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                params,
-            ),
-            label="paper_network_cache_write",
-        )
-    except sqlite3.OperationalError as exc:
-        logger.debug("paper_network_cache write failed: %s", exc)
+    """Store one fetched payload in its own short write unit (job side only)."""
+    now = utcnow()
+    params = (
+        paper_id,
+        direction,
+        now.isoformat(),
+        (now + timedelta(hours=_NETWORK_CACHE_TTL_HOURS)).isoformat(),
+        json.dumps(payload),
+    )
+    run_write_unit(
+        db,
+        lambda: db.execute(
+            """
+            INSERT OR REPLACE INTO paper_network_cache
+                (paper_id, direction, fetched_at, expires_at, payload_json)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            params,
+        ),
+        label="paper_network_cache_write",
+    )
 
 
 def _decode_openalex_abstract(inv_index: dict | None) -> str | None:
@@ -894,9 +908,69 @@ def _anchor_openalex_id(anchor: sqlite3.Row) -> str | None:
     return bare if bare and bare[0] in ("W", "w") else None
 
 
+def _network_anchor(db: sqlite3.Connection, paper_id: str) -> tuple[str, str | None]:
+    """The standalone root of ``paper_id`` and its bare OpenAlex W-id (404 if unknown)."""
+    root_id = resolve_action_paper_id(db, paper_id)
+    anchor = db.execute(
+        "SELECT id, openalex_id, doi FROM papers WHERE id = ?",
+        (root_id,),
+    ).fetchone()
+    if anchor is None:
+        raise HTTPException(status_code=404, detail="Paper not found")
+    return str(root_id), _anchor_openalex_id(anchor)
+
+
+def _network_works_response(
+    db: sqlite3.Connection, paper_id: str, direction: str, limit: int
+) -> dict:
+    """THE read behind both network tabs: the stored OpenAlex list, decorated.
+
+    Pure read of ``paper_network_cache`` — no provider call, no write. The
+    ``status`` field says what the tab is looking at: ``fresh``, ``stale``
+    (served, a refresh is due), ``missing`` (nothing fetched yet) or
+    ``no_openalex_id`` (no remote graph to fetch). The tab asks
+    ``POST /papers/{id}/network-refresh`` for the fetch and waits on that job.
+    """
+    bounded = max(1, min(int(limit or 30), _NETWORK_FETCH_LIMIT))
+    root_id, seed_oa = _network_anchor(db, paper_id)
+    envelope = {
+        "direction": direction,
+        "source_paper_id": root_id,
+        "works": [],
+        "remote_count": 0,
+        "in_library_count": 0,
+        "fetched_at": None,
+    }
+    if not seed_oa:
+        return {**envelope, "status": "no_openalex_id"}
+
+    state, payload, fetched_at = _network_cache_read(db, root_id, direction)
+    oa_works = list((payload or {}).get("oa_works") or [])
+    oa_ids = [
+        (w.get("id") or "").rstrip("/").split("/")[-1]
+        for w in oa_works
+        if w.get("id")
+    ]
+    oa_ids = [oid for oid in oa_ids if oid.startswith("W")]
+    dois = [d for d in (normalize_doi(w.get("doi")) for w in oa_works) if d]
+    local_index = _build_local_index(db, openalex_ids=oa_ids, dois=dois)
+    works = [
+        _openalex_work_to_related_work(w, local_index=local_index)
+        for w in oa_works
+    ]
+    return {
+        **envelope,
+        "status": state,
+        "fetched_at": fetched_at,
+        "works": works[:bounded],
+        "remote_count": len(oa_works),
+        "in_library_count": sum(1 for w in works if w.get("in_library")),
+    }
+
+
 @router.get(
     "/{paper_id}/prior-works",
-    summary="Papers referenced by this paper (full OpenAlex graph)",
+    summary="Papers referenced by this paper (stored OpenAlex graph, pure read)",
 )
 def list_prior_works(
     paper_id: str,
@@ -904,73 +978,18 @@ def list_prior_works(
     db: sqlite3.Connection = Depends(get_db),
     user: dict = Depends(get_current_user),
 ):
-    """Return every paper this paper references, fetched from OpenAlex.
+    """Every paper this paper references, as last fetched from OpenAlex.
 
-    The OpenAlex graph is the source of truth — local
-    ``publication_references`` is no longer queried for this view, so
-    the user sees the full bibliography rather than a corpus-only
-    subset. Local matches are looked up in bulk and surfaced via
-    ``in_library=true`` plus an attached ``paper_id`` so the Pivot
-    button still works for in-library hits.
-
-    Cached for 24 h in ``paper_network_cache`` so repeat opens are
-    instant; cache key is ``paper_id + 'prior'``.
+    Pure read of ``paper_network_cache`` (key ``paper_id + 'prior'``); see
+    :func:`_network_works_response` for the ``status`` contract. In-library
+    matches carry ``in_library=true`` and their ``paper_id``.
     """
-    bounded = max(1, min(int(limit or 30), 100))
-    root_id = resolve_action_paper_id(db, paper_id)
-    anchor = db.execute(
-        "SELECT id, openalex_id, doi FROM papers WHERE id = ?",
-        (root_id,),
-    ).fetchone()
-    if anchor is None:
-        raise HTTPException(status_code=404, detail="Paper not found")
-
-    seed_oa = _anchor_openalex_id(anchor)
-    if not seed_oa:
-        # No OpenAlex id on the anchor — there's no remote graph to
-        # fetch. Return an empty envelope rather than guessing.
-        return {
-            "direction": "prior",
-            "source_paper_id": root_id,
-            "works": [],
-            "remote_count": 0,
-            "in_library_count": 0,
-        }
-
-    cached = _network_cache_read(db, str(root_id), "prior")
-    if cached is not None:
-        oa_works = cached.get("oa_works") or []
-    else:
-        from alma.openalex.client import fetch_referenced_works_for_openalex_id
-
-        oa_works = fetch_referenced_works_for_openalex_id(seed_oa, limit=bounded)
-        _network_cache_write(db, str(root_id), "prior", {"oa_works": oa_works})
-
-    oa_ids = [
-        (w.get("id") or "").rstrip("/").split("/")[-1]
-        for w in oa_works
-        if w.get("id")
-    ]
-    oa_ids = [oid for oid in oa_ids if oid.startswith("W")]
-    dois = [d for d in (normalize_doi(w.get("doi")) for w in oa_works) if d]
-    local_index = _build_local_index(db, openalex_ids=oa_ids, dois=dois)
-    works = [
-        _openalex_work_to_related_work(w, local_index=local_index)
-        for w in oa_works
-    ]
-    in_library_count = sum(1 for w in works if w.get("in_library"))
-    return {
-        "direction": "prior",
-        "source_paper_id": root_id,
-        "works": works[:bounded],
-        "remote_count": len(oa_works),
-        "in_library_count": in_library_count,
-    }
+    return _network_works_response(db, paper_id, "prior", limit)
 
 
 @router.get(
     "/{paper_id}/derivative-works",
-    summary="Papers that cite this paper (full OpenAlex graph)",
+    summary="Papers that cite this paper (stored OpenAlex graph, pure read)",
 )
 def list_derivative_works(
     paper_id: str,
@@ -978,64 +997,83 @@ def list_derivative_works(
     db: sqlite3.Connection = Depends(get_db),
     user: dict = Depends(get_current_user),
 ):
-    """Return every paper that cites this paper, fetched from OpenAlex.
+    """Every paper that cites this paper (most-cited first), as last fetched.
 
-    Uses OpenAlex's ``filter=cites:Wxxx`` query, sorted by
-    ``cited_by_count desc`` so high-impact citing papers surface
-    first. Local-corpus matches are flagged via ``in_library=true``;
-    the user sees the full forward-citation graph rather than only
-    locally-known citers.
-
-    Cached for 24 h in ``paper_network_cache``.
+    Pure read of ``paper_network_cache`` (key ``paper_id + 'derivative'``).
     """
-    bounded = max(1, min(int(limit or 30), 100))
-    root_id = resolve_action_paper_id(db, paper_id)
-    anchor = db.execute(
-        "SELECT id, openalex_id, doi FROM papers WHERE id = ?",
-        (root_id,),
-    ).fetchone()
-    if anchor is None:
-        raise HTTPException(status_code=404, detail="Paper not found")
+    return _network_works_response(db, paper_id, "derivative", limit)
 
-    seed_oa = _anchor_openalex_id(anchor)
+
+@router.post(
+    "/{paper_id}/network-refresh",
+    summary="Fetch a paper's references or citers from OpenAlex (background job)",
+    description=(
+        "One route for both network tabs. `kind=prior` fetches the papers this "
+        "one references, `kind=derivative` the papers that cite it. Answers "
+        "`{job_id: null, status: 'fresh'}` when the stored list is within its "
+        "24 h TTL (pass `force=true` to fetch anyway); otherwise queues one "
+        "Activity job that fetches outside any write transaction and stores "
+        "the list in a short write unit, and returns its envelope. 409 when "
+        "the paper has no OpenAlex id (nothing to fetch)."
+    ),
+)
+def refresh_paper_network(
+    paper_id: str,
+    kind: Literal["prior", "derivative"] = Query(...),
+    force: bool = Query(False),
+    db: sqlite3.Connection = Depends(get_db),
+    user: dict = Depends(get_current_user),
+):
+    from alma.api.scheduler import activity_envelope
+    from alma.core.job_envelope import schedule_with_envelope
+
+    root_id, seed_oa = _network_anchor(db, paper_id)
     if not seed_oa:
-        return {
-            "direction": "derivative",
-            "source_paper_id": root_id,
-            "works": [],
-            "remote_count": 0,
-            "in_library_count": 0,
-        }
+        raise HTTPException(status_code=409, detail="This paper has no OpenAlex id, so there is no graph to fetch.")
+    state, _payload, _fetched = _network_cache_read(db, root_id, kind)
+    if state == "fresh" and not force:
+        return {"job_id": None, "status": "fresh"}
 
-    cached = _network_cache_read(db, str(root_id), "derivative")
-    if cached is not None:
-        oa_works = cached.get("oa_works") or []
-    else:
-        from alma.openalex.client import fetch_citing_works_for_openalex_id
+    operation_key = f"papers.network_refresh:{kind}:{root_id}"
+    what = "references" if kind == "prior" else "citing papers"
+    queued_message = f"Fetching {what} from OpenAlex"
+    job_id = schedule_with_envelope(
+        operation_key=operation_key,
+        job_id_prefix="paper_network",
+        trigger_source="user",
+        queued_message=queued_message,
+        runner_factory=lambda jid: (lambda: _run_network_refresh(jid, root_id, seed_oa, kind)),
+        log_message=f"Queued: {queued_message} for {seed_oa}",
+    )
+    if not job_id:
+        raise HTTPException(status_code=500, detail="Could not queue the OpenAlex fetch")
+    return activity_envelope(job_id, status="queued", operation_key=operation_key, message=queued_message)
 
-        oa_works = fetch_citing_works_for_openalex_id(seed_oa, limit=bounded)
-        _network_cache_write(db, str(root_id), "derivative", {"oa_works": oa_works})
 
-    oa_ids = [
-        (w.get("id") or "").rstrip("/").split("/")[-1]
-        for w in oa_works
-        if w.get("id")
-    ]
-    oa_ids = [oid for oid in oa_ids if oid.startswith("W")]
-    dois = [d for d in (normalize_doi(w.get("doi")) for w in oa_works) if d]
-    local_index = _build_local_index(db, openalex_ids=oa_ids, dois=dois)
-    works = [
-        _openalex_work_to_related_work(w, local_index=local_index)
-        for w in oa_works
-    ]
-    in_library_count = sum(1 for w in works if w.get("in_library"))
-    return {
-        "direction": "derivative",
-        "source_paper_id": root_id,
-        "works": works[:bounded],
-        "remote_count": len(oa_works),
-        "in_library_count": in_library_count,
-    }
+def _run_network_refresh(job_id: str, root_id: str, seed_oa: str, kind: str) -> dict:
+    """The network-tab job: fetch from OpenAlex, then one short cache write."""
+    from alma.api.deps import open_db_connection
+    from alma.api.scheduler import add_job_log
+    from alma.openalex.client import (
+        fetch_citing_works_for_openalex_id,
+        fetch_referenced_works_for_openalex_id,
+    )
+
+    fetch = fetch_referenced_works_for_openalex_id if kind == "prior" else fetch_citing_works_for_openalex_id
+    oa_works = fetch(seed_oa, limit=_NETWORK_FETCH_LIMIT)
+    conn = open_db_connection()
+    try:
+        _network_cache_write(conn, root_id, kind, {"oa_works": oa_works})
+    finally:
+        conn.close()
+    what = "references" if kind == "prior" else "citing papers"
+    # A provider failure raises SourceRequestError from the fetch above, so the
+    # job fails in Activity and the cache keeps its last answer; [] here means
+    # OpenAlex answered that the paper has no such edges.
+    add_job_log(job_id, f"Stored {len(oa_works)} {what} for {seed_oa}", step="stored",
+                data={"kind": kind, "works": len(oa_works)})
+    return {"paper_id": root_id, "kind": kind, "works": len(oa_works),
+            "message": f"Fetched {len(oa_works)} {what} from OpenAlex"}
 
 
 @router.delete(

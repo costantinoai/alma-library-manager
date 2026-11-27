@@ -79,7 +79,6 @@ export function ImportsTab({ initiallyOpen = false }: { initiallyOpen?: boolean 
     mutationFn: () =>
       resolveImportedPublicationsOpenAlex({
         unresolved_only: true,
-        background: true,
         limit: 1000,
       }),
     onSuccess: (data) => {
@@ -92,7 +91,7 @@ export function ImportsTab({ initiallyOpen = false }: { initiallyOpen?: boolean 
   })
 
   const enrichMutation = useMutation({
-    mutationFn: () => enrichImportedPublications(true),
+    mutationFn: () => enrichImportedPublications(),
     onSuccess: (data) => {
       void invalidateQueries(queryClient, ['activity-operations'])
       toast(describeJobLaunch(data, 'Enrichment'))

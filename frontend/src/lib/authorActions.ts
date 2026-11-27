@@ -1,7 +1,7 @@
 import type { QueryClient } from '@tanstack/react-query'
 
 import { ApiError, JobWaitTimeout, getApiErrorMessage } from '@/api/client'
-import { errorToast, toast } from '@/hooks/useToast'
+import { errorToast, stillRunningToast } from '@/hooks/useToast'
 import { invalidateAfterAuthorChange } from '@/lib/queryHelpers'
 
 /**
@@ -15,10 +15,7 @@ import { invalidateAfterAuthorChange } from '@/lib/queryHelpers'
  */
 export function authorActionFailed(qc: QueryClient, title: string, err: unknown): void {
   if (err instanceof JobWaitTimeout) {
-    toast({
-      title: 'Lookup still running',
-      description: 'This is taking longer than usual. It keeps running; its result will show in Activity.',
-    })
+    stillRunningToast('Lookup still running')
     return
   }
   errorToast(title, getApiErrorMessage(err))

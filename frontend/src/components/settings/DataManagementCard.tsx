@@ -36,7 +36,6 @@ export function DataManagementCard() {
       resolveImportedPublicationsOpenAlex({
         unresolved_only: true,
         limit: 5000,
-        background: true,
       }),
     onSuccess: async (data) => {
       await invalidateQueries(

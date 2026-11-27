@@ -29,7 +29,6 @@ import { StatusBadge } from '@/components/ui/status-badge'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import {
-  type ImportResult,
   type ImportPreflight,
   type ImportOperationEnvelope,
   type ZoteroCollection,
@@ -37,7 +36,6 @@ import {
   importBibtexText,
   importZotero,
   importZoteroRdfFile,
-  isImportQueued,
   listZoteroCollections,
   preflightBibtexFile,
   preflightBibtexText,
@@ -49,7 +47,6 @@ import { describeJobLaunch } from '@/lib/activity'
 import { RowButton } from '@/components/ui/row-button'
 import { cn } from '@/lib/utils'
 import { Alert } from '@/components/ui/alert'
-import { SubPanel } from '@/components/ui/sub-panel'
 
 type TabId = 'bibtex' | 'pdf' | 'zotero' | 'zotero-rdf' | 'online'
 
@@ -123,7 +120,6 @@ function BibtexTab({ onImportComplete }: { onImportComplete?: () => void }) {
   const [loading, setLoading] = useState(false)
   const [preflightLoading, setPreflightLoading] = useState(false)
   const [preflight, setPreflight] = useState<ImportPreflight | null>(null)
-  const [result, setResult] = useState<ImportResult | null>(null)
   const [queued, setQueued] = useState<ImportOperationEnvelope | null>(null)
   const [error, setError] = useState<string | null>(null)
 
@@ -135,7 +131,6 @@ function BibtexTab({ onImportComplete }: { onImportComplete?: () => void }) {
 
   const handleReview = async () => {
     setPreflightLoading(true)
-    setResult(null)
     setQueued(null)
     setError(null)
     try {
@@ -162,22 +157,16 @@ function BibtexTab({ onImportComplete }: { onImportComplete?: () => void }) {
       return
     }
     setLoading(true)
-    setResult(null)
     setQueued(null)
     setError(null)
     try {
       const res = mode === 'file' && file
         ? await importBibtexFile(file, collectionName.trim() || undefined)
         : await importBibtexText(text, collectionName.trim() || undefined)
-      if (isImportQueued(res)) {
-        setQueued(res)
-        // Notify parent so it can refresh Library views when the background
-        // job eventually completes (useOperationToasts also invalidates).
-        onImportComplete?.()
-      } else {
-        setResult(res)
-        if (res.imported + res.staged > 0) onImportComplete?.()
-      }
+      // Always a background job: notify the parent so it can refresh Library
+      // views when the job completes (useOperationToasts also invalidates).
+      setQueued(res)
+      onImportComplete?.()
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Import failed')
     } finally {
@@ -249,7 +238,6 @@ function BibtexTab({ onImportComplete }: { onImportComplete?: () => void }) {
 
       {/* Result */}
       {queued && <ImportQueuedDisplay envelope={queued} />}
-      {result && <ImportResultDisplay result={result} />}
 
       {/* Actions */}
       <DialogFooter>
@@ -294,7 +282,6 @@ function ZoteroTab({ onImportComplete }: { onImportComplete?: () => void }) {
   const [loading, setLoading] = useState(false)
   const [preflightLoading, setPreflightLoading] = useState(false)
   const [preflight, setPreflight] = useState<ImportPreflight | null>(null)
-  const [result, setResult] = useState<ImportResult | null>(null)
   const [queued, setQueued] = useState<ImportOperationEnvelope | null>(null)
   const [error, setError] = useState<string | null>(null)
 
@@ -323,7 +310,6 @@ function ZoteroTab({ onImportComplete }: { onImportComplete?: () => void }) {
 
   const handleReview = async () => {
     setPreflightLoading(true)
-    setResult(null)
     setQueued(null)
     setError(null)
     try {
@@ -346,7 +332,6 @@ function ZoteroTab({ onImportComplete }: { onImportComplete?: () => void }) {
       return
     }
     setLoading(true)
-    setResult(null)
     setQueued(null)
     setError(null)
     try {
@@ -357,13 +342,8 @@ function ZoteroTab({ onImportComplete }: { onImportComplete?: () => void }) {
         collection_key: selectedCollectionKey,
         collection_name: collectionName.trim() || undefined,
       })
-      if (isImportQueued(res)) {
-        setQueued(res)
-        onImportComplete?.()
-      } else {
-        setResult(res)
-        if (res.imported + res.staged > 0) onImportComplete?.()
-      }
+      setQueued(res)
+      onImportComplete?.()
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Zotero import failed')
     } finally {
@@ -508,7 +488,6 @@ function ZoteroTab({ onImportComplete }: { onImportComplete?: () => void }) {
       {/* Result */}
       {preflight && <ImportPreflightDisplay preflight={preflight} />}
       {queued && <ImportQueuedDisplay envelope={queued} />}
-      {result && <ImportResultDisplay result={result} />}
 
       {/* Import button */}
       {collections !== null && (
@@ -543,7 +522,6 @@ function ZoteroRdfTab({ onImportComplete }: { onImportComplete?: () => void }) {
   const [loading, setLoading] = useState(false)
   const [preflightLoading, setPreflightLoading] = useState(false)
   const [preflight, setPreflight] = useState<ImportPreflight | null>(null)
-  const [result, setResult] = useState<ImportResult | null>(null)
   const [queued, setQueued] = useState<ImportOperationEnvelope | null>(null)
   const [error, setError] = useState<string | null>(null)
 
@@ -559,7 +537,6 @@ function ZoteroRdfTab({ onImportComplete }: { onImportComplete?: () => void }) {
       return
     }
     setPreflightLoading(true)
-    setResult(null)
     setQueued(null)
     setError(null)
     try {
@@ -577,18 +554,12 @@ function ZoteroRdfTab({ onImportComplete }: { onImportComplete?: () => void }) {
       return
     }
     setLoading(true)
-    setResult(null)
     setQueued(null)
     setError(null)
     try {
       const res = await importZoteroRdfFile(file as File, collectionName.trim() || undefined)
-      if (isImportQueued(res)) {
-        setQueued(res)
-        onImportComplete?.()
-      } else {
-        setResult(res)
-        if (res.imported + res.staged > 0) onImportComplete?.()
-      }
+      setQueued(res)
+      onImportComplete?.()
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Zotero RDF import failed')
     } finally {
@@ -629,7 +600,6 @@ function ZoteroRdfTab({ onImportComplete }: { onImportComplete?: () => void }) {
       )}
 
       {queued && <ImportQueuedDisplay envelope={queued} />}
-      {result && <ImportResultDisplay result={result} />}
 
       <DialogFooter>
         <Button
@@ -656,7 +626,7 @@ function ZoteroRdfTab({ onImportComplete }: { onImportComplete?: () => void }) {
 }
 
 // ---------------------------------------------------------------------------
-// Import result display
+// Import review and queued-job display
 // ---------------------------------------------------------------------------
 
 function ImportPreflightDisplay({ preflight }: { preflight: ImportPreflight }) {
@@ -738,63 +708,5 @@ function ImportQueuedDisplay({ envelope }: { envelope: ImportOperationEnvelope }
         bottom of the screen.
       </p>
     </div>
-  )
-}
-
-function ImportResultDisplay({ result }: { result: ImportResult }) {
-  return (
-    <SubPanel variant="flat" padded={false}  className="p-4">
-      <div className="mb-2 flex items-center gap-2">
-        <CheckCircle className="h-5 w-5 text-success-600" />
-        <span className="font-medium text-alma-800">Import Complete</span>
-      </div>
-      <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
-        <StatBox label="Total" value={result.total} />
-        <StatBox label="Imported" value={result.imported} color="green" />
-        <StatBox label="Staged" value={result.staged} color="yellow" />
-        <StatBox label="Skipped" value={result.skipped} />
-        <StatBox label="Failed" value={result.failed} color="red" />
-      </div>
-      {result.errors.length > 0 && (
-        <div className="mt-3">
-          <p className="mb-1 text-xs font-medium text-critical-700">Errors:</p>
-          <ul className="max-h-32 space-y-0.5 overflow-y-auto text-xs text-critical-600">
-            {result.errors.slice(0, 20).map((err, i) => (
-              <li key={i} className="flex items-start gap-1">
-                <AlertCircle className="mt-0.5 h-3 w-3 shrink-0" />
-                {err}
-              </li>
-            ))}
-            {result.errors.length > 20 && (
-              <li className="text-slate-500">...and {result.errors.length - 20} more</li>
-            )}
-          </ul>
-        </div>
-      )}
-    </SubPanel>
-  )
-}
-
-function StatBox({
-  label,
-  value,
-  color,
-}: {
-  label: string
-  value: number
-  color?: 'green' | 'yellow' | 'red'
-}) {
-  const colorMap = {
-    green: 'text-success-700',
-    yellow: 'text-warning-700',
-    red: 'text-critical-700',
-  }
-  return (
-    <SubPanel variant="flat" padded={false}  className="p-2 text-center shadow-paper-sm">
-      <div className={`text-lg font-bold ${color ? colorMap[color] : 'text-alma-800'}`}>
-        {value}
-      </div>
-      <div className="text-xs text-slate-500">{label}</div>
-    </SubPanel>
   )
 }

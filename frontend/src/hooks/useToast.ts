@@ -76,4 +76,16 @@ function errorToast(title: React.ReactNode, description?: React.ReactNode): Toas
   return toast({ title, description, variant: 'destructive' })
 }
 
-export { useToast, toast, errorToast }
+/**
+ * The one toast for a background job that outlived the wait (`JobWaitTimeout`,
+ * `JobStillRunning`): not an error, the job keeps going and its result lands
+ * in Activity.
+ */
+function stillRunningToast(title: React.ReactNode): ToastHandle {
+  return toast({
+    title,
+    description: 'This is taking longer than usual. It keeps running; its result will show in Activity.',
+  })
+}
+
+export { useToast, toast, errorToast, stillRunningToast }

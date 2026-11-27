@@ -23,6 +23,7 @@ import {
   getAuthorDetail,
   listAuthorOpenAlexWorks,
   rejectAuthorSuggestion,
+  isStillRunning,
   onlineImportSave,
   softRemoveAuthor,
   unfollowAuthor,
@@ -61,7 +62,7 @@ import { AuthorMergeHistory } from '@/components/authors/AuthorMergeHistory'
 import { ConfirmDialog } from '@/components/library'
 import { AuthorSignalBar } from '@/components/authors/AuthorSignalBar'
 import { AuthorIdentifierResolution } from '@/components/authors/AuthorIdentifierResolution'
-import { useToast, errorToast } from '@/hooks/useToast'
+import { useToast, errorToast, stillRunningToast } from '@/hooks/useToast'
 import { useOfferUndo, usePaperUndo } from '@/hooks/usePaperUndo'
 import { navigateTo } from '@/lib/hashRoute'
 import { describeJobLaunch } from '@/lib/activity'
@@ -476,6 +477,10 @@ export function AuthorDetailPanel({
         doi: work.doi ?? undefined,
       }),
     onSuccess: (data, { action }) => {
+      if (isStillRunning(data)) {
+        stillRunningToast('Save still running')
+        return
+      }
       void invalidateAfterPaperMutation(queryClient)
       void invalidateQueries(
         queryClient,

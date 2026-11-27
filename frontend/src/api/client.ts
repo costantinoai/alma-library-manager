@@ -247,6 +247,41 @@ export async function waitForJob<T>(jobId: string, opts: WaitForJobOptions = {})
 }
 
 /**
+ * A user action's job outlived the wait: it is still queued or running and may
+ * still succeed. An outcome, not an error: the UI says "still running, see
+ * Activity" instead of "Could not …".
+ */
+export interface JobStillRunning {
+  still_running: true
+  job_id: string
+  message: string
+}
+
+export function isStillRunning(value: unknown): value is JobStillRunning {
+  return typeof value === 'object' && value !== null && (value as JobStillRunning).still_running === true
+}
+
+/**
+ * The one wait for a job a user action started (Find & add save, capture
+ * retry): like `waitForJob`, but a wait that runs out resolves with a
+ * `JobStillRunning` outcome. A failed or cancelled job still rejects with its
+ * reason.
+ */
+export async function waitForActionJob<T>(
+  jobId: string,
+  opts: WaitForJobOptions = {},
+): Promise<T | JobStillRunning> {
+  try {
+    return await waitForJob<T>(jobId, opts)
+  } catch (err) {
+    if (err instanceof JobWaitTimeout) {
+      return { still_running: true, job_id: err.jobId, message: err.message }
+    }
+    throw err
+  }
+}
+
+/**
  * Single non-throwing poll of a job's durable Activity status. Unlike
  * `waitForJob` (which rejects on terminal failure and resolves with a result),
  * this returns the raw status envelope every call — so a UI can DRIVE itself off
@@ -1132,10 +1167,15 @@ export interface RelatedWorksResponse {
   direction: 'prior' | 'derivative'
   source_paper_id: string
   works: RelatedWork[]
-  local_count?: number
+  /** What the stored list is: `fresh`, `stale` (served, refresh due), `missing`
+   *  (never fetched) or `no_openalex_id` (nothing to fetch). */
+  status: 'fresh' | 'stale' | 'missing' | 'no_openalex_id'
+  fetched_at: string | null
   remote_count?: number
+  in_library_count?: number
 }
 
+/** Pure read of the stored references (prior) or citers (derivative). */
 export function getPriorWorks(paperId: string, limit = 30): Promise<RelatedWorksResponse> {
   return api.get<RelatedWorksResponse>(
     `/papers/${encodeURIComponent(paperId)}/prior-works?limit=${limit}`,
@@ -1145,6 +1185,18 @@ export function getPriorWorks(paperId: string, limit = 30): Promise<RelatedWorks
 export function getDerivativeWorks(paperId: string, limit = 30): Promise<RelatedWorksResponse> {
   return api.get<RelatedWorksResponse>(
     `/papers/${encodeURIComponent(paperId)}/derivative-works?limit=${limit}`,
+  )
+}
+
+/** Fetch a network tab's list from OpenAlex as a background job. `job_id` is
+ *  null when the stored list is still fresh (and `force` is false). */
+export function refreshPaperNetwork(
+  paperId: string,
+  kind: 'prior' | 'derivative',
+  force = false,
+): Promise<{ job_id: string | null; status: string }> {
+  return api.post<{ job_id: string | null; status: string }>(
+    `/papers/${encodeURIComponent(paperId)}/network-refresh?kind=${kind}&force=${force}`,
   )
 }
 
@@ -3434,16 +3486,6 @@ export interface CustomDirection {
 }
 // ── Import types ──
 
-export interface ImportResult {
-  total: number
-  imported: number
-  staged: number
-  skipped: number
-  failed: number
-  errors: string[]
-  items: Record<string, unknown>[]
-}
-
 export interface ImportPreflight {
   source: string
   total_entries: number
@@ -3495,14 +3537,6 @@ export interface ImportOperationEnvelope {
   activity_url?: string
   message?: string
   total?: number
-}
-
-export type ImportResponse = ImportResult | ImportOperationEnvelope
-
-/** Narrow an import response into the queued-envelope branch. */
-export function isImportQueued(response: ImportResponse): response is ImportOperationEnvelope {
-  return typeof (response as ImportOperationEnvelope).job_id === 'string'
-    && (response as ImportOperationEnvelope).job_id.length > 0
 }
 
 export interface ZoteroCollection {
@@ -3923,6 +3957,17 @@ export function fetchAuthorTopCitedWorks(
   })
 }
 
+/** Why a Find & add source gave no answer; the backend's `failure_kind` words. */
+export type SourceFailureKind =
+  | 'unreachable'
+  | 'timeout'
+  | 'rate_limited'
+  | 'http_error'
+  | 'malformed'
+  | 'refused'
+  | 'skipped'
+  | 'internal'
+
 /**
  * Streamed Find & Add events from `/library/import/search/stream`.
  * Backend emits NDJSON; the consumer reads them in order:
@@ -3943,7 +3988,9 @@ export type FindAndAddStreamEvent =
   | { type: 'source_pending'; source: string }
   | { type: 'source_partial'; source: string; items: OnlineSearchItem[]; ms?: number }
   | { type: 'source_timeout'; source: string; ms?: number }
-  | { type: 'source_error'; source: string; error: string; ms?: number }
+  /** `kind` is the backend's one-word failure class (`core/fetch_outcome.failure_kind`,
+   *  or `skipped` for a source not asked); `error` is the detail. */
+  | { type: 'source_error'; source: string; kind?: SourceFailureKind; error: string; ms?: number }
   | { type: 'final'; items: OnlineSearchItem[]; total: number }
   | { type: 'personal_fit'; items: OnlineSearchItem[] }
   | { type: 'personal_fit_error'; error: string }
@@ -4013,8 +4060,15 @@ export function onlineImportSave(body: {
    *  it. Ignored for dislike. */
   collection_name?: string
   collection_ids?: string[]
-}): Promise<OnlineSearchSaveResponse> {
-  return api.post('/library/import/search/save', body)
+}): Promise<OnlineSearchSaveResponse | JobStillRunning> {
+  // The save resolves the paper upstream, so it runs as a background job
+  // (Activity): the POST answers with the job envelope and the saved row is
+  // the job's result. Every caller awaits this one promise, so its pending
+  // state covers the whole job and a failed job rejects with its reason; a
+  // job still going when the wait runs out resolves as `JobStillRunning`.
+  return api
+    .post<JobEnvelope>('/library/import/search/save', body)
+    .then((job) => waitForActionJob<OnlineSearchSaveResponse>(job.job_id, { intervalMs: 750 }))
 }
 
 
@@ -4242,22 +4296,20 @@ export function preflightZotero(params: {
 /**
  * Upload a .bib file for import.
  *
- * Defaults to background execution: the request returns a queued envelope
- * immediately and Activity tracks progress. Callers can force inline behavior
- * with ``background=false`` (used by tests and minimal environments).
+ * Always a background job: the request returns a queued envelope at once and
+ * Activity tracks progress; the job's result carries the counts.
  * Uses multipart/form-data so we bypass the default JSON headers.
  */
 export async function importBibtexFile(
   file: File,
   collectionName?: string,
-  background: boolean = true,
-): Promise<ImportResponse> {
+): Promise<ImportOperationEnvelope> {
   const form = new FormData()
   form.append('file', file)
   if (collectionName) form.append('collection_name', collectionName)
 
   const response = await fetch(
-    `${BASE_URL}/library/import/bibtex?background=${background ? 'true' : 'false'}`,
+    `${BASE_URL}/library/import/bibtex`,
     {
       method: 'POST',
       body: form,
@@ -4271,14 +4323,13 @@ export async function importBibtexFile(
   return response.json()
 }
 
-/** Import BibTeX from a pasted text string. */
+/** Import BibTeX from a pasted text string (a background job, as above). */
 export function importBibtexText(
   content: string,
   collectionName?: string,
-  background: boolean = true,
-): Promise<ImportResponse> {
-  return api.post<ImportResponse>(
-    `/library/import/bibtex/text?background=${background ? 'true' : 'false'}`,
+): Promise<ImportOperationEnvelope> {
+  return api.post<ImportOperationEnvelope>(
+    '/library/import/bibtex/text',
     {
       content,
       collection_name: collectionName,
@@ -4286,21 +4337,16 @@ export function importBibtexText(
   )
 }
 
-/** Import papers from a Zotero library. */
-export function importZotero(
-  params: {
-    library_id: string
-    api_key?: string
-    library_type?: string
-    collection_key?: string | null
-    collection_name?: string
-  },
-  background: boolean = true,
-): Promise<ImportResponse> {
-  return api.post<ImportResponse>(
-    `/library/import/zotero?background=${background ? 'true' : 'false'}`,
-    params,
-  )
+/** Import papers from a Zotero library (a background job: Zotero is never
+ *  asked inside the request). */
+export function importZotero(params: {
+  library_id: string
+  api_key?: string
+  library_type?: string
+  collection_key?: string | null
+  collection_name?: string
+}): Promise<ImportOperationEnvelope> {
+  return api.post<ImportOperationEnvelope>('/library/import/zotero', params)
 }
 
 /** List collections in a Zotero library (for the UI picker). */
@@ -4316,18 +4362,17 @@ export function listZoteroCollections(params: {
   })
 }
 
-/** Upload a Zotero RDF export file for import. */
+/** Upload a Zotero RDF export file for import (a background job). */
 export async function importZoteroRdfFile(
   file: File,
   collectionName?: string,
-  background: boolean = true,
-): Promise<ImportResponse> {
+): Promise<ImportOperationEnvelope> {
   const form = new FormData()
   form.append('file', file)
   if (collectionName) form.append('collection_name', collectionName)
 
   const response = await fetch(
-    `${BASE_URL}/library/import/zotero/rdf?background=${background ? 'true' : 'false'}`,
+    `${BASE_URL}/library/import/zotero/rdf`,
     {
       method: 'POST',
       body: form,
@@ -4353,26 +4398,31 @@ export function confirmStagedImport(paperId: string): Promise<ConfirmStagedImpor
   )
 }
 
-/** Resolve unresolved imported publications via OpenAlex. */
-export function resolveImportedPublicationsOpenAlex(params?: {
+/**
+ * Resolve imported publications via OpenAlex. Always a background job.
+ * `wait: true` (single-paper actions) waits for the job and returns its summary;
+ * otherwise the queued envelope comes back at once (bulk runs, tracked in Activity).
+ */
+export async function resolveImportedPublicationsOpenAlex(params?: {
   unresolved_only?: boolean
   limit?: number
-  background?: boolean
+  wait?: boolean
   items?: Array<{ paper_id: string }>
 }): Promise<ResolveImportedOpenAlexResponse> {
-  return api.post<ResolveImportedOpenAlexResponse>('/library/import/resolve-openalex', {
+  const envelope = await api.post<ResolveImportedOpenAlexResponse>('/library/import/resolve-openalex', {
     unresolved_only: params?.unresolved_only ?? true,
     limit: params?.limit ?? 1000,
-    background: params?.background ?? true,
     items: params?.items ?? [],
   })
+  if (!params?.wait || !envelope.job_id) return envelope
+  const summary = await waitForJob<Record<string, unknown>>(envelope.job_id)
+  return { ...envelope, status: 'completed', summary }
 }
 
-/** Enrich unresolved imported publications via OpenAlex metadata. */
-export function enrichImportedPublications(
-  background = true,
-): Promise<{ status?: string; job_id?: string; message?: string }> {
-  return api.post(`/library/import/enrich?background=${background ? 'true' : 'false'}`)
+/** Enrich unresolved imported publications via OpenAlex metadata. Always a
+ *  background Activity job; the response is its envelope. */
+export function enrichImportedPublications(): Promise<JobEnvelope> {
+  return api.post<JobEnvelope>('/library/import/enrich')
 }
 
 // ── Reports types ──
@@ -4723,17 +4773,22 @@ export interface CaptureMessageActionResult {
   archived_at?: string
 }
 
-/** One canonical mutation route for a failed capture record. */
-export function applyCaptureMessageAction(
+/** One canonical mutation route for a failed capture record. Archive answers
+ *  at once; retry resolves the link upstream in a background Activity job, so
+ *  the POST returns the job envelope and this waits for the job's result. A
+ *  link that still resolves to nothing fails the job, and the promise rejects
+ *  with that reason; a job still going when the wait runs out resolves as
+ *  `JobStillRunning`. */
+export async function applyCaptureMessageAction(
   messageId: string,
   action:
     | { action: 'archive' }
     | { action: 'retry'; replacement_link: string },
-): Promise<CaptureMessageActionResult> {
-  return api.post<CaptureMessageActionResult>(
-    `/inbox/messages/${encodeURIComponent(messageId)}/action`,
-    action,
-  )
+): Promise<CaptureMessageActionResult | JobStillRunning> {
+  const path = `/inbox/messages/${encodeURIComponent(messageId)}/action`
+  if (action.action === 'archive') return api.post<CaptureMessageActionResult>(path, action)
+  const job = await api.post<JobEnvelope>(path, action)
+  return waitForActionJob<CaptureMessageActionResult>(job.job_id, { intervalMs: 750 })
 }
 
 /** Poll the capture channels now instead of waiting for the scheduled tick.

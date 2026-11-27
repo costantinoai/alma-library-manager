@@ -52,8 +52,11 @@ import {
   joinPapers,
   listPapers,
   removeKeptSeparate,
+  getApiErrorMessage,
   getPriorWorks,
+  isStillRunning,
   onlineImportSave,
+  refreshPaperNetwork,
   removeFromLibrary,
   resolveImportedPublicationsOpenAlex,
   updateReadingStatus,
@@ -70,7 +73,8 @@ import { PaperCard, SignalChip, type PaperCardPaper } from '@/components/shared'
 import { AuthorHoverCard } from '@/components/authors/AuthorHoverCard'
 import { PaperPdfSection } from '@/components/pdf/PaperPdfSection'
 import type { PaperPdfState } from '@/api/client'
-import { errorToast, useToast } from '@/hooks/useToast'
+import { useAsyncRefresh } from '@/hooks/useAsyncRefresh'
+import { errorToast, stillRunningToast, useToast } from '@/hooks/useToast'
 import { useOfferUndo, usePaperUndo } from '@/hooks/usePaperUndo'
 import { parseAuthorNames } from '@/lib/authorNames'
 import { buildHashRoute, navigateTo } from '@/lib/hashRoute'
@@ -155,22 +159,11 @@ export function PaperDetailPanel({ paper, open, onOpenChange }: PaperDetailPanel
   const queryClient = useQueryClient()
   const { toast } = useToast()
 
-  // T6: lazy-fetch prior / derivative works only when their collapsible
-  // is expanded. First expand triggers a network call; tanstack caches
-  // the result for the rest of the dialog's lifetime (default 5 min
-  // stale time). Close + reopen of the collapsible doesn't re-fetch.
-  const priorWorksQuery = useQuery({
-    queryKey: ['paper-prior-works', paper?.id],
-    queryFn: () => getPriorWorks(paper!.id, 30),
-    enabled: !!paper?.id && open && priorOpen,
-    staleTime: 5 * 60_000,
-  })
-  const derivativeWorksQuery = useQuery({
-    queryKey: ['paper-derivative-works', paper?.id],
-    queryFn: () => getDerivativeWorks(paper!.id, 30),
-    enabled: !!paper?.id && open && derivativeOpen,
-    staleTime: 5 * 60_000,
-  })
+  // T6: read prior / derivative works only when their collapsible is
+  // expanded. The read is the stored list; a missing or stale one is fetched
+  // from OpenAlex by a background job the section waits on.
+  const priorWorks = useNetworkWorks(paper?.id, 'prior', open && priorOpen)
+  const derivativeWorks = useNetworkWorks(paper?.id, 'derivative', open && derivativeOpen)
 
   // Reset collapsed state + cancel fetches when the dialog closes or
   // switches to a different paper. Prevents stale "Extended by" counts
@@ -368,7 +361,7 @@ export function PaperDetailPanel({ paper, open, onOpenChange }: PaperDetailPanel
       resolveImportedPublicationsOpenAlex({
         items: [{ paper_id: p!.id }],
         unresolved_only: false,
-        background: false,
+        wait: true,
       }),
     onSuccess: () => {
       void invalidateAfterPaperMutation(queryClient)
@@ -589,9 +582,9 @@ export function PaperDetailPanel({ paper, open, onOpenChange }: PaperDetailPanel
                 onOpenChange(false)
                 navigateTo('discovery', { seed: childId, seedTitle: childTitle })
               }}
-              isLoading={priorWorksQuery.isLoading}
-              works={priorWorksQuery.data?.works ?? []}
-              localCount={priorWorksQuery.data?.local_count ?? 0}
+              isLoading={priorWorks.isLoading}
+              works={priorWorks.works}
+              error={priorWorks.error}
             />
 
             {/* T6 — Derivative Works ("Extended by") */}
@@ -603,9 +596,9 @@ export function PaperDetailPanel({ paper, open, onOpenChange }: PaperDetailPanel
                 onOpenChange(false)
                 navigateTo('discovery', { seed: childId, seedTitle: childTitle })
               }}
-              isLoading={derivativeWorksQuery.isLoading}
-              works={derivativeWorksQuery.data?.works ?? []}
-              localCount={derivativeWorksQuery.data?.local_count ?? 0}
+              isLoading={derivativeWorks.isLoading}
+              works={derivativeWorks.works}
+              error={derivativeWorks.error}
             />
 
             {/* Semantic topics (OpenAlex) */}
@@ -1025,14 +1018,36 @@ export function PaperDetailPanel({ paper, open, onOpenChange }: PaperDetailPanel
 // ============================================================================
 
 /**
- * One collapsible section rendering either:
- *   - `direction="prior"` → "Builds on" (papers referenced by this one)
- *   - `direction="derivative"` → "Extended by" (papers citing this one)
- *
- * Collapsed by default so the dialog stays fast to open; first expand
- * triggers the backend fetch (lazy-loaded via tanstack's `enabled`
- * flag on the caller's `useQuery`).
+ * One network tab's list: the stored read, plus the OpenAlex fetch job when
+ * the stored list is missing or stale (`useAsyncRefresh`: POST, wait for the
+ * job, invalidate the read). A stale list stays on screen while it refreshes.
  */
+function useNetworkWorks(
+  paperId: string | undefined,
+  kind: 'prior' | 'derivative',
+  enabled: boolean,
+) {
+  const queryKey = [kind === 'prior' ? 'paper-prior-works' : 'paper-derivative-works', paperId]
+  const query = useQuery({
+    queryKey,
+    queryFn: () => (kind === 'prior' ? getPriorWorks(paperId!, 30) : getDerivativeWorks(paperId!, 30)),
+    enabled: !!paperId && enabled,
+    staleTime: 5 * 60_000,
+  })
+  const due = query.data?.status === 'missing' || query.data?.status === 'stale'
+  const { building, buildError } = useAsyncRefresh({
+    queryKey,
+    enabled: !!paperId && enabled && due,
+    request: (force) => refreshPaperNetwork(paperId!, kind, force),
+  })
+  const works = query.data?.works ?? []
+  return {
+    works,
+    isLoading: query.isLoading || (building && works.length === 0),
+    error: buildError ?? (query.isError ? getApiErrorMessage(query.error) : null),
+  }
+}
+
 function RelatedWorksSection({
   direction,
   open,
@@ -1040,7 +1055,7 @@ function RelatedWorksSection({
   onPaperClick,
   isLoading,
   works,
-  localCount,
+  error,
 }: {
   direction: 'prior' | 'derivative'
   open: boolean
@@ -1048,7 +1063,7 @@ function RelatedWorksSection({
   onPaperClick: (paperId: string, title: string) => void
   isLoading: boolean
   works: RelatedWork[]
-  localCount: number
+  error: string | null
 }) {
   const heading = direction === 'prior' ? 'Builds on' : 'Extended by'
   const sublabel = direction === 'prior'
@@ -1068,13 +1083,9 @@ function RelatedWorksSection({
             <span className="text-caption font-semibold uppercase tracking-wide text-slate-500">
               {heading}
             </span>
-            {(isLoading || count > 0 || localCount > 0) && (
+            {(isLoading || count > 0) && (
               <StatusBadge tone="neutral">
-                {isLoading
-                  ? 'loading…'
-                  : count > 0
-                    ? String(count)
-                    : String(localCount)}
+                {isLoading ? 'loading…' : String(count)}
               </StatusBadge>
             )}
             <span className="truncate text-caption text-slate-400">{sublabel}</span>
@@ -1088,6 +1099,11 @@ function RelatedWorksSection({
         </RowButton>
       </CollapsibleTrigger>
       <CollapsibleContent className="mt-2 space-y-2">
+        {error && (
+          <div className="text-xs text-critical-600">
+            Could not fetch from OpenAlex: {error}
+          </div>
+        )}
         {isLoading ? (
           <div className="flex items-center justify-center py-4 text-xs text-slate-400">
             <Loader2 className="mr-2 h-3 w-3 animate-spin" /> Loading…
@@ -1178,6 +1194,10 @@ function RelatedWorkRow({
         title: work.title,
       }),
     onSuccess: (resp, action) => {
+      if (isStillRunning(resp)) {
+        stillRunningToast('Save still running')
+        return
+      }
       const wasSaved = isSaved
       const wasReaction = reaction
       setIsSaved(resp.status === 'library')

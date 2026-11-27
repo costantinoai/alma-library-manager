@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 
 import {
   applyCaptureMessageAction,
+  isStillRunning,
   getApiErrorMessage,
   getCaptureAttentionMessages,
   type CaptureAttentionMessage,
@@ -23,7 +24,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { StatusBadge } from '@/components/ui/status-badge'
 import { Surface } from '@/components/ui/surface'
-import { errorToast, toast } from '@/hooks/useToast'
+import { errorToast, stillRunningToast, toast } from '@/hooks/useToast'
 import { invalidateAfterCaptureMutation } from '@/lib/queryHelpers'
 import { CAPTURE_CHANNEL_LABEL } from '@/lib/palette'
 import { formatRelativeShort } from '@/lib/utils'
@@ -143,6 +144,10 @@ export function CaptureReviewDialog({ open, onOpenChange }: CaptureReviewDialogP
             replacement_link: input.replacementLink,
           }),
     onSuccess: (result) => {
+      if (isStillRunning(result)) {
+        stillRunningToast('Retry still running')
+        return
+      }
       toast({ title: resultToast(result) })
     },
     onError: (error) => {

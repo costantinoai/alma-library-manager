@@ -1,13 +1,12 @@
 """Library import API endpoints: BibTeX file/text and Zotero integration.
 
-All four user-triggered import endpoints default to a background Activity job
-when the scheduler is available so large imports do not block the UI. Callers
-that need the legacy synchronous behavior (tests, minimal environments) can
-force it with ``?background=false``. The async response shape matches Feed
-and Authors (``{status, job_id, operation_key, activity_url, ...}``).
+All four user-triggered import endpoints run as a background Activity job, so
+an import never runs inside the request (and the Zotero import never asks the
+network from it). There is no synchronous branch: a failure to queue the job is
+an error. The response shape matches Feed and Authors (``{status, job_id,
+operation_key, activity_url, ...}``).
 """
 
-import asyncio
 import hashlib
 import logging
 import sqlite3
@@ -18,10 +17,9 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from alma.api.deps import get_current_user, get_db, open_db_connection
-from alma.api.helpers import background_mode_requested, stage_pdf_upload
+from alma.api.helpers import stage_pdf_upload
 from alma.api.models import (
     BibtexTextImportRequest,
-    ImportResultResponse,
     ZoteroCollectionResponse,
     ZoteroCollectionsRequest,
     ZoteroImportRequest,
@@ -32,7 +30,6 @@ from alma.application import library as library_app
 from alma.application.pdfs import jobs as pdf_jobs
 from alma.application.pdfs import store as pdf_store
 from alma.core.db_write import run_write_unit
-from alma.core.operations import OperationOutcome, OperationRunner
 from alma.core.redaction import redact_sensitive_text
 from alma.core.secrets import (
     SECRET_ZOTERO_API_KEY,
@@ -41,7 +38,6 @@ from alma.core.secrets import (
 )
 from alma.core.time import utcnow
 from alma.library.importer import (
-    ImportResult,
     import_bibtex,
     import_zotero,
     import_zotero_rdf,
@@ -64,7 +60,6 @@ class ResolveImportedRequest(BaseModel):
     items: list[PublicationRef] = Field(default_factory=list)
     unresolved_only: bool = True
     limit: int = 1000
-    background: bool = True
 
 
 class ImportPreflightResponse(BaseModel):
@@ -203,57 +198,8 @@ def _resolve_zotero_api_key(raw_key: str | None) -> str:
 
 
 # ===================================================================
-# Shared sync / async runners (Phase A background-first contract)
+# Shared background runner (every import is an Activity job)
 # ===================================================================
-
-def _run_import_sync(
-    *,
-    db: sqlite3.Connection,
-    user: dict,
-    operation_key: str,
-    message: str,
-    import_callable,
-    secrets: list[str] | None = None,
-) -> ImportResultResponse:
-    """Execute an importer inline through OperationRunner.
-
-    ``import_callable`` takes no arguments and must return an ``ImportResult``.
-    The OperationRunner records an Activity row synchronously so the sync path
-    stays observable alongside background jobs.
-    """
-    runner = OperationRunner(db)
-    captured: dict = {}
-
-    def _handler(_ctx):
-        result: ImportResult = import_callable()
-        payload = result.to_dict()
-        captured["payload"] = payload
-        return OperationOutcome(
-            status="completed",
-            message=message,
-            result={
-                "imported": payload.get("imported", 0),
-                "staged": payload.get("staged", 0),
-                "skipped": payload.get("skipped", 0),
-                "failed": payload.get("failed", 0),
-                "total": payload.get("total", 0),
-            },
-        )
-
-    try:
-        runner.run(
-            operation_key=operation_key,
-            handler=_handler,
-            trigger_source="user",
-            actor=str(user.get("username") or "api_user"),
-        )
-    except Exception as exc:
-        safe_msg = _redact_exception_message(exc, secrets or [])
-        logger.error("Import %s failed: %s", operation_key, safe_msg)
-        raise HTTPException(status_code=500, detail=f"{message.split(' completed')[0]} failed")
-
-    return ImportResultResponse(**captured["payload"])
-
 
 def _queue_import_background(
     *,
@@ -487,10 +433,6 @@ def preflight_zotero_endpoint(
 async def import_bibtex_file_endpoint(
     file: UploadFile = File(..., description="A .bib file to import"),
     collection_name: str = Form(None, description="Optional target collection name"),
-    background: bool | None = Query(
-        None,
-        description="Run as a background Activity job when the scheduler is enabled",
-    ),
     db: sqlite3.Connection = Depends(get_db),
     user: dict = Depends(get_current_user),
 ):
@@ -501,11 +443,9 @@ async def import_bibtex_file_endpoint(
     already have a canonical `papers` row are promoted into Library instead of
     silently skipped. Tags on each BibTeX entry become local tags.
 
-    By default the import runs as a background Activity job when the scheduler
-    is available and the response is a queued envelope with `job_id` and
-    `activity_url`. Pass `?background=false` to force inline execution and
-    receive the full `ImportResultResponse` in the response body (used by
-    tests and minimal environments).
+    The import runs as a background Activity job; the response is a queued
+    envelope with `job_id` and `activity_url`, and the job's result carries
+    the import counts.
     """
     try:
         raw = await file.read()
@@ -516,19 +456,6 @@ async def import_bibtex_file_endpoint(
 
     fingerprint = hashlib.sha1(content.encode("utf-8", errors="replace")).hexdigest()[:10]
     operation_key = f"imports.bibtex.file:{fingerprint}"
-
-    if not background_mode_requested(background):
-        # Sync path (opt-in via ?background=false, used by tests). Parsing +
-        # DB writes can run for seconds on large imports, so dispatch through
-        # the anyio threadpool rather than blocking the event loop.
-        return await asyncio.to_thread(
-            _run_import_sync,
-            db=db,
-            user=user,
-            operation_key=operation_key,
-            message="BibTeX import completed",
-            import_callable=lambda: import_bibtex(content, db, collection_name=collection_name),
-        )
 
     byte_len = len(raw)
     return _queue_import_background(
@@ -546,32 +473,19 @@ async def import_bibtex_file_endpoint(
 )
 def import_bibtex_text_endpoint(
     req: BibtexTextImportRequest,
-    background: bool | None = Query(
-        None,
-        description="Run as a background Activity job when the scheduler is enabled",
-    ),
     db: sqlite3.Connection = Depends(get_db),
     user: dict = Depends(get_current_user),
 ):
     """Import papers from a BibTeX string pasted into the UI.
 
-    Same contract as the file-upload variant (background-first, sync fallback
-    via `?background=false`). Empty strings are rejected up front.
+    Same contract as the file-upload variant (always a background job). Empty
+    strings are rejected up front.
     """
     if not req.content or not req.content.strip():
         raise HTTPException(status_code=400, detail="BibTeX content is empty")
 
     fingerprint = hashlib.sha1(req.content.encode("utf-8", errors="replace")).hexdigest()[:10]
     operation_key = f"imports.bibtex.text:{fingerprint}"
-
-    if not background_mode_requested(background):
-        return _run_import_sync(
-            db=db,
-            user=user,
-            operation_key=operation_key,
-            message="BibTeX text import completed",
-            import_callable=lambda: import_bibtex(req.content, db, collection_name=req.collection_name),
-        )
 
     return _queue_import_background(
         operation_key=operation_key,
@@ -592,10 +506,6 @@ def import_bibtex_text_endpoint(
 )
 def import_zotero_endpoint(
     req: ZoteroImportRequest,
-    background: bool | None = Query(
-        None,
-        description="Run as a background Activity job when the scheduler is enabled",
-    ),
     db: sqlite3.Connection = Depends(get_db),
     user: dict = Depends(get_current_user),
 ):
@@ -619,23 +529,6 @@ def import_zotero_endpoint(
         ]).encode("utf-8", errors="replace")
     ).hexdigest()[:10]
     operation_key = f"imports.zotero:{req.library_type}:{fingerprint}"
-
-    if not background_mode_requested(background):
-        return _run_import_sync(
-            db=db,
-            user=user,
-            operation_key=operation_key,
-            message="Zotero import completed",
-            secrets=[api_key],
-            import_callable=lambda: import_zotero(
-                library_id=req.library_id,
-                api_key=api_key,
-                conn=db,
-                library_type=req.library_type,
-                collection_key=req.collection_key,
-                collection_name=req.collection_name,
-            ),
-        )
 
     queued_message = (
         f"Queued Zotero import (library={req.library_id}, type={req.library_type}"
@@ -690,10 +583,6 @@ def list_zotero_collections_post_endpoint(
 async def import_zotero_rdf_file_endpoint(
     file: UploadFile = File(..., description="A Zotero RDF (.rdf) export file"),
     collection_name: str = Form(None, description="Optional target collection name"),
-    background: bool | None = Query(
-        None,
-        description="Run as a background Activity job when the scheduler is enabled",
-    ),
     db: sqlite3.Connection = Depends(get_db),
     user: dict = Depends(get_current_user),
 ):
@@ -707,18 +596,6 @@ async def import_zotero_rdf_file_endpoint(
 
     fingerprint = hashlib.sha1(content.encode("utf-8", errors="replace")).hexdigest()[:10]
     operation_key = f"imports.zotero.rdf:{fingerprint}"
-
-    if not background_mode_requested(background):
-        # Sync path: parsing + DB writes run through the anyio threadpool so
-        # they do not block the event loop under `?background=false`.
-        return await asyncio.to_thread(
-            _run_import_sync,
-            db=db,
-            user=user,
-            operation_key=operation_key,
-            message="Zotero RDF import completed",
-            import_callable=lambda: import_zotero_rdf(content, db, collection_name=collection_name),
-        )
 
     byte_len = len(raw)
     return _queue_import_background(
@@ -739,77 +616,48 @@ async def import_zotero_rdf_file_endpoint(
     description="Resolve imported publications via OpenAlex to populate topics, institutions, and citations.",
 )
 def enrich_imports(
-    background: bool = Query(True, description="Run enrichment in background"),
     user: dict = Depends(get_current_user),
-    pub_db: sqlite3.Connection = Depends(get_db),
 ):
-    """Trigger enrichment of all unenriched publications.
+    """Queue enrichment of every unenriched publication as one Activity job.
 
-    Publications that were imported from BibTeX or Zotero often lack topics,
-    institutions, and accurate citation counts.  This endpoint resolves each
-    one via OpenAlex (by DOI or title search) and fills in the gaps.
-
-    When ``background=True`` (default), enrichment runs asynchronously and
-    a ``job_id`` is returned for progress tracking.  When ``background=False``,
-    the request blocks until enrichment is complete and returns the result
-    directly.
+    Publications imported from BibTeX or Zotero often lack topics,
+    institutions and accurate citation counts. The job resolves each one via
+    OpenAlex (by DOI or title search) and fills the gaps. Always a background
+    job: there is no synchronous branch, and a scheduling failure is an error,
+    never a fallback that runs the whole enrichment inside the request.
     """
+    from alma.api.scheduler import activity_envelope
+    from alma.core.job_envelope import schedule_with_envelope
     from alma.library.enrichment import enrich_all_unenriched
 
-    if not background:
-        result = enrich_all_unenriched(pub_db)
-        return result
+    operation_key = "imports.enrich_all"
 
-    # Background execution via scheduler
-    job_id = f"enrich_{uuid.uuid4().hex[:12]}"
-
-    try:
-        from alma.api.scheduler import (
-            activity_envelope,
-            add_job_log,
-            find_active_job,
-            schedule_immediate,
-            set_job_status,
-        )
-
-        operation_key = "imports.enrich_all"
-        existing = find_active_job(operation_key)
-        if existing:
-            return activity_envelope(
-                str(existing.get("job_id") or ""),
-                status="already_running",
-                operation_key=operation_key,
-                message="Import enrichment already running",
-            )
-
-        set_job_status(
-            job_id,
-            status="queued",
-            operation_key=operation_key,
-            trigger_source="user",
-            started_at=utcnow().isoformat(),
-            message="Enrichment queued",
-        )
-        add_job_log(job_id, "Queued enrichment for imported publications", step="queued")
-
+    def _runner_factory(job_id: str):
         def _run_enrichment():
             conn = open_db_connection()
             try:
-                enrich_all_unenriched(conn, job_id=job_id)
+                return enrich_all_unenriched(conn, job_id=job_id)
             finally:
                 conn.close()
 
-        schedule_immediate(job_id, _run_enrichment)
-    except Exception as exc:
-        logger.warning("Failed to schedule background enrichment: %s", exc)
-        # Fallback to synchronous
-        result = enrich_all_unenriched(pub_db)
-        return result
+        return _run_enrichment
 
+    # The envelope owner dedups on the key: a second click joins the running job.
+    job_id = schedule_with_envelope(
+        operation_key=operation_key,
+        job_id_prefix="enrich",
+        trigger_source="user",
+        queued_message="Enrichment queued",
+        runner_factory=_runner_factory,
+        log_message="Queued enrichment for imported publications",
+        extra_status_fields={"started_at": utcnow().isoformat()},
+    )
+    if not job_id:
+        raise HTTPException(status_code=500, detail="Could not queue the enrichment job")
     return activity_envelope(
         job_id,
         status="queued",
-        operation_key="imports.enrich_all",
+        operation_key=operation_key,
         message="Enrichment started in background",
     )
 
@@ -1021,27 +869,7 @@ def resolve_imported_publications_openalex(
         add_job_log(job_id, "Resolve completed", step="resolve_done", data=summary)
         return summary
 
-    if not req.background:
-        runner = OperationRunner(db)
-        captured: dict = {}
-
-        def _handler(_ctx):
-            summary = _run(db, job_id=f"manual_resolve_inline_{uuid.uuid4().hex[:8]}")
-            captured["summary"] = summary
-            return OperationOutcome(
-                status="completed",
-                message="OpenAlex resolution completed",
-                result=summary,
-            )
-
-        runner.run(
-            operation_key=f"{operation_key}:inline",
-            handler=_handler,
-            trigger_source="user",
-            actor=str(user.get("username") or "api_user"),
-        )
-        return {"status": "completed", "summary": captured.get("summary", {})}
-
+    # Always a background job: the request never asks OpenAlex (golden rule 3).
     job_id = f"resolve_openalex_{uuid.uuid4().hex[:10]}"
     set_job_status(
         job_id,
@@ -1138,12 +966,12 @@ def author_top_cited_works(
 
     if not req.openalex_ids:
         return {}
-    try:
-        return fetch_top_cited_titles_by_author(req.openalex_ids, per_author=req.per_author)
-    except Exception as exc:
-        logger.warning("Author top-works fetch failed: %s", exc)
-        # Best-effort enrichment — never fail the surface over missing titles.
-        return {}
+    # Interactive exception (owner decision E, 2026-11-08): stays in the
+    # request. No local catch-all: a provider failure reaches the app's
+    # handlers (SourceRequestError -> 502 naming OpenAlex, a network-off
+    # refusal -> 409) instead of answering an empty map. The UI already treats
+    # this fetch as optional, so a 502 only leaves the titles out.
+    return fetch_top_cited_titles_by_author(req.openalex_ids, per_author=req.per_author)
 
 
 @router.post(
@@ -1310,58 +1138,109 @@ def retry_pdf_import_endpoint(upload_id: str, body: PdfImportHint):
     return pdf_jobs.request_import(staged=staged, filename=filename, user_hint=hint)
 
 
+_ONLINE_SAVE_OPERATION_KEY = "imports.online_save"
+
+
 @router.post(
     "/import/search/save",
     summary="Save an online search result with the add/like/love/dislike contract",
     description=(
-        "Resolves one OpenAlex work and applies the shared `3/4/5/1` rating "
-        "contract. add/like/love land in Library with `added_from='online_search'`; "
-        "dislike writes a negative feedback event and marks the paper dismissed "
-        "(unless it's already in Library — then the library entry is preserved "
-        "and only the signal is recorded)."
+        "Queues one background Activity job that resolves the work (OpenAlex, "
+        "else the supplied multi-source `candidate`) and applies the shared "
+        "`3/4/5/1` rating contract. add lands in Library with "
+        "`added_from='online_search'`; like/love rate only; dislike writes a "
+        "negative feedback event and marks the paper dismissed (unless it is "
+        "already in Library). Returns the job envelope; the saved row "
+        "(`paper_id, action, rating, status, match_source, added_from, title`) "
+        "is the job's `result`. No provider is asked inside the request."
     ),
 )
 def online_source_search_save(
     req: OnlineSearchSaveRequest,
-    db: sqlite3.Connection = Depends(get_db),
     _user: dict = Depends(get_current_user),
 ):
-    from alma.application.openalex_manual import save_online_search_result
+    from alma.application.paper_actions import ACTION_RATINGS
+    from alma.core.job_envelope import schedule_with_envelope, target_scoped_operation_key
 
-    if not any(
-        str(v or "").strip()
-        for v in (req.openalex_id, req.doi, req.link, req.title, req.query)
-    ):
+    # Request-side validation only: both checks are local and answer 400 at
+    # once. Everything that needs a provider runs in the job.
+    identifiers = (req.openalex_id, req.doi, req.link, req.title, req.query)
+    if not any(str(v or "").strip() for v in identifiers):
         raise HTTPException(
             status_code=400,
             detail="One of openalex_id / doi / link / title / query is required",
         )
+    action = (req.action or "").strip().lower()
+    if action not in ACTION_RATINGS:
+        raise HTTPException(status_code=400, detail=f"Invalid action: {req.action!r}")
 
+    # One job per request: a double click joins the running save, while the
+    # same paper saved into other collections is its own job. Each part is
+    # labelled with its field, because the key helper sorts its parts and a
+    # value moved to another field must not read as the same request.
+    key_parts = {
+        "action": action,
+        "openalex_id": req.openalex_id,
+        "doi": req.doi,
+        "link": req.link,
+        "title": req.title,
+        "query": req.query,
+        "collection_name": req.collection_name,
+        "collection_ids": ",".join(sorted(str(c or "").strip() for c in (req.collection_ids or []))),
+    }
+    operation_key = target_scoped_operation_key(
+        _ONLINE_SAVE_OPERATION_KEY,
+        [f"{name}={str(value or '').strip()}" for name, value in key_parts.items()],
+        scope="paper",
+    )
+    label = str(req.title or req.doi or req.openalex_id or req.link or req.query or "").strip()[:120]
+    queued_message = f"Saving from search ({action}): {label}"
+    job_id = schedule_with_envelope(
+        operation_key=operation_key,
+        job_id_prefix="online_save",
+        trigger_source="user",
+        queued_message=queued_message,
+        runner_factory=lambda jid: (lambda: _run_online_save_job(jid, req, action)),
+        log_message=f"Queued save from search: {label}",
+        extra_status_fields={"started_at": utcnow().isoformat()},
+    )
+    if not job_id:
+        # No scheduler means no save: say so instead of running it in the request.
+        raise HTTPException(status_code=500, detail="Could not queue the save job")
+    from alma.api.scheduler import activity_envelope
+
+    return activity_envelope(job_id, status="queued", operation_key=operation_key, message=queued_message)
+
+
+def _run_online_save_job(job_id: str, req: OnlineSearchSaveRequest, action: str) -> dict:
+    """The save job: resolve (network) then one write unit, both inside the owner.
+
+    `save_online_search_result` resolves before it opens its write unit, so the
+    lock is never held across the provider call. A failure (nothing resolved,
+    unknown collection, provider error) raises and the scheduler marks the job
+    failed with the reason; the UI shows it.
+    """
+    from alma.api.scheduler import add_job_log
+    from alma.application.openalex_manual import save_online_search_result
+
+    conn = open_db_connection()
     try:
         row = save_online_search_result(
-            db,
+            conn,
             openalex_id=req.openalex_id,
             doi=req.doi,
             link=req.link,
             title=req.title,
             query=req.query,
             candidate=req.candidate,
-            action=req.action,
+            action=action,
             collection_name=req.collection_name,
             collection_ids=req.collection_ids,
+            parent_job_id=job_id,
         )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.warning("Online source save failed: %s", exc)
-        raise HTTPException(
-            status_code=502,
-            detail="Upstream resolve failed. Try again.",
-        ) from exc
-
-    return {
+    finally:
+        conn.close()
+    result = {
         "paper_id": row.get("id"),
         "action": row.get("action"),
         "rating": row.get("rating"),
@@ -1370,3 +1249,11 @@ def online_source_search_save(
         "added_from": row.get("added_from"),
         "title": row.get("title"),
     }
+    add_job_log(
+        job_id,
+        f"Saved from search ({action}, matched via {result['match_source']}): {result['title']}",
+        step="saved",
+        data={"paper_id": result["paper_id"], "status": result["status"], "rating": result["rating"]},
+    )
+    result["message"] = f"Saved from search: {result['title'] or result['paper_id']}"
+    return result

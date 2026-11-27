@@ -38,6 +38,8 @@ from pydantic import BaseModel, Field
 
 from alma.api.deps import get_current_user, get_db
 from alma.core.db_write import run_write_unit
+from alma.core.fetch_outcome import SourceRequestError
+from alma.core.network_policy import ExternalAccessError
 from alma.core.time import utcnow
 from alma.core.paper_groups import resolve_paper_root_id
 from alma.core.utils import resolve_existing_paper_id
@@ -401,16 +403,19 @@ class ExtensionLookupRequest(BaseModel):
 
 
 def _resolve_preview(req: "ExtensionLookupRequest") -> dict | None:
-    """Best-effort upstream metadata resolve for the popup preview."""
+    """Upstream metadata resolve for the popup preview (None = no such work).
+
+    Interactive exception (owner decision E, 2026-11-08): it stays in the
+    request. No catch-all here: a provider failure reaches the app's handlers
+    (SourceRequestError -> 502 naming the provider, network off -> 409), so the
+    popup is not told "not found" when the answer was "OpenAlex is down". The
+    popup already treats a non-200 lookup as "no preview". For a paper that is
+    already local, `/lookup` catches the failure itself and returns the local
+    answer with `preview_error`.
+    """
     from alma.application.openalex_manual import resolve_work_metadata
 
-    try:
-        return resolve_work_metadata(
-            openalex_id=req.openalex_id, doi=req.doi, title=req.title
-        )
-    except Exception as exc:  # network / upstream hiccup — preview only
-        logger.info("Extension lookup preview resolve failed: %s", exc)
-        return None
+    return resolve_work_metadata(openalex_id=req.openalex_id, doi=req.doi, title=req.title)
 
 
 @router.post(
@@ -475,8 +480,20 @@ def lookup_from_extension(
                 ],
             }
             # Local row exists but has no title yet — try upstream if asked.
+            # The local answer (membership, rating, collections) stands on its
+            # own: a provider failure only costs the title preview, so it is
+            # reported in `preview_error` and logged, not turned into a 502.
             if req.resolve and not str(out["title"]).strip():
-                meta = _resolve_preview(req)
+                try:
+                    meta = _resolve_preview(req)
+                except (SourceRequestError, ExternalAccessError) as exc:
+                    logger.warning(
+                        "Extension lookup: title preview for local paper %s failed: %s",
+                        paper_id,
+                        exc,
+                    )
+                    out["preview_error"] = str(exc)
+                    meta = None
                 if meta:
                     for k in ("title", "authors", "year", "journal"):
                         if meta.get(k):

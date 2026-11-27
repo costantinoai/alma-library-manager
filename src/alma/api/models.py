@@ -842,18 +842,6 @@ class StatisticsResponse(BaseModel):
 # ============================================================================
 
 
-class ImportResultResponse(BaseModel):
-    """Response model for an import operation result."""
-
-    total: int = 0
-    imported: int = 0
-    staged: int = 0
-    skipped: int = 0
-    failed: int = 0
-    errors: list[str] = Field(default_factory=list)
-    items: list[dict] = Field(default_factory=list)
-
-
 class BibtexTextImportRequest(BaseModel):
     """Request model for importing BibTeX from text."""
 

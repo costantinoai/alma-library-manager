@@ -66,9 +66,11 @@ def list_capture_messages(
     summary="Archive or retry a failed capture",
     description=(
         "The single mutation route for capture review. Archive keeps the audit "
-        "record but removes it from attention. Retry uses a replacement paper "
-        "link, resolves outside the SQLite write window, and updates the same "
-        "ledger record."
+        "record but removes it from attention (synchronous, local). Retry "
+        "queues one Activity job that resolves the replacement link upstream, "
+        "then updates the same ledger record in a short write unit; the "
+        "response is the job envelope and the outcome is the job's result. A "
+        "link that still resolves to no paper fails the job with the reason."
     ),
 )
 def apply_capture_message_action(
@@ -80,8 +82,6 @@ def apply_capture_message_action(
     from alma.application.inbound_capture import (
         archive_attention_message,
         message_for_retry,
-        persist_attention_retry,
-        resolve_message,
     )
 
     try:
@@ -104,14 +104,64 @@ def apply_capture_message_action(
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
             raise ValueError("Provide a complete http:// or https:// link to the paper")
 
-        # Pure reads + upstream resolution happen before the write unit. The
-        # short gated unit below contains only the paper + ledger writes.
-        message = message_for_retry(db, message_id, replacement_link)
+        # Pure read in the request (404 for a record that no longer needs
+        # attention); the resolve (network) and the short write unit run in
+        # the job, so no request waits on OpenAlex.
+        message_for_retry(db, message_id, replacement_link)
+        return _schedule_capture_retry(message_id, replacement_link)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+def _schedule_capture_retry(message_id: str, replacement_link: str) -> dict:
+    """Queue the retry of one failed capture as an Activity job; return its envelope.
+
+    One job per message at a time: a second click joins the running one.
+    """
+    from alma.api.scheduler import activity_envelope
+    from alma.core.job_envelope import schedule_with_envelope
+
+    operation_key = f"inbox.capture.retry:{message_id}"
+    queued_message = f"Retrying a capture with {replacement_link}"
+    job_id = schedule_with_envelope(
+        operation_key=operation_key,
+        job_id_prefix="inbox_capture_retry",
+        trigger_source="user",
+        queued_message=queued_message,
+        runner_factory=lambda jid: (lambda: _run_capture_retry(jid, message_id, replacement_link)),
+        log_message=queued_message,
+    )
+    if not job_id:
+        raise HTTPException(status_code=500, detail="Could not queue the capture retry")
+    return activity_envelope(job_id, status="queued", operation_key=operation_key, message=queued_message)
+
+
+def _run_capture_retry(job_id: str, message_id: str, replacement_link: str) -> dict:
+    """The retry job: resolve (network, no DB), then one short write unit.
+
+    The ledger row records the attempt whatever the outcome. A link that still
+    resolves to no paper then fails the job with the reason, so Activity and
+    the review dialog both say so instead of reporting a quiet "completed".
+    """
+    from alma.api.deps import open_db_connection
+    from alma.api.scheduler import add_job_log
+    from alma.application.inbound_capture import (
+        message_for_retry,
+        persist_attention_retry,
+        resolve_message,
+    )
+
+    conn = open_db_connection()
+    try:
+        message = message_for_retry(conn, message_id, replacement_link)
+        # Network half, outside any write transaction (write discipline rule 2).
         resolved = resolve_message(message)
         capture = run_write_unit(
-            db,
+            conn,
             lambda: persist_attention_retry(
-                db,
+                conn,
                 message_id=message_id,
                 message=message,
                 replacement_link=replacement_link,
@@ -119,28 +169,27 @@ def apply_capture_message_action(
             ),
             label="inbox_message_retry",
         )
-        result = {
-            "id": message_id,
-            "action": "retry",
-            "outcome": capture.outcome,
-            "paper_id": capture.paper_id,
-            "title": capture.title,
-            "error": capture.error,
-        }
-        record_foreground_action(
-            db,
-            operation_key="inbox.capture.retry",
-            message=(
-                f"Retried a capture: {capture.title or capture.outcome}"
-            ),
-            result=result,
-            status="completed" if capture.outcome in {"resolved", "duplicate"} else "failed",
-        )
-        return result
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    finally:
+        conn.close()
+    result = {
+        "id": message_id,
+        "action": "retry",
+        "outcome": capture.outcome,
+        "paper_id": capture.paper_id,
+        "title": capture.title,
+        "error": capture.error,
+    }
+    add_job_log(
+        job_id,
+        f"Capture retry: {capture.outcome}" + (f" ({capture.title})" if capture.title else ""),
+        step="retry",
+        data={"outcome": capture.outcome, "paper_id": capture.paper_id, "error": capture.error},
+    )
+    if capture.outcome not in {"resolved", "duplicate"}:
+        reason = f": {capture.error}" if capture.error else ""
+        raise RuntimeError(f"That link still could not be identified ({capture.outcome}{reason})")
+    result["message"] = f"Retried a capture: {capture.title or capture.outcome}"
+    return result
 
 
 @router.post(

@@ -364,6 +364,7 @@ SCHEDULING_MODULES: frozenset[str] = frozenset(
         "api/routes/discovery.py",
         "api/routes/feed.py",
         "api/routes/imports.py",
+        "api/routes/inbox.py",
         "api/routes/lenses.py",
         "api/routes/library_mgmt.py",
         "api/routes/operations.py",

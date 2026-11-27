@@ -109,11 +109,9 @@ it. Same intent: "I want this in my Library." The promotion
 respects the [monotonic rating rule](saving-papers.md#monotonic-upgrade) —
 re-importing a Loved paper does not downgrade it.
 
-## Background vs inline
+## Always in the background
 
-* Default: BibTeX / Zotero / Zotero RDF imports run as
-  **background** Activity-envelope jobs. The dialog returns
-  immediately with a job id; results land later.
-* Override: append `?background=false` to the API call to force
-  inline execution. Useful for debugging or for scripts that need
-  the result synchronously. Not exposed in the UI.
+BibTeX / Zotero / Zotero RDF imports always run as **background**
+Activity jobs. The dialog returns at once with a job id; the counts
+land in the job's result in Activity. There is no inline mode: an
+import that cannot be queued fails with an error.
