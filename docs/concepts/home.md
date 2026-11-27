@@ -1,13 +1,13 @@
 ---
 title: Home
-description: A quiet daily research desk — today's activity, unfinished review, balanced highlights, reading continuity, and blockers that need you.
+description: A quiet daily research desk — today's activity, unfinished review, your Inbox, reading continuity, and blockers that need you.
 ---
 
 # Home
 
 **Home** is where ALMa opens. It is a daily research desk rather than a
-dashboard: it summarizes what arrived, selects a few explainable highlights,
-and hands each item to the page that owns it.
+dashboard: it summarizes what arrived and hands each item to the page that
+owns it.
 
 The brief uses the browser's local timezone. Refreshing Home never changes its
 counts or consumes unread state.
@@ -19,14 +19,14 @@ The page has two halves, and the split is meaning, not decoration:
 - **The blotter** — one raised panel at the top carrying your whole *situation*:
   the greeting and date, the two workflow shortcuts, one slim status line, and
   today's figures. It is the pad you work on, and it is always the same shape.
-- **The desk** — the research itself, as loose sheets below: Inbox, Picked
-  for you, Reading list. Each paper
+- **The desk** — the research itself, as loose sheets below: Inbox and
+  Reading list. Each paper
   section is its own **collapsible block** — fold away what
   isn't today's business and the rest comes up to meet you.
 
 Reading order follows urgency: what is my situation (blotter) → what did I
-send myself (Inbox) → what did ALMa find (Picked for you) → what am I already
-reading.
+send myself (Inbox) → what am I already reading. What ALMa found lives on
+Feed and Discovery; the figures link there.
 
 ## The status line
 
@@ -75,42 +75,19 @@ Older, still-unreviewed Feed and Discovery items appear separately as
 Discovery lens. `GET /home/brief` is a pure read: Home has no “seen” endpoint
 and never stamps owner review state.
 
-## Picked for you
-
-Home chooses deterministic, source-balanced highlights — one of each kind
-first:
-
-- a monitored Feed paper;
-- a top pending Discovery match;
-- a paper representing an active followed author or journal;
-
-then tops the row up with the next-best Discovery matches. The section is
-always **exactly one row** of the tile grid, so it is a shortlist rather than a
-truncated list and carries no "Show more".
-
-Discovery tiles show their **lens match score** (0–100) as a bar. Feed picks
-show none: they are selected by what you monitor and when they appeared, not by
-a score, and Home does not invent one. Every tile carries a **Why this is
-here** popover stating the rule that selected it.
+## Paper tiles
 
 Every paper on Home renders as a tile in a grid. Tiles in a row share one
 height, so scanning is spatial and no paper wins by having a longer abstract,
 and the column count follows the measured width of the page — a narrow window
 or a phone gets fewer, full-width tiles rather than compressed slivers. Each
-tile states why it was selected and shows a short TLDR or abstract excerpt.
-Today's material is preferred. On quiet days ALMa may use the previous seven
-days, clearly labelled **Last 7 days**. The selection is structured curation,
-not AI-generated prose.
-
-Home is navigation-only. Opening a highlight takes you to its Feed monitor,
-Discovery lens, or paper detail on the owner page; all save, rate, read, and
-dismiss actions remain there.
+tile shows a short TLDR or abstract excerpt.
 
 Home paper tiles deliberately read as calm sticky notes on the desk. One
 central category palette owns every use—tile paper, count pills, small chart
-marks, and title symbols: Inbox green, Reading violet, Picked gold, Discovery
-blue-cyan, and Feed magenta. The page title words remain navy; only the symbol
-before each section title carries category colour.
+marks, and title symbols: Inbox green, Reading violet, Discovery blue-cyan, and
+Feed magenta. The page title words remain navy; only the symbol before each
+section title carries category colour.
 
 ## Inbox
 

@@ -28,12 +28,6 @@ export const HOME_TOUR: TourStep[] = [
     title: 'Papers you sent yourself',
     body: 'Send a paper from your phone and it lands here for triage. Save it, react to it, or press ✕ for "not now" — which clears it without recording any opinion.',
   },
-  {
-    target: '[data-tour="home-picked"]',
-    title: "Today's shortlist",
-    body: 'The strongest new arrivals from your monitors and Discovery, each carrying the reason it surfaced. The full lists live on Feed and Discovery.',
-    side: 'top',
-  },
 ]
 
 export const FEED_TOUR: TourStep[] = [

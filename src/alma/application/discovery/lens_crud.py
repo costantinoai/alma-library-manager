@@ -130,7 +130,6 @@ def home_discovery_snapshot(
     *,
     day_start: str,
     recent_start: str,
-    candidate_limit: int = 20,
 ) -> dict:
     """Return Home's compact Discovery projection without marking a lens seen.
 
@@ -195,55 +194,10 @@ def home_discovery_snapshot(
         ),
     ).fetchone()
 
-    candidates = [
-        dict(row)
-        for row in db.execute(
-            f"""
-            WITH latest_sets AS (
-                SELECT lens_id, id
-                FROM (
-                    SELECT
-                        ss.lens_id,
-                        ss.id,
-                        ROW_NUMBER() OVER (
-                            PARTITION BY ss.lens_id
-                            ORDER BY ss.created_at DESC, ss.id DESC
-                        ) AS rn
-                    FROM suggestion_sets ss
-                    JOIN discovery_lenses l ON l.id = ss.lens_id
-                    WHERE l.is_active = 1
-                )
-                WHERE rn = 1
-            )
-            SELECT
-                r.id AS recommendation_id,
-                r.lens_id,
-                l.name AS lens_name,
-                r.score,
-                r.rank,
-                r.created_at,
-                p.id, p.title, p.authors, p.year, p.journal, p.abstract, p.tldr,
-                p.url, p.doi, p.status, p.reading_status
-            FROM latest_sets ls
-            JOIN recommendations r ON r.suggestion_set_id = ls.id
-            JOIN discovery_lenses l ON l.id = r.lens_id
-            JOIN papers p ON p.id = r.paper_id
-            WHERE r.created_at >= ?
-              AND r.user_action IS NULL
-              AND COALESCE(p.status, '') NOT IN ('dismissed', 'removed', 'library')
-              AND {standalone_paper_sql('p')}
-            ORDER BY r.score DESC, r.rank ASC, r.created_at DESC, r.id
-            LIMIT ?
-            """,
-            (recent_start, max(1, min(int(candidate_limit), 100))),
-        ).fetchall()
-    ]
-
     return {
         "today": int((stats["today"] if stats else 0) or 0),
         "lenses_today": int((stats["lenses_today"] if stats else 0) or 0),
         "carryover": int((stats["carryover"] if stats else 0) or 0),
-        "candidates": candidates,
     }
 
 

@@ -19,7 +19,6 @@ import {
   Inbox,
   Moon,
   Send,
-  Sparkles,
   Sun,
   Sunrise,
   Sunset,
@@ -31,7 +30,6 @@ import {
   getApiErrorMessage,
   getHomeBrief,
   type HomeBrief,
-  type HomeHighlight,
   type HomePaper,
   type OnboardingPaperAction,
 } from '@/api/client'
@@ -52,7 +50,6 @@ import { PageSection } from '@/components/ui/page-section'
 import { ErrorState } from '@/components/ui/ErrorState'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Surface } from '@/components/ui/surface'
-import { StatusBadge } from '@/components/ui/status-badge'
 import { errorToast, toast } from '@/hooks/useToast'
 import { useOfferUndo, useReadingListToggle } from '@/hooks/usePaperUndo'
 import { buildHashRoute, navigateTo, useHashRoute } from '@/lib/hashRoute'
@@ -175,56 +172,6 @@ function paperByline(paper: HomePaper): string {
 
 function excerpt(paper: HomePaper): string | null {
   return paper.tldr?.trim() || paper.abstract?.trim() || null
-}
-
-function highlightHref(highlight: HomeHighlight): string {
-  if (highlight.kind === 'discovery_paper') {
-    return buildHashRoute('discovery', {
-      lens: highlight.lens_id,
-      paper: highlight.paper.id,
-    })
-  }
-  if (highlight.kind === 'source_update' && highlight.source?.type === 'author') {
-    return buildHashRoute('feed', {
-      author: highlight.source.author_id,
-      paper: highlight.paper.id,
-    })
-  }
-  const monitorType =
-    highlight.kind === 'source_update' ? highlight.source?.type : highlight.monitor_type
-  const monitorId =
-    highlight.kind === 'source_update' ? highlight.source?.id : highlight.monitor_id
-  return buildHashRoute('feed', {
-    scope: monitorType === 'venue' ? 'journals' : 'inbox',
-    monitor: monitorId,
-    paper: highlight.paper.id,
-  })
-}
-
-/**
- * The long-form "why am I seeing this" for a highlight.
- *
- * Home selects deterministically (one Feed paper, one Discovery match, one
- * active source, then the next-best matches), so the explanation can state the
- * actual rule rather than gesture at an algorithm.
- */
-function highlightExplanation(highlight: HomeHighlight): string {
-  const window =
-    highlight.period === 'today' ? 'arrived today' : 'arrived in the last seven days'
-  if (highlight.kind === 'discovery_paper') {
-    const lens = highlight.lens_name || 'a Discovery lens'
-    const score =
-      highlight.score != null
-        ? ` It scores ${Math.round(highlight.score)} of 100 against that lens.`
-        : ''
-    return `Discovery matched this paper to ${lens} — it ${window} and ranked near the top of that lens.${score}`
-  }
-  if (highlight.kind === 'source_update') {
-    const label = highlight.source?.label || 'a source you follow'
-    const count = highlight.source?.paper_count ?? 0
-    return `${label} published ${count} ${count === 1 ? 'paper' : 'papers'} recently; this one stands for that batch. It ${window}.`
-  }
-  return `One of your Feed monitors matched this paper — it ${window}. Feed picks are chosen by what you monitor and when they appeared, so they carry no relevance score.`
 }
 
 /**
@@ -438,7 +385,7 @@ export function HomePage() {
   const act = (paperId: string, action: OnboardingPaperAction) => () =>
     triage.mutate({ paperId, action })
   // Reading list (D2): orthogonal to triage, so an Inbox paper stays in the
-  // Inbox and a pick stays picked; only its Queue button flips.
+  // Inbox; only its Queue button flips.
   const readingList = useReadingListToggle()
   const queueToggle = (paper: HomePaper) => () =>
     readingList.mutate({ paperId: paper.id, nextQueued: paper.reading_status !== 'reading' })
@@ -685,9 +632,8 @@ export function HomePage() {
 
       {/* D13 Inbox — papers you sent yourself from another device, awaiting
           triage. Home IS the Inbox's surface, so there is no "open elsewhere"
-          action. It leads the research sections, ahead of even "Picked for
-          you": what you chose to send yourself outranks anything ALMa chose
-          for you. An empty Inbox keeps its header bar and a `0` pill, folded
+          action. It leads the research sections: what you chose to send
+          yourself outranks anything ALMa found for you. An empty Inbox keeps its header bar and a `0` pill, folded
           shut (2026-07-27) — the desk's shelves are always where you left
           them; only their contents change. */}
       <PageSection
@@ -750,78 +696,6 @@ export function HomePage() {
       </PageSection>
 
       <PageSection
-        id="home-highlights"
-        data-tour="home-picked"
-        collapsible
-        title="Picked for you"
-        icon={Sparkles}
-        categoryTheme={HOME_SECTION_THEMES.picked}
-        // A one-row shortlist: the grid shows what fits, so a total would name
-        // cards no one can reach. Only the empty case needs a count.
-        count={brief.highlights.length === 0 ? 0 : undefined}
-        description="New research from your monitored sources and Discovery, with the reason it surfaced."
-        emptyState={
-          <p className="text-sm text-slate-500">
-            No new research arrived in the last seven days. Your reading list and source pages remain available below.
-          </p>
-        }
-      >
-        <PaperTileGrid
-          items={brief.highlights}
-          getKey={(highlight) =>
-            `${highlight.kind}-${highlight.paper.id}-${highlight.source?.id ?? highlight.lens_id ?? ''}`
-          }
-          // Exactly one row of the same measured grid the sections below
-          // use — a shortlist, not a truncated list, so no "Show more".
-          collapsedRows={1}
-          expandable={false}
-          renderTile={(highlight) => {
-            const noteTheme = highlight.kind === 'discovery_paper' ? 'discovery' : 'feed'
-            return (
-            <PaperTile
-              paperId={highlight.paper.id}
-              href={highlightHref(highlight)}
-              title={highlight.paper.title}
-              byline={paperByline(highlight.paper)}
-              excerpt={excerpt(highlight.paper)}
-              noteTheme={noteTheme}
-              // The period chip takes the note's own hue rather than `accent`:
-              // a folio pill on a magenta or cyan sheet fights it. "Today" vs
-              // "Last 7 days" is still carried by the words, and by the chip's
-              // weight against the quieter older-window one.
-              eyebrow={
-                highlight.period === 'today' ? (
-                  <IdentityChip
-                    size="sm"
-                    chipClassName={HOME_SECTION_THEMES[noteTheme].noteChip}
-                  >
-                    Today
-                  </IdentityChip>
-                ) : (
-                  <StatusBadge tone="neutral" size="sm">
-                    Last 7 days
-                  </StatusBadge>
-                )
-              }
-              score={highlight.score ?? null}
-              reason={highlight.reason.label}
-              explanation={highlightExplanation(highlight)}
-              actions={
-                <PaperActionBar
-                  compact
-                  showLabels={false}
-                  disabled={readingList.isPending}
-                  onQueue={queueToggle(highlight.paper)}
-                  isQueued={highlight.paper.reading_status === 'reading'}
-                />
-              }
-            />
-            )
-          }}
-        />
-      </PageSection>
-
-      <PageSection
         id="home-reading"
         collapsible
         title="Reading list"
@@ -848,7 +722,7 @@ export function HomePage() {
         />
       </PageSection>
 
-      {attentionTotal === 0 && brief.reading.total === 0 && brief.inbox.total === 0 && brief.highlights.length === 0 && (
+      {attentionTotal === 0 && brief.reading.total === 0 && brief.inbox.total === 0 && (
         <p className="flex items-center gap-2 text-sm text-slate-500">
           <AlertTriangle className="h-4 w-4" />
           Your workspace is quiet. Start by finding a paper or following an author.

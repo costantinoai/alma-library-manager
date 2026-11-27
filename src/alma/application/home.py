@@ -29,9 +29,6 @@ from alma.services import health as health_service
 logger = logging.getLogger(__name__)
 
 RECENT_DAYS = 7
-# One full tile row on the widest Home grid (4 columns). Fewer is fine —
-# Home never pads a row with filler it can't justify.
-HIGHLIGHT_LIMIT = 4
 # Home can show two complete rows and expands in place to the rest.
 READING_PREVIEW_LIMIT = 10
 #: Same over-fetch rationale as reading: Home shows a couple of rows and
@@ -197,8 +194,7 @@ def _paper(row: dict[str, Any]) -> dict[str, Any]:
         "status": row.get("status"),
         # The reading axis (D2), so a tile can toggle Queue / Queued.
         "reading_status": row.get("reading_status"),
-        # Present only on the reading preview — highlight projections carry
-        # their own period instead. Never fabricated.
+        # Present only on the reading preview. Never fabricated.
         "added_at": row.get("added_at"),
         # Present only on Inbox items (see `library._attach_capture_provenance`).
         # Absent everywhere else rather than defaulted, so a missing channel
@@ -206,26 +202,6 @@ def _paper(row: dict[str, Any]) -> dict[str, Any]:
         "capture_channel": row.get("capture_channel"),
         "captured_at": row.get("captured_at"),
     }
-
-
-def _period(stamp: object, day_start: str) -> str:
-    return "today" if str(stamp or "") >= day_start else "last_7_days"
-
-
-def _feed_reason(candidate: dict[str, Any]) -> dict[str, str]:
-    monitors = candidate.get("monitors") or []
-    monitor = monitors[0] if monitors else {}
-    kind = str(monitor.get("monitor_type") or "monitor")
-    label = str(monitor.get("monitor_label") or "").strip()
-    if kind == "author":
-        text = f"From followed author {label}" if label else "From a followed author"
-    elif kind == "venue":
-        text = f"From followed journal {label}" if label else "From a followed journal"
-    elif label:
-        text = f"Matched {label}"
-    else:
-        text = "Matched one of your Feed monitors"
-    return {"kind": kind, "label": text}
 
 
 def _critical_health_count(db: sqlite3.Connection) -> int | None:
@@ -299,135 +275,6 @@ def _attention(db: sqlite3.Connection) -> dict[str, int | None]:
     }
 
 
-def _select_highlights(
-    feed: dict[str, Any],
-    discovery: dict[str, Any],
-    *,
-    day_start: str,
-) -> list[dict[str, Any]]:
-    """Pick one Feed paper, one Discovery paper, then one active source."""
-    highlights: list[dict[str, Any]] = []
-    used_papers: set[str] = set()
-
-    feed_candidates = list(feed.get("candidates") or [])
-    feed_today = [c for c in feed_candidates if str(c.get("first_seen") or "") >= day_start]
-    feed_pick = (feed_today or feed_candidates or [None])[0]
-    if feed_pick:
-        paper_id = str(feed_pick.get("id") or "")
-        used_papers.add(paper_id)
-        monitor = (feed_pick.get("monitors") or [{}])[0]
-        highlights.append(
-            {
-                "kind": "feed_paper",
-                "period": _period(feed_pick.get("first_seen"), day_start),
-                "paper": _paper(feed_pick),
-                "reason": _feed_reason(feed_pick),
-                "monitor_id": monitor.get("monitor_id"),
-                "monitor_type": monitor.get("monitor_type"),
-            }
-        )
-
-    discovery_candidates = list(discovery.get("candidates") or [])
-    discovery_today = [
-        c
-        for c in discovery_candidates
-        if str(c.get("created_at") or "") >= day_start and str(c.get("id") or "") not in used_papers
-    ]
-    discovery_recent = [
-        c for c in discovery_candidates if str(c.get("id") or "") not in used_papers
-    ]
-    discovery_pick = (discovery_today or discovery_recent or [None])[0]
-    if discovery_pick and len(highlights) < HIGHLIGHT_LIMIT:
-        paper_id = str(discovery_pick.get("id") or "")
-        used_papers.add(paper_id)
-        lens_name = str(discovery_pick.get("lens_name") or "Discovery").strip()
-        highlights.append(
-            {
-                "kind": "discovery_paper",
-                "period": _period(discovery_pick.get("created_at"), day_start),
-                "paper": _paper(discovery_pick),
-                "reason": {
-                    "kind": "lens",
-                    "label": f"Top match from {lens_name}",
-                },
-                "lens_id": discovery_pick.get("lens_id"),
-                "lens_name": lens_name,
-                "recommendation_id": discovery_pick.get("recommendation_id"),
-                "score": discovery_pick.get("score"),
-            }
-        )
-
-    source_updates = list(feed.get("source_updates") or [])
-    today_sources = [s for s in source_updates if str(s.get("latest_at") or "") >= day_start]
-    for source in [*today_sources, *source_updates]:
-        source_id = str(source.get("source_id") or "")
-        supporting = next(
-            (
-                candidate
-                for candidate in feed_candidates
-                if any(
-                    str(monitor.get("monitor_id") or "") == source_id
-                    for monitor in candidate.get("monitors") or []
-                )
-                and str(candidate.get("id") or "") not in used_papers
-            ),
-            None,
-        )
-        if supporting is None:
-            continue
-        source_type = str(source.get("source_type") or "")
-        source_label = str(source.get("source_label") or "").strip()
-        highlights.append(
-            {
-                "kind": "source_update",
-                "period": _period(source.get("latest_at"), day_start),
-                "paper": _paper(supporting),
-                "reason": {
-                    "kind": source_type,
-                    "label": (
-                        f"{int(source.get('paper_count') or 0)} new papers from "
-                        f"{source_label or 'this source'}"
-                    ),
-                },
-                "source": {
-                    "id": source_id,
-                    "type": source_type,
-                    "label": source_label,
-                    "author_id": source.get("author_id"),
-                    "paper_count": int(source.get("paper_count") or 0),
-                },
-            }
-        )
-        break
-
-    # Top up to a full row with the next-best Discovery matches. One of each
-    # kind comes first (the balance rule); the remainder goes to the only
-    # bucket that carries an explicit relevance score, so every added tile can
-    # still say why it earned its place.
-    for candidate in discovery_candidates:
-        if len(highlights) >= HIGHLIGHT_LIMIT:
-            break
-        paper_id = str(candidate.get("id") or "")
-        if not paper_id or paper_id in used_papers:
-            continue
-        used_papers.add(paper_id)
-        lens_name = str(candidate.get("lens_name") or "Discovery").strip()
-        highlights.append(
-            {
-                "kind": "discovery_paper",
-                "period": _period(candidate.get("created_at"), day_start),
-                "paper": _paper(candidate),
-                "reason": {"kind": "lens", "label": f"Match from {lens_name}"},
-                "lens_id": candidate.get("lens_id"),
-                "lens_name": lens_name,
-                "recommendation_id": candidate.get("recommendation_id"),
-                "score": candidate.get("score"),
-            }
-        )
-
-    return highlights[:HIGHLIGHT_LIMIT]
-
-
 def build_daily_brief(
     db: sqlite3.Connection,
     *,
@@ -483,7 +330,6 @@ def build_daily_brief(
         # recently it did its job. Derived from local state, never probed live on
         # this read path. See `application/home_status.py` for the tiers.
         "status": home_status.assess(db, now=now),
-        "highlights": _select_highlights(feed, discovery, day_start=day_start),
         "reading": {
             "total": int(reading["total"]),
             "items": [_paper(item) for item in reading["items"]],

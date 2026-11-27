@@ -4946,29 +4946,6 @@ export interface HomeStatusPill {
   href: string
 }
 
-export interface HomeHighlight {
-  kind: 'feed_paper' | 'discovery_paper' | 'source_update'
-  period: 'today' | 'last_7_days'
-  paper: HomePaper
-  reason: {
-    kind: string
-    label: string
-  }
-  monitor_id?: string | null
-  monitor_type?: string | null
-  lens_id?: string | null
-  lens_name?: string | null
-  recommendation_id?: string | null
-  score?: number | null
-  source?: {
-    id: string
-    type: 'author' | 'venue' | string
-    label: string
-    author_id?: string | null
-    paper_count: number
-  } | null
-}
-
 /** The read-only daily research desk. One request powers the whole page. */
 export interface HomeBrief {
   generated_at: string
@@ -4997,7 +4974,6 @@ export interface HomeBrief {
   }
   /** The status line under the figures — one pill per subsystem. */
   status: HomeStatusPill[]
-  highlights: HomeHighlight[]
   reading: {
     total: number
     items: HomePaper[]

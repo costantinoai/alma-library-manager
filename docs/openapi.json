@@ -15117,7 +15117,7 @@
           "home"
         ],
         "summary": "Home daily research brief",
-        "description": "Pure-read activity, carryover, source-balanced highlights, reading continuity, and user-fixable blockers for the browser's local day.",
+        "description": "Pure-read activity, carryover, Inbox, reading continuity, and user-fixable blockers for the browser's local day.",
         "operationId": "get_home_brief_api_v1_home_brief_get",
         "security": [
           {

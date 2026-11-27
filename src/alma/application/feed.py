@@ -934,7 +934,6 @@ def home_feed_snapshot(
     day_start: str,
     recent_start: str,
     inbox_cutoff: str,
-    candidate_limit: int = 20,
 ) -> dict:
     """Return Home's compact Feed projection without changing review state.
 
@@ -944,9 +943,6 @@ def home_feed_snapshot(
     it represents still-untriaged papers first seen after the Feed owner's
     review stamp and before today. Home only reads that stamp;
     :func:`mark_feed_seen` remains the sole owner of clearing the carryover.
-
-    The candidate list is bounded and includes enough monitor provenance for
-    Home to explain a highlight without issuing an N+1 query.
     """
     last_seen = get_feed_last_seen(db) or recent_start
     carryover_start = max(last_seen, recent_start)
@@ -989,94 +985,6 @@ def home_feed_snapshot(
         ),
     ).fetchone()
 
-    candidates = [
-        dict(row)
-        for row in db.execute(
-            f"""
-            WITH per_paper AS (
-                SELECT
-                    fi.paper_id,
-                    MIN(fi.fetched_at) AS first_seen,
-                    MAX(COALESCE(fi.signal_value, 0)) AS relevance
-                FROM feed_items fi
-                GROUP BY fi.paper_id
-            )
-            SELECT
-                p.id, p.title, p.authors, p.year, p.journal, p.abstract, p.tldr,
-                p.url, p.doi, p.status, p.reading_status, pp.first_seen, pp.relevance
-            FROM per_paper pp
-            JOIN papers p ON p.id = pp.paper_id
-            WHERE pp.first_seen >= ?
-              AND COALESCE(NULLIF(p.publication_date, ''), pp.first_seen) >= ?
-              AND COALESCE(p.status, '') NOT IN ('dismissed', 'removed')
-              AND {standalone_paper_sql('p')}
-            ORDER BY pp.relevance DESC, pp.first_seen DESC, p.id
-            LIMIT ?
-            """,
-            (recent_start, inbox_cutoff, max(1, min(int(candidate_limit), 100))),
-        ).fetchall()
-    ]
-
-    if candidates:
-        paper_ids = [str(row["id"]) for row in candidates]
-        placeholders = ",".join("?" for _ in paper_ids)
-        provenance_rows = db.execute(
-            f"""
-            SELECT
-                fi.paper_id,
-                COALESCE(fi.monitor_id, fm.id, '') AS monitor_id,
-                COALESCE(fi.monitor_type, fm.monitor_type, '') AS monitor_type,
-                COALESCE(fi.monitor_label, fm.label, '') AS monitor_label,
-                COALESCE(fm.author_id, fi.author_id, '') AS author_id
-            FROM feed_items fi
-            LEFT JOIN feed_monitors fm ON fm.id = fi.monitor_id
-            WHERE fi.paper_id IN ({placeholders})
-            ORDER BY
-                CASE COALESCE(fi.monitor_type, fm.monitor_type)
-                    WHEN 'author' THEN 0
-                    WHEN 'venue' THEN 1
-                    WHEN 'topic' THEN 2
-                    WHEN 'query' THEN 3
-                    WHEN 'branch' THEN 4
-                    ELSE 5
-                END,
-                fi.fetched_at DESC
-            """,
-            paper_ids,
-        ).fetchall()
-        by_paper: dict[str, list[dict]] = {}
-        for row in provenance_rows:
-            by_paper.setdefault(str(row["paper_id"]), []).append(dict(row))
-        for candidate in candidates:
-            candidate["monitors"] = by_paper.get(str(candidate["id"]), [])
-
-    source_updates = [
-        dict(row)
-        for row in db.execute(
-            f"""
-            SELECT
-                COALESCE(fi.monitor_id, fm.id, '') AS source_id,
-                COALESCE(fi.monitor_type, fm.monitor_type, '') AS source_type,
-                COALESCE(fi.monitor_label, fm.label, '') AS source_label,
-                COALESCE(fm.author_id, fi.author_id, '') AS author_id,
-                COUNT(DISTINCT fi.paper_id) AS paper_count,
-                MAX(fi.fetched_at) AS latest_at
-            FROM feed_items fi
-            LEFT JOIN feed_monitors fm ON fm.id = fi.monitor_id
-            JOIN papers p ON p.id = fi.paper_id
-            WHERE fi.fetched_at >= ?
-              AND COALESCE(fi.monitor_type, fm.monitor_type, '') IN ('author', 'venue')
-              AND COALESCE(p.status, '') NOT IN ('dismissed', 'removed')
-              AND {standalone_paper_sql('p')}
-            GROUP BY 1, 2, 3, 4
-            HAVING COUNT(DISTINCT fi.paper_id) > 0
-            ORDER BY paper_count DESC, latest_at DESC, source_label
-            LIMIT 10
-            """,
-            (recent_start,),
-        ).fetchall()
-    ]
-
     return {
         "today": int((stats["today"] if stats else 0) or 0),
         "by_monitor_type": {
@@ -1085,8 +993,6 @@ def home_feed_snapshot(
             "other": int((stats["other"] if stats else 0) or 0),
         },
         "carryover": int((stats["carryover"] if stats else 0) or 0),
-        "candidates": candidates,
-        "source_updates": source_updates,
     }
 
 

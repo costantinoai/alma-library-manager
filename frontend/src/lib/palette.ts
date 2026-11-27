@@ -23,13 +23,12 @@
  * Home category → title, pill, sticky-note, and chart families.
  *
  * These are categorical, not status colours: green always means Inbox,
- * violet Reading list, blue the editorial Picked shelf, teal Discovery, and
- * magenta Feed. Every consumer derives from this registry.
+ * violet Reading list, teal Discovery, and magenta Feed. Every consumer
+ * derives from this registry.
  */
 export type HomeSectionThemeKey =
   | 'inbox'
   | 'reading'
-  | 'picked'
   | 'discovery'
   | 'feed'
 
@@ -84,16 +83,6 @@ export const HOME_SECTION_THEMES: Record<HomeSectionThemeKey, HomeSectionTheme> 
     notePlate: '!border-violet-700/15 !bg-violet-700/[0.05]',
     noteFold: 'border-t-violet-700/25',
     series: 'bg-violet-600',
-  },
-  picked: {
-    title: 'text-blue-800',
-    icon: 'text-blue-700',
-    chip: 'border-blue-700/10 bg-blue-700/10 text-blue-800',
-    noteChip: 'border-blue-700/20 bg-blue-700/[0.17] text-blue-800',
-    noteSurface: '!border-blue-700/15 !bg-blue-700/[0.025]',
-    notePlate: '!border-blue-700/15 !bg-blue-700/[0.05]',
-    noteFold: 'border-t-blue-700/25',
-    series: 'bg-blue-600',
   },
   discovery: {
     title: 'text-cyan-800',
@@ -166,9 +155,9 @@ export interface PageTheme {
 
 export const PAGE_THEMES: Record<PageThemeKey, PageTheme> = {
   home: {
-    icon: HOME_SECTION_THEMES.picked.icon,
+    icon: 'text-blue-700',
     medallion: 'bg-blue-700/10',
-    chip: HOME_SECTION_THEMES.picked.chip,
+    chip: 'border-blue-700/10 bg-blue-700/10 text-blue-800',
     masthead: 'text-blue-900',
   },
   feed: {

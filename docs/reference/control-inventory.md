@@ -649,7 +649,6 @@ Registered in `setup_scheduler`. Network jobs also pass `scheduled_network_refus
 | `ZERO_YIELD_WARNING_RUNS` | `src/alma/application/feed_monitors.py` | `3` | `_monitor_health`, `feed_refresh_outcome` | Empty runs before a monitor warns. | Feed refresh result. | nowhere | live |
 | `FEED_INBOX_DAYS` | `src/alma/application/feed.py` | `60` | `home._window`, `GET /feed` default `since_days`, `count_new_feed_items`, `feed_view_cutoff` (stale-score rescore) | The Feed's view window, and the window of the Home counts. The Feed page still sends `since_days: 60` itself (`FeedPage.tsx`). | no measure | nowhere | live |
 | `RECENT_DAYS` | `src/alma/application/home.py` | `7` | `home._window` | Window of the Home recent counts. | no measure | nowhere | live |
-| `HIGHLIGHT_LIMIT` | `src/alma/application/home.py` | `4` | `_select_highlights` | Highlights on Home. | no measure | nowhere | live |
 | `READING_PREVIEW_LIMIT` | `src/alma/application/home.py` | `10` | `build_daily_brief` | Reading items loaded for Home. | no measure | nowhere | live |
 | `INBOX_PREVIEW_LIMIT` | `src/alma/application/home.py` | `10` | `build_daily_brief` | Inbox items loaded for Home. | no measure | nowhere | live |
 | `TREND_DAYS` | `src/alma/application/home.py` | `7` | `_local_days` | Days of the inflow strip. | no measure | nowhere | live |

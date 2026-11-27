@@ -4,7 +4,6 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { HomePage } from './HomePage'
 import type { HomeBrief } from '@/api/client'
-import { HOME_SECTION_THEMES } from '@/lib/palette'
 
 const getHomeBrief = vi.fn()
 const applyPaperAction = vi.fn().mockResolvedValue({})
@@ -37,7 +36,6 @@ const QUIET: HomeBrief = {
     trend: [],
   },
   status: [],
-  highlights: [],
   reading: { total: 0, items: [] },
   inbox: { total: 0, items: [] },
   attention: {
@@ -139,87 +137,6 @@ describe('HomePage', () => {
     expect(screen.queryByText(/is failing/)).not.toBeInTheDocument()
   })
 
-  it('renders source-balanced highlights with reasons, excerpts, and owner links', async () => {
-    getHomeBrief.mockResolvedValue({
-      ...QUIET,
-      highlights: [
-        {
-          kind: 'feed_paper',
-          period: 'today',
-          paper: {
-            id: 'feed-1',
-            title: 'A monitored result',
-            authors: 'Ada Lovelace',
-            tldr: 'A compact explanation of the monitored result.',
-          },
-          reason: { kind: 'author', label: 'From followed author Ada Lovelace' },
-          monitor_id: 'm1',
-          monitor_type: 'author',
-        },
-        {
-          kind: 'discovery_paper',
-          period: 'last_7_days',
-          paper: {
-            id: 'disc-1',
-            title: 'A discovery result',
-            authors: 'Alan Turing',
-            abstract: 'An abstract explaining why this result may matter.',
-          },
-          reason: { kind: 'lens', label: 'Top match from Methods' },
-          lens_id: 'lens-1',
-        },
-      ],
-    })
-    renderHome()
-
-    const feedLink = await screen.findByRole('link', { name: /A monitored result/ })
-    const discoveryLink = screen.getByRole('link', { name: /A discovery result/ })
-    expect(feedLink).toHaveAttribute('href', '#/feed?scope=inbox&monitor=m1&paper=feed-1')
-    expect(discoveryLink).toHaveAttribute('href', '#/discovery?lens=lens-1&paper=disc-1')
-    expect(feedLink.closest('.group')).toHaveClass(...HOME_SECTION_THEMES.feed.noteSurface.split(' '))
-    expect(discoveryLink.closest('.group')).toHaveClass(
-      ...HOME_SECTION_THEMES.discovery.noteSurface.split(' '),
-    )
-    expect(screen.getByText('From followed author Ada Lovelace')).toBeInTheDocument()
-    expect(screen.getByText('A compact explanation of the monitored result.')).toBeInTheDocument()
-    expect(screen.getByText('Last 7 days')).toBeInTheDocument()
-  })
-
-  it('scores a Discovery highlight and explains why every highlight is there', async () => {
-    getHomeBrief.mockResolvedValue({
-      ...QUIET,
-      highlights: [
-        {
-          kind: 'discovery_paper',
-          period: 'today',
-          paper: { id: 'disc-1', title: 'A scored match' },
-          reason: { kind: 'lens', label: 'Top match from Methods' },
-          lens_id: 'lens-1',
-          lens_name: 'Methods',
-          score: 77,
-        },
-        {
-          kind: 'feed_paper',
-          period: 'today',
-          paper: { id: 'feed-1', title: 'An unscored monitor hit' },
-          reason: { kind: 'author', label: 'From followed author Ada Lovelace' },
-          monitor_id: 'm1',
-          monitor_type: 'author',
-        },
-      ],
-    })
-    renderHome()
-
-    // The scored highlight shows its number; the unscored one shows none
-    // rather than a fabricated placeholder.
-    expect(await screen.findByText('77')).toBeInTheDocument()
-    const explainers = screen.getAllByRole('button', { name: 'Why this paper is here' })
-    expect(explainers).toHaveLength(2)
-
-    fireEvent.click(explainers[0])
-    expect(await screen.findByText(/scores 77 of 100 against that lens/)).toBeInTheDocument()
-  })
-
   it('keeps the Inbox shelf stable and fills it only when papers are waiting', async () => {
     getHomeBrief.mockResolvedValue(QUIET)
     const { unmount } = renderHome()
@@ -270,25 +187,18 @@ describe('HomePage', () => {
     )
   })
 
-  it('queues Inbox papers and Picked-for-you papers on the reading list from Home', async () => {
+  it('queues Inbox papers on the reading list from Home', async () => {
     // Reading list is orthogonal to triage (D2): Queue writes reading_status
     // only, through the one reading-list route, and a queued paper shows Queued.
     getHomeBrief.mockResolvedValue({
       ...QUIET,
       inbox: {
-        total: 1,
-        items: [{ id: 'i1', title: 'Sent from my phone', authors: 'Ada Lovelace' }],
+        total: 2,
+        items: [
+          { id: 'i1', title: 'Sent from my phone', authors: 'Ada Lovelace' },
+          { id: 'i2', title: 'Already queued', reading_status: 'reading' },
+        ],
       },
-      highlights: [
-        {
-          kind: 'feed_paper',
-          period: 'today',
-          paper: { id: 'feed-1', title: 'A monitored result', reading_status: 'reading' },
-          reason: { kind: 'author', label: 'From followed author Ada Lovelace' },
-          monitor_id: 'm1',
-          monitor_type: 'author',
-        },
-      ],
     })
     renderHome()
     expect(await screen.findByRole('heading', { name: 'Inbox' })).toBeInTheDocument()
@@ -298,9 +208,10 @@ describe('HomePage', () => {
     fireEvent.click(add[0])
     await waitFor(() => expect(updateReadingStatus).toHaveBeenCalledWith('i1', 'reading'))
 
-    // The pick is already on the list: its button reads Queued and takes it off.
+    // The second capture is already on the list: its button reads Queued and
+    // takes it off. Neither click is a triage action.
     fireEvent.click(screen.getByRole('button', { name: /Remove from reading list/i }))
-    await waitFor(() => expect(updateReadingStatus).toHaveBeenCalledWith('feed-1', null))
+    await waitFor(() => expect(updateReadingStatus).toHaveBeenCalledWith('i2', null))
     expect(applyPaperAction).not.toHaveBeenCalled()
   })
 

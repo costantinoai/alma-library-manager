@@ -78,7 +78,7 @@ export function invalidateAfterPaperMutation(
     ['library-workflow-summary'],
     ['reading-queue'],
     ['lens-recommendations'],
-    // Home shows Inbox, Picked for you and the reading list from one brief.
+    // Home shows Inbox and the reading list from one brief.
     ['home-brief'],
   ]
   if (lensId) {

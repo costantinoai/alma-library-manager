@@ -21,7 +21,7 @@ router = APIRouter(
     "/brief",
     summary="Home daily research brief",
     description=(
-        "Pure-read activity, carryover, source-balanced highlights, reading "
+        "Pure-read activity, carryover, Inbox, reading "
         "continuity, and user-fixable blockers for the browser's local day."
     ),
 )
