@@ -306,6 +306,43 @@ def _run_paper_relation_sweep(job_id: str, cap: int, target_paper_ids=None, para
         return run_relation_sweep(conn, limit=cap)
 
 
+def _run_authorship_check(job_id: str, cap: int, target_paper_ids=None, params=None):
+    """Verify papers with stacked author rows against OpenAlex (non-destructive).
+
+    Records one verdict per paper; never deletes or rewrites author rows. Every
+    batch logs its counts to Activity; a fetch that failed writes no verdict and
+    fails the run loudly, so an outage can never read as "all clean".
+    """
+    from alma.api.scheduler import add_job_log, set_job_status
+    from alma.core.time import utcnow
+    from alma.services.health_authorship_check import run_authorship_check
+
+    def report(summary):
+        message = (
+            f"Stacked author rows — checked {summary['checked']} of {summary['candidates']}, "
+            f"{summary['errors']} failed"
+        )
+        add_job_log(
+            job_id, message, step="authorship_check_batch",
+            data={"verdicts": dict(summary["verdicts"]), "errors": summary["errors"]},
+        )
+        set_job_status(job_id, message=message, processed=summary["checked"] + summary["errors"],
+                       total=summary["candidates"])
+
+    with _maintenance_conn() as conn:
+        result = run_authorship_check(conn, limit=cap, on_batch=report)
+    for failure in result["failures"]:
+        add_job_log(job_id, f"No verdict for {failure['paper_id']}: {failure['error']}",
+                    level="WARNING", step="authorship_check_skip", data=failure)
+    add_job_log(job_id, result["message"], step="authorship_check_done",
+                data={"verdicts": result["verdicts"], "errors": result["errors"],
+                      "polluted": result["polluted"]})
+    if result["errors"]:
+        set_job_status(job_id, status="failed", finished_at=utcnow().isoformat(),
+                       message=result["message"], result=result)
+    return result
+
+
 def _run_collapse_duplicate_identity(job_id: str, cap: int, target_paper_ids=None, params=None):
     """Collapse the LEGACY same-openalex_id duplicate backlog (non-destructive)."""
     from alma.api.deps import _db_path
@@ -791,6 +828,13 @@ def _count_paper_relation_lookups(conn: sqlite3.Connection, params=None) -> int:
     return count_pending_relation_lookups(conn)
 
 
+def _count_authorship_check(conn: sqlite3.Connection, params=None) -> int:
+    """Papers with stacked author rows and no verdict for their current rows."""
+    from alma.services.health_authorship_check import count_unverified
+
+    return count_unverified(conn)
+
+
 def _count_duplicate_identity(conn: sqlite3.Connection, params=None) -> int:
     """Legacy duplicate-identity pairs awaiting collapse (local scan)."""
     from alma.application.preprint_dedup import count_duplicate_identity_pairs
@@ -1267,6 +1311,37 @@ REGISTRY: dict[str, MaintenanceTask] = {
             max_manual_limit=20_000,
             default_auto_daily_cap=1_000,
             auto_chunk_size=500,
+            destructive=False,
+        ),
+        MaintenanceTask(
+            key="authorship_check",
+            label="Verify stacked author rows",
+            description=(
+                "Papers with more than one first or last author row are checked against "
+                "OpenAlex's own author list for the work, by author id and by name. Each "
+                "gets a verdict: polluted (people OpenAlex does not list), id drift (same "
+                "people, other profile ids), preprint merge (authors of a merged version), "
+                "no OpenAlex authors, or clean. Records verdicts only; it never removes rows."
+            ),
+            # The verdicts decide what the dimension counts: verified false
+            # positives drop out of it, polluted papers stay until a repair.
+            health_dimensions=("papers.stacked_authorships",),
+            candidate_path="",
+            operation_key="papers.authorship_check",
+            job_id_prefix="maint_authorship_check",
+            cost=COST_NETWORK,
+            runner=_run_authorship_check,
+            stage=MaintenanceStage.PAPER_METADATA,
+            order=52,
+            unit=MaintenanceUnit.PAPER,
+            target_kind=TargetKind.NONE,
+            supports_targets=False,
+            count_fn=_count_authorship_check,
+            sources=(SOURCE_OPENALEX,),
+            default_manual_limit=100,
+            max_manual_limit=2_000,
+            default_auto_daily_cap=100,
+            auto_chunk_size=25,
             destructive=False,
         ),
         MaintenanceTask(
@@ -2868,6 +2943,58 @@ def run_task_now(
         plan_fingerprint=plan.fingerprint,
     )
     return MaintenanceLaunch(status="queued" if job_id else "noop", job_id=job_id, plan=plan)
+
+
+def schedule_authorship_check_if_needed() -> str | None:
+    """Queue the stacked-author check once at start when papers await a verdict.
+
+    Owner rule 6 (2026-11-27): after an upgrade the check runs by itself, as
+    one background ``authorship_check`` job in Activity (``trigger_source
+    'system'``), through the same task path as a Health run, so a manual run
+    and this one dedup on the task's operation key. It is self-limiting: it
+    queues only while ``count_unverified`` is above zero, and every verdict
+    takes a paper out of that pool, so once all are verified nothing more runs.
+    A paper whose fetch failed stays unverified and is retried at the next start.
+
+    The run covers every unverified paper, also beyond the manual limit (no
+    silent subset); the runner works through them in batches of
+    ``VERIFY_BATCH``. Nothing nobody asked for starts while the scheduler's
+    admission gate refuses network work (network switched off, unattended
+    network off on this profile, OpenAlex credits at the user's reserve): the
+    reason is logged and the start is skipped.
+
+    Returns the job id, or ``None`` when nothing was queued.
+    """
+    from alma.api.deps import open_db_connection
+    from alma.api.scheduler import scheduled_network_refusal
+    from alma.services import health_authorship_check
+
+    task = REGISTRY["authorship_check"]
+    conn = open_db_connection()
+    try:
+        pending = health_authorship_check.count_unverified(conn)
+        if pending <= 0:
+            logger.info("Authorship check at start: no paper awaits a verdict")
+            return None
+        refusal = scheduled_network_refusal(conn, budget_source="openalex")
+        if refusal is not None:
+            logger.warning(
+                "Authorship check at start not started (%d papers await a verdict): %s",
+                pending,
+                refusal[1],
+            )
+            return None
+        message = f"{task.label}: {pending} papers await a verdict (once after upgrade)"
+        return _schedule_task(
+            conn,
+            task,
+            limit=pending,
+            trigger_source="system",
+            queued_message=message,
+            log_message=f"{message}; queued at start",
+        )
+    finally:
+        conn.close()
 
 
 # --------------------------------------------------------------------------

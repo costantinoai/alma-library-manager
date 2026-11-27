@@ -37,9 +37,9 @@ from alma.core.utils import (
 )
 from alma.openalex.client import (
     _WORKS_SELECT_FIELDS,
-    _normalize_openalex_work_id,
     _normalize_work,
     complete_capped_authorships,
+    normalize_openalex_work_id,
     search_works_by_title,
 )
 from alma.openalex.http import get_client
@@ -92,7 +92,7 @@ def _json(value: Any) -> str:
 
 
 def _openalex_work_id(raw: str) -> str:
-    return _normalize_openalex_work_id(str(raw or "").strip()).strip()
+    return normalize_openalex_work_id(str(raw or "").strip()).strip()
 
 
 def openalex_lookup_key(raw: str) -> str:
@@ -696,7 +696,7 @@ def _run_s2_batched_phase(
                         "",
                     )
                     if retry_reason:
-                        _write_ledger(
+                        write_ledger(
                             conn,
                             paper_id=paper_id,
                             source=S2_SOURCE,
@@ -718,7 +718,7 @@ def _run_s2_batched_phase(
                         ),
                         "",
                     )
-                    _write_ledger(
+                    write_ledger(
                         conn,
                         paper_id=paper_id,
                         source=S2_SOURCE,
@@ -760,7 +760,7 @@ def _run_s2_batched_phase(
                     )
                 except Exception as exc:
                     logger.warning("S2 apply failed for %s: %s", paper_id, exc)
-                    _write_ledger(
+                    write_ledger(
                         conn,
                         paper_id=paper_id,
                         source=S2_SOURCE,
@@ -786,7 +786,7 @@ def _run_s2_batched_phase(
                     reason = "no_local_improvements"
                     summary["unchanged"] += 1
                     retry = UNCHANGED_RETRY_AFTER
-                _write_ledger(
+                write_ledger(
                     conn,
                     paper_id=paper_id,
                     source=S2_SOURCE,
@@ -953,7 +953,7 @@ def _run_crossref_abstract_phase(
                     # Provider failure is not evidence that the DOI is absent:
                     # back off and try again instead of lying terminal or
                     # hot-looping.
-                    _write_ledger(
+                    write_ledger(
                         conn,
                         paper_id=pid,
                         source=CROSSREF_SOURCE,
@@ -967,7 +967,7 @@ def _run_crossref_abstract_phase(
                     fallback_summary["retryable_error"] += 1
                     continue
                 if cand is None:
-                    _write_ledger(
+                    write_ledger(
                         conn,
                         paper_id=pid,
                         source=CROSSREF_SOURCE,
@@ -989,7 +989,7 @@ def _run_crossref_abstract_phase(
                     )
                 except Exception as exc:
                     logger.warning("Phase 2 apply failed for %s: %s", pid, exc)
-                    _write_ledger(
+                    write_ledger(
                         conn,
                         paper_id=pid,
                         source=CROSSREF_SOURCE,
@@ -1014,7 +1014,7 @@ def _run_crossref_abstract_phase(
                     status_value = "unchanged"
                     reason = "no_local_improvements"
                     retry = UNCHANGED_RETRY_AFTER
-                _write_ledger(
+                write_ledger(
                     conn,
                     paper_id=pid,
                     source=CROSSREF_SOURCE,
@@ -1151,7 +1151,7 @@ def _link_datacite_components(
                 # same question about the same DOI forever. A registry that
                 # does not hold a relation today may hold one later, so this is
                 # a dated outcome rather than a terminal one.
-                _write_ledger(
+                write_ledger(
                     conn,
                     paper_id=pid,
                     source=DATACITE_SOURCE,
@@ -1173,7 +1173,7 @@ def _link_datacite_components(
                 continue
             if fields_filled:
                 linked += 1
-            _write_ledger(
+            write_ledger(
                 conn,
                 paper_id=pid,
                 source=DATACITE_SOURCE,
@@ -1370,7 +1370,7 @@ def _run_abstract_recovery_phase(
                 summary["attempted"] += 1
                 if isinstance(r, FetchError):
                     row = r.item
-                    _write_ledger(
+                    write_ledger(
                         conn,
                         paper_id=str(row["id"]),
                         source=ABSTRACT_RECOVERY_SOURCE,
@@ -2627,7 +2627,7 @@ def _apply_crossref_candidate(
     return filled
 
 
-def _write_ledger(
+def write_ledger(
     conn: sqlite3.Connection,
     *,
     paper_id: str,
@@ -2819,7 +2819,7 @@ def _resolve_identifiers_via_title(
             # delete) so Feed / Discovery collapse to one card. Sticky terminal
             # keeps the now-hidden loser out of the candidate pool.
             with write_section(conn, label="title-resolution ledger"):
-                _write_ledger(
+                write_ledger(
                     conn,
                     paper_id=paper_id,
                     source=TITLE_RESOLUTION_SOURCE,
@@ -2927,7 +2927,7 @@ def _resolve_identifiers_via_title(
         retry = None
     # All network done above — gate the ledger write.
     with write_section(conn, label="title-resolution ledger"):
-        _write_ledger(
+        write_ledger(
             conn,
             paper_id=paper_id,
             source=TITLE_RESOLUTION_SOURCE,
@@ -3003,20 +3003,20 @@ def _hydrate_via_s2(conn: sqlite3.Connection, paper_id: str, row: sqlite3.Row) -
             or (status_code is not None and status_code >= 500)
         )
         if not retryable:
-            _write_ledger(
+            write_ledger(
                 conn, paper_id=paper_id, source=S2_SOURCE, lookup_key=lookup_key,
                 status="terminal_no_match", reason=str(exc), fields_filled=[],
                 fields_key="s2_paper_v1",
             )
             return ("terminal_no_match", [])
-        _write_ledger(
+        write_ledger(
             conn, paper_id=paper_id, source=S2_SOURCE, lookup_key=lookup_key,
             status=RETRYABLE_STATUS, reason=str(exc), fields_filled=[],
             fields_key="s2_paper_v1", retry_after=TRANSIENT_RETRY_AFTER,
         )
         return (RETRYABLE_STATUS, [])
     except Exception as exc:
-        _write_ledger(
+        write_ledger(
             conn, paper_id=paper_id, source=S2_SOURCE, lookup_key=lookup_key,
             status=RETRYABLE_STATUS, reason=str(exc), fields_filled=[],
             fields_key="s2_paper_v1", retry_after=TRANSIENT_RETRY_AFTER,
@@ -3039,7 +3039,7 @@ def _hydrate_via_s2(conn: sqlite3.Connection, paper_id: str, row: sqlite3.Row) -
             paper = candidate
             break
     if paper is None:
-        _write_ledger(
+        write_ledger(
             conn, paper_id=paper_id, source=S2_SOURCE, lookup_key=lookup_key,
             status="terminal_no_match", reason="s2_no_match", fields_filled=[],
             fields_key="s2_paper_v1",
@@ -3054,7 +3054,7 @@ def _hydrate_via_s2(conn: sqlite3.Connection, paper_id: str, row: sqlite3.Row) -
         status_value = "unchanged"
         reason = "no_local_improvements"
         retry = UNCHANGED_RETRY_AFTER
-    _write_ledger(
+    write_ledger(
         conn, paper_id=paper_id, source=S2_SOURCE, lookup_key=lookup_key,
         status=status_value, reason=reason, fields_filled=fields_filled,
         fields_key="s2_paper_v1", retry_after=retry,
@@ -3074,14 +3074,14 @@ def _hydrate_via_crossref(conn: sqlite3.Connection, paper_id: str, row: sqlite3.
     try:
         candidate = fetch_work_by_doi(doi)
     except Exception as exc:
-        _write_ledger(
+        write_ledger(
             conn, paper_id=paper_id, source=CROSSREF_SOURCE, lookup_key=lookup_key,
             status=RETRYABLE_STATUS, reason=str(exc), fields_filled=[],
             fields_key="crossref_v1", retry_after=TRANSIENT_RETRY_AFTER,
         )
         return (RETRYABLE_STATUS, [])
     if candidate is None:
-        _write_ledger(
+        write_ledger(
             conn, paper_id=paper_id, source=CROSSREF_SOURCE, lookup_key=lookup_key,
             status="terminal_no_match", reason="crossref_doi_not_found",
             fields_filled=[], fields_key="crossref_v1",
@@ -3096,7 +3096,7 @@ def _hydrate_via_crossref(conn: sqlite3.Connection, paper_id: str, row: sqlite3.
         status_value = "unchanged"
         reason = "no_local_improvements"
         retry = UNCHANGED_RETRY_AFTER
-    _write_ledger(
+    write_ledger(
         conn, paper_id=paper_id, source=CROSSREF_SOURCE, lookup_key=lookup_key,
         status=status_value, reason=reason, fields_filled=fields_filled,
         fields_key="crossref_v1", retry_after=retry,
@@ -3213,7 +3213,7 @@ def _apply_abstract_recovery(conn: sqlite3.Connection, result: dict) -> tuple[st
     else:
         status_value = "unchanged"
         retry = UNCHANGED_RETRY_AFTER
-    _write_ledger(
+    write_ledger(
         conn,
         paper_id=paper_id,
         source=ABSTRACT_RECOVERY_SOURCE,

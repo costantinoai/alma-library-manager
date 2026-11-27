@@ -489,6 +489,14 @@ _REPAIR_ACTIONS: dict[str, list[dict[str, str]]] = {
             "target": "/api/v1/health/operations/author_seed_thin/run",
         }
     ],
+    "authorship_check": [
+        {
+            "label": "Verify against OpenAlex",
+            "kind": "run_now",
+            "operation_key": "authorship_check",
+            "target": "/api/v1/health/operations/authorship_check/run",
+        }
+    ],
 }
 
 
@@ -1442,6 +1450,16 @@ def assess_authors(conn: sqlite3.Connection) -> dict[str, Any]:
         "author_affiliation_conflicts", _count_affiliation_conflicts
     )
 
+    def _count_stacked_authorships() -> dict[str, int]:
+        # Papers with more than one first or last author row, per stored
+        # OpenAlex verdict. Pure SQL; the verification itself is a background
+        # maintenance task (`authorship_check`), never this build.
+        from alma.services import health_authorship_check as authorship_check
+
+        return authorship_check.stacked_summary(conn)
+
+    stacked, stacked_ok = _safe_assess("stacked_authorships", _count_stacked_authorships)
+
     # H-7: author buckets use ABSOLUTE-count severity, not a fraction of all
     # authors — "total authors" is dominated by co-authors, so any proportion
     # rounds to ~0% and would mask a real problem. Thresholds reflect meaning:
@@ -1602,6 +1620,7 @@ def assess_authors(conn: sqlite3.Connection) -> dict[str, Any]:
             impact="The displayed institution may be wrong until reviewed.",
             extra_actions=_AUTHOR_REVIEW_ACTION,
         ),
+        _stacked_authorship_dimension(stacked, stacked_ok),
     ]
 
     by_severity = {s: 0 for s in ("ok", "info", "warning", "critical")}
@@ -1638,6 +1657,96 @@ def assess_authors(conn: sqlite3.Connection) -> dict[str, Any]:
     }
 
 
+# Verdict → (breakdown title, what it means). One place, read by the breakdown
+# and the drilldown detail. `unverified` = no verdict for the current rows yet.
+_STACKED_VERDICT_META: dict[str, tuple[str, str]] = {
+    "unverified": (
+        "Not verified yet",
+        "Run 'Verify against OpenAlex' to compare these author rows with OpenAlex's list.",
+    ),
+    "polluted": (
+        "Polluted: other works' authors",
+        "OpenAlex does not list some stored people for this work or any of its versions. "
+        "They came from another paper; removing them is a separate, reviewed repair.",
+    ),
+    "no_openalex": (
+        "Cannot verify",
+        "The paper has no OpenAlex id, or OpenAlex lists no authors for it.",
+    ),
+    "id_drift": (
+        "Same people, other profile ids",
+        "Every stored person is on the work under another OpenAlex profile. Not counted.",
+    ),
+    "preprint_merge": (
+        "Preprint authors merged in",
+        "The extra rows are the authors of a merged preprint version. Not counted.",
+    ),
+    "clean": (
+        "Matches OpenAlex",
+        "OpenAlex lists every stored author row. Not counted.",
+    ),
+}
+
+
+def _stacked_authorship_dimension(
+    stacked: Mapping[str, int] | None, ok: AssessorOutcome
+) -> dict[str, Any]:
+    """`papers.stacked_authorships`: more than one first or last author row.
+
+    The invariant (pure SQL) has false positives, so the headline counts only
+    papers still in question: unverified, polluted, and the ones nobody can
+    verify. The last are the ``exhausted`` slice (no repair can check them), so
+    severity ranks on unverified + polluted. Verified false positives (id drift,
+    preprint merge, clean) stay visible in the breakdown and stop warning.
+    """
+    what = "Papers with stacked author rows"
+    if not ok or stacked is None:
+        return _dimension(
+            key="papers.stacked_authorships",
+            entity="paper",
+            label="Stacked author rows",
+            count=None,
+            total=None,
+            state=DIM_ERROR,
+            severity="warning",
+            severity_reason=unmeasured_reason(ok, what=what),
+            explanation=unmeasured_reason(ok, what=what),
+            impact_tier="integrity",
+            repair_task="authorship_check",
+        )
+    actionable = int(stacked.get("unverified", 0)) + int(stacked.get("polluted", 0))
+    unverifiable = int(stacked.get("no_openalex", 0))
+    flagged = int(stacked.get("flagged", 0))
+    severity, _state, reason = _count_severity(
+        actionable, warn_at=1, crit_at=None, noun="papers with stacked author rows to verify or repair"
+    )
+    breakdown = [
+        {"key": key, "label": label, "count": int(stacked.get(key, 0)), "explanation": text}
+        for key, (label, text) in _STACKED_VERDICT_META.items()
+        if int(stacked.get(key, 0)) > 0
+    ]
+    return _dimension(
+        key="papers.stacked_authorships",
+        entity="paper",
+        label="Stacked author rows",
+        count=actionable + unverifiable,
+        total=flagged,
+        exhausted=unverifiable or None,
+        severity=severity,
+        severity_reason=reason,
+        impact_tier="integrity",
+        explanation=(
+            f"{flagged} papers have more than one first or last author row. "
+            f"{int(stacked.get('unverified', 0))} are not verified yet, "
+            f"{int(stacked.get('polluted', 0))} hold authors OpenAlex does not list for them, "
+            f"{unverifiable} cannot be verified; the rest match OpenAlex and are not counted."
+        ),
+        impact="Another work's authors on a paper mislead author tracking, suggestions and ranking.",
+        repair_task="authorship_check",
+        breakdown=breakdown,
+    )
+
+
 # H-3: every input to assess_authors must appear here or the ribbon goes stale.
 # The leading logic-version literal forces a one-time rebuild on assessment-logic
 # changes (the data fingerprint can't see code changes); bump it when the authors
@@ -1663,6 +1772,12 @@ _HEALTH_AUTHORS_FINGERPRINT_SQL = """
       -- invalidate it — otherwise the ribbon shows a stale conflict count.
       (SELECT COUNT(*) FROM author_affiliation_evidence),
       (SELECT COALESCE(MAX(observed_at), '') FROM author_affiliation_evidence),
+      -- Stacked author rows (papers.stacked_authorships): a row added after a
+      -- delete leaves the count unchanged but raises the max rowid, and every
+      -- recorded OpenAlex verdict changes what the dimension counts.
+      (SELECT COALESCE(MAX(rowid), 0) FROM publication_authors),
+      (SELECT COUNT(*) || '|' || COALESCE(MAX(updated_at), '')
+         FROM paper_enrichment_status WHERE source = 'authorship_check'),
       -- H-3: unresolved merge-conflict count (the dimension's metric) + a
       -- mutation marker, so creating OR resolving a conflict rebuilds the view
       -- even when the net count is unchanged (one resolved, one created).
@@ -1687,7 +1802,9 @@ _HEALTH_AUTHORS_FINGERPRINT_SQL = """
 #             operation and its dimension describe exactly the same population.
 # 2026.09-2: "placed" means a row in the core semantic partition, not a map
 #             layout row (task 67 C2); copy says semantic placement.
-_AUTHOR_HEALTH_LOGIC_VERSION = "2026.09-5"  # drilldown ownership + coverage inputs
+# 2026.11-1: `papers.stacked_authorships` (more than one first/last author row,
+#             net of OpenAlex-verified false positives) + `authorship_check`.
+_AUTHOR_HEALTH_LOGIC_VERSION = "2026.11-1"
 
 mv.register(
     mv.View(
@@ -1749,6 +1866,9 @@ _DIMENSION_DETAIL: dict[str, str] = {
     # Fallback only — each row's real detail names its own defects
     # (see `_paper_group_integrity_items`).
     "identity.paper_group_integrity": "Broken group pointer",
+    # Fallback only — each row names its own counts and verdict
+    # (see `_stacked_authorship_items`).
+    "papers.stacked_authorships": "More than one first or last author",
     "papers.missing_abstract": "Abstract empty",
     "papers.missing_doi": "No DOI",
     "papers.missing_url": "No URL",
@@ -1845,6 +1965,46 @@ def _paper_group_integrity_items(
     )
 
 
+def _stacked_authorship_items(
+    conn: sqlite3.Connection, *, limit: int, offset: int
+) -> list[dict[str, Any]]:
+    """Papers the stacked-author-rows dimension counts, worst first.
+
+    Reads the SAME pass as the count (`authorship_check.stacked_papers`) and
+    keeps exactly the counted verdicts, so the list reconciles with the
+    headline: verified false positives (id drift, preprint merge, clean) are in
+    the breakdown, not here. Each row names its first/last counts and verdict.
+    """
+    from alma.services.health_authorship_check import FALSE_POSITIVE_VERDICTS, stacked_papers
+
+    # Polluted first, then unverified, then the ones nobody can verify;
+    # most rows first inside each group, id for a stable page boundary.
+    rank = {"polluted": 0, "unverified": 1, "no_openalex": 2}
+    counted = [r for r in stacked_papers(conn) if r["verdict"] not in FALSE_POSITIVE_VERDICTS]
+    counted.sort(key=lambda r: (rank.get(r["verdict"], 3), -r["n_rows"], r["paper_id"]))
+    page = counted[offset : offset + limit]
+    if not page:
+        return []
+    page_ids = [r["paper_id"] for r in page]
+    placeholders = ",".join("?" for _ in page_ids)
+    rows = conn.execute(
+        f"SELECT {_ITEM_COLUMNS}, '' AS extra FROM papers p WHERE p.id IN ({placeholders})",
+        page_ids,
+    ).fetchall()
+    by_id = {str(r["paper_id"]): r for r in rows}
+    detail_by_id = {
+        r["paper_id"]: (
+            f"{r['n_first']} first · {r['n_last']} last · {r['n_rows']} author rows · "
+            f"verdict: {r['verdict']}"
+        )
+        for r in page
+    }
+    ordered_rows = [by_id[pid] for pid in page_ids if pid in by_id]
+    return _project_dimension_rows(
+        "papers.stacked_authorships", ordered_rows, detail_by_id=detail_by_id
+    )
+
+
 def dimension_items(
     conn: sqlite3.Connection, key: str, *, limit: int = 20, offset: int = 0
 ) -> list[dict[str, Any]]:
@@ -1869,6 +2029,13 @@ def dimension_items(
     if key == "identity.paper_group_integrity":
         try:
             return _paper_group_integrity_items(conn, limit=limit, offset=offset)
+        except sqlite3.OperationalError as exc:
+            logger.error("dimension_items drilldown %r failed: %s", key, exc, exc_info=True)
+            return []
+
+    if key == "papers.stacked_authorships":
+        try:
+            return _stacked_authorship_items(conn, limit=limit, offset=offset)
         except sqlite3.OperationalError as exc:
             logger.error("dimension_items drilldown %r failed: %s", key, exc, exc_info=True)
             return []
@@ -1976,6 +2143,7 @@ def dimension_items_page(
 DIMENSION_ITEM_KEYS: frozenset[str] = frozenset(_DIMENSION_PREDICATES) | {
     "identity.unresolved",
     "identity.paper_group_integrity",
+    "papers.stacked_authorships",
     "embeddings.s2_vector_missing",
     "embeddings.coverage",
     "ledger.retry_waiting",

@@ -178,6 +178,15 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"Failed to queue the title index build: {e}")
 
+    # One-time check of papers with stacked author rows (owner rule 6): queued
+    # while any awaits a verdict, only when network work may start on its own.
+    try:
+        from alma.services.maintenance import schedule_authorship_check_if_needed
+
+        schedule_authorship_check_if_needed()
+    except Exception as e:
+        logger.error(f"Failed to queue the authorship check: {e}", exc_info=True)
+
     yield
 
     # Shutdown

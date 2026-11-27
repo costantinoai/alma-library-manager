@@ -146,6 +146,16 @@ def name_match_confidence(name_a: str, name_b: str) -> str | None:
     return CONFIDENCE_MEDIUM
 
 
+def same_person_name(name_a: str, name_b: str) -> bool:
+    """Two display names can be the same person: they parse to the same name
+    (format or diacritic variant, also a bare surname), or
+    :func:`name_match_confidence` pairs them ("Y. LeCun" ~ "Yann LeCun")."""
+    pa = parse_person_name(name_a)
+    if pa is None:
+        return False
+    return pa == parse_person_name(name_b) or name_match_confidence(name_a, name_b) is not None
+
+
 # Generic institution words that carry no discriminating power — two unrelated
 # affiliations both contain "University" / "Department", so a shared one of these
 # is NOT corroboration. Diacritics already stripped by `_normalize`.
