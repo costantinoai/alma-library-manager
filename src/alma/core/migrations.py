@@ -2094,6 +2094,28 @@ def _m_0060_source_calls(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
 
 
+def _m_0061_papers_title_key(conn: sqlite3.Connection) -> None:
+    """The stored dedup title key: ``papers.title_key``, its index and its trigger.
+
+    The year + title step of the dedup ladder normalised every title of the
+    candidate years on each call (402,811 calls for 37 upserts on the Pi-scale
+    copy, ledger 106 step 5 / 7e). Every existing row is keyed here, in chunks,
+    BEFORE the index is built (one index build instead of 69k index updates).
+    Number 61: it lands before the tiers (ledger 117, 2026-11-27), which move to 62.
+    """
+    from alma.core.paper_updates import TITLE_KEY_DDL, refresh_title_keys
+
+    if not _table_exists(conn, "papers"):
+        return
+    _add_columns(conn, "papers", {"title_key": "TEXT"})
+    if not {"title", "year"} <= _table_columns(conn, "papers"):
+        return  # a partial legacy table: nothing to key, no column to index
+    keyed = refresh_title_keys(conn)
+    for statement in TITLE_KEY_DDL:
+        conn.execute(statement)
+    logger.info("papers.title_key: keyed %d existing papers", keyed)
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "papers_columns", _m_0001_papers_columns),
     (2, "papers_status_relabels", _m_0002_papers_status_relabels),
@@ -2155,6 +2177,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (58, "hold_reconcile_for_the_repair", _m_0058_hold_reconcile_for_the_repair),
     (59, "recency_default_005", _m_0059_recency_default_005),
     (60, "source_calls", _m_0060_source_calls),
+    (61, "papers_title_key", _m_0061_papers_title_key),
 ]
 
 #: The schema version a fully-migrated (or freshly-bootstrapped) DB carries.

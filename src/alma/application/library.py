@@ -251,33 +251,64 @@ def find_paper_by_title(db: sqlite3.Connection, title: str) -> dict | None:
 
 
 def find_existing_paper_ids(db: sqlite3.Connection, items: list[dict]) -> list[str | None]:
-    """Which of these are already a paper here? The save path's own answer, read-only.
+    """Which of these are already a paper here? THE dedup resolver, batched, read-only.
 
     :func:`upsert_paper` matches in this order, and so does everything that asks
-    before saving (Discovery's slate selection): a candidate both call "new"
-    can then never be saved onto a paper already chosen.
+    before saving (Discovery's slate selection, Find & Add): a candidate both
+    call "new" can then never be saved onto a paper already chosen.
+
+    Each item is a mapping with any of ``openalex_id``, ``doi``, ``title``,
+    ``year``, ``semantic_scholar_id``. Steps, each one query per chunk for the
+    whole batch, asked only for the items still unmatched:
 
     1. the canonical triple (``core.utils.resolve_existing_paper_ids``:
-       OpenAlex id, DOI, year + normalised title), one batch of queries;
-    2. the Semantic Scholar paperId, outside the triple;
-    3. for a year-less item only, the exact title (importer paths).
+       OpenAlex id, DOI, year + the stored title key);
+    2. the Semantic Scholar paperId (index ``idx_papers_semantic_scholar_id``);
+    3. for a year-less item only, the exact title (index ``idx_papers_title``;
+       importer paths).
 
     Returns the matched row id per item (not its group root), ``None`` for new.
+    The number of queries grows with the kinds of key asked, not with the
+    number of items (7e measured 0.14-0.2 s per item when steps 2-3 and the
+    title step ran per item at Pi scale).
     """
+    from alma.core.utils import _chunks
+
     clean = []
     for item in items:
         ids = {key: item.get(key) for key in ("openalex_id", "doi", "title", "year", "semantic_scholar_id")}
         _normalize_paper_identifiers(ids)
         clean.append(ids)
     found = resolve_existing_paper_ids(db, clean)
-    for i, ids in enumerate(clean):
-        if found[i]:
-            continue
-        row = get_paper_by_semantic_scholar_id(db, ids["semantic_scholar_id"]) if ids["semantic_scholar_id"] else None
-        if row is None and ids["year"] is None and ids["title"]:
-            row = find_paper_by_title(db, ids["title"])
-        if row is not None:
-            found[i] = str(row["id"])
+
+    def _first_by(column_sql: str, wanted: set[str]) -> dict[str, str]:
+        """``value -> id`` of the oldest row per value, one query per chunk."""
+        by_value: dict[str, str] = {}
+        for chunk in _chunks(sorted(wanted)):
+            rows = db.execute(
+                f"SELECT id, {column_sql} FROM papers WHERE {column_sql} IN "
+                f"({','.join('?' * len(chunk))}) ORDER BY rowid",
+                chunk,
+            ).fetchall()
+            for row in rows:
+                by_value.setdefault(str(row[1]), str(row[0]))
+        return by_value
+
+    # Step 2: Semantic Scholar paperId.
+    wanted = {ids["semantic_scholar_id"] for i, ids in enumerate(clean) if found[i] is None and ids["semantic_scholar_id"]}
+    if wanted:
+        by_s2 = _first_by("semantic_scholar_id", wanted)
+        for i, ids in enumerate(clean):
+            if found[i] is None and ids["semantic_scholar_id"]:
+                found[i] = by_s2.get(str(ids["semantic_scholar_id"]))
+
+    # Step 3: a year-less item's exact title.
+    wanted = {ids["title"] for i, ids in enumerate(clean) if found[i] is None and ids["year"] is None and ids["title"]}
+    if wanted:
+        by_title = _first_by("title", wanted)
+        for i, ids in enumerate(clean):
+            if found[i] is None and ids["year"] is None and ids["title"]:
+                found[i] = by_title.get(str(ids["title"]))
     return found
 
 
@@ -574,6 +605,9 @@ def create_paper(db: sqlite3.Connection, **kwargs) -> str:
     values = [paper_id] + list(kwargs.values())
 
     db.execute(f"INSERT INTO papers ({col_str}) VALUES ({placeholders})", values)
+    from alma.core.paper_updates import refresh_title_keys
+
+    refresh_title_keys(db, [paper_id])  # the dedup title key, owner core.paper_updates
     settle_new_paper_group(
         db,
         paper_id,

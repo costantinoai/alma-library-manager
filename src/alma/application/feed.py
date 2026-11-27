@@ -663,6 +663,9 @@ def _upsert_candidate_paper(
                 now,
             ),
         )
+        from alma.core.paper_updates import refresh_title_keys
+
+        refresh_title_keys(db, [paper_id])  # the dedup title key, owner core.paper_updates
 
     # Classification is a write invariant: a component strips its old
     # vector/signal/cache immediately and consolidates into its root, while a

@@ -3108,6 +3108,15 @@ def drain_pending_hydration_periodic() -> dict | None:
     # quiet "nothing to do".
     conn = open_db_connection()
     try:
+        # Local, first on the fresh connection (its section starts with a
+        # rollback): key the rows a raw writer inserted without a dedup title
+        # key, so the resolver's NULL-key fallback stays small.
+        try:
+            from alma.core.paper_updates import refill_missing_title_keys
+
+            refill_missing_title_keys(conn)
+        except Exception:
+            logger.exception("title-key refill failed")
 
         def _pending(table: str) -> int:
             try:

@@ -9,17 +9,128 @@ slightly different ``UPDATE papers SET ... CASE`` block.
 
 from __future__ import annotations
 
+import logging
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from alma.core.time import utcnow
-from alma.core.utils import clean_display_text
+from alma.core.utils import clean_display_text, normalize_title_key
+
+logger = logging.getLogger(__name__)
 
 # Display-text columns on ``papers`` that get HTML-strip + NFC + dotless-ı repair
 # at write time (mirrors the frontend repair allowlist). Identifier / URL / date
 # columns are deliberately excluded — they must round-trip byte-for-byte.
 _DISPLAY_TEXT_FIELDS = frozenset({"title", "authors", "journal", "abstract", "tldr"})
+
+
+# ============================================================================
+# papers.title_key — the stored dedup title key (migration 61, ledger 106 step 5)
+# ============================================================================
+#
+# The year + title step of the dedup ladder (`core.utils.resolve_existing_paper_ids`)
+# used to normalise every title of the candidate years in Python on each call:
+# 402,811 `normalize_title_key` calls for 37 single-paper upserts on the Pi-scale
+# copy (7e, `tasks/113/evidence/upsert_ab_*.txt`). The key is now stored and
+# indexed with the year, so the step is one indexed `IN` per batch.
+#
+# The rule, one owner (this block):
+# - The value is `normalize_title_key(title)` and nothing else ('' for a title
+#   with no letters or digits). NULL means "not computed yet".
+# - An INSERT writes it: `title_key=normalize_title_key(title)`.
+# - A title UPDATE never writes it. The trigger below sets it to NULL whenever the
+#   title changes, from ANY writer (raw SQL in a route included), so a key is
+#   never stale, only missing. A writer that changed a title then calls
+#   `refresh_title_keys(conn, [paper_id])`; rows it misses are refilled by the
+#   hydration drain (`refill_missing_title_keys`).
+# - The resolver keys NULL rows of the wanted years in Python, so a missing key
+#   costs speed, never a duplicate.
+# A Python SQL function in the trigger would compute the key directly, but the
+# sqlite3 CLI and a restored backup would then fail on every title write.
+
+TITLE_KEY_INDEX_SQL = (
+    "CREATE INDEX IF NOT EXISTS idx_papers_title_key_year ON papers(title_key, year)"
+)
+TITLE_KEY_TRIGGER_SQL = """CREATE TRIGGER IF NOT EXISTS papers_title_key_stale
+    AFTER UPDATE OF title ON papers
+    WHEN NEW.title IS NOT OLD.title
+    BEGIN
+        UPDATE papers SET title_key = NULL WHERE id = NEW.id;
+    END"""
+TITLE_KEY_DDL: tuple[str, ...] = (TITLE_KEY_INDEX_SQL, TITLE_KEY_TRIGGER_SQL)
+
+#: Rows keyed per statement batch.
+_TITLE_KEY_CHUNK = 500
+#: Rows the periodic drain keys per tick: bounded so one tick stays short.
+TITLE_KEY_REFILL_BATCH = 5000
+
+
+def refresh_title_keys(
+    conn: sqlite3.Connection,
+    paper_ids: Iterable[str] | None = None,
+    *,
+    limit: int | None = None,
+) -> int:
+    """Compute ``title_key`` for rows whose key is NULL. Returns how many were keyed.
+
+    ``paper_ids`` limits it to those rows (a writer that just changed their
+    titles); ``None`` keys every NULL row, oldest first, up to ``limit``. Writes
+    and does not commit: it runs inside the caller's write unit or section (the
+    migration, a paper writer, :func:`refill_missing_title_keys`).
+    """
+    keyed = 0
+    if paper_ids is not None:
+        ids = [str(pid) for pid in dict.fromkeys(paper_ids) if pid]
+        for start in range(0, len(ids), _TITLE_KEY_CHUNK):
+            chunk = ids[start : start + _TITLE_KEY_CHUNK]
+            rows = conn.execute(
+                f"SELECT id, title FROM papers WHERE title_key IS NULL "
+                f"AND id IN ({','.join('?' * len(chunk))})",
+                chunk,
+            ).fetchall()
+            keyed += _write_title_keys(conn, rows)
+        return keyed
+    last_rowid = 0
+    while limit is None or keyed < limit:
+        size = _TITLE_KEY_CHUNK if limit is None else min(_TITLE_KEY_CHUNK, limit - keyed)
+        rows = conn.execute(
+            "SELECT rowid, id, title FROM papers WHERE title_key IS NULL AND rowid > ? "
+            "ORDER BY rowid LIMIT ?",
+            (last_rowid, size),
+        ).fetchall()
+        if not rows:
+            break
+        last_rowid = int(rows[-1][0])
+        keyed += _write_title_keys(conn, [(row[1], row[2]) for row in rows])
+    return keyed
+
+
+def _write_title_keys(conn: sqlite3.Connection, rows: Iterable) -> int:
+    """One UPDATE batch: each ``(id, title)`` gets its key, guarded on the title read."""
+    params = [(normalize_title_key(row[1]), row[0], row[1]) for row in rows]
+    if params:
+        conn.executemany(
+            "UPDATE papers SET title_key = ? WHERE id = ? AND title IS ?",
+            params,
+        )
+    return len(params)
+
+
+def refill_missing_title_keys(conn: sqlite3.Connection, *, limit: int = TITLE_KEY_REFILL_BATCH) -> int:
+    """Key up to ``limit`` NULL-key rows in one short gated write. Local, no network.
+
+    The net under the trigger: rows written by a writer that does not call
+    :func:`refresh_title_keys` (Feed's candidate insert, a route's title edit)
+    get their key on the next hydration drain tick.
+    """
+    from alma.core.db_write import write_section
+
+    with write_section(conn, label="refill papers.title_key"):
+        keyed = refresh_title_keys(conn, limit=limit)
+    if keyed:
+        logger.info("title keys: keyed %d papers", keyed)
+    return keyed
 
 
 def _normalize_write_value(field: str, value: Any) -> Any:
@@ -174,4 +285,7 @@ def fill_only_update_paper(
         f"UPDATE papers SET {', '.join(assignments)} WHERE id = ?",
         params,
     )
+    if "title" in updates:
+        # The title trigger cleared the stored dedup key; key it again now.
+        refresh_title_keys(conn, [paper_id])
     return changed

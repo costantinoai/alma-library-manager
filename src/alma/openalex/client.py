@@ -733,6 +733,10 @@ def _upsert_single_paper(conn: sqlite3.Connection, w: dict) -> str | None:
             else:
                 # Still can't find it — give up on this row, don't abort.
                 return None
+        else:
+            from alma.core.paper_updates import refresh_title_keys
+
+            refresh_title_keys(conn, [paper_id])  # the dedup title key, owner core.paper_updates
 
     persisted = conn.execute(
         "SELECT id, doi, work_type, preprint_source, component_type, "

@@ -316,14 +316,15 @@ def resolve_existing_paper_ids(
        database holds both);
     2. DOI, case-insensitive, through the expression index
        ``idx_papers_doi_lower``; the oldest row wins;
-    3. year + :func:`normalize_title_key`, oldest row first, skipping generic
-       titles when either side has an identifier and rows whose strong
-       identifiers disagree.
+    3. year + :func:`normalize_title_key`, read from the stored, indexed
+       ``papers.title_key``; oldest row first, skipping generic titles when
+       either side has an identifier and rows whose strong identifiers
+       disagree.
 
     Why a batch: Find & Add decorated each result on its own, and on a slow
     disk the year scan plus the DOI lookup cost ~1.5 s per result (task 100,
-    Pi trace). Here every step is one query for the whole batch, and the
-    per-year title keys are computed once per batch, not once per item.
+    Pi trace). Here every step is one query per chunk for the whole batch: the
+    cost grows with the kinds of key asked, not with the number of items.
     """
     filters: list[str] = []
     filter_params: list[str] = []
@@ -386,38 +387,54 @@ def resolve_existing_paper_ids(
         if found[index] is None and doi:
             found[index] = by_doi.get(sqlite_lower(doi))
 
-    # Step 3: year + normalized title. One read of the candidate years, title
-    # keys computed once per batch.
-    wanted_years = sorted({year for i, (_, _, key, year) in enumerate(probes) if key and found[i] is None})
+    # Step 3: year + normalized title, through the stored key
+    # (`papers.title_key`, index `idx_papers_title_key_year`, owner
+    # `core.paper_updates`): one indexed IN per chunk of keys, the year checked
+    # here. A row whose key is not computed yet (NULL: inserted by a raw writer,
+    # or its title just changed) is keyed here, so a missing key costs a read of
+    # those rows of the wanted years, never a duplicate. Rows of both reads
+    # merge in rowid order: the oldest row still wins.
+    unmatched = [i for i, (_, _, key, _) in enumerate(probes) if key and found[i] is None]
+    wanted_keys = sorted({probes[i][2] for i in unmatched})
+    wanted_years = sorted({probes[i][3] for i in unmatched})
     by_title: dict[tuple, list[tuple]] = {}
-    for chunk in _chunks(wanted_years):
+    for chunk in _chunks(wanted_keys):
         rows = conn.execute(
-            f"SELECT id, title, doi, openalex_id, year FROM papers WHERE year IN "
-            f"({','.join('?' * len(chunk))}){filter_sql} ORDER BY rowid",
+            f"SELECT rowid, id, title_key, doi, openalex_id, year FROM papers WHERE title_key IN "
+            f"({','.join('?' * len(chunk))}){filter_sql}",
             (*chunk, *filter_params),
         ).fetchall()
         for row in rows:
-            row_key = normalize_title_key(str(row[1] or ""))
+            by_title.setdefault((row[5], row[2]), []).append(tuple(row))
+    for chunk in _chunks(wanted_years):
+        rows = conn.execute(
+            f"SELECT rowid, id, title, doi, openalex_id, year FROM papers "
+            f"WHERE title_key IS NULL AND year IN ({','.join('?' * len(chunk))}){filter_sql}",
+            (*chunk, *filter_params),
+        ).fetchall()
+        for row in rows:
+            row_key = normalize_title_key(str(row[2] or ""))
             if row_key:
-                by_title.setdefault((row[4], row_key), []).append(row)
-    for index, (oa, doi_norm, key, year) in enumerate(probes):
-        if found[index] is not None or not key:
-            continue
+                by_title.setdefault((row[5], row_key), []).append(tuple(row))
+    for candidates in by_title.values():
+        candidates.sort(key=lambda candidate: candidate[0])
+    for index in unmatched:
+        oa, doi_norm, key, year = probes[index]
         for candidate_row in by_title.get((year, key), ()):
             # "Introduction" names many works: a short title proves nothing
             # once either side has an identifier to compare.
             if len(key) <= GENERIC_TITLE_CHARS and (
-                doi_norm or oa or candidate_row[2] or candidate_row[3]
+                doi_norm or oa or candidate_row[3] or candidate_row[4]
             ):
                 continue
             if strong_identifiers_conflict(
                 incoming_doi=doi_norm,
                 incoming_openalex_id=oa,
-                candidate_doi=candidate_row[2],
-                candidate_openalex_id=candidate_row[3],
+                candidate_doi=candidate_row[3],
+                candidate_openalex_id=candidate_row[4],
             ):
                 continue
-            found[index] = str(candidate_row[0])
+            found[index] = str(candidate_row[1])
             break
 
     return found

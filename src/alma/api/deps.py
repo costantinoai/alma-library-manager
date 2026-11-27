@@ -322,6 +322,9 @@ def init_db_schema() -> None:
 
                     -- Core bibliographic data
                     title TEXT NOT NULL,
+                    -- Dedup key, `normalize_title_key(title)`; NULL = not keyed
+                    -- yet. Owner: `alma.core.paper_updates` (migration 61).
+                    title_key TEXT,
                     authors TEXT,
                     year INTEGER,
                     journal TEXT,
@@ -411,6 +414,7 @@ def init_db_schema() -> None:
             )
             from alma.core.components import ORPHAN_COMPONENT_INDEX_SQL
             from alma.core.paper_groups import PREPRINT_YEAR_INDEX_SQL
+            from alma.core.paper_updates import TITLE_KEY_DDL
 
             for idx_sql in [
                 "CREATE INDEX IF NOT EXISTS idx_papers_status ON papers(status)",
@@ -430,6 +434,9 @@ def init_db_schema() -> None:
                 "CREATE INDEX IF NOT EXISTS idx_papers_parent ON papers(parent_paper_id) WHERE parent_paper_id IS NOT NULL",
                 ORPHAN_COMPONENT_INDEX_SQL,
                 PREPRINT_YEAR_INDEX_SQL,
+                # The dedup title key: its (title_key, year) index and the
+                # trigger that clears a key when its title changes.
+                *TITLE_KEY_DDL,
             ]:
                 _safe_execute(conn, idx_sql)
 
