@@ -47,9 +47,15 @@ import threading
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 
-from alma.application.signal_projection import cached_projected_paper_signals
+from alma.application.signal_projection import cached_projected_feedback_profile
 from alma.core.scoring_math import clamp as _clamp
-from alma.core.sql_helpers import standalone_paper_sql, taste_paper_sql, taste_papers_cte
+from alma.core.sql_helpers import (
+    cached_taste_value,
+    paper_taste_fingerprint,
+    standalone_paper_sql,
+    taste_paper_sql,
+    taste_papers_cte,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -591,32 +597,32 @@ def _load_neighborhood(db: sqlite3.Connection) -> dict[str, float]:
         return {}
 
     coauthor: dict[str, int] = {}
-    # CTEs keep this bounded: `lib_circle_papers` is just the papers that
-    # include a Library-circle author, and the outer join restricts to those.
+    # One row per paper in the Library circle. The lowest and highest IDs
+    # suffice to tell whether a different Library author shares that paper,
+    # avoiding a byline cross product on papers with many Library authors.
     try:
         rows = db.execute(
             f"""
-            WITH lib_authors AS (
+            WITH {taste_papers_cte()},
+            lib_authors AS MATERIALIZED (
                 SELECT DISTINCT lower(pa.openalex_id) AS oid
-                FROM publication_authors pa
-                JOIN papers p ON p.id = pa.paper_id
-                WHERE {taste_paper_sql('p')}
-                  AND COALESCE(TRIM(pa.openalex_id), '') <> ''
-                  AND {standalone_paper_sql('p')}
+                FROM taste_papers tp
+                CROSS JOIN publication_authors pa ON pa.paper_id = tp.id
+                WHERE COALESCE(TRIM(pa.openalex_id), '') <> ''
             ),
-            lib_circle_papers AS (
-                SELECT DISTINCT pa.paper_id, lower(pa.openalex_id) AS lib_oid
-                FROM publication_authors pa
-                JOIN lib_authors la ON la.oid = lower(pa.openalex_id)
+            lib_circle_papers AS MATERIALIZED (
+                SELECT pa.paper_id, MIN(la.oid) AS first_oid, MAX(la.oid) AS last_oid
+                FROM lib_authors la
+                CROSS JOIN publication_authors pa ON lower(pa.openalex_id) = la.oid
+                GROUP BY pa.paper_id
             )
             SELECT lower(pa.openalex_id) AS oid,
                    COUNT(DISTINCT pa.paper_id) AS papers
-            FROM publication_authors pa
-            JOIN lib_circle_papers lcp
-              ON lcp.paper_id = pa.paper_id
-             AND lcp.lib_oid <> lower(pa.openalex_id)
-            JOIN papers p ON p.id = pa.paper_id
+            FROM lib_circle_papers lcp
+            CROSS JOIN papers p ON p.id = lcp.paper_id
+            CROSS JOIN publication_authors pa ON pa.paper_id = lcp.paper_id
             WHERE COALESCE(TRIM(pa.openalex_id), '') <> ''
+              AND (lcp.first_oid <> lower(pa.openalex_id) OR lcp.last_oid <> lower(pa.openalex_id))
               AND {standalone_paper_sql('p')}
             GROUP BY lower(pa.openalex_id)
             """
@@ -673,6 +679,13 @@ def _load_neighborhood(db: sqlite3.Connection) -> dict[str, float]:
 
 def build_author_signal_context(db: sqlite3.Connection) -> AuthorSignalContext:
     """Load the shared inputs needed to compute author signals in batch."""
+    ctx = _build_stable_author_signal_context(db)
+    projected = cached_projected_feedback_profile(db)
+    return replace(ctx, projected_author=projected.author, projected_author_name=projected.author_name)
+
+
+def _build_stable_author_signal_context(db: sqlite3.Connection) -> AuthorSignalContext:
+    """Load the paper and embedding inputs common to author cards and Discovery."""
     try:
         from alma.discovery.similarity import get_active_embedding_model
 
@@ -684,20 +697,14 @@ def build_author_signal_context(db: sqlite3.Connection) -> AuthorSignalContext:
     if model:
         centroid, lib_dim = library_centroid(db, model)
 
-    # The author + author-name maps come from the shared, cached projection
-    # that every preference profile reads too: computing an author-only copy
-    # here as well did the author fan-out twice per profile (task 100).
-    projected = cached_projected_paper_signals(db)
     stats_by_oid, stats_by_name, names_by_oid = _load_paper_stats(db)
     # Largest Library footprint across every known author — the denominator
     # that makes the "Saved" component a relative 0..1 (1.0 = the author on the
     # most Library papers). Floored at 1 so a cold corpus can't divide by zero.
     max_library_count = max(
         1,
-        max(
-            (s.library_count for s in (*stats_by_oid.values(), *stats_by_name.values())),
-            default=0,
-        ),
+        max((s.library_count for s in stats_by_oid.values()), default=0),
+        max((s.library_count for s in stats_by_name.values()), default=0),
     )
 
     # Neighborhood (the graph relations) is intentionally NOT loaded here — it
@@ -707,8 +714,8 @@ def build_author_signal_context(db: sqlite3.Connection) -> AuthorSignalContext:
         active_model=model,
         library_centroid=centroid,
         lib_dim=lib_dim,
-        projected_author=dict(projected.author),
-        projected_author_name=dict(projected.author_name),
+        projected_author={},
+        projected_author_name={},
         stats_by_oid=stats_by_oid,
         stats_by_name=stats_by_name,
         max_library_count=max_library_count,
@@ -723,26 +730,32 @@ def cached_author_signal_context(db: sqlite3.Connection) -> AuthorSignalContext:
     Search, feed scoring, lens refresh and the Authors page each built this
     context per request, and the neighbourhood pass alone is a full-corpus
     graph query (seconds on a laptop, minutes on a Pi, task 100). The cached
-    context is complete: the neighbourhood and the centroids of every author
-    in the corpus are loaded before it is stored. It follows
-    :func:`~alma.core.sql_helpers.cached_taste_value`: a taste change rebuilds it
-    on the next read; corpus growth is served from the current copy while
-    :func:`warm_taste_caches` rebuilds it in the background, so a lens refresh
-    meets it cold only right after a start.
+    context holds the neighbourhood and centroids of every author in the
+    corpus. Its hard stamp covers paper taste and the model. Interaction
+    scores come from the shared feedback profile, so an event that leaves
+    paper taste unchanged can update interaction without rebuilding the
+    neighbourhood or Discovery affinity.
 
     The caller gets a copy bound to its own connection, so ``load_centroids``
     can still fetch an author the corpus does not hold; what it fetches is
     added to the shared maps.
     """
-    from alma.core.sql_helpers import cached_taste_value
+    shared = _cached_stable_context(db)
+    projected = cached_projected_feedback_profile(db)
+    return replace(
+        shared, _db=db, projected_author=projected.author, projected_author_name=projected.author_name,
+    )
 
-    shared = cached_taste_value(db, "author_signal_context", _build_shared_author_signal_context)
-    return replace(shared, _db=db)
+
+def _cached_stable_context(db: sqlite3.Connection) -> AuthorSignalContext:
+    return cached_taste_value(
+        db, "author_signal_context", _build_shared_author_signal_context, taste_stamp=paper_taste_fingerprint,
+    )
 
 
 def _build_shared_author_signal_context(conn: sqlite3.Connection) -> AuthorSignalContext:
     """The complete context stored in the cache (see ``cached_author_signal_context``)."""
-    ctx = build_author_signal_context(conn)
+    ctx = _build_stable_author_signal_context(conn)
     ctx.load_centroids(list(ctx.names_by_oid.keys()))
     ctx.ensure_neighborhood()
     ctx._db = None  # the stored copy must not keep the connection it was built on
@@ -825,12 +838,11 @@ def build_discovery_author_affinity(
     if ctx is not None:
         return _affinity_from_context(ctx)
 
-    from alma.core.sql_helpers import cached_taste_value
-
     return cached_taste_value(
         db,
         "discovery_author_affinity",
-        lambda conn: _affinity_from_context(cached_author_signal_context(conn)),
+        lambda conn: _affinity_from_context(_cached_stable_context(conn)),
+        taste_stamp=paper_taste_fingerprint,
     )
 
 
@@ -856,6 +868,7 @@ def warm_taste_caches(db: sqlite3.Connection, *, author_suggestion_limit: int | 
     """
     import time
 
+    from alma.application.signal_projection import cached_projected_paper_signals
     from alma.core.derived_cache import DERIVED
 
     before = DERIVED.builds

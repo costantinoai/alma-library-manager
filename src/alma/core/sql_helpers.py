@@ -159,17 +159,30 @@ def taste_papers_cte(name: str = "taste_papers", *, where: str = "", columns: st
 #: Rowid and rating sums, not timestamps: a save, removal or rating moves them
 #: whether or not its writer stamped `updated_at`. The weighted sums tell WHICH
 #: row changed, so swapping one rating for another does not cancel out.
-_TASTE_FINGERPRINT_QUERIES = (
+_PAPER_TASTE_QUERY = (
     f"SELECT COUNT(*), TOTAL(rowid), TOTAL(COALESCE(rating, 0)), "
-    f"TOTAL(rowid * COALESCE(rating, 0)) FROM papers p "
-    f"WHERE {taste_paper_sql('p')} OR COALESCE(p.rating, 0) > 0",
+    f"TOTAL(rowid * COALESCE(rating, 0)), "
+    f"TOTAL(CASE WHEN {taste_paper_sql('p')} THEN rowid ELSE 0 END) "
+    f"FROM papers p WHERE {taste_paper_sql('p')} OR COALESCE(p.rating, 0) > 0"
+)
+_AUTHOR_FEEDBACK_QUERIES = (
+    "SELECT COUNT(*), MAX(rowid), MAX(created_at) FROM missing_author_feedback",
+    """SELECT json_group_array(json_array(author_id, openalex_id, name))
+       FROM (
+           SELECT fa.author_id, a.openalex_id, a.name
+           FROM followed_authors fa LEFT JOIN authors a ON a.id = fa.author_id
+           ORDER BY fa.author_id
+       )""",
+)
+_EMBEDDING_MODEL_QUERY = "SELECT value FROM discovery_settings WHERE key = 'embedding_model'"
+_TASTE_FINGERPRINT_QUERIES = (
+    _PAPER_TASTE_QUERY,
     "SELECT COUNT(*), MAX(rowid) FROM feedback_events",
     "SELECT COUNT(*), TOTAL(rowid), TOTAL(rowid * length(user_action)) "
     "FROM recommendations WHERE user_action IS NOT NULL",
     "SELECT MAX(action_at) FROM recommendations",
-    "SELECT COUNT(*), MAX(rowid) FROM missing_author_feedback",
-    "SELECT COUNT(*), MAX(rowid) FROM followed_authors",
-    "SELECT value FROM discovery_settings WHERE key = 'embedding_model'",
+    *_AUTHOR_FEEDBACK_QUERIES,
+    _EMBEDDING_MODEL_QUERY,
 )
 
 
@@ -210,8 +223,22 @@ def taste_state_fingerprint(conn: sqlite3.Connection) -> tuple:
     cover background corpus growth or time decay: a cache pairs it with a TTL.
     A table that does not exist yet reads as ``None``.
     """
+    return _read_taste_fingerprint(conn, _TASTE_FINGERPRINT_QUERIES)
+
+
+def paper_taste_fingerprint(conn: sqlite3.Connection) -> tuple:
+    """Taste inputs for stable author affinity: paper membership, ratings and model."""
+    return _read_taste_fingerprint(conn, (_PAPER_TASTE_QUERY, _EMBEDDING_MODEL_QUERY))
+
+
+def author_feedback_fingerprint(conn: sqlite3.Connection) -> tuple:
+    """Taste inputs for follow and missing-author feedback projections."""
+    return _read_taste_fingerprint(conn, _AUTHOR_FEEDBACK_QUERIES)
+
+
+def _read_taste_fingerprint(conn: sqlite3.Connection, queries: tuple[str, ...]) -> tuple:
     parts: list[object] = []
-    for sql in _TASTE_FINGERPRINT_QUERIES:
+    for sql in queries:
         try:
             parts.append(tuple(conn.execute(sql).fetchone() or ()))
         except sqlite3.OperationalError:
@@ -264,7 +291,15 @@ def set_taste_warm_requester(requester: Callable[[], None] | None) -> None:
     _taste_warm_requester = requester
 
 
-def cached_taste_value(conn: sqlite3.Connection, name: str, build, *, key: tuple = (), inputs_stamp=None):
+def cached_taste_value(
+    conn: sqlite3.Connection,
+    name: str,
+    build,
+    *,
+    key: tuple = (),
+    inputs_stamp=None,
+    taste_stamp=taste_state_fingerprint,
+):
     """The one way to cache a value derived from the user's taste and the corpus.
 
     Process-wide (``core.derived_cache.DERIVED``), one build at a time. ``key``
@@ -288,8 +323,10 @@ def cached_taste_value(conn: sqlite3.Connection, name: str, build, *, key: tuple
     - ``TASTE_CACHE_TTL_S`` bounds everything else.
 
     ``build`` and ``inputs_stamp`` take the connection they run on and close
-    over nothing (checked here, so misuse fails on the first read): the job
-    re-reads a value on ITS OWN connection with the same two functions, and a
+    over nothing (checked here, so misuse fails on the first read). A builder
+    that reads only part of taste may supply the corresponding taste_stamp,
+    with the same connection-free contract. The job re-reads the value on its
+    own connection with the same functions. A
     function holding the stale read's request connection would reuse a
     connection that is closed by then or owned by another thread.
     """
@@ -298,17 +335,18 @@ def cached_taste_value(conn: sqlite3.Connection, name: str, build, *, key: tuple
     _require_connection_free(build, name, "build")
     if inputs_stamp is not None:
         _require_connection_free(inputs_stamp, name, "inputs_stamp")
+    _require_connection_free(taste_stamp, name, "taste_stamp")
     database = database_key(conn)
     requester = _taste_warm_requester
     return DERIVED.get(
         (name, *key, database),
-        fingerprint=lambda: taste_state_fingerprint(conn),
+        fingerprint=lambda: taste_stamp(conn),
         soft_fingerprint=lambda: (corpus_growth_fingerprint(conn), inputs_stamp(conn) if inputs_stamp else None),
         revalidate=None
         if requester is None
         else Revalidation(
             database=database,
-            rebuild=functools.partial(_reread_taste_value, name, build, key, inputs_stamp),
+            rebuild=functools.partial(_reread_taste_value, name, build, key, inputs_stamp, taste_stamp),
             request=requester,
         ),
         build=lambda: build(conn, *key),
@@ -316,9 +354,9 @@ def cached_taste_value(conn: sqlite3.Connection, name: str, build, *, key: tuple
     )
 
 
-def _reread_taste_value(name: str, build, key: tuple, inputs_stamp, conn: sqlite3.Connection):
+def _reread_taste_value(name: str, build, key: tuple, inputs_stamp, taste_stamp, conn: sqlite3.Connection):
     """Read one taste value again on ``conn`` (the warm job's): its rebuild when it is stale."""
-    return cached_taste_value(conn, name, build, key=key, inputs_stamp=inputs_stamp)
+    return cached_taste_value(conn, name, build, key=key, inputs_stamp=inputs_stamp, taste_stamp=taste_stamp)
 
 
 def _require_connection_free(func, name: str, role: str) -> None:

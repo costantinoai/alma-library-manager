@@ -14,6 +14,7 @@ import sqlite3
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from dataclasses import replace as replace_fields
 from datetime import datetime, timezone
 from typing import Any
 
@@ -21,7 +22,11 @@ from alma.core.keywords import parse_keywords
 from alma.core.scoring_math import age_decay
 from alma.core.scoring_math import clamp as _clamp
 from alma.core.scoring_math import days_since as _days_since
-from alma.core.sql_helpers import standalone_paper_sql_for_db
+from alma.core.sql_helpers import (
+    author_feedback_fingerprint,
+    cached_taste_value,
+    standalone_paper_sql_for_db,
+)
 from alma.core.topics import DEFAULT_TOPIC_SCORE, topic_relevance
 
 _POSITIVE_ACTIONS = {
@@ -53,6 +58,8 @@ _POSITION_WEIGHTS = {
 }
 _EVENT_HALF_LIFE_DAYS = 180.0
 _EVENT_MAX_AGE_DAYS = 730.0
+# Bound temporary similarity scores independently of corpus size.
+_NEIGHBOR_SCORE_BLOCK_SIZE = 1_000_000
 _NEIGHBOR_SEED_BLOCK = 256
 
 
@@ -305,7 +312,17 @@ def load_projected_paper_signals(
     paper_events = compute_paper_signal_map(
         db, half_life_days=half_life_days, max_age_days=max_age_days
     )
+    profile = _project_feedback_profile(db, paper_events, author_only=author_only)
+    return profile if author_only else _with_paper_neighbors(db, paper_events, profile)
 
+
+def _project_feedback_profile(
+    db: sqlite3.Connection,
+    paper_events: dict[str, float],
+    *,
+    author_only: bool = False,
+    author_feedback: ProjectedPaperSignals | None = None,
+) -> ProjectedPaperSignals:
     out = ProjectedPaperSignals()
     paper_ids = list(paper_events.keys())
     paper_strength = dict(paper_events)
@@ -319,10 +336,17 @@ def load_projected_paper_signals(
             _project_topics(db, paper_ids, paper_strength, out)
             _project_venues_keywords(db, paper_ids, paper_strength, out)
             _project_tags(db, paper_ids, paper_strength, out)
-            _project_semantic_neighbors(db, paper_ids, paper_strength, out)
-            _project_citation_neighbors(db, paper_ids, paper_strength, out)
 
-    _project_author_feedback(db, out, author_only=author_only)
+    if author_feedback is None:
+        _project_author_feedback(db, out, author_only=author_only)
+    else:
+        dimensions = ("author", "author_name")
+        if not author_only:
+            dimensions += ("topic", "venue", "keyword", "tag")
+        for dimension in dimensions:
+            target = getattr(out, dimension)
+            for key, value in getattr(author_feedback, dimension).items():
+                _add(target, key, value)
 
     out.paper = _squash_map(out.paper, saturation=1.5)
     out.author = _squash_map(out.author, saturation=1.5)
@@ -331,9 +355,22 @@ def load_projected_paper_signals(
     out.venue = _squash_map(out.venue, saturation=1.5)
     out.keyword = _squash_map(out.keyword, saturation=1.5)
     out.tag = _squash_map(out.tag, saturation=1.5)
-    out.semantic_neighbor = _squash_map(out.semantic_neighbor, saturation=1.5)
-    out.citation_neighbor = _squash_map(out.citation_neighbor, saturation=1.5)
     return out
+
+
+def _with_paper_neighbors(
+    db: sqlite3.Connection, paper_events: dict[str, float], profile: ProjectedPaperSignals,
+) -> ProjectedPaperSignals:
+    neighbors = ProjectedPaperSignals()
+    if paper_events:
+        paper_ids = list(paper_events)
+        _project_semantic_neighbors(db, paper_ids, paper_events, neighbors)
+        _project_citation_neighbors(db, paper_ids, paper_events, neighbors)
+    return replace_fields(
+        profile,
+        semantic_neighbor=_squash_map(neighbors.semantic_neighbor, saturation=1.5),
+        citation_neighbor=_squash_map(neighbors.citation_neighbor, saturation=1.5),
+    )
 
 
 _RATING_SIGNAL_WEIGHT = 0.6
@@ -349,9 +386,40 @@ def cached_projected_paper_signals(db: sqlite3.Connection) -> ProjectedPaperSign
     rebuilt on the next read; corpus growth: rebuilt in the background).
     Callers must treat the result as read-only.
     """
-    from alma.core.sql_helpers import cached_taste_value
+    return cached_taste_value(db, "projected_paper_signals", _build_full_projection)
 
-    return cached_taste_value(db, "projected_paper_signals", load_projected_paper_signals)
+
+def cached_projected_feedback_profile(db: sqlite3.Connection) -> ProjectedPaperSignals:
+    """Shared author, topic, venue, keyword and tag scores, without paper-neighbor work."""
+    profile, _ = _cached_feedback_profile(db)
+    return profile
+
+
+def _cached_feedback_profile(db: sqlite3.Connection) -> tuple[ProjectedPaperSignals, dict[str, float]]:
+    return cached_taste_value(db, "projected_feedback_profile", _build_feedback_profile)
+
+
+def _build_full_projection(db: sqlite3.Connection) -> ProjectedPaperSignals:
+    profile, paper_events = _cached_feedback_profile(db)
+    return _with_paper_neighbors(db, paper_events, profile)
+
+
+def _build_feedback_profile(db: sqlite3.Connection) -> tuple[ProjectedPaperSignals, dict[str, float]]:
+    author_feedback = cached_taste_value(
+        db,
+        "author_feedback_projection",
+        _load_author_feedback_projection,
+        taste_stamp=author_feedback_fingerprint,
+    )
+    paper_events = compute_paper_signal_map(db)
+    return _project_feedback_profile(db, paper_events, author_feedback=author_feedback), paper_events
+
+
+def _load_author_feedback_projection(db: sqlite3.Connection) -> ProjectedPaperSignals:
+    """Unscaled follow and author-judgment contributions, independent of paper actions."""
+    out = ProjectedPaperSignals()
+    _project_author_feedback(db, out)
+    return out
 
 
 def _add_rating_signals(
@@ -616,7 +684,7 @@ def _project_semantic_neighbors(
 
     def unit_vectors(rows: list[Any], keep: Any) -> tuple[list[str], Any]:
         ids: list[str] = []
-        vectors: list[Any] = []
+        matrix = None
         for row in rows:
             paper_id = str(row["paper_id"] or "")
             if not keep(paper_id):
@@ -624,21 +692,27 @@ def _project_semantic_neighbors(
             vec = decode_vector(row["embedding"])
             norm = float(np.linalg.norm(vec))
             if norm > 0.0:
+                if matrix is None:
+                    matrix = np.empty((len(rows), vec.size), dtype=vec.dtype)
+                if vec.size != matrix.shape[1]:
+                    raise ValueError("Semantic projection embeddings have mixed dimensions")
+                np.divide(vec, norm, out=matrix[len(ids)])
                 ids.append(paper_id)
-                vectors.append(vec / norm)
-        return ids, np.vstack(vectors) if vectors else None
+        return ids, matrix[:len(ids)] if matrix is not None else None
 
     seed_ids, seed_matrix = unit_vectors(seed_rows, lambda pid: paper_strength.get(pid, 0.0) != 0.0)
     candidate_ids, candidate_matrix = unit_vectors(
         all_rows, lambda pid: bool(pid) and pid not in paper_strength
     )
+    del seed_rows, all_rows
     if seed_matrix is None or candidate_matrix is None:
         return
 
-    # A matrix product per block, so a large Library is not a Python loop over
-    # seeds × corpus.
-    for start in range(0, len(seed_ids), _NEIGHBOR_SEED_BLOCK):
-        block = seed_matrix[start : start + _NEIGHBOR_SEED_BLOCK]
+    # Every eligible candidate is still scored for each seed. Size the block
+    # to avoid allocating a large temporary score matrix on the Pi.
+    block_size = max(1, min(_NEIGHBOR_SEED_BLOCK, _NEIGHBOR_SCORE_BLOCK_SIZE // len(candidate_ids)))
+    for start in range(0, len(seed_ids), block_size):
+        block = seed_matrix[start : start + block_size]
         for offset, row_sims in enumerate(block @ candidate_matrix.T):
             signal = paper_strength[seed_ids[start + offset]]
             close = np.flatnonzero(row_sims >= min_similarity)
