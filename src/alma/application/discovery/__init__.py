@@ -674,12 +674,20 @@ def _refresh_lens_recommendations(
             lane_computed[name].wait(timeout=max(0.0, deadline - perf_counter()))
         for name, _label, _fn in lane_specs:
             empty_result = ([], {}) if name in ("lexical", "graph", "external") else []
-            if name in lane_errors:
-                exc = lane_errors[name]
-                _fail_lane_subtask(name, f"{type(exc).__name__}: {exc}")
-                lane_results[name] = empty_result
-            elif lane_computed[name].is_set():
-                lane_results[name] = lane_outcomes[name]
+            # Read the event FIRST: the worker writes lane_errors or
+            # lane_outcomes before it sets the event, so once it is set the
+            # answer is in one of them. Checking lane_errors first raced with a
+            # lane failing right at the deadline (KeyError on lane_outcomes).
+            if lane_computed[name].is_set():
+                if name in lane_errors:
+                    exc = lane_errors[name]
+                    _fail_lane_subtask(name, f"{type(exc).__name__}: {exc}")
+                    lane_results[name] = empty_result
+                elif name in lane_outcomes:
+                    lane_results[name] = lane_outcomes[name]
+                else:
+                    _fail_lane_subtask(name, "finished without a result or an error")
+                    lane_results[name] = empty_result
             else:
                 # A lane that misses the deadline costs the deck an entire
                 # retrieval family. That MUST be visible: previously this was a
