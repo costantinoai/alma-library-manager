@@ -96,9 +96,14 @@ class PaperRecord:
     ``ids`` keeps every identifier exactly as delivered (normalised spelling
     only; a DOI version stem is a separate hypothesis, never a replacement).
     Citation counts are a provider observation with a time, not a max.
+    ``raw`` is the provider row as delivered: the writers that predate
+    ``persist`` (step 5) still read fields the record does not carry yet
+    (``OPENALEX_NOT_CARRIED_YET``) from it, so nobody fetches the paper twice.
+    It is not part of the record's equality.
     """
 
     source: str
+    raw: dict[str, Any] | None = field(default=None, repr=False, compare=False)
     ids: dict[str, str] = field(default_factory=dict)
     title: Field[str] = field(default_factory=Field)
     published: Field[PartialDate] = field(default_factory=Field)
@@ -186,7 +191,7 @@ def paper_from_openalex(
     asked = _top_level(projection)
     work_id = normalize_openalex_work_id(str(raw.get("id") or ""))
     prov = Provenance("openalex", work_id or str(raw.get("doi") or ""), observed_at)
-    rec = PaperRecord(source="openalex")
+    rec = PaperRecord(source="openalex", raw=raw)
     if work_id:
         rec.ids["openalex"] = work_id
     if doi := normalize_doi(raw.get("doi")):
@@ -337,7 +342,7 @@ def paper_from_s2(
     asked = _top_level(projection)
     s2_id = str(row.get("paperId") or "").strip()
     prov = Provenance("semantic_scholar", s2_id, observed_at)
-    rec = PaperRecord(source="semantic_scholar")
+    rec = PaperRecord(source="semantic_scholar", raw=row)
     if s2_id:
         rec.ids["s2"] = s2_id
     for key, namespace in _S2_ID_NAMESPACES.items():
@@ -455,6 +460,48 @@ class PaperIntent:
     year: int | None = None
 
 
+def intent_for_paper(row: Any) -> PaperIntent:
+    """The intent for a stored ``papers`` row (a ``sqlite3.Row`` or dict), keyed by its id.
+
+    The one place a stored paper becomes an intent. Ids: the row's DOI,
+    OpenAlex id and S2 ids, plus the arXiv id its DOI, URL, title or venue
+    names. A row without a DOI takes the bioRxiv DOI its text names (a real
+    DOI, of the preprint). The arXiv DOI (``10.48550/arXiv.<id>``) is NOT put
+    in ``ids["doi"]``: it is synthetic, built from the arXiv id, and asked by
+    `resolve_identities` from ``ids["arxiv"]`` itself, so nothing downstream
+    reads it as the paper's DOI. ``core.resolution`` owns both extractors.
+    """
+    from alma.core.resolution import extract_arxiv_id, extract_biorxiv_doi
+
+    pub = dict(row)
+
+    def text(name: str) -> str:
+        return str(pub.get(name) or "").strip()
+
+    ids: dict[str, str] = {}
+    for namespace, column in (
+        ("doi", "doi"),
+        ("openalex", "openalex_id"),
+        ("s2", "semantic_scholar_id"),
+        ("corpus_id", "semantic_scholar_corpus_id"),
+    ):
+        value = normalize_doi(text(column)) if namespace == "doi" else text(column)
+        if value:
+            ids[namespace] = value
+    named = " ".join(text(name) for name in ("doi", "url", "title", "journal"))
+    if arxiv_id := extract_arxiv_id(named):
+        ids["arxiv"] = arxiv_id
+    if "doi" not in ids and (biorxiv := extract_biorxiv_doi(named)):
+        ids["doi"] = biorxiv
+    year = text("year")
+    return PaperIntent(
+        key=text("id"),
+        ids=ids,
+        title=text("title"),
+        year=int(year) if year.isdigit() else None,
+    )
+
+
 @dataclass
 class Resolution:
     """Everything the bridges learned about one intent, step by step.
@@ -478,9 +525,28 @@ class Resolution:
         """
         if self.records:
             return "found"
+        return self._unsettled()
+
+    def _unsettled(self) -> str:
+        """``retryable`` while a step failed or was not asked, else ``not_found``."""
         if any(o in ("retryable", "skipped") for _, o in self.steps):
             return "retryable"
         return "not_found"
+
+    def record(self, source: str) -> PaperRecord | None:
+        """The record ``source`` (``openalex``, ``semantic_scholar``) gave, or None."""
+        return next((r for r in self.records if r.source == source), None)
+
+    def status_for(self, source: str) -> str:
+        """What the bridges settled about ``source``: ``found``, ``retryable`` or ``not_found``.
+
+        ``found`` when ``source`` gave a record; ``retryable`` while any step
+        failed or was not asked (another source may still bridge to it);
+        ``not_found`` once every step answered.
+        """
+        if self.record(source) is not None:
+            return "found"
+        return self._unsettled()
 
 
 #: S2 lookup forms in preference order (the S2 id first when known).
@@ -512,7 +578,9 @@ def _title_candidate(
     Acceptance is the title resolvers' one rule (`_accept_match`: token Jaccard
     ≥ 0.92, |Δyear| ≤ 1). An accepted candidate whose DOI contradicts a DOI the
     intent already had is ``rejected``: the ids already looked and missed, so a
-    look-alike title with another DOI is a different paper, not a bridge.
+    look-alike title with another DOI is a different paper, not a bridge. A
+    preprint DOI never rejects (`_published_doi`): the published version of the
+    same work carries another DOI.
     """
     from alma.services.title_resolution import _accept_match
 
@@ -523,11 +591,51 @@ def _title_candidate(
     accepted, score = _accept_match(intent.title, intent.year, title or "", cand_year)
     if not accepted:
         return "not_found", score
-    known = normalize_doi(intent.ids.get("doi") or "")
+    known = _published_doi(intent.ids.get("doi"))
     offered = normalize_doi(doi or "")
     if known and offered and known.lower() != offered.lower():
         return "rejected", score
     return "found", score
+
+
+def _published_doi(doi: str | None) -> str | None:
+    """``doi`` normalised when it may contradict a title match, else None.
+
+    A preprint DOI (arXiv's ``10.48550/arXiv.*``, bioRxiv's and the other
+    servers' prefixes, `core.paper_groups.classify_preprint_source`) names one
+    version of a work whose published version has another DOI: it is a lookup
+    candidate only, never part of the contradiction set.
+    """
+    from alma.core.paper_groups import classify_preprint_source
+
+    normalized = normalize_doi(doi or "")
+    if not normalized or classify_preprint_source(normalized) is not None:
+        return None
+    return normalized
+
+
+def _title_judge(res: Resolution) -> PaperIntent | None:
+    """What the OpenAlex title step searches and judges with, or None without a title.
+
+    The caller's title and year; when the caller had no title, the S2 record's.
+    The DOI a candidate may not contradict is the caller's published DOI, else
+    the published DOI S2 revealed (OpenAlex was already asked for it and did not
+    know it); a preprint DOI on either side contradicts nothing. A copy: the
+    caller's intent stays untouched.
+    """
+    intent = res.intent
+    s2 = res.record("semantic_scholar")
+    title, year = intent.title.strip(), intent.year
+    if not title and s2 is not None and s2.title.value:
+        title = s2.title.value
+        year = s2.published.value.year if s2.published.value else None
+    if not title:
+        return None
+    ids = dict(intent.ids)
+    s2_doi = _published_doi(s2.ids.get("doi")) if s2 is not None else None
+    if s2_doi and not _published_doi(ids.get("doi")):
+        ids["doi"] = s2_doi  # the S2-revealed published DOI wins over a preprint one
+    return PaperIntent(intent.key, ids, title, year)
 
 
 def resolve_identities(
@@ -537,22 +645,44 @@ def resolve_identities(
 
     Order (fail-safe, each step's outcome recorded):
 
-    1. OpenAlex by DOI (``filter=doi:``, misses re-asked once alone for redirects);
+    1. OpenAlex by DOI (``filter=doi:``, misses re-asked once alone for
+       redirects); an intent with an arXiv id and no DOI asks for the arXiv DOI
+       (`core.resolution.arxiv_doi`, step ``openalex:arxiv_doi``) in the same
+       request, without that DOI ever becoming the intent's DOI;
     2. OpenAlex by OpenAlex id for intents step 1 did not find;
     3. Semantic Scholar ``/paper/batch`` (full projection incl. the SPECTER2
        vector), by the best known id, then by the next alternate id only for an
        explicit miss;
     4. the return edge: a DOI that S2 revealed and OpenAlex was not asked for
        goes to OpenAlex once (a visited set prevents cycles);
-    5. title, last, only for an intent with a title that the id steps left with
-       no record AND no failed step (an id lookup that failed for now is
-       retried, never replaced by a weaker title guess): S2
-       ``/paper/search/match`` (free), then, while ``title_search_budget`` lasts,
-       OpenAlex ``/works?search`` (paid). The budget is REQUIRED so no caller
-       skips OpenAlex by accident: 0 records ``openalex:title skipped`` and a
-       spent budget or a failed request records ``retryable``; either way the
-       intent stays eligible, never ``not_found`` on S2's word alone. An S2
-       title hit then takes the return edge like step 4.
+    5. title, last, never after a failed id lookup (retried, never replaced
+       by a weaker title guess):
+
+       a. S2 ``/paper/search/match`` (free) for an intent with a title that the
+          id steps left with no record; a hit takes the return edge like step 4;
+       b. OpenAlex ``/works?search`` (paid, while ``title_search_budget``
+          lasts) for every intent that still has no OpenAlex record, including
+          one S2 found without a DOI OpenAlex knows. It searches the intent's
+          title, else the S2 record's. The budget is REQUIRED so no caller
+          skips OpenAlex by accident: 0 records ``openalex:title skipped`` and
+          a spent budget or a failed request records ``retryable``; either way
+          the intent stays eligible for OpenAlex (`Resolution.status_for`),
+          never ``not_found`` on S2's word alone.
+
+    Cost per call, for ``n`` intents:
+
+    - OpenAlex ids: up to 50 ids per ``/works`` request (one or two ids, or a
+      drained credit budget, take the free singleton path), each batch miss
+      re-asked once alone; the return edges add at most one such round each.
+    - S2: one ``/paper/batch`` round per id form tried (the best id first, the
+      next form only after an explicit miss, so at most six rounds), each round
+      cut by `plan_paper_batch` to fit the response cap: the full projection
+      carries the 768-d SPECTER2 vector (about 20 kB a row), so a round of more
+      than about 400 ids is several requests. Every caller pays for the vectors,
+      Library enrichment included.
+    - S2 title match: one request per titled intent the id steps left with no
+      record, serial (S2 allows about one request a second per key).
+    - OpenAlex title search: at most ``title_search_budget`` paid requests.
     """
     from alma.discovery.semantic_scholar import FIELDS as S2_FIELDS
     from alma.discovery.semantic_scholar import (
@@ -572,10 +702,10 @@ def resolve_identities(
     asked_oa_doi: set[str] = set()  # the visited set for the return edge
 
     def has(res: Resolution, source: str) -> bool:
-        return any(r.source == source for r in res.records)
+        return res.record(source) is not None
 
-    def openalex_step(by: str, pairs: list[tuple[Resolution, str]], step: str) -> None:
-        """Ask OpenAlex once for every (intent, id) pair; intents sharing an id share the answer."""
+    def openalex_step(by: str, pairs: list[tuple[Resolution, str, str]]) -> None:
+        """Ask OpenAlex once for every (intent, id, step) triple; intents sharing an id share the answer."""
         if not pairs:
             return
 
@@ -583,12 +713,12 @@ def resolve_identities(
             return str(normalize_doi(value) or value).lower() if by == "doi" else str(value).upper()
 
         sent: dict[str, str] = {}  # normalised id -> the spelling sent
-        for _, value in pairs:
+        for _, value, _step in pairs:
             sent.setdefault(norm(value), value)
         if by == "doi":
             asked_oa_doi.update(sent)
         outcome = fetch_works_outcome(list(sent.values()), by=by, rescue_misses=True)
-        for res, value in pairs:
+        for res, value, step in pairs:
             requested = sent[norm(value)]
             res.steps.append((step, _outcome_of(requested, outcome)))
             if requested in outcome.rows_by_requested_id:
@@ -600,20 +730,27 @@ def resolve_identities(
                     )
                 )
 
-    # 1-2: OpenAlex by DOI, then by OpenAlex id for what step 1 did not find.
+    # 1-2: OpenAlex by DOI (the arXiv DOI for an arXiv id without a DOI),
+    # then by OpenAlex id for what step 1 did not find.
+    from alma.core.resolution import arxiv_doi
+
     openalex_step(
         "doi",
-        [(r, r.intent.ids["doi"]) for r in results if r.intent.ids.get("doi")],
-        "openalex:doi",
+        [
+            (r, r.intent.ids["doi"], "openalex:doi")
+            if r.intent.ids.get("doi")
+            else (r, arxiv_doi(r.intent.ids["arxiv"]), "openalex:arxiv_doi")
+            for r in results
+            if r.intent.ids.get("doi") or r.intent.ids.get("arxiv")
+        ],
     )
     openalex_step(
         "openalex_id",
         [
-            (r, r.intent.ids["openalex"])
+            (r, r.intent.ids["openalex"], "openalex:id")
             for r in results
             if r.intent.ids.get("openalex") and not has(r, "openalex")
         ],
-        "openalex:id",
     )
 
     # 3: S2, best id first; the next alternate only after an explicit miss.
@@ -664,8 +801,8 @@ def resolve_identities(
                 None,
             )
             if s2_doi and str(normalize_doi(s2_doi) or s2_doi).lower() not in asked_oa_doi:
-                edge.append((res, s2_doi))
-        openalex_step("doi", edge, "openalex:doi_from_s2")
+                edge.append((res, s2_doi, "openalex:doi_from_s2"))
+        openalex_step("doi", edge)
 
     # 4: the return edge for what the S2 id lookups found.
     return_edge(results)
@@ -673,8 +810,8 @@ def resolve_identities(
     # 5: title, last, one request per intent (no batch endpoint exists).
     from alma.core.fetch_outcome import SourceRequestError
 
+    # 5a: S2 title match (free) for what the id steps left with no record and no failed step.
     s2_match_projection = project_fields("paper.search.match").split(",")
-    budget = max(0, int(title_search_budget))
     by_title = [
         r for r in results
         if r.intent.title.strip() and not r.records
@@ -694,6 +831,21 @@ def resolve_identities(
             res.records.append(
                 paper_from_s2(row, projection=s2_match_projection, observed_at=observed_at)
             )
+    # 5b: the return edge for what the S2 title match found.
+    return_edge(by_title)
+
+    # 5c: OpenAlex title search (paid, within the budget) for every intent that
+    # still has no OpenAlex record, including one S2 found by id or by title
+    # without a DOI OpenAlex knows. Never after a failed id lookup (retried
+    # instead); a failed S2 title match is no reason to skip the other source.
+    budget = max(0, int(title_search_budget))
+    for res in results:
+        if has(res, "openalex") or any(
+            outcome == "retryable" for step, outcome in res.steps if step != "s2:title"
+        ):
+            continue
+        judge = _title_judge(res)
+        if judge is None:
             continue
         if title_search_budget <= 0:
             res.steps.append(("openalex:title", "skipped"))  # caller pays for none
@@ -703,7 +855,7 @@ def resolve_identities(
             continue
         budget -= 1
         try:
-            works = search_works_by_title(res.intent.title, per_page=5)
+            works = search_works_by_title(judge.title, per_page=5)
         except SourceRequestError as exc:
             res.steps.append(("openalex:title", "retryable"))
             if exc.rate_limited:
@@ -711,7 +863,7 @@ def resolve_identities(
             continue
         judged = [
             (*_title_candidate(
-                res.intent,
+                judge,
                 work.get("display_name"),
                 work.get("publication_year"),
                 work.get("doi"),
@@ -729,5 +881,4 @@ def resolve_identities(
             res.steps.append(("openalex:title", "rejected"))
         else:
             res.steps.append(("openalex:title", "not_found"))
-    return_edge(by_title)
     return results

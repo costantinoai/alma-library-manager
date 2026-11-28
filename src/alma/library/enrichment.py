@@ -1,7 +1,8 @@
 """Post-import enrichment pipeline.
 
-Resolves imported publications via OpenAlex (by DOI or title search),
-then populates topics, institutions, and citation counts.
+Resolves papers through THE paper route (`application/ingest.resolve_identities`:
+DOI, OpenAlex id, S2, title last), then writes the OpenAlex work's metadata,
+topics, institutions and authorships.
 """
 
 from __future__ import annotations
@@ -9,29 +10,22 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import re
 import sqlite3
 import time
 
-from alma.config import get_api_call_delay
+from alma.application.ingest import Resolution, intent_for_paper, resolve_identities
 from alma.core.author_names import first_last_name as _canonical_author_name
 from alma.core.author_names import parse_author_names as _parse_author_names
 from alma.core.db_write import write_section
 from alma.core.operations.batch_outcome import batch_outcome
 from alma.core.paper_updates import fill_only_update_paper
-from alma.core.resolution import (
-    arxiv_doi,
-    extract_arxiv_id,
-    extract_biorxiv_doi,
-    resolve_paper_openalex_work,
-)
-from alma.core.utils import normalize_doi
-from alma.core.utils import normalize_text as _normalize_text
+from alma.core.resolution import pick_same_person, same_person_name
+from alma.core.time import utcnow_iso
 from alma.openalex.client import (
     _ensure_schema,
     _normalize_openalex_author_id,
+    _normalize_work,
     backfill_missing_publication_references,
-    batch_fetch_works_by_dois,
     upsert_work_sidecars,
 )
 from alma.openalex.http import get_client
@@ -62,141 +56,91 @@ def _set_openalex_resolution_status(
     )
 
 
-def _title_variants(title: str) -> list[str]:
-    base = (title or "").strip()
-    if not base:
+#: Paid OpenAlex title searches allowed per paper in one resolve call. A paper
+#: uses one only when no id lookup found it in OpenAlex
+#: (`application/ingest.resolve_identities` step 5b).
+_TITLE_SEARCHES_PER_PAPER = 1
+
+#: Papers per `resolve_identities` call in `enrich_all_unenriched`: DOIs still
+#: go in batched requests, a failed call costs one chunk, and Activity gets one
+#: outcome line per chunk.
+_ENRICH_CHUNK = 100
+
+#: Why a paper got no OpenAlex work. ``retryable`` (``retryable: <detail>``
+#: when a whole resolve call failed): a source failed or was not asked, so the
+#: paper is asked again (status ``pending_enrichment``), never read as a miss.
+#: ``not_found``: every source answered "no".
+#: ``semantic_match_without_openalex_bridge``: S2 knows the paper, OpenAlex not.
+_RETRYABLE = "retryable"
+_S2_ONLY = "semantic_match_without_openalex_bridge"
+
+
+def _openalex_answer(resolution: Resolution) -> tuple[dict | None, str | None, str | None]:
+    """``(work, found_by, None)`` or ``(None, None, reason)`` for one resolution.
+
+    ``work`` is the OpenAlex row normalised for the writer below (it reads
+    fields the record does not carry yet); ``found_by`` is the bridge step that
+    found it (``openalex:doi``, ``openalex:id``, ``openalex:doi_from_s2``,
+    ``openalex:title``).
+    """
+    state = resolution.status_for("openalex")
+    if state == "found":
+        found_by = next(
+            step for step, outcome in resolution.steps if step.startswith("openalex:") and outcome == "found"
+        )
+        # `paper_from_openalex` always keeps the raw row.
+        return _normalize_work(resolution.record("openalex").raw or {}), found_by, None
+    if state == "retryable":
+        return None, None, _RETRYABLE
+    return None, None, _S2_ONLY if resolution.records else "not_found"
+
+
+def _resolve_works(pubs: list[dict]) -> list[tuple[dict | None, str | None, str | None]]:
+    """Resolve paper rows through THE paper route, network only, one answer per row in order.
+
+    One `resolve_identities` call for the batch: the DOIs go to OpenAlex and
+    the ids to S2 in batched requests (S2 with its full projection, SPECTER2
+    vectors included, so a request carries about 400 papers at most), titles
+    last. Its docstring states the full cost.
+    """
+    if not pubs:
         return []
-    variants = [base]
-    # Remove bracketed parts and excessive punctuation.
-    no_brackets = re.sub(r"[\(\[\{].*?[\)\]\}]", " ", base)
-    no_brackets = re.sub(r"\s+", " ", no_brackets).strip(" .,:;")
-    if no_brackets and no_brackets not in variants:
-        variants.append(no_brackets)
-    # Drop subtitle after colon or dash.
-    for sep in (":", " - ", " – ", " — "):
-        if sep in no_brackets:
-            head = no_brackets.split(sep, 1)[0].strip(" .,:;")
-            if len(head) >= 20 and head not in variants:
-                variants.append(head)
-    # Normalized plain-text variant.
-    normalized = _normalize_text(base)
-    if normalized and normalized not in variants:
-        variants.append(normalized)
-    return variants[:5]
-
-
-def _doi_variants(doi_raw: str) -> list[str]:
-    raw = (doi_raw or "").strip()
-    if not raw:
-        return []
-    out: list[str] = []
-    candidates = [
-        raw,
-        normalize_doi(raw) or "",
-        re.sub(r"^https?://(dx\.)?doi\.org/", "", raw, flags=re.IGNORECASE),
-        re.sub(r"^doi:\s*", "", raw, flags=re.IGNORECASE),
-    ]
-    seen = set()
-    for c in candidates:
-        v = (c or "").strip()
-        if not v:
-            continue
-        key = v.lower()
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(v)
-    return out
-
-
-def _preprint_hints(pub: dict) -> dict:
-    # Extraction lives in `core.resolution` — this module used to carry a
-    # byte-identical copy of both regex helpers. That duplication is exactly
-    # why the core copy could rot unnoticed: its patterns were corrupted to
-    # `\\d`/`\\s` (a literal backslash inside a raw string) and silently
-    # matched nothing, while this copy kept working. One owner now.
-    doi = (pub.get("doi") or "").strip()
-    url = (pub.get("url") or "").strip()
-    title = (pub.get("title") or "").strip()
-    journal = (pub.get("journal") or "").strip()
-    combined = " ".join([doi, url, title, journal])
-    arxiv_id = extract_arxiv_id(combined)
-    biorxiv_doi = extract_biorxiv_doi(combined)
-    looks_preprint = bool(
-        arxiv_id
-        or biorxiv_doi
-        or "arxiv" in combined.lower()
-        or "biorxiv" in combined.lower()
+    resolutions = resolve_identities(
+        [intent_for_paper(pub) for pub in pubs],
+        observed_at=utcnow_iso(),
+        title_search_budget=len(pubs) * _TITLE_SEARCHES_PER_PAPER,
     )
-    synthetic_dois: list[str] = []
-    if arxiv_id:
-        synthetic_dois.append(arxiv_doi(arxiv_id))
-    if biorxiv_doi:
-        synthetic_dois.append(biorxiv_doi)
-    return {
-        "looks_preprint": looks_preprint,
-        "arxiv_id": arxiv_id,
-        "biorxiv_doi": biorxiv_doi,
-        "synthetic_dois": synthetic_dois,
-    }
+    return [_openalex_answer(resolution) for resolution in resolutions]
 
 
-def _author_tokens(authors_raw: str) -> set[str]:
-    tokens: set[str] = set()
-    for name in _parse_author_names(authors_raw)[:8]:
-        parts = [p for p in re.split(r"\s+", name) if p]
-        if not parts:
-            continue
-        tokens.add(parts[-1].lower())
-        if len(parts) > 1:
-            tokens.add(parts[0].lower())
-    return tokens
-
-
-def _resolve_work(
-    pub: dict,
-    *,
-    _title_search_cache: dict[str, dict | None] | None = None,
-    _doi_prefetch: dict[str, dict] | None = None,
-) -> tuple[dict | None, str | None, str | None]:
-    """Resolve a publication via the shared paper-resolution layer."""
-    resolution = resolve_paper_openalex_work(
-        pub,
-        title_search_cache=_title_search_cache,
-        doi_prefetch=_doi_prefetch,
-    )
-    if resolution.work is not None:
-        return resolution.work, resolution.source, None
-    return None, None, resolution.reason or "not_found"
+def _resolve_work(pub: dict) -> tuple[dict | None, str | None, str | None]:
+    """Resolve one paper row (see `_resolve_works`)."""
+    return _resolve_works([pub])[0]
 
 
 def enrich_publication(
     paper_id: str,
     conn: sqlite3.Connection,
     *,
-    _title_search_cache: dict[str, dict | None] | None = None,
-    _doi_prefetch: dict[str, dict] | None = None,
+    resolved: tuple[dict | None, str | None, str | None] | None = None,
 ) -> dict:
     """Enrich a single publication by resolving it via OpenAlex.
 
-    Looks up the publication in the ``papers`` table by ``id``, then attempts
-    to match it in OpenAlex first by DOI, then by title.  If a match is found,
-    updates cited_by_count, year, journal, abstract, url, topics, and institutions.
+    Looks up the publication in the ``papers`` table by ``id``, resolves it
+    through THE paper route (no write transaction open), and, when OpenAlex
+    knows it, writes cited_by_count, year, journal, abstract, url, topics,
+    institutions and authorships.
 
     Args:
         paper_id: The UUID identifier for the paper row.
         conn: Active SQLite connection to the publications database.
-        _title_search_cache: Optional shared dict for deduplicating title
-            searches across publications within a single enrichment run.
-            Keys are normalized title strings; values are resolved work
-            dicts or ``None`` for known misses.
-        _doi_prefetch: Optional dict mapping normalized lowercase DOI to
-            raw OpenAlex work dict from batch pre-fetch.
+        resolved: This paper's answer from a batch `_resolve_works` call
+            (``enrich_all_unenriched``); None resolves it here.
 
     Returns:
         A summary dict, e.g.
-        ``{"enriched": True, "source": "doi", "topics_added": 3, "institutions_added": 2}``
-        or ``{"enriched": False, "reason": "not_found"}``.
+        ``{"enriched": True, "source": "openalex:doi", "topics_added": 3, ...}``
+        or ``{"enriched": False, "reason": "retryable"}``.
     """
     row = conn.execute(
         "SELECT * FROM papers WHERE id = ?",
@@ -208,25 +152,23 @@ def enrich_publication(
     pub = dict(row)
     doi = (pub.get("doi") or "").strip()
     title = (pub.get("title") or "").strip()
-    # Robust lookup using DOI/title variants + scored candidate search.
-    work, match_source, fail_reason = _resolve_work(
-        pub, _title_search_cache=_title_search_cache,
-        _doi_prefetch=_doi_prefetch,
-    )
+    work, match_source, fail_reason = resolved if resolved is not None else _resolve_work(pub)
 
     if work is None:
-        # _resolve_work (network) already returned above — gate the short
-        # status write instead of a raw commit.
+        # The network part is done — gate the short status write instead of a
+        # raw commit. A retryable answer leaves the paper pending (asked again);
+        # only an answered "no" marks it not resolved.
+        reason = fail_reason or "not_found"
         with write_section(conn, label="enrich openalex not-resolved"):
             _set_openalex_resolution_status(
                 conn,
                 paper_id,
-                _OA_NOT_RESOLVED,
-                fail_reason or "not_found",
+                _OA_PENDING if reason.split(":", 1)[0] == _RETRYABLE else _OA_NOT_RESOLVED,
+                reason,
             )
         return {
             "enriched": False,
-            "reason": fail_reason or "not_found",
+            "reason": reason,
             "title": title,
             "doi": doi,
             "url": (pub.get("url") or "").strip(),
@@ -369,8 +311,16 @@ def enrich_all_unenriched(
     """Enrich all publications that have no topic entries yet.
 
     Queries for publications missing from ``publication_topics`` (via LEFT
-    JOIN) and enriches each one.  Uses operation-scoped caching and batch
-    DOI pre-fetch to minimize redundant API calls.
+    JOIN), then per chunk of `_ENRICH_CHUNK` papers: one `resolve_identities`
+    call (batched DOI and S2 requests, one paid title search per paper at
+    most), then the writes, which ask no provider. A chunk's provider answers
+    (raw works, S2 rows with vectors) are dropped before the next chunk.
+
+    Every chunk ends in its own outcome (``summary["chunks"]`` and one
+    Activity line each): ``enriched``, ``pending`` (a source failed or the
+    whole resolve call raised: asked again later), ``not_found``, ``failed``
+    (a write raised) and the ``error`` that stopped its resolve call, if any.
+    A failed chunk never stops the next one.
 
     Args:
         conn: Active SQLite connection to the publications database.
@@ -389,12 +339,14 @@ def enrich_all_unenriched(
 
     rows = conn.execute(
         """
-        SELECT p.id, p.title, p.doi
+        SELECT p.id, p.title, p.doi, p.openalex_id, p.semantic_scholar_id,
+               p.semantic_scholar_corpus_id, p.url, p.journal, p.year
         FROM papers p
         LEFT JOIN publication_topics pt
             ON p.id = pt.paper_id
         WHERE pt.paper_id IS NULL
             AND COALESCE(p.title, '') != ''
+            AND COALESCE(p.id, '') != ''
         """
     ).fetchall()
 
@@ -402,13 +354,14 @@ def enrich_all_unenriched(
     enriched = 0
     failed = 0
     skipped = 0
+    outcomes: dict[str, int] = {}  # found_by step or skip reason -> papers
+    chunk_outcomes: list[dict] = []  # one per chunk, in order
     graph_backfill_summary = {
         "candidates": 0,
         "fetched": 0,
         "papers_updated": 0,
         "references_inserted": 0,
     }
-    delay = get_api_call_delay()
 
     if job_id:
         _set_job_progress(job_id, status="running", processed=0, total=total)
@@ -419,171 +372,113 @@ def enrich_all_unenriched(
                 step="scan",
             )
 
-    # --- Pre-batch DOI lookups ---
-    # Collect all DOIs from unenriched rows and resolve them in bulk.
-    # Results are passed directly to _resolve_work() so DOI-matched papers
-    # skip individual API calls entirely.
-    all_dois = [
-        (dict(r).get("doi") or "").strip()
-        for r in rows
-    ]
-    all_dois = [d for d in all_dois if d]
-    doi_prefetch_count = 0
-    _doi_prefetch: dict[str, dict] = {}
-    if all_dois:
-        if add_job_log and job_id:
-            add_job_log(
-                job_id,
-                f"Pre-fetching {len(all_dois)} DOIs in batch mode",
-                step="doi_prefetch",
-            )
-        try:
-            _doi_prefetch = batch_fetch_works_by_dois(all_dois)
-            doi_prefetch_count = len(_doi_prefetch)
-            logger.info(
-                "DOI batch pre-fetch resolved %d/%d DOIs",
-                doi_prefetch_count,
-                len(all_dois),
-            )
-        except Exception as e:
-            logger.warning("DOI batch pre-fetch failed (will fall back to individual lookups): %s", e)
-
-    # --- Parallel title pre-resolution for non-DOI papers ---
-    # Papers whose DOIs were resolved in the batch skip API calls entirely.
-    # For the rest, pre-resolve titles in parallel threads to avoid serial
-    # 1-API-call-per-paper bottleneck.
-    _title_search_cache: dict[str, dict | None] = {}
-    prefetched_doi_set = set(_doi_prefetch.keys())
-    titles_to_resolve: list[tuple[str, dict]] = []  # (normalized_title, pub_dict)
-    for r in rows:
-        rd = dict(r)
-        doi = (rd.get("doi") or "").strip()
-        # Check if DOI is in prefetch
-        doi_in_prefetch = False
-        if doi and _doi_prefetch:
-            from alma.core.utils import normalize_doi as _nd
-            nd = (_nd(doi) or doi).strip().lower()
-            doi_in_prefetch = nd in prefetched_doi_set
-        if not doi_in_prefetch:
-            title = (rd.get("title") or "").strip()
-            if title:
-                tnk = _normalize_text(title)
-                if tnk and tnk not in _title_search_cache:
-                    titles_to_resolve.append((tnk, rd))
-
-    if titles_to_resolve:
-        from concurrent.futures import as_completed
-
-        from alma.core.concurrency import bounded_thread_pool
-
-        def _pre_resolve_title(item: tuple[str, dict]) -> tuple[str, dict | None, str | None, str | None]:
-            tnk, pub = item
-            try:
-                work, match_source, fail_reason = _resolve_work(pub)
-                return tnk, work, match_source, fail_reason
-            except Exception:
-                return tnk, None, None, "pre_resolve_error"
-
-        title_resolve_count = 0
-        if add_job_log and job_id:
-            add_job_log(
-                job_id,
-                f"Pre-resolving {len(titles_to_resolve)} titles in parallel",
-                step="title_prefetch",
-            )
-        # Use 3 workers to stay within OpenAlex rate limits
-        with bounded_thread_pool(3) as executor:
-            futures = {
-                executor.submit(_pre_resolve_title, item): item[0]
-                for item in titles_to_resolve
-            }
-            for future in as_completed(futures):
-                tnk, work, match_source, fail_reason = future.result()
-                if work is not None:
-                    _title_search_cache[tnk] = work
-                    title_resolve_count += 1
-                elif fail_reason not in {"source_unavailable", "pre_resolve_error"}:
-                    # Cache only a real miss. A failed lookup stays uncached so
-                    # the per-paper pass asks again instead of reading it as
-                    # "not found" (ledger 106 step 2c).
-                    _title_search_cache[tnk] = None
-        logger.info(
-            "Title parallel pre-resolve: %d/%d resolved",
-            title_resolve_count,
-            len(titles_to_resolve),
-        )
-
     client = get_client()
     enriched_paper_ids: list[str] = []
+    chunks = [rows[start : start + _ENRICH_CHUNK] for start in range(0, total, _ENRICH_CHUNK)]
+    processed = 0
     with client.operation_cache(f"enrich-all-{job_id or 'manual'}") as op_stats:
-        for idx, row in enumerate(rows):
-            r = dict(row)
-            paper_id = r["id"]
-
-            if not paper_id:
-                skipped += 1
-                continue
-
+        for number, chunk in enumerate(chunks, start=1):
+            # 1. Network: this chunk through THE paper route, no transaction open.
+            #    A call that raises (refused, broken) leaves the chunk's papers
+            #    pending with the reason, never "not found"; earlier chunks'
+            #    writes stay.
+            chunk_error: Exception | None = None
             try:
-                result = enrich_publication(
-                    paper_id,
-                    conn,
-                    _title_search_cache=_title_search_cache,
-                    _doi_prefetch=_doi_prefetch,
-                )
-                used_prefetch = result.get("source") in ("doi_prefetch", "title_cached")
-                if result.get("enriched"):
-                    enriched += 1
-                    enriched_paper_ids.append(paper_id)
-                    if add_job_log and ((idx + 1) <= 5 or (idx + 1) % 25 == 0):
-                        add_job_log(
-                            job_id,
-                            f"Enriched publication {idx + 1}/{total}: {paper_id}",
-                            step="item_done",
-                            data=result,
-                        )
-                else:
-                    skipped += 1
-                    used_prefetch = result.get("reason") in ("not_found_cached",)
-                    if add_job_log and ((idx + 1) <= 5 or (idx + 1) % 25 == 0):
-                        add_job_log(
-                            job_id,
-                            f"Skipped publication {idx + 1}/{total}: {paper_id} ({result.get('reason', 'unknown')})",
-                            step="item_skip",
-                            data=result,
-                        )
-            except Exception as e:
-                used_prefetch = False
-                logger.warning(
-                    "Failed to enrich publication %s: %s", paper_id, e
-                )
-                failed += 1
+                answers = _resolve_works([dict(row) for row in chunk])
+            except Exception as exc:
+                chunk_error = exc
+                logger.warning("Enrichment chunk %d/%d failed to resolve: %s", number, len(chunks), exc)
+                reason = f"{_RETRYABLE}: resolve failed ({type(exc).__name__}: {str(exc)[:200]})"
+                answers = [(None, None, reason)] * len(chunk)
                 if add_job_log:
                     add_job_log(
                         job_id,
-                        f"Failed enrichment for {paper_id}: {e}",
+                        f"Chunk {number}/{len(chunks)}: resolving failed, {len(chunk)} papers stay pending: {exc}",
                         level="ERROR",
-                        step="item_error",
+                        step="resolve_error",
                     )
 
-            if job_id and (idx + 1) % 5 == 0:
+            # 2. DB: write each paper's answer.
+            this_chunk = {
+                "chunk": number,
+                "papers": len(chunk),
+                "enriched": 0,
+                "pending": 0,
+                "not_found": 0,
+                "failed": 0,
+                "error": f"{type(chunk_error).__name__}: {str(chunk_error)[:200]}" if chunk_error else None,
+            }
+            for offset, (row, answer) in enumerate(zip(chunk, answers, strict=True)):
+                idx = processed + offset
+                paper_id = row["id"]
+                try:
+                    result = enrich_publication(paper_id, conn, resolved=answer)
+                    outcome = result.get("source") or str(result.get("reason") or "unknown").split(":", 1)[0]
+                    outcomes[outcome] = outcomes.get(outcome, 0) + 1
+                    if result.get("enriched"):
+                        this_chunk["enriched"] += 1
+                    elif outcome == _RETRYABLE:
+                        this_chunk["pending"] += 1
+                    else:
+                        this_chunk["not_found"] += 1
+                    if result.get("enriched"):
+                        enriched += 1
+                        enriched_paper_ids.append(paper_id)
+                        if add_job_log and ((idx + 1) <= 5 or (idx + 1) % 25 == 0):
+                            add_job_log(
+                                job_id,
+                                f"Enriched publication {idx + 1}/{total}: {paper_id}",
+                                step="item_done",
+                                data=result,
+                            )
+                    else:
+                        if chunk_error is not None:
+                            failed += 1
+                        else:
+                            skipped += 1
+                        if add_job_log and ((idx + 1) <= 5 or (idx + 1) % 25 == 0):
+                            add_job_log(
+                                job_id,
+                                f"Skipped publication {idx + 1}/{total}: {paper_id} ({result.get('reason', 'unknown')})",
+                                step="item_skip",
+                                data=result,
+                            )
+                except Exception as e:
+                    logger.warning(
+                        "Failed to enrich publication %s: %s", paper_id, e
+                    )
+                    failed += 1
+                    this_chunk["failed"] += 1
+                    if add_job_log:
+                        add_job_log(
+                            job_id,
+                            f"Failed enrichment for {paper_id}: {e}",
+                            level="ERROR",
+                            step="item_error",
+                        )
+            processed += len(chunk)
+            chunk_outcomes.append(this_chunk)
+
+            if job_id:
                 _set_job_progress(
                     job_id,
                     status="running",
-                    processed=idx + 1,
+                    processed=processed,
                     total=total,
-                    message=f"Enriched {enriched}/{idx + 1} so far",
+                    message=f"Enriched {enriched}/{processed} so far",
                 )
                 if add_job_log:
                     add_job_log(
                         job_id,
-                        f"Progress {idx + 1}/{total}: enriched={enriched}, failed={failed}, skipped={skipped}",
-                        step="progress",
+                        f"Chunk {number}/{len(chunks)} ({len(chunk)} papers): "
+                        f"enriched={this_chunk['enriched']}, pending={this_chunk['pending']}, "
+                        f"not_found={this_chunk['not_found']}, failed={this_chunk['failed']}"
+                        + (f", resolve error: {this_chunk['error']}" if this_chunk["error"] else "")
+                        + f"; {processed}/{total} done",
+                        level="WARNING" if this_chunk["error"] or this_chunk["failed"] else "INFO",
+                        step="chunk",
+                        data=this_chunk,
                     )
-
-            # Rate-limit between OpenAlex API calls (skip for cache hits)
-            if idx < total - 1 and not used_prefetch:
-                time.sleep(delay)
 
     if enriched_paper_ids:
         try:
@@ -614,8 +509,8 @@ def enrich_all_unenriched(
         "enriched": enriched,
         "failed": failed,
         "skipped": skipped,
-        "doi_prefetched": doi_prefetch_count,
-        "title_cache_entries": len(_title_search_cache),
+        "outcomes": outcomes,
+        "chunks": chunk_outcomes,
         "api_summary": op_stats.summary(),
         "graph_backfill": graph_backfill_summary,
     }
@@ -734,7 +629,7 @@ def resolve_imported_authors(
 
             disp = (arow["display_name"] or "").strip()
             for tid, tname in tracked_name_pairs:
-                if disp and tname and _names_match(disp, tname):
+                if disp and tname and same_person_name(disp, tname):
                     bump = 3.5
                     if (arow["position"] or "").strip().lower() == "first":
                         bump += 0.4
@@ -745,7 +640,7 @@ def resolve_imported_authors(
         # 2) Fallback mapping via imported authors string.
         for pub_name in pub_author_names:
             for tid, tname in tracked_name_pairs:
-                if tname and _names_match(pub_name, tname):
+                if tname and same_person_name(pub_name, tname):
                     score_by_author[tid] = score_by_author.get(tid, 0.0) + 2.0
 
         matched_author_id = None
@@ -927,6 +822,13 @@ def _rewire_publication_authorship_owner(
 
 
 def _find_author_by_name(conn: sqlite3.Connection, name: str) -> sqlite3.Row | None:
+    """An existing author row for an imported name, or None (the import gets its own row).
+
+    The exact name (case-insensitive) first. Otherwise the authors sharing the
+    last name token, judged by THE person-name rule (`pick_same_person`): one
+    clear same-person match, never a tie, never two first names that only
+    share an initial ("John Doe" is not "Jane Doe").
+    """
     clean = _canonical_author_name(name)
     if not clean:
         return None
@@ -945,97 +847,12 @@ def _find_author_by_name(conn: sqlite3.Connection, name: str) -> sqlite3.Row | N
         "SELECT id, name FROM authors WHERE lower(name) LIKE ? LIMIT 200",
         (f"%{last}%",),
     ).fetchall()
-    if not candidates:
-        return None
-
-    clean_tokens = [tok.strip(".").lower() for tok in clean.replace(",", " ").split() if tok.strip(".")]
-    if not clean_tokens:
-        return None
-    clean_first = clean_tokens[0]
-    clean_last = clean_tokens[-1]
-
-    scored: list[tuple[int, sqlite3.Row]] = []
-    for row in candidates:
-        cand_name = (row["name"] or "").strip()
-        cand_tokens = [tok.strip(".").lower() for tok in cand_name.replace(",", " ").split() if tok.strip(".")]
-        if not cand_tokens:
-            continue
-        cand_first = cand_tokens[0]
-        cand_last = cand_tokens[-1]
-        if cand_last != clean_last:
-            continue
-
-        score = 0
-        if cand_name.lower() == clean.lower():
-            score = 100
-        elif cand_first == clean_first:
-            score = 90
-        elif cand_first[:1] and clean_first[:1] and cand_first[:1] == clean_first[:1]:
-            score = 60
-        elif _names_match(clean, cand_name):
-            score = 40
-        if score > 0:
-            scored.append((score, row))
-
-    if not scored:
-        return None
-
-    scored.sort(key=lambda item: item[0], reverse=True)
-    top_score = scored[0][0]
-    near_top = [row for score, row in scored if score == top_score]
-    if len(near_top) > 1 and top_score < 90:
-        return None
-    if len(scored) > 1 and top_score < 90 and (top_score - scored[1][0]) < 20:
-        return None
-    if top_score < 60:
-        return None
-    return scored[0][1]
+    return pick_same_person(clean, [(str(row["name"] or ""), row) for row in candidates])
 
 
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
-
-
-def _names_match(pub_name: str, tracked_name: str) -> bool:
-    """Check whether a publication author name matches a tracked author.
-
-    Performs case-insensitive comparison.  Handles both "Last, First" and
-    "First Last" orderings by checking if the tracked name's last-name
-    token appears anywhere in the publication author string.
-    """
-    p = _canonical_author_name(pub_name).strip().lower()
-    t = _canonical_author_name(tracked_name).strip().lower()
-    if not p or not t:
-        return False
-
-    # Exact match
-    if p == t:
-        return True
-
-    pub_tokens = [tok.strip(".") for tok in p.replace(",", " ").split() if tok.strip(".")]
-    tracked_tokens = [tok.strip(".") for tok in t.replace(",", " ").split() if tok.strip(".")]
-    if not pub_tokens or not tracked_tokens:
-        return False
-
-    # Last-name anchored checks (handles middle initials and token order noise).
-    pub_last = pub_tokens[-1]
-    tracked_last = tracked_tokens[-1]
-    if pub_last == tracked_last:
-        pub_first = pub_tokens[0]
-        tracked_first = tracked_tokens[0]
-        if pub_first == tracked_first:
-            return True
-        if pub_first[:1] and tracked_first[:1] and pub_first[:1] == tracked_first[:1]:
-            return True
-
-    # Token-subset fallback for compact aliases.
-    if len(tracked_tokens) >= 2 and all(token in pub_tokens for token in tracked_tokens):
-        return True
-    if len(pub_tokens) >= 2 and all(token in tracked_tokens for token in pub_tokens):
-        return True
-
-    return False
 
 
 def _set_job_progress(job_id: str, **kwargs) -> None:
