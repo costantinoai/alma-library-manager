@@ -505,12 +505,12 @@ def _fetch_missing_s2_vectors_for_author(
     model = semantic_scholar.S2_SPECTER2_MODEL
     from alma.services.s2_vectors import (
         TERMINAL_FETCH_STATUSES,
-        _clear_fetch_status,
         _doi_from_s2,
         _ensure_fetch_status_table,
         _lookup_ids_for_row,
         _lookup_key_for_row,
         _upsert_fetch_status,
+        store_s2_vector_answer,
     )
 
     _ensure_fetch_status_table(conn)
@@ -687,31 +687,12 @@ def _fetch_missing_s2_vectors_for_author(
                         lookup_key=_lookup_key_for_row(local_row),
                     )
                     continue
-                vec = semantic_scholar.extract_specter2_vector(paper)
-                if not vec:
-                    summary["vectors_missing"] += 1
-                    _upsert_fetch_status(
-                        conn,
-                        row=local_row,
-                        model=model,
-                        status="missing_vector",
-                        reason=(
-                            "Semantic Scholar returned the paper without "
-                            "embedding.specter_v2"
-                        ),
-                        lookup_ids=[lookup_id],
-                        lookup_key=_lookup_key_for_row(local_row),
-                    )
-                    continue
-                if semantic_scholar.upsert_specter2_vector(
-                    conn,
-                    paper_id,
-                    vec,
-                    source=EMBEDDING_SOURCE_SEMANTIC_SCHOLAR,
-                    created_at=datetime.now(timezone.utc).isoformat(),
-                ):
+                # The vector, or S2's "no vector", through the vector owner.
+                outcome = store_s2_vector_answer(conn, row=local_row, paper=paper, lookup_ids=[lookup_id])
+                if outcome == "stored":
                     vectors_found += 1
-                _clear_fetch_status(conn, paper_id=paper_id, model=model)
+                elif outcome == "missing_vector":
+                    summary["vectors_missing"] += 1
         if log is not None:
             log(
                 "fetch_vectors",

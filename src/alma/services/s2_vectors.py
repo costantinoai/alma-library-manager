@@ -29,7 +29,6 @@ from collections.abc import Callable
 from alma.ai.embedding_sources import EMBEDDING_SOURCE_SEMANTIC_SCHOLAR
 from alma.core.db_write import write_section
 from alma.core.paper_tiers import maintained_paper_sql
-from alma.core.paper_updates import fill_only_update_paper
 from alma.core.time import utcnow
 from alma.core.utils import (
     canonical_lookup_doi,
@@ -349,40 +348,35 @@ def store_resolved_s2_vector(conn: sqlite3.Connection, *, paper_row, resolution)
     return None
 
 
-def _apply_s2_metadata(conn: sqlite3.Connection, *, paper_id: str, row: sqlite3.Row, paper: dict) -> None:
-    """Fill local paper metadata from a successful S2 paper response."""
-    fetched_s2_id = str(paper.get("paperId") or "").strip()
-    corpus_id = str(paper.get("corpusId") or "").strip()
-    doi = _doi_from_s2(paper)
-    abstract = str(paper.get("abstract") or "").strip()
-    url = str(paper.get("url") or "").strip()
-    publication_date = str(paper.get("publicationDate") or "").strip()
-    try:
-        year = int(paper.get("year")) if paper.get("year") is not None else None
-    except (TypeError, ValueError):
-        year = None
-    try:
-        citation_count = int(paper.get("citationCount") or 0)
-    except (TypeError, ValueError):
-        citation_count = 0
+def apply_s2_answer(
+    conn: sqlite3.Connection,
+    *,
+    row: sqlite3.Row,
+    paper: dict,
+    lookup_ids: list[str],
+    path: str,
+) -> tuple[list[str], str]:
+    """Merge one S2 ``/paper/batch`` answer into its paper, then settle its vector.
 
-    source_id = doi or url or str(row["title"] or "").strip()
-    fill_only_update_paper(
-        conn,
-        paper_id,
-        fill_fields={
-            "semantic_scholar_id": fetched_s2_id,
-            "semantic_scholar_corpus_id": corpus_id,
-            "doi": doi,
-            "abstract": abstract,
-            "url": url,
-            "publication_date": publication_date,
-            "source_id": source_id,
-        },
-        fill_null_fields={"year": year},
-        max_int_fields={"cited_by_count": citation_count},
-        always_fields={"fetched_at": utcnow().isoformat()},
-    )
+    The one owner for "S2 answered for a paper we hold": the metadata (ids,
+    abstract, date, counters, TLDR, influential count, open copy) goes through
+    THE paper writer in merge mode (`application.ingest.merge_into_paper`,
+    fill-only, counters by max: S2 is not the authority for OpenAlex's columns);
+    the vector, or S2's "no vector", through :func:`store_s2_vector_answer`,
+    AFTER the metadata (a new S2 id or DOI fires the trigger that clears the
+    vector ledger row). Writes only; the caller holds the write unit.
+
+    Returns ``(fields_filled, vector_outcome)``.
+    """
+    from alma.application.ingest import merge_into_paper, s2_work
+
+    filled = [
+        str(name)
+        for name in merge_into_paper(
+            conn, str(row["id"]), s2_work(paper), path=path, source="semantic_scholar"
+        ).fields_filled
+    ]
+    return filled, store_s2_vector_answer(conn, row=row, paper=paper, lookup_ids=lookup_ids)
 
 
 def _fetch_lookup_ids_resilient(
@@ -809,33 +803,11 @@ def run_s2_vector_backfill(
                         continue
 
                     lookup_ids_for_paper = batch_lookup_ids_by_paper.get(paper_id, [])
-                    _apply_s2_metadata(conn, paper_id=paper_id, row=row, paper=paper)
-
-                    # T5: piggy-back the SPECTER2 backfill to populate
-                    # `papers.tldr` + `papers.influential_citation_count`
-                    # when S2 supplies them. Both are free on this batch
-                    # call (the FIELDS projection already requests them),
-                    # so we'd be wasting data by not writing them.
-                    tldr_obj = paper.get("tldr")
-                    tldr_text = ""
-                    if isinstance(tldr_obj, dict):
-                        tldr_text = (tldr_obj.get("text") or "").strip()
-                    try:
-                        influential_count = int(paper.get("influentialCitationCount") or 0)
-                    except (TypeError, ValueError):
-                        influential_count = 0
-                    if tldr_text or influential_count > 0:
-                        fill_only_update_paper(
-                            conn,
-                            paper_id,
-                            fill_fields={"tldr": tldr_text} if tldr_text else None,
-                            max_int_fields={"influential_citation_count": influential_count}
-                            if influential_count > 0
-                            else None,
-                        )
-
-                    outcome = store_s2_vector_answer(
-                        conn, row=row, paper=paper, lookup_ids=lookup_ids_for_paper
+                    # Metadata (TLDR and influential count included: the
+                    # projection already carries them) through THE paper
+                    # writer, then the vector through its owner.
+                    _filled, outcome = apply_s2_answer(
+                        conn, row=row, paper=paper, lookup_ids=lookup_ids_for_paper, path="s2_vectors"
                     )
                     if outcome == "missing_vector":
                         missing += 1

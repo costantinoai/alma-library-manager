@@ -1006,6 +1006,23 @@ def s2_payload(rec: PaperRecord) -> dict[str, Any]:
     }
 
 
+def s2_work(row: Mapping[str, Any], *, projection: str | None = None) -> dict[str, Any]:
+    """A raw S2 paper row (``/paper/batch``, ``/paper/search/match``) in the persist vocabulary.
+
+    The one reader for callers that hold a raw S2 answer and merge it into a
+    paper they own (the vector job, the hydration sweep's S2 phase). The
+    ``projection`` is the ``fields`` string asked (default: the full
+    `discovery.semantic_scholar.FIELDS`).
+    """
+    from alma.core.time import utcnow_iso
+    from alma.discovery.semantic_scholar import FIELDS as S2_FIELDS
+
+    record = paper_from_s2(
+        dict(row), projection=(projection or S2_FIELDS).split(","), observed_at=utcnow_iso()
+    )
+    return s2_payload(record)
+
+
 @dataclass
 class PersistResult:
     """What :func:`persist` did with one item.
@@ -1129,6 +1146,10 @@ def _column_values(work: Mapping[str, Any]) -> dict[str, Any]:
         "institutions_count": _int_of(work.get("institutions_distinct_count")),
         "countries_count": _int_of(work.get("countries_distinct_count")),
         "is_retracted": work.get("is_retracted") if isinstance(work.get("is_retracted"), bool) else None,
+        # A merge-mode caller that classified the row itself (Crossref's
+        # supplement relation); persist's insert branch classifies on its own.
+        "component_type": _text_of(work.get("component_type")) or None,
+        "parent_paper_id": _text_of(work.get("parent_paper_id")) or None,
     }
     oa = work.get("open_access")
     if isinstance(oa, dict) and "is_oa" in oa:

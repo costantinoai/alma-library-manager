@@ -18,7 +18,6 @@ from typing import Any
 
 from alma.application.ingest import merge_into_paper, write_count
 from alma.core.db_write import write_section
-from alma.core.fetch_outcome import SourceRequestError
 from alma.core.fetch_pipeline import FetchError, run_fetch_write_pipeline
 from alma.core.paper_field_state import authorships_due_sql, defer_due_authorships
 from alma.core.paper_groups import is_standalone_paper
@@ -40,13 +39,11 @@ from alma.openalex.client import (
     _normalize_work,
     complete_capped_authorships,
     normalize_openalex_work_id,
-    search_works_by_title,
 )
 from alma.openalex.http import get_client
 from alma.services.retry_policy import (
     TRANSIENT_RETRY_AFTER,
     UNCHANGED_RECHECK_AFTER,
-    source_error_retry,
 )
 
 logger = logging.getLogger(__name__)
@@ -2424,13 +2421,10 @@ def run_corpus_metadata_rehydration(
 # Per-paper hydration with cross-source fallback
 # ---------------------------------------------------------------------------
 #
-# `hydrate_paper_metadata` is the canonical entry point for filling missing
-# bibliographic fields on ONE local paper. It fans out OpenAlex → Semantic
-# Scholar → Crossref by DOI, fill-only on every step, and stops once
-# `abstract` is non-empty (the field local SPECTER2 actually requires).
-# Used by the rehydration bulk runner AND by the canonical paper-insert
-# sites so newly-added papers get hydrated without waiting for a manual
-# corpus-maintenance click.
+# The apply halves of the sweep's phases: each takes an answer the phase
+# already fetched and merges it through THE paper writer (merge mode). The
+# per-paper `hydrate_paper_metadata` fan-out that also used them had no caller
+# and is gone; every paper is hydrated by the batched sweep.
 
 _HYDRATE_FIELDS = (
     "id",
@@ -2472,64 +2466,17 @@ def _apply_s2_paper(
     row: sqlite3.Row,
     paper: dict,
 ) -> list[str]:
-    """Fill-only paper UPDATE from a Semantic Scholar paper response.
+    """Merge a Semantic Scholar paper answer into ``paper_id`` and settle its vector.
 
-    Wraps `services/s2_vectors._apply_s2_metadata` (which fills the
-    canonical bibliographic fields) and ALSO persists `tldr` and
-    `influential_citation_count` plus the free SPECTER2 vector from the
-    same response — those are S2-only signals that the user asked us to
-    capture everywhere we can ("enrich all possible").
+    Through the S2 answer owner (`s2_vectors.apply_s2_answer`: THE paper
+    writer in merge mode, then the vector owner), the same route the vector
+    job takes, so the two cannot drift. Returns the filled fields, plus
+    ``specter2_vector`` when a vector was stored.
     """
-    from alma.services.s2_vectors import (
-        _apply_s2_metadata as _s2_apply,
-    )
-    from alma.services.s2_vectors import store_s2_vector_answer
+    from alma.services.s2_vectors import apply_s2_answer
 
-    before = _read_hydration_row(conn, paper_id)
-    _s2_apply(conn, paper_id=paper_id, row=row, paper=paper)
-    # tldr + influential_citation_count: S2 returns these in the same
-    # batch projection so writing them is free. Mirrors
-    # `s2_vectors.run_s2_vector_backfill` lines 507-519.
-    tldr_obj = paper.get("tldr") if isinstance(paper, dict) else None
-    tldr_text = ""
-    if isinstance(tldr_obj, dict):
-        tldr_text = str(tldr_obj.get("text") or "").strip()
-    try:
-        influential_count = int(paper.get("influentialCitationCount") or 0)
-    except (TypeError, ValueError):
-        influential_count = 0
-    if tldr_text or influential_count > 0:
-        from alma.core.paper_updates import fill_only_update_paper
-
-        fill_only_update_paper(
-            conn,
-            paper_id,
-            fill_fields={"tldr": tldr_text},
-            max_int_fields={"influential_citation_count": influential_count},
-        )
-    # The vector, or S2's "no vector", through the vector owner, AFTER the
-    # metadata write above: a new S2 id or DOI fires the trigger that clears
-    # the paper's vector ledger row (ledger 106 step 3b).
-    vector_stored = store_s2_vector_answer(conn, row=row, paper=paper, lookup_ids=[]) == "stored"
-    after = _read_hydration_row(conn, paper_id)
-    if before is None or after is None:
-        return []
-    filled: list[str] = []
-    for field in (
-        "abstract",
-        "url",
-        "doi",
-        "publication_date",
-        "year",
-        "semantic_scholar_id",
-        "semantic_scholar_corpus_id",
-        "cited_by_count",
-        "influential_citation_count",
-        "tldr",
-    ):
-        if str(before[field] or "") != str(after[field] or ""):
-            filled.append(field)
-    if vector_stored:
+    filled, vector = apply_s2_answer(conn, row=row, paper=paper, lookup_ids=[], path="rehydrate_s2")
+    if vector == "stored":
         filled.append("specter2_vector")
     return filled
 
@@ -2537,32 +2484,24 @@ def _apply_s2_paper(
 def _apply_crossref_candidate(
     conn: sqlite3.Connection, *, paper_id: str, candidate: dict
 ) -> list[str]:
-    """Fill-only paper UPDATE from a Crossref candidate dict."""
+    """Merge a Crossref candidate into ``paper_id`` through THE paper writer (merge mode).
+
+    Crossref is not an authority: text and ids fill blanks, the year and the
+    component link are set while NULL, the citation count by max
+    (`application.ingest.merge_into_paper`).
+    """
+    from alma.application.ingest import merge_into_paper
     from alma.core.components import resolve_component
     from alma.core.paper_groups import record_paper_relations
-    from alma.core.paper_updates import fill_only_update_paper
     from alma.core.utils import normalize_doi
 
-    abstract = str(candidate.get("abstract") or "").strip()
-    journal = str(candidate.get("journal") or "").strip()
-    publication_date = str(candidate.get("publication_date") or "").strip()
-    url = str(candidate.get("url") or "").strip()
     doi = normalize_doi(str(candidate.get("doi") or "")) or ""
-    try:
-        year = int(candidate.get("year")) if candidate.get("year") is not None else None
-    except (TypeError, ValueError):
-        year = None
-    try:
-        cited_by_count = int(candidate.get("cited_by_count") or 0)
-    except (TypeError, ValueError):
-        cited_by_count = 0
 
     # Phase-2 component linkage: a Crossref `is-supplement-to` relation can name
     # this work's parent paper. When that parent is already in the corpus, mark
     # + link the component so it leaves the Feed and shows under its parent.
-    # component_type is fill-only (won't override a dataset typed at ingest);
-    # parent_paper_id is fill-null (set-once link). No relation → both None,
-    # skipped by fill_only_update_paper.
+    # Both are set only while NULL (a dataset typed at ingest keeps its type; a
+    # parent link is set once). No relation: both None, nothing written.
     component_type: str | None = None
     parent_paper_id: str | None = None
     relation_parent_doi = str(candidate.get("parent_doi") or "").strip() or None
@@ -2577,20 +2516,21 @@ def _apply_crossref_candidate(
         if parent_paper_id == paper_id:  # never self-link
             parent_paper_id = None
 
-    filled = fill_only_update_paper(
-        conn,
-        paper_id,
-        fill_fields={
-            "abstract": abstract,
-            "journal": journal,
-            "publication_date": publication_date,
-            "url": url,
-            "doi": doi,
-            "component_type": component_type,
-        },
-        fill_null_fields={"year": year, "parent_paper_id": parent_paper_id},
-        max_int_fields={"cited_by_count": cited_by_count},
-    )
+    work = {
+        "abstract": candidate.get("abstract"),
+        "journal": candidate.get("journal"),
+        "publication_date": candidate.get("publication_date"),
+        "year": candidate.get("year"),
+        "url": candidate.get("url"),
+        "doi": doi,
+        "cited_by_count": candidate.get("cited_by_count"),
+        "component_type": component_type,
+        "parent_paper_id": parent_paper_id,
+    }
+    filled = [
+        str(name)
+        for name in merge_into_paper(conn, paper_id, work, path="rehydrate_crossref", source="crossref").fields_filled
+    ]
     record_paper_relations(conn, paper_id, candidate.get("same_work_dois"), source="crossref")
     # Settle the group like every other writer that touches these two columns.
     # Without this, a row Crossref newly classified as a component kept its
@@ -2667,434 +2607,6 @@ def write_ledger(
             now.isoformat(), next_retry_at, now.isoformat(),
         ),
     )
-
-
-def _has_any_identifier(row: sqlite3.Row) -> bool:
-    """True iff the paper carries any identifier the source helpers can use."""
-    return bool(
-        str(row["openalex_id"] or "").strip()
-        or str(row["doi"] or "").strip()
-        or str(row["semantic_scholar_id"] or "").strip()
-    )
-
-
-def _resolve_identifiers_via_title(
-    conn: sqlite3.Connection, paper_id: str, row: sqlite3.Row
-) -> tuple[str, list[str]]:
-    """Phase 0 of `hydrate_paper_metadata`: acquire an identifier when
-    a title-only paper has none.
-
-    Calls **OpenAlex** `/works?search=...` first because:
-
-    - OpenAlex's polite pool (mailto-tagged, configured) gives us
-      ~10 RPS with consistent latency and a 100 K/day soft cap per
-      user — orders of magnitude more headroom than S2.
-    - Semantic Scholar's `/paper/search` is throttled to 1 RPS even
-      with an API key and shares an anonymous pool of 5 000 req /
-      5 min. Hitting it first burns a budget we want to spend on the
-      title-search rescue inside the vector backfill.
-
-    Falls back to S2 only when OpenAlex returned nothing acceptable.
-    The S2 search response carries `embedding.specter_v2` when present,
-    but that vector is also recoverable via the resolved DOI / s2_id
-    on the next vector-backfill pass — so calling S2 here isn't on
-    the critical path.
-
-    Accepts the top result iff title token Jaccard >= 0.92 AND
-    |year_delta| <= 1 — same threshold as the title-search rescue
-    inside `run_s2_vector_backfill` so a paper has one match contract
-    end-to-end.
-
-    On accept, fill-only writes any of `semantic_scholar_id` / `doi` /
-    `openalex_id` the candidate offers; the existing OpenAlex / S2 /
-    Crossref helpers downstream then run with the resolved id and pull
-    full metadata. Records the outcome under `TITLE_RESOLUTION_SOURCE`
-    so reruns skip resolved or terminal-no-match papers.
-
-    Returns ``("skipped" | "enriched" | "unchanged" | "terminal_no_match" | "retryable_error", filled)``.
-    """
-    if _has_any_identifier(row):
-        return ("skipped", [])
-    title = str(row["title"] or "").strip()
-    if not title:
-        return ("skipped", [])
-
-    from alma.core.utils import normalize_title_key as _norm_title_key
-
-    # Skip if a recent terminal_no_match already exhausted this title.
-    # The `unchanged` TTL applies to "we found a candidate but it gave
-    # us no new fields"; for `terminal_no_match` we leave it sticky
-    # until the title itself changes (handled below via `lookup_key`).
-    lookup_key = f"title:{_norm_title_key(title)}"
-    if not lookup_key.endswith(":") and len(lookup_key) > len("title:"):
-        existing = conn.execute(
-            """
-            SELECT status, lookup_key
-            FROM paper_enrichment_status
-            WHERE paper_id = ? AND source = ? AND purpose = ?
-            """,
-            (paper_id, TITLE_RESOLUTION_SOURCE, METADATA_PURPOSE),
-        ).fetchone()
-        if existing and str(existing["lookup_key"]) == lookup_key:
-            if str(existing["status"]) in TERMINAL_STATUSES:
-                return (str(existing["status"]), [])
-
-    try:
-        local_year = int(row["year"]) if row["year"] is not None else None
-    except (TypeError, ValueError):
-        local_year = None
-
-    from alma.services.title_resolution import (
-        TITLE_RESOLUTION_MAX_RESULTS,
-        TITLE_RESOLUTION_QUERY_MAX_CHARS,
-        _accept_match,
-    )
-
-    query_text = title[:TITLE_RESOLUTION_QUERY_MAX_CHARS]
-
-    def _accepts(cand_title: str, cand_year: int | None) -> tuple[bool, float]:
-        # Thin closure over the canonical helper so the per-paper
-        # local_title / local_year don't have to be threaded through
-        # every call site below.
-        return _accept_match(title, local_year, cand_title or "", cand_year)
-
-    fields_filled: list[str] = []
-    matched_via: str | None = None
-
-    # 1) OpenAlex first. Polite pool (mailto-tagged, see
-    #    `core.http_sources._POLICIES["openalex"]`) gives the largest
-    #    rate budget and the most consistent latency, and OpenAlex
-    #    indexes a much larger long tail than S2 for non-STEM venues.
-    # A failed request is kept (never read as "no candidates"): it makes the
-    # outcome retryable below instead of a sticky terminal_no_match.
-    source_error: SourceRequestError | None = None
-    try:
-        oa_candidates = search_works_by_title(
-            query_text, per_page=TITLE_RESOLUTION_MAX_RESULTS
-        )
-    except SourceRequestError as exc:
-        logger.info("title-resolution: OpenAlex search failed for %s: %s", paper_id, exc)
-        source_error = exc
-        oa_candidates = []
-
-    best_oa = None
-    best_oa_score = 0.0
-    for cand in oa_candidates:
-        cand_title = str(cand.get("display_name") or "").strip()
-        try:
-            cand_year = (
-                int(cand.get("publication_year"))
-                if cand.get("publication_year") is not None
-                else None
-            )
-        except (TypeError, ValueError):
-            cand_year = None
-        accept, score = _accepts(cand_title, cand_year)
-        if accept and score > best_oa_score:
-            best_oa = cand
-            best_oa_score = score
-
-    if best_oa is not None:
-        # Reuse the standalone sweep's OpenAlex-match writer: fill id+doi AND
-        # merge the FULL metadata the search already returned (B1 — so Phase 1
-        # does NOT re-fetch the same work), stamping the OpenAlex enrichment
-        # ledger `enriched`. One shared apply helper across both title resolvers
-        # (DRY — tasks/11 B1/B5).
-        from alma.services.title_resolution import _apply_openalex_title_match
-
-        # OpenAlex search (network) is done — gate the fill+merge. In this
-        # branch S2 is then skipped (the row now has an identifier), so no
-        # network follows this write.
-        with write_section(conn, label="title-resolution oa fill"):
-            oa_fields, merged_into = _apply_openalex_title_match(conn, paper_id, best_oa)
-        if merged_into is not None:
-            # Same-openalex_id duplicate: _apply_openalex_title_match soft-merged
-            # THIS row into its keeper (D3 — canonical_paper_id stamp, no hard
-            # delete) so Feed / Discovery collapse to one card. Sticky terminal
-            # keeps the now-hidden loser out of the candidate pool.
-            with write_section(conn, label="title-resolution ledger"):
-                write_ledger(
-                    conn,
-                    paper_id=paper_id,
-                    source=TITLE_RESOLUTION_SOURCE,
-                    lookup_key=lookup_key,
-                    status="terminal_no_match",
-                    reason=f"duplicate_merged:{merged_into}",
-                    fields_filled=oa_fields,
-                    fields_key="title_resolution_v1",
-                )
-            return ("terminal_no_match", oa_fields)
-        for field in oa_fields:
-            if field not in fields_filled:
-                fields_filled.append(field)
-        matched_via = f"oa_search:{best_oa_score:.2f}"
-
-    # 2) Semantic Scholar — fallback only when OpenAlex didn't resolve.
-    #    Skipping when OpenAlex already handed us identifiers saves a
-    #    1-RPS budget call we'd rather spend on the title-search rescue
-    #    inside the vector backfill (which has no OpenAlex equivalent).
-    if not _has_any_identifier(
-        conn.execute(
-            "SELECT openalex_id, doi, semantic_scholar_id FROM papers WHERE id = ?",
-            (paper_id,),
-        ).fetchone()
-    ):
-        try:
-            from alma.discovery import semantic_scholar
-
-            # Purpose-built closest-title endpoint rather than relevance search:
-            # one row instead of N, and it still carries `abstract` + the
-            # SPECTER2 vector. Acceptance stays with the local Jaccard/year
-            # contract in `_accepts` — S2's `matchScore` is unbounded and not
-            # comparable across queries.
-            _s2_row = semantic_scholar.match_paper_by_title(query_text)
-            s2_candidates = (
-                [c for c in (semantic_scholar.s2_to_candidate(_s2_row),) if c]
-                if _s2_row
-                else []
-            )
-        except SourceRequestError as exc:
-            logger.info("title-resolution: S2 title match failed for %s: %s", paper_id, exc)
-            source_error = source_error or exc
-            s2_candidates = []
-
-        best_s2 = None
-        best_s2_score = 0.0
-        for cand in s2_candidates:
-            cand_title = str(cand.get("title") or "").strip()
-            try:
-                cand_year_raw = cand.get("year")
-                cand_year = (
-                    int(cand_year_raw) if cand_year_raw is not None else None
-                )
-            except (TypeError, ValueError):
-                cand_year = None
-            accept, score = _accepts(cand_title, cand_year)
-            if accept and score > best_s2_score:
-                best_s2 = cand
-                best_s2_score = score
-
-        if best_s2 is not None:
-            from alma.core.utils import canonical_lookup_doi as _canonical
-
-            new_s2_id = str(best_s2.get("semantic_scholar_id") or "").strip()
-            new_doi = _canonical(str(best_s2.get("doi") or "")) or ""
-            if new_s2_id or new_doi:
-                # S2 search (network) is done — gate the short id fill (THE
-                # writer, merge mode: fill-only).
-                with write_section(conn, label="title-resolution s2 fill"):
-                    changed = merge_into_paper(
-                        conn,
-                        paper_id,
-                        {"semantic_scholar_id": new_s2_id, "doi": new_doi},
-                        path="title_resolution",
-                        source="semantic_scholar",
-                    ).fields_filled
-                for field in changed:
-                    if field in ("semantic_scholar_id", "doi") and field not in fields_filled:
-                        fields_filled.append(field)
-                matched_via = (
-                    matched_via + "+s2_search"
-                    if matched_via
-                    else f"s2_search:{best_s2_score:.2f}"
-                )
-
-    if fields_filled:
-        status_value = "enriched"
-        reason = f"title_match:{matched_via}" if matched_via else "title_match"
-        retry: timedelta | None = None
-    elif matched_via:
-        # Found a candidate but neither side gave us a new identifier
-        # the local row didn't already have. Keep retryable so a future
-        # change in upstream coverage can fill in.
-        status_value = "unchanged"
-        reason = "title_match_no_new_ids"
-        retry = UNCHANGED_RETRY_AFTER
-    elif source_error is not None:
-        # A source never answered: retry with a clock, never terminal.
-        status_value = RETRYABLE_STATUS
-        reason, retry = source_error_retry(source_error)
-    else:
-        status_value = "terminal_no_match"
-        reason = "title_search_no_candidates_above_threshold"
-        retry = None
-    # All network done above — gate the ledger write.
-    with write_section(conn, label="title-resolution ledger"):
-        write_ledger(
-            conn,
-            paper_id=paper_id,
-            source=TITLE_RESOLUTION_SOURCE,
-            lookup_key=lookup_key,
-            status=status_value,
-            reason=reason,
-            fields_filled=fields_filled,
-            fields_key="title_resolution_v1",
-            retry_after=retry,
-        )
-    return (status_value, fields_filled)
-
-
-def _hydrate_via_openalex(conn: sqlite3.Connection, paper_id: str, row: sqlite3.Row) -> tuple[str, list[str]]:
-    """Returns `(status, fields_filled)`."""
-    work_id = _openalex_work_id(str(row["openalex_id"] or ""))
-    if not work_id:
-        return ("skipped", [])
-    lookup_key = openalex_lookup_key(work_id)
-    works_by_id, retryable, _ = _fetch_openalex_chunk([work_id])
-    key = work_id.lower()
-    if key in retryable or work_id in retryable:
-        reason = retryable.get(work_id) or retryable.get(key) or "openalex_error"
-        _upsert_enrichment_status(
-            conn, paper_id=paper_id, lookup_key=lookup_key,
-            status=RETRYABLE_STATUS, reason=reason,
-            retry_after=TRANSIENT_RETRY_AFTER,
-        )
-        return (RETRYABLE_STATUS, [])
-    raw_work = works_by_id.get(key)
-    if raw_work is None:
-        _upsert_enrichment_status(
-            conn, paper_id=paper_id, lookup_key=lookup_key,
-            status="terminal_no_match", reason="openalex_id_not_found",
-        )
-        return ("terminal_no_match", [])
-    merged = merge_into_paper(conn, paper_id, _normalize_work(raw_work), path="rehydrate")
-    fields_filled = [str(f) for f in merged.fields_filled]
-    if fields_filled:
-        status_value = "enriched"
-        reason = f"filled:{len(fields_filled)}"
-    else:
-        status_value = "unchanged"
-        reason = "no_local_improvements"
-    _upsert_enrichment_status(
-        conn, paper_id=paper_id, lookup_key=lookup_key,
-        status=status_value, reason=reason, fields_filled=fields_filled,
-        retry_after=UNCHANGED_RETRY_AFTER if status_value == "unchanged" else None,
-    )
-    return (status_value, fields_filled)
-
-
-def _hydrate_via_s2(conn: sqlite3.Connection, paper_id: str, row: sqlite3.Row) -> tuple[str, list[str]]:
-    """Try Semantic Scholar by paperId then DOI."""
-    from alma.discovery import semantic_scholar
-    from alma.services.s2_vectors import _lookup_ids_for_row, _lookup_key_for_row
-
-    lookup_ids = _lookup_ids_for_row(row)
-    lookup_key = _lookup_key_for_row(row)
-    if not lookup_ids:
-        return ("skipped", [])
-    try:
-        fetched = semantic_scholar.fetch_papers_batch(
-            lookup_ids,
-            batch_size=len(lookup_ids),
-            raise_on_error=True,
-        )
-    except semantic_scholar.SemanticScholarBatchError as exc:
-        status_code = getattr(exc, "status_code", None)
-        retryable = (
-            status_code is None
-            or status_code in {401, 403, 408, 425, 429}
-            or (status_code is not None and status_code >= 500)
-        )
-        if not retryable:
-            write_ledger(
-                conn, paper_id=paper_id, source=S2_SOURCE, lookup_key=lookup_key,
-                status="terminal_no_match", reason=str(exc), fields_filled=[],
-                fields_key="s2_paper_v1",
-            )
-            return ("terminal_no_match", [])
-        write_ledger(
-            conn, paper_id=paper_id, source=S2_SOURCE, lookup_key=lookup_key,
-            status=RETRYABLE_STATUS, reason=str(exc), fields_filled=[],
-            fields_key="s2_paper_v1", retry_after=TRANSIENT_RETRY_AFTER,
-        )
-        return (RETRYABLE_STATUS, [])
-    except Exception as exc:
-        write_ledger(
-            conn, paper_id=paper_id, source=S2_SOURCE, lookup_key=lookup_key,
-            status=RETRYABLE_STATUS, reason=str(exc), fields_filled=[],
-            fields_key="s2_paper_v1", retry_after=TRANSIENT_RETRY_AFTER,
-        )
-        return (RETRYABLE_STATUS, [])
-    paper = None
-    s2_id = str(row["semantic_scholar_id"] or "").strip()
-    doi = str(row["doi"] or "").strip()
-    for candidate in fetched.values():
-        cand_paper_id = str(candidate.get("paperId") or "").strip()
-        cand_doi = ""
-        try:
-            cand_doi = str((candidate.get("externalIds") or {}).get("DOI") or "").strip()
-        except Exception:
-            cand_doi = ""
-        if s2_id and cand_paper_id == s2_id:
-            paper = candidate
-            break
-        if doi and cand_doi.lower() == doi.lower():
-            paper = candidate
-            break
-    if paper is None:
-        write_ledger(
-            conn, paper_id=paper_id, source=S2_SOURCE, lookup_key=lookup_key,
-            status="terminal_no_match", reason="s2_no_match", fields_filled=[],
-            fields_key="s2_paper_v1",
-        )
-        return ("terminal_no_match", [])
-    fields_filled = _apply_s2_paper(conn, paper_id=paper_id, row=row, paper=paper)
-    if fields_filled:
-        status_value = "enriched"
-        reason = f"filled:{len(fields_filled)}"
-        retry = None
-    else:
-        status_value = "unchanged"
-        reason = "no_local_improvements"
-        retry = UNCHANGED_RETRY_AFTER
-    write_ledger(
-        conn, paper_id=paper_id, source=S2_SOURCE, lookup_key=lookup_key,
-        status=status_value, reason=reason, fields_filled=fields_filled,
-        fields_key="s2_paper_v1", retry_after=retry,
-    )
-    return (status_value, fields_filled)
-
-
-def _hydrate_via_crossref(conn: sqlite3.Connection, paper_id: str, row: sqlite3.Row) -> tuple[str, list[str]]:
-    """Try Crossref by DOI."""
-    from alma.core.utils import normalize_doi
-    from alma.discovery.crossref import fetch_work_by_doi
-
-    doi = normalize_doi(str(row["doi"] or "")) or ""
-    if not doi:
-        return ("skipped", [])
-    lookup_key = _crossref_lookup_key(doi)
-    try:
-        candidate = fetch_work_by_doi(doi)
-    except Exception as exc:
-        write_ledger(
-            conn, paper_id=paper_id, source=CROSSREF_SOURCE, lookup_key=lookup_key,
-            status=RETRYABLE_STATUS, reason=str(exc), fields_filled=[],
-            fields_key="crossref_v1", retry_after=TRANSIENT_RETRY_AFTER,
-        )
-        return (RETRYABLE_STATUS, [])
-    if candidate is None:
-        write_ledger(
-            conn, paper_id=paper_id, source=CROSSREF_SOURCE, lookup_key=lookup_key,
-            status="terminal_no_match", reason="crossref_doi_not_found",
-            fields_filled=[], fields_key="crossref_v1",
-        )
-        return ("terminal_no_match", [])
-    fields_filled = _apply_crossref_candidate(conn, paper_id=paper_id, candidate=candidate)
-    if fields_filled:
-        status_value = "enriched"
-        reason = f"filled:{len(fields_filled)}"
-        retry = None
-    else:
-        status_value = "unchanged"
-        reason = "no_local_improvements"
-        retry = UNCHANGED_RETRY_AFTER
-    write_ledger(
-        conn, paper_id=paper_id, source=CROSSREF_SOURCE, lookup_key=lookup_key,
-        status=status_value, reason=reason, fields_filled=fields_filled,
-        fields_key="crossref_v1", retry_after=retry,
-    )
-    return (status_value, fields_filled)
 
 
 def _abstract_recovery_lookup_key(row: sqlite3.Row) -> str:
@@ -3188,7 +2700,7 @@ def _apply_abstract_recovery(conn: sqlite3.Connection, result: dict) -> tuple[st
     path wraps one call, the bulk pipeline wraps a whole batch. NO network.
     Returns ``(status, fields_filled)``.
     """
-    from alma.core.paper_updates import fill_only_update_paper
+    from alma.application.ingest import merge_into_paper
 
     paper_id = str(result["paper_id"])
     abstract = str(result.get("abstract") or "")
@@ -3197,9 +2709,12 @@ def _apply_abstract_recovery(conn: sqlite3.Connection, result: dict) -> tuple[st
 
     fields_filled: list[str] = []
     if abstract:
-        fields_filled = fill_only_update_paper(
-            conn, paper_id, fill_fields={"abstract": abstract}
-        )
+        fields_filled = [
+            str(name)
+            for name in merge_into_paper(
+                conn, paper_id, {"abstract": abstract}, path="abstract_recovery", source="abstract_recovery"
+            ).fields_filled
+        ]
     if fields_filled:
         status_value = "enriched"
         retry: timedelta | None = None
@@ -3218,136 +2733,6 @@ def _apply_abstract_recovery(conn: sqlite3.Connection, result: dict) -> tuple[st
         retry_after=retry,
     )
     return (status_value, fields_filled)
-
-
-def _hydrate_via_abstract_recovery(
-    conn: sqlite3.Connection, paper_id: str, row: sqlite3.Row
-) -> tuple[str, list[str]]:
-    """Recover an abstract from public OA / publisher metadata (single paper).
-
-    Safe default only: fetch known landing pages, parse standard metadata
-    tags, and ask Unpaywall for OA locations when the app has a contact email.
-    Scholar, Sci-Hub, and PDF parsing remain policy / dependency decisions
-    outside this default path. Network OUTSIDE the gate, one gated write — the
-    bulk Phase-3 path reuses the same `_fetch_abstract_recovery` /
-    `_apply_abstract_recovery` halves through the fetch pipeline (DRY).
-    """
-    if _abstract_present(row):
-        return ("skipped", [])
-    result = _fetch_abstract_recovery(row)  # network OUTSIDE the gate
-    with write_section(conn, label="abstract recovery"):
-        return _apply_abstract_recovery(conn, result)
-
-
-def hydrate_paper_metadata(
-    conn: sqlite3.Connection,
-    paper_id: str,
-    *,
-    sources: tuple[str, ...] = (
-        OPENALEX_SOURCE,
-        S2_SOURCE,
-        CROSSREF_SOURCE,
-        ABSTRACT_RECOVERY_SOURCE,
-    ),
-) -> dict[str, Any]:
-    """Best-effort metadata hydration for ONE local paper.
-
-    Fans out OpenAlex (by openalex_id) → Semantic Scholar (by paperId/DOI)
-    → Crossref (by DOI), **fill-only on every step, every source runs**.
-    Each source contributes whatever fields it has that the local row
-    doesn't — abstract, journal, publication_date, citations, tldr,
-    influential_citation_count, OA flags, biblio, keywords, etc. The
-    helper does NOT short-circuit on abstract presence, because each
-    source carries data the others don't (S2 has tldr + influential
-    citation count; Crossref has the authoritative bibliographic
-    metadata for some venues; OpenAlex has the topology). Per-source
-    `paper_enrichment_status` rows let reruns skip work the ledger has
-    already covered.
-
-    Skipping by source happens only when the paper lacks the required
-    identifier for that source (no openalex_id → skip OpenAlex; no
-    DOI/s2_id → skip S2; no DOI → skip Crossref). Already-`enriched`
-    or `terminal_no_match` ledger rows from a previous run also skip
-    unless the source-specific lookup key has changed.
-    """
-    _ensure_enrichment_status_table(conn)
-    row = _read_hydration_row(conn, paper_id)
-    if row is None:
-        return {
-            "paper_id": paper_id,
-            "exists": False,
-            "sources_attempted": [],
-            "sources_filled": [],
-            "abstract_filled": False,
-        }
-
-    import time as _time
-
-    summary: dict[str, Any] = {
-        "paper_id": paper_id,
-        "exists": True,
-        "sources_attempted": [],
-        "sources_filled": [],
-        "fields_by_source": {},
-        "abstract_filled": False,
-        "abstract_already_present": _abstract_present(row),
-        # Per-source wall-clock seconds — phase 7 of
-        # `tasks/13_END_TO_END_HYDRATION_VECTOR_CHAIN.md`. Empty for any
-        # source whose helper returned `skipped` (so a downstream
-        # profiler can tell "didn't run" from "ran in 0 seconds").
-        "wall_seconds_by_source": {},
-    }
-
-    # Phase 0: identifier resolution by title. Runs before the source
-    # loop so a title-only paper acquires an openalex_id / DOI / s2_id
-    # the source helpers can then use. Cheap no-op when the row already
-    # carries any identifier.
-    t0 = _time.perf_counter()
-    pre_status, pre_filled = _resolve_identifiers_via_title(conn, paper_id, row)
-    if pre_status not in ("skipped",):
-        summary["wall_seconds_by_source"][TITLE_RESOLUTION_SOURCE] = round(
-            _time.perf_counter() - t0, 4
-        )
-        summary["sources_attempted"].append(TITLE_RESOLUTION_SOURCE)
-        if pre_filled:
-            summary["sources_filled"].append(TITLE_RESOLUTION_SOURCE)
-            summary["fields_by_source"][TITLE_RESOLUTION_SOURCE] = pre_filled
-            # Re-read the row so the downstream loop sees the freshly
-            # resolved identifiers.
-            row = _read_hydration_row(conn, paper_id) or row
-
-    for source in sources:
-        # Re-read row each iteration so a downstream source sees the
-        # fields a prior source already filled (avoids redundant writes
-        # and lets the ledger note "no_local_improvements" correctly).
-        row = _read_hydration_row(conn, paper_id) or row
-        t_src = _time.perf_counter()
-        if source == OPENALEX_SOURCE:
-            status, filled = _hydrate_via_openalex(conn, paper_id, row)
-        elif source == S2_SOURCE:
-            status, filled = _hydrate_via_s2(conn, paper_id, row)
-        elif source == CROSSREF_SOURCE:
-            status, filled = _hydrate_via_crossref(conn, paper_id, row)
-        elif source == ABSTRACT_RECOVERY_SOURCE:
-            status, filled = _hydrate_via_abstract_recovery(conn, paper_id, row)
-        else:
-            continue
-        if status == "skipped":
-            continue
-        summary["sources_attempted"].append(source)
-        summary["wall_seconds_by_source"][source] = round(
-            _time.perf_counter() - t_src, 4
-        )
-        if filled:
-            summary["sources_filled"].append(source)
-            summary["fields_by_source"][source] = filled
-
-    final_row = _read_hydration_row(conn, paper_id)
-    summary["abstract_filled"] = _abstract_present(final_row) and not summary["abstract_already_present"]
-    summary["wall_seconds_total"] = round(
-        sum(summary["wall_seconds_by_source"].values()), 4
-    )
-    return summary
 
 
 def schedule_pending_hydration_sweep(
