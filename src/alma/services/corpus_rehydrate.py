@@ -214,13 +214,15 @@ def _abstract_recovery_need_sql() -> str:
 
 
 def _title_resolution_need_sql() -> str:
-    """Title resolution only helps a paper that has a title and no identifier yet."""
-    return """(
-        COALESCE(NULLIF(TRIM(p.title), ''), '') != ''
-        AND COALESCE(NULLIF(TRIM(p.openalex_id), ''), '') = ''
-        AND COALESCE(NULLIF(TRIM(p.doi), ''), '') = ''
-        AND COALESCE(NULLIF(TRIM(p.semantic_scholar_id), ''), '') = ''
-    )"""
+    """Title resolution's "still needed": THE identity-unresolved predicate.
+
+    `title_resolution.identity_unresolved_sql` is the one definition Health's
+    ``identity.unresolved`` counts too, so the drain queues and works on
+    exactly what Health reports (118 ingest defect #3).
+    """
+    from alma.services.title_resolution import identity_unresolved_sql
+
+    return identity_unresolved_sql("p")
 
 
 def queued_metadata_exists_sql(alias: str = "p") -> str:
@@ -420,7 +422,7 @@ def count_corpus_metadata_candidates(conn: sqlite3.Connection) -> int:
     op's pending / noop-gate must count the UNION; using OpenAlex ``eligible_now``
     alone made "Rehydrate metadata" noop while thousands of S2/Crossref/recovery
     candidates waited (measured: OpenAlex 0 · S2 2,851 · Crossref 12 · recovery
-    1,054). Reuses the SAME selectors the runner's preflight uses — no new SQL.
+    1,054). Reuses the SAME selectors the runner uses (Phase 0's included) — no new SQL.
     """
     ids: set[str] = set()
     for row in _select_openalex_candidates(conn, limit=None):
@@ -429,6 +431,9 @@ def count_corpus_metadata_candidates(conn: sqlite3.Connection) -> int:
         ids.add(str(row["id"]))
     ids.update(str(i) for i in _select_crossref_abstract_candidates(conn, limit=None))
     ids.update(str(i) for i in _select_abstract_recovery_candidates(conn, limit=None))
+    # Phase 0: a paper whose identity is unresolved is work for the drain even
+    # when no ingest path ever enqueued it (118 ingest defect #3).
+    ids.update(str(row["id"]) for row in _select_title_resolution_candidates(conn, limit=None))
     return len(ids)
 
 
@@ -1646,19 +1651,14 @@ def _select_title_resolution_candidates(
     limit: int | None,
     target_paper_ids: list[str] | tuple[str, ...] | None = None,
 ) -> list[sqlite3.Row]:
-    """Pick title-only papers whose identifiers haven't been resolved yet.
+    """Papers whose identity is unresolved (`_title_resolution_need_sql`), up to ``limit``.
 
-    A paper is in the pool iff:
-    - it has a non-empty title;
-    - it has none of `openalex_id` / `doi` / `semantic_scholar_id`;
-    - the `paper_enrichment_status` row for `title_resolution` is not
-      already `enriched` or `terminal_no_match` (sticky terminal states
-      keep us from hammering the same dead-end title).
-
+    The predicate already leaves out dead ends (a sticky stamp, or a retry
+    clock still running), so a stale title is not asked again every sweep.
     Phase 4 of `tasks/13_END_TO_END_HYDRATION_VECTOR_CHAIN.md`.
     """
     bound = "" if limit is None else "LIMIT ?"
-    params: list[Any] = [TITLE_RESOLUTION_SOURCE, METADATA_PURPOSE]
+    params: list[Any] = []
     target_ids = normalize_id_list(target_paper_ids)
     target_clause = ""
     if target_ids:
@@ -1672,16 +1672,9 @@ def _select_title_resolution_candidates(
             SELECT p.id, p.title, p.year,
                    p.openalex_id, p.doi, p.semantic_scholar_id, p.abstract
             FROM papers p
-            LEFT JOIN paper_enrichment_status pes
-              ON pes.paper_id = p.id
-             AND pes.source = ?
-             AND pes.purpose = ?
             WHERE {_title_resolution_need_sql()}
               {target_clause}
-              AND (
-                  pes.status IS NULL
-                  OR pes.status NOT IN ('enriched', 'terminal_no_match')
-              )
+            ORDER BY COALESCE(p.publication_date, '') DESC, p.id
             {bound}
             """,
             params,
@@ -1710,15 +1703,21 @@ def _run_title_resolution_phase(
     title leaves the pool. Returns a small summary the parent runner attaches
     to its own job result.
     """
+    from alma.core.fetch_pipeline import make_deadline
     from alma.discovery import semantic_scholar
     from alma.services.title_resolution import (
+        _PER_RUN_SECONDS,
         OPENALEX_FALLBACK_PER_RUN_BUDGET,
+        TITLE_RESOLUTION_PER_RUN_BUDGET,
         _FallbackGate,
         run_title_resolution_pipeline,
     )
 
+    # Bounded like the standalone sweep (papers and wall clock): the drain
+    # queues every unresolved paper, and the next sweep takes the rest.
+    cap = TITLE_RESOLUTION_PER_RUN_BUDGET if limit is None else min(int(limit), TITLE_RESOLUTION_PER_RUN_BUDGET)
     candidates = _select_title_resolution_candidates(
-        conn, limit=limit, target_paper_ids=target_paper_ids
+        conn, limit=cap, target_paper_ids=target_paper_ids
     )
     summary = {"attempted": 0, "resolved": 0}
     if not candidates:
@@ -1770,6 +1769,7 @@ def _run_title_resolution_phase(
         fallback_gate=fallback_gate,
         is_cancelled=lambda: is_cancellation_requested(job_id),
         openalex_first=openalex_first,
+        deadline=make_deadline(_PER_RUN_SECONDS),
     )
     summary["attempted"] = result.processed
     summary["resolved"] = counters["resolved_via_openalex"] + counters["resolved_via_s2"]
@@ -2858,23 +2858,21 @@ def enqueue_pending_hydration(
     has_s2 = bool(str(row["semantic_scholar_id"] or "").strip())
     has_title = bool(str(row["title"] or "").strip())
     needs_abstract = not bool(str(row["abstract"] or "").strip())
-    # Phase 5 of `tasks/13_END_TO_END_HYDRATION_VECTOR_CHAIN.md`:
-    # title-only papers (no DOI / openalex_id / s2_id but a usable
-    # title) also enter the pool — `_resolve_identifiers_via_title`
-    # will try to acquire an identifier on the next sweep, and the
-    # downstream OpenAlex / S2 / Crossref helpers run with whatever it
-    # finds. A paper with neither identifier nor title has nothing for
-    # the rehydrator to grip; skip it.
+    # Phase 5 of `tasks/13_END_TO_END_HYDRATION_VECTOR_CHAIN.md`: a paper
+    # with a title enters the pool even with no identifier. A paper with
+    # neither has nothing for the rehydrator to grip; skip it.
     if not (has_oa or has_doi or has_s2 or has_title):
         return False
     queued = False
     now = _utcnow_iso()
     sources_to_queue: list[tuple[str, str, str]] = []
-    if not (has_oa or has_doi or has_s2) and has_title:
-        # Title-only paper: queue under TITLE_RESOLUTION_SOURCE so the
-        # sweep's per-paper dispatcher knows to try title resolution
-        # first. The downstream sources will be queued automatically
-        # once resolution lands an identifier.
+    # Title resolution is queued for exactly the papers Health counts as
+    # `identity.unresolved` (one predicate, 118 ingest defect #3): no
+    # identifier at all, or no channel to a vector (an OpenAlex id with no DOI
+    # and no abstract). Phase 0 of the sweep then resolves them by title.
+    if conn.execute(
+        f"SELECT 1 FROM papers p WHERE p.id = ? AND {_title_resolution_need_sql()}", (paper_id,)
+    ).fetchone():
         sources_to_queue.append((
             TITLE_RESOLUTION_SOURCE,
             "title_resolution_v1",

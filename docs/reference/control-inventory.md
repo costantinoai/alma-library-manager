@@ -196,7 +196,7 @@ Defaults for the per-task keys above. Every task starts with `auto_enabled` off.
 | `corpus_metadata` | `src/alma/services/maintenance.py` | daily 500, manual 500, max 5000 | `maintenance_repair_periodic`, `run_task_now` | Fills paper metadata from OpenAlex, Semantic Scholar, Crossref and landing pages. | Health page; Quota readout. | Health page, repair card | live |
 | `s2_vector` | `src/alma/services/maintenance.py` | daily 500, manual 500, max 5000 | `maintenance_repair_periodic`, `run_task_now` | Fetches Semantic Scholar vectors. | Health embedding coverage. | Health page, repair card | live |
 | `embedding` | `src/alma/services/maintenance.py` | daily 500, manual 500, max 5000 | `maintenance_repair_periodic`, `run_task_now` | Computes missing vectors locally. | Health embedding coverage. | Health page, repair card | live |
-| `title_resolution` | `src/alma/services/maintenance.py` | daily 200, manual 200, max 5000 | `maintenance_repair_periodic`, `run_task_now` | Finds identifiers for papers that have none, by title. | Health page; Quota readout. | Health page, repair card | live |
+| `title_resolution` | `src/alma/services/maintenance.py` | daily 200, manual 200, max 5000 | `maintenance_repair_periodic`, `run_task_now` | Finds identifiers, by title, for papers whose identity is unresolved (`identity_unresolved_sql`: no identifier, or no way to a vector). The hydration drain queues the same papers on its own (Phase 0). | Health page; Quota readout. | Health page, repair card | live |
 | `author_metadata` | `src/alma/services/maintenance.py` | daily 200, manual 200, max 2000 | `maintenance_repair_periodic`, `run_task_now` | Rehydrates author profiles. | Health page. | Health page, repair card | live |
 | `author_works` | `src/alma/services/maintenance.py` | daily 25, manual 25, max 500 | `maintenance_repair_periodic`, `run_task_now` | Expands works of authors with too few. | Health page; Quota readout. | Health page, repair card | live |
 | `author_seed_thin` | `src/alma/services/maintenance.py` | daily 30, manual 30, max 30 | `maintenance_repair_periodic`, `run_task_now` | Seeds papers for under-covered suggested authors. | Health page. | Health page, repair card | live |
@@ -710,9 +710,9 @@ Registered in `setup_scheduler`. Network jobs also pass `scheduled_network_refus
 | `_SAME_PERSON_TIE_MARGIN` | `src/alma/core/resolution.py` | `0.05` | `pick_same_person` | Lead the best name match needs over the next; closer is a tie and nobody is picked (imported author names). | no measure | nowhere | live |
 | `TITLE_RESOLUTION_YEAR_DELTA` | `src/alma/services/title_resolution.py` | `1` | `_accept_match` | Year difference allowed in a match. | Health unresolved-identity count. | nowhere | live |
 | `TITLE_RESOLUTION_MAX_RESULTS` | `src/alma/services/title_resolution.py` | `3` | `_fetch_openalex_title_match` | Results considered per title. | Health unresolved-identity count. | nowhere | live |
-| `TITLE_RESOLUTION_PER_RUN_BUDGET` | `src/alma/services/title_resolution.py` | `500` | `run_title_resolution_sweep` | Papers attempted per run. | Job result. | nowhere | live |
+| `TITLE_RESOLUTION_PER_RUN_BUDGET` | `src/alma/services/title_resolution.py` | `500` | `run_title_resolution_sweep`, `corpus_rehydrate._run_title_resolution_phase` | Papers attempted per run (the sweep and the hydration sweep's Phase 0). | Job result. | nowhere | live |
 | `OPENALEX_FALLBACK_PER_RUN_BUDGET` | `src/alma/services/title_resolution.py` | `100` | `run_title_resolution_sweep` | Paid OpenAlex fallbacks per run. | Quota readout. | nowhere | live |
-| `_PER_RUN_SECONDS` | `src/alma/services/title_resolution.py` | `75.0` | `run_title_resolution_sweep` | Time budget of one run. | Job result. | nowhere | live |
+| `_PER_RUN_SECONDS` | `src/alma/services/title_resolution.py` | `75.0` | `run_title_resolution_sweep`, `corpus_rehydrate._run_title_resolution_phase` | Time budget of one run (the sweep and Phase 0). | Job result. | nowhere | live |
 
 <!-- inventory: inline -->
 | Control | Defined in | Default | Read by | Controls | Calibrate | Exposed | Status |

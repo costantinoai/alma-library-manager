@@ -84,7 +84,6 @@ from alma.core.paper_tiers import maintained_paper_sql
 from alma.core.time import utcnow
 from alma.core.utils import canonical_lookup_doi
 from alma.core.utils import title_tokens as _title_tokens
-from alma.core.utils import utcnow_iso as _utcnow_iso
 from alma.discovery import semantic_scholar
 from alma.openalex.client import normalize_openalex_work_id, search_works_by_title
 from alma.services.retry_policy import (
@@ -211,68 +210,77 @@ def _pick_best_candidate(
     return best, best_score
 
 
-# Eligibility predicate shared by the runner's SELECT, the remaining-count
-# helper, and the drilldown — so the Health `identity.unresolved` dimension,
-# the op's pending count, and the drilldown all report the SAME population
-# (H-1 reconciliation). Bind its placeholders ONLY via `_eligibility_params`
-# so the order stays correct everywhere:
-#   1. (model, source)        — fetch-status LEFT JOIN
-#   2. (model, source)        — no-vector NOT EXISTS
-#   3. (source, purpose, now) — title-resolution dead-end exclusion
-# The dead-end exclusion is what stops the sweep from re-fetching stale,
-# non-fetchable titles every run: once a title is stamped `enriched` /
-# `terminal_no_match` (sticky) or is inside a `retryable_error` / `unchanged`
-# retry window, it leaves the pool. Because all three readers share this
-# fragment, excluding dead-ends keeps them reconciled.
-_ELIGIBILITY_FROM_WHERE = f"""
-        FROM papers p
-        LEFT JOIN publication_embedding_fetch_status fs
-          ON fs.paper_id = p.id
-         AND fs.model = ?
-         AND fs.source = ?
-        WHERE {maintained_paper_sql('p')}
-          AND NULLIF(TRIM(p.title), '') IS NOT NULL
-          AND NOT EXISTS (
-              SELECT 1 FROM publication_embeddings pe
-              WHERE pe.paper_id = p.id
-                AND pe.model = ?
-                AND pe.source = ?
-          )
-          AND (
-              COALESCE(fs.status, '') IN ('unmatched', 'bad_local_doi')
-              OR (
-                  COALESCE(NULLIF(TRIM(p.semantic_scholar_id), ''), '') = ''
-                  AND COALESCE(NULLIF(TRIM(p.doi), ''), '') = ''
-              )
-          )
-          AND NOT EXISTS (
-              SELECT 1 FROM paper_enrichment_status tre
-              WHERE tre.paper_id = p.id
-                AND tre.source = ?
-                AND tre.purpose = ?
-                AND (
-                    tre.status IN ('enriched', 'terminal_no_match')
-                    OR (
-                        tre.status IN ('retryable_error', 'unchanged')
-                        AND tre.next_retry_at IS NOT NULL
-                        AND tre.next_retry_at > ?
-                    )
-                )
-          )
-"""
+def _present(alias: str, column: str) -> str:
+    return f"COALESCE(NULLIF(TRIM({alias}.{column}), ''), '') != ''"
 
 
-def _eligibility_params(model: str) -> tuple:
-    """Positional binds for `_ELIGIBILITY_FROM_WHERE` (see its comment).
+#: The paper's S2 vector-fetch status for the S2 SPECTER2 model ('' when none);
+#: correlated on the papers alias ``p``.
+_FETCH_STATUS_SQL = f"""COALESCE((
+            SELECT fs.status FROM publication_embedding_fetch_status fs
+            WHERE fs.paper_id = p.id
+              AND fs.model = '{semantic_scholar.S2_SPECTER2_MODEL}'
+              AND fs.source = '{EMBEDDING_SOURCE_SEMANTIC_SCHOLAR}'
+        ), '')"""
 
-    Centralised so the count, the drilldown, and the runner can never drift
-    out of bind-order — the bug class the H-1 reconciliation tests guard.
+
+def identity_unresolved_sql(alias: str = "p") -> str:
+    """THE predicate "this paper's identity is unresolved" (papers alias ``alias``, no binds).
+
+    One definition for Health's ``identity.unresolved`` (count and drilldown),
+    the title-resolution sweep, and the hydration sweep's Phase 0 (selector,
+    the enqueue at ingest, the reconcile of pending rows), so what Health counts
+    is exactly what the drain queues and works on (118 ingest defect #3). A
+    maintained paper with a title is unresolved when
+
+    - it has no identifier at all (no DOI, S2 id or OpenAlex id), or
+    - it has no SPECTER2 vector and no channel to one: S2 cannot be asked
+      (no DOI or S2 id, or S2 refused them: ``unmatched`` / ``bad_local_doi``)
+      and there is no abstract for the local model. A paper with an OpenAlex
+      id and no DOI is therefore NOT unresolved when it has an abstract;
+
+    and title resolution has not reached a dead end for it: a sticky
+    ``enriched`` / ``terminal_no_match`` stamp, or a retry clock still running
+    (``next_retry_at`` is naive-UTC ISO, compared as text with SQLite's
+    ``strftime``, as `core.paper_field_state.authorships_due_sql` does).
     """
-    return (
-        model, EMBEDDING_SOURCE_SEMANTIC_SCHOLAR,   # fetch-status join
-        model, EMBEDDING_SOURCE_SEMANTIC_SCHOLAR,   # no-vector NOT EXISTS
-        _TITLE_RESOLUTION_SOURCE, _METADATA_PURPOSE, _utcnow_iso(),  # dead-end exclusion
+    a = alias
+    model = semantic_scholar.S2_SPECTER2_MODEL
+    no_identifier = (
+        f"NOT ({_present(a, 'doi')} OR {_present(a, 'semantic_scholar_id')} OR {_present(a, 'openalex_id')})"
     )
+    s2_channel = f"""(({_present(a, 'doi')} OR {_present(a, 'semantic_scholar_id')})
+            AND NOT EXISTS (
+                SELECT 1 FROM publication_embedding_fetch_status fs
+                WHERE fs.paper_id = {a}.id
+                  AND fs.model = '{model}'
+                  AND fs.source = '{EMBEDDING_SOURCE_SEMANTIC_SCHOLAR}'
+                  AND fs.status IN ('unmatched', 'bad_local_doi')
+            ))"""
+    has_vector = f"""EXISTS (
+            SELECT 1 FROM publication_embeddings pe
+            WHERE pe.paper_id = {a}.id AND pe.model = '{model}'
+        )"""
+    return f"""({maintained_paper_sql(a)}
+        AND {_present(a, 'title')}
+        AND (
+            {no_identifier}
+            OR (NOT {has_vector} AND NOT {s2_channel} AND NOT {_present(a, 'abstract')})
+        )
+        AND NOT EXISTS (
+            SELECT 1 FROM paper_enrichment_status tre
+            WHERE tre.paper_id = {a}.id
+              AND tre.source = '{_TITLE_RESOLUTION_SOURCE}'
+              AND tre.purpose = '{_METADATA_PURPOSE}'
+              AND (
+                  tre.status IN ('enriched', 'terminal_no_match')
+                  OR (
+                      tre.status IN ('{_RETRYABLE_STATUS}', 'unchanged')
+                      AND tre.next_retry_at IS NOT NULL
+                      AND tre.next_retry_at > strftime('%Y-%m-%dT%H:%M:%f', 'now')
+                  )
+              )
+        ))"""
 
 
 def _clear_terminal_status_row(
@@ -293,49 +301,35 @@ def _clear_terminal_status_row(
     )
 
 
-def _count_remaining_eligible(
-    conn: sqlite3.Connection, model: str, *, queued_only: bool = False
-) -> int:
-    """Count papers still eligible for title resolution after this run.
-
-    Used by the self-rescheduling decision at the end of each outer
-    run. Mirrors the eligibility predicate in the runner's SELECT
-    minus the LIMIT. ``queued_only`` (41.3) ANDs the shared
-    enqueued-never-attempted predicate for the Health "queued" split.
-    """
+def _count_remaining_eligible(conn: sqlite3.Connection, *, queued_only: bool = False) -> int:
+    """Count papers `identity_unresolved_sql` holds (``queued_only``: and enqueued, never attempted)."""
     extra = ""
     if queued_only:
         from alma.services.corpus_rehydrate import queued_metadata_exists_sql
 
         extra = f" AND {queued_metadata_exists_sql('p')}"
     row = conn.execute(
-        f"SELECT COUNT(*) AS c {_ELIGIBILITY_FROM_WHERE}{extra}",
-        _eligibility_params(model),
+        f"SELECT COUNT(*) AS c FROM papers p WHERE {identity_unresolved_sql('p')}{extra}"
     ).fetchone()
     return int(row["c"]) if row else 0
-
-
-def _active_model(conn: sqlite3.Connection) -> str:
-    from alma.discovery.similarity import get_active_embedding_model
-
-    return get_active_embedding_model(conn)
 
 
 def count_remaining_eligible(
     conn: sqlite3.Connection, model: str | None = None, *, queued_only: bool = False
 ) -> int:
-    """Public count of papers still eligible for title resolution.
+    """Public count of papers whose identity is unresolved (`identity_unresolved_sql`).
 
-    The Health ``identity.unresolved`` dimension count, the maintenance op's
-    pending count, and this op's drilldown ALL share ONE definition (the
-    ``_ELIGIBILITY_FROM_WHERE`` predicate) so the dimension reconciles with both
-    its repair op and its drilldown. Defaults to the active embedding model.
+    The Health ``identity.unresolved`` count, the maintenance op's pending count,
+    this op's drilldown and the hydration drain ALL read that one predicate, so
+    the dimension reconciles with its repair op, its drilldown and the queue.
+    ``model`` is accepted for the callers' signature and ignored: the vector a
+    resolved identity unlocks is the S2 SPECTER2 one.
 
     ``queued_only`` restricts to the enqueued-but-never-attempted subset (41.3),
-    so Health can show "N queued — runs when idle" for a fresh corpus whose
-    pipeline simply hasn't reached these papers yet.
+    so Health can show "N queued, runs when idle" for a fresh corpus.
     """
-    return _count_remaining_eligible(conn, model or _active_model(conn), queued_only=queued_only)
+    del model
+    return _count_remaining_eligible(conn, queued_only=queued_only)
 
 
 def list_remaining_eligible(
@@ -345,27 +339,23 @@ def list_remaining_eligible(
     limit: int = 20,
     offset: int = 0,
 ) -> list[sqlite3.Row]:
-    """Paginated papers eligible for title resolution — the drilldown behind the
-    Health ``identity.unresolved`` dimension.
-
-    Uses the SAME ``_ELIGIBILITY_FROM_WHERE`` as the count + the runner, so the
-    drilldown shows exactly the population the count reports and the op processes
-    (H-1 reconciliation). Returns rows shaped for the health drilldown
-    (``paper_id``/title/date/authors/status/doi/openalex_id + the fetch status).
-    """
-    mdl = model or _active_model(conn)
+    """Paginated papers whose identity is unresolved: the drilldown behind Health's
+    ``identity.unresolved`` (the same `identity_unresolved_sql` as the count and
+    the runners). Rows carry ``paper_id``, title, date, authors, status, doi,
+    openalex_id and the S2 vector-fetch status."""
+    del model
     limit = max(1, min(int(limit), 100))
     offset = max(0, int(offset))
-    sql = f"""
+    return conn.execute(
+        f"""
         SELECT p.id AS paper_id, p.title, p.publication_date, p.authors, p.status,
-               p.doi, p.openalex_id, COALESCE(fs.status, '') AS resolution_status
-        {_ELIGIBILITY_FROM_WHERE}
+               p.doi, p.openalex_id, {_FETCH_STATUS_SQL} AS resolution_status
+        FROM papers p
+        WHERE {identity_unresolved_sql('p')}
         ORDER BY COALESCE(p.publication_date, '') DESC, p.title
         LIMIT ? OFFSET ?
-    """
-    return conn.execute(
-        sql,
-        _eligibility_params(mdl) + (limit, offset),
+        """,
+        (limit, offset),
     ).fetchall()
 
 
@@ -932,10 +922,11 @@ def run_title_resolution_sweep(
         rows = conn.execute(
             f"""
             SELECT p.id, p.title, p.year, p.doi, p.semantic_scholar_id
-            {_ELIGIBILITY_FROM_WHERE}
+            FROM papers p
+            WHERE {identity_unresolved_sql('p')}
             LIMIT ?
             """,
-            _eligibility_params(model) + (budget,),
+            (budget,),
         ).fetchall()
 
         total = len(rows)
@@ -1136,7 +1127,7 @@ def run_title_resolution_sweep(
         # - more eligible candidates remain (work to do)
         # - depth cap not tripped (runaway guard)
         # - not cancelled (don't re-fire after Cancel)
-        remaining = _count_remaining_eligible(conn, model)
+        remaining = _count_remaining_eligible(conn)
         cancelled = is_cancellation_requested(job_id)
         # One total budget across continuations: ``limit`` carries the REMAINING
         # session budget (the first run gets the user's full limit; each
