@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, urlparse
 
 from alma.application import library as library_app
 from alma.application import paper_actions
-from alma.application.feed import _upsert_candidate_paper
+from alma.application.ingest import IngestItem, persist
 from alma.core.concurrency import bounded_thread_pool
 from alma.core.db_write import run_write_unit
 from alma.core.resolution import arxiv_doi
@@ -35,7 +35,6 @@ from alma.openalex.client import (
     _WORKS_SELECT_FIELDS,
     _ensure_schema,
     _normalize_work,
-    _upsert_single_paper,
     normalize_openalex_work_id,
     search_authors,
 )
@@ -1055,7 +1054,7 @@ def resolve_work_for_ingest(
     deliberately compact display dict. Callers that intend to *land* the paper
     need everything `_normalize_work` produces (abstract, url, topics,
     publication_date, cited_by_count …) so they can hand it straight to
-    ``_upsert_single_paper``.
+    THE paper writer (`application.ingest.persist`).
 
     Exists so the Inbox capture pipeline
     (:mod:`alma.application.inbound_capture`) can resolve a paper WITHOUT
@@ -1177,21 +1176,29 @@ def save_online_search_result(
 
         ms = match_source
         pid: str | None = None
+
+        def _store(work: dict, source: str) -> str | None:
+            # THE paper writer; the save targets the group root it settled on.
+            [result] = persist(
+                db,
+                [IngestItem(work=work, source=source)],
+                tier="full",
+                origin=added_from or "online_search",
+                path="online_save",
+                parent_job_id=parent_job_id,
+            ).results
+            return result.root_id
+
         if raw_work is not None:
             _ensure_schema(db)
-            pid = _upsert_single_paper(db, normalized)
+            pid = _store(normalized, "openalex")
 
         if not pid:
             # Fall back to the multi-source candidate when OpenAlex can't
-            # resolve the paper. The feed upsert helper handles dedup via
-            # the canonical triple and fills whatever metadata the source
-            # provided; enrichment fills the rest later.
+            # resolve the paper: the writer dedups it and fills whatever
+            # metadata the source provided; enrichment fills the rest later.
             if candidate:
-                pid = _upsert_candidate_paper(
-                    db,
-                    dict(candidate),
-                    now=utcnow().isoformat(),
-                )
+                pid = _store(dict(candidate), str(candidate.get("source_api") or "").strip())
                 ms = (
                     str(candidate.get("source_api") or "").strip()
                     or (
@@ -1269,7 +1276,7 @@ def save_online_search_result(
         )
 
         # NB: `publication_references` rows were already written by
-        # `_upsert_single_paper` → `upsert_work_sidecars`: every resolve path
+        # `ingest.persist` → `upsert_work_sidecars`: every resolve path
         # selects `referenced_works` (`_WORKS_SELECT_FIELDS`), so a separate
         # referenced-works fetch here would be a redundant upstream round-trip
         # on the user-facing save path.

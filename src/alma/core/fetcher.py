@@ -23,16 +23,8 @@ from alma.core.database import (
     clean_pubs,
     ensure_output_folder,
 )
-from alma.core.paper_groups import (
-    promote_matching_preprints,
-    purge_orphan_subordinate_state,
-    resolve_action_paper_id,
-    resolve_paper_root_id,
-)
-from alma.core.paper_updates import fill_only_update_paper
 from alma.core.sqlite_config import SQLITE_CONNECT_TIMEOUT_S, apply_busy_timeout
 from alma.core.time import utcnow
-from alma.core.utils import generate_paper_id
 
 logger = logging.getLogger(__name__)
 
@@ -387,132 +379,57 @@ def save_updated_cache(
         # never deletes papers or their author links (D3). The old block here
         # deleted every paper linked to the author, Library papers included,
         # and swallowed any error.
-        from alma.core.utils import resolve_existing_paper_id
+        from alma.application.ingest import IngestItem, persist
+        from alma.core.db_write import write_in_timed_sections
+        from alma.services.corpus_rehydrate import schedule_pending_hydration_sweep
 
         fetched_iso = utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
-
-        # Commit every N papers so a collision on pub 350 of 400 doesn't
-        # roll back the previous 349 upserts. Consolidated Phase B
-        # 2026-04-24 — previously this whole loop ran under one transaction.
-        commit_batch = 25
-        processed = 0
         hydration_ids: set[str] = set()
 
-        for pub in fetched_pubs:
-            title = (pub["bib"].get("title") or "").strip()
+        def _payload(pub: dict) -> dict | None:
+            """A Scholar publication in THE paper writer's vocabulary (no ids: Scholar has none)."""
+            bib = pub.get("bib") or {}
+            title = (bib.get("title") or "").strip()
             if not title:
-                continue
-            year = pub["bib"].get("pub_year")
-            year_val = int(year) if year else None
-            abstract = pub["bib"].get("abstract")
-            url = (pub.get("pub_url") or "").strip()
-            cites = pub.get("num_citations")
-            try:
-                cited_by_count = int(cites) if cites is not None else 0
-            except Exception:
-                cited_by_count = 0
+                return None
+            return {
+                "title": title,
+                "year": bib.get("pub_year"),
+                "abstract": bib.get("abstract"),
+                "url": (pub.get("pub_url") or "").strip(),
+                "cited_by_count": pub.get("num_citations"),
+                "publication_date": bib.get("pub_date") or bib.get("date"),
+            }
 
-            pub_date_val = None
-            try:
-                import re
-                pd = pub["bib"].get("pub_date") or pub["bib"].get("date")
-                if pd:
-                    m = re.match(r"(\d{4})-(\d{2})-(\d{2})", str(pd))
-                    if m:
-                        pub_date_val = f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
-            except Exception:
-                pub_date_val = None
+        payloads = [p for p in (_payload(pub) for pub in fetched_pubs) if p is not None]
+        author_oid = canonical_author_oid(conn, author_id)
 
-            # Canonical-triple dedup — not title-only. Scholar returns no
-            # openalex_id / doi, so year is the disambiguator when two
-            # distinct works share a title.
-            existing_paper_id = resolve_existing_paper_id(
+        def _write_one(payload: dict) -> None:
+            # Dedup (canonical triple; Scholar gives no ids, so year + title),
+            # fill-only merge or insert, group settle: all THE writer's.
+            outcome = persist(
                 conn,
-                openalex_id="",
-                doi="",
-                title=title,
-                year=year_val,
+                [IngestItem(work=payload, source="scholar", new_row={"fetched_at": fetched_iso})],
+                tier="full",
+                origin="scholar",
+                path="scholar_refresh",
+                sweep=False,
             )
-
-            if existing_paper_id:
-                paper_id = existing_paper_id
-                fill_only_update_paper(
-                    conn,
-                    paper_id,
-                    fill_fields={
-                        "abstract": abstract,
-                        "url": url,
-                        "publication_date": pub_date_val,
-                    },
-                    fill_null_fields={"year": year_val},
-                    max_int_fields={"cited_by_count": cited_by_count},
-                    always_fields={"title": title},
-                    touch_updated_at=False,
-                )
-            else:
-                paper_id = generate_paper_id()
-                fields = [
-                    "id", "title", "year", "abstract", "url",
-                    "cited_by_count", "doi", "publication_date", "fetched_at",
-                ]
-                values = [
-                    paper_id, title, year_val, abstract, url,
-                    cited_by_count, None, pub_date_val, fetched_iso,
-                ]
-                placeholders = ", ".join(["?"] * len(fields))
-                # `INSERT OR IGNORE` so a parallel writer that won the race
-                # on this exact row doesn't raise — we'll silently skip and
-                # still stamp the authorship link below.
-                sql = f"INSERT OR IGNORE INTO papers ({', '.join(fields)}) VALUES ({placeholders})"
-                try:
-                    conn.execute(sql, values)
-                except sqlite3.IntegrityError as exc:
-                    logger.warning(
-                        "Scholar papers insert IntegrityError title=%r year=%s: %s",
-                        title[:60], year_val, exc,
-                    )
-                    # Re-resolve in case a parallel writer just landed the row
-                    recovered = resolve_existing_paper_id(
-                        conn, openalex_id="", doi="", title=title, year=year_val,
-                    )
-                    if recovered:
-                        paper_id = recovered
-                    else:
-                        continue
-
-            root_id = resolve_action_paper_id(conn, paper_id)
-            if not root_id:
-                purge_orphan_subordinate_state(conn, paper_id)
-                continue
-            if not existing_paper_id:
-                promote_matching_preprints(conn, root_id)
-            paper_id = resolve_paper_root_id(conn, root_id, strict=False)
-
+            [result] = outcome.results
+            hydration_ids.update(outcome.hydration_ids)
+            if result.root_id is None or result.component:
+                return
             conn.execute(
                 """INSERT OR IGNORE INTO publication_authors (paper_id, openalex_id, display_name)
                    VALUES (?, ?, '')""",
-                (paper_id, canonical_author_oid(conn, author_id)),
+                (result.root_id, author_oid),
             )
-            hydration_ids.add(paper_id)
 
-            processed += 1
-            if processed % commit_batch == 0:
-                conn.commit()
-
-        from alma.services.corpus_rehydrate import (
-            enqueue_pending_hydration,
-            schedule_pending_hydration_sweep,
-        )
-
-        # The Scholar path also creates corpus papers. Enter each root in the
-        # same hydration ledger as Library/Feed/Discovery, then commit before
-        # the scheduler writes its Activity row through another connection.
-        queued = False
-        for paper_id in hydration_ids:
-            if enqueue_pending_hydration(conn, paper_id, auto_schedule=False):
-                queued = True
-        conn.commit()
-        if queued:
+        # Gathered above (network); written now in gated sections cut by time.
+        write_in_timed_sections(conn, payloads, _write_one, label="scholar refresh papers")
+        # The papers are in the hydration ledger (the writer enqueued them);
+        # ONE sweep for the run, after every section committed.
+        if hydration_ids:
             schedule_pending_hydration_sweep(reason="paper_insert")
     finally:
         conn.close()

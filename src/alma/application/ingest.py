@@ -35,8 +35,9 @@ vector extractor), and add only the presence and provenance layer. The
 
 from __future__ import annotations
 
+import logging
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, TypeVar
 
@@ -52,6 +53,7 @@ from alma.core.time import PartialDate, partial_date_from_text
 from alma.core.utils import normalize_doi
 
 T = TypeVar("T")
+logger = logging.getLogger(__name__)
 
 #: SPECTER2 vectors (S2 `embedding.specter_v2` and the local encoder) are 768-d.
 SPECTER2_DIM = 768
@@ -150,8 +152,7 @@ def validated_vector(raw: Iterable[float] | None, *, model: str) -> Vector | Non
 
 # ── OpenAlex ──────────────────────────────────────────────────────────────────
 #: OpenAlex `select` fields the record reads, and the ones it does not carry
-#: YET (with where they are stored today). `persist` (step 5) must carry every
-#: one of the second set; the parity guard in `tests/test_ingest_records.py`
+#: (with where `persist` stores them). The parity guard in `tests/test_ingest_records.py`
 #: fails when a new projection field is added without a decision.
 OPENALEX_READ = frozenset(
     {
@@ -160,16 +161,17 @@ OPENALEX_READ = frozenset(
         "is_retracted", "referenced_works", "referenced_works_count", "concepts",
     }
 )  # fmt: skip
-#: Checked in code 2026-11-07 (grep of every writer).
+#: Fields the record does not carry; THE writer (`persist`) stores each one
+#: from the normalised work (`_column_values`), so no path drops them.
 OPENALEX_NOT_CARRIED_YET = {
-    "keywords": "stored by application/paper_metadata.py and library/enrichment.py",
-    "cited_by_percentile_year": "stored by paper_metadata as cited_by_percentile_min/max",
-    "fwci": "stored by paper_metadata",
-    "counts_by_year": "stored by paper_metadata and library/enrichment.py",
-    "biblio": "volume/issue/pages, stored by paper_metadata and library/enrichment.py",
-    "sustainable_development_goals": "fetched, stored nowhere (only openalex/client.py names it): decide in step 5",
-    "institutions_distinct_count": "stored by paper_metadata as institutions_count",
-    "countries_distinct_count": "stored by paper_metadata and library/enrichment.py as countries_count",
+    "keywords": "papers.keywords (persist, from _normalize_work)",
+    "cited_by_percentile_year": "papers.cited_by_percentile_min/max (persist)",
+    "fwci": "papers.fwci (persist)",
+    "counts_by_year": "papers.counts_by_year (persist)",
+    "biblio": "papers.volume/issue/first_page/last_page (persist)",
+    "sustainable_development_goals": "papers.sdgs (persist)",
+    "institutions_distinct_count": "papers.institutions_count (persist)",
+    "countries_distinct_count": "papers.countries_count (persist)",
 }
 
 
@@ -882,3 +884,800 @@ def resolve_identities(
         else:
             res.steps.append(("openalex:title", "not_found"))
     return results
+
+
+# ── persist: THE paper writer (step 5) ────────────────────────────────────────
+#
+# Every path that stores a paper hands its payload here: Feed monitors, the
+# Discovery slate, imports, Find & Add, Inbox capture, author works and seeds,
+# the Scholar fallback, Library enrichment, title resolution and follow-from-
+# paper. One dedup ladder (`library.find_existing_paper_ids`, asked once per
+# batch), one column map with one merge rule per column, one settle step, one
+# sidecar writer, one hydration enqueue. The guard
+# `tests/test_ingest_persist_one_writer.py` keeps every `INSERT INTO papers` in
+# this module and every `added_from` set.
+#
+# The payload is the normalised-work vocabulary of `openalex.client._normalize_work`
+# (the one OpenAlex normaliser) plus the aliases the candidate shapes use
+# (`url` / `pub_url`, `cited_by_count` / `num_citations`, `work_type` / `type`,
+# `published_journal`, `canonical_doi`, `parent_doi`) and the S2 extras
+# (`semantic_scholar_id`, `semantic_scholar_corpus_id`, `tldr`,
+# `influential_citation_count`). `IngestItem.from_resolution` turns a
+# `Resolution` into one.
+
+def job_id_of(ctx: Any) -> str | None:
+    """The Activity job id of an operation context (``ActivityJobContext.job_id`` or
+    ``OperationContext.operation_id``), the ``parent_job_id`` of what it schedules."""
+    if ctx is None:
+        return None
+    return str(getattr(ctx, "job_id", None) or getattr(ctx, "operation_id", None) or "").strip() or None
+
+
+#: Membership a NEW row may take (`papers.status`); an existing row's is never touched.
+PERSIST_MEMBERSHIPS = frozenset({"tracked", "library"})
+
+#: Columns OpenAlex is the authority for: a value OpenAlex states replaces the
+#: stored one; any other source only fills a blank (step 5 design, merge table).
+_OPENALEX_OWNED = (
+    "is_oa", "oa_status", "oa_url", "fwci", "cited_by_percentile_min", "cited_by_percentile_max",
+    "referenced_works_count", "institutions_count", "countries_count",
+    "keywords", "sdgs", "counts_by_year",
+)  # fmt: skip
+_JSON_COLUMNS = frozenset({"keywords", "sdgs", "counts_by_year"})
+#: Text columns filled when blank (never overwritten once set).
+_FILL_COLUMNS = (
+    "authors", "journal", "abstract", "url", "work_type", "language", "preprint_source", "tldr",
+    "semantic_scholar_id", "semantic_scholar_corpus_id", "volume", "issue", "first_page", "last_page",
+)  # fmt: skip
+#: Columns set only while NULL (structural facts and the legacy source key).
+_FILL_NULL_COLUMNS = ("year", "component_type", "parent_paper_id", "source_id")
+#: Counters: the larger observation wins.
+_MAX_COLUMNS = ("cited_by_count", "influential_citation_count")
+#: Columns a NEW row may take from the caller (`IngestItem.new_row`), never on a match.
+_NEW_ROW_COLUMNS = frozenset(
+    {
+        "id", "added_at", "notes", "rating", "author_id", "fetched_at",
+        "openalex_resolution_status", "openalex_resolution_reason", "openalex_resolution_updated_at",
+    }
+)  # fmt: skip
+
+
+@dataclass
+class IngestItem:
+    """One paper handed to :func:`persist`.
+
+    ``work`` is the payload (normalised-work vocabulary, see above). ``source``
+    names whose answer it is: ``"openalex"`` makes the OpenAlex-owned columns
+    authoritative; anything else only fills blanks. ``paper_id`` names a row the
+    caller already owns (enrichment, title resolution): the payload is merged
+    into it, with no dedup, no insert, no settle and no hydration enqueue (the
+    caller runs that row's upkeep). ``new_row`` holds columns only a NEW row
+    takes (``added_at``, ``notes``, ``rating``, ...).
+    """
+
+    work: Mapping[str, Any]
+    key: str = ""
+    source: str = ""
+    paper_id: str | None = None
+    new_row: Mapping[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_resolution(cls, res: Resolution, *, paper_id: str | None = None) -> IngestItem | None:
+        """The item for a resolved paper: its OpenAlex work, S2 ids and extras filling in.
+
+        ``None`` when the bridges found no record. The OpenAlex record is read
+        through the one normaliser (`_normalize_work` on the row the record
+        keeps); the S2 record adds its ids, TLDR, influential count and fills
+        what OpenAlex left blank.
+        """
+        from alma.openalex.client import _normalize_work
+
+        oa, s2 = res.record("openalex"), res.record("semantic_scholar")
+        if oa is None and s2 is None:
+            return None
+        work: dict[str, Any] = _normalize_work(oa.raw or {}) if oa is not None else {}
+        if s2 is not None:
+            for name, value in s2_payload(s2).items():
+                if value not in (None, "", [], {}) and work.get(name) in (None, "", [], {}):
+                    work[name] = value
+        return cls(work=work, key=res.intent.key, source="openalex" if oa is not None else "semantic_scholar",
+                   paper_id=paper_id)
+
+
+def s2_payload(rec: PaperRecord) -> dict[str, Any]:
+    """An S2 record in the persist vocabulary (ids, text, counts, TLDR, open copy)."""
+    published = rec.published.value
+    oa = rec.open_access.value
+    return {
+        "title": rec.title.value or "",
+        "doi": rec.ids.get("doi") or "",
+        "semantic_scholar_id": rec.ids.get("s2") or "",
+        "semantic_scholar_corpus_id": rec.ids.get("corpus_id") or "",
+        "abstract": rec.abstract.value or "",
+        "authors": ", ".join(a.name for a in (rec.authorships.value or ()) if a.name),
+        "year": published.year if published else None,
+        "publication_date": published.iso_day() if published else None,
+        "journal": rec.venue.value or "",
+        "url": rec.url.value or "",
+        "cited_by_count": rec.citations.value,
+        "influential_citation_count": rec.influential_citations.value,
+        "tldr": rec.tldr.value or "",
+        "open_access": {"is_oa": True, "oa_status": oa.status, "oa_url": oa.url} if oa else {},
+    }
+
+
+@dataclass
+class PersistResult:
+    """What :func:`persist` did with one item.
+
+    ``action``: ``inserted`` (new row), ``matched`` (merged into an existing
+    row), or ``skipped`` with ``reason``. ``paper_id`` is the row written;
+    ``root_id`` its group root after settling (the paper a user action
+    targets; a component's parent when known).
+    """
+
+    key: str
+    action: str
+    paper_id: str | None = None
+    root_id: str | None = None
+    reason: str = ""
+    component: bool = False
+    fields_filled: list[str] = field(default_factory=list)
+    sidecars: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def is_new(self) -> bool:
+        return self.action == "inserted"
+
+
+@dataclass
+class PersistOutcome:
+    """Every item's result, plus the totals a caller's Activity row logs."""
+
+    path: str
+    parent_job_id: str | None
+    results: list[PersistResult] = field(default_factory=list)
+    hydration_ids: list[str] = field(default_factory=list)
+
+    def totals(self) -> dict[str, int]:
+        """``inserted`` / ``matched`` / ``skipped`` / ``fields_filled`` and ``skipped:<reason>`` counts."""
+        out = {"inserted": 0, "matched": 0, "skipped": 0, "fields_filled": 0}
+        for r in self.results:
+            out[r.action] = out.get(r.action, 0) + 1
+            out["fields_filled"] += len(r.fields_filled)
+            if r.action == "skipped":
+                out[f"skipped:{r.reason}"] = out.get(f"skipped:{r.reason}", 0) + 1
+        return out
+
+
+def _text_of(value: Any) -> str:
+    return str(value or "").strip() if not isinstance(value, (dict, list)) else ""
+
+
+def _int_of(value: Any) -> int | None:
+    try:
+        return int(value) if value is not None and str(value).strip() != "" else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _float_of(value: Any) -> float | None:
+    try:
+        return float(value) if value is not None and str(value).strip() != "" else None
+    except (TypeError, ValueError):
+        return None
+
+
+def publication_day(work: Mapping[str, Any]) -> str | None:
+    """The payload's publication day (``YYYY-MM-DD``), or ``None``: never a made-up 1 January.
+
+    ``2024-06`` or ``2024`` is a month or a year (`core.time.PartialDate`), so it
+    gives no day; the year lives in its own column.
+    """
+    for key in ("publication_date", "published_date", "date"):
+        found = partial_date_from_text(work.get(key))
+        if found is not None and found.iso_day():
+            return found.iso_day()
+    return None
+
+
+def _payload_year(work: Mapping[str, Any]) -> int | None:
+    year = _int_of(work.get("year"))
+    if year is not None:
+        return year
+    for key in ("publication_date", "published_date", "date"):
+        found = partial_date_from_text(work.get(key))
+        if found is not None:
+            return found.year
+    return None
+
+
+def _column_values(work: Mapping[str, Any]) -> dict[str, Any]:
+    """The payload as ``papers`` column values; ``None`` = the payload says nothing."""
+    from alma.core.utils import clean_display_text
+    from alma.openalex.client import normalize_openalex_work_id
+
+    def clean(value: Any) -> str:
+        return clean_display_text(_text_of(value)).strip()
+
+    def first(*names: str) -> Any:
+        return next((work.get(n) for n in names if work.get(n) not in (None, "")), None)
+
+    doi = normalize_doi(_text_of(first("doi"))) or normalize_doi(_text_of(work.get("canonical_doi")))
+    title = clean(work.get("title"))
+    url = _text_of(first("pub_url", "url"))
+    values: dict[str, Any] = {
+        "title": title,
+        "authors": clean(work.get("authors")),
+        "journal": clean(first("journal", "published_journal")),
+        "abstract": clean(work.get("abstract")),
+        "url": url,
+        "doi": doi or None,
+        "openalex_id": normalize_openalex_work_id(_text_of(work.get("openalex_id"))) or None,
+        "semantic_scholar_id": _text_of(work.get("semantic_scholar_id")) or None,
+        "semantic_scholar_corpus_id": _text_of(work.get("semantic_scholar_corpus_id")) or None,
+        "year": _payload_year(work),
+        "publication_date": publication_day(work),
+        "cited_by_count": _int_of(first("num_citations", "cited_by_count")),
+        "influential_citation_count": _int_of(work.get("influential_citation_count")),
+        "work_type": _text_of(first("work_type", "type")) or None,
+        "language": _text_of(work.get("language")) or None,
+        "tldr": clean(work.get("tldr")),
+        "source_id": doi or url or title or None,
+        "fwci": _float_of(work.get("fwci")),
+        "referenced_works_count": _int_of(work.get("referenced_works_count")),
+        "institutions_count": _int_of(work.get("institutions_distinct_count")),
+        "countries_count": _int_of(work.get("countries_distinct_count")),
+        "is_retracted": work.get("is_retracted") if isinstance(work.get("is_retracted"), bool) else None,
+    }
+    oa = work.get("open_access")
+    if isinstance(oa, dict) and "is_oa" in oa:
+        values["is_oa"] = 1 if oa.get("is_oa") else 0
+        values["oa_status"] = _text_of(oa.get("oa_status")) or None
+        values["oa_url"] = _text_of(oa.get("oa_url")) or None
+    pct = work.get("cited_by_percentile")
+    if isinstance(pct, dict):
+        values["cited_by_percentile_min"] = _float_of(pct.get("min"))
+        values["cited_by_percentile_max"] = _float_of(pct.get("max"))
+    biblio = work.get("biblio")
+    if isinstance(biblio, dict):
+        for name in ("volume", "issue", "first_page", "last_page"):
+            values[name] = _text_of(biblio.get(name)) or None
+    for name in _JSON_COLUMNS:
+        value = work.get(name)
+        values[name] = value if isinstance(value, list) and value else None
+    return values
+
+
+def _canon_json(value: Any) -> str:
+    import json
+
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+
+
+def _is_blank(value: Any) -> bool:
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+def _merge_updates(
+    current: Mapping[str, Any], values: Mapping[str, Any], *, authoritative: bool
+) -> tuple[dict[str, Any], list[str]]:
+    """THE merge rule: which columns of ``current`` the payload ``values`` change.
+
+    Returns ``(updates, labels)``; ``labels`` names each change for Activity
+    (``retraction_cleared`` for a cleared retraction). ``current`` is the stored
+    row (``{}`` for a new one). Rules (ledger 106 step 5 design, merge table):
+
+    - title: filled when blank; replaced only by a fuller title or over a
+      placeholder (`paper_groups.better_title`);
+    - doi, openalex_id and the fill columns: filled when blank, never replaced;
+    - year, component, parent, source key: set while NULL;
+    - citation counters: the larger value;
+    - publication date: a real day fills a blank and replaces a stored year-only
+      or 1 January fallback; an incoming 1 January only fills a blank;
+    - OpenAlex-owned columns (open access, FWCI, percentiles, counts, keywords,
+      SDGs, counts by year): an OpenAlex answer replaces, any other source fills;
+    - retraction: a stated ``True`` sets it; a stated ``False`` clears it only
+      from OpenAlex; a missing value never touches it.
+    """
+    from alma.core.paper_groups import better_title
+
+    updates: dict[str, Any] = {}
+    labels: list[str] = []
+
+    def put(column: str, value: Any, label: str | None = None) -> None:
+        updates[column] = value
+        labels.append(label or column)
+
+    title = values.get("title")
+    if title:
+        stored = current.get("title")
+        if _is_blank(stored):
+            put("title", title)
+        elif stored != title and better_title(stored, title) == title:
+            put("title", title)
+    for column in ("doi", "openalex_id", *_FILL_COLUMNS):
+        value = values.get(column)
+        if not _is_blank(value) and _is_blank(current.get(column)):
+            put(column, value)
+    for column in _FILL_NULL_COLUMNS:
+        value = values.get(column)
+        if not _is_blank(value) and current.get(column) is None:
+            put(column, value)
+    for column in _MAX_COLUMNS:
+        value = values.get(column)
+        if value is not None and int(value) > int(current.get(column) or 0):
+            put(column, int(value))
+    day = values.get("publication_date")
+    if day:
+        stored = _text_of(current.get("publication_date"))
+        stored_is_fallback = len(stored) == 4 or stored.endswith("-01-01")
+        if not stored or (stored_is_fallback and not day.endswith("-01-01") and stored != day):
+            put("publication_date", day)
+    for column in _OPENALEX_OWNED:
+        value = values.get(column)
+        if value is None:
+            continue
+        stored = current.get(column)
+        if column in _JSON_COLUMNS:
+            text = _canon_json(value)
+            if authoritative:
+                try:
+                    import json
+
+                    same = bool(_text_of(stored)) and _canon_json(json.loads(stored)) == text
+                except (TypeError, ValueError):
+                    same = False
+                if not same:
+                    put(column, text)
+            elif _is_blank(stored) or _text_of(stored) in ("[]", "{}"):
+                put(column, text)
+            continue
+        if authoritative:
+            if stored != value:
+                put(column, value)
+        elif _is_blank(stored) or (column == "is_oa" and not stored and value):
+            put(column, value)
+    retracted = values.get("is_retracted")
+    if retracted is True and current.get("is_retracted") != 1:
+        put("is_retracted", 1)
+    elif retracted is False and authoritative and current.get("is_retracted"):
+        put("is_retracted", 0, "retraction_cleared")
+    elif retracted is False and authoritative and current.get("is_retracted") is None:
+        put("is_retracted", 0)
+    return updates, labels
+
+
+def _sidecar_payload(work: Mapping[str, Any]) -> dict[str, Any]:
+    """The payload's sidecar lists for `upsert_work_sidecars` (a list only where the payload has one)."""
+
+    def listed(name: str) -> list | None:
+        value = work.get(name)
+        return value if isinstance(value, list) else None
+
+    # An author list with no OpenAlex author id (an S2 or import list) cannot
+    # be stored as authorships; passing it would only clear the stored list.
+    people = listed("authorships")
+    if people is not None and not any(isinstance(a, dict) and a.get("openalex_id") for a in people):
+        people = None
+    return {
+        "topics": listed("topics"),
+        "institutions": listed("institutions"),
+        "authorships": people,
+        "referenced_works": listed("referenced_works"),
+        "authorships_incomplete": work.get("authorships_incomplete"),
+    }
+
+
+def _merge_row(
+    conn, paper_id: str, values: Mapping[str, Any], *, authoritative: bool
+) -> list[str]:
+    """Merge ``values`` into stored row ``paper_id``. Returns the change labels.
+
+    An OpenAlex id another row already owns is not copied (a twin not merged
+    yet; the group settle collapses it); a UNIQUE clash on any identifier
+    retries once without the identifiers, so one row never stops a batch.
+    """
+    import sqlite3
+
+    from alma.core.paper_updates import refresh_title_keys
+    from alma.core.time import utcnow_iso
+
+    row = conn.execute("SELECT * FROM papers WHERE id = ?", (paper_id,)).fetchone()
+    if row is None:
+        return []
+    updates, labels = _merge_updates(dict(row), values, authoritative=authoritative)
+    oa = updates.get("openalex_id")
+    if oa and conn.execute(
+        "SELECT 1 FROM papers WHERE openalex_id = ? AND id <> ?", (oa, paper_id)
+    ).fetchone():
+        updates.pop("openalex_id")
+        labels.remove("openalex_id")
+    if not updates:
+        return []
+    now = utcnow_iso()
+
+    def write(changes: dict[str, Any]) -> None:
+        sets = {**changes, "fetched_at": now, "updated_at": now}
+        conn.execute(
+            f"UPDATE papers SET {', '.join(f'{c} = ?' for c in sets)} WHERE id = ?",
+            (*sets.values(), paper_id),
+        )
+
+    try:
+        write(updates)
+    except sqlite3.IntegrityError as exc:
+        logger.warning("persist: identifier clash on paper %s (%s); writing without identifiers", paper_id, exc)
+        for column in ("doi", "openalex_id", "semantic_scholar_id", "semantic_scholar_corpus_id"):
+            if column in updates:
+                updates.pop(column)
+                labels.remove(column)
+        if not updates:
+            return []
+        write(updates)
+    if "title" in updates:
+        refresh_title_keys(conn, [paper_id])  # the trigger cleared the dedup key
+    return labels
+
+
+def _insert_row(
+    conn, values: Mapping[str, Any], *, tier: str, origin: str, membership: str,
+    new_row: Mapping[str, Any],
+) -> str:
+    """Insert one new ``papers`` row: every column the payload states, in one statement."""
+    import uuid
+
+    from alma.core.paper_updates import refresh_title_keys
+    from alma.core.time import utcnow_iso
+
+    updates, _ = _merge_updates({}, values, authoritative=True)
+    now = utcnow_iso()
+    columns: dict[str, Any] = {
+        "id": str(new_row.get("id") or uuid.uuid4()),
+        **updates,
+        "created_at": now,
+        "updated_at": now,
+        "fetched_at": now,
+        **{k: v for k, v in new_row.items() if k != "id"},
+        "status": membership,
+        "added_from": origin,
+        "ingest_tier": tier,
+    }
+    conn.execute(
+        f"INSERT INTO papers ({', '.join(columns)}) VALUES ({', '.join('?' * len(columns))})",
+        tuple(columns.values()),
+    )
+    refresh_title_keys(conn, [columns["id"]])  # the dedup title key, owner core.paper_updates
+    return columns["id"]
+
+
+class _BatchIndex:
+    """Rows this persist call inserted, by identity key: a later twin in the batch lands on them."""
+
+    def __init__(self) -> None:
+        self._by: dict[tuple, str] = {}
+
+    @staticmethod
+    def _keys(values: Mapping[str, Any]) -> list[tuple]:
+        from alma.core.utils import normalize_title_key
+
+        keys: list[tuple] = []
+        if values.get("openalex_id"):
+            keys.append(("oa", str(values["openalex_id"]).upper()))
+        if values.get("doi"):
+            keys.append(("doi", str(values["doi"]).lower()))
+        if values.get("semantic_scholar_id"):
+            keys.append(("s2", str(values["semantic_scholar_id"])))
+        if values.get("title") and values.get("year") is not None:
+            keys.append(("title", int(values["year"]), normalize_title_key(values["title"])))
+        return keys
+
+    def find(self, values: Mapping[str, Any]) -> str | None:
+        return next((self._by[k] for k in self._keys(values) if k in self._by), None)
+
+    def add(self, values: Mapping[str, Any], paper_id: str) -> None:
+        for key in self._keys(values):
+            self._by.setdefault(key, paper_id)
+
+
+_SWEEPS = __import__("threading").local()
+
+
+def _schedule_sweep(conn, paper_ids: list[str], *, path: str, parent_job_id: str | None) -> None:
+    """ONE hydration sweep for what this unit enqueued, after its commit, nested under the caller's job.
+
+    Ids from every persist call of one write unit and one path accumulate; the
+    coalesced callback takes them all. Dropped with the unit on a rollback
+    (`db_write._deferred_rewind`); the durable ``pending`` ledger rows are then
+    still swept by ``drain_pending_hydration_periodic``.
+    """
+    from alma.core.db_write import run_after_gate_release
+
+    pending: dict = getattr(_SWEEPS, "pending", None) or {}
+    _SWEEPS.pending = pending
+    key = (path, parent_job_id)
+    pending.setdefault(key, set()).update(paper_ids)
+
+    def fire() -> None:
+        ids = sorted(pending.pop(key, set()))
+        if not ids:
+            return
+        try:
+            from alma.services.corpus_rehydrate import schedule_pending_hydration_sweep
+
+            schedule_pending_hydration_sweep(
+                reason=f"ingest:{path}", target_paper_ids=ids, parent_job_id=parent_job_id
+            )
+        except Exception as exc:  # noqa: BLE001 — the drain sweeps the durable ledger rows
+            logger.warning("ingest %s: hydration sweep not scheduled (%s); the drain will pick the rows up", path, exc)
+
+    run_after_gate_release(fire, conn=conn, label=f"ingest:{path}", coalesce_key=f"ingest:{path}:{parent_job_id}")
+
+
+def persist(
+    conn,
+    items: Sequence[IngestItem],
+    *,
+    tier: str,
+    origin: str,
+    path: str,
+    parent_job_id: str | None = None,
+    membership: str = "tracked",
+    sweep: bool = True,
+    upkeep: bool = True,
+) -> PersistOutcome:
+    """Store resolved papers: THE paper writer. DB only, inside the caller's write unit.
+
+    For each item, in order:
+
+    1. identity: a known ``paper_id`` (merge mode), else the dedup ladder
+       (`library.find_existing_paper_ids`, once for the whole batch), else a row
+       this call inserted for an earlier twin in the batch;
+    2. write: a match is merged (`_merge_updates`, one rule per column); a new
+       paper is inserted with every column its payload states, ``status =
+       membership``, ``added_from = origin`` (never NULL) and ``ingest_tier =
+       tier`` (an existing row keeps its tier and membership: promotion
+       belongs to `core.paper_tiers`' owners);
+    3. settle: component classification, group settle (`settle_new_paper_group`),
+       then the sidecars through `openalex.client.upsert_work_sidecars` for a
+       standalone root;
+    4. upkeep: the root is enqueued for hydration (`enqueue_pending_hydration`,
+       which skips LIGHT rows), and with ``sweep`` ONE target-scoped sweep is
+       scheduled after the commit, carrying ``parent_job_id`` so Activity nests
+       it under the caller's job. A caller that schedules its own single sweep
+       for a long loop passes ``sweep=False``; the ledger rows stay durable.
+       ``upkeep=False`` skips both: a row held for the user's review (a staged
+       import) is not enriched until it is confirmed.
+
+    Merge-mode items (``paper_id`` set) do steps 2 and the sidecars only.
+    Every item ends ``inserted``, ``matched`` or ``skipped`` with a reason
+    (``no_title``, ``paper_not_found``); nothing is dropped silently.
+
+    Raises ``RuntimeError`` outside a write unit (`core.db_write`): persist
+    never opens one and never touches the network.
+    """
+    from alma.application.library import find_existing_paper_ids
+    from alma.core.components import resolve_component
+    from alma.core.db_write import gate_held_by_current_thread
+    from alma.core.paper_groups import classify_preprint_source, settle_new_paper_group
+    from alma.core.paper_tiers import TIERS
+    from alma.openalex.client import upsert_work_sidecars
+    from alma.services.corpus_rehydrate import enqueue_pending_hydration
+
+    if not gate_held_by_current_thread():
+        raise RuntimeError(f"persist({path}) must run inside a write unit (core.db_write)")
+    if tier not in TIERS:
+        raise ValueError(f"unknown ingest tier {tier!r}; expected one of {TIERS}")
+    if not str(origin or "").strip():
+        raise ValueError("persist needs an origin: added_from is never NULL")
+    if membership not in PERSIST_MEMBERSHIPS:
+        raise ValueError(f"membership {membership!r} not in {sorted(PERSIST_MEMBERSHIPS)}")
+    for item in items:
+        if bad := set(item.new_row) - _NEW_ROW_COLUMNS:
+            raise ValueError(f"new_row columns not allowed: {sorted(bad)}")
+
+    outcome = PersistOutcome(path=path, parent_job_id=parent_job_id)
+    prepared = [(item, _column_values(item.work)) for item in items]
+    probes = [
+        {k: values.get(k) for k in ("openalex_id", "doi", "title", "year", "semantic_scholar_id")}
+        for item, values in prepared
+        if item.paper_id is None and values.get("title")
+    ]
+    answers = iter(find_existing_paper_ids(conn, probes) if probes else [])
+    batch = _BatchIndex()
+    hydrate: list[str] = []
+    for item, values in prepared:
+        authoritative = item.source == "openalex"
+        if item.paper_id is not None:
+            exists = conn.execute("SELECT 1 FROM papers WHERE id = ?", (item.paper_id,)).fetchone()
+            if exists is None:
+                outcome.results.append(PersistResult(item.key, "skipped", reason="paper_not_found"))
+                continue
+            filled = _merge_row(conn, item.paper_id, values, authoritative=authoritative)
+            result = PersistResult(item.key, "matched", item.paper_id, item.paper_id, fields_filled=filled)
+            result.sidecars = _write_sidecars(conn, upsert_work_sidecars, item.paper_id, item.work, result)
+            outcome.results.append(result)
+            continue
+        if not values.get("title"):
+            outcome.results.append(PersistResult(item.key, "skipped", reason="no_title"))
+            continue
+        existing = next(answers) or batch.find(values)
+
+        component_type, parent_paper_id = resolve_component(
+            conn,
+            doi=values.get("doi"),
+            work_type=values.get("work_type"),
+            relation_parent_doi=_text_of(item.work.get("relation_parent_doi") or item.work.get("parent_doi")) or None,
+            title=values["title"],
+        )
+        values = {
+            **values,
+            "component_type": component_type,
+            "parent_paper_id": parent_paper_id,
+            "preprint_source": classify_preprint_source(
+                values.get("doi"),
+                preprint_source=_text_of(item.work.get("preprint_source")) or None,
+                work_type=values.get("work_type"),
+                journal=values.get("journal"),
+            ),
+        }
+        if existing:
+            paper_id = str(existing)
+            result = PersistResult(item.key, "matched", paper_id,
+                                   fields_filled=_merge_row(conn, paper_id, values, authoritative=authoritative))
+        else:
+            paper_id = _insert_row(conn, values, tier=tier, origin=origin, membership=membership,
+                                   new_row=item.new_row)
+            batch.add(values, paper_id)
+            result = PersistResult(item.key, "inserted", paper_id)
+
+        stored = conn.execute(
+            "SELECT doi, component_type, parent_paper_id FROM papers WHERE id = ?", (paper_id,)
+        ).fetchone()
+        if stored is not None and stored["component_type"]:
+            # A figure / SI / dataset: absorbed into its parent or kept as an orphan; no sidecars, no upkeep.
+            result.component = True
+            result.root_id = settle_new_paper_group(
+                conn, paper_id, component_type=str(stored["component_type"]),
+                parent_paper_id=str(stored["parent_paper_id"] or "").strip() or None,
+                reason=f"ingest_component:{path}",
+            )
+            outcome.results.append(result)
+            continue
+        root = settle_new_paper_group(conn, paper_id, doi=None, reason=f"ingest:{path}", is_new=result.is_new)
+        result.root_id = root
+        # A re-delivered preprint describes the preprint: its sidecars must not
+        # replace those of the published root it resolved to.
+        if root == paper_id:
+            result.sidecars = _write_sidecars(conn, upsert_work_sidecars, paper_id, item.work, result)
+        if upkeep:
+            if authoritative and item.work.get("projection_complete"):
+                _stamp_openalex_fetched(conn, root, path=path)
+            if enqueue_pending_hydration(conn, root, auto_schedule=False):
+                hydrate.append(root)
+        outcome.results.append(result)
+    outcome.hydration_ids = list(dict.fromkeys(hydrate))
+    if sweep and outcome.hydration_ids:
+        _schedule_sweep(conn, outcome.hydration_ids, path=path, parent_job_id=parent_job_id)
+    return outcome
+
+
+def _unchanged_sidecars(conn, paper_id: str, payload: dict[str, Any]) -> None:
+    """Drop from ``payload`` each non-empty list the paper already holds as is.
+
+    A re-delivery of the same work then writes nothing (step 5 acceptance:
+    repeat delivery = zero writes) and reports no filled field, so a hydration
+    run can still say ``unchanged``. An author list is kept whenever the
+    paper's list is marked cut (it may complete it).
+    """
+    from alma.core.paper_field_state import authorships_incomplete
+    from alma.openalex.client import _normalize_openalex_author_id, _work_id_to_int
+
+    def stored(sql: str) -> set:
+        return {row[0] for row in conn.execute(sql, (paper_id,)).fetchall()}
+
+    topics = payload.get("topics")
+    if topics and {str(t.get("term") or "").strip() for t in topics if isinstance(t, dict)} == stored(
+        "SELECT term FROM publication_topics WHERE paper_id = ?"
+    ):
+        payload["topics"] = None
+    insts = payload.get("institutions")
+    if insts and {
+        str(i.get("id") or "").strip() or str(i.get("name") or "").strip() for i in insts if isinstance(i, dict)
+    } == stored(
+        "SELECT CASE WHEN COALESCE(institution_id, '') <> '' THEN institution_id ELSE institution_name END "
+        "FROM publication_institutions WHERE paper_id = ?"
+    ):
+        payload["institutions"] = None
+    people = payload.get("authorships")
+    if (
+        people
+        and payload.get("authorships_incomplete") is not True
+        and not authorships_incomplete(conn, paper_id)
+        and {
+            _normalize_openalex_author_id(str(a.get("openalex_id") or "")).lower()
+            for a in people
+            if isinstance(a, dict)
+        }
+        == {str(v).lower() for v in stored("SELECT openalex_id FROM publication_authors WHERE paper_id = ?")}
+    ):
+        payload["authorships"] = None
+    refs = payload.get("referenced_works")
+    if refs and {_work_id_to_int(str(r)) for r in refs} - {None} == stored(
+        "SELECT referenced_work_id FROM publication_references WHERE paper_id = ?"
+    ):
+        payload["referenced_works"] = None
+
+
+def _stamp_openalex_fetched(conn, paper_id: str, *, path: str) -> None:
+    """Record the OpenAlex metadata of a FULL paper as fetched: the payload was the whole projection.
+
+    Without this, `enqueue_pending_hydration` queued the very request whose
+    answer was just stored (118 row #1), and Health counted the paper's gaps
+    as pending work. Written only when the ledger does not already hold this
+    lookup as fetched (a re-delivery writes nothing); LIGHT papers keep no
+    ledger rows (`core.paper_tiers`).
+    """
+    from alma.services.corpus_rehydrate import (
+        METADATA_PURPOSE,
+        OPENALEX_SOURCE,
+        OPENALEX_WORKS_FIELDS_KEY,
+        _upsert_enrichment_status,
+        openalex_lookup_key,
+    )
+
+    row = conn.execute("SELECT openalex_id, ingest_tier FROM papers WHERE id = ?", (paper_id,)).fetchone()
+    if row is None or row["ingest_tier"] != "full" or not row["openalex_id"]:
+        return
+    lookup = openalex_lookup_key(str(row["openalex_id"]))
+    stamped = conn.execute(
+        "SELECT 1 FROM paper_enrichment_status WHERE paper_id = ? AND source = ? AND purpose = ? "
+        "AND lookup_key = ? AND fields_key = ? AND status IN ('enriched', 'unchanged')",
+        (paper_id, OPENALEX_SOURCE, METADATA_PURPOSE, lookup, OPENALEX_WORKS_FIELDS_KEY),
+    ).fetchone()
+    if not stamped:
+        _upsert_enrichment_status(conn, paper_id=paper_id, lookup_key=lookup, status="enriched",
+                                  reason=f"ingest:{path}")
+
+
+def _write_sidecars(conn, writer, paper_id: str, work: Mapping[str, Any], result: PersistResult) -> dict[str, int]:
+    """The payload's sidecars through the one sidecar writer; filled ones join ``fields_filled``."""
+    from alma.openalex.client import normalize_openalex_work_id
+
+    payload = _sidecar_payload(work)
+    _unchanged_sidecars(conn, paper_id, payload)
+    summary = writer(
+        conn,
+        paper_id,
+        work_id=normalize_openalex_work_id(_text_of(work.get("openalex_id"))) or None,
+        referenced_works_count=_int_of(work.get("referenced_works_count")),
+        **payload,
+    )
+    for name, count in summary.items():
+        if name != "refused" and int(count or 0) > 0:
+            result.fields_filled.append(f"sidecars.{name}")
+    if summary.get("refused"):
+        result.reason = "sidecars_refused"
+    return summary
+
+
+def merge_into_paper(
+    conn, paper_id: str, work: Mapping[str, Any], *, path: str, source: str = "openalex"
+) -> PersistResult:
+    """Merge one payload into a row the caller owns: :func:`persist` in merge mode.
+
+    For hydration, enrichment and title resolution, which already know the
+    paper and run its upkeep themselves. ``result.fields_filled`` names every
+    column and sidecar that changed (empty: nothing new).
+    """
+    [result] = persist(
+        conn, [IngestItem(work=work, key=paper_id, source=source, paper_id=paper_id)],
+        tier="full", origin=path, path=path,
+    ).results
+    return result
+
+
+def write_count(result: PersistResult) -> int:
+    """Rows a result wrote: one ``papers`` update when a column changed, plus each sidecar row."""
+    columns = any(not name.startswith("sidecars.") for name in result.fields_filled)
+    return int(columns) + sum(int(v or 0) for k, v in result.sidecars.items() if k != "refused")

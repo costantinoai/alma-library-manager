@@ -1321,9 +1321,8 @@ def _follow_author_from_paper_lookup(
     3. no stable id at all fails the job loudly with the reason.
     """
     from alma.api.scheduler import add_job_log
-    from alma.application.ingest import intent_for_paper, resolve_identities
+    from alma.application.ingest import IngestItem, intent_for_paper, persist, resolve_identities
     from alma.core.time import utcnow_iso
-    from alma.openalex.client import _normalize_work, upsert_work_sidecars
 
     paper_row = db.execute(
         "SELECT id, title, doi, openalex_id, semantic_scholar_id, semantic_scholar_corpus_id, year, journal, url "
@@ -1335,44 +1334,17 @@ def _follow_author_from_paper_lookup(
     (paper_resolution,) = resolve_identities(
         [intent_for_paper(paper_row)], observed_at=utcnow_iso(), title_search_budget=1
     )
-    openalex_record = paper_resolution.record("openalex")
-    resolved_work = _normalize_work(openalex_record.raw) if openalex_record and openalex_record.raw else {}
-    if resolved_work:
-        def _persist_paper() -> None:
-            db.execute(
-                """
-                UPDATE papers
-                SET openalex_id = COALESCE(NULLIF(openalex_id, ''), ?),
-                    doi = COALESCE(NULLIF(doi, ''), ?),
-                    abstract = COALESCE(NULLIF(abstract, ''), ?),
-                    year = COALESCE(year, ?),
-                    publication_date = COALESCE(NULLIF(publication_date, ''), ?),
-                    journal = COALESCE(NULLIF(journal, ''), ?),
-                    authors = COALESCE(NULLIF(authors, ''), ?)
-                WHERE id = ?
-                """,
-                (
-                    str(resolved_work.get("openalex_id") or "").strip() or None,
-                    str(resolved_work.get("doi") or "").strip() or None,
-                    str(resolved_work.get("abstract") or "").strip() or None,
-                    resolved_work.get("year"),
-                    str(resolved_work.get("publication_date") or "").strip() or None,
-                    str(resolved_work.get("journal") or "").strip() or None,
-                    str(resolved_work.get("authors") or "").strip() or None,
-                    paper_id,
-                ),
-            )
-            upsert_work_sidecars(
-                db,
-                paper_id,
-                work_id=str(resolved_work.get("openalex_id") or "") or None,
-                topics=resolved_work.get("topics"),
-                institutions=resolved_work.get("institutions"),
-                authorships=resolved_work.get("authorships"),
-                referenced_works=resolved_work.get("referenced_works"),
-            )
-
-        run_write_unit(db, _persist_paper, label="follow_from_paper:paper_enrich")
+    # Everything the bridges learned about the paper, through THE writer
+    # (merge mode: fill-only columns, sidecars including the authorships the
+    # next step reads).
+    item = IngestItem.from_resolution(paper_resolution, paper_id=paper_id)
+    resolved_work = dict(item.work) if item is not None and paper_resolution.record("openalex") else {}
+    if item is not None:
+        run_write_unit(
+            db,
+            lambda: persist(db, [item], tier="full", origin="follow_from_paper", path="follow_from_paper"),
+            label="follow_from_paper:paper_enrich",
+        )
     add_job_log(
         job_id,
         f"Paper in OpenAlex: {'found' if resolved_work else 'not found'} "

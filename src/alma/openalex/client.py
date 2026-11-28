@@ -13,7 +13,6 @@ import logging
 import re
 import sqlite3
 from collections.abc import Callable, Iterable
-from pathlib import Path
 from typing import Any, Literal, TypeVar
 
 from alma.core.author_record import (
@@ -22,17 +21,12 @@ from alma.core.author_record import (
     AuthorRecord,
     author_from_openalex,
 )
-from alma.core.components import resolve_component
 from alma.core.db_write import write_section
 from alma.core.fetch_outcome import IdentifierFetchOutcome, SourceRequestError, request_json
 from alma.core.network_policy import ExternalAccessError
 from alma.core.paper_groups import (
-    classify_preprint_source,
-    is_component_row,
     is_standalone_paper,
-    settle_new_paper_group,
 )
-from alma.core.paper_updates import fill_only_update_paper
 from alma.core.scholar_access import ScholarIntent, scholarly_client
 from alma.core.utils import (
     normalize_doi as _normalize_doi,
@@ -489,6 +483,7 @@ def upsert_work_sidecars(
     authorships: list[dict] | None = None,
     referenced_works: list[str] | None = None,
     authorships_incomplete: bool | None = None,
+    referenced_works_count: int | None = None,
 ) -> dict[str, int]:
     """Persist structured per-paper enrichment sidecars when available.
 
@@ -505,6 +500,13 @@ def upsert_work_sidecars(
     open mark is closed. ``None``: read from the list (`_normalize_work` tags
     each entry of a cut list with ``CUT_LIST_ENTRY_KEY``), so a caller that
     passes only the list is covered; an untagged list leaves the mark as it is.
+
+    An EMPTY ``referenced_works`` list from a work that advertises no references
+    (``referenced_works_count`` 0 or not given) is a complete answer: the paper
+    is stamped terminal in the references ledger (`_stamp_no_references`), the
+    same stamp the reference backfill writes, so it never waits in Health's
+    "missing references" for a fetch that cannot add anything. A work that
+    advertises references but delivered none is left for that backfill.
 
     A merged version or component gets none: a monitor re-delivers those works on
     every refresh, and the group repair would delete the rows again.
@@ -542,292 +544,33 @@ def upsert_work_sidecars(
         )
     if referenced_works is not None:
         summary["references"] = _upsert_referenced_works(conn, paper_id, referenced_works)
+        if not referenced_works and not referenced_works_count and work_id:
+            _stamp_no_references(conn, paper_id, work_id)
     return summary
 
 
-def _upsert_single_paper(conn: sqlite3.Connection, w: dict, *, tier: str = "full") -> str | None:
-    """Upsert a single paper (v3 schema). Returns paper_id (UUID) if successful.
+def _stamp_no_references(conn: sqlite3.Connection, paper_id: str, work_id: str) -> None:
+    """Stamp "OpenAlex lists no references" in the references ledger, once (no rewrite when stamped)."""
+    from alma.services.corpus_rehydrate import write_ledger
 
-    ``tier`` (``core.paper_tiers``) is the tier a NEW row is written in.
-    ``"light"`` stores identity, metadata and authorships with no upkeep (no
-    hydration ledger row). An existing row keeps its tier: a LIGHT delivery
-    never demotes a FULL paper, and a FULL delivery does not promote a LIGHT
-    one; promotion belongs to the follow / save / shown owners
-    (``paper_tiers.promote_to_full``).
-
-    Collision-safe since 2026-04-24: resolves existing rows via the canonical
-    triple (openalex_id, doi, title+year) with blank-string → NULL boundary
-    normalization, uses `INSERT OR IGNORE` on the new-row path so a parallel
-    writer doesn't blow the partial UNIQUE index, and catches per-paper
-    IntegrityError so a single collision doesn't abort multi-hour jobs.
-    """
-    import uuid
-
-    from alma.core.paper_tiers import TIERS
-    from alma.core.utils import clean_display_text, normalize_doi, resolve_existing_paper_id
-
-    if tier not in TIERS:
-        raise ValueError(f"unknown ingest tier {tier!r}; expected one of {TIERS}")
-    title = clean_display_text((w.get("title") or "").strip())
-    if not title:
-        return None
-
-    # Boundary-normalize:
-    #  - blank strings → None so the partial UNIQUE index on openalex_id
-    #    (WHERE openalex_id IS NOT NULL) can't collide on `''`.
-    #  - URL-form (`https://openalex.org/W...`) → bare `W...` so
-    #    `resolve_existing_paper_id` finds a row the DB stored in bare
-    #    form, and the partial UNIQUE index treats both forms as the
-    #    same value.  Prior to this (D-AUDIT-10 Phase B follow-up,
-    #    2026-04-25) the two forms lived side-by-side; a deep refresh
-    #    that resolved by DOI/title then set openalex_id to the bare
-    #    form would hit `UNIQUE constraint failed: papers.openalex_id`
-    #    against any row already storing the bare form.
-    openalex_id = normalize_openalex_work_id((w.get("openalex_id") or "").strip()) or None
-    doi = normalize_doi((w.get("doi") or "").strip()) or None
-    url = (w.get("pub_url") or "").strip()
-    journal = clean_display_text((w.get("journal") or "").strip())
-    authors_str = clean_display_text((w.get("authors") or "").strip())
-    abstract = clean_display_text((w.get("abstract") or "").strip())
-    year = w.get("year")
-    pub_date = w.get("publication_date")
-    work_type = str(w.get("work_type") or w.get("type") or "").strip() or None
-    component_type, parent_paper_id = resolve_component(
-        conn,
-        doi=doi,
-        work_type=work_type,
-        relation_parent_doi=w.get("relation_parent_doi"),
-        title=title,
-    )
-    preprint_source = classify_preprint_source(
-        doi,
-        preprint_source=w.get("preprint_source"),
-        work_type=work_type,
-        journal=journal,
-    )
-    topics = w.get("topics") or []
-    institutions = w.get("institutions") or []
-    authorships = w.get("authorships") or []
-    referenced_works = w.get("referenced_works") if isinstance(w.get("referenced_works"), list) else None
-
-    try:
-        cites = int(w.get("num_citations")) if w.get("num_citations") is not None else 0
-    except (ValueError, TypeError):
-        cites = 0
-
-    existing_paper_id = resolve_existing_paper_id(
-        conn,
-        openalex_id=openalex_id or "",
-        doi=doi or "",
-        title=title,
-        year=int(year) if isinstance(year, int) or (isinstance(year, str) and year.strip().isdigit()) else None,
-    )
-
-    is_new_row = existing_paper_id is None
-    # Canonical isoformat (no Z) — matches `core.utils.utcnow_iso` and
-    # the rest of the codebase. Avoids the half-Z / half-isoformat split
-    # that used to land in `papers.fetched_at` (Z) and `papers.updated_at`
-    # (no Z) on the same UPDATE.
-    now = utcnow_iso()
-    source_id = doi or url or title
-
-    if existing_paper_id:
-        # If the UPDATE would set a new openalex_id on a row whose own
-        # openalex_id is blank, first guard against the partial UNIQUE
-        # index firing on another row that already owns this openalex_id
-        # (preprint/journal twin that isn't merged yet).  Skipping the
-        # openalex_id overwrite for that iteration keeps the job making
-        # progress; preprint_dedup will collapse the twin later.
-        safe_openalex_id = openalex_id
-        if openalex_id:
-            twin = conn.execute(
-                "SELECT id FROM papers WHERE openalex_id = ? AND id != ?",
-                (openalex_id, existing_paper_id),
-            ).fetchone()
-            if twin is not None:
-                logger.debug(
-                    "Skipping openalex_id overwrite on %s — %s already owns %s",
-                    existing_paper_id,
-                    twin[0] if not isinstance(twin, sqlite3.Row) else twin["id"],
-                    openalex_id,
-                )
-                safe_openalex_id = None
-        # COALESCE each identifier so we don't clobber an already-hydrated row
-        # with a bare Scholar record that re-resolved into an OpenAlex match.
-        def _apply(include_identifiers: bool) -> None:
-            fill: dict[str, Any] = {
-                "authors": authors_str,
-                "journal": journal,
-                "abstract": abstract,
-                "url": url,
-                "publication_date": pub_date,
-                "work_type": work_type,
-                "preprint_source": preprint_source,
-            }
-            if component_type:
-                fill["component_type"] = component_type
-                if parent_paper_id:
-                    fill["parent_paper_id"] = parent_paper_id
-            if include_identifiers:
-                if doi is not None:
-                    fill["doi"] = doi
-                if safe_openalex_id is not None:
-                    fill["openalex_id"] = safe_openalex_id
-            fill_only_update_paper(
-                conn,
-                str(existing_paper_id),
-                fill_fields=fill,
-                fill_null_fields={"year": year, "source_id": source_id},
-                max_int_fields={"cited_by_count": cites},
-                always_fields={
-                    "title": title,
-                    "fetched_at": now,
-                    "updated_at": now,
-                },
-                touch_updated_at=False,
-            )
-
-        try:
-            _apply(include_identifiers=True)
-        except sqlite3.IntegrityError as exc:
-            # Last-line defence: some other UNIQUE constraint fired
-            # (e.g. a pre-heal URL-form row). Retry with all identifiers
-            # scrubbed so the row's non-identifier columns still update
-            # and the job keeps moving.  The identifier heal lives in
-            # `init_db_schema`; don't abort a multi-hour job on one row.
-            logger.warning(
-                "IntegrityError on papers UPDATE (id=%s, openalex_id=%s, doi=%s): %s — retrying without identifier overwrites",
-                existing_paper_id,
-                openalex_id,
-                doi,
-                exc,
-            )
-            _apply(include_identifiers=False)
-        paper_id = existing_paper_id
-    else:
-        paper_id = str(uuid.uuid4())
-        try:
-            conn.execute(
-                """INSERT OR IGNORE INTO papers (
-                    id, title, authors, year, journal, abstract, url, doi,
-                    publication_date, openalex_id, cited_by_count, source_id,
-                    fetched_at, created_at, updated_at, status, work_type,
-                    preprint_source, component_type, parent_paper_id, ingest_tier
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    paper_id, title, authors_str, year, journal, abstract, url, doi,
-                    pub_date, openalex_id, cites, source_id,
-                    now, now, now, 'tracked', work_type, preprint_source,
-                    component_type, parent_paper_id, tier,
-                ),
-            )
-        except sqlite3.IntegrityError as exc:
-            # Partial UNIQUE on openalex_id can still fire if a sibling writer
-            # won the race. Re-resolve and try the UPDATE path instead of
-            # tearing down the whole job.
-            logger.warning(
-                "IntegrityError on papers insert (openalex_id=%s, doi=%s): %s",
-                openalex_id,
-                doi,
-                exc,
-            )
-            existing_paper_id = resolve_existing_paper_id(
-                conn,
-                openalex_id=openalex_id or "",
-                doi=doi or "",
-                title=title,
-                year=int(year) if isinstance(year, int) or (isinstance(year, str) and year.strip().isdigit()) else None,
-            )
-            if existing_paper_id:
-                paper_id = existing_paper_id
-            else:
-                # Still can't find it — give up on this row, don't abort.
-                return None
-        else:
-            from alma.core.paper_updates import refresh_title_keys
-
-            refresh_title_keys(conn, [paper_id])  # the dedup title key, owner core.paper_updates
-
-    persisted = conn.execute(
-        "SELECT id, doi, work_type, preprint_source, component_type, "
-        "parent_paper_id FROM papers WHERE id = ?",
-        (paper_id,),
+    stamped = conn.execute(
+        "SELECT 1 FROM paper_enrichment_status WHERE paper_id = ? AND source = ? AND purpose = 'metadata' "
+        f"AND status IN ({', '.join('?' * len(_REFERENCES_TERMINAL_STATUSES))})",
+        (paper_id, _REFERENCES_SOURCE, *_REFERENCES_TERMINAL_STATUSES),
     ).fetchone()
-    # One settle step for every writer (see `settle_new_paper_group`): absorb or
-    # purge a component, else promote over a preprint twin and adopt orphan
-    # components against the surviving root.
-    if persisted is not None and is_component_row(persisted):
-        return settle_new_paper_group(
-            conn,
-            str(paper_id),
-            component_type=str(persisted["component_type"] or "component"),
-            parent_paper_id=str(persisted["parent_paper_id"] or "").strip() or None,
-            reason="openalex_component_ingest",
-        )
-
-    delivered_id = str(paper_id)
-    paper_id = settle_new_paper_group(
-        conn, delivered_id, doi=None, reason="openalex_ingest", is_new=is_new_row
+    if stamped:
+        return
+    write_ledger(
+        conn,
+        paper_id=paper_id,
+        source=_REFERENCES_SOURCE,
+        lookup_key=normalize_openalex_work_id(str(work_id)),
+        status="terminal_no_match",
+        reason="no_references",
+        fields_filled=[],
+        fields_key=_REFERENCES_FIELDS_KEY,
+        retry_after=None,
     )
-    # A re-delivered preprint describes the preprint: its topics and references
-    # must not replace those of the published root it resolved to.
-    if paper_id == delivered_id:
-        upsert_work_sidecars(
-            conn,
-            paper_id,
-            work_id=openalex_id,
-            topics=topics,
-            institutions=institutions,
-            authorships=authorships,
-            referenced_works=referenced_works,
-            authorships_incomplete=w.get("authorships_incomplete"),
-        )
-
-    try:
-        from alma.services.corpus_rehydrate import enqueue_pending_hydration
-
-        enqueue_pending_hydration(conn, str(paper_id))
-    except Exception as exc:
-        logger.debug("OpenAlex paper hydration enqueue skipped for %s: %s", paper_id, exc)
-
-    return paper_id
-
-
-def upsert_one_normalized_work(conn: sqlite3.Connection, work: dict) -> str | None:
-    """Upsert one already-normalized work into an open SQLite connection."""
-    _ensure_schema(conn)
-    return _upsert_single_paper(conn, work)
-
-
-def upsert_papers(works: Iterable[dict], db_path: Path = Path("./data/scholar.db")) -> int:
-    """Insert/replace works into papers DB (v3 schema).
-
-    Args:
-        works: Iterable of normalized work dicts (from _normalize_work or fetch_works_for_author).
-        db_path: Path to the unified scholar.db database.
-
-    Returns:
-        Number of papers successfully upserted.
-    """
-    from alma.core.database import connect_scholar_db
-
-    # `_upsert_single_paper` and the group primitives it calls read columns by
-    # NAME, so this connection MUST carry the Row factory — a bare
-    # `sqlite3.connect` here is what killed the periodic author refresh.
-    conn = connect_scholar_db(str(db_path))
-    try:
-        with conn:  # transaction scope: rolls back if a write raises
-            _ensure_schema(conn)
-            count = 0
-            for w in works:
-                if _upsert_single_paper(conn, w):
-                    count += 1
-            conn.commit()
-        return count
-    finally:
-        # The caller hands us a path, so we own the connection's lifetime — the
-        # periodic refresh calls this once per author and used to leak each one.
-        conn.close()
 
 
 def _run_chunked_parallel(
@@ -2088,6 +1831,11 @@ def _normalize_work(w: dict) -> dict:
     } if isinstance(pctile_raw, dict) else {}
 
     return {
+        # True when the raw work answers the whole works projection: OpenAlex
+        # returns every selected key (null included), so a work fetched with
+        # `_WORKS_SELECT_FIELDS` has them all. THE writer then records the
+        # OpenAlex metadata as fetched instead of queueing the same request.
+        "projection_complete": set(_WORKS_SELECT_FIELDS.split(",")) <= set(w or {}),
         "title": title,
         "authors": auths,
         "authorships": structured_authorships,

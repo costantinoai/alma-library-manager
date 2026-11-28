@@ -18,7 +18,7 @@ from alma.config import (
     get_fetch_year,
 )
 from alma.core.database import _init_authors_db
-from alma.openalex.client import fetch_works_for_author, upsert_papers
+from alma.openalex.client import fetch_works_for_author
 
 
 def _backend() -> str:
@@ -93,9 +93,25 @@ def fetch_publications_by_id(
     # Skip persistence when running in preview mode (test_fetching=True)
     test_fetching = getattr(args, "test_fetching", False)
     if not test_fetching:
-        from pathlib import Path as _Path
-        # Note: author_id association handled via publication_authors (from authorships)
-        upsert_papers(works, db_path=_Path(output_folder) / "scholar.db")
+        # Fetched above; stored now through THE paper writer on this function's
+        # own connection, in one gated section (author links come from the
+        # works' authorships).
+        from alma.application.ingest import IngestItem, persist
+        from alma.core.database import connect_scholar_db
+        from alma.core.db_write import write_section
+
+        conn = connect_scholar_db(f"{output_folder}/scholar.db")
+        try:
+            with write_section(conn, label="author refresh: store OpenAlex works"):
+                persist(
+                    conn,
+                    [IngestItem(work=w, key=str(w.get("openalex_id") or ""), source="openalex") for w in works],
+                    tier="full",
+                    origin="author_works",
+                    path="author_refresh",
+                )
+        finally:
+            conn.close()
     # Optionally filter by citations if requested
     if exclude_not_cited_papers:
         works = [w for w in works if (w.get("num_citations") or 0) > 0]

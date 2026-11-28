@@ -16,7 +16,7 @@ from alma.application.feed_query_language import (
     keyword_expression_matches,
     keyword_retrieval_query,
 )
-from alma.core.components import resolve_component
+from alma.application.ingest import job_id_of
 from alma.core.concurrency import bounded_thread_pool
 from alma.core.db_write import commit_unless_gated, write_in_timed_sections, write_section
 from alma.core.http_sources import (
@@ -24,9 +24,7 @@ from alma.core.http_sources import (
     openalex_usage_snapshot,
     source_diagnostics_scope,
 )
-from alma.core.paper_groups import settle_new_paper_group
 from alma.core.paper_tiers import promote_to_full
-from alma.core.paper_updates import fill_only_update_paper
 from alma.core.redaction import redact_sensitive_data, redact_sensitive_text
 from alma.core.settings_helpers import (
     setting_bool as _setting_bool,
@@ -40,12 +38,6 @@ from alma.core.settings_helpers import (
 from alma.core.settings_helpers import upsert_discovery_setting
 from alma.core.sql_helpers import standalone_paper_sql
 from alma.core.time import utcnow
-from alma.core.utils import (
-    clean_display_text,
-    normalize_doi,
-    bare_openalex_work_id,
-    resolve_existing_paper_id,
-)
 
 from . import feed_monitors as monitor_app
 from . import library as library_app
@@ -523,171 +515,50 @@ def _fetch_monitor_works(
     return fetched
 
 
-def _upsert_candidate_paper(
+def store_candidate_papers(
     db: sqlite3.Connection,
-    candidate: dict,
+    candidates: list[dict],
     *,
     now: str,
+    path: str = "feed",
     pending_hydration_ids: set[str] | None = None,
     candidate_outcomes: dict[str, int] | None = None,
-) -> str | None:
-    # Clean the display fields at the boundary: figure / SI titles arrive
-    # HTML-wrapped (`<p>…</p>`). The fill_only_update_paper path re-cleans
-    # (idempotent), but the direct INSERT below relies on this.
-    title = clean_display_text(str(candidate.get("title") or "").strip())
-    if not title:
-        if candidate_outcomes is not None:
-            candidate_outcomes["invalid_candidate"] = candidate_outcomes.get("invalid_candidate", 0) + 1
-        return None
+) -> list[str | None]:
+    """Store gathered candidates through THE paper writer; the row id per candidate (None: not stored).
 
-    openalex_id = bare_openalex_work_id(candidate.get("openalex_id"))
-    canonical_doi = normalize_doi(str(candidate.get("canonical_doi") or "").strip())
-    doi = normalize_doi(str(candidate.get("doi") or "").strip()) or canonical_doi or str(candidate.get("doi") or "").strip()
-    if canonical_doi and not doi:
-        doi = canonical_doi
-    publication_date = _candidate_publication_date(candidate)
-    try:
-        year = int(candidate.get("year")) if candidate.get("year") is not None and str(candidate.get("year")).strip() else None
-    except (TypeError, ValueError):
-        year = None
-    authors = clean_display_text(str(candidate.get("authors") or "").strip())
-    journal = clean_display_text(str(candidate.get("journal") or candidate.get("published_journal") or "").strip())
-    abstract = clean_display_text(str(candidate.get("abstract") or "").strip())
-    url = str(candidate.get("url") or "").strip()
-    try:
-        cited_by_count = int(candidate.get("cited_by_count") or 0)
-    except (TypeError, ValueError):
-        cited_by_count = 0
+    A candidate is the normalised-work vocabulary (`application.ingest`), as
+    every monitor source builds it. A new row is FULL, ``tracked``, from
+    ``feed``, stamped ``added_at`` (when Feed first saw it). Runs inside the
+    caller's write section. The hydration sweep is the caller's ONE sweep after
+    its loops (``pending_hydration_ids``), so ``sweep=False`` here.
+    """
+    from alma.application.ingest import IngestItem, persist
 
-    # OpenAlex `type`; falls back to a bare `type` key from non-author sources.
-    work_type = str(candidate.get("work_type") or candidate.get("type") or "").strip()
-
-    # Is this a paper, or a *part* of one (figure / SI / dataset / author
-    # response)? Components are upserted into the corpus but the `_insert_feed_item`
-    # gate keeps them out of the inbox; they surface inside the parent's popup.
-    component_type, parent_paper_id = resolve_component(
+    outcome = persist(
         db,
-        doi=doi,
-        work_type=work_type,
-        relation_parent_doi=str(candidate.get("parent_doi") or "").strip() or None,
-        title=title,
-    )
-
-    existing_paper_id = resolve_existing_paper_id(
-        db,
-        openalex_id=openalex_id,
-        doi=doi,
-        title=title,
-        year=year,
-    )
-
-    if existing_paper_id:
-        # `prefer_specific_date_fields` upgrades a stored YYYY-01-01
-        # year-only fallback when the candidate carries a full date,
-        # so older refreshes that only knew the year don't pin the
-        # paper to Jan 1 forever (see `tasks/lessons.md` →
-        # "Don't fabricate missing timestamps").
-        fill_only_update_paper(
-            db,
-            str(existing_paper_id),
-            fill_fields={
-                "authors": authors,
-                "journal": journal,
-                "abstract": abstract,
-                "url": url,
-                "doi": doi,
-                "openalex_id": openalex_id,
-                "work_type": work_type,
-            },
-            # Component facts are structural and set-once (skipped when None,
-            # so a normal paper is untouched and a re-classified parent link
-            # isn't churned).
-            fill_null_fields={
-                "year": year,
-                "component_type": component_type,
-                "parent_paper_id": parent_paper_id,
-            },
-            max_int_fields={"cited_by_count": cited_by_count},
-            prefer_specific_date_fields={"publication_date": publication_date or ""},
-        )
-        paper_id = str(existing_paper_id)
-    else:
-        paper_id = uuid.uuid4().hex
-        db.execute(
-            """INSERT OR IGNORE INTO papers
-               (id, title, authors, year, journal, abstract, url, doi, publication_date,
-                openalex_id, cited_by_count, work_type, component_type, parent_paper_id,
-                status, added_from, added_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'tracked', 'feed', ?)""",
-            (
-                paper_id,
-                title,
-                authors,
-                year,
-                journal,
-                abstract,
-                url,
-                doi,
-                publication_date,
-                openalex_id or None,
-                cited_by_count,
-                work_type or None,
-                component_type,
-                parent_paper_id,
-                now,
-            ),
-        )
-        from alma.core.paper_updates import refresh_title_keys
-
-        refresh_title_keys(db, [paper_id])  # the dedup title key, owner core.paper_updates
-
-    # Classification is a write invariant: a component strips its old
-    # vector/signal/cache immediately and consolidates into its root, while a
-    # journal arrival promotes an existing preprint group and adopts orphan
-    # components — before any new sidecar or Feed row can target the old root.
-    settle_new_paper_group(
-        db,
-        paper_id,
-        component_type=component_type,
-        parent_paper_id=parent_paper_id,
-        doi=doi,
-        reason="feed_component_ingest",
-        is_new=existing_paper_id is None,
-    )
-
-    try:
-        from alma.openalex.client import upsert_work_sidecars
-
-        if component_type is None:
-            upsert_work_sidecars(
-                db,
-                paper_id,
-                work_id=str(candidate.get("openalex_id") or "") or None,
-                topics=candidate.get("topics") if isinstance(candidate.get("topics"), list) else None,
-                institutions=candidate.get("institutions") if isinstance(candidate.get("institutions"), list) else None,
-                authorships=candidate.get("authorships") if isinstance(candidate.get("authorships"), list) else None,
-                referenced_works=candidate.get("referenced_works") if isinstance(candidate.get("referenced_works"), list) else None,
-                authorships_incomplete=candidate.get("authorships_incomplete"),
+        [
+            IngestItem(
+                work=candidate,
+                key=str(index),
+                source=str(candidate.get("source_api") or "").strip(),
+                new_row={"added_at": now},
             )
-    except Exception as exc:
-        logger.debug("Feed candidate sidecar upsert failed for %s: %s", paper_id, exc)
-    # Enqueue for cross-source metadata hydration so a Feed-discovered paper
-    # missing an abstract enters the rehydration runner's candidate pool.
-    # S-4: `auto_schedule=False` — writing the ledger row per candidate is
-    # cheap, but auto-scheduling per candidate fires one schedule_with_envelope
-    # + operation_status scan PER paper (N+1). The caller collects the new ids
-    # and fires ONE schedule_pending_hydration_sweep after the monitor loops.
-    try:
-        from alma.services.corpus_rehydrate import enqueue_pending_hydration
-
-        needs_hydration = component_type is None and enqueue_pending_hydration(
-            db, paper_id, auto_schedule=False
-        )
-        if needs_hydration and pending_hydration_ids is not None:
-            pending_hydration_ids.add(paper_id)
-    except Exception as exc:
-        logger.debug("Feed candidate hydration enqueue skipped for %s: %s", paper_id, exc)
-    return paper_id
+            for index, candidate in enumerate(candidates)
+        ],
+        tier="full",
+        origin="feed",
+        path=path,
+        sweep=False,
+    )
+    if pending_hydration_ids is not None:
+        pending_hydration_ids.update(outcome.hydration_ids)
+    out: list[str | None] = []
+    for result in outcome.results:
+        if result.action == "skipped" and candidate_outcomes is not None:
+            reason = "invalid_candidate" if result.reason == "no_title" else result.reason
+            candidate_outcomes[reason] = candidate_outcomes.get(reason, 0) + 1
+        out.append(result.paper_id)
+    return out
 
 
 def _insert_feed_item(
@@ -776,9 +647,9 @@ def _write_monitor_candidates(
 
     def _write_one(candidate: dict) -> None:
         nonlocal created
-        paper_id = _upsert_candidate_paper(
-            db, candidate, now=now, pending_hydration_ids=pending_hydration_ids, candidate_outcomes=candidate_outcomes
-        )
+        paper_id = store_candidate_papers(
+            db, [candidate], now=now, pending_hydration_ids=pending_hydration_ids, candidate_outcomes=candidate_outcomes
+        )[0]
         if paper_id and _insert_feed_item(
             db,
             paper_id=paper_id,
@@ -1981,8 +1852,14 @@ def _read_monitor_refresh_settings(discovery_settings: dict):
 
 def _normalize_author_work_to_candidate(work: dict) -> dict:
     """Map a normalized OpenAlex work to a feed candidate dict (shared by the
-    author-monitor loops in refresh_feed_inbox + refresh_feed_monitor)."""
+    author-monitor loops in refresh_feed_inbox + refresh_feed_monitor).
+
+    The whole work rides along (``**work``): THE paper writer stores every
+    field of the OpenAlex projection (`openalex/works_field_map.py`), not only
+    the ones the Feed card reads.
+    """
     return {
+        **work,
         "title": work.get("title"),
         "authors": work.get("authors"),
         "authorships": work.get("authorships") or [],
@@ -2403,6 +2280,7 @@ def refresh_feed_inbox(db: sqlite3.Connection, *, ctx=None) -> dict:
             schedule_pending_hydration_sweep(
                 reason="feed_refresh",
                 target_paper_ids=list(pending_hydration_ids),
+                parent_job_id=job_id_of(ctx),
             )
         except Exception as exc:
             logger.debug("Feed refresh hydration sweep skipped: %s", exc)
@@ -2776,6 +2654,7 @@ def refresh_feed_monitor(
             schedule_pending_hydration_sweep(
                 reason="feed_refresh",
                 target_paper_ids=list(pending_hydration_ids),
+                parent_job_id=job_id_of(ctx),
             )
         except Exception as exc:
             logger.debug("Feed monitor refresh hydration sweep skipped: %s", exc)

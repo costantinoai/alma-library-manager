@@ -12,14 +12,12 @@ import uuid
 
 from alma.application import paper_actions
 from alma.core import addons
-from alma.core.components import resolve_component
 from alma.core.paper_groups import (
     absorb_paper_group,
     record_paper_split,
     remove_paper_split,
     resolve_action_paper_id,
     resolve_paper_root_id,
-    settle_new_paper_group,
 )
 from alma.core.paper_tiers import promote_to_full, schedule_hydration_after_promotion
 from alma.core.sql_helpers import standalone_paper_sql
@@ -29,6 +27,7 @@ from alma.core.utils import (
     normalize_title_key,
     resolve_existing_paper_id,
     resolve_existing_paper_ids,
+    strong_identifiers_conflict,
 )
 
 logger = logging.getLogger(__name__)
@@ -254,7 +253,7 @@ def find_paper_by_title(db: sqlite3.Connection, title: str) -> dict | None:
 def find_existing_paper_ids(db: sqlite3.Connection, items: list[dict]) -> list[str | None]:
     """Which of these are already a paper here? THE dedup resolver, batched, read-only.
 
-    :func:`upsert_paper` matches in this order, and so does everything that asks
+    THE paper writer (`application.ingest.persist`) matches in this order, and so does everything that asks
     before saving (Discovery's slate selection, Find & Add): a candidate both
     call "new" can then never be saved onto a paper already chosen.
 
@@ -265,8 +264,9 @@ def find_existing_paper_ids(db: sqlite3.Connection, items: list[dict]) -> list[s
     1. the canonical triple (``core.utils.resolve_existing_paper_ids``:
        OpenAlex id, DOI, year + the stored title key);
     2. the Semantic Scholar paperId (index ``idx_papers_semantic_scholar_id``);
-    3. for a year-less item only, the exact title (index ``idx_papers_title``;
-       importer paths).
+    3. for a year-less item only, the title, case-insensitive (through the
+       stored key, index ``idx_papers_title_key_year``), skipping a row whose
+       DOI or OpenAlex id contradicts the item's (importer paths).
 
     Returns the matched row id per item (not its group root), ``None`` for new.
     The number of queries grows with the kinds of key asked, not with the
@@ -303,14 +303,63 @@ def find_existing_paper_ids(db: sqlite3.Connection, items: list[dict]) -> list[s
             if found[i] is None and ids["semantic_scholar_id"]:
                 found[i] = by_s2.get(str(ids["semantic_scholar_id"]))
 
-    # Step 3: a year-less item's exact title.
-    wanted = {ids["title"] for i, ids in enumerate(clean) if found[i] is None and ids["year"] is None and ids["title"]}
-    if wanted:
-        by_title = _first_by("title", wanted)
-        for i, ids in enumerate(clean):
-            if found[i] is None and ids["year"] is None and ids["title"]:
-                found[i] = by_title.get(str(ids["title"]))
+    # Step 3: a year-less item's title, case-insensitive, through the stored
+    # key (`papers.title_key`, index `idx_papers_title_key_year`), the oldest
+    # row first, skipping rows whose strong identifiers disagree (an import
+    # with DOI X never lands on a same-title row with DOI Y).
+    pending = [i for i, ids in enumerate(clean) if found[i] is None and ids["year"] is None and ids["title"]]
+    wanted_keys = sorted({normalize_title_key(str(clean[i]["title"])) for i in pending} - {""})
+    rows_by_key: dict[str, list] = {}
+    for chunk in _chunks(wanted_keys):
+        rows = db.execute(
+            f"SELECT id, title, title_key, doi, openalex_id FROM papers WHERE title_key IN "
+            f"({','.join('?' * len(chunk))}) ORDER BY rowid",
+            chunk,
+        ).fetchall()
+        for row in rows:
+            rows_by_key.setdefault(str(row[2]), []).append(row)
+    # Rows whose key is not computed yet (a raw writer; the drain keys them
+    # later): read through the title_key index's NULL entries, keyed here.
+    wanted_lower = sorted({str(clean[i]["title"]).strip().lower() for i in pending})
+    for chunk in _chunks(wanted_lower):
+        rows = db.execute(
+            f"SELECT id, title, title_key, doi, openalex_id FROM papers WHERE title_key IS NULL "
+            f"AND lower(title) IN ({','.join('?' * len(chunk))}) ORDER BY rowid",
+            chunk,
+        ).fetchall()
+        for row in rows:
+            rows_by_key.setdefault(normalize_title_key(str(row[1] or "")), []).append(row)
+    for i in pending:
+        ids = clean[i]
+        wanted_title = str(ids["title"]).strip().lower()
+        for row in rows_by_key.get(normalize_title_key(str(ids["title"])), ()):
+            if str(row[1] or "").strip().lower() != wanted_title:
+                continue
+            if strong_identifiers_conflict(
+                incoming_doi=ids["doi"],
+                incoming_openalex_id=ids["openalex_id"],
+                candidate_doi=row[3],
+                candidate_openalex_id=row[4],
+            ):
+                continue
+            found[i] = str(row[0])
+            break
     return found
+
+
+def find_existing_paper_root(
+    db: sqlite3.Connection,
+    *,
+    doi: str | None = None,
+    openalex_id: str | None = None,
+    title: str | None = None,
+    year: int | None = None,
+) -> str | None:
+    """One item through :func:`find_existing_paper_ids`, answered by its group root (None: new)."""
+    [found] = find_existing_paper_ids(
+        db, [{"doi": doi, "openalex_id": openalex_id, "title": title, "year": year}]
+    )
+    return resolve_paper_root_id(db, found, strict=False) if found else None
 
 
 # Name connectives + particles that are NOT identifying — they recur across
@@ -567,60 +616,6 @@ def resolve_library_save_target(db: sqlite3.Connection, paper_id: str) -> tuple[
     return root_id, True
 
 
-def create_paper(db: sqlite3.Connection, **kwargs) -> str:
-    """Insert a new paper. Returns the paper ID.
-
-    Required: title
-    Optional: all other paper fields
-    """
-    _normalize_paper_identifiers(kwargs)
-    relation_parent_doi = kwargs.pop("relation_parent_doi", None)
-    component_type = kwargs.get("component_type")
-    parent_paper_id = kwargs.get("parent_paper_id")
-    if not component_type:
-        component_type, resolved_parent = resolve_component(
-            db,
-            doi=kwargs.get("doi"),
-            work_type=kwargs.get("work_type"),
-            relation_parent_doi=relation_parent_doi,
-            title=kwargs.get("title"),
-        )
-        if component_type:
-            kwargs["component_type"] = component_type
-            kwargs["parent_paper_id"] = parent_paper_id or resolved_parent
-            parent_paper_id = kwargs["parent_paper_id"]
-    paper_id = kwargs.pop("id", None) or str(uuid.uuid4())
-    kwargs.setdefault("status", TRACKED_STATUS)
-    kwargs.setdefault("created_at", utcnow().isoformat())
-    kwargs.setdefault("updated_at", utcnow().isoformat())
-
-    # Serialize JSON fields
-    for json_field in ("keywords", "sdgs", "counts_by_year"):
-        val = kwargs.get(json_field)
-        if val is not None and not isinstance(val, str):
-            kwargs[json_field] = json.dumps(val)
-
-    columns = ["id"] + list(kwargs.keys())
-    placeholders = ", ".join(["?"] * len(columns))
-    col_str = ", ".join(columns)
-    values = [paper_id] + list(kwargs.values())
-
-    db.execute(f"INSERT INTO papers ({col_str}) VALUES ({placeholders})", values)
-    from alma.core.paper_updates import refresh_title_keys
-
-    refresh_title_keys(db, [paper_id])  # the dedup title key, owner core.paper_updates
-    settle_new_paper_group(
-        db,
-        paper_id,
-        component_type=component_type,
-        parent_paper_id=str(parent_paper_id) if parent_paper_id else None,
-        doi=kwargs.get("doi"),
-        reason="paper_create_component",
-        is_new=True,
-    )
-    return paper_id
-
-
 def _schedule_pending_hydration(
     db: sqlite3.Connection, paper_id: str, *, auto_schedule: bool = True
 ) -> None:
@@ -642,87 +637,6 @@ def _schedule_pending_hydration(
         enqueue_pending_hydration(db, paper_id, auto_schedule=auto_schedule)
     except Exception as exc:
         logger.debug("enqueue_pending_hydration skipped for %s: %s", paper_id, exc)
-
-
-def upsert_paper(db: sqlite3.Connection, *, auto_schedule_hydration: bool = True, **kwargs) -> str:
-    """Insert or update a paper. Deduplicates via the canonical triple
-    (openalex_id → doi → year+normalized_title) plus a semantic_scholar_id
-    side-channel and a year-less title fallback.
-
-    Returns the paper ID (existing or new).
-    """
-    _normalize_paper_identifiers(kwargs)
-    relation_parent_doi = kwargs.pop("relation_parent_doi", None)
-    component_type = kwargs.get("component_type")
-    parent_paper_id = kwargs.get("parent_paper_id")
-    if not component_type:
-        component_type, resolved_parent = resolve_component(
-            db,
-            doi=kwargs.get("doi"),
-            work_type=kwargs.get("work_type"),
-            relation_parent_doi=relation_parent_doi,
-            title=kwargs.get("title"),
-        )
-        if component_type:
-            kwargs["component_type"] = component_type
-            kwargs["parent_paper_id"] = parent_paper_id or resolved_parent
-            parent_paper_id = kwargs["parent_paper_id"]
-
-    # One identity question, shared with every caller that asks before saving
-    # (find_existing_paper_ids: canonical triple, then S2 paperId, then the
-    # exact title for a year-less item).
-    paper_id = find_existing_paper_ids(db, [kwargs])[0]
-    existing = get_paper(db, paper_id) if paper_id else None
-
-    if existing:
-        paper_id = existing["id"]
-        # Update non-null fields (don't overwrite existing data with None)
-        updates = {}
-        for key, val in kwargs.items():
-            if val is not None and key not in ("id", "created_at"):
-                # External upserts must not undo explicit membership decisions.
-                if key == "status" and str(existing.get("status") or "").strip().lower() in {
-                    LIBRARY_STATUS,
-                    DISMISSED_STATUS,
-                    REMOVED_STATUS,
-                }:
-                    continue
-                # Serialize JSON fields
-                if key in ("keywords", "sdgs", "counts_by_year") and not isinstance(val, str):
-                    val = json.dumps(val)
-                updates[key] = val
-
-        if updates:
-            if _should_invalidate_embedding(existing, updates):
-                _invalidate_embedding_artifacts(db, paper_id)
-            updates["updated_at"] = utcnow().isoformat()
-            set_clause = ", ".join(f"{k} = ?" for k in updates.keys())
-            db.execute(
-                f"UPDATE papers SET {set_clause} WHERE id = ?",
-                list(updates.values()) + [paper_id],
-            )
-        root_id = settle_new_paper_group(
-            db,
-            paper_id,
-            component_type=component_type,
-            parent_paper_id=str(parent_paper_id) if parent_paper_id else None,
-            doi=kwargs.get("doi"),
-            reason="paper_upsert_component",
-        )
-        if component_type:
-            return root_id
-        _schedule_pending_hydration(
-            db, root_id, auto_schedule=auto_schedule_hydration
-        )
-        return root_id
-    else:
-        new_id = create_paper(db, **kwargs)
-        if not component_type:
-            new_id = resolve_paper_root_id(db, new_id, strict=False)
-            _schedule_pending_hydration(
-                db, new_id, auto_schedule=auto_schedule_hydration
-            )
-        return new_id
 
 
 def update_paper(db: sqlite3.Connection, paper_id: str, **kwargs) -> bool:

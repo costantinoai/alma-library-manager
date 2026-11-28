@@ -415,9 +415,8 @@ def persist_capture(
       ``unresolved`` nothing upstream recognised it — kept for hand-fixing
       ``error``      resolution failed; retryable on a later sweep
     """
-    from alma.application.feed import _upsert_candidate_paper
+    from alma.application.ingest import IngestItem, persist
     from alma.application.paper_actions import LIBRARY_STATUS, promote_to_inbox
-    from alma.openalex.client import _upsert_single_paper
 
     extracted = resolved.extracted
     if resolved.empty:
@@ -434,8 +433,19 @@ def persist_capture(
     normalized = resolved.normalized
     match_source = resolved.match_source
 
+    def _store(work: dict, source: str) -> str | None:
+        # THE paper writer; a new row is first seen from this channel.
+        [result] = persist(
+            db,
+            [IngestItem(work=work, key=message.external_id, source=source)],
+            tier="full",
+            origin=message.channel,
+            path="inbox_capture",
+        ).results
+        return result.root_id
+
     if normalized:
-        paper_id = _upsert_single_paper(db, normalized)
+        paper_id = _store(normalized, "openalex")
         title = str(normalized.get("title") or "") or None
     else:
         # OpenAlex missed. Keep the capture if we have enough to make a row:
@@ -450,16 +460,14 @@ def persist_capture(
                     f"(tried: {match_source})"
                 ),
             )
-        paper_id = _upsert_candidate_paper(
-            db,
+        paper_id = _store(
             {
                 "title": extracted.doi or extracted.url or "",
                 "doi": extracted.doi,
                 "openalex_id": extracted.openalex_id,
                 "url": extracted.url,
-                "source_api": message.channel,
             },
-            now=utcnow().isoformat(),
+            message.channel,
         )
         title = None
 
@@ -502,10 +510,13 @@ def capture_message(
 ) -> CaptureResult:
     """Resolve and persist one message — the convenience form.
 
-    Equivalent to :func:`resolve_message` followed by :func:`persist_capture`.
-    The caller still owns the transaction. Production sweeps use the two-phase
-    form directly so the network call happens strictly outside the write window
-    (`services.inbox_sweep`); this wrapper is for callers that already hold no
+    Equivalent to :func:`resolve_message` (network, no transaction) followed
+    by :func:`persist_capture` in its own write unit. Production sweeps use the
+    two-phase form directly so the paper and its ledger row share one window
+    (`services.inbox_sweep`); this wrapper is for callers that hold no
     transaction and want one call.
     """
-    return persist_capture(db, message, resolve_message(message))
+    from alma.core.db_write import run_write_unit
+
+    resolved = resolve_message(message)
+    return run_write_unit(db, lambda: persist_capture(db, message, resolved), label="inbox capture")

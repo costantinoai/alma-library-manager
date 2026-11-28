@@ -33,6 +33,7 @@ from alma.discovery.scoring import (
 from alma.discovery.semantic_scholar import upsert_specter2_embedding
 
 from .. import library as library_app
+from ..ingest import IngestItem, persist
 from .branch_attribution import attribute_candidate, branch_coverage
 from .branch_identity import branch_structure_report, persist_branch_identities
 from .calibration import ensure_calibration  # also registers the scoring:calibration view
@@ -1794,31 +1795,27 @@ def _materialize_slate(
         incoming_id = str(candidate.get("paper_id") or "").strip()
         paper_id = incoming_id
         if not paper_id:
-            paper_id = library_app.upsert_paper(
+            # THE paper writer: every field the candidate carries (the frontier
+            # keeps the whole normalised work), sidecars included. The refresh
+            # fires ONE target-scoped sweep after this loop (sweep=False).
+            [stored] = persist(
                 db,
-                auto_schedule_hydration=False,
-                title=candidate["title"],
-                authors=candidate.get("authors"),
-                abstract=candidate.get("abstract"),
-                year=candidate.get("year"),
-                journal=candidate.get("journal"),
-                url=candidate.get("url"),
-                doi=candidate.get("doi"),
-                openalex_id=candidate.get("openalex_id"),
-                semantic_scholar_id=candidate.get("semantic_scholar_id"),
-                semantic_scholar_corpus_id=candidate.get(
-                    "semantic_scholar_corpus_id"
-                ),
-                cited_by_count=int(candidate.get("cited_by_count") or 0),
-                tldr=(candidate.get("tldr") or None),
-                influential_citation_count=(
-                    int(candidate["influential_citation_count"])
-                    if candidate.get("influential_citation_count") is not None
-                    else None
-                ),
-                status="tracked",
-                added_from="discovery",
-            )
+                [IngestItem(
+                    work=candidate,
+                    key=_candidate_key(candidate),
+                    source=str(candidate.get("source_api") or "").strip(),
+                )],
+                tier="full",
+                origin="discovery",
+                path="discovery_slate",
+                sweep=False,
+            ).results
+            if stored.root_id is None:
+                # A candidate without a title cannot be a paper: counted, not shown.
+                skipped_at_save += 1
+                logger.warning("lens slate: candidate %r not stored (%s)", _candidate_key(candidate), stored.reason)
+                continue
+            paper_id = stored.root_id
         paper_id = resolve_paper_root_id(db, paper_id, strict=False)
         # Name both sides, so an occurrence carries its own diagnosis: was the
         # second a new candidate the upsert matched to a staged paper (no
@@ -1917,8 +1914,8 @@ def _persist_refresh(
 
     # 50-L NOTE (audited 2026-07-25): candidates already arrive enriched via
     # the ONE canonical route — the staging loop above persists EVERYTHING the
-    # retrieval APIs returned (upsert_paper: abstract/tldr/ids, nothing
-    # discarded; upsert_specter2_embedding: source vectors), upsert_paper
+    # retrieval APIs returned (ingest.persist: every column and sidecar, nothing
+    # discarded; upsert_specter2_embedding: source vectors), persist
     # writes the durable enrichment ledger rows (auto_schedule_hydration=False
     # defers scheduling), and ONE bounded target-scoped
     # schedule_pending_hydration_sweep fires after the loop (S-4/S-9). The

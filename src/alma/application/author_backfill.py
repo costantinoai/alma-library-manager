@@ -60,8 +60,6 @@ from alma.core.paper_groups import is_standalone_paper
 from alma.core.sql_helpers import standalone_paper_sql
 from alma.core.utils import (
     canonical_lookup_doi,
-    normalize_doi,
-    resolve_existing_paper_id,
 )
 from alma.discovery import semantic_scholar
 from alma.openalex import client as openalex_client
@@ -823,7 +821,7 @@ def refresh_author_works_and_vectors(
         author_display = str((profile.value("name") if profile is not None else "") or "").strip()
 
         def _write_work(work: dict) -> None:
-            paper_id, is_new = _upsert_work(conn, work, now=now_iso)
+            paper_id, is_new = _upsert_work(conn, work, now=now_iso, sweep=False)
             if paper_id is None:
                 return
             summary["papers_new" if is_new else "papers_updated"] += 1
@@ -863,17 +861,14 @@ def refresh_author_works_and_vectors(
         # for genuinely-missing fields, so fully-hydrated works cost nothing.
         if new_paper_ids:
             try:
-                from alma.services.corpus_rehydrate import (
-                    enqueue_pending_hydration,
-                    schedule_pending_hydration_sweep,
-                )
+                from alma.application.ingest import job_id_of
+                from alma.services.corpus_rehydrate import schedule_pending_hydration_sweep
 
-                with write_section(conn, label="author_backfill enrich enqueue"):
-                    for pid in new_paper_ids:
-                        enqueue_pending_hydration(conn, pid, auto_schedule=False)
+                # The writer enqueued them already; this is the run's ONE sweep.
                 schedule_pending_hydration_sweep(
                     reason="author_backfill",
                     target_paper_ids=new_paper_ids,
+                    parent_job_id=job_id_of(ctx),
                 )
             except Exception as exc:
                 _log("enrich_enqueue_skipped", f"Author enrichment enqueue skipped: {exc}")
@@ -1175,7 +1170,7 @@ def seed_papers_for_author(
             for work in ordered:
                 if len(landed) >= needed:
                     break
-                paper_id, _is_new = _upsert_work(conn, work, now=now_iso)
+                paper_id, _is_new = _upsert_work(conn, work, now=now_iso, path="seed")
                 if paper_id is None or paper_id in seen_paper_ids:
                     continue
                 seen_paper_ids.add(paper_id)
@@ -1424,50 +1419,34 @@ def _log_batch_step(ctx: Any | None, step: str, message: str) -> None:
 
 
 def _upsert_work(
-    conn: sqlite3.Connection, work: dict, *, now: str, tier: str = "full"
+    conn: sqlite3.Connection,
+    work: dict,
+    *,
+    now: str,
+    tier: str = "full",
+    path: str = "author_works",
+    sweep: bool = True,
 ) -> tuple[str | None, bool]:
-    """Upsert one OpenAlex work into `papers`. Returns (paper_id, is_new).
+    """Store one OpenAlex work through THE paper writer. Returns (root paper_id, is_new).
 
-    ``tier`` is the ingest tier of a NEW row (``core.paper_tiers``); see
-    ``_upsert_single_paper``.
-
-    Delegates to `openalex.client._upsert_single_paper` so every
-    OpenAlex paper insert in the codebase runs through the same
-    collision-safe pipeline: boundary-normalize blank and URL-form
-    identifiers, dedup via `resolve_existing_paper_id`, use
-    `INSERT OR IGNORE`, and rescue `IntegrityError` on both INSERT and
-    UPDATE paths (D-AUDIT-10 Phase B + 2026-04-25 follow-up).  Prior
-    to this delegation `author_backfill.py` kept its own UPDATE
-    without either the URL-form normalization or the partial-UNIQUE
-    twin check, which surfaced as
-    `UNIQUE constraint failed: papers.openalex_id` on the 2026-04-24
-    single-author deep refresh.  The `is_new` flag is derived from a
-    cheap pre-call `resolve_existing_paper_id` lookup.
+    ``tier`` is the ingest tier of a NEW row (``core.paper_tiers``). ``sweep``:
+    see `application.ingest.persist` (False when the caller schedules its own
+    single sweep for the whole run). ``now`` is unused (the writer stamps its
+    own time) and kept for the callers' signature.
     """
-    from alma.openalex.client import (
-        _upsert_single_paper,
-        normalize_openalex_work_id,
-    )
+    from alma.application.ingest import IngestItem, persist
 
-    title = str(work.get("title") or "").strip()
-    if not title:
+    [result] = persist(
+        conn,
+        [IngestItem(work=work, key=str(work.get("openalex_id") or ""), source="openalex")],
+        tier=tier,
+        origin="author_works",
+        path=path,
+        sweep=sweep,
+    ).results
+    if result.root_id is None:
         return None, False
-
-    oa_norm = normalize_openalex_work_id(str(work.get("openalex_id") or "").strip()) or ""
-    doi_norm = normalize_doi(str(work.get("doi") or "").strip()) or ""
-    year_raw = work.get("year")
-    try:
-        year = int(year_raw) if year_raw is not None and str(year_raw).strip() else None
-    except (TypeError, ValueError):
-        year = None
-
-    pre_existing = resolve_existing_paper_id(
-        conn, openalex_id=oa_norm, doi=doi_norm, title=title, year=year
-    )
-    paper_id = _upsert_single_paper(conn, work, tier=tier)
-    if paper_id is None:
-        return None, False
-    return str(paper_id), pre_existing is None
+    return str(result.root_id), result.is_new
 
 
 def _ensure_authorship_row(

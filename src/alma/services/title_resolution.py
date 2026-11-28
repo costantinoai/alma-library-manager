@@ -708,8 +708,7 @@ def _apply_openalex_title_match(
     and return the owner id so the caller stamps a terminal ``duplicate_merged``
     ledger row on the now-hidden loser. Writing the openalex_id onto this row
     would instead trip the UNIQUE ``idx_papers_openalex_id`` and abort the batch."""
-    from alma.application.paper_metadata import merge_openalex_work_metadata
-    from alma.core.paper_updates import fill_only_update_paper
+    from alma.application.ingest import merge_into_paper
     from alma.openalex.client import _normalize_work
     from alma.services.corpus_rehydrate import _upsert_enrichment_status, openalex_lookup_key
 
@@ -740,22 +739,13 @@ def _apply_openalex_title_match(
             )
             return [], owner_id
 
-    fill_fields: dict[str, str] = {}
-    if oa_id:
-        fill_fields["openalex_id"] = oa_id
+    # The search response already carries the full works projection: THE
+    # writer merges it now (ids included, fill-only), so Phase 1 does not
+    # re-fetch the same work by openalex_id.
+    work = _normalize_work(raw_work)
     if new_doi:
-        fill_fields["doi"] = new_doi
-    fields_filled: list[str] = []
-    if fill_fields:
-        for f in (fill_only_update_paper(conn, paper_id, fill_fields=fill_fields) or []):
-            fields_filled.append(str(f))
-
-    # The search response already carries the full works projection — merge it
-    # now instead of letting Phase 1 re-fetch the same work by openalex_id.
-    merge_summary = merge_openalex_work_metadata(conn, paper_id, _normalize_work(raw_work))
-    for f in (merge_summary.get("fields_filled") or []):
-        if str(f) not in fields_filled:
-            fields_filled.append(str(f))
+        work["doi"] = new_doi
+    fields_filled = [str(f) for f in merge_into_paper(conn, paper_id, work, path="title_resolution").fields_filled]
 
     if oa_id:
         _upsert_enrichment_status(
@@ -779,56 +769,22 @@ def _apply_s2_title_match(
     ``enriched`` so the rehydrate Phase-1.5 selector doesn't re-fetch the
     same record (B1 twin of ``_apply_openalex_title_match``).
     Returns ``(fields_filled, vector_stored)``."""
-    from alma.core.paper_updates import fill_only_update_paper
+    from alma.application.ingest import merge_into_paper
     from alma.services.corpus_rehydrate import (
         S2_SOURCE,
         _s2_lookup_key_for_values,
         write_ledger,
     )
 
-    new_s2_id = str(candidate.get("semantic_scholar_id") or "").strip()
-    new_doi = canonical_lookup_doi(str(candidate.get("doi") or "")) or ""
-    new_abstract = str(candidate.get("abstract") or "").strip()
-    new_url = str(candidate.get("url") or "").strip()
-    try:
-        year = int(candidate.get("year")) if candidate.get("year") is not None else None
-    except (TypeError, ValueError):
-        year = None
-    try:
-        cited_by = int(candidate.get("cited_by_count") or 0)
-    except (TypeError, ValueError):
-        cited_by = 0
-    try:
-        influential = int(candidate.get("influential_citation_count") or 0)
-    except (TypeError, ValueError):
-        influential = 0
+    # THE writer, merge mode: ids, text, date and counters fill-only, the
+    # counters by max (S2 is not the authority for OpenAlex-owned columns).
+    work = dict(candidate)
+    work["doi"] = canonical_lookup_doi(str(candidate.get("doi") or "")) or ""
     fields_filled = [
         str(f)
-        for f in (
-            fill_only_update_paper(
-                conn,
-                paper_id,
-                fill_fields={
-                    "semantic_scholar_id": new_s2_id,
-                    "semantic_scholar_corpus_id": str(
-                        candidate.get("semantic_scholar_corpus_id") or ""
-                    ).strip(),
-                    "doi": new_doi,
-                    "abstract": new_abstract,
-                    "url": new_url,
-                    "publication_date": str(candidate.get("publication_date") or "").strip(),
-                    "source_id": new_doi or new_url or str(candidate.get("title") or "").strip(),
-                    "tldr": str(candidate.get("tldr") or "").strip(),
-                },
-                fill_null_fields={"year": year},
-                max_int_fields={
-                    "cited_by_count": cited_by,
-                    "influential_citation_count": influential,
-                },
-                always_fields={"fetched_at": utcnow().isoformat()},
-            )
-            or []
-        )
+        for f in merge_into_paper(
+            conn, paper_id, work, path="title_resolution", source="semantic_scholar"
+        ).fields_filled
     ]
     vector_stored = False
     vector = candidate.get("specter2_embedding")

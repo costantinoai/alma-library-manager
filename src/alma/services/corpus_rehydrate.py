@@ -16,7 +16,7 @@ from collections.abc import Callable
 from datetime import timedelta
 from typing import Any
 
-from alma.application.paper_metadata import merge_openalex_work_metadata
+from alma.application.ingest import merge_into_paper, write_count
 from alma.core.db_write import write_section
 from alma.core.fetch_outcome import SourceRequestError
 from alma.core.fetch_pipeline import FetchError, run_fetch_write_pipeline
@@ -2068,11 +2068,11 @@ def run_corpus_metadata_rehydration(
                         continue
 
                     normalized = _normalize_work(raw_work)
-                    merge_summary = merge_openalex_work_metadata(conn, paper_id, normalized)
-                    fields_filled = [str(field) for field in merge_summary.get("fields_filled") or []]
+                    merged = merge_into_paper(conn, paper_id, normalized, path="rehydrate")
+                    fields_filled = [str(field) for field in merged.fields_filled]
                     for field in fields_filled:
                         field_counts[field] += 1
-                    db_writes = int(merge_summary.get("db_writes") or 0)
+                    db_writes = write_count(merged)
                     summary["db_writes"] += db_writes
                     if fields_filled:
                         status_value = "enriched"
@@ -2883,22 +2883,21 @@ def _resolve_identifiers_via_title(
                 best_s2_score = score
 
         if best_s2 is not None:
-            from alma.core.paper_updates import fill_only_update_paper
             from alma.core.utils import canonical_lookup_doi as _canonical
 
             new_s2_id = str(best_s2.get("semantic_scholar_id") or "").strip()
             new_doi = _canonical(str(best_s2.get("doi") or "")) or ""
             if new_s2_id or new_doi:
-                # S2 search (network) is done — gate the short id fill.
+                # S2 search (network) is done — gate the short id fill (THE
+                # writer, merge mode: fill-only).
                 with write_section(conn, label="title-resolution s2 fill"):
-                    changed = fill_only_update_paper(
+                    changed = merge_into_paper(
                         conn,
                         paper_id,
-                        fill_fields={
-                            **({"semantic_scholar_id": new_s2_id} if new_s2_id else {}),
-                            **({"doi": new_doi} if new_doi else {}),
-                        },
-                    )
+                        {"semantic_scholar_id": new_s2_id, "doi": new_doi},
+                        path="title_resolution",
+                        source="semantic_scholar",
+                    ).fields_filled
                 for field in changed:
                     if field in ("semantic_scholar_id", "doi") and field not in fields_filled:
                         fields_filled.append(field)
@@ -2966,8 +2965,8 @@ def _hydrate_via_openalex(conn: sqlite3.Connection, paper_id: str, row: sqlite3.
             status="terminal_no_match", reason="openalex_id_not_found",
         )
         return ("terminal_no_match", [])
-    merge_summary = merge_openalex_work_metadata(conn, paper_id, _normalize_work(raw_work))
-    fields_filled = [str(f) for f in merge_summary.get("fields_filled") or []]
+    merged = merge_into_paper(conn, paper_id, _normalize_work(raw_work), path="rehydrate")
+    fields_filled = [str(f) for f in merged.fields_filled]
     if fields_filled:
         status_value = "enriched"
         reason = f"filled:{len(fields_filled)}"
@@ -3364,8 +3363,12 @@ def schedule_pending_hydration_sweep(
     reason: str = "paper_insert",
     limit: int | None = None,
     target_paper_ids: list[str] | tuple[str, ...] | None = None,
+    parent_job_id: str | None = None,
 ) -> str | None:
     """Kick off an Activity-enveloped rehydration job in the background.
+
+    ``parent_job_id`` names the job whose writes asked for this sweep (an
+    ingest path's operation), so Activity nests the sweep under it.
 
     Idempotent: if a job is already active for this operation key,
     returns its job_id without queueing a new one. Otherwise queues
@@ -3437,6 +3440,7 @@ def schedule_pending_hydration_sweep(
             "started_at": _utcnow_iso(),
             "processed": 0,
             "total": len(target_ids) or bounded_limit or 0,
+            **({"parent_job_id": parent_job_id} if parent_job_id else {}),
         },
     )
 
