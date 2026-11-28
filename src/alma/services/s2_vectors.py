@@ -229,6 +229,126 @@ def _clear_fetch_status(conn: sqlite3.Connection, *, paper_id: str, model: str) 
     )
 
 
+def store_s2_vector_answer(
+    conn: sqlite3.Connection,
+    *,
+    row: sqlite3.Row,
+    paper: dict,
+    lookup_ids: list[str],
+) -> str:
+    """Settle the vector half of one Semantic Scholar answer for one paper.
+
+    The one owner of "S2 answered for this paper; what about its vector?", for
+    every caller that already holds an S2 ``/paper/batch`` answer: this vector
+    job and the hydration sweep's S2 phase, which asks the same endpoint with
+    the same projection when a paper is ingested (ledger 106 step 3b). Without
+    it the sweep kept the vector but not the "no vector" answer, so the vector
+    job asked S2 a second time for every new paper S2 has no vector for.
+
+    Writes only; the caller holds the write unit. Returns ``"stored"`` (new or
+    upgraded S2 vector), ``"present"`` (the S2 vector was already stored),
+    ``"missing_vector"`` (S2 knows the paper but has no vector) or ``"error"``.
+    """
+    model = semantic_scholar.S2_SPECTER2_MODEL
+    paper_id = str(row["id"])
+    status_lookup_key, status_lookup_ids = _lookup_status_for_s2_paper(row, paper, lookup_ids)
+    vector = semantic_scholar.extract_specter2_vector(paper)
+    if not vector:
+        _upsert_fetch_status(
+            conn,
+            row=row,
+            model=model,
+            status="missing_vector",
+            reason="Semantic Scholar returned the paper without embedding.specter_v2",
+            lookup_ids=status_lookup_ids,
+            lookup_key=status_lookup_key,
+        )
+        return "missing_vector"
+    try:
+        stored = semantic_scholar.upsert_specter2_vector(
+            conn,
+            paper_id,
+            vector,
+            source=EMBEDDING_SOURCE_SEMANTIC_SCHOLAR,
+            created_at=utcnow().isoformat(),
+        )
+        _clear_fetch_status(conn, paper_id=paper_id, model=model)
+    except Exception as exc:  # recorded as a retryable `error` row, never lost
+        logger.warning("S2 vector store failed for %s: %s", paper_id, exc)
+        _upsert_fetch_status(
+            conn,
+            row=row,
+            model=model,
+            status="error",
+            reason=str(exc),
+            lookup_ids=status_lookup_ids,
+            lookup_key=status_lookup_key,
+        )
+        return "error"
+    return "stored" if stored else "present"
+
+
+def store_s2_no_match(
+    conn: sqlite3.Connection,
+    *,
+    row: sqlite3.Row,
+    lookup_ids: list[str],
+    reason: str,
+) -> None:
+    """Record that Semantic Scholar has no paper for this row's lookup ids.
+
+    Same terminal ``unmatched`` row the vector job writes, so a paper the
+    hydration sweep already asked about is not asked again by the vector job.
+    Cleared when the paper's identifiers change (trigger
+    ``papers_clear_fetch_status_on_id_change``). Writes only.
+    """
+    _upsert_fetch_status(
+        conn,
+        row=row,
+        model=semantic_scholar.S2_SPECTER2_MODEL,
+        status="unmatched",
+        reason=reason,
+        lookup_ids=lookup_ids,
+    )
+
+
+def store_resolved_s2_vector(conn: sqlite3.Connection, *, paper_row, resolution) -> str | None:
+    """Settle a paper's S2 vector from what the paper route already fetched.
+
+    ``resolve_identities`` asks S2 ``/paper/batch`` with the full projection, so
+    its S2 record carries ``embedding.specter_v2`` (or S2's "no vector"). The
+    ingest writer that holds that ``Resolution`` passes it here, after it knows
+    the local paper id, so the vector lands at ingest and the vector job never
+    asks S2 again for it (ledger 106 step 3b; 118 ingest defect #5).
+
+    ``paper_row`` is the paper's row as read before the write (``id``, ``doi``,
+    ``semantic_scholar_id``). Writes only; the caller holds the write unit and
+    refreshes centroids after it (``refresh_centroids_for_papers``) when this
+    returns ``"stored"``. Returns the :func:`store_s2_vector_answer` outcome,
+    ``"unmatched"`` when every S2 id lookup answered "no", or ``None`` when S2
+    said nothing final about the vector (not asked, a failed request, or a
+    projection without the vector: the vector job asks later).
+    """
+    from alma.core.records import Presence
+
+    record = resolution.record("semantic_scholar")
+    if record is not None:
+        if record.raw is None or record.vector.state not in (Presence.PRESENT, Presence.ABSENT):
+            return None
+        return store_s2_vector_answer(conn, row=paper_row, paper=record.raw, lookup_ids=[])
+    s2_steps = [(step, outcome) for step, outcome in resolution.steps if step.startswith("s2:")]
+    id_steps = [outcome for step, outcome in s2_steps if step != "s2:title"]
+    if id_steps and all(outcome in ("not_found", "rejected") for _, outcome in s2_steps):
+        store_s2_no_match(
+            conn,
+            row=paper_row,
+            lookup_ids=[],
+            reason="Semantic Scholar has no paper for this paper's ids (paper route at ingest)",
+        )
+        return "unmatched"
+    return None
+
+
 def _apply_s2_metadata(conn: sqlite3.Connection, *, paper_id: str, row: sqlite3.Row, paper: dict) -> None:
     """Fill local paper metadata from a successful S2 paper response."""
     fetched_s2_id = str(paper.get("paperId") or "").strip()
@@ -664,11 +784,9 @@ def run_s2_vector_backfill(
                             # paper level that is a durable no-match, not a
                             # transport/contract error.
                             unmatched += 1
-                            _upsert_fetch_status(
+                            store_s2_no_match(
                                 conn,
                                 row=row,
-                                model=model,
-                                status="unmatched",
                                 reason=(
                                     "Semantic Scholar returned no paper for the "
                                     "current DOI/S2 lookup id: "
@@ -678,11 +796,9 @@ def run_s2_vector_backfill(
                             )
                             continue
                         unmatched += 1
-                        _upsert_fetch_status(
+                        store_s2_no_match(
                             conn,
                             row=row,
-                            model=model,
-                            status="unmatched",
                             reason="Semantic Scholar returned no paper for current DOI/S2 lookup ids",
                             lookup_ids=batch_lookup_ids_by_paper.get(paper_id, []),
                         )
@@ -693,11 +809,6 @@ def run_s2_vector_backfill(
                         continue
 
                     lookup_ids_for_paper = batch_lookup_ids_by_paper.get(paper_id, [])
-                    status_lookup_key, status_lookup_ids = _lookup_status_for_s2_paper(
-                        row,
-                        paper,
-                        lookup_ids_for_paper,
-                    )
                     _apply_s2_metadata(conn, paper_id=paper_id, row=row, paper=paper)
 
                     # T5: piggy-back the SPECTER2 backfill to populate
@@ -723,42 +834,16 @@ def run_s2_vector_backfill(
                             else None,
                         )
 
-                    vector = semantic_scholar.extract_specter2_vector(paper)
-                    if not vector:
+                    outcome = store_s2_vector_answer(
+                        conn, row=row, paper=paper, lookup_ids=lookup_ids_for_paper
+                    )
+                    if outcome == "missing_vector":
                         missing += 1
-                        _upsert_fetch_status(
-                            conn,
-                            row=row,
-                            model=model,
-                            status="missing_vector",
-                            reason="Semantic Scholar returned the paper without embedding.specter_v2",
-                            lookup_ids=status_lookup_ids,
-                            lookup_key=status_lookup_key,
-                        )
-                        continue
-                    try:
-                        if semantic_scholar.upsert_specter2_vector(
-                            conn,
-                            paper_id,
-                            vector,
-                            source=EMBEDDING_SOURCE_SEMANTIC_SCHOLAR,
-                            created_at=utcnow().isoformat(),
-                        ):
-                            stored += 1
-                            batch_inserted_paper_ids.append(paper_id)
-                        _clear_fetch_status(conn, paper_id=paper_id, model=model)
-                    except Exception as exc:
-                        logger.warning("S2 vector store failed for %s: %s", paper_id, exc)
+                    elif outcome == "error":
                         errors += 1
-                        _upsert_fetch_status(
-                            conn,
-                            row=row,
-                            model=model,
-                            status="error",
-                            reason=str(exc),
-                            lookup_ids=status_lookup_ids,
-                            lookup_key=status_lookup_key,
-                        )
+                    elif outcome == "stored":
+                        stored += 1
+                        batch_inserted_paper_ids.append(paper_id)
 
             # Keep `author_centroids` coherent with the new embeddings.
             if batch_inserted_paper_ids:

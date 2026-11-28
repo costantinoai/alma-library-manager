@@ -24,7 +24,6 @@ from alma.core.paper_field_state import authorships_due_sql, defer_due_authorshi
 from alma.core.paper_groups import is_standalone_paper
 from alma.core.paper_tiers import FULL as FULL_TIER
 from alma.core.paper_tiers import maintained_paper_sql
-from alma.core.time import utcnow
 from alma.core.utils import (
     normalize_doi,
     normalize_id_list,
@@ -610,10 +609,11 @@ def _run_s2_batched_phase(
     """
     from alma.discovery import semantic_scholar
     from alma.services.s2_vectors import (
-        _clear_fetch_status,
         _fetch_lookup_ids_resilient,
         _lookup_ids_for_row,
         _lookup_key_for_row,
+        max_vector_chunk_papers,
+        store_s2_no_match,
     )
 
     summary: Counter[str] = Counter()
@@ -633,11 +633,11 @@ def _run_s2_batched_phase(
         str(row["id"]): _lookup_ids_for_row(row) for row in rows
     }
 
-    # S2 `/paper/batch` accepts up to 500 ids/call; at ≤2 lookup ids per paper
-    # (s2_id + DOI), 250 papers fits under that ceiling in ONE call. Matches the
-    # sibling `run_s2_vector_backfill` chunk and cuts this phase's S2 calls (the
-    # 1 RPS bottleneck) ~2.5× vs the old 100. See `tasks/11` B3.
-    chunk_size = 250
+    # Papers per S2 `/paper/batch` call come from the transport's own plan
+    # (`plan_paper_batch`: the id cap at 2 lookup ids per paper AND the response
+    # byte cap with the vector in the projection), the same chunk the vector job
+    # uses, so one call per chunk carries metadata and vector together.
+    chunk_size = max_vector_chunk_papers()
     processed = 0
     for start in range(0, len(rows), chunk_size):
         if is_cancellation_requested(job_id):
@@ -670,6 +670,7 @@ def _run_s2_batched_phase(
                 fetched_by_doi[doi] = paper
 
         summary["remote_calls"] += 1 if lookup_ids else 0
+        vector_paper_ids: list[str] = []
 
         # Network I/O for this chunk is done (_fetch_lookup_ids_resilient
         # above) — the per-row writes below are local-only, so the whole
@@ -730,32 +731,16 @@ def _run_s2_batched_phase(
                         fields_filled=[],
                         fields_key="s2_paper_v1",
                     )
+                    # The vector job would ask S2 the same question again.
+                    store_s2_no_match(
+                        conn,
+                        row=row,
+                        lookup_ids=row_lookup_ids,
+                        reason=f"Semantic Scholar has no paper for this lookup: {terminal_reason or 's2_no_match'}",
+                    )
                     summary["terminal_no_match"] += 1
                     processed += 1
                     continue
-                # Reuse the SPECTER2 vector this S2 response already carries (the
-                # default `fetch_papers_batch` FIELDS request `embedding.specter_v2`).
-                # Storing it now means `run_s2_vector_backfill`'s
-                # `NOT EXISTS publication_embeddings` selector skips this paper, so
-                # the chain doesn't spend a SECOND S2 `/paper/batch` call on it —
-                # the dominant cost at the 1 req/s S2 limit. Opportunistic and
-                # non-fatal: any failure just leaves the vector to the vector phase.
-                try:
-                    _reuse_vec = semantic_scholar.extract_specter2_vector(paper)
-                    if _reuse_vec and semantic_scholar.upsert_specter2_vector(
-                        conn, paper_id, _reuse_vec, created_at=utcnow().isoformat()
-                    ):
-                        # Keep the vector ledger honest: clear any stale
-                        # missing_vector/error row now that the vector exists.
-                        _clear_fetch_status(
-                            conn, paper_id=paper_id, model=semantic_scholar.S2_SPECTER2_MODEL
-                        )
-                        summary["vector_reused"] += 1
-                except Exception as exc:
-                    logger.debug(
-                        "S2 metadata-phase vector reuse skipped for %s: %s", paper_id, exc
-                    )
-
                 try:
                     fields_filled = _apply_s2_paper(
                         conn, paper_id=paper_id, row=row, paper=paper
@@ -776,6 +761,13 @@ def _run_s2_batched_phase(
                     summary["retryable_error"] += 1
                     processed += 1
                     continue
+                # The vector at ingest (ledger 106 step 3b): this answer already
+                # carries `embedding.specter_v2`; `_apply_s2_paper` settles the
+                # vector, or S2's "no vector", through the vector owner, so the
+                # vector job has nothing left to ask S2 for these papers.
+                if "specter2_vector" in fields_filled:
+                    vector_paper_ids.append(paper_id)
+
                 if fields_filled:
                     status_value = "enriched"
                     reason = f"filled:{len(fields_filled)}"
@@ -801,6 +793,24 @@ def _run_s2_batched_phase(
                 )
                 processed += 1
 
+        if vector_paper_ids:
+            # After the section: the owner reads and averages with the gate
+            # free, then writes the centroids its readers use (step 4b).
+            from alma.application.author_backfill import refresh_centroids_for_papers
+
+            try:
+                summary["centroids_updated"] += refresh_centroids_for_papers(
+                    conn, vector_paper_ids, model=semantic_scholar.S2_SPECTER2_MODEL
+                )
+            except Exception as exc:  # the vectors stay stored; the failure is logged loud
+                logger.warning("centroid refresh after the S2 phase failed: %s", exc, exc_info=True)
+                summary["centroid_refresh_failed"] += 1
+                add_job_log(
+                    job_id,
+                    f"Author centroid refresh after the S2 batch failed: {exc}",
+                    level="WARNING",
+                    step="centroid_refresh_failed",
+                )
         set_job_status(
             job_id,
             status="running",
@@ -2347,7 +2357,11 @@ def run_corpus_metadata_rehydration(
                         )
                     add_job_log(
                         job_id,
-                        "Chained S2 vector backfill auto-scheduled",
+                        (
+                            "Chained local SPECTER2 fill auto-scheduled (S2 had nothing left to give)"
+                            if chain.get("local_fill")
+                            else "Chained S2 vector backfill auto-scheduled"
+                        ),
                         step="chain_post_hydration",
                         data=chain,
                     )
@@ -2466,14 +2480,10 @@ def _apply_s2_paper(
     same response — those are S2-only signals that the user asked us to
     capture everywhere we can ("enrich all possible").
     """
-    from alma.ai.embedding_sources import EMBEDDING_SOURCE_SEMANTIC_SCHOLAR
-    from alma.discovery import semantic_scholar
     from alma.services.s2_vectors import (
         _apply_s2_metadata as _s2_apply,
     )
-    from alma.services.s2_vectors import (
-        _clear_fetch_status,
-    )
+    from alma.services.s2_vectors import store_s2_vector_answer
 
     before = _read_hydration_row(conn, paper_id)
     _s2_apply(conn, paper_id=paper_id, row=row, paper=paper)
@@ -2497,28 +2507,10 @@ def _apply_s2_paper(
             fill_fields={"tldr": tldr_text},
             max_int_fields={"influential_citation_count": influential_count},
         )
-    vector_stored = False
-    vector = semantic_scholar.extract_specter2_vector(paper)
-    if vector:
-        try:
-            vector_stored = semantic_scholar.upsert_specter2_vector(
-                conn,
-                paper_id,
-                vector,
-                source=EMBEDDING_SOURCE_SEMANTIC_SCHOLAR,
-                created_at=_utcnow_iso(),
-            )
-            _clear_fetch_status(
-                conn,
-                paper_id=paper_id,
-                model=semantic_scholar.S2_SPECTER2_MODEL,
-            )
-        except Exception as exc:
-            logger.warning(
-                "S2 vector store failed during metadata phase for %s: %s",
-                paper_id,
-                exc,
-            )
+    # The vector, or S2's "no vector", through the vector owner, AFTER the
+    # metadata write above: a new S2 id or DOI fires the trigger that clears
+    # the paper's vector ledger row (ledger 106 step 3b).
+    vector_stored = store_s2_vector_answer(conn, row=row, paper=paper, lookup_ids=[]) == "stored"
     after = _read_hydration_row(conn, paper_id)
     if before is None or after is None:
         return []
