@@ -39,11 +39,18 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import logging
 import threading
 import time
 from collections.abc import Callable, Hashable, Iterator
 from dataclasses import dataclass
 from typing import Any, Generic, TypeVar
+
+logger = logging.getLogger(__name__)
+
+#: A build slower than this logs who waited for it and why it ran (117: the
+#: Authors page opened slowly while jobs ran; the log names the reason).
+_SLOW_BUILD_LOG_S = 1.0
 
 T = TypeVar("T")
 
@@ -94,6 +101,22 @@ class DerivedCache:
                 lock = self._locks[key] = threading.Lock()
             return lock
 
+    def _why_build(self, key: Hashable, fingerprint: Hashable, soft: Hashable, ttl_s: float) -> str:
+        """Why ``key`` is being built: no value yet, expired, or which fingerprint part moved."""
+        entry = self._entries.get(key)
+        if entry is None:
+            return "no value yet"
+        if entry.fingerprint != fingerprint:
+            if isinstance(fingerprint, tuple) and isinstance(entry.fingerprint, tuple):
+                moved = [i for i, (a, b) in enumerate(zip(entry.fingerprint, fingerprint)) if a != b]
+                return f"hard fingerprint moved (parts {moved})"
+            return "hard fingerprint moved"
+        if time.monotonic() - entry.built_at >= ttl_s:
+            return "expired"
+        if entry.soft != soft:
+            return "soft fingerprint moved (strict read)"
+        return "unknown"
+
     def _fresh(self, key: Hashable, fingerprint: Hashable, ttl_s: float) -> _Entry[Any] | None:
         entry = self._entries.get(key)
         if entry is None or entry.fingerprint != fingerprint:
@@ -134,12 +157,25 @@ class DerivedCache:
                     self._pending[key] = revalidate
                 revalidate.request()
                 return entry.value
+        asked = time.monotonic()
         with self._lock_for(key):
             entry = self._fresh(key, current, ttl_s)
             if entry is not None and entry.soft == soft:
                 return entry.value
+            reason = self._why_build(key, current, soft, ttl_s)
+            started = time.monotonic()
             value = build()
             self.builds += 1
+            took = time.monotonic() - started
+            if took > _SLOW_BUILD_LOG_S:
+                logger.warning(
+                    "derived value %s built in %.0fms on thread %s (waited %.0fms for its lock): %s",
+                    key[0] if isinstance(key, tuple) and key else key,
+                    took * 1000,
+                    threading.current_thread().name,
+                    (started - asked) * 1000,
+                    reason,
+                )
             with self._guard:
                 self._entries[key] = _Entry(fingerprint=current, soft=soft, built_at=time.monotonic(), value=value)
                 # Rebuilt here: a background rebuild asked for earlier is done.
