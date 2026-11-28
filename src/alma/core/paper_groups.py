@@ -1352,6 +1352,8 @@ def settle_new_paper_group(
         merged = _settle_same_work(conn, root_id)
         merged += int(promote_matching_preprints(conn, root_id)["merged"])
         root_id = resolve_paper_root_id(conn, root_id, strict=False)
+        merged += promote_shortened_title_preprints(conn, root_id)
+        root_id = resolve_paper_root_id(conn, root_id, strict=False)
         if merged:
             _note_ingest_merge(conn, root_id, merged, reason)
     # Adopt against the ROOT's own DOI: after a promotion the surviving row may
@@ -1364,6 +1366,109 @@ def settle_new_paper_group(
     if root_doi:
         link_orphan_components(conn, parent_paper_id=root_id, parent_doi=root_doi)
     return root_id
+
+
+#: The fewest words a preprint title may have to stand for a longer journal
+#: title: "Deep learning" opens too many titles to say which paper it is.
+SHORT_TITLE_MIN_WORDS = 5
+
+
+def _title_words(title: str | None) -> list[str]:
+    """A title's words, case and accents folded, punctuation dropped."""
+    folded = unicodedata.normalize("NFKD", str(title or "")).casefold()
+    return re.findall(r"[^\W_]+", "".join(ch for ch in folded if not unicodedata.combining(ch)))
+
+
+def _cut_short(short: list[str], long: list[str]) -> bool:
+    """``short`` is ``long`` with its end cut off, whole words, at least the minimum."""
+    return SHORT_TITLE_MIN_WORDS <= len(short) < len(long) and long[: len(short)] == short
+
+
+def _shortened_title_journal(
+    conn: sqlite3.Connection,
+    preprint: Mapping[str, Any] | sqlite3.Row,
+    *,
+    year_tolerance: int,
+    fits: PreprintTitleIndex,
+) -> Any | None:
+    """The ONE published row whose title begins with this preprint's whole title.
+
+    Same authors and a publication year that fits, or nothing: two such works
+    are a person's call, never a tie to break.
+    """
+    from alma.core.sql_helpers import standalone_paper_sql
+
+    words = _title_words(preprint["title"])
+    if len(words) < SHORT_TITLE_MIN_WORDS or preprint["year"] is None:
+        return None
+    word = max(words, key=len)
+    year = int(preprint["year"])
+    rows = conn.execute(
+        f"SELECT {_PREPRINT_INDEX_COLUMNS} FROM papers p WHERE {standalone_paper_sql('p')} "
+        "AND p.id <> ? AND p.year BETWEEN ? AND ? AND p.title LIKE ?",
+        (str(preprint["id"]), year - year_tolerance, year + PUBLICATION_LAG_YEARS, f"%{word}%"),
+    ).fetchall()
+    matches = [
+        row for row in rows
+        if not is_preprint_row(row) and not is_component_row(row)
+        and _cut_short(words, _title_words(row["title"]))
+        and fits._fits(preprint, row, year_tolerance)
+        and authors_agree(preprint["authors"], row["authors"])
+    ]
+    works = {doi_work_stem(row["doi"]) or str(row["id"]) for row in matches}
+    return matches[0] if len(works) == 1 else None
+
+
+def promote_shortened_title_preprints(
+    conn: sqlite3.Connection, paper_id: str, *, year_tolerance: int = 2
+) -> int:
+    """Group a preprint with its journal version when the journal only lengthened the title.
+
+    A journal often adds a clause to the preprint's title ("Investigating action
+    topography in visual cortex" became "... and deep artificial neural
+    networks"), so the exact title key of `promote_matching_preprints` never
+    meets: live run 118 left that pair as two ungrouped rows (118 ingest defect
+    #15). This rung pairs a preprint with the ONE published row whose title
+    starts with the preprint's whole title (at least `SHORT_TITLE_MIN_WORDS`
+    words), by the same authors (`authors_agree`), in a year that fits, and not
+    split apart by the user. It runs from either end: ``paper_id`` may be the
+    preprint or the journal row just written. Ingest only (`settle_new_paper_group`
+    with ``is_new``); the caller holds the write unit. Returns the merges.
+    """
+    from alma.core.sql_helpers import standalone_paper_sql
+
+    row = conn.execute(f"SELECT {_PREPRINT_INDEX_COLUMNS} FROM papers WHERE id = ?", (paper_id,)).fetchone()
+    if row is None or row["year"] is None or is_component_row(row):
+        return 0
+    fits = PreprintTitleIndex([], rejected_paper_pairs(conn))
+    if is_preprint_row(row):
+        journal = _shortened_title_journal(conn, row, year_tolerance=year_tolerance, fits=fits)
+        pairs = [(row, journal)] if journal is not None else []
+    else:
+        words = _title_words(row["title"])
+        if len(words) <= SHORT_TITLE_MIN_WORDS:
+            return 0
+        year = int(row["year"])
+        word = max(words[:SHORT_TITLE_MIN_WORDS], key=len)
+        candidates = conn.execute(
+            f"SELECT {_PREPRINT_INDEX_COLUMNS} FROM papers p WHERE {standalone_paper_sql('p')} "
+            f"AND p.id <> ? AND p.year BETWEEN ? AND ? AND {_preprint_candidate_sql('p')} AND p.title LIKE ?",
+            (paper_id, year - PUBLICATION_LAG_YEARS, year + year_tolerance, f"%{word}%"),
+        ).fetchall()
+        pairs = []
+        for preprint in candidates:
+            if not is_preprint_row(preprint) or not _cut_short(_title_words(preprint["title"]), words):
+                continue
+            journal = _shortened_title_journal(conn, preprint, year_tolerance=year_tolerance, fits=fits)
+            if journal is not None and str(journal["id"]) == str(paper_id):
+                pairs.append((preprint, journal))
+    merged = 0
+    for preprint, journal in pairs:
+        result = absorb_paper_group(
+            conn, str(preprint["id"]), str(journal["id"]), reason="journal_publication_promotion:shortened_title"
+        )
+        merged += int(not result.get("skipped"))
+    return merged
 
 
 #: S2 gives one id to a preprint and its journal version. Title and authors confirm it.
