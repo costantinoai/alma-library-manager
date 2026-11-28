@@ -453,12 +453,18 @@ def zotero_client(library_id: str, library_type: str, api_key: str):
     """Build the one Zotero client, after the network switch has its say.
 
     `pyzotero` opens its own connections, so it passes no ALMa transport that
-    would ask `require_network_access` for it.
+    would ask `require_network_access` for it. Its httpx client is hooked so
+    every response is a row in the outgoing-call ledger (source ``zotero``;
+    the API key header is never stored).
     """
     from pyzotero import zotero  # lazy import
 
+    from alma.core.http_sources import log_httpx_client_calls
+
     require_network_access("zotero")
-    return zotero.Zotero(library_id, library_type, api_key)
+    client = zotero.Zotero(library_id, library_type, api_key)
+    log_httpx_client_calls(client.client, "zotero")
+    return client
 
 
 def _normalize_zotero_item(item: dict) -> dict:
