@@ -660,8 +660,16 @@ def _refresh_author_cache_impl(
             from alma.api.deps import _db_path
             from alma.application.author_backfill import refresh_author_works_and_vectors
 
+            refresh_job_id = job_id
+
             class _DeepRefreshCtx:
-                """Forwards backfill progress to operation_status via set_job_status."""
+                """Forwards backfill progress to operation_status via set_job_status.
+
+                ``job_id`` is what the backfill schedules under (`ingest.job_id_of`):
+                its hydration sweep nests under this refresh in Activity.
+                """
+
+                job_id = refresh_job_id
 
                 def log_step(self, step, *, message=None, processed=None, total=None, **_):
                     if not job_id:
@@ -1466,7 +1474,9 @@ def _persist_paper_author_follow(
     if needs_hydration_sweep or resolution is None:
         from alma.services.author_hydrate import schedule_pending_author_hydration_sweep
 
-        schedule_pending_author_hydration_sweep(reason="author_follow", target_author_ids=[author_id])
+        schedule_pending_author_hydration_sweep(
+            reason="author_follow", target_author_ids=[author_id], parent_job_id=job_id
+        )
     if not already_followed:
         schedule_followed_author_historical_backfill(
             author_id,
@@ -1588,10 +1598,6 @@ def create_author(
             return primary_id, False, _sync_follow_state(db, primary_id, followed=True)
 
         author_id, was_promoted, needs_hydration_sweep = run_write_unit(db, _persist_create, label="create_author")
-        if needs_hydration_sweep:
-            from alma.services.author_hydrate import schedule_pending_author_hydration_sweep
-
-            schedule_pending_author_hydration_sweep(reason="author_follow", target_author_ids=[author_id])
 
         row = db.execute("SELECT * FROM authors WHERE id = ?", (author_id,)).fetchone()
         name = str(row["name"] or author_id)
@@ -1604,6 +1610,13 @@ def create_author(
             job_id=action_job_id,
             data={"promoted": was_promoted, **clean},
         )
+        if needs_hydration_sweep:
+            from alma.services.author_hydrate import schedule_pending_author_hydration_sweep
+
+            # A child of the follow (golden rule 3), part of the user's action.
+            schedule_pending_author_hydration_sweep(
+                reason="author_follow", target_author_ids=[author_id], parent_job_id=action_job_id
+            )
         # THE identity job: checks the typed ids, fills the rest, then the works backfill (its child).
         lookup = _schedule_identity_lookup(
             author_id, author_name=name, parent_job_id=action_job_id, then_backfill=True

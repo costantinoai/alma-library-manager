@@ -53,6 +53,10 @@ export function isBackgroundTriggerSource(src?: string | null): boolean {
   return (
     src === 'auto' ||
     src.startsWith('auto:') ||
+    // A follow-on of a user's action (`user:<reason>`, the hydration a save or
+    // follow starts) runs to its end as part of that action, but it is still
+    // plumbing under it: no toast or top-level row of its own.
+    src.startsWith('user:') ||
     src === 'scheduler' ||
     src === 'subtask'
   )

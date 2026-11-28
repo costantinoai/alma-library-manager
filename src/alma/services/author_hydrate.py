@@ -1463,13 +1463,18 @@ def schedule_pending_author_hydration_sweep(
     reason: str = "author_follow",
     limit: int | None = None,
     target_author_ids: list[str] | tuple[str, ...] | None = None,
+    parent_job_id: str | None = None,
 ) -> str | None:
     """Idempotent author-metadata hydration sweep.
 
     Mirrors :func:`alma.services.corpus_rehydrate.schedule_pending_hydration_sweep`
     but for the ``authors`` table. Both go through the canonical
     Activity envelope (:func:`alma.core.job_envelope.schedule_with_envelope`).
+    ``parent_job_id`` is the Activity job of the action that asked (a follow):
+    the sweep nests under it and, as part of that action, never yields to the
+    user's own activity (`scheduler.follow_on_trigger`).
     """
+    from alma.api.scheduler import follow_on_trigger
     from alma.core.job_envelope import schedule_with_envelope
 
     # The runner takes a REQUIRED budget, so "all eligible" (limit=None on this
@@ -1521,7 +1526,7 @@ def schedule_pending_author_hydration_sweep(
     return schedule_with_envelope(
         operation_key=operation_key,
         job_id_prefix="author_metadata_rehydrate",
-        trigger_source=f"auto:{reason}",
+        trigger_source=follow_on_trigger(reason, parent_job_id=parent_job_id),
         queued_message=queued_message,
         runner_factory=_runner_factory,
         log_message="Auto-queued author metadata hydration",
@@ -1540,6 +1545,7 @@ def schedule_pending_author_hydration_sweep(
             "started_at": _utcnow_iso(),
             "processed": 0,
             "total": len(target_ids) or bounded_limit or 0,
+            **({"parent_job_id": parent_job_id} if parent_job_id else {}),
         },
     )
 

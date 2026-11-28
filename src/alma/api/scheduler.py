@@ -1574,13 +1574,80 @@ ONBOARDING_KICK_REASON = "onboarding_complete"
 ONBOARDING_KICK_TRIGGER = f"auto:{ONBOARDING_KICK_REASON}"
 
 
+# A follow-on of a user's action (118 ingest defects #11/#14): the hydration a
+# save, follow or import schedules is PART of that action, so it never yields to
+# the user's own activity. Spelled ``user:<reason>``: user-facing, but not the
+# literal "user" (the chain hooks suppress on == "user" exactly, so the follow-on
+# still chains metadata -> S2 vectors -> local fill), and not ``auto:`` (that
+# prefix is the clock's own work, `_is_unattended_trigger`).
+USER_FOLLOW_ON_PREFIX = "user:"
+
+#: How far `lineage_trigger_source` walks up `parent_job_id` (a cycle guard).
+_LINEAGE_MAX_DEPTH = 8
+
+
 def is_user_facing_trigger(trigger_source: str | None) -> bool:
     """True when a user is actively waiting on this run: a manual Settings
-    click ("user") or the onboarding-complete kick. User-facing runs never
-    yield to the idle gate, ignore the background credit reserve, and pick
-    the fast (paid OpenAlex-first) adaptive source order."""
+    click ("user"), the onboarding-complete kick, or a follow-on of a user's
+    action (``user:<reason>``). User-facing runs never yield to the idle gate,
+    ignore the background credit reserve, and pick the fast (paid
+    OpenAlex-first) adaptive source order."""
     value = str(trigger_source or "").strip().lower()
-    return value == "user" or value == ONBOARDING_KICK_TRIGGER
+    return (
+        value == "user"
+        or value == ONBOARDING_KICK_TRIGGER
+        or value.startswith(USER_FOLLOW_ON_PREFIX)
+    )
+
+
+def lineage_trigger_source(job_id: str | None) -> str | None:
+    """The trigger that decides whether ``job_id``'s work is the user's.
+
+    The job's own trigger when it is user-facing, else the first user-facing
+    trigger up its ``parent_job_id`` chain (an author deep refresh runs as
+    ``identity_lookup`` under the follow's ``user`` job), else the job's own
+    trigger. ``None`` without a job.
+    """
+    own: str | None = None
+    seen: set[str] = set()
+    current = str(job_id or "").strip()
+    for _ in range(_LINEAGE_MAX_DEPTH):
+        if not current or current in seen:
+            break
+        seen.add(current)
+        status = get_job_status(current) or {}
+        trigger = status.get("trigger_source")
+        if own is None:
+            own = str(trigger) if trigger else None
+        if is_user_facing_trigger(trigger):
+            return str(trigger)
+        current = str(status.get("parent_job_id") or "").strip()
+    return own
+
+
+def follow_on_trigger(
+    reason: str,
+    *,
+    parent_job_id: str | None = None,
+    parent_trigger_source: str | None = None,
+) -> str:
+    """THE trigger for work one operation schedules for another.
+
+    A follow-on of a user's action (its parent, or the parent's lineage, is
+    user-facing) is ``user:<reason>``: it runs to its end as part of the action
+    and never yields to the idle gate. The onboarding kick keeps its own trigger
+    end-to-end. Anything else is the clock's (``auto:<reason>``) and keeps the
+    idle gate.
+    """
+    parent = parent_trigger_source
+    if parent is None and parent_job_id:
+        parent = lineage_trigger_source(parent_job_id)
+    value = str(parent or "").strip().lower()
+    if value == ONBOARDING_KICK_TRIGGER:
+        return ONBOARDING_KICK_TRIGGER
+    if is_user_facing_trigger(value):
+        return f"{USER_FOLLOW_ON_PREFIX}{reason}"
+    return f"auto:{reason}"
 
 
 def is_background_trigger(trigger_source: str | None) -> bool:
@@ -3751,6 +3818,75 @@ def activity_envelope(
     return payload
 
 
+#: The fallback resume clock of a paused background run when the idle wait
+#: cannot be read (the Settings knob is the normal source).
+_DEFAULT_RESUME_DELAY_SECONDS = 180.0
+
+
+def defer_job(
+    job_id: str,
+    resume: Callable[[], object],
+    *,
+    reason: str,
+    message: str,
+    result: dict | None = None,
+    delay_seconds: float | None = None,
+) -> str:
+    """End a run that PAUSED as ``scheduled`` with a resume clock, and book the resume.
+
+    A background run that yields to the user has not finished: ending it
+    ``completed`` read as done and left the rest to whoever drained next (118
+    ingest defect #11). Here the row stays ``scheduled`` (active, visible in
+    Activity, cancellable), its message and ``result.resume_at`` name the time,
+    and the scheduler runs ``resume`` under the SAME job id at that time. A
+    resumed run that must yield again defers again; one that finishes ends the
+    row as usual. ``delay_seconds`` defaults to the idle wait (Settings).
+
+    Returns the ISO time of the resume.
+    """
+    delay = delay_seconds
+    if delay is None:
+        try:
+            from alma.api.deps import open_db_connection
+            from alma.services.background_settings import get_idle_wait_seconds
+
+            conn = open_db_connection()
+            try:
+                delay = get_idle_wait_seconds(conn)
+            finally:
+                conn.close()
+        except Exception:
+            delay = _DEFAULT_RESUME_DELAY_SECONDS
+    run_at = datetime.now() + timedelta(seconds=max(1.0, float(delay)))
+    resume_at = utcnow() + timedelta(seconds=max(1.0, float(delay)))
+    payload = dict(result or {})
+    payload.update({"abort_reason": reason, "resume_at": resume_at.isoformat()})
+    text = f"{message} (resumes at {resume_at.strftime('%H:%M')} UTC)"
+    payload["message"] = text
+    set_job_status(job_id, status="scheduled", message=text, result=payload)
+    add_job_log(
+        job_id,
+        text,
+        step="deferred",
+        data={"abort_reason": reason, "resume_at": resume_at.isoformat()},
+    )
+    get_scheduler().add_job(
+        schedule_immediate,
+        trigger=DateTrigger(run_date=run_at),
+        args=[job_id, resume],
+        id=f"{job_id}__resume",
+        replace_existing=True,
+        misfire_grace_time=3600,
+    )
+    return resume_at.isoformat()
+
+
+def _is_deferred(status: dict) -> bool:
+    """A row `defer_job` parked: ``scheduled`` with a resume clock in its result."""
+    result = status.get("result")
+    return status.get("status") == "scheduled" and isinstance(result, dict) and bool(result.get("resume_at"))
+
+
 def schedule_immediate(job_id: str, func, *args, **kwargs) -> bool:
     """Schedule a function to run immediately in the background."""
     sched = get_scheduler()
@@ -3847,6 +3983,10 @@ def schedule_immediate(job_id: str, func, *args, **kwargs) -> bool:
                 message="Operation cancelled",
                 result=cancel_result,
             )
+        elif _is_deferred(st_after):
+            # The runner paused and booked its own resume (`defer_job`): the
+            # row stays `scheduled` until that run ends it.
+            pass
         elif st_after.get("status") not in _TERMINAL_STATUSES:
             # Terminal-message contract: prefer a runner-provided
             # `message` in the return dict; otherwise fall back to a

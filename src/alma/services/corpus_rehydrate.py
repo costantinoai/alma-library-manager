@@ -6,6 +6,7 @@ keeping per-paper bookkeeping so reruns skip already-covered work.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import html
 import json
@@ -1823,6 +1824,9 @@ def run_corpus_metadata_rehydration(
             BG_CREDIT_LIMIT as _BG_CREDIT_LIMIT,
         )
         from alma.api.scheduler import (
+            BG_PAUSED_FOR_USER as _BG_PAUSED_FOR_USER,
+        )
+        from alma.api.scheduler import (
             get_job_status as _get_job_status,
         )
         from alma.api.scheduler import (
@@ -1833,6 +1837,9 @@ def run_corpus_metadata_rehydration(
         )
 
         _yield_sink: dict[str, str] = {}
+        # The caller's own check, kept for a resumed run (`defer_job`): the wrap
+        # below shadows the name.
+        _caller_is_cancellation_requested = is_cancellation_requested
         _self_op_key = str((_get_job_status(job_id) or {}).get("operation_key") or "")
         _bg_check = make_background_cancel_check(
             conn,
@@ -2258,16 +2265,40 @@ def run_corpus_metadata_rehydration(
                 from alma.core.http_sources import provider_remaining_credits
 
                 result["openalex_credits_remaining"] = provider_remaining_credits("openalex")
-        set_job_status(
-            job_id,
-            status="completed",
-            processed=processed,
-            total=total,
-            message=result["message"],
-            result=result,
-            finished_at=_utcnow_iso(),
-        )
-        add_job_log(job_id, "OpenAlex metadata rehydration complete", step="done", data=result)
+        paused = _yield_sink.get("reason") == _BG_PAUSED_FOR_USER
+        if paused:
+            # A pause is not an ending (118 ingest defect #11): the row stays
+            # `scheduled` with its resume clock and the same job resumes then.
+            from alma.api.scheduler import defer_job
+
+            set_job_status(job_id, processed=processed, total=total)
+            defer_job(
+                job_id,
+                functools.partial(
+                    run_corpus_metadata_rehydration,
+                    job_id,
+                    limit=limit,
+                    force=force,
+                    target_paper_ids=target_ids,
+                    set_job_status=set_job_status,
+                    add_job_log=add_job_log,
+                    is_cancellation_requested=_caller_is_cancellation_requested,
+                ),
+                reason=_BG_PAUSED_FOR_USER,
+                message=result["message"],
+                result=result,
+            )
+        else:
+            set_job_status(
+                job_id,
+                status="completed",
+                processed=processed,
+                total=total,
+                message=result["message"],
+                result=result,
+                finished_at=_utcnow_iso(),
+            )
+            add_job_log(job_id, "OpenAlex metadata rehydration complete", step="done", data=result)
 
         # Auto-chain to the S2 vector backfill only when this run was
         # *not* started by a manual Settings click. The per-button
@@ -2309,11 +2340,10 @@ def run_corpus_metadata_rehydration(
                     except Exception as mark_exc:
                         logger.debug("chain-pending marker not set: %s", mark_exc)
             else:
-                from alma.services.embedding_chain import chain_trigger_reason
-
                 chain = schedule_post_hydration_chain(
                     conn,
-                    trigger_reason=chain_trigger_reason(trigger_source, "post_hydration"),
+                    trigger_reason="post_hydration",
+                    parent_trigger_source=trigger_source,
                     limit=limit,
                     target_paper_ids=target_ids,
                 )
@@ -2723,7 +2753,10 @@ def schedule_pending_hydration_sweep(
     """Kick off an Activity-enveloped rehydration job in the background.
 
     ``parent_job_id`` names the job whose writes asked for this sweep (an
-    ingest path's operation), so Activity nests the sweep under it.
+    ingest path's operation), so Activity nests the sweep under it. When that
+    job is a user's action (or descends from one), the sweep is part of the
+    action (``user:<reason>``, `scheduler.follow_on_trigger`) and never yields
+    to the user's own activity (118 ingest defect #11).
 
     Idempotent: if a job is already active for this operation key,
     returns its job_id without queueing a new one. Otherwise queues
@@ -2735,6 +2768,7 @@ def schedule_pending_hydration_sweep(
     Returns the active or newly-queued job_id; returns None if the
     scheduler isn't importable (e.g., during tests or CLI tools).
     """
+    from alma.api.scheduler import follow_on_trigger
     from alma.core.job_envelope import schedule_with_envelope, target_scoped_operation_key
 
     target_ids = normalize_id_list(target_paper_ids)
@@ -2780,7 +2814,7 @@ def schedule_pending_hydration_sweep(
             target_ids,
         ),
         job_id_prefix="paper_metadata_rehydrate",
-        trigger_source=f"auto:{reason}",
+        trigger_source=follow_on_trigger(reason, parent_job_id=parent_job_id),
         queued_message=queued_message,
         runner_factory=_runner_factory,
         log_message="Auto-queued by paper-insert hook",

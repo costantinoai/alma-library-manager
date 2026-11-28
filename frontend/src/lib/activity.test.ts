@@ -46,5 +46,6 @@ describe('isIdleBackgroundRun (task 113: periodic runs fold when they did nothin
     expect(isIdleBackgroundRun({ status: 'completed', trigger_source: 'scheduler' })).toBe(false)
     expect(isIdleBackgroundRun({ status: 'failed', trigger_source: 'scheduler' })).toBe(false)
     expect(isIdleBackgroundRun({ status: 'noop', trigger_source: 'user' })).toBe(false)
+    expect(isIdleBackgroundRun({ status: 'noop', trigger_source: 'user:ingest:online_save' })).toBe(true)
   })
 })

@@ -91,20 +91,11 @@ def _new_chain_id() -> str:
     return uuid.uuid4().hex[:10]
 
 
-def chain_trigger_reason(parent_trigger_source: str | None, default: str) -> str:
-    """Pick the ``trigger_reason`` for a chain hop scheduled from a parent run.
+def _hop_trigger(reason: str, parent_trigger_source: str | None) -> str:
+    """A chain hop's trigger, from the one owner (`scheduler.follow_on_trigger`)."""
+    from alma.api.scheduler import follow_on_trigger
 
-    Keeps the onboarding-complete kick USER-FACING end-to-end: when the
-    parent was the onboarding kick, every hop re-uses the onboarding reason
-    (child trigger stays ``auto:onboarding_complete`` → never yields to the
-    idle gate while the user watches the wizard finish). Every other parent
-    gets the hop's own default reason (``post_hydration`` / ``post_s2_fetch``).
-    """
-    from alma.api.scheduler import ONBOARDING_KICK_REASON, ONBOARDING_KICK_TRIGGER
-
-    if str(parent_trigger_source or "").strip().lower() == ONBOARDING_KICK_TRIGGER:
-        return ONBOARDING_KICK_REASON
-    return default
+    return follow_on_trigger(reason, parent_trigger_source=parent_trigger_source)
 
 
 def mark_post_hydration_chain_pending(conn: sqlite3.Connection) -> None:
@@ -325,10 +316,15 @@ def schedule_post_hydration_chain(
     *,
     chain_id: str | None = None,
     trigger_reason: str = "post_hydration",
+    parent_trigger_source: str | None = None,
     limit: int | None = None,
     target_paper_ids: list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """After metadata hydration: queue the S2 vector backfill if useful.
+
+    ``parent_trigger_source`` is the finishing run's trigger: the hop's trigger
+    comes from `scheduler.follow_on_trigger`, so a follow-on of a user's action
+    (or the onboarding kick) stays user-facing end-to-end.
 
     Returns ``{"chain_id": str, "scheduled_jobs": list[str]}``.
     """
@@ -354,6 +350,7 @@ def schedule_post_hydration_chain(
             conn,
             chain_id=chain_id,
             trigger_reason=trigger_reason,
+            parent_trigger_source=parent_trigger_source,
             target_paper_ids=target_ids,
         )
         return {
@@ -389,7 +386,7 @@ def schedule_post_hydration_chain(
         job_id_prefix="auto_s2_fetch",
         chain_id=chain_id,
         chain_step="s2_fetch",
-        trigger_source=f"auto:{trigger_reason}",
+        trigger_source=_hop_trigger(trigger_reason, parent_trigger_source),
         queued_message=(
             f"S2 vector fetch auto-queued for up to {min(candidates_text, s2_limit)} "
             f"of {candidates_text} candidate(s)"
@@ -417,6 +414,7 @@ def schedule_post_s2_chain(
     *,
     chain_id: str | None = None,
     trigger_reason: str = "post_s2_fetch",
+    parent_trigger_source: str | None = None,
     limit: int | None = None,
     target_paper_ids: list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
@@ -480,7 +478,7 @@ def schedule_post_s2_chain(
         job_id_prefix="auto_local_specter2",
         chain_id=chain_id,
         chain_step="local_specter2_fill",
-        trigger_source=f"auto:{trigger_reason}",
+        trigger_source=_hop_trigger(trigger_reason, parent_trigger_source),
         queued_message=(
             f"Local SPECTER2 fill auto-queued for "
             f"{min(candidates, local_limit or candidates)} candidate(s)"
