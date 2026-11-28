@@ -7,26 +7,27 @@ topics, institutions and authorships.
 
 from __future__ import annotations
 
-import hashlib
-import json
 import logging
 import sqlite3
 import time
 
-from alma.application.ingest import Resolution, intent_for_paper, resolve_identities
+from alma.application.ingest import (
+    IngestItem,
+    Resolution,
+    intent_for_paper,
+    merge_into_paper,
+    resolve_identities,
+)
 from alma.core.author_names import first_last_name as _canonical_author_name
 from alma.core.author_names import parse_author_names as _parse_author_names
 from alma.core.db_write import write_section
 from alma.core.operations.batch_outcome import batch_outcome
-from alma.core.paper_updates import fill_only_update_paper
 from alma.core.resolution import pick_same_person, same_person_name
 from alma.core.time import utcnow_iso
 from alma.openalex.client import (
     _ensure_schema,
     _normalize_openalex_author_id,
-    _normalize_work,
     backfill_missing_publication_references,
-    upsert_work_sidecars,
 )
 from alma.openalex.http import get_client
 
@@ -76,23 +77,27 @@ _S2_ONLY = "semantic_match_without_openalex_bridge"
 
 
 def _openalex_answer(resolution: Resolution) -> tuple[dict | None, str | None, str | None]:
-    """``(work, found_by, None)`` or ``(None, None, reason)`` for one resolution.
+    """``(work, found_by, reason)`` for one resolution.
 
-    ``work`` is the OpenAlex row normalised for the writer below (it reads
-    fields the record does not carry yet); ``found_by`` is the bridge step that
-    found it (``openalex:doi``, ``openalex:id``, ``openalex:doi_from_s2``,
-    ``openalex:title``).
+    ``work`` is everything the bridges learned, in THE writer's vocabulary
+    (`IngestItem.from_resolution`: the OpenAlex work through the one
+    normaliser, the S2 record's ids, TLDR and counts filling in); None when no
+    source knew the paper. ``found_by`` is the bridge step that found the
+    OpenAlex work (``openalex:doi``, ``openalex:id``, ``openalex:doi_from_s2``,
+    ``openalex:title``), None without one; ``reason`` then says why
+    (``retryable``, ``not_found``, or S2 only).
     """
+    item = IngestItem.from_resolution(resolution)
+    work = dict(item.work) if item is not None else None
     state = resolution.status_for("openalex")
     if state == "found":
         found_by = next(
             step for step, outcome in resolution.steps if step.startswith("openalex:") and outcome == "found"
         )
-        # `paper_from_openalex` always keeps the raw row.
-        return _normalize_work(resolution.record("openalex").raw or {}), found_by, None
+        return work, found_by, None
     if state == "retryable":
-        return None, None, _RETRYABLE
-    return None, None, _S2_ONLY if resolution.records else "not_found"
+        return work, None, _RETRYABLE
+    return work, None, _S2_ONLY if resolution.records else "not_found"
 
 
 def _resolve_works(pubs: list[dict]) -> list[tuple[dict | None, str | None, str | None]]:
@@ -154,12 +159,15 @@ def enrich_publication(
     title = (pub.get("title") or "").strip()
     work, match_source, fail_reason = resolved if resolved is not None else _resolve_work(pub)
 
-    if work is None:
-        # The network part is done — gate the short status write instead of a
-        # raw commit. A retryable answer leaves the paper pending (asked again);
-        # only an answered "no" marks it not resolved.
+    if match_source is None:
+        # No OpenAlex work. The network part is done; one gated section keeps
+        # what S2 alone told us (ids, TLDR, counts: THE writer, fill-only) and
+        # stamps the status. A retryable answer leaves the paper pending (asked
+        # again); only an answered "no" marks it not resolved.
         reason = fail_reason or "not_found"
         with write_section(conn, label="enrich openalex not-resolved"):
+            if work:
+                merge_into_paper(conn, paper_id, work, path="library_enrichment", source="semantic_scholar")
             _set_openalex_resolution_status(
                 conn,
                 paper_id,
@@ -174,120 +182,12 @@ def enrich_publication(
             "url": (pub.get("url") or "").strip(),
         }
 
-    # Write the enriched metadata through the canonical fill-only primitive
-    # (core.paper_updates.fill_only_update_paper) rather than a hand-rolled
-    # UPDATE, so enrichment shares the one paper-write policy with every other
-    # source adapter. Two intents:
-    #   - fill_fields: gap-fillers we must NEVER clobber once the row has them —
-    #     abstract / url / doi / authors (the primitive writes only when the
-    #     local value is empty), matching the prior `and not pub.get(...)` guards.
-    #   - always_fields: source-owned metadata OpenAlex is authoritative for and
-    #     refreshes every run — counts, FWCI, percentiles, OA flags, biblio,
-    #     institution/country counts, keyword/counts/SDG JSON. Each is added only
-    #     when the source actually provided it, exactly as the prior conditional
-    #     UPDATE did. updated_at is deliberately left untouched (enrichment never
-    #     bumped it).
-    fill_fields: dict = {}
-    always_fields: dict = {}
-
-    if (enriched_abstract := (work.get("abstract") or "").strip()):
-        fill_fields["abstract"] = enriched_abstract
-    if (enriched_url := (work.get("pub_url") or "").strip()):
-        fill_fields["url"] = enriched_url
-    if (enriched_doi := (work.get("doi") or "").strip()):
-        fill_fields["doi"] = enriched_doi
-    if (enriched_authors := (work.get("authors") or "").strip()):
-        fill_fields["authors"] = enriched_authors
-
-    citations = work.get("num_citations")
-    if citations is not None:
-        always_fields["cited_by_count"] = int(citations)
-    enriched_year = work.get("year")
-    if enriched_year is not None:
-        always_fields["year"] = enriched_year
-    if (enriched_journal := (work.get("journal") or "").strip()):
-        always_fields["journal"] = enriched_journal
-    if (oa_id := (work.get("openalex_id") or "").strip()):
-        always_fields["openalex_id"] = oa_id
-    if (work_type := (work.get("type") or "").strip()):
-        always_fields["work_type"] = work_type
-    if (lang := (work.get("language") or "").strip()):
-        always_fields["language"] = lang
-
-    oa_info = work.get("open_access") or {}
-    # Only an answered block is evidence: an empty one means "unknown", not closed.
-    if isinstance(oa_info, dict) and "is_oa" in oa_info:
-        always_fields["is_oa"] = 1 if oa_info.get("is_oa") else 0
-        if (oa_status := (oa_info.get("oa_status") or "").strip()):
-            always_fields["oa_status"] = oa_status
-        if (oa_url := (oa_info.get("oa_url") or "").strip()):
-            always_fields["oa_url"] = oa_url
-
-    if work.get("is_retracted"):
-        always_fields["is_retracted"] = 1
-
-    fwci = work.get("fwci")
-    if fwci is not None:
-        always_fields["fwci"] = float(fwci)
-
-    pctile = work.get("cited_by_percentile") or {}
-    if isinstance(pctile, dict):
-        if pctile.get("min") is not None:
-            always_fields["cited_by_percentile_min"] = float(pctile["min"])
-        if pctile.get("max") is not None:
-            always_fields["cited_by_percentile_max"] = float(pctile["max"])
-
-    ref_count = work.get("referenced_works_count")
-    if ref_count is not None:
-        always_fields["referenced_works_count"] = int(ref_count)
-
-    biblio = work.get("biblio") or {}
-    if isinstance(biblio, dict):
-        for field in ("volume", "issue", "first_page", "last_page"):
-            val = (biblio.get(field) or "").strip()
-            if val:
-                always_fields[field] = val
-
-    inst_count = work.get("institutions_distinct_count")
-    if inst_count is not None:
-        always_fields["institutions_count"] = int(inst_count)
-
-    country_count = work.get("countries_distinct_count")
-    if country_count is not None:
-        always_fields["countries_count"] = int(country_count)
-
-    if (kws := work.get("keywords") or []):
-        always_fields["keywords"] = json.dumps(kws)
-    if (cby := work.get("counts_by_year") or []):
-        always_fields["counts_by_year"] = json.dumps(cby)
-    if (sdgs := work.get("sdgs") or []):
-        always_fields["sdgs"] = json.dumps(sdgs)
-
-    # All metadata fetched above (network); the write window below is
-    # local-only — gate it (BEGIN IMMEDIATE + writer gate) instead of a raw
-    # commit, with the source lists read before the section.
-    topics = work.get("topics") or []
-    institutions = work.get("institutions") or []
-    authorships = work.get("authorships") or []
+    # THE paper writer, merge mode (`application.ingest.persist`): one rule per
+    # column (fill-only text and ids, max counters, OpenAlex-owned columns
+    # replaced), and every sidecar the work carries, references included,
+    # through the one sidecar writer that refuses another work's rows.
     with write_section(conn, label="enrich openalex resolved"):
-        fill_only_update_paper(
-            conn,
-            paper_id,
-            fill_fields=fill_fields,
-            always_fields=always_fields,
-            touch_updated_at=False,
-        )
-
-        # Topics, institutions and authorships through the ONE sidecar writer,
-        # which refuses rows of a work that is not this paper (ledger 106 4c).
-        upsert_work_sidecars(
-            conn,
-            paper_id,
-            work_id=str(work.get("openalex_id") or "") or None,
-            topics=topics,
-            institutions=institutions,
-            authorships=authorships,
-        )
+        merged = merge_into_paper(conn, paper_id, work, path="library_enrichment")
         _set_openalex_resolution_status(
             conn,
             paper_id,
@@ -298,9 +198,10 @@ def enrich_publication(
     return {
         "enriched": True,
         "source": match_source,
-        "topics_added": len(topics),
-        "institutions_added": len(institutions),
-        "authorships_added": len(authorships),
+        "fields_filled": merged.fields_filled,
+        "topics_added": len(work.get("topics") or []),
+        "institutions_added": len(work.get("institutions") or []),
+        "authorships_added": len(work.get("authorships") or []),
     }
 
 
@@ -677,75 +578,62 @@ def resolve_imported_authors(
 
 
 def materialize_imported_authors(conn: sqlite3.Connection) -> dict:
-    """Create author rows from imported publication metadata and link primary author.
+    """Give each imported publication (``author_id='import'``) an owner from its OpenAlex authorships.
 
-    For each publication with ``author_id='import'``:
-    - Parse the ``authors`` field into distinct names.
-    - Ensure each parsed name exists in ``authors``.
-    - Link the publication to the first parsed author.
+    The owner is the first author row whose OpenAlex id appears in the paper's
+    ``publication_authors`` (written by THE paper writer once enrichment found
+    the work), else the first author row with the same name as one of those
+    authorships. No author row is created here: a row built from a bare name
+    string had no identity, and Health then reported it as unmatched or
+    needing review (118 row #4). A paper enrichment has not resolved yet keeps
+    ``import`` and is counted ``awaiting_authorships``; the next run links it.
     """
+    from alma.core.author_identity import canonical_author_oid
+
     rows = conn.execute(
-        "SELECT id, title, authors FROM papers WHERE author_id = 'import'"
+        "SELECT id, title FROM papers WHERE author_id = 'import'"
     ).fetchall()
 
-    created = 0
     linked = 0
+    awaiting = 0
     rewired_authorship_rows = 0
 
     for row in rows:
         paper_id = (row["id"] or "").strip()
         title = (row["title"] or "").strip()
-        authors_str = (row["authors"] or "").strip()
-        names = _parse_author_names(authors_str)
-        if not names:
+        authorships = conn.execute(
+            "SELECT openalex_id, display_name FROM publication_authors WHERE paper_id = ? "
+            "ORDER BY CASE position WHEN 'first' THEN 0 WHEN 'last' THEN 2 ELSE 1 END",
+            (paper_id,),
+        ).fetchall()
+        if not authorships:
+            awaiting += 1
             continue
-
-        primary_id: str | None = None
-        preferred_tracked_id: str | None = None
-        for idx, raw_name in enumerate(names):
-            clean_name = _canonical_author_name(raw_name)
-            if not clean_name:
-                continue
-            existing = _find_author_by_name(conn, clean_name)
-            if existing:
-                author_id = existing["id"]
-            else:
-                author_id = f"import_author_{hashlib.sha1(clean_name.lower().encode('utf-8')).hexdigest()[:16]}"
-                inserted = conn.execute(
-                    "INSERT OR IGNORE INTO authors (name, id, added_at, author_type) "
-                    "VALUES (?, ?, ?, 'background')",
-                    (clean_name, author_id, time.strftime("%Y-%m-%dT%H:%M:%S")),
-                )
-                if inserted.rowcount and inserted.rowcount > 0:
-                    created += 1
-                    try:
-                        from alma.services.author_hydrate import enqueue_pending_author_hydration
-
-                        enqueue_pending_author_hydration(
-                            conn,
-                            author_id,
-                            priority="low",
-                            reason="import_author_create",
-                        )
-                    except Exception:
-                        logger.debug("author hydration enqueue skipped for %s", author_id, exc_info=True)
-            if author_id != "import" and not str(author_id).startswith("import_author_"):
-                preferred_tracked_id = preferred_tracked_id or author_id
-            if idx == 0:
-                primary_id = author_id
-
-        if preferred_tracked_id:
-            primary_id = preferred_tracked_id
-
-        if not primary_id or not paper_id or not title:
+        owner: str | None = None
+        for arow in authorships:
+            oid = canonical_author_oid(conn, arow["openalex_id"])
+            hit = conn.execute(
+                "SELECT id FROM authors WHERE lower(openalex_id) = lower(?) OR lower(id) = lower(?) LIMIT 1",
+                (oid, oid),
+            ).fetchone() if oid else None
+            if hit:
+                owner = str(hit["id"])
+                break
+        if owner is None:
+            for arow in authorships:
+                name = _canonical_author_name(str(arow["display_name"] or ""))
+                existing = _find_author_by_name(conn, name) if name else None
+                if existing:
+                    owner = str(existing["id"])
+                    break
+        if not owner or not paper_id or not title:
             continue
-
         moved, rewired = _move_publication_owner(
             conn=conn,
             paper_id=paper_id,
             title=title,
             old_author_id="import",
-            new_author_id=primary_id,
+            new_author_id=owner,
         )
         if moved:
             linked += 1
@@ -755,8 +643,9 @@ def materialize_imported_authors(conn: sqlite3.Connection) -> dict:
     # runs inside the importer's write_section. Do NOT commit here.
     return {
         "total_import_rows": len(rows),
-        "authors_created": created,
+        "authors_created": 0,
         "publications_linked": linked,
+        "awaiting_authorships": awaiting,
         "authorship_rows_rewired": rewired_authorship_rows,
     }
 
