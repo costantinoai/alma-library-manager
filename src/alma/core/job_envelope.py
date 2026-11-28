@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import uuid
 from collections.abc import Callable, Iterable, Mapping
+from datetime import timedelta
 from typing import Any
 
 
@@ -55,6 +56,7 @@ def schedule_with_envelope(
     log_message: str | None = None,
     log_data: Mapping[str, Any] | None = None,
     extra_status_fields: Mapping[str, Any] | None = None,
+    start_after: timedelta | None = None,
 ) -> str | None:
     """Schedule ``runner_factory(job_id)`` under an idempotent Activity job.
 
@@ -68,6 +70,9 @@ def schedule_with_envelope(
       sweep callers use this for ``started_at`` / ``processed`` / ``total``.
     - extra ``add_job_log`` payload via ``log_data``.
     - a custom ``log_message`` / ``log_step`` for the queued log event.
+    - ``start_after``: the run waits for a clock (a provider's retry time). The
+      row is ``scheduled`` with ``result.resume_at`` and the time in its
+      message, visible and cancellable in Activity until it starts.
     """
     try:
         from alma.api.scheduler import (
@@ -113,5 +118,19 @@ def schedule_with_envelope(
         data=log_payload,
     )
 
+    if start_after is not None and start_after.total_seconds() > 0:
+        from alma.api.scheduler import run_job_later
+        from alma.core.time import utcnow
+
+        resume_at = utcnow() + start_after
+        text = f"{queued_message} (starts at {resume_at.strftime('%H:%M')} UTC)"
+        set_job_status(
+            job_id,
+            status="scheduled",
+            message=text,
+            result={"resume_at": resume_at.isoformat(), "message": text},
+        )
+        run_job_later(job_id, runner_factory(job_id), delay_seconds=start_after.total_seconds())
+        return job_id
     schedule_immediate(job_id, runner_factory(job_id))
     return job_id

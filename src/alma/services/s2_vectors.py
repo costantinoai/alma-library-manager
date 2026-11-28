@@ -25,6 +25,7 @@ import logging
 import sqlite3
 import time
 from collections.abc import Callable
+from datetime import timedelta
 
 from alma.ai.embedding_sources import EMBEDDING_SOURCE_SEMANTIC_SCHOLAR
 from alma.core.db_write import write_section
@@ -308,6 +309,79 @@ def store_s2_no_match(
         status="unmatched",
         reason=reason,
         lookup_ids=lookup_ids,
+    )
+
+
+def defer_s2_vector(
+    conn: sqlite3.Connection,
+    *,
+    row: sqlite3.Row,
+    lookup_ids: list[str],
+    exc: Exception,
+) -> timedelta:
+    """Record that Semantic Scholar did not answer for this paper's vector.
+
+    A failed request (a 429, a timeout, a 5xx) is never "no vector": the paper
+    stays fetchable, its vector ledger row says why (``error``), and its S2
+    enrichment row gets the retry clock of `retry_policy.source_error_retry`
+    (10 minutes after a rate limit), which the hydration sweep's S2 phase
+    honours. Health counts it as queued while that clock runs (118 ingest
+    defect #12). Writes only; the caller holds the write unit. Returns the
+    clock, for the caller to book the retry (:func:`schedule_vector_retry`).
+    """
+    from alma.core.fetch_outcome import SourceRequestError
+    from alma.services.corpus_rehydrate import RETRYABLE_STATUS, S2_SOURCE, write_ledger
+    from alma.services.retry_policy import TRANSIENT_RETRY_AFTER, source_error_retry
+
+    if isinstance(exc, SourceRequestError):
+        reason, retry_after = source_error_retry(exc)
+    else:
+        reason, retry_after = f"semantic_scholar_error:{type(exc).__name__}", TRANSIENT_RETRY_AFTER
+    lookup_key = _lookup_key_for_row(row)
+    _upsert_fetch_status(
+        conn,
+        row=row,
+        model=semantic_scholar.S2_SPECTER2_MODEL,
+        status="error",
+        reason=reason,
+        lookup_ids=lookup_ids,
+        lookup_key=lookup_key,
+    )
+    write_ledger(
+        conn,
+        paper_id=str(row["id"]),
+        source=S2_SOURCE,
+        lookup_key=lookup_key,
+        status=RETRYABLE_STATUS,
+        reason=reason,
+        fields_filled=[],
+        fields_key="s2_paper_v1",
+        retry_after=retry_after,
+    )
+    return retry_after
+
+
+def schedule_vector_retry(
+    paper_ids: list[str],
+    *,
+    retry_after: timedelta,
+    parent_job_id: str | None = None,
+) -> str | None:
+    """Book the sweep that asks Semantic Scholar again when the clock is due.
+
+    The deferred papers' hydration sweep (its S2 phase carries the vector),
+    targeted, under ``parent_job_id`` in Activity, ``scheduled`` until
+    ``retry_after`` has passed. Call it after the write unit, never inside one.
+    """
+    from alma.services.corpus_rehydrate import schedule_pending_hydration_sweep
+
+    if not paper_ids:
+        return None
+    return schedule_pending_hydration_sweep(
+        reason="s2_vector_retry",
+        target_paper_ids=paper_ids,
+        parent_job_id=parent_job_id,
+        start_after=retry_after,
     )
 
 

@@ -40,7 +40,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from typing import Any
 
@@ -495,8 +495,18 @@ def _fetch_missing_s2_vectors_for_author(
     openalex_id: str,
     *,
     log: Callable[..., None] | None = None,
+    parent_job_id: str | None = None,
 ) -> Counter[str]:
-    """Fetch missing S2/SPECTER2 vectors for one author's local papers."""
+    """Fetch missing S2/SPECTER2 vectors for one author's local papers.
+
+    A failed S2 request (a 429 from the shared pool, a timeout) defers its
+    papers through the vector owner (`s2_vectors.defer_s2_vector`: retryable,
+    with the provider's retry clock) and books ONE retry sweep for them under
+    ``parent_job_id`` (`s2_vectors.schedule_vector_retry`). The summary counts
+    them as ``vectors_deferred`` (``vectors_rate_limited`` of those after a
+    429), so the caller's outcome says so instead of "0 vectors" (118 ingest
+    defect #12).
+    """
 
     oid = str(openalex_id or "").strip().lower()
     summary: Counter[str] = Counter()
@@ -510,6 +520,8 @@ def _fetch_missing_s2_vectors_for_author(
         _lookup_ids_for_row,
         _lookup_key_for_row,
         _upsert_fetch_status,
+        defer_s2_vector,
+        schedule_vector_retry,
         store_s2_vector_answer,
     )
 
@@ -603,6 +615,8 @@ def _fetch_missing_s2_vectors_for_author(
             total=len(lookups),
         )
     vectors_found = 0
+    deferred_ids: list[str] = []
+    retry_after = None
     for chunk_start in range(0, len(lookups), _S2_BATCH_SIZE):
         chunk = lookups[chunk_start:chunk_start + _S2_BATCH_SIZE]
         lookup_ids = [lid for _, lid in chunk]
@@ -621,9 +635,9 @@ def _fetch_missing_s2_vectors_for_author(
                 exc,
             )
             summary["vector_fetch_errors"] += len(chunk)
-            # Gated write of the error statuses (BEGIN IMMEDIATE, committed on
-            # exit). The section opens AFTER the failed fetch and closes before
-            # the next chunk's S2 call, so the writer lock is never held across a
+            # Gated write of the deferrals (BEGIN IMMEDIATE, committed on exit).
+            # The section opens AFTER the failed fetch and closes before the
+            # next chunk's S2 call, so the writer lock is never held across a
             # 429 backoff sleep — the repeat-error path used to keep a raw txn
             # open across every retry.
             with write_section(conn, label="author vectors: s2_error"):
@@ -631,15 +645,12 @@ def _fetch_missing_s2_vectors_for_author(
                     row = pending_by_id.get(paper_id)
                     if row is None:
                         continue
-                    _upsert_fetch_status(
-                        conn,
-                        row=row,
-                        model=model,
-                        status="error",
-                        reason=str(exc),
-                        lookup_ids=[lookup_id],
-                        lookup_key=_lookup_key_for_row(row),
-                    )
+                    clock = defer_s2_vector(conn, row=row, lookup_ids=[lookup_id], exc=exc)
+                    retry_after = clock if retry_after is None else max(retry_after, clock)
+                    deferred_ids.append(paper_id)
+                    summary["vectors_deferred"] += 1
+                    if exc.rate_limited:
+                        summary["vectors_rate_limited"] += 1
             continue
         by_lookup = {
             str(v.get("_requested_id") or "").strip(): v
@@ -701,7 +712,43 @@ def _fetch_missing_s2_vectors_for_author(
                 total=len(lookups),
             )
     summary["vectors_fetched"] = vectors_found
+    if deferred_ids and retry_after is not None:
+        try:
+            retry_job = schedule_vector_retry(
+                deferred_ids, retry_after=retry_after, parent_job_id=parent_job_id
+            )
+        except Exception as exc:  # the deferrals are durable; the drain still finds them
+            logger.warning("author S2 vector retry not booked for %s: %s", oid, exc)
+            retry_job = None
+        if log is not None:
+            log(
+                "vectors_deferred",
+                f"{deferred_vectors_text(summary)}; retry sweep "
+                + (f"{retry_job} booked" if retry_job else "not booked (the hydration drain retries them)"),
+            )
     return summary
+
+
+def _take_vector_summary(summary: dict[str, Any], vector_summary: Mapping[str, Any]) -> None:
+    """Copy a vector pass's counts into the backfill summary."""
+    for key in ("vectors_fetched", "vectors_missing", "vector_fetch_errors", "vectors_deferred", "vectors_rate_limited"):
+        summary[key] = int(vector_summary.get(key) or 0)
+
+
+def deferred_vectors_text(summary: Mapping[str, Any]) -> str:
+    """``"N vectors deferred (rate limited)"`` for a vector summary, or ``""``.
+
+    The one wording for an outcome line, so a job that got 429s never reads
+    as "0 vectors" and done.
+    """
+    deferred = int(summary.get("vectors_deferred") or 0)
+    if not deferred:
+        return ""
+    limited = int(summary.get("vectors_rate_limited") or 0)
+    cause = "rate limited" if limited == deferred else (
+        f"{limited} rate limited" if limited else "Semantic Scholar did not answer"
+    )
+    return f"{deferred} vector{'s' if deferred != 1 else ''} deferred ({cause})"
 
 
 # -- backfill runner (per author) ------------------------------------
@@ -733,6 +780,7 @@ def refresh_author_works_and_vectors(
     """
 
     from alma.api.deps import open_db_connection
+    from alma.application.ingest import job_id_of
     from alma.services import author_hydrate
 
     summary = {
@@ -743,6 +791,8 @@ def refresh_author_works_and_vectors(
         "vectors_fetched": 0,
         "vectors_missing": 0,
         "vector_fetch_errors": 0,
+        "vectors_deferred": 0,
+        "vectors_rate_limited": 0,
         "centroid_updated": False,
         "skipped": False,
         # Pass the OpenAlex profile we already fetched in Phase 1 back to
@@ -815,10 +865,9 @@ def refresh_author_works_and_vectors(
                 conn,
                 oid_norm,
                 log=_log,
+                parent_job_id=job_id_of(ctx),
             )
-            summary["vectors_fetched"] = int(vector_summary.get("vectors_fetched") or 0)
-            summary["vectors_missing"] = int(vector_summary.get("vectors_missing") or 0)
-            summary["vector_fetch_errors"] = int(vector_summary.get("vector_fetch_errors") or 0)
+            _take_vector_summary(summary, vector_summary)
             # Still refresh the centroid — embeddings may have just arrived.
             _settle_works_outcome(
                 conn,
@@ -897,10 +946,9 @@ def refresh_author_works_and_vectors(
             conn,
             oid_norm,
             log=_log,
+            parent_job_id=job_id_of(ctx),
         )
-        summary["vectors_fetched"] = int(vector_summary.get("vectors_fetched") or 0)
-        summary["vectors_missing"] = int(vector_summary.get("vectors_missing") or 0)
-        summary["vector_fetch_errors"] = int(vector_summary.get("vector_fetch_errors") or 0)
+        _take_vector_summary(summary, vector_summary)
 
         # Phase 4.5: route newly-inserted works through the CENTRAL enrichment
         # ledger so they get abstract recovery → S2 vectors → local fill like
@@ -912,7 +960,6 @@ def refresh_author_works_and_vectors(
         # for genuinely-missing fields, so fully-hydrated works cost nothing.
         if new_paper_ids:
             try:
-                from alma.application.ingest import job_id_of
                 from alma.services.corpus_rehydrate import schedule_pending_hydration_sweep
 
                 # The writer enqueued them already; this is the run's ONE sweep.

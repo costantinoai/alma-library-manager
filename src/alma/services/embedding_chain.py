@@ -203,7 +203,13 @@ def _count_s2_fetch_candidates(
             target_clause = f"AND p.id IN ({','.join('?' for _ in target_ids)})"
             params.extend(target_ids)
         params.append(model)
-        queued_clause = _queued_clause(queued_only)
+        queued_clause = ""
+        if queued_only:
+            # Enqueued and never attempted, or deferred with a retry clock
+            # running (a 429): both are waiting, not missing.
+            from alma.services.corpus_rehydrate import queued_metadata_exists_sql, s2_retry_clock_sql
+
+            queued_clause = f"AND ({queued_metadata_exists_sql('p')} OR {s2_retry_clock_sql('p')})"
         row = conn.execute(
             f"""
             SELECT COUNT(*) AS c

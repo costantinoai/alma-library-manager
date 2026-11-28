@@ -655,10 +655,15 @@ def _refresh_author_cache_impl(
     # errored.
     backfill_profile: AuthorRecord | None = None
     openalex_failure: Exception | None = None
+    # "N vectors deferred (rate limited)": the outcome names vectors S2 did not give.
+    vectors_note = ""
     if openalex_id:
         try:
             from alma.api.deps import _db_path
-            from alma.application.author_backfill import refresh_author_works_and_vectors
+            from alma.application.author_backfill import (
+                deferred_vectors_text,
+                refresh_author_works_and_vectors,
+            )
 
             refresh_job_id = job_id
 
@@ -700,6 +705,7 @@ def _refresh_author_cache_impl(
             )
             used_modern_backfill = True
             backfill_profile = backfill_summary.get("profile") if isinstance(backfill_summary, dict) else None
+            vectors_note = deferred_vectors_text(backfill_summary) if isinstance(backfill_summary, dict) else ""
             if job_id:
                 add_job_log(
                     job_id,
@@ -709,6 +715,7 @@ def _refresh_author_cache_impl(
                         f"{backfill_summary.get('papers_new', 0)} new / "
                         f"{backfill_summary.get('papers_updated', 0)} updated, "
                         f"{backfill_summary.get('vectors_fetched', 0)} vectors"
+                        + (f", {vectors_note}" if vectors_note else "")
                     ),
                     step="refresh_openalex_done",
                     data=backfill_summary,
@@ -847,7 +854,8 @@ def _refresh_author_cache_impl(
             f"{new_count} new / {total_count} total"
             if mode == "deep"
             else f"Refreshed {author_name}: {new_count} new / {total_count} total"
-        ),
+        ) + (f"; {vectors_note}" if vectors_note else ""),
+        "vectors_deferred": int(backfill_summary.get("vectors_deferred") or 0) if vectors_note else 0,
     }
 
 

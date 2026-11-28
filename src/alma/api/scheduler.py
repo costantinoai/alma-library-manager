@@ -3857,7 +3857,6 @@ def defer_job(
                 conn.close()
         except Exception:
             delay = _DEFAULT_RESUME_DELAY_SECONDS
-    run_at = datetime.now() + timedelta(seconds=max(1.0, float(delay)))
     resume_at = utcnow() + timedelta(seconds=max(1.0, float(delay)))
     payload = dict(result or {})
     payload.update({"abort_reason": reason, "resume_at": resume_at.isoformat()})
@@ -3870,15 +3869,27 @@ def defer_job(
         step="deferred",
         data={"abort_reason": reason, "resume_at": resume_at.isoformat()},
     )
+    run_job_later(job_id, resume, delay_seconds=delay)
+    return resume_at.isoformat()
+
+
+def run_job_later(job_id: str, func: Callable[[], object], *, delay_seconds: float) -> None:
+    """Run ``func`` as ``job_id`` (through `schedule_immediate`) after ``delay_seconds``.
+
+    The one clock for "this operation continues later": a paused run's resume
+    (`defer_job`) and a follow-on that must wait for a provider's retry clock
+    (`job_envelope.schedule_with_envelope(start_after=...)`). The job's row is
+    the caller's to write (``scheduled``, with ``result.resume_at``).
+    """
+    run_at = datetime.now() + timedelta(seconds=max(1.0, float(delay_seconds)))
     get_scheduler().add_job(
         schedule_immediate,
         trigger=DateTrigger(run_date=run_at),
-        args=[job_id, resume],
+        args=[job_id, func],
         id=f"{job_id}__resume",
         replace_existing=True,
         misfire_grace_time=3600,
     )
-    return resume_at.isoformat()
 
 
 def _is_deferred(status: dict) -> bool:

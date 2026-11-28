@@ -267,6 +267,23 @@ def queued_metadata_exists_sql(alias: str = "p") -> str:
     )"""
 
 
+def s2_retry_clock_sql(alias: str = "p") -> str:
+    """EXISTS predicate: Semantic Scholar did not answer for this paper and its
+    retry clock is still running (`s2_vectors.defer_s2_vector`).
+
+    Work in progress with a known time, like an enqueued row: Health counts it
+    as queued for the S2-vector dimension, not as a gap (118 ingest defect #12).
+    """
+    return f"""EXISTS (
+        SELECT 1 FROM paper_enrichment_status s2es
+        WHERE s2es.paper_id = {alias}.id
+          AND s2es.source = '{S2_SOURCE}'
+          AND s2es.purpose = '{METADATA_PURPOSE}'
+          AND s2es.status = '{RETRYABLE_STATUS}'
+          AND s2es.next_retry_at > strftime('%Y-%m-%dT%H:%M:%f', 'now')
+    )"""
+
+
 def _eligible_status_clause(force: bool) -> str:
     if force:
         return "1 = 1"
@@ -2749,8 +2766,12 @@ def schedule_pending_hydration_sweep(
     limit: int | None = None,
     target_paper_ids: list[str] | tuple[str, ...] | None = None,
     parent_job_id: str | None = None,
+    start_after: timedelta | None = None,
 ) -> str | None:
     """Kick off an Activity-enveloped rehydration job in the background.
+
+    ``start_after`` makes the sweep wait for a provider's retry clock
+    (``scheduled`` in Activity until then; `job_envelope.schedule_with_envelope`).
 
     ``parent_job_id`` names the job whose writes asked for this sweep (an
     ingest path's operation), so Activity nests the sweep under it. When that
@@ -2831,6 +2852,7 @@ def schedule_pending_hydration_sweep(
             "total": len(target_ids) or bounded_limit or 0,
             **({"parent_job_id": parent_job_id} if parent_job_id else {}),
         },
+        start_after=start_after,
     )
 
 
