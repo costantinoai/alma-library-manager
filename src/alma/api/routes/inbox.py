@@ -5,8 +5,9 @@ delivery channels every few minutes. This endpoint exists so the loop is
 **forceable** rather than a black box you have to trust:
 
 * ``POST /inbox/sweep`` — check the channels NOW instead of waiting for the
-  next tick. Activity-backed, so a manual capture shows up in the operations
-  log exactly like the scheduled one.
+  next tick. It queues an Activity job (the response is its envelope), so a
+  manual capture runs in the background and shows up in the operations log
+  like the scheduled one.
 
 See `docs/concepts/inbox.md`.
 """
@@ -23,7 +24,6 @@ from pydantic import BaseModel
 
 from alma.api.deps import get_current_user, get_db
 from alma.core.db_write import run_write_unit
-from alma.core.operations import OperationOutcome, OperationRunner
 from alma.core.operations.activity import record_foreground_action
 
 logger = logging.getLogger(__name__)
@@ -196,19 +196,21 @@ def _run_capture_retry(job_id: str, message_id: str, replacement_link: str) -> d
     "/sweep",
     summary="Check capture channels now",
     description=(
-        "Polls every configured delivery channel immediately instead of "
-        "waiting for the next scheduled tick. Idempotent: messages already "
-        "captured are skipped on their `(channel, external_id)` key, so "
-        "pressing this twice cannot duplicate a paper."
+        "Queues one Activity job that polls every configured delivery channel "
+        "immediately instead of waiting for the next scheduled tick; the "
+        "response is the job envelope and the sweep's counts are the job's "
+        "result. A channel that cannot be read fails the job with the one "
+        "action that fixes it. Idempotent: messages already captured are "
+        "skipped on their `(channel, external_id)` key, so pressing this twice "
+        "cannot duplicate a paper, and a second press while a sweep runs joins "
+        "it. 400 when no channel is configured."
     ),
 )
-def sweep_inbox_now(
-    db: sqlite3.Connection = Depends(get_db),
-    user: dict = Depends(get_current_user),
-):
+def sweep_inbox_now(user: dict = Depends(get_current_user)):
     from alma.services.inbox_channels import available_channels
-    from alma.services.inbox_sweep import run_inbox_sweep
 
+    # A pure read in the request; the Slack round-trips and the OpenAlex
+    # lookups run in the job (golden rule 3), never while the request waits.
     if not available_channels():
         raise HTTPException(
             status_code=400,
@@ -217,48 +219,78 @@ def sweep_inbox_now(
                 "in Settings → Plugins first."
             ),
         )
+    return _schedule_manual_sweep(actor=str(user.get("username") or "api_user"))
 
-    runner = OperationRunner(db)
 
-    def _handler(_ctx):
-        result = run_inbox_sweep(db)
-        captured = int(result.get("captured") or 0)
-        errors = result.get("errors") or []
-        if errors:
-            # A channel we could not READ is a failure. Reporting "nothing new"
-            # here would dress a hard error as success — the exact silent
-            # failure this endpoint exists to prevent.
-            raise SlackChannelError(_explain_channel_error(errors[0]["error"]))
-        # A sweep that captured nothing still PROVED the connection — token,
-        # scopes, channel and bot membership all worked. Say so: "nothing new"
-        # alone reads like a failure the user has to go and diagnose.
-        reached = [
-            str(entry.get("target") or entry.get("channel"))
-            for entry in (result.get("channels") or [])
-            if entry.get("reachable")
-        ]
-        where = ", ".join(f"#{name.lstrip('#')}" for name in reached) or "your channels"
-        if captured:
-            message = f"Captured {captured} paper(s) from {where} — waiting in your Inbox"
-        else:
-            message = f"Connected to {where}. No new links to capture."
-        return OperationOutcome(
-            status="completed" if captured else "noop",
-            message=message,
-            result=result,
-        )
+#: Activity key of a sweep someone asked for (the clock's own is `inbox.capture_sweep`).
+MANUAL_SWEEP_OPERATION_KEY = "inbox.capture_sweep_manual"
 
+
+def _schedule_manual_sweep(*, actor: str) -> dict:
+    """Queue the manual capture sweep as an Activity job; return its envelope."""
+    from alma.api.scheduler import activity_envelope
+    from alma.core.job_envelope import schedule_with_envelope
+
+    queued_message = "Checking your capture channels"
+    job_id = schedule_with_envelope(
+        operation_key=MANUAL_SWEEP_OPERATION_KEY,
+        job_id_prefix="inbox_capture_sweep",
+        trigger_source="user",
+        queued_message=queued_message,
+        runner_factory=lambda jid: (lambda: _run_manual_sweep(jid)),
+        log_message=queued_message,
+        log_data={"actor": actor},
+    )
+    if not job_id:
+        raise HTTPException(status_code=500, detail="Could not queue the capture sweep")
+    return activity_envelope(job_id, status="queued", operation_key=MANUAL_SWEEP_OPERATION_KEY, message=queued_message)
+
+
+def _run_manual_sweep(job_id: str) -> dict:
+    """The manual sweep job: the sweep on its own connection, then its verdict.
+
+    The sweep resolves each message outside any transaction and lands it in a
+    short write section (`services.inbox_sweep`). A channel that could not be
+    READ fails the job with the action that fixes it: "nothing new" would dress
+    a hard error as success.
+    """
+    from alma.api.deps import open_db_connection
+    from alma.api.scheduler import add_job_log
+    from alma.services.inbox_sweep import run_inbox_sweep
+
+    conn = open_db_connection()
     try:
-        op = runner.run(
-            operation_key="inbox.capture_sweep_manual",
-            handler=_handler,
-            trigger_source="user",
-            actor=str(user.get("username") or "api_user"),
-        )
-    except SlackChannelError as exc:
-        # 502: the failure is upstream (Slack rejected us), not a bad request.
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
-    return op.get("result") or {"captured": 0, "channels": []}
+        result = run_inbox_sweep(conn)
+    finally:
+        conn.close()
+    captured = int(result.get("captured") or 0)
+    add_job_log(
+        job_id,
+        f"Capture sweep: {captured} captured",
+        step="sweep",
+        data={
+            "captured": captured,
+            "channels": result.get("channels") or [],
+            "errors": result.get("errors") or [],
+        },
+    )
+    errors = result.get("errors") or []
+    if errors:
+        raise SlackChannelError(_explain_channel_error(errors[0]["error"]))
+    # A sweep that captured nothing still PROVED the connection: token, scopes,
+    # channel and bot membership all worked. Say so: "nothing new" alone reads
+    # like a failure the user has to go and diagnose.
+    reached = [
+        str(entry.get("target") or entry.get("channel"))
+        for entry in (result.get("channels") or [])
+        if entry.get("reachable")
+    ]
+    where = ", ".join(f"#{name.lstrip('#')}" for name in reached) or "your channels"
+    if captured:
+        message = f"Captured {captured} paper(s) from {where} — waiting in your Inbox"
+    else:
+        message = f"Connected to {where}. No new links to capture."
+    return {**result, "message": message}
 
 
 class SlackChannelError(RuntimeError):

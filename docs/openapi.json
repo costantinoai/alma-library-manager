@@ -15684,7 +15684,7 @@
           "inbox"
         ],
         "summary": "Check capture channels now",
-        "description": "Polls every configured delivery channel immediately instead of waiting for the next scheduled tick. Idempotent: messages already captured are skipped on their `(channel, external_id)` key, so pressing this twice cannot duplicate a paper.",
+        "description": "Queues one Activity job that polls every configured delivery channel immediately instead of waiting for the next scheduled tick; the response is the job envelope and the sweep's counts are the job's result. A channel that cannot be read fails the job with the one action that fixes it. Idempotent: messages already captured are skipped on their `(channel, external_id)` key, so pressing this twice cannot duplicate a paper, and a second press while a sweep runs joins it. 400 when no channel is configured.",
         "operationId": "sweep_inbox_now_api_v1_inbox_sweep_post",
         "security": [
           {
