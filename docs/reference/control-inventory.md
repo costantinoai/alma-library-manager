@@ -216,6 +216,14 @@ Defaults for the per-task keys above. Every task starts with `auto_enabled` off.
 | `topic_normalize` | `src/alma/services/maintenance.py` | daily 1, manual 1, max 1 | `maintenance_repair_periodic`, `run_task_now` | Normalizes topics. | Health page. | Health page, repair card | live |
 | `housekeeping` | `src/alma/services/maintenance.py` | daily 1, manual 1, max 1 | `maintenance_repair_periodic`, `run_task_now` | Database housekeeping. | Health page. | Health page, repair card | live |
 
+### One-time operations
+
+Declared operations an operator runs once. Each runs as a background job with an Activity row; none is scheduled.
+
+| Control | Defined in | Default | Read by | Controls | Calibrate | Exposed | Status |
+|---|---|---|---|---|---|---|---|
+| `papers.tier.mark_background_light` | `src/alma/core/paper_tiers.py` | not run | `schedule_mark_background_works_light` | Marks background-only works (in the corpus only through a non-followed co-author, never shown, saved, rated or captured) LIGHT: no upkeep, not counted by Health. Idempotent; a LIGHT paper returns to FULL when it is followed, saved, captured or shown, and a Library or Inbox paper is never LIGHT. | `GET /api/v1/health/one-time/mark-background-light` (tier counts and how many it would mark); Job result: `marked_light`, counts before and after. | API only: `POST /api/v1/health/one-time/mark-background-light` | live |
+
 ## Per-lens controls
 
 Stored on each row of `discovery_lenses`. Written by `PUT /api/v1/lenses/{id}` and, for pin, boost and mute, by `apply_branch_control_action`.
