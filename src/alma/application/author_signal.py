@@ -845,7 +845,8 @@ def warm_taste_caches(db: sqlite3.Connection, *, author_suggestion_limit: int | 
        rebuilt with no list here to keep in step (release audit 7d, N1).
     2. **The values the first lens refresh and the Authors page need**, built
        ahead of their first read: the discovery author affinity (and through it
-       the author-signal context), the projected paper signals and, with
+       the author-signal context), the projected paper signals, the graph
+       lane's PPR walks and, with
        ``author_suggestion_limit``, the Authors page's suggestion rails. A start
        begins cold and the TTL expires them; built cold inside a lens refresh
        they took 78.6 s on a Raspberry Pi (Pi run 3, 2026-11-08).
@@ -864,6 +865,10 @@ def warm_taste_caches(db: sqlite3.Connection, *, author_suggestion_limit: int | 
     with DERIVED.strict():
         build_discovery_author_affinity(db)
         cached_projected_paper_signals(db)
+        # The graph lane's PPR walks (one cached walk serves every lens).
+        from alma.application.discovery.ppr import compute_ppr_variants
+
+        compute_ppr_variants(db)
         if author_suggestion_limit:
             from alma.application.authors import list_author_suggestions
 

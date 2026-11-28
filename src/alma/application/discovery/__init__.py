@@ -622,7 +622,7 @@ def _refresh_lens_recommendations(
     # binding constraint on the external lane. Read through the canonical
     # settings reader; there is exactly one of those.
     lane_deadline_s = setting_float(
-        scoring_settings, "limits.lane_deadline_seconds", 60.0, 5.0, 300.0
+        scoring_settings, "limits.lane_deadline_seconds", 180.0, 5.0, 300.0
     )
 
     lost_lanes: list[dict[str, str]] = []
