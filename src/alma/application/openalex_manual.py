@@ -1094,14 +1094,15 @@ def save_online_search_result(
 ) -> dict:
     """Resolve a work + apply the shared add/like/love/dislike contract.
 
-    Like and Love rate only: the paper lands as a rated, tracked row (D6).
+    Like, Love and Dislike rate only, through the one verdict owner
+    (``paper_actions.apply_valence``): the paper lands as a rated, tracked
+    row and a dislike never dismisses (D3/D6).
 
     Canonical ingest path for the unified Find-and-add surface (Discovery
     + Import Online tab). Maps ``action`` to the ``3/4/5/1`` rating used
-    everywhere else and lands the paper in Library (for add/like/love) or
-    the dismissed sink (for dislike). Already-saved papers get a
-    **monotonic rating upgrade** — add-after-love never downgrades a
-    loved paper to ``3``.
+    everywhere else; only ``add`` lands the paper in Library. Already-saved
+    papers get a **monotonic rating upgrade** on add — add-after-love never
+    downgrades a loved paper to ``3``.
 
     Resolution order:
       1. OpenAlex via ``openalex_id`` / ``doi`` / ``link`` / ``title`` /
@@ -1218,7 +1219,6 @@ def save_online_search_result(
         target_rating = _ONLINE_SEARCH_ACTION_RATINGS[action]
         now = utcnow().isoformat()
         previous = paper_actions.state_before_action(db, pid)
-        current_status = str(previous["status"] or "").strip().lower()
         current_rating = previous["rating"]
         eff = target_rating
 
@@ -1245,26 +1245,19 @@ def save_online_search_result(
             if coll:
                 collection_id = library_app.find_or_create_collection(db, coll)
                 library_app.insert_collection_item(db, collection_id, pid)
-        elif action in {"like", "love"}:
-            # Rate only (D6): a verdict from search is not a save. A request
-            # for the reading list is still honoured, reading is its own axis.
+        else:  # like, love, dislike
+            # Rate only (D6): a verdict from search is not a save, and a
+            # dislike neither dismisses nor demotes (D3). The ONE verdict owner
+            # writes the rating, so dislike is 1 star here as everywhere else.
             eff = paper_actions.apply_valence(db, pid, action, added_from=added_from)["rating"]
             if override_added_from:
                 # Nothing saved it to stamp this, and an upsert may have said `feed`.
                 db.execute("UPDATE papers SET added_from = ? WHERE id = ?", (added_from, pid))
-            if default_reading_status and not db.execute(
+            if action != "dislike" and default_reading_status and not db.execute(
                 "SELECT reading_status FROM papers WHERE id = ?", (pid,)
             ).fetchone()["reading_status"]:
+                # A request for the reading list is still honoured: reading is its own axis.
                 paper_actions.set_reading_status(db, pid, default_reading_status)
-        else:  # dislike
-            if current_status == library_app.LIBRARY_STATUS:
-                # Respect an existing save: don't auto-remove from library just
-                # because the user hit dislike on the online search surface.
-                # Record the negative signal and leave the library entry alone.
-                eff = current_rating
-            else:
-                library_app.dismiss_paper(db, pid)
-                eff = target_rating
 
         library_app.record_paper_feedback(
             db,
