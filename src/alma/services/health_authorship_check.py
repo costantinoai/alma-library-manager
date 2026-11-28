@@ -25,8 +25,10 @@ The verdict lives in the shared per-paper ledger ``paper_enrichment_status``
 with a cause stores it after a colon (``no_openalex:no_work_id``,
 ``no_openalex:openalex_lists_no_authors``); :func:`verdict_of` reads the verdict
 part. Its
-``lookup_key`` names the row shape it judged (rows / firsts / lasts), so a
-verdict stops applying the moment the paper's author rows change.
+``lookup_key`` names the rows it judged: their shape (rows / firsts / lasts)
+plus an identity fingerprint (the sorted author OpenAlex ids and the paper's
+OpenAlex work id), so a verdict stops applying the moment the paper's author
+rows change, including a same-shape author swap or a newly found work id.
 
 This module is the ONE owner of the invariant: the Health dimension, its
 drilldown, the maintenance task's pending count and its selection all read
@@ -36,8 +38,10 @@ or rewrites author rows (the repair is a separate, reviewed step).
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import sqlite3
+from collections.abc import Iterable
 from typing import Any
 
 from alma.core.author_names import same_person_name
@@ -74,30 +78,53 @@ def verdict_of(reason: str | None) -> str:
     return verdict if verdict in VERDICTS else UNVERIFIED
 
 
-def _shape_key_sql(alias: str) -> str:
-    """SQL for the ``lookup_key`` of a stacked row (mirrors :func:`_shape_key`)."""
-    return f"'authors:' || {alias}.n_rows || ':' || {alias}.n_first || ':' || {alias}.n_last"
+# Separator of the author-id list the SQL hands to :func:`_rows_key`
+# (ASCII unit separator: never part of an OpenAlex id).
+_ID_SEP = "\x1f"
 
 
-def _shape_key(n_rows: int, n_first: int, n_last: int) -> str:
-    return f"authors:{int(n_rows)}:{int(n_first)}:{int(n_last)}"
+def _rows_key(
+    n_rows: int,
+    n_first: int,
+    n_last: int,
+    author_ids: Iterable[str],
+    work_id: str | None,
+) -> str:
+    """The ``lookup_key`` of a verdict: row shape plus identity fingerprint.
+
+    The ONE owner of the key, for the verdict written and the verdict read.
+    The fingerprint hashes the sorted author OpenAlex ids (duplicates kept,
+    blanks included, so a row losing its id changes it too) and the paper's
+    OpenAlex work id, so swapping one author for another with the same
+    counts, or finding the work id later, makes the paper a candidate again.
+    """
+    ids = sorted(str(a or "").strip().upper() for a in author_ids)
+    work = normalize_openalex_work_id(str(work_id or "")).strip().upper()
+    digest = hashlib.sha1(
+        (work + "|" + _ID_SEP.join(ids)).encode("utf-8")
+    ).hexdigest()[:16]
+    return f"authors:{int(n_rows)}:{int(n_first)}:{int(n_last)}:{digest}"
 
 
-# One pass over publication_authors: the invariant, the row shape and the
-# verdict that still applies to that shape (NULL = unverified).
+# One pass over publication_authors: the invariant, the rows' shape and ids,
+# and the paper's stored verdict. Whether that verdict still applies (its
+# lookup_key equals the current :func:`_rows_key`) is decided in Python, so
+# the key has one owner.
 _STACKED_SQL = f"""
     WITH stacked AS (
         SELECT paper_id,
                COUNT(*) AS n_rows,
                SUM(CASE WHEN position = 'first' THEN 1 ELSE 0 END) AS n_first,
-               SUM(CASE WHEN position = 'last' THEN 1 ELSE 0 END) AS n_last
+               SUM(CASE WHEN position = 'last' THEN 1 ELSE 0 END) AS n_last,
+               GROUP_CONCAT(COALESCE(openalex_id, ''), char(31)) AS author_ids
         FROM publication_authors
         GROUP BY paper_id
         HAVING SUM(CASE WHEN position = 'first' THEN 1 ELSE 0 END) > 1
             OR SUM(CASE WHEN position = 'last' THEN 1 ELSE 0 END) > 1
     )
-    SELECT s.paper_id, s.n_rows, s.n_first, s.n_last,
+    SELECT s.paper_id, s.n_rows, s.n_first, s.n_last, s.author_ids,
            p.title, p.status, p.openalex_id,
+           es.lookup_key AS verdict_key,
            es.reason AS verdict
     FROM stacked s
     JOIN papers p ON p.id = s.paper_id
@@ -105,7 +132,6 @@ _STACKED_SQL = f"""
       ON es.paper_id = s.paper_id
      AND es.source = '{SOURCE}'
      AND es.purpose = '{METADATA_PURPOSE}'
-     AND es.lookup_key = {_shape_key_sql('s')}
 """
 
 
@@ -118,16 +144,24 @@ def stacked_papers(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     rows = conn.execute(_STACKED_SQL).fetchall()
     out: list[dict[str, Any]] = []
     for r in rows:
+        n_rows, n_first, n_last = int(r["n_rows"] or 0), int(r["n_first"] or 0), int(r["n_last"] or 0)
+        key = _rows_key(
+            n_rows, n_first, n_last,
+            str(r["author_ids"] or "").split(_ID_SEP),
+            r["openalex_id"],
+        )
+        current = r["verdict_key"] is not None and r["verdict_key"] == key
         out.append(
             {
                 "paper_id": str(r["paper_id"]),
-                "n_rows": int(r["n_rows"] or 0),
-                "n_first": int(r["n_first"] or 0),
-                "n_last": int(r["n_last"] or 0),
+                "n_rows": n_rows,
+                "n_first": n_first,
+                "n_last": n_last,
                 "title": r["title"],
                 "status": r["status"],
                 "openalex_id": r["openalex_id"],
-                "verdict": verdict_of(r["verdict"]),
+                "key": key,
+                "verdict": verdict_of(r["verdict"]) if current else UNVERIFIED,
             }
         )
     return out
@@ -225,14 +259,20 @@ def _name_listed(name: str, names: set[str]) -> bool:
 
 def _gather(conn: sqlite3.Connection, client: Any, row: dict[str, Any]) -> dict[str, Any]:
     """Read one paper's rows, then ask OpenAlex. No transaction is open here."""
-    stored = [
-        (str(r["openalex_id"] or ""), str(r["display_name"] or ""))
-        for r in conn.execute(
-            "SELECT openalex_id, display_name FROM publication_authors WHERE paper_id = ?",
-            (row["paper_id"],),
-        )
-    ]
-    key = _shape_key(row["n_rows"], row["n_first"], row["n_last"])
+    rows = conn.execute(
+        "SELECT openalex_id, display_name, position FROM publication_authors WHERE paper_id = ?",
+        (row["paper_id"],),
+    ).fetchall()
+    stored = [(str(r["openalex_id"] or ""), str(r["display_name"] or "")) for r in rows]
+    # The key of the rows judged here, from the same read as ``stored``: rows
+    # that changed since the scan are judged, and keyed, as they are now.
+    key = _rows_key(
+        len(rows),
+        sum(1 for r in rows if r["position"] == "first"),
+        sum(1 for r in rows if r["position"] == "last"),
+        [aid for aid, _ in stored],
+        row["openalex_id"],
+    )
     work_id = normalize_openalex_work_id(str(row["openalex_id"] or ""))
     if not work_id:
         return {**row, "key": key, "verdict": NO_OPENALEX, "strangers": 0,
