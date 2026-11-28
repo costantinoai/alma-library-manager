@@ -213,6 +213,26 @@ def _abstract_recovery_need_sql() -> str:
     ))"""
 
 
+def _abstract_no_channel_sql() -> str:
+    """No source is left to ask for this paper's abstract (alias ``p``, no binds).
+
+    OpenAlex already answered for the paper (its metadata row is settled), and
+    there is no DOI (Crossref, S2, Unpaywall), URL or open-access URL (landing
+    page) and no S2 id to look it up by. A known state, not a gap a run can fill.
+    """
+    return f"""(
+        COALESCE(NULLIF(TRIM(p.doi), ''), '') = ''
+        AND COALESCE(NULLIF(TRIM(p.url), ''), '') = ''
+        AND COALESCE(NULLIF(TRIM(p.oa_url), ''), '') = ''
+        AND COALESCE(NULLIF(TRIM(p.semantic_scholar_id), ''), '') = ''
+        AND EXISTS (
+            SELECT 1 FROM paper_enrichment_status oa
+            WHERE oa.paper_id = p.id AND oa.source = '{OPENALEX_SOURCE}' AND oa.purpose = '{METADATA_PURPOSE}'
+              AND oa.status IN ('enriched', 'unchanged', 'terminal_no_match')
+        )
+    )"""
+
+
 def _title_resolution_need_sql() -> str:
     """Title resolution's "still needed": THE identity-unresolved predicate.
 
@@ -1543,6 +1563,11 @@ def build_enrichment_status(conn: sqlite3.Connection) -> dict[str, Any]:
     # only 71 of 1,114 abstract-less papers were ever attempted), so the abstract
     # dimension lied "1,114 no fix". A paper reaching a terminal recovery row has
     # been through every earlier channel too, so this is the true floor.
+    #
+    # A missing abstract with NO channel left is the same known state (118
+    # ingest defect #10): OpenAlex already answered, and there is no DOI, URL,
+    # open-access URL or S2 id for Crossref, S2 or recovery to ask with
+    # (`_abstract_no_channel_sql`). Counted fixable, it stayed "fixable" forever.
     abstract_exhausted_row = conn.execute(
         f"""
         SELECT COUNT(*) AS c
@@ -1550,10 +1575,13 @@ def build_enrichment_status(conn: sqlite3.Connection) -> dict[str, Any]:
         WHERE {maintained_paper_sql("p")}
           AND COALESCE(NULLIF(TRIM(p.openalex_id), ''), '') != ''
           AND COALESCE(NULLIF(TRIM(p.abstract), ''), '') = ''
-          AND EXISTS (
-              SELECT 1 FROM paper_enrichment_status es
-              WHERE es.paper_id = p.id AND es.source = ? AND es.purpose = ?
-                AND es.status IN ('unchanged', 'terminal_no_match', 'enriched')
+          AND (
+              EXISTS (
+                  SELECT 1 FROM paper_enrichment_status es
+                  WHERE es.paper_id = p.id AND es.source = ? AND es.purpose = ?
+                    AND es.status IN ('unchanged', 'terminal_no_match', 'enriched')
+              )
+              OR {_abstract_no_channel_sql()}
           )
         """,
         (ABSTRACT_RECOVERY_SOURCE, METADATA_PURPOSE),
