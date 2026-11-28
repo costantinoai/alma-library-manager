@@ -2361,6 +2361,7 @@ def run_corpus_metadata_rehydration(
                     conn,
                     trigger_reason="post_hydration",
                     parent_trigger_source=trigger_source,
+                    parent_job_id=job_id,
                     limit=limit,
                     target_paper_ids=target_ids,
                 )
@@ -2838,6 +2839,7 @@ def schedule_pending_hydration_sweep(
         trigger_source=follow_on_trigger(reason, parent_job_id=parent_job_id),
         queued_message=queued_message,
         runner_factory=_runner_factory,
+        parent_job_id=parent_job_id,
         log_message="Auto-queued by paper-insert hook",
         log_data={
             "limit": bounded_limit,
@@ -2850,7 +2852,6 @@ def schedule_pending_hydration_sweep(
             "started_at": _utcnow_iso(),
             "processed": 0,
             "total": len(target_ids) or bounded_limit or 0,
-            **({"parent_job_id": parent_job_id} if parent_job_id else {}),
         },
         start_after=start_after,
     )

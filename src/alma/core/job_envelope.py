@@ -52,6 +52,7 @@ def schedule_with_envelope(
     runner_factory: Callable[[str], Callable[..., Any]],
     chain_id: str | None = None,
     chain_step: str | None = None,
+    parent_job_id: str | None = None,
     log_step: str = "queued",
     log_message: str | None = None,
     log_data: Mapping[str, Any] | None = None,
@@ -66,6 +67,8 @@ def schedule_with_envelope(
     Optional kwargs let callers stamp:
 
     - ``chain_id`` / ``chain_step`` on the Activity row (chain coordinator).
+    - ``parent_job_id``: the operation that scheduled this one, so Activity
+      nests the child under it (golden rule 3). Every follow-on names it here.
     - extra ``set_job_status`` kwargs via ``extra_status_fields`` —
       sweep callers use this for ``started_at`` / ``processed`` / ``total``.
     - extra ``add_job_log`` payload via ``log_data``.
@@ -100,6 +103,8 @@ def schedule_with_envelope(
         status_kwargs["chain_id"] = chain_id
     if chain_step is not None:
         status_kwargs["chain_step"] = chain_step
+    if parent_job_id:
+        status_kwargs["parent_job_id"] = parent_job_id
     if extra_status_fields:
         status_kwargs.update(extra_status_fields)
     set_job_status(job_id, **status_kwargs)

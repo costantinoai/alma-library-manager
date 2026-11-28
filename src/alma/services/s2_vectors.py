@@ -1125,6 +1125,7 @@ def run_s2_vector_backfill(
                         chain_id=parent_chain_id or None,
                         trigger_reason="post_s2_fetch",
                         parent_trigger_source=trigger_source,
+                        parent_job_id=job_id,
                         limit=remaining_session_budget or limit,
                         target_paper_ids=target_ids,
                     )
