@@ -11,9 +11,9 @@ What this module owns, in the order a call meets it:
    caller (an Activity job, an HTTP request, or neither) to a context variable.
    The scheduler, ``OperationRunner`` and the request middleware set it;
    ``core.concurrency.bounded_thread_pool`` carries it into worker threads.
-2. **The record** — :func:`record_attempt` is called by the two transports
-   (``core.http_sources.SourceHttpClient._send`` and
-   ``openalex.http.OpenAlexClient._send_once``) once per attempt. It builds a
+2. **The record** — :func:`record_attempt` is called by the one transport,
+   ``core.http_sources.SourceHttpClient._send`` (OpenAlex included), once per
+   attempt. It builds a
    ~300-byte row and appends it to an in-memory queue. It never touches the
    database and never blocks the call: the queue is bounded and drops its
    OLDEST row when full, counting every drop.
@@ -403,6 +403,11 @@ def _credentials(params: Any, headers: Mapping[str, Any] | None, data: Any) -> t
             secrets.append(str(value))
     # Longest first, so a token is never left behind by a shorter match inside it.
     return key_sent, sorted({s for s in secrets if len(s) >= 3}, key=len, reverse=True)
+
+
+def sent_credentials(params: Any, headers: Mapping[str, Any] | None, data: Any = None) -> list[str]:
+    """Every value a request carries as a key or a contact (what pacing keys on; never stored)."""
+    return _credentials(params, headers, data)[1]
 
 
 def _scrub(text: str, secrets: list[str]) -> str:
