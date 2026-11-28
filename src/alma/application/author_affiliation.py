@@ -8,6 +8,7 @@ import sqlite3
 from dataclasses import dataclass
 from typing import Any
 
+from alma.core.sql_helpers import IN_ID_LIST, id_list
 from alma.core.time import utcnow
 
 _NAME_RE = re.compile(r"[^a-z0-9]+")
@@ -119,22 +120,24 @@ def _score_row(row: sqlite3.Row, *, source_count_by_name: dict[str, set[str]]) -
 
 def _candidate_rows(
     conn: sqlite3.Connection,
-    author_id: str,
+    author_ids: list[str],
     *,
-    ensure: bool,
+    ensure: bool = False,
 ) -> list[sqlite3.Row]:
     if ensure:
         ensure_author_affiliation_evidence_table(conn)
+    if not author_ids:
+        return []
     try:
         return conn.execute(
-            """
+            f"""
             SELECT *
             FROM author_affiliation_evidence
-            WHERE author_id = ?
+            WHERE author_id {IN_ID_LIST}
               AND COALESCE(NULLIF(TRIM(institution_name), ''), '') != ''
-            ORDER BY is_current DESC, observed_at DESC, id DESC
+            ORDER BY author_id, is_current DESC, observed_at DESC, id DESC
             """,
-            (author_id,),
+            (id_list(author_ids),),
         ).fetchall()
     except sqlite3.OperationalError:
         return []
@@ -146,7 +149,10 @@ def score_affiliation_candidates(
     *,
     ensure: bool = False,
 ) -> list[dict[str, Any]]:
-    rows = _candidate_rows(conn, author_id, ensure=ensure)
+    return _score_candidates(_candidate_rows(conn, [author_id], ensure=ensure))
+
+
+def _score_candidates(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
     source_count_by_name: dict[str, set[str]] = {}
     for row in rows:
         key = _name_key(str(row["institution_name"] or ""))
@@ -304,9 +310,12 @@ def list_affiliation_conflicts(
         ).fetchall()
     except sqlite3.OperationalError:
         return []
+    evidence_by_author: dict[str, list[sqlite3.Row]] = {}
+    for evidence in _candidate_rows(conn, [str(row["id"]) for row in rows]):
+        evidence_by_author.setdefault(str(evidence["author_id"]), []).append(evidence)
     out: list[dict[str, Any]] = []
     for row in rows:
-        candidates = score_affiliation_candidates(conn, str(row["id"]))
+        candidates = _score_candidates(evidence_by_author.get(str(row["id"]), []))
         # Same conflict test as recompute (manual pick → resolved, not a conflict).
         if not _candidates_conflict(candidates):
             continue

@@ -25,7 +25,7 @@ from alma.application.followed_authors import (
 )
 from alma.application.signal_projection import (
     ProjectedPaperSignals,
-    cached_projected_paper_signals,
+    cached_projected_feedback_profile,
 )
 from alma.core.keywords import parse_keywords
 from alma.core.operations.batch_outcome import batch_outcome
@@ -36,6 +36,8 @@ from alma.core.scoring_math import (
     log_prevalence_weights,
 )
 from alma.core.sql_helpers import (
+    IN_ID_LIST,
+    id_list,
     paper_date_sort_expr,
     standalone_paper_sql,
     taste_paper_sql,
@@ -383,7 +385,7 @@ def _publication_counts_for_author_rows(
     name_keys = sorted({
         str(row.get("name") or "").strip().lower()
         for row in rows
-        if str(row.get("name") or "").strip()
+        if not str(row.get("openalex_id") or "").strip() and str(row.get("name") or "").strip()
     })
 
     oa_counts: dict[str, int] = {}
@@ -397,10 +399,11 @@ def _publication_counts_for_author_rows(
                     SELECT pa.openalex_id AS openalex_id,
                            COUNT(DISTINCT pa.paper_id) AS count
                     FROM publication_authors pa
-                    WHERE pa.openalex_id IN ({placeholders})
+                    WHERE lower(pa.openalex_id) IN ({placeholders})
+                      AND pa.openalex_id IN ({placeholders})
                     GROUP BY pa.openalex_id
                     """,
-                    chunk,
+                    [*(oid.lower() for oid in chunk), *chunk],
                 ).fetchall():
                     key = str(row["openalex_id"] or "").strip()
                     if key:
@@ -1147,7 +1150,7 @@ def _sample_titles_for_openalex_author(
     if topic_whitelist and _table_exists(db, "publication_topics"):
         topic_rows = db.execute(
             """
-            SELECT DISTINCT pt.paper_id
+            SELECT DISTINCT pt.paper_id, pt.term
             FROM publication_topics pt
             JOIN publication_authors pa ON pa.paper_id = pt.paper_id
             WHERE lower(pa.openalex_id) = lower(trim(?))
@@ -1155,30 +1158,10 @@ def _sample_titles_for_openalex_author(
             """,
             (normalized,),
         ).fetchall()
-        paper_to_topics: dict[str, set[str]] = {}
-        for row in topic_rows:
-            paper_id = str(row["paper_id"] if isinstance(row, sqlite3.Row) else row[0])
-            paper_to_topics.setdefault(paper_id, set())
-        if paper_to_topics:
-            topic_rows = db.execute(
-                """
-                SELECT pt.paper_id, pt.term
-                FROM publication_topics pt
-                JOIN publication_authors pa ON pa.paper_id = pt.paper_id
-                WHERE lower(pa.openalex_id) = lower(trim(?))
-                  AND pt.term IS NOT NULL
-                """,
-                (normalized,),
-            ).fetchall()
-            for row in topic_rows:
-                paper_id = str(row["paper_id"] if isinstance(row, sqlite3.Row) else row[0])
-                term = str(row["term"] if isinstance(row, sqlite3.Row) else row[1]).strip().lower()
-                if term:
-                    paper_to_topics.setdefault(paper_id, set()).add(term)
+        if topic_rows:
             allowed_paper_ids = {
-                paper_id
-                for paper_id, terms in paper_to_topics.items()
-                if terms.intersection(topic_whitelist)
+                str(paper_id) for paper_id, term in topic_rows
+                if str(term).strip().lower() in topic_whitelist
             }
 
     if venue_whitelist:
@@ -1681,10 +1664,7 @@ def _projected_author_signal_adjustment(
         return 0.0, {}
 
     direct = float(projected.author.get(oid, 0.0)) * _PROJECTED_AUTHOR_DIRECT_SCALE
-    # ``list_author_suggestions`` deliberately requests the author-only signal
-    # projection. Its topic/venue/keyword/tag maps are therefore empty by
-    # contract. Avoid four per-candidate profile queries whose results would be
-    # multiplied against empty maps and contribute exactly zero.
+    # A profile without metadata contributes only its direct author signal.
     if not (projected.topic or projected.venue or projected.keyword or projected.tag):
         total = max(
             -_PROJECTED_AUTHOR_ADJUSTMENT_CAP,
@@ -1829,41 +1809,46 @@ def _candidate_projection_tags(db: sqlite3.Connection, openalex_id: str, *, limi
     return [str(row["tag_name"] or "").strip() for row in rows if str(row["tag_name"] or "").strip()]
 
 
-def _shared_library_authors_for_candidate(
-    db: sqlite3.Connection,
-    openalex_id: str,
-    *,
-    limit: int = 3,
-) -> list[str]:
-    if not _table_exists(db, "publication_authors"):
-        return []
+def _shared_library_authors_for_candidates(
+    db: sqlite3.Connection, openalex_ids: list[str],
+) -> dict[str, list[str]]:
+    """Top three coauthors per displayed candidate, in one Library pass."""
+    if not openalex_ids or not _table_exists(db, "publication_authors"):
+        return {}
     try:
         rows = db.execute(
             f"""
-            SELECT
-                COALESCE(pa2.display_name, pa2.openalex_id, '') AS name,
-                COUNT(DISTINCT p.id) AS shared_papers
-            FROM papers p
-            JOIN publication_authors pa ON pa.paper_id = p.id
-            JOIN publication_authors pa2 ON pa2.paper_id = pa.paper_id
-            WHERE {taste_paper_sql('p')}
-              AND {standalone_paper_sql('p')}
-              AND lower(trim(pa.openalex_id)) = lower(trim(?))
-              AND lower(trim(pa2.openalex_id)) <> lower(trim(pa.openalex_id))
-              AND COALESCE(TRIM(COALESCE(pa2.display_name, pa2.openalex_id, '')), '') <> ''
-            GROUP BY COALESCE(pa2.display_name, pa2.openalex_id, '')
-            ORDER BY shared_papers DESC, name ASC
-            LIMIT ?
+            WITH {taste_papers_cte()},
+            shared AS (
+                SELECT lower(trim(pa.openalex_id)) AS oid,
+                       COALESCE(pa2.display_name, pa2.openalex_id, '') AS name,
+                       COUNT(DISTINCT tp.id) AS shared_papers
+                FROM taste_papers tp
+                CROSS JOIN publication_authors pa ON pa.paper_id = tp.id
+                JOIN publication_authors pa2 ON pa2.paper_id = tp.id
+                WHERE lower(trim(pa.openalex_id)) {IN_ID_LIST}
+                  AND lower(trim(pa2.openalex_id)) <> lower(trim(pa.openalex_id))
+                  AND COALESCE(TRIM(COALESCE(pa2.display_name, pa2.openalex_id, '')), '') <> ''
+                GROUP BY oid, name
+            ),
+            ranked AS (
+                SELECT oid, name, ROW_NUMBER() OVER (
+                    PARTITION BY oid ORDER BY shared_papers DESC, name ASC
+                ) AS rank
+                FROM shared
+            )
+            SELECT oid, name FROM ranked WHERE rank <= 3 ORDER BY oid, rank
             """,
-            (_normalize_openalex_id(openalex_id), max(1, limit)),
+            (id_list(openalex_ids),),
         ).fetchall()
     except sqlite3.OperationalError:
-        return []
-    return [
-        str(row["name"] if isinstance(row, sqlite3.Row) else row[0]).strip()
-        for row in rows
-        if str(row["name"] if isinstance(row, sqlite3.Row) else row[0]).strip()
-    ]
+        return {}
+    out: dict[str, list[str]] = {}
+    for oid, name in rows:
+        # Keep the same display trimming as the one-author lookup.
+        if display := str(name or "").strip():
+            out.setdefault(str(oid), []).append(display)
+    return out
 
 
 def _semantic_similar_candidates(
@@ -2443,12 +2428,9 @@ def _compute_author_suggestions(
     library_venue_weights = _build_prevalence_weights(_top_venues_for_library(db, limit=8))
     library_topics = set(library_topic_weights.keys())
     library_venues = set(library_venue_weights.keys())
-    # This ranking consumes only projected author / author-name weights. The
-    # full projection also fans every event across all embedded semantic
-    # neighbours, topics, venues, keywords, tags, and citations (~10 s on the
-    # current corpus) and then discards those maps. Keep the hot suggestion GET
-    # on the purpose-built author-only path; discovery refresh owns the full fanout.
-    projected_paper_signals = cached_projected_paper_signals(db)
+    # Author ranking uses the structured feedback profile. Paper-to-paper
+    # semantic and citation neighbors only contribute to paper ranking.
+    projected_paper_signals = cached_projected_feedback_profile(db)
 
     # Dismissal cluster signature — recently dismissed authors'
     # topic / venue / coauthor / institution profiles. Candidates
@@ -2567,7 +2549,6 @@ def _compute_author_suggestions(
         existing = existing_lookup.get(openalex_id)
         shared_topics = _shared_topics_for_candidate(db, openalex_id, library_topics)
         shared_venues = _shared_venues_for_candidate(db, openalex_id, library_venues)
-        shared_library_authors = _shared_library_authors_for_candidate(db, openalex_id)
         # Recency is already folded into `weighted_contribution` via the
         # year-CASE inside the SUM, so don't double-count it here.
         # NOTE: do NOT add `shared_library_authors × 5` here. For
@@ -2602,18 +2583,10 @@ def _compute_author_suggestions(
                 "score": round(score, 1),
                 "weighted_contribution": round(weighted_contribution, 3),
                 "shared_paper_count": local_paper_count,
-                "shared_followed_count": len(shared_library_authors),
                 "local_paper_count": local_paper_count,
                 "recent_paper_count": recent_paper_count,
-                "shared_followed_authors": shared_library_authors,
                 "shared_topics": shared_topics,
                 "shared_venues": shared_venues,
-                "sample_titles": _sample_titles_for_openalex_author(
-                    db,
-                    openalex_id,
-                    topic_whitelist=library_topics,
-                    venue_whitelist=library_venues,
-                ),
                 "negative_signal": float(feedback.get("score") or 0.0),
                 "last_removed_at": feedback.get("last_removed_at"),
             }
@@ -2665,7 +2638,6 @@ def _compute_author_suggestions(
         # candidates whose cited footprint spans multiple distinct
         # papers (a wider endorsement, not just one paper hit).
         score = min(_MAX_SUGGESTION_SCORE, (weighted_endorsement * 30.0) + (cited_papers * 4.0))
-        shared_library_authors = _shared_library_authors_for_candidate(db, openalex_id)
         existing = existing_lookup.get(openalex_id)
         suggestions.append(
             {
@@ -2678,17 +2650,10 @@ def _compute_author_suggestions(
                 "score": round(score, 1),
                 "weighted_endorsement": round(weighted_endorsement, 3),
                 "shared_paper_count": citing_library,
-                "shared_followed_count": len(shared_library_authors),
                 "local_paper_count": 0,
                 "recent_paper_count": 0,
-                "shared_followed_authors": shared_library_authors,
                 "shared_topics": [],
                 "shared_venues": [],
-                "sample_titles": _sample_titles_for_openalex_author(
-                    db, openalex_id,
-                    topic_whitelist=library_topics,
-                    venue_whitelist=library_venues,
-                ),
                 "citing_library_count": citing_library,
                 "cited_paper_count": cited_papers,
                 "negative_signal": float(feedback.get("score") or 0.0),
@@ -2794,6 +2759,10 @@ def _compute_author_suggestions(
         except sqlite3.OperationalError:
             adjacent_rows = []
 
+    adjacent_coauthors = _shared_library_authors_for_candidates(
+        db,
+        [_normalize_openalex_id(str(row.get("candidate_openalex_id") or "")).lower() for row in adjacent_rows],
+    )
     adjacent_added = 0
     adjacent_cap = max(2, limit // 2)
     for row in adjacent_rows:
@@ -2813,7 +2782,6 @@ def _compute_author_suggestions(
         recent_paper_count = int(row.get("recent_paper_count") or 0)
         shared_topics = _shared_topics_for_candidate(db, openalex_id, library_topics)
         shared_venues = _shared_venues_for_candidate(db, openalex_id, library_venues)
-        shared_library_authors = _shared_library_authors_for_candidate(db, openalex_id)
         if not shared_topics and not shared_venues and shared_paper_count <= 0 and local_paper_count < 1:
             continue
         existing = existing_lookup.get(openalex_id)
@@ -2832,7 +2800,7 @@ def _compute_author_suggestions(
             score
             + _weighted_overlap_score(shared_topics, library_topic_weights, 8.0)
             + _weighted_overlap_score(shared_venues, library_venue_weights, 6.0)
-            + (len(shared_library_authors) * 5.0),
+            + (len(adjacent_coauthors.get(openalex_id, ())) * 5.0),
         )
         suggestions.append(
             {
@@ -2844,18 +2812,10 @@ def _compute_author_suggestions(
                 "suggestion_type": "adjacent",
                 "score": round(score, 1),
                 "shared_paper_count": shared_paper_count,
-                "shared_followed_count": len(shared_library_authors),
                 "local_paper_count": local_paper_count,
                 "recent_paper_count": recent_paper_count,
-                "shared_followed_authors": shared_library_authors,
                 "shared_topics": shared_topics,
                 "shared_venues": shared_venues,
-                "sample_titles": _sample_titles_for_openalex_author(
-                    db,
-                    openalex_id,
-                    topic_whitelist=library_topics,
-                    venue_whitelist=library_venues,
-                ),
                 "negative_signal": float(feedback.get("score") or 0.0),
                 "last_removed_at": feedback.get("last_removed_at"),
             }
@@ -2893,7 +2853,6 @@ def _compute_author_suggestions(
         # helper. Map to a 0–100 band where 0.5 similarity → 50
         # score, 0.9 → 90. Volume kicks in but is capped.
         score = min(_MAX_SUGGESTION_SCORE, (similarity * 90.0) + min(embedded, 10) * 1.0)
-        shared_library_authors = _shared_library_authors_for_candidate(db, openalex_id)
         existing = existing_lookup.get(openalex_id)
         suggestions.append(
             {
@@ -2906,17 +2865,10 @@ def _compute_author_suggestions(
                 "score": round(score, 1),
                 "similarity": round(similarity, 3),
                 "shared_paper_count": 0,
-                "shared_followed_count": len(shared_library_authors),
                 "local_paper_count": 0,
                 "recent_paper_count": 0,
-                "shared_followed_authors": shared_library_authors,
                 "shared_topics": [],
                 "shared_venues": [],
-                "sample_titles": _sample_titles_for_openalex_author(
-                    db, openalex_id,
-                    topic_whitelist=library_topics,
-                    venue_whitelist=library_venues,
-                ),
                 "embedded_paper_count": embedded,
                 "negative_signal": float(feedback.get("score") or 0.0),
                 "last_removed_at": feedback.get("last_removed_at"),
@@ -3006,7 +2958,6 @@ def _compute_author_suggestions(
                     "shared_followed_authors": [],
                     "shared_topics": list(row.get("topics") or [])[:6],
                     "shared_venues": list(row.get("venues") or [])[:4],
-                    "sample_titles": _sample_titles_for_openalex_author(db, oid),
                     "negative_signal": float(row.get("negative_signal") or 0.0),
                     "last_removed_at": row.get("last_removed_at"),
                 }
@@ -3217,12 +3168,6 @@ def _compute_author_suggestions(
             existing.setdefault("alt_openalex_ids", []).append(alt)
     suggestions = deduped
 
-    # T7: stamp per-suggestion evidence chips so the frontend can
-    # render concrete reasons (SPECTER 0.83, cited in 4 saved,
-    # co-author of X, etc.) instead of just the bucket label.
-    for item in suggestions:
-        item["signals"] = _build_author_signals(item)
-
     # Per-bucket diversity cap. Without this, `library_core` weight 1.0
     # × high raw scores always crowds out `openalex_related` /
     # `s2_related` (weight 0.5 × lower composites) — the rail ends up
@@ -3231,6 +3176,24 @@ def _compute_author_suggestions(
     # to the ratio of each bucket's declared weight, guaranteeing that
     # every populated bucket contributes at least one suggestion.
     final = _diversify_final(suggestions, limit=limit, weights=bucket_weights)
+    # Card evidence does not enter ranking. Load it only for displayed rows.
+    local_ids = [
+        item["openalex_id"] for item in final
+        if "shared_followed_count" not in item and item["suggestion_type"] != "adjacent"
+    ]
+    shared_by_oid = {**adjacent_coauthors, **_shared_library_authors_for_candidates(db, local_ids)}
+    for item in final:
+        oid = item["openalex_id"]
+        if "shared_followed_count" not in item:
+            shared = shared_by_oid.get(oid, [])
+            item["shared_followed_count"] = len(shared)
+            item["shared_followed_authors"] = shared
+            item["sample_titles"] = _sample_titles_for_openalex_author(
+                db, oid, topic_whitelist=library_topics, venue_whitelist=library_venues,
+            )
+        else:
+            item["sample_titles"] = _sample_titles_for_openalex_author(db, oid)
+        item["signals"] = _build_author_signals(item)
     _annotate_duplicate_suggestions(db, final)
     return final
 

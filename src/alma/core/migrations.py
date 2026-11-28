@@ -1599,6 +1599,22 @@ def _m_0045_discovery_lane_deadline(conn: sqlite3.Connection) -> None:
     )
 
 
+def _m_0062_discovery_lane_deadline_180(conn: sqlite3.Connection) -> None:
+    """Give local retrieval three minutes on installs still using the 60 s default.
+
+    On a Raspberry Pi under load the graph and offline-frontier lanes took 70-120 s
+    and were dropped at 60 s (117 Pi runs 2 and 3); owner 2026-11-28: lanes are not
+    dropped, the limit is longer. Only the exact old default moves; a value the
+    user chose stays. Fresh databases get 180 from ``DISCOVERY_SETTINGS_DEFAULTS``.
+    """
+    if not _table_exists(conn, "discovery_settings"):
+        return
+    conn.execute(
+        "UPDATE discovery_settings SET value = '180' "
+        "WHERE key = 'limits.lane_deadline_seconds' AND value = '60'"
+    )
+
+
 def _m_0046_discovery_branch_identity(conn: sqlite3.Connection) -> None:
     """Give branches durable identities without guessing lineage from old recs.
 
@@ -2178,6 +2194,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (59, "recency_default_005", _m_0059_recency_default_005),
     (60, "source_calls", _m_0060_source_calls),
     (61, "papers_title_key", _m_0061_papers_title_key),
+    (62, "discovery_lane_deadline_180", _m_0062_discovery_lane_deadline_180),
 ]
 
 #: The schema version a fully-migrated (or freshly-bootstrapped) DB carries.

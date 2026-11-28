@@ -39,16 +39,26 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import logging
 import threading
 import time
 from collections.abc import Callable, Hashable, Iterator
 from dataclasses import dataclass
 from typing import Any, Generic, TypeVar
 
+logger = logging.getLogger(__name__)
+
+#: A build slower than this logs who waited for it and why it ran (117: the
+#: Authors page opened slowly while jobs ran; the log names the reason).
+_SLOW_BUILD_LOG_S = 1.0
+
 T = TypeVar("T")
 
 #: True inside :meth:`DerivedCache.strict`: no value is served stale.
 _STRICT: contextvars.ContextVar[bool] = contextvars.ContextVar("derived_cache_strict", default=False)
+#: True inside :meth:`DerivedCache.page_read`: any value already built is served,
+#: whatever moved, and its rebuild goes to the background job.
+_PAGE_READ: contextvars.ContextVar[bool] = contextvars.ContextVar("derived_cache_page_read", default=False)
 
 
 @dataclass(frozen=True)
@@ -94,6 +104,22 @@ class DerivedCache:
                 lock = self._locks[key] = threading.Lock()
             return lock
 
+    def _why_build(self, key: Hashable, fingerprint: Hashable, soft: Hashable, ttl_s: float) -> str:
+        """Why ``key`` is being built: no value yet, expired, or which fingerprint part moved."""
+        entry = self._entries.get(key)
+        if entry is None:
+            return "no value yet"
+        if entry.fingerprint != fingerprint:
+            if isinstance(fingerprint, tuple) and isinstance(entry.fingerprint, tuple):
+                moved = [i for i, (a, b) in enumerate(zip(entry.fingerprint, fingerprint)) if a != b]
+                return f"hard fingerprint moved (parts {moved})"
+            return "hard fingerprint moved"
+        if time.monotonic() - entry.built_at >= ttl_s:
+            return "expired"
+        if entry.soft != soft:
+            return "soft fingerprint moved (strict read)"
+        return "unknown"
+
     def _fresh(self, key: Hashable, fingerprint: Hashable, ttl_s: float) -> _Entry[Any] | None:
         entry = self._entries.get(key)
         if entry is None or entry.fingerprint != fingerprint:
@@ -126,6 +152,16 @@ class DerivedCache:
         current = fingerprint()
         soft = soft_fingerprint() if soft_fingerprint is not None else None
         entry = self._fresh(key, current, ttl_s)
+        if entry is None and revalidate is not None and _PAGE_READ.get() and not _STRICT.get():
+            # A page read takes the value already built, even after a taste change or
+            # its TTL: rebuilding it here kept the Authors page 1-5 min on a Pi (117
+            # run 3). The background job rebuilds it; only a first build waits.
+            built = self._entries.get(key)
+            if built is not None:
+                with self._guard:
+                    self._pending[key] = revalidate
+                revalidate.request()
+                return built.value
         if entry is not None:
             if entry.soft == soft:
                 return entry.value
@@ -134,12 +170,36 @@ class DerivedCache:
                     self._pending[key] = revalidate
                 revalidate.request()
                 return entry.value
+        asked = time.monotonic()
         with self._lock_for(key):
+            # Taste may have moved while this caller queued behind a slow
+            # build. Use the state it can read now, never the queued stamp.
+            current = fingerprint()
+            soft = soft_fingerprint() if soft_fingerprint is not None else None
             entry = self._fresh(key, current, ttl_s)
             if entry is not None and entry.soft == soft:
                 return entry.value
-            value = build()
+            reason = self._why_build(key, current, soft, ttl_s)
+            started = time.monotonic()
+            # A page read may take an old value only for what it reads itself:
+            # inside a build, nested reads rebuild what moved, or the new value
+            # would be built from stale inputs and stored as current.
+            page_token = _PAGE_READ.set(False)
+            try:
+                value = build()
+            finally:
+                _PAGE_READ.reset(page_token)
             self.builds += 1
+            took = time.monotonic() - started
+            if took > _SLOW_BUILD_LOG_S:
+                logger.warning(
+                    "derived value %s built in %.0fms on thread %s (waited %.0fms for its lock): %s",
+                    key[0] if isinstance(key, tuple) and key else key,
+                    took * 1000,
+                    threading.current_thread().name,
+                    (started - asked) * 1000,
+                    reason,
+                )
             with self._guard:
                 self._entries[key] = _Entry(fingerprint=current, soft=soft, built_at=time.monotonic(), value=value)
                 # Rebuilt here: a background rebuild asked for earlier is done.
@@ -205,6 +265,22 @@ class DerivedCache:
             yield
         finally:
             _STRICT.reset(token)
+
+    @staticmethod
+    @contextlib.contextmanager
+    def page_read() -> Iterator[None]:
+        """Within this block a value already built is served whatever moved.
+
+        For page reads (the Authors page): a taste change or an expired TTL
+        asks the background job for the rebuild instead of building in the
+        request. Refreshes and scoring stay outside it, so your own action still
+        counts in the next refresh. Ignored inside :meth:`strict`.
+        """
+        token = _PAGE_READ.set(True)
+        try:
+            yield
+        finally:
+            _PAGE_READ.reset(token)
 
     def invalidate(self, key: Hashable) -> None:
         """Forget one value: the next ``get`` rebuilds it (an explicit recheck)."""

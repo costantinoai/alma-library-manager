@@ -18,7 +18,6 @@ from alma.application.feed_query_language import (
 )
 from alma.core.components import resolve_component
 from alma.core.concurrency import bounded_thread_pool
-from alma.core.db_retry import commit_with_retry
 from alma.core.db_write import commit_unless_gated, write_in_timed_sections, write_section
 from alma.core.http_sources import (
     openalex_usage_delta,
@@ -128,21 +127,6 @@ def _table_exists(db: sqlite3.Connection, table: str) -> bool:
     return row is not None
 
 
-def _commit_if_pending(db: sqlite3.Connection) -> None:
-    """Release the SQLite writer lock before a remote call or a new phase.
-
-    Applies the rule from ``tasks/lessons.md`` ("Bulk background jobs must
-    commit per unit of work"): any implicit transaction left open from a
-    previous iteration's DML will hold the writer lock across the next
-    network call or CPU-heavy phase and freeze concurrent page reads.
-
-    Uses ``commit_with_retry`` rather than a raw commit so a transient
-    cross-process lock at the flush boundary is retried, not dropped.
-    """
-    if db.in_transaction:
-        commit_with_retry(db, label="feed flush")
-
-
 def clear_feed_items_for_monitor(db: sqlite3.Connection, monitor_id: str) -> int:
     """Delete the unjudged feed rows owned by one monitor definition.
 
@@ -191,26 +175,6 @@ def _parse_json_dict(raw: object) -> dict:
     return {}
 
 
-def _normalize_publication_date(raw: object) -> str | None:
-    text = str(raw or "").strip()
-    if not text:
-        return None
-    cleaned = text.replace("/", "-")
-    full_match = re.match(r"^(\d{4})-(\d{2})-(\d{2})", cleaned)
-    if full_match:
-        year, month, day = full_match.groups()
-        return f"{year}-{month}-{day}"
-    month_match = re.match(r"^(\d{4})-(\d{2})$", cleaned)
-    if month_match:
-        year, month = month_match.groups()
-        return f"{year}-{month}-01"
-    year_match = re.match(r"^(\d{4})$", cleaned)
-    if year_match:
-        year = year_match.group(1)
-        return f"{year}-01-01"
-    return None
-
-
 def _candidate_publication_date(candidate: dict) -> str | None:
     """Return a real YYYY-MM-DD publication date, or None.
 
@@ -220,12 +184,26 @@ def _candidate_publication_date(candidate: dict) -> str | None:
     silently wrong. Consumers should fall back to ``feed_items.fetched_at``
     or ``papers.fetched_at`` when ``publication_date`` is empty — that is
     the historical fetch log the system already maintains.
+
+    The ONE date owner (``core.time``) reads it: ``2024-06`` or ``2024`` is a
+    month or a year, not 1 June or 1 January (release audit 2026-11-28).
     """
-    for key in ("publication_date", "published_date", "date"):
-        normalized = _normalize_publication_date(candidate.get(key))
-        if normalized:
-            return normalized
+    for partial in _candidate_partial_dates(candidate):
+        day = partial.iso_day()
+        if day:
+            return day
     return None
+
+
+def _candidate_partial_dates(candidate: dict) -> list:
+    from alma.core.time import partial_date_from_text
+
+    out = []
+    for key in ("publication_date", "published_date", "date"):
+        partial = partial_date_from_text(candidate.get(key))
+        if partial is not None:
+            out.append(partial)
+    return out
 
 
 def _candidate_year(candidate: dict) -> int | None:
@@ -235,13 +213,8 @@ def _candidate_year(candidate: dict) -> int | None:
             return int(raw_year)
     except (TypeError, ValueError):
         pass
-    publication_date = _candidate_publication_date(candidate)
-    if publication_date:
-        try:
-            return int(publication_date[:4])
-        except (TypeError, ValueError):
-            return None
-    return None
+    partials = _candidate_partial_dates(candidate)
+    return partials[0].year if partials else None
 
 
 def _query_terms(query: str) -> list[str]:
@@ -693,6 +666,7 @@ def _upsert_candidate_paper(
                 institutions=candidate.get("institutions") if isinstance(candidate.get("institutions"), list) else None,
                 authorships=candidate.get("authorships") if isinstance(candidate.get("authorships"), list) else None,
                 referenced_works=candidate.get("referenced_works") if isinstance(candidate.get("referenced_works"), list) else None,
+                authorships_incomplete=candidate.get("authorships_incomplete"),
             )
     except Exception as exc:
         logger.debug("Feed candidate sidecar upsert failed for %s: %s", paper_id, exc)
@@ -761,6 +735,89 @@ def _insert_feed_item(
             reason = f"existing_feed_{existing['status']}" if existing else "insert_conflict"
         candidate_outcomes[reason] = candidate_outcomes.get(reason, 0) + 1
     return created
+
+
+def _source_counts(candidates: list[dict]) -> dict[str, int]:
+    """How many gathered candidates each source API returned (local, no DB)."""
+    counts: dict[str, int] = {}
+    for candidate in candidates:
+        source_name = str(candidate.get("source_api") or "").strip()
+        if source_name:
+            counts[source_name] = int(counts.get(source_name) or 0) + 1
+    return counts
+
+
+def _write_monitor_candidates(
+    db: sqlite3.Connection,
+    monitor: dict,
+    candidates: list[dict],
+    *,
+    feed_author_id: str,
+    now: str,
+    pending_hydration_ids: set[str],
+    candidate_outcomes: dict[str, int],
+) -> int:
+    """Write one monitor's gathered candidates; return the feed items created.
+
+    THE write path for every Feed monitor refresh (golden rule 1): the
+    candidates were fetched before this call, so the writes run in writer-gated
+    ``BEGIN IMMEDIATE`` sections cut by time (``write_in_timed_sections``). One
+    section per monitor held the gate 14.7 s for a prolific author under load.
+    The caller must be the outermost writer (no gate held), as Feed refresh
+    jobs and routes are; a nested call raises ``NestedWriteUnitError``.
+    """
+    monitor_id = str(monitor.get("id") or "")
+    monitor_type = str(monitor.get("monitor_type") or "")
+    monitor_label = str(monitor.get("label") or "")
+    created = 0
+
+    def _write_one(candidate: dict) -> None:
+        nonlocal created
+        paper_id = _upsert_candidate_paper(
+            db, candidate, now=now, pending_hydration_ids=pending_hydration_ids, candidate_outcomes=candidate_outcomes
+        )
+        if paper_id and _insert_feed_item(
+            db,
+            paper_id=paper_id,
+            author_id=feed_author_id,
+            fetched_at=now,
+            monitor_id=monitor_id,
+            monitor_type=monitor_type,
+            monitor_label=monitor_label,
+            candidate_outcomes=candidate_outcomes,
+        ):
+            created += 1
+
+    write_in_timed_sections(db, candidates, _write_one, label=f"feed {monitor_type or 'monitor'} candidates")
+    return created
+
+
+def _record_monitor_results(
+    db: sqlite3.Connection,
+    results: list[tuple[str, str, dict, str | None]],
+) -> None:
+    """Store ``(monitor_id, status, result, error)`` rows on their monitors.
+
+    THE write path for a Feed monitor's last result: writer-gated sections cut
+    by time, so a batch of failed monitors never holds the gate for long.
+    """
+    def _write_one(row: tuple[str, str, dict, str | None]) -> None:
+        monitor_id, status, result, error = row
+        monitor_app.update_feed_monitor_result(db, str(monitor_id), status=status, result=result, error=error)
+
+    write_in_timed_sections(db, results, _write_one, label="feed monitor result")
+
+
+def _record_monitor_result(
+    db: sqlite3.Connection,
+    monitor_id: str,
+    *,
+    status: str,
+    result: dict,
+    error: str | None,
+) -> None:
+    """One monitor's last result through :func:`_record_monitor_results`."""
+    _record_monitor_results(db, [(str(monitor_id), status, result, error)])
 
 
 def latest_feed_fetch_window(db: sqlite3.Connection) -> tuple[str | None, str | None]:
@@ -1550,12 +1607,12 @@ def score_feed_items(db: sqlite3.Connection, *, ctx=None) -> int:
         logger.debug("Could not import scoring module; skipping feed scoring")
         return 0
 
-    # Release any caller-held writer txn before the scoring preamble
-    # (settings load, preference profile build, centroid compute). These
-    # are read-heavy but run before we take the writer lock ourselves —
-    # holding a stale txn here would serialise them behind every other
-    # writer.
-    _commit_if_pending(db)
+    # Every caller (the two Feed refreshes, the stale rescore) writes only inside
+    # writer-gated sections, so normally no implicit transaction is open here; a
+    # future caller that left one open is settled through the shared helper
+    # instead of holding SQLite's lock across the read-heavy preamble below.
+    if db.in_transaction:
+        commit_unless_gated(db, label="feed scoring pre-read")
 
     # ── Fetch the items to score FIRST: no work, no preamble ──
     # Unscored new rows, plus new rows in view scored under another ranker or
@@ -1943,6 +2000,9 @@ def _normalize_author_work_to_candidate(work: dict) -> dict:
         "keywords": work.get("keywords") or [],
         "institutions": work.get("institutions") or [],
         "referenced_works": work.get("referenced_works"),
+        # `_normalize_work`'s flag: True = OpenAlex cut the author list at 100,
+        # False = complete (clears an earlier incomplete mark), None = unknown.
+        "authorships_incomplete": work.get("authorships_incomplete"),
         "source_api": "openalex",
     }
 
@@ -1959,9 +2019,10 @@ def refresh_feed_inbox(db: sqlite3.Connection, *, ctx=None) -> dict:
       current phase and "N of M monitors" instead of sitting on the
       initial queued message until the job finishes.
 
-    The SQLite writer lock is released (``_commit_if_pending``) before
-    each remote call and before each new phase so concurrent Library /
-    Authors reads don't queue behind an implicit transaction.
+    Every write runs in a writer-gated section (``_write_monitor_candidates``,
+    ``_record_monitor_results``, ``write_section``) after its data was
+    gathered, so no network call or phase runs with the SQLite write lock
+    held. This is an outermost writer: it must not run inside a write unit.
     """
     from alma.application.discovery import read_settings as read_discovery_settings
     from alma.openalex.client import _normalize_work
@@ -1992,9 +2053,9 @@ def refresh_feed_inbox(db: sqlite3.Connection, *, ctx=None) -> dict:
             total=effective_total,
         )
 
-    monitor_app.sync_author_monitors(db)
-    prune_feed_items_for_missing_monitors(db)
-    commit_with_retry(db, label="feed refresh setup")
+    with write_section(db, label="feed refresh setup"):
+        monitor_app.sync_author_monitors(db)
+        prune_feed_items_for_missing_monitors(db)
     monitors = [monitor for monitor in monitor_app.list_feed_monitors(db) if monitor.get("enabled", True)]
     monitors_total = len(monitors)
     if not monitors:
@@ -2072,10 +2133,8 @@ def refresh_feed_inbox(db: sqlite3.Connection, *, ctx=None) -> dict:
                 f"Feed refresh: fetching recent works for {len(openalex_ids)} author monitors ({preview})",
                 data={"authors": len(openalex_ids)},
             )
-            # Release any implicit writer lock before the OpenAlex batch
-            # call — otherwise Library / Authors reads block for the full
-            # network round-trip.
-            _commit_if_pending(db)
+            # Every write above ran in a gated section, so no implicit
+            # transaction holds the lock across this network call.
             try:
                 author_works = _fetch_monitor_works(
                     db,
@@ -2086,6 +2145,7 @@ def refresh_feed_inbox(db: sqlite3.Connection, *, ctx=None) -> dict:
             except Exception as exc:
                 logger.error("Feed author batch fetch failed: %s", redact_sensitive_text(str(exc)))
                 author_works = {}
+                failed_results: list[tuple[str, str, dict, str | None]] = []
                 for monitor in author_ready:
                     error_text = redact_sensitive_text(str(exc))
                     diag = {
@@ -2098,23 +2158,15 @@ def refresh_feed_inbox(db: sqlite3.Connection, *, ctx=None) -> dict:
                         "items_created": 0,
                     }
                     monitor_diagnostics.append(diag)
-                    monitor_app.update_feed_monitor_result(
-                        db,
-                        str(monitor["id"]),
-                        status="failed",
-                        result=diag,
-                        error=error_text,
-                    )
-                commit_with_retry(db, label="feed refresh")
+                    failed_results.append((str(monitor["id"]), "failed", diag, error_text))
+                _record_monitor_results(db, failed_results)
                 _log("author_fetch_error", f"Feed refresh: author monitor batch fetch failed: {redact_sensitive_text(str(exc))}")
             else:
                 for oa_author_id, monitor in author_by_openalex.items():
                     # Gather first, then write (golden rule 1, 117 item 5e). The works were
                     # fetched before the loop; normalising them is CPU only, so it runs with
-                    # the gate free. The writes go in sections cut by time: one section per
-                    # author held the gate 14.7 s for a prolific author under load.
+                    # the gate free.
                     works = author_works.get(oa_author_id) or []
-                    author_items = 0
                     candidate_outcomes: dict[str, int] = {}
                     candidates: list[dict] = []
                     for raw_work in works:
@@ -2126,28 +2178,16 @@ def refresh_feed_inbox(db: sqlite3.Connection, *, ctx=None) -> dict:
                         candidates.append(_normalize_author_work_to_candidate(work))
                     found = len(candidates)
                     papers_found += found
-                    feed_author_id = str(monitor.get("author_id") or monitor.get("id") or oa_author_id)
-
-                    def _write_candidate(candidate: dict) -> None:
-                        nonlocal items_created, author_items
-                        paper_id = _upsert_candidate_paper(
-                            db, candidate, now=now, pending_hydration_ids=pending_hydration_ids, candidate_outcomes=candidate_outcomes
-                        )
-                        if paper_id and _insert_feed_item(
-                            db,
-                            paper_id=paper_id,
-                            author_id=feed_author_id,
-                            fetched_at=now,
-                            monitor_id=str(monitor.get("id") or ""),
-                            monitor_type="author",
-                            monitor_label=str(monitor.get("label") or ""),
-                            candidate_outcomes=candidate_outcomes,
-                        ):
-                            items_created += 1
-                            author_items += 1
-
-                    _commit_if_pending(db)
-                    write_in_timed_sections(db, candidates, _write_candidate, label="feed author monitor")
+                    author_items = _write_monitor_candidates(
+                        db,
+                        monitor,
+                        candidates,
+                        feed_author_id=str(monitor.get("author_id") or monitor.get("id") or oa_author_id),
+                        now=now,
+                        pending_hydration_ids=pending_hydration_ids,
+                        candidate_outcomes=candidate_outcomes,
+                    )
+                    items_created += author_items
                     status_value = "completed" if author_items > 0 or found > 0 else "noop"
                     diag = {
                         "monitor_id": monitor["id"],
@@ -2161,14 +2201,7 @@ def refresh_feed_inbox(db: sqlite3.Connection, *, ctx=None) -> dict:
                         "openalex_id": oa_author_id,
                     }
                     monitor_diagnostics.append(diag)
-                    with write_section(db, label="feed author monitor result"):
-                        monitor_app.update_feed_monitor_result(
-                            db,
-                            str(monitor["id"]),
-                            status=status_value,
-                            result=diag,
-                            error=None,
-                        )
+                    _record_monitor_result(db, str(monitor["id"]), status=status_value, result=diag, error=None)
                     monitor_idx += 1
                     _log(
                         "author_monitor_done",
@@ -2176,6 +2209,7 @@ def refresh_feed_inbox(db: sqlite3.Connection, *, ctx=None) -> dict:
                         data=diag,
                     )
 
+        degraded_results: list[tuple[str, str, dict, str | None]] = []
         for monitor in author_monitors:
             if monitor_app.author_monitor_can_fetch(monitor):
                 continue
@@ -2189,19 +2223,11 @@ def refresh_feed_inbox(db: sqlite3.Connection, *, ctx=None) -> dict:
                 "items_created": 0,
             }
             monitor_diagnostics.append(diag)
-            monitor_app.update_feed_monitor_result(
-                db,
-                str(monitor["id"]),
-                status="failed",
-                result=diag,
-                error=str(monitor.get("health_reason") or "author_monitor_degraded"),
+            degraded_results.append(
+                (str(monitor["id"]), "failed", diag, str(monitor.get("health_reason") or "author_monitor_degraded"))
             )
-            commit_with_retry(db, label="feed refresh")
             monitor_idx += 1
-
-        # End of author phase — release the writer lock before the
-        # non-author monitor loop starts doing remote searches.
-        _commit_if_pending(db)
+        _record_monitor_results(db, degraded_results)
 
         # S-3: split the non-author monitors into a PARALLEL network phase
         # (Phase A, db-free) + a SEQUENTIAL db-write phase (Phase B), instead of
@@ -2299,14 +2325,7 @@ def refresh_feed_inbox(db: sqlite3.Connection, *, ctx=None) -> dict:
                     "items_created": 0,
                 }
                 monitor_diagnostics.append(diag)
-                monitor_app.update_feed_monitor_result(
-                    db,
-                    str(monitor["id"]),
-                    status="failed",
-                    result=diag,
-                    error=error_reason,
-                )
-                commit_with_retry(db, label="feed refresh")
+                _record_monitor_result(db, str(monitor["id"]), status="failed", result=diag, error=error_reason)
                 monitor_idx += 1
                 continue
 
@@ -2327,33 +2346,18 @@ def refresh_feed_inbox(db: sqlite3.Connection, *, ctx=None) -> dict:
             )
             found = len(candidates)
             papers_found += found
-            monitor_items = 0
             candidate_outcomes = {}
-            source_counts: dict[str, int] = {}
-            for candidate in candidates:
-                source_name = str(candidate.get("source_api") or "").strip()
-                if source_name:
-                    source_counts[source_name] = int(source_counts.get(source_name) or 0) + 1
-                paper_id = _upsert_candidate_paper(
-                    db, candidate, now=now, pending_hydration_ids=pending_hydration_ids, candidate_outcomes=candidate_outcomes
-                )
-                if not paper_id:
-                    continue
-                if _insert_feed_item(
-                    db,
-                    paper_id=paper_id,
-                    author_id=str(monitor.get("id") or ""),
-                    fetched_at=now,
-                    monitor_id=str(monitor.get("id") or ""),
-                    monitor_type=str(monitor.get("monitor_type") or ""),
-                    monitor_label=str(monitor.get("label") or ""),
-                    candidate_outcomes=candidate_outcomes,
-                ):
-                    items_created += 1
-                    monitor_items += 1
-                # S-8: per-candidate commit dropped — the per-monitor commit
-                # below (after update_feed_monitor_result) flushes this
-                # monitor's writes in one fsync instead of one per paper.
+            source_counts = _source_counts(candidates)
+            monitor_items = _write_monitor_candidates(
+                db,
+                monitor,
+                candidates,
+                feed_author_id=str(monitor.get("id") or ""),
+                now=now,
+                pending_hydration_ids=pending_hydration_ids,
+                candidate_outcomes=candidate_outcomes,
+            )
+            items_created += monitor_items
 
             status_value = "completed" if monitor_items > 0 or found > 0 else "noop"
             diag = {
@@ -2373,14 +2377,7 @@ def refresh_feed_inbox(db: sqlite3.Connection, *, ctx=None) -> dict:
                 **filter_stats,
             }
             monitor_diagnostics.append(diag)
-            monitor_app.update_feed_monitor_result(
-                db,
-                str(monitor["id"]),
-                status=status_value,
-                result=diag,
-                error=None,
-            )
-            commit_with_retry(db, label="feed refresh")
+            _record_monitor_result(db, str(monitor["id"]), status=status_value, result=diag, error=None)
             monitor_idx += 1
             _log(
                 "monitor_done",
@@ -2390,11 +2387,8 @@ def refresh_feed_inbox(db: sqlite3.Connection, *, ctx=None) -> dict:
 
         http_source_diagnostics = source_diag.summary()
 
-    # End of monitor-fetch phase. Release the writer lock before
-    # kicking off the scoring pass — score_feed_items runs a tight
-    # per-item UPDATE loop and any leftover implicit txn here would
-    # compound the lock pressure during scoring.
-    _commit_if_pending(db)
+    # End of monitor-fetch phase: every write above committed in its own gated
+    # section, so the scoring pass starts with no transaction open.
 
     # S-4: one bounded, target-scoped hydration sweep for everything this
     # refresh discovered, instead of one auto-scheduled job per candidate.
@@ -2507,16 +2501,16 @@ def refresh_feed_monitor(
     monitors = monitor_app.list_feed_monitors(db)
     monitor = next((item for item in monitors if str(item.get("id") or "") == str(monitor_id or "")), None)
     if monitor is None or str(monitor.get("monitor_type") or "") == "author":
-        monitor_app.sync_author_monitors(db)
-        prune_feed_items_for_missing_monitors(db)
+        with write_section(db, label="feed refresh monitor setup"):
+            monitor_app.sync_author_monitors(db)
+            prune_feed_items_for_missing_monitors(db)
         monitors = monitor_app.list_feed_monitors(db)
         monitor = next((item for item in monitors if str(item.get("id") or "") == str(monitor_id or "")), None)
     if monitor is None:
         return None
 
-    # The author-mirror prune above opens a write transaction even when it
-    # deletes nothing. Release it before source I/O (including retry backoff).
-    _commit_if_pending(db)
+    # The sync + prune above committed in their own gated section, so no
+    # write transaction is open across the source I/O below.
 
     # S-4: collect hydration targets for one post-refresh sweep (see refresh_feed_inbox).
     pending_hydration_ids: set[str] = set()
@@ -2540,14 +2534,13 @@ def refresh_feed_monitor(
             "papers_found": 0,
             "items_created": 0,
         }
-        monitor_app.update_feed_monitor_result(
+        _record_monitor_result(
             db,
             str(monitor["id"]),
             status="failed",
             result=diag,
             error="monitor_disabled",
         )
-        commit_with_retry(db, label="feed refresh monitor")
         return diag
 
     from_year = _resolve_feed_from_year(discovery_settings)
@@ -2565,14 +2558,13 @@ def refresh_feed_monitor(
                     "papers_found": 0,
                     "items_created": 0,
                 }
-                monitor_app.update_feed_monitor_result(
+                _record_monitor_result(
                     db,
                     str(monitor["id"]),
                     status="failed",
                     result=diag,
                     error=str(monitor.get("health_reason") or "author_monitor_degraded"),
                 )
-                commit_with_retry(db, label="feed refresh")
                 return diag
 
             openalex_id = str(monitor.get("openalex_id") or "").strip()
@@ -2601,43 +2593,34 @@ def refresh_feed_monitor(
                     "papers_found": 0,
                     "items_created": 0,
                 }
-                monitor_app.update_feed_monitor_result(
+                _record_monitor_result(
                     db,
                     str(monitor["id"]),
                     status="failed",
                     result=diag,
                     error=error_text,
                 )
-                commit_with_retry(db, label="feed refresh")
                 return diag
-            found = 0
-            items_created = 0
+            # Gather first (normalising is CPU only), then write in gated sections.
             candidate_outcomes = {}
+            candidates = []
             for raw_work in works:
                 try:
                     work = _normalize_work(raw_work)
                 except Exception:
                     candidate_outcomes["unparseable_work"] = candidate_outcomes.get("unparseable_work", 0) + 1
                     continue
-                found += 1
-                candidate = _normalize_author_work_to_candidate(work)
-                paper_id = _upsert_candidate_paper(
-                    db, candidate, now=now, pending_hydration_ids=pending_hydration_ids, candidate_outcomes=candidate_outcomes
-                )
-                if not paper_id:
-                    continue
-                if _insert_feed_item(
-                    db,
-                    paper_id=paper_id,
-                    author_id=str(monitor.get("author_id") or monitor.get("id") or openalex_id),
-                    fetched_at=now,
-                    monitor_id=str(monitor.get("id") or ""),
-                    monitor_type="author",
-                    monitor_label=str(monitor.get("label") or ""),
-                    candidate_outcomes=candidate_outcomes,
-                ):
-                    items_created += 1
-                # S-8: commit moved to the single per-monitor commit below.
+                candidates.append(_normalize_author_work_to_candidate(work))
+            found = len(candidates)
+            items_created = _write_monitor_candidates(
+                db,
+                monitor,
+                candidates,
+                feed_author_id=str(monitor.get("author_id") or monitor.get("id") or openalex_id),
+                now=now,
+                pending_hydration_ids=pending_hydration_ids,
+                candidate_outcomes=candidate_outcomes,
+            )
 
             diag = {
                 "monitor_id": monitor["id"],
@@ -2668,14 +2651,13 @@ def refresh_feed_monitor(
                     "papers_found": 0,
                     "items_created": 0,
                 }
-                monitor_app.update_feed_monitor_result(
+                _record_monitor_result(
                     db,
                     str(monitor["id"]),
                     status="failed",
                     result=diag,
                     error=error_text,
                 )
-                commit_with_retry(db, label="feed refresh")
                 return diag
 
             if not monitor_query or not search_query:
@@ -2688,14 +2670,13 @@ def refresh_feed_monitor(
                     "papers_found": 0,
                     "items_created": 0,
                 }
-                monitor_app.update_feed_monitor_result(
+                _record_monitor_result(
                     db,
                     str(monitor["id"]),
                     status="failed",
                     result=diag,
                     error="missing_query",
                 )
-                commit_with_retry(db, label="feed refresh")
                 return diag
 
             _log(
@@ -2731,14 +2712,13 @@ def refresh_feed_monitor(
                     "papers_found": 0,
                     "items_created": 0,
                 }
-                monitor_app.update_feed_monitor_result(
+                _record_monitor_result(
                     db,
                     str(monitor["id"]),
                     status="failed",
                     result=diag,
                     error=error_text,
                 )
-                commit_with_retry(db, label="feed refresh")
                 return diag
             candidates, filter_stats = _filter_monitor_candidates(
                 monitor=monitor,
@@ -2747,30 +2727,17 @@ def refresh_feed_monitor(
                 from_year=from_year,
             )
             found = len(candidates)
-            items_created = 0
             candidate_outcomes = {}
-            source_counts: dict[str, int] = {}
-            for candidate in candidates:
-                source_name = str(candidate.get("source_api") or "").strip()
-                if source_name:
-                    source_counts[source_name] = int(source_counts.get(source_name) or 0) + 1
-                paper_id = _upsert_candidate_paper(
-                    db, candidate, now=now, pending_hydration_ids=pending_hydration_ids, candidate_outcomes=candidate_outcomes
-                )
-                if not paper_id:
-                    continue
-                if _insert_feed_item(
-                    db,
-                    paper_id=paper_id,
-                    author_id=str(monitor.get("id") or ""),
-                    fetched_at=now,
-                    monitor_id=str(monitor.get("id") or ""),
-                    monitor_type=str(monitor.get("monitor_type") or ""),
-                    monitor_label=str(monitor.get("label") or ""),
-                    candidate_outcomes=candidate_outcomes,
-                ):
-                    items_created += 1
-                # S-8: commit moved to the single per-monitor commit below.
+            source_counts = _source_counts(candidates)
+            items_created = _write_monitor_candidates(
+                db,
+                monitor,
+                candidates,
+                feed_author_id=str(monitor.get("id") or ""),
+                now=now,
+                pending_hydration_ids=pending_hydration_ids,
+                candidate_outcomes=candidate_outcomes,
+            )
 
             diag = {
                 "monitor_id": monitor["id"],
@@ -2789,14 +2756,13 @@ def refresh_feed_monitor(
                 **filter_stats,
             }
 
-        monitor_app.update_feed_monitor_result(
+        _record_monitor_result(
             db,
             str(monitor["id"]),
             status=str(diag.get("status") or "completed"),
             result=diag,
             error=None if not diag.get("reason") else str(diag.get("reason")),
         )
-        commit_with_retry(db, label="feed refresh monitor")
         http_source_diagnostics = source_diag.summary()
 
     # S-4: one bounded hydration sweep for this monitor's new papers.

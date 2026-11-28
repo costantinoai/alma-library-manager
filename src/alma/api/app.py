@@ -139,6 +139,12 @@ async def lifespan(app: FastAPI):
 
     start_flusher()
 
+    # WAL checkpoints on their own thread, never inside a commit that holds the
+    # writer gate (117 item 5e).
+    from alma.core.wal_checkpointer import start_checkpointer
+
+    start_checkpointer()
+
     from alma.api.routes.backup import clear_stale_export_snapshots
 
     clear_stale_export_snapshots(get_db_path())
@@ -199,6 +205,9 @@ async def lifespan(app: FastAPI):
     from alma.core.call_log import stop_flusher
 
     stop_flusher()
+    from alma.core.wal_checkpointer import stop_checkpointer
+
+    stop_checkpointer()
 
 
 # ============================================================================

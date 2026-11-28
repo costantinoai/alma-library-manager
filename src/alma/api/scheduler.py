@@ -954,6 +954,12 @@ def _cadence_jobs() -> dict[str, tuple]:
             "Rebuilds the cached author and feedback signals when your library, ratings or the corpus "
             "changed (checks every {interval} {unit})",
         ),
+        "library_signal_refresh": (
+            library_signal_refresh_periodic,
+            "Library signal refresh",
+            "Rescores your Library's signal after a rating, save, like or feedback "
+            "(checks every {interval} {unit}; local, no network)",
+        ),
     }
 
 
@@ -2224,6 +2230,15 @@ def setup_scheduler() -> None:
     from alma.core.sql_helpers import set_taste_warm_requester
 
     set_taste_warm_requester(_request_taste_warm)
+    # The Library signal score's one home (release audit 2026-11-28: it lived in
+    # the Discovery refresh, which is off by default, so a rating never updated
+    # it). Local, every minute; idle ticks fold in Activity. Its first run
+    # rescores once, so it waits until the start-up work has settled.
+    register_cadence_job(
+        sched,
+        "library_signal_refresh",
+        next_run_time=datetime.now(timezone.utc) + timedelta(seconds=_LIBRARY_SIGNAL_START_DELAY_S),
+    )
 
     # -- Discovery recommendation refresh (interval, opt-in) --------------
     # Runs only when the page/Settings toggle (schedule.refresh_enabled) is on
@@ -2338,6 +2353,8 @@ def shutdown_scheduler() -> None:
 #: Seconds after a start before the taste caches are first warmed: clear of the
 #: start-up reap and bootstrap reads, early enough to beat a first lens refresh.
 _TASTE_WARM_START_DELAY_S = 90
+# The Library signal job's first run (one full rescore) after a start.
+_LIBRARY_SIGNAL_START_DELAY_S = 120
 #: A stale taste-cache read asks for the warm job at most this often: a lens
 #: refresh reads the caches several times, and one rebuild serves them all.
 _TASTE_WARM_REQUEST_MIN_S = 60
@@ -2546,11 +2563,36 @@ def refresh_recommendations_periodic() -> None:
                 conn.close()
                 raise
 
+        from alma.api.helpers import ActivityJobContext
+
         total_inserted = 0
         lens_results = []
+        failed_lenses: list[dict] = []
         for lens in lenses:
+            # One Activity row per lens, child of this run: the lens refresh
+            # nests its lane rows under `ctx.job_id` (`<id>_lane_<name>`), so
+            # each lens needs its own id or the second lens's lanes collide
+            # with the first's. Same key as the manual refresh route, so a
+            # manual refresh sees this one as already running.
+            lens_job_id = periodic_run_job_id(f"lens_refresh_{lens['id']}")
+            set_job_status(
+                lens_job_id,
+                status="running",
+                trigger_source="scheduler",
+                operation_key=f"discovery.lens.refresh:{lens['id']}",
+                parent_job_id=job_id,
+                started_at=utcnow().isoformat(),
+                message=f"Lens refresh ('{lens['name']}'): running",
+            )
             try:
-                result = refresh_lens_recommendations(conn, lens["id"], trigger_source="scheduler")
+                result = refresh_lens_recommendations(
+                    conn,
+                    lens["id"],
+                    trigger_source="scheduler",
+                    ctx=ActivityJobContext(lens_job_id),
+                )
+                if result is None:
+                    raise LookupError(f"lens {lens['id']} not found (deleted during the run)")
                 # refresh_lens_recommendations self-gates its lane writes; this
                 # flushes any residual on the scheduler's own connection.
                 commit_with_retry(conn, label="refresh_recommendations_periodic")
@@ -2588,47 +2630,77 @@ def refresh_recommendations_periodic() -> None:
                     lens["id"],
                     inserted,
                 )
+                lens_message = f"Lens '{lens['name']}': {inserted} recommendations generated"
+                if lost_lanes:
+                    lens_message += "; built without " + ", ".join(
+                        str(lane["label"]) for lane in lost_lanes
+                    )
+                set_job_status(
+                    lens_job_id,
+                    status="completed",
+                    finished_at=utcnow().isoformat(),
+                    processed=inserted,
+                    message=lens_message,
+                    result={"lens_id": lens["id"], "inserted": inserted, "lost_lanes": lost_lanes},
+                )
             except Exception as exc:
                 logger.error("Failed to refresh lens '%s': %s", lens["name"], exc)
-                lens_results.append(
-                    {
-                        "lens_id": lens["id"],
-                        "lens_name": lens["name"],
-                        "error": str(exc),
-                    }
+                error = f"{type(exc).__name__}: {exc}"
+                entry = {"lens_id": lens["id"], "lens_name": lens["name"], "error": error}
+                lens_results.append(entry)
+                failed_lenses.append(entry)
+                set_job_status(
+                    lens_job_id,
+                    status="failed",
+                    finished_at=utcnow().isoformat(),
+                    message=f"Lens '{lens['name']}': refresh failed",
+                    error=error,
+                )
+                add_job_log(
+                    job_id,
+                    f"Lens '{lens['name']}' failed: {error}",
+                    level="ERROR",
+                    step="lens_failed",
+                    data={"lens_id": lens["id"], "subtask_job_id": lens_job_id},
                 )
 
-        # Maintenance home for the Library signal cache (43.2). The composite
-        # depends on library-wide centroid/topic/feedback state that the reads
-        # no longer recompute, so converge `papers.global_signal_score` here on
-        # the idle scheduler. Best-effort — a failure never fails the refresh.
-        try:
-            from alma.application.paper_signal import recompute_library_signal_scores
-
-            rescored = recompute_library_signal_scores(conn)
-            if rescored:
-                logger.info("Recomputed %d Library signal scores (periodic)", rescored)
-        except Exception:
-            logger.debug("periodic library signal recompute skipped", exc_info=True)
-
+        # The Library signal score is no longer converged here: its one home is
+        # the local `library_signal_refresh` job (this refresh is off by default).
         conn.close()
+        refreshed = len(lenses) - len(failed_lenses)
         logger.info(
-            "Periodic recommendation refresh complete: %d total across %d lenses",
+            "Periodic recommendation refresh: %d total across %d/%d lenses",
             total_inserted,
+            refreshed,
             len(lenses),
+        )
+        # Every lens failed: the run did not do its work, so it ends `failed`
+        # and does not anchor the cadence clock (`anchored_next_run` counts
+        # only completed runs without failed children).
+        all_failed = bool(lenses) and refreshed == 0
+        message = (
+            f"Periodic recommendation refresh failed: all {len(lenses)} lens(es) failed"
+            if all_failed
+            else f"Periodic recommendation refresh: {refreshed}/{len(lenses)} lens(es) refreshed"
+            + (f", {len(failed_lenses)} failed" if failed_lenses else "")
         )
         set_job_status(
             job_id,
-            status="completed",
+            status="failed" if all_failed else "completed",
             trigger_source="scheduler",
             operation_key=operation_key,
             finished_at=utcnow().isoformat(),
-            message="Periodic recommendation refresh complete",
+            message=message,
             result={
                 "total_inserted": total_inserted,
-                "lenses_refreshed": len(lenses),
+                "lenses_refreshed": refreshed,
+                "lenses_failed": [
+                    {"lens_id": e["lens_id"], "lens_name": e["lens_name"], "error": e["error"]}
+                    for e in failed_lenses
+                ],
                 "details": lens_results,
             },
+            **({"error": "; ".join(f"{e['lens_name']}: {e['error']}" for e in failed_lenses)} if all_failed else {}),
         )
     except Exception as exc:
         logger.exception("Fatal error in refresh_recommendations_periodic")
@@ -2718,6 +2790,18 @@ def inbox_capture_sweep_periodic() -> dict | None:
     )
     logger.info("Inbox capture sweep captured %d paper(s)", captured)
     return None
+
+
+def library_signal_refresh_periodic() -> dict:
+    """Periodic: rescore the Library signal when its inputs moved (`paper_signal.refresh_library_signal`)."""
+    from alma.api.deps import open_db_connection
+    from alma.application.paper_signal import refresh_library_signal
+
+    conn = open_db_connection()
+    try:
+        return refresh_library_signal(conn)
+    finally:
+        conn.close()
 
 
 def warm_taste_caches_periodic() -> dict:

@@ -201,6 +201,41 @@ def _resolve_zotero_api_key(raw_key: str | None) -> str:
 # Shared background runner (every import is an Activity job)
 # ===================================================================
 
+def _import_operation_key(
+    base: str,
+    *,
+    source: dict[str, str | None],
+    collection_name: str | None,
+    collection_ids: list[str] | None = None,
+    scope: str = "import",
+) -> str:
+    """The one dedup key for every import endpoint: source plus destination.
+
+    A second request joins a running import only when both WHAT is imported
+    (``source``: content hash, library ids, paper identifiers) and WHERE it is
+    filed (``collection_name`` / ``collection_ids``) match. The same file sent
+    to another collection is its own job, so that collection gets its papers.
+    Each part is labelled with its field because the key owner sorts the parts
+    and a value moved to another field must not read as the same request.
+    """
+    from alma.core.job_envelope import target_scoped_operation_key
+
+    parts = {
+        **source,
+        "collection_name": collection_name,
+        "collection_ids": ",".join(sorted(str(c or "").strip() for c in (collection_ids or []))),
+    }
+    return target_scoped_operation_key(
+        base,
+        [f"{name}={str(value or '').strip()}" for name, value in parts.items()],
+        scope=scope,
+    )
+
+
+def _content_sha1(content: str) -> str:
+    return hashlib.sha1(content.encode("utf-8", errors="replace")).hexdigest()
+
+
 def _queue_import_background(
     *,
     operation_key: str,
@@ -454,8 +489,11 @@ async def import_bibtex_file_endpoint(
         logger.warning("Failed reading uploaded BibTeX file: %s", redact_sensitive_text(str(exc)))
         raise HTTPException(status_code=400, detail="Cannot read uploaded file")
 
-    fingerprint = hashlib.sha1(content.encode("utf-8", errors="replace")).hexdigest()[:10]
-    operation_key = f"imports.bibtex.file:{fingerprint}"
+    operation_key = _import_operation_key(
+        "imports.bibtex.file",
+        source={"content_sha1": _content_sha1(content)},
+        collection_name=collection_name,
+    )
 
     byte_len = len(raw)
     return _queue_import_background(
@@ -484,8 +522,11 @@ def import_bibtex_text_endpoint(
     if not req.content or not req.content.strip():
         raise HTTPException(status_code=400, detail="BibTeX content is empty")
 
-    fingerprint = hashlib.sha1(req.content.encode("utf-8", errors="replace")).hexdigest()[:10]
-    operation_key = f"imports.bibtex.text:{fingerprint}"
+    operation_key = _import_operation_key(
+        "imports.bibtex.text",
+        source={"content_sha1": _content_sha1(req.content)},
+        collection_name=req.collection_name,
+    )
 
     return _queue_import_background(
         operation_key=operation_key,
@@ -520,15 +561,15 @@ def import_zotero_endpoint(
     so the background worker never touches `_resolve_zotero_api_key`.
     """
     api_key = _resolve_zotero_api_key(req.api_key)
-    fingerprint = hashlib.sha1(
-        "|".join([
-            req.library_id,
-            req.library_type,
-            req.collection_key or "",
-            req.collection_name or "",
-        ]).encode("utf-8", errors="replace")
-    ).hexdigest()[:10]
-    operation_key = f"imports.zotero:{req.library_type}:{fingerprint}"
+    operation_key = _import_operation_key(
+        f"imports.zotero:{req.library_type}",
+        source={
+            "library_id": req.library_id,
+            "library_type": req.library_type,
+            "collection_key": req.collection_key,
+        },
+        collection_name=req.collection_name,
+    )
 
     queued_message = (
         f"Queued Zotero import (library={req.library_id}, type={req.library_type}"
@@ -594,8 +635,11 @@ async def import_zotero_rdf_file_endpoint(
         logger.warning("Failed reading uploaded Zotero RDF file: %s", redact_sensitive_text(str(exc)))
         raise HTTPException(status_code=400, detail="Cannot read uploaded file")
 
-    fingerprint = hashlib.sha1(content.encode("utf-8", errors="replace")).hexdigest()[:10]
-    operation_key = f"imports.zotero.rdf:{fingerprint}"
+    operation_key = _import_operation_key(
+        "imports.zotero.rdf",
+        source={"content_sha1": _content_sha1(content)},
+        collection_name=collection_name,
+    )
 
     byte_len = len(raw)
     return _queue_import_background(
@@ -1160,7 +1204,7 @@ def online_source_search_save(
     _user: dict = Depends(get_current_user),
 ):
     from alma.application.paper_actions import ACTION_RATINGS
-    from alma.core.job_envelope import schedule_with_envelope, target_scoped_operation_key
+    from alma.core.job_envelope import schedule_with_envelope
 
     # Request-side validation only: both checks are local and answer 400 at
     # once. Everything that needs a provider runs in the job.
@@ -1175,22 +1219,19 @@ def online_source_search_save(
         raise HTTPException(status_code=400, detail=f"Invalid action: {req.action!r}")
 
     # One job per request: a double click joins the running save, while the
-    # same paper saved into other collections is its own job. Each part is
-    # labelled with its field, because the key helper sorts its parts and a
-    # value moved to another field must not read as the same request.
-    key_parts = {
-        "action": action,
-        "openalex_id": req.openalex_id,
-        "doi": req.doi,
-        "link": req.link,
-        "title": req.title,
-        "query": req.query,
-        "collection_name": req.collection_name,
-        "collection_ids": ",".join(sorted(str(c or "").strip() for c in (req.collection_ids or []))),
-    }
-    operation_key = target_scoped_operation_key(
+    # same paper saved into other collections is its own job.
+    operation_key = _import_operation_key(
         _ONLINE_SAVE_OPERATION_KEY,
-        [f"{name}={str(value or '').strip()}" for name, value in key_parts.items()],
+        source={
+            "action": action,
+            "openalex_id": req.openalex_id,
+            "doi": req.doi,
+            "link": req.link,
+            "title": req.title,
+            "query": req.query,
+        },
+        collection_name=req.collection_name,
+        collection_ids=req.collection_ids,
         scope="paper",
     )
     label = str(req.title or req.doi or req.openalex_id or req.link or req.query or "").strip()[:120]

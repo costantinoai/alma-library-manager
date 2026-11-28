@@ -33,6 +33,7 @@ Signals blended:
 from __future__ import annotations
 
 import logging
+import threading
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -529,10 +530,12 @@ def recompute_library_signal_scores(
     score can move. This is the single canonical writer of the column.
 
     It runs OFF the read path (43.2) and off every request: its one home is
-    the periodic recommendation refresh, which converges it after saves,
-    ratings, feedback and embedding/centroid fills. A whole-Library rescore
-    inside a rating request took up to 6.6 s under load (117 item 5e);
-    `tests/test_library_signal_rescore.py` keeps it out of requests.
+    the local job ``library_signal_refresh`` (:func:`refresh_library_signal`),
+    which converges it after saves, ratings, feedback and embedding/centroid
+    fills. A whole-Library rescore inside a rating request took up to 6.6 s
+    under load (117 item 5e); `tests/test_library_signal_rescore.py` keeps it
+    out of requests. A compute or write failure raises: the job ends failed
+    with the reason instead of a debug line.
 
     ``only_missing=True`` scores just never-computed rows (cheap fill for a
     freshly-saved paper); the default full recompute is for input-changing
@@ -557,26 +560,67 @@ def recompute_library_signal_scores(
         return 0
 
     # Gather + score outside any write window (no gate held across compute).
-    try:
-        state = load_library_state(db)
-        scores = score_papers_batch(db, pending, state)
-    except Exception as exc:
-        logger.debug("signal recompute compute failed: %s", exc)
-        return 0
+    state = load_library_state(db)
+    scores = score_papers_batch(db, pending, state)
     if not scores:
         return 0
 
     updates = [(float(scores.get(pid, 0.0)), pid) for pid in pending]
-    try:
-        run_write_unit(
-            db,
-            lambda: db.executemany(
-                "UPDATE papers SET global_signal_score = ? WHERE id = ?",
-                updates,
-            ),
-            label="library_signal_recompute",
-        )
-    except sqlite3.OperationalError as exc:
-        logger.debug("signal recompute write failed: %s", exc)
-        return 0
+    run_write_unit(
+        db,
+        lambda: db.executemany(
+            "UPDATE papers SET global_signal_score = ? WHERE id = ?",
+            updates,
+        ),
+        label="library_signal_recompute",
+    )
     return len(updates)
+
+
+#: Corpus growth alone (new papers, vectors, centroids) rescores the Library at
+#: most this often: one rescore costs seconds on a Raspberry Pi. A taste change
+#: (rating, save, like, feedback, follow) rescored on the next tick.
+LIBRARY_SIGNAL_CORPUS_REFRESH_S = 15 * 60
+
+_signal_state_lock = threading.Lock()
+#: Per database: (taste fingerprint, corpus fingerprint, monotonic time) of the last rescore.
+_last_signal_state: dict[str, tuple[object, object, float]] = {}
+
+
+def refresh_library_signal(db: sqlite3.Connection) -> dict:
+    """The ``library_signal_refresh`` job: rescore the Library when its inputs moved.
+
+    Local, no network. A cheap fingerprint read decides: the taste state moved
+    (rating, save, like, feedback, follow) -> rescore now; only the corpus grew
+    -> rescore when the last one is :data:`LIBRARY_SIGNAL_CORPUS_REFRESH_S` old;
+    nothing moved -> ``noop``. The first run after a start rescores once.
+    Returns the periodic envelope's outcome; a failure raises (job ``failed``).
+    """
+    import time
+
+    from alma.core.derived_cache import database_key
+    from alma.core.sql_helpers import taste_inputs_stamp
+
+    key = database_key(db)
+    taste, corpus = taste_inputs_stamp(db)
+    now = time.monotonic()
+    with _signal_state_lock:
+        last = _last_signal_state.get(key)
+    if last is not None:
+        last_taste, last_corpus, last_at = last
+        if last_taste == taste and (
+            last_corpus == corpus or now - last_at < LIBRARY_SIGNAL_CORPUS_REFRESH_S
+        ):
+            return {"status": "noop", "message": "Library signal is current"}
+        reason = "taste changed" if last_taste != taste else "corpus grew"
+    else:
+        reason = "first run since start"
+    started = time.perf_counter()
+    rescored = recompute_library_signal_scores(db)
+    with _signal_state_lock:
+        _last_signal_state[key] = (taste, corpus, now)
+    return {
+        "status": "completed",
+        "message": f"Rescored {rescored} Library papers ({reason})",
+        "result": {"rescored": rescored, "reason": reason, "seconds": round(time.perf_counter() - started, 1)},
+    }

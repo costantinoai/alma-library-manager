@@ -1114,6 +1114,9 @@ def batch_fetch_recent_works_for_authors(
         cursor: str | None = "*"
         works_fetched = 0
         max_works = per_author_limit * len(chunk_ids) * 2  # generous upper bound
+        # A work whose author list stayed cut (completion failed) and shows no
+        # chunk author: the filter matched one of them past position 100.
+        unattributed_capped = False
 
         while cursor:
             resp = client.get(
@@ -1156,6 +1159,8 @@ def batch_fetch_recent_works_for_authors(
                     canonical = chunk_by_lower.get(work_aid.lower())
                     if canonical:
                         matched_aids.add(canonical)
+                if not matched_aids and work.get(AUTHORSHIPS_CAPPED_KEY):
+                    unattributed_capped = True
                 for canonical in matched_aids:
                     # Other-chunk coauthors must wait for their own sorted
                     # query, or an older shared work can consume their cap.
@@ -1181,7 +1186,12 @@ def batch_fetch_recent_works_for_authors(
         # before an older work by another author is reached. Resolve each
         # underfilled author separately when that cap truncates the batch;
         # otherwise an unvisited author is silently reported as having no work.
-        if cursor and works_fetched >= max_works:
+        # The same per-author query runs when a cut author list hid which chunk
+        # author a work belongs to (release audit 2026-11-28): the work was
+        # dropped, so its "incomplete" mark and retry never landed. A filter on
+        # one author attributes it without reading the list. Rare: only after a
+        # failed completion, so the extra calls stay few.
+        if (cursor and works_fetched >= max_works) or unattributed_capped:
             for aid in chunk_ids:
                 if len(author_works[aid]) >= per_author_limit:
                     continue

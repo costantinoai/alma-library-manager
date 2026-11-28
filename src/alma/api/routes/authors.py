@@ -1055,7 +1055,11 @@ def list_author_suggestions(
     user: dict = Depends(get_current_user),
 ):
     try:
-        suggestions = authors_app.list_author_suggestions(db, limit=limit)
+        from alma.core.derived_cache import DERIVED
+
+        # A page read: serve the rails already built; a taste change rebuilds in the background.
+        with DERIVED.page_read():
+            suggestions = authors_app.list_author_suggestions(db, limit=limit)
         return [AuthorSuggestionResponse(**item) for item in suggestions]
     except Exception as e:
         raise_internal("Failed to build author suggestions", e)

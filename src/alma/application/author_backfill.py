@@ -104,12 +104,11 @@ def _settle_works_outcome(
             conn, openalex_id=openalex_id, status=status, reason=reason
         )
     try:
-        with write_section(conn, label="author centroid"):
-            summary["centroid_updated"] = refresh_author_centroid(
-                conn,
-                openalex_id,
-                model=semantic_scholar.S2_SPECTER2_MODEL,
-            )
+        summary["centroid_updated"] = refresh_author_centroid(
+            conn,
+            openalex_id,
+            model=semantic_scholar.S2_SPECTER2_MODEL,
+        )
     except Exception as exc:
         logger.error(
             "author centroid refresh failed for %s: %s", openalex_id, exc, exc_info=True
@@ -126,10 +125,13 @@ def compute_author_centroid(
     openalex_id: str,
     *,
     model: str | None = None,
-) -> tuple[str, str, bytes | None, int] | None:
+) -> tuple[str, str, bytes | None, int, str] | None:
     """Read and average one author's embeddings. Reads only, no write.
 
-    Returns ``(oid, model, centroid_blob, paper_count)``; the blob is ``None``
+    Returns ``(oid, model, centroid_blob, paper_count, read_at)``: ``read_at`` is
+    taken BEFORE the read and becomes the row's ``updated_at``, so a vector that
+    lands after the read still marks the centroid stale, and a newer centroid
+    is never overwritten by this one (release audit 2026-11-28). The blob is ``None``
     when the author has no usable embedding (the cached row must then go).
     Returns ``None`` when there is nothing to decide (no id, no numpy, no
     model, tables missing). Runs with the writer gate FREE: the read and the
@@ -152,6 +154,7 @@ def compute_author_centroid(
             return None
     if not model:
         return None
+    read_at = datetime.now(timezone.utc).isoformat()
     try:
         rows = conn.execute(
             f"""
@@ -174,22 +177,26 @@ def compute_author_centroid(
     # same shape" — see lessons.md "Vector blob storage dtype".
     matrix, _ = decode_vectors_uniform(row["embedding"] for row in rows)
     if matrix.size == 0:
-        return (oid, model, None, 0)
-    return (oid, model, encode_vector(np.mean(matrix, axis=0)), int(matrix.shape[0]))
+        return (oid, model, None, 0, read_at)
+    return (oid, model, encode_vector(np.mean(matrix, axis=0)), int(matrix.shape[0]), read_at)
 
 
 def _write_author_centroid(
-    conn: sqlite3.Connection, computed: tuple[str, str, bytes | None, int]
+    conn: sqlite3.Connection, computed: tuple[str, str, bytes | None, int, str]
 ) -> bool:
-    """Store one computed centroid (or drop it when the author has none)."""
-    oid, model, blob, count = computed
+    """Store one computed centroid (or drop it when the author has none).
+
+    Stamped with the time its vectors were read, and never over a centroid read
+    later: a slow compute that finishes after a newer one loses.
+    """
+    oid, model, blob, count, read_at = computed
     if blob is None:
         conn.execute(
-            "DELETE FROM author_centroids WHERE author_openalex_id = ? AND model = ?",
-            (oid, model),
+            "DELETE FROM author_centroids WHERE author_openalex_id = ? AND model = ? AND updated_at <= ?",
+            (oid, model, read_at),
         )
         return False
-    conn.execute(
+    cur = conn.execute(
         """
         INSERT INTO author_centroids
             (author_openalex_id, model, centroid_blob, paper_count, updated_at)
@@ -198,10 +205,11 @@ def _write_author_centroid(
             centroid_blob = excluded.centroid_blob,
             paper_count = excluded.paper_count,
             updated_at = excluded.updated_at
+        WHERE author_centroids.updated_at <= excluded.updated_at
         """,
-        (oid, model, blob, count, datetime.now(timezone.utc).isoformat()),
+        (oid, model, blob, count, read_at),
     )
-    return True
+    return cur.rowcount > 0
 
 
 def refresh_author_centroid(
@@ -217,11 +225,21 @@ def refresh_author_centroid(
     numpy is unavailable or the tables are missing. One author only: a batch
     goes through :func:`refresh_centroids_for_papers`, which computes first
     and writes in one short section.
+
+    Owns its write window: called with the writer gate free, it reads and
+    averages with the gate free and writes in one short section (release audit
+    2026-11-28: maintenance callers held the gate across the mean). Called inside
+    a caller's unit, it writes in that unit.
     """
     computed = compute_author_centroid(conn, openalex_id, model=model)
     if computed is None:
         return False
-    return _write_author_centroid(conn, computed)
+    if gate_held_by_current_thread():
+        return _write_author_centroid(conn, computed)
+    if conn.in_transaction:
+        commit_unless_gated(conn, label="author centroid pre-write")
+    with write_section(conn, label="author centroid write"):
+        return _write_author_centroid(conn, computed)
 
 
 def refresh_centroids_for_papers(
@@ -387,9 +405,8 @@ def recompute_author_centroids(
             summary["cancelled"] = True
             break
         try:
-            with write_section(conn, label="recompute_author_centroids"):
-                if refresh_author_centroid(conn, oid, model=resolved):
-                    summary["updated"] += 1
+            if refresh_author_centroid(conn, oid, model=resolved):
+                summary["updated"] += 1
         except Exception as exc:  # one bad author never aborts the sweep
             logger.warning("centroid recompute failed for %s: %s", oid, exc)
         summary["processed"] = idx
@@ -1262,13 +1279,12 @@ def seed_papers_for_author(
     except Exception as exc:  # noqa: BLE001 — a vector miss must not lose the papers
         logger.warning("seed: vector fetch failed for %s: %s", oid_norm, exc)
 
-    with write_section(conn, label="seed author centroid"):
-        try:
-            summary["centroid_updated"] = refresh_author_centroid(
-                conn, oid_norm, model=semantic_scholar.S2_SPECTER2_MODEL
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("seed: centroid refresh failed for %s: %s", oid_norm, exc)
+    try:
+        summary["centroid_updated"] = refresh_author_centroid(
+            conn, oid_norm, model=semantic_scholar.S2_SPECTER2_MODEL
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("seed: centroid refresh failed for %s: %s", oid_norm, exc)
 
     return summary
 

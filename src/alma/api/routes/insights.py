@@ -638,7 +638,10 @@ def _build_authors_snapshot(
     try:
         from alma.application import authors as authors_app
 
-        raw_suggestions = authors_app.list_author_suggestions(db, limit=6)
+        from alma.core.derived_cache import DERIVED
+
+        with DERIVED.page_read():  # a page read: a taste change rebuilds in the background
+            raw_suggestions = authors_app.list_author_suggestions(db, limit=6)
         suggestions = [
             {
                 "key": item.get("key"),

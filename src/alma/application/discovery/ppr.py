@@ -106,18 +106,35 @@ def compute_ppr_variants(
 
     Cached per taste state and graph size: every lens refresh walked the whole
     reference graph again (0.4 s on a laptop, seconds on a Pi, per lens) for the
-    same answer (task 100). Callers get their own copy.
+    same answer (task 100). One cached walk of :data:`PPR_CACHED_TOP_K` serves
+    every ``top_k`` up to it (each caller takes its slice), so the warm job can
+    build the one value a lens refresh reads: a cold walk inside the graph lane
+    took 65 s on a Pi under load and the lane was dropped (117 Pi run 3).
+    Callers get their own copy.
     """
     from alma.core.sql_helpers import cached_taste_value
 
+    cached_k = max(int(top_k), PPR_CACHED_TOP_K)
     cached = cached_taste_value(
         db,
         "ppr_variants",
         lambda conn, scopes, walk_alpha, k: _compute_ppr_variants(conn, seed_scopes=scopes, alpha=walk_alpha, top_k=k),
-        key=(tuple(seed_scopes), float(alpha), int(top_k)),
+        key=(tuple(sorted(seed_scopes)), float(alpha), cached_k),
         inputs_stamp=_ppr_inputs_stamp,
     )
-    return {scope: dict(scores) for scope, scores in cached.items()}
+    out: dict[str, dict[str, float]] = {}
+    for scope in seed_scopes:
+        scores = cached.get(scope) or {}
+        if len(scores) > top_k:
+            top = sorted(scores.items(), key=lambda item: (-item[1], item[0]))[: int(top_k)]
+            out[scope] = dict(top)
+        else:
+            out[scope] = dict(scores)
+    return out
+
+
+#: The size of the one cached walk (the module's largest ``top_k`` default).
+PPR_CACHED_TOP_K = 2000
 
 
 def _compute_ppr_variants(

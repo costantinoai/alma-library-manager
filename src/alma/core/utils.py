@@ -398,14 +398,10 @@ def resolve_existing_paper_ids(
     wanted_keys = sorted({probes[i][2] for i in unmatched})
     wanted_years = sorted({probes[i][3] for i in unmatched})
     by_title: dict[tuple, list[tuple]] = {}
-    for chunk in _chunks(wanted_keys):
-        rows = conn.execute(
-            f"SELECT rowid, id, title_key, doi, openalex_id, year FROM papers WHERE title_key IN "
-            f"({','.join('?' * len(chunk))}){filter_sql}",
-            (*chunk, *filter_params),
-        ).fetchall()
-        for row in rows:
-            by_title.setdefault((row[5], row[2]), []).append(tuple(row))
+    # Unkeyed rows first: the drain refill only moves a row from NULL to keyed,
+    # so a row keyed between the two reads is seen by the second, never by
+    # neither (release audit 2026-11-28). A row seen twice counts once.
+    seen: set[int] = set()
     for chunk in _chunks(wanted_years):
         rows = conn.execute(
             f"SELECT rowid, id, title, doi, openalex_id, year FROM papers "
@@ -414,8 +410,19 @@ def resolve_existing_paper_ids(
         ).fetchall()
         for row in rows:
             row_key = normalize_title_key(str(row[2] or ""))
-            if row_key:
+            if row_key and row[0] not in seen:
+                seen.add(row[0])
                 by_title.setdefault((row[5], row_key), []).append(tuple(row))
+    for chunk in _chunks(wanted_keys):
+        rows = conn.execute(
+            f"SELECT rowid, id, title_key, doi, openalex_id, year FROM papers WHERE title_key IN "
+            f"({','.join('?' * len(chunk))}){filter_sql}",
+            (*chunk, *filter_params),
+        ).fetchall()
+        for row in rows:
+            if row[0] not in seen:
+                seen.add(row[0])
+                by_title.setdefault((row[5], row[2]), []).append(tuple(row))
     for candidates in by_title.values():
         candidates.sort(key=lambda candidate: candidate[0])
     for index in unmatched:

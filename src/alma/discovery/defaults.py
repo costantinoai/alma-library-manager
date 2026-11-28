@@ -69,7 +69,7 @@ DISCOVERY_SETTINGS_DEFAULTS: dict[str, str] = {
     # silently lost a whole retrieval family (measured 2026-07-27). The profile
     # is now a prerequisite completed before lane clocks begin. 60 s leaves
     # cold-start headroom while remaining a finite pathological-work backstop.
-    "limits.lane_deadline_seconds": "60",
+    "limits.lane_deadline_seconds": "180",
     "branches.temperature": "0.28",
     "branches.max_clusters": "6",
     "branches.max_active_for_retrieval": "4",
