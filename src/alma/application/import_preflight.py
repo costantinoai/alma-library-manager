@@ -13,6 +13,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
+from alma.application import library as library_app
 from alma.core.network_policy import ExternalAccessError
 from alma.library import importer
 from alma.services.eta import detect_auth, estimate_eta
@@ -135,7 +136,7 @@ def summarize_records(
         if doi and abstract and authors and year:
             rich_metadata += 1
 
-        existing = importer.find_existing_paper(conn, doi, "", title, year)
+        existing = library_app.find_existing_paper_root(conn, doi=doi, title=title, year=year)
         if existing:
             existing_matches += 1
             # An existing row is only truly *skipped* if it is already a saved

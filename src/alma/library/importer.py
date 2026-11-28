@@ -16,7 +16,7 @@ from difflib import SequenceMatcher
 from typing import Any
 
 from alma.core.components import resolve_component
-from alma.core.db_write import commit_unless_gated, run_write_unit, write_section
+from alma.core.db_write import run_write_unit, write_section
 from alma.core.network_policy import ExternalAccessError, require_network_access
 from alma.core.paper_groups import settle_new_paper_group
 from alma.core.resolution import arxiv_doi
@@ -26,8 +26,6 @@ from alma.core.utils import (
     clean_display_text,
     generate_paper_id,
     normalize_text,
-    resolve_existing_paper_id,
-    strong_identifiers_conflict,
 )
 from alma.core.utils import (
     normalize_doi as _normalize_doi_core,
@@ -1404,58 +1402,6 @@ def _find_or_create_collection(
     )
 
 
-def find_existing_paper(
-    conn: sqlite3.Connection,
-    doi: str,
-    openalex_id: str,
-    title: str,
-    year: int | None = None,
-) -> str | None:
-    """Find an existing paper row for import dedup.
-
-    Delegates to ``resolve_existing_paper_id`` for the canonical triple
-    (openalex_id → doi → year+normalized_title). When year is missing,
-    falls back to a case-insensitive exact-title match so imports that
-    only carry a title still dedupe.
-    """
-    hit = resolve_existing_paper_id(
-        conn,
-        openalex_id=openalex_id,
-        doi=doi,
-        title=title,
-        year=year,
-    )
-    if hit:
-        return hit
-
-    if year is None and title:
-        # Year-less exact-title fallback. It must obey the SAME conflicting-
-        # strong-identifier guard as resolve_existing_paper_id's title/year
-        # branch (40.3): an import with DOI X must never merge into a same-title
-        # row carrying a different DOI Y. Subordinate (dedup-twin) rows are
-        # excluded from matching but followed up to their canonical paper.
-        rows = conn.execute(
-            """
-            SELECT id, doi, openalex_id, COALESCE(canonical_paper_id, '') AS canonical_paper_id
-            FROM papers
-            WHERE LOWER(title) = LOWER(?)
-            """,
-            (title,),
-        ).fetchall()
-        for row in rows:
-            if strong_identifiers_conflict(
-                incoming_doi=doi,
-                incoming_openalex_id=openalex_id,
-                candidate_doi=row["doi"],
-                candidate_openalex_id=row["openalex_id"],
-            ):
-                continue
-            canonical = str(row["canonical_paper_id"] or "").strip()
-            return canonical or (row["id"] if isinstance(row, sqlite3.Row) else row[0])
-
-    return None
-
-
 @dataclass
 class _FuzzyTitleMatch:
     """Closest existing standalone paper to a title-only import candidate."""
@@ -1601,36 +1547,25 @@ def _create_staged_import_paper(
             f"no_doi_no_openalex_title_confidence_{title_confidence:.2f}_below_"
             f"{LOW_CONFIDENCE_IMPORT_TITLE_THRESHOLD:.2f}"
         )
-    # 44.7: route through the canonical dynamic-kwargs helper instead of a
-    # hand-rolled ~19-column INSERT. `added_at` stays unset (a staged import is
-    # NOT yet saved to Library) — create_paper doesn't default it, so it's NULL.
-    from alma.application import library as library_app
-
-    library_app.create_paper(
+    # THE paper writer. `added_at` stays unset (a staged import is NOT yet
+    # saved to Library) and no upkeep runs until the user confirms it.
+    return _store_import(
         conn,
-        id=paper_id,
-        author_id="import",
-        title=title,
-        year=year,
-        abstract=abstract,
-        url=url,
-        doi=doi,
-        cited_by_count=0,
-        journal=journal,
-        authors=authors,
-        fetched_at=now,
-        status="tracked",
-        notes=notes,
-        rating=0,
-        added_from="import",
-        openalex_resolution_status="unresolved",
-        openalex_resolution_reason=reason,
-        openalex_resolution_updated_at=now,
-    )
-    # create_paper deliberately doesn't own the commit — keep this site's wrapper
-    # (no-ops inside the import loop's write_section; commits when standalone).
-    commit_unless_gated(conn, label="_create_staged_import_paper")
-    return paper_id
+        _import_payload(title=title, authors=authors, doi=doi, year=year, journal=journal,
+                        abstract=abstract, url=url),
+        membership="tracked",
+        upkeep=False,
+        new_row={
+            "id": paper_id,
+            "author_id": "import",
+            "fetched_at": now,
+            "notes": notes,
+            "rating": 0,
+            "openalex_resolution_status": "unresolved",
+            "openalex_resolution_reason": reason,
+            "openalex_resolution_updated_at": now,
+        },
+    ).paper_id
 
 
 def _existing_import_row(conn: sqlite3.Connection, paper_id: str) -> sqlite3.Row | None:
@@ -1692,10 +1627,9 @@ def _is_unconfirmed_staged_import(row: sqlite3.Row) -> bool:
     )
 
 
-def _merge_missing_import_metadata(
-    conn: sqlite3.Connection,
-    paper_id: str,
+def _import_payload(
     *,
+    title: str,
     authors: str,
     doi: str = "",
     year: int | None = None,
@@ -1703,43 +1637,46 @@ def _merge_missing_import_metadata(
     abstract: str | None = None,
     url: str | None = None,
     openalex_id: str = "",
-) -> None:
-    """Fill blank metadata on an existing non-Library import target."""
-    row = _existing_import_row(conn, paper_id)
-    if not row:
-        return
+    work_type: str | None = None,
+) -> dict:
+    """An imported entry in THE paper writer's vocabulary (`application.ingest`)."""
+    return {
+        "title": title,
+        "authors": authors,
+        "doi": _normalize_doi_value(doi),
+        "year": year,
+        "journal": journal,
+        "abstract": abstract,
+        "url": url,
+        "openalex_id": openalex_id,
+        "work_type": work_type,
+    }
 
-    updates: list[str] = []
-    params: list[Any] = []
 
-    def _fill(column: str, value: Any) -> None:
-        if value is None:
-            return
-        if isinstance(value, str):
-            value = value.strip()
-            if not value:
-                return
-        current = row[column]
-        if current is None or (isinstance(current, str) and not current.strip()):
-            updates.append(f"{column} = ?")
-            params.append(value)
+def _store_import(
+    conn: sqlite3.Connection,
+    payload: dict,
+    *,
+    membership: str = "tracked",
+    upkeep: bool = True,
+    new_row: dict | None = None,
+):
+    """One imported entry through THE paper writer (`ingest.persist`): dedup,
+    insert or fill-only merge, group settle, hydration enqueue. Returns its result."""
+    from alma.application.ingest import IngestItem, persist
 
-    _fill("authors", authors)
-    _fill("doi", _normalize_doi_value(doi))
-    _fill("openalex_id", openalex_id)
-    _fill("year", year)
-    _fill("journal", journal)
-    _fill("abstract", abstract)
-    _fill("url", url)
-
-    if not updates:
-        return
-    updates.append("updated_at = ?")
-    params.append(utcnow().isoformat())
-    conn.execute(
-        f"UPDATE papers SET {', '.join(updates)} WHERE id = ?",
-        (*params, paper_id),
-    )
+    [result] = persist(
+        conn,
+        [IngestItem(work=payload, source="import", new_row=new_row or {})],
+        tier="full",
+        origin="import",
+        path="import",
+        membership=membership,
+        upkeep=upkeep,
+    ).results
+    if result.paper_id is None:
+        raise ValueError(f"import entry not stored: {result.reason}")
+    return result
 
 
 def _import_or_stage_paper(
@@ -1764,77 +1701,34 @@ def _import_or_stage_paper(
     ``staged`` (low-confidence title-only row held for confirmation), and
     ``skipped`` (already saved Library row).
     """
-    component_type, parent_paper_id = resolve_component(
-        conn, doi=doi, work_type=work_type, title=title
-    )
-    existing_id = find_existing_paper(conn, doi, openalex_id, title, year)
-    if component_type:
-        from alma.application import library as library_app
+    from alma.application import library as library_app
 
-        component_id = existing_id or library_app.create_paper(
-            conn,
-            title=title,
-            authors=authors,
-            doi=doi,
-            year=year,
-            journal=journal,
-            abstract=abstract,
-            url=url,
-            notes=notes,
-            status="tracked",
-            rating=0,
-            added_from="import",
-            work_type=work_type,
-            component_type=component_type,
-            parent_paper_id=parent_paper_id,
-        )
-        if existing_id:
-            conn.execute(
-                "UPDATE papers SET work_type = COALESCE(?, work_type), "
-                "component_type = ?, parent_paper_id = COALESCE(?, parent_paper_id) "
-                "WHERE id = ?",
-                (work_type, component_type, parent_paper_id, component_id),
-            )
-        component_id = settle_new_paper_group(
-            conn,
-            component_id,
-            component_type=component_type,
-            parent_paper_id=parent_paper_id,
-            doi=doi,
-            reason="import_component",
-        )
-        return component_id, "component"
+    payload = _import_payload(
+        title=title, authors=authors, doi=doi, year=year, journal=journal,
+        abstract=abstract, url=url, openalex_id=openalex_id, work_type=work_type,
+    )
+    component_type, _parent = resolve_component(conn, doi=doi, work_type=work_type, title=title)
+    [existing_id] = library_app.find_existing_paper_ids(
+        conn, [{"doi": doi, "openalex_id": openalex_id, "title": title, "year": year}]
+    )
+    if component_type:
+        # A figure / SI / dataset: THE writer stores (or fills) it and settles
+        # it under its parent; it never enters the Library.
+        stored = _store_import(conn, payload, new_row={"notes": notes, "rating": 0})
+        return str(stored.root_id or stored.paper_id), "component"
     if existing_id:
-        if work_type:
-            conn.execute(
-                "UPDATE papers SET work_type = COALESCE(NULLIF(TRIM(work_type), ''), ?) "
-                "WHERE id = ?",
-                (work_type, existing_id),
-            )
         existing_row = _existing_import_row(conn, existing_id)
         incoming_identified = bool(_normalize_doi_value(doi) or (openalex_id or "").strip())
         if existing_row and _is_unconfirmed_staged_import(existing_row) and not incoming_identified:
             return existing_id, "skipped"
-        if existing_row and str(existing_row["status"] or "").strip().lower() != "library":
-            _merge_missing_import_metadata(
-                conn,
-                existing_id,
-                authors=authors,
-                doi=doi,
-                year=year,
-                journal=journal,
-                abstract=abstract,
-                url=url,
-                openalex_id=openalex_id,
-            )
+        # Fill-only merge of what the entry knows (never overwrites a value).
+        stored = _store_import(conn, payload)
         paper_id, promoted = promote_existing_import_target(
             conn,
-            existing_id,
+            str(stored.root_id or existing_id),
             added_from="import",
         )
         return paper_id, "imported" if promoted else "skipped"
-
-    from alma.application import library as library_app
 
     duplicate_id = library_app.find_library_duplicate_for_metadata(
         conn,
@@ -2023,58 +1917,25 @@ def _create_library_paper(
     Returns:
         paper_id (UUID string).
     """
-    paper_id = generate_paper_id()
     now = utcnow().isoformat()
-
-    # 44.7: route through the canonical dynamic-kwargs helper instead of a
-    # hand-rolled ~19-column INSERT. This site sets added_at=now (it IS a saved
-    # Library row) and status='library'.
-    from alma.application import library as library_app
-
-    library_app.create_paper(
+    # THE paper writer: a saved Library row (status 'library', added_at now),
+    # entered in the hydration ledger like every other insert.
+    return _store_import(
         conn,
-        id=paper_id,
-        author_id=author_id,
-        title=title,
-        year=year,
-        abstract=abstract,
-        url=url,
-        doi=doi,
-        cited_by_count=0,
-        journal=journal,
-        authors=authors,
-        fetched_at=now,
-        status="library",
-        notes=notes,
-        rating=rating,
-        added_at=now,
-        added_from="import",
-        openalex_resolution_status="pending_enrichment",
-        openalex_resolution_reason="imported_metadata_only",
-        openalex_resolution_updated_at=now,
-        work_type=work_type,
-    )
-    # Caller-owns-transaction: inside the import loops' write_section this
-    # no-ops (the loop owns the commit); standalone callers commit with retry.
-    # create_paper deliberately doesn't own the commit, so this wrapper stays.
-    commit_unless_gated(conn, label="_create_library_paper")
-
-    # Same chain hook the Library / Feed / Discovery insert sites use:
-    # write a pending `paper_enrichment_status` row and auto-schedule
-    # the rehydration sweep. Without this, BibTeX-imported papers
-    # would never enter the chain and stay vector-less even when their
-    # DOI is fully indexable. Phase 5 / 8c of
-    # `tasks/13_END_TO_END_HYDRATION_VECTOR_CHAIN.md`.
-    try:
-        from alma.services.corpus_rehydrate import enqueue_pending_hydration
-
-        enqueue_pending_hydration(conn, paper_id)
-    except Exception as exc:
-        logger.debug(
-            "Importer enqueue_pending_hydration skipped for %s: %s", paper_id, exc
-        )
-
-    return paper_id
+        _import_payload(title=title, authors=authors, doi=doi, year=year, journal=journal,
+                        abstract=abstract, url=url, work_type=work_type),
+        membership="library",
+        new_row={
+            "author_id": author_id,
+            "fetched_at": now,
+            "notes": notes,
+            "rating": rating,
+            "added_at": now,
+            "openalex_resolution_status": "pending_enrichment",
+            "openalex_resolution_reason": "imported_metadata_only",
+            "openalex_resolution_updated_at": now,
+        },
+    ).paper_id
 
 
 def promote_existing_import_target(
@@ -2141,29 +2002,17 @@ def _find_or_create_tag_and_assign(
     paper_id: str,
     color: str = "#6B7280",
 ) -> None:
-    """Find or create a tag by name and assign it to a publication."""
-    row = conn.execute("SELECT id FROM tags WHERE name = ?", (tag_name,)).fetchone()
-    if row:
-        tid = row["id"] if isinstance(row, sqlite3.Row) else row[0]
-    else:
-        tid = uuid.uuid4().hex
-        try:
-            conn.execute(
-                "INSERT INTO tags (id, name, color) VALUES (?, ?, ?)",
-                (tid, tag_name, color),
-            )
-        except sqlite3.IntegrityError:
-            # Race condition or duplicate -- fetch again
-            row = conn.execute("SELECT id FROM tags WHERE name = ?", (tag_name,)).fetchone()
-            tid = row["id"] if isinstance(row, sqlite3.Row) else row[0]
+    """Tag an imported paper through the tag owner (`application.library`).
 
+    A paper already at the tag limit keeps its tags; the skipped tag is logged.
+    """
+    from alma.application import library as library_app
+
+    tag_id = library_app.find_or_create_tag(conn, tag_name, color)
     try:
-        conn.execute(
-            "INSERT OR IGNORE INTO publication_tags (paper_id, tag_id) VALUES (?, ?)",
-            (paper_id, tid),
-        )
-    except sqlite3.IntegrityError:
-        pass
+        library_app.assign_tag(conn, paper_id, tag_id)
+    except library_app.TagLimitError:
+        logger.warning("import: tag %r not added to paper %s (tag limit reached)", tag_name, paper_id)
 
 
 def _resolve_imported_authors_inline(conn: sqlite3.Connection) -> None:

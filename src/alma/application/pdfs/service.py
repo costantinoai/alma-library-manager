@@ -528,12 +528,12 @@ class ImportTrace:
 
 def _local_match(conn: sqlite3.Connection, hint: IdentityHint) -> str | None:
     """An existing paper for ``hint`` — the importer's own dedup (no network)."""
-    from alma.library.importer import find_existing_paper
+    from alma.application.library import find_existing_paper_root
 
     if hint.doi or hint.openalex_id:
-        return find_existing_paper(conn, hint.doi or "", hint.openalex_id or "", "", None)
+        return find_existing_paper_root(conn, doi=hint.doi, openalex_id=hint.openalex_id)
     if hint.title:
-        return find_existing_paper(conn, "", "", hint.title, None)
+        return find_existing_paper_root(conn, title=hint.title)
     return None
 
 
