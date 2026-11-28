@@ -56,6 +56,9 @@ T = TypeVar("T")
 
 #: True inside :meth:`DerivedCache.strict`: no value is served stale.
 _STRICT: contextvars.ContextVar[bool] = contextvars.ContextVar("derived_cache_strict", default=False)
+#: True inside :meth:`DerivedCache.page_read`: any value already built is served,
+#: whatever moved, and its rebuild goes to the background job.
+_PAGE_READ: contextvars.ContextVar[bool] = contextvars.ContextVar("derived_cache_page_read", default=False)
 
 
 @dataclass(frozen=True)
@@ -149,6 +152,16 @@ class DerivedCache:
         current = fingerprint()
         soft = soft_fingerprint() if soft_fingerprint is not None else None
         entry = self._fresh(key, current, ttl_s)
+        if entry is None and revalidate is not None and _PAGE_READ.get() and not _STRICT.get():
+            # A page read takes the value already built, even after a taste change or
+            # its TTL: rebuilding it here kept the Authors page 1-5 min on a Pi (117
+            # run 3). The background job rebuilds it; only a first build waits.
+            built = self._entries.get(key)
+            if built is not None:
+                with self._guard:
+                    self._pending[key] = revalidate
+                revalidate.request()
+                return built.value
         if entry is not None:
             if entry.soft == soft:
                 return entry.value
@@ -241,6 +254,22 @@ class DerivedCache:
             yield
         finally:
             _STRICT.reset(token)
+
+    @staticmethod
+    @contextlib.contextmanager
+    def page_read() -> Iterator[None]:
+        """Within this block a value already built is served whatever moved.
+
+        For page reads (the Authors page): a taste change or an expired TTL
+        asks the background job for the rebuild instead of building in the
+        request. Refreshes and scoring stay outside it, so your own action still
+        counts in the next refresh. Ignored inside :meth:`strict`.
+        """
+        token = _PAGE_READ.set(True)
+        try:
+            yield
+        finally:
+            _PAGE_READ.reset(token)
 
     def invalidate(self, key: Hashable) -> None:
         """Forget one value: the next ``get`` rebuilds it (an explicit recheck)."""

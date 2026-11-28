@@ -1330,6 +1330,7 @@ def list_followed_author_signals(
     db: sqlite3.Connection = Depends(get_db),
 ):
     from alma.application.author_signal import compute_author_signals
+    from alma.core.derived_cache import DERIVED
 
     # Pure read (43.1) — no contract canonicalization on the GET path.
     rows = db.execute(
@@ -1340,13 +1341,15 @@ def list_followed_author_signals(
         """
     ).fetchall()
     # One context build + one centroid query for the whole grid.
-    return compute_author_signals(
-        db,
-        [
-            {"id": r["author_id"], "openalex_id": r["openalex_id"], "name": r["name"]}
-            for r in rows
-        ],
-    )
+    # A page read: serve the context already built; a taste change rebuilds in the background.
+    with DERIVED.page_read():
+        return compute_author_signals(
+            db,
+            [
+                {"id": r["author_id"], "openalex_id": r["openalex_id"], "name": r["name"]}
+                for r in rows
+            ],
+        )
 
 
 @router.post(
