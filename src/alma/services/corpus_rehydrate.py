@@ -284,6 +284,38 @@ def s2_retry_clock_sql(alias: str = "p") -> str:
     )"""
 
 
+def retry_clock_running_sql(alias: str = "p") -> str:
+    """EXISTS predicate: a metadata source (OpenAlex or Semantic Scholar) did not
+    answer for this paper and its retry clock is still running.
+
+    THE "waiting to retry" set: Health's ``ledger.retry_waiting`` count and its
+    drilldown both read it, so a deferred S2 metadata fetch (a 429 on
+    ``/paper/batch``) is a visible, queued state with a time, not invisible
+    (118 row 18).
+    """
+    return f"""EXISTS (
+        SELECT 1 FROM paper_enrichment_status rwes
+        WHERE rwes.paper_id = {alias}.id
+          AND rwes.source IN ('{OPENALEX_SOURCE}', '{S2_SOURCE}')
+          AND rwes.purpose = '{METADATA_PURPOSE}'
+          AND rwes.status = '{RETRYABLE_STATUS}'
+          AND rwes.next_retry_at > strftime('%Y-%m-%dT%H:%M:%f', 'now')
+    )"""
+
+
+def retry_clock_next_sql(alias: str = "p") -> str:
+    """Scalar subquery: the earliest running retry clock of this paper (the
+    rows :func:`retry_clock_running_sql` matches)."""
+    return f"""(
+        SELECT MIN(rwes.next_retry_at) FROM paper_enrichment_status rwes
+        WHERE rwes.paper_id = {alias}.id
+          AND rwes.source IN ('{OPENALEX_SOURCE}', '{S2_SOURCE}')
+          AND rwes.purpose = '{METADATA_PURPOSE}'
+          AND rwes.status = '{RETRYABLE_STATUS}'
+          AND rwes.next_retry_at > strftime('%Y-%m-%dT%H:%M:%f', 'now')
+    )"""
+
+
 def _eligible_status_clause(force: bool) -> str:
     if force:
         return "1 = 1"
@@ -637,6 +669,7 @@ def _run_s2_batched_phase(
     is_cancellation_requested: Callable[[str], bool],
     base_processed: int,
     base_total: int,
+    deferred: dict[str, timedelta] | None = None,
 ) -> Counter[str]:
     """Phase 1.5 — batched Semantic Scholar pass.
 
@@ -646,12 +679,20 @@ def _run_s2_batched_phase(
     chunks of 100 and applies fill-only metadata via `_apply_s2_paper`
     (which also persists `tldr` + `influential_citation_count`).
     Writes an S2 ledger row per paper so reruns skip covered work.
+
+    A paper S2 did not answer for (a 429, a 5xx, a transport error) is deferred
+    through the vector owner (`s2_vectors.defer_s2_vector`): the same call
+    carries its metadata and its vector, so it gets the same clock (10 minutes
+    after a rate limit, `retry_policy.source_error_retry`). Its id and clock go
+    into ``deferred`` (first deferrals only) so the run can book the retry
+    (`s2_vectors.schedule_vector_retry`) once it has finished (118 row 18).
     """
     from alma.discovery import semantic_scholar
     from alma.services.s2_vectors import (
         _fetch_lookup_ids_resilient,
         _lookup_ids_for_row,
         _lookup_key_for_row,
+        defer_s2_vector,
         max_vector_chunk_papers,
         store_s2_no_match,
     )
@@ -730,27 +771,31 @@ def _run_s2_batched_phase(
                 lookup_key = _lookup_key_for_row(row)
                 if paper is None:
                     row_lookup_ids = paper_lookup_ids.get(paper_id, [])
-                    retry_reason = next(
-                        (
-                            retryable_lookup_errors.get(item)
-                            for item in row_lookup_ids
-                            if retryable_lookup_errors.get(item)
-                        ),
-                        "",
-                    )
-                    if retry_reason:
-                        write_ledger(
-                            conn,
-                            paper_id=paper_id,
-                            source=S2_SOURCE,
-                            lookup_key=lookup_key,
-                            status=RETRYABLE_STATUS,
-                            reason=retry_reason,
-                            fields_filled=[],
-                            fields_key="s2_paper_v1",
-                            retry_after=TRANSIENT_RETRY_AFTER,
+                    retry_errors = [
+                        retryable_lookup_errors[item]
+                        for item in row_lookup_ids
+                        if item in retryable_lookup_errors
+                    ]
+                    if retry_errors:
+                        # A rate limit on any of the paper's lookup ids gives the
+                        # short clock: S2 said "slow down", not "broken".
+                        retry_error = next(
+                            (err for err in retry_errors if err.rate_limited), retry_errors[0]
                         )
+                        clock = defer_s2_vector(
+                            conn, row=row, lookup_ids=row_lookup_ids, exc=retry_error
+                        )
+                        # Only a FIRST deferral books a retry: a paper that was
+                        # already waiting on a clock keeps its new clock for the
+                        # background drain, so a sustained rate limit cannot
+                        # turn into a booked retry every ten minutes.
+                        if str(row["s2_status"] or "") == RETRYABLE_STATUS:
+                            summary["deferred_again"] += 1
+                        elif deferred is not None:
+                            deferred[paper_id] = clock
                         summary["retryable_error"] += 1
+                        if retry_error.rate_limited:
+                            summary["rate_limited"] += 1
                         processed += 1
                         continue
                     terminal_reason = next(
@@ -870,6 +915,49 @@ def _run_s2_batched_phase(
         data=dict(summary),
     )
     return summary
+
+
+def _book_s2_deferral_retry(
+    job_id: str,
+    deferred: dict[str, timedelta],
+    *,
+    add_job_log: Callable[..., None],
+) -> str | None:
+    """Book the retry of the papers this run's S2 phase deferred (118 row 18).
+
+    Their ledger rows carry the clock (`s2_vectors.defer_s2_vector`); without a
+    booked run only the unattended drain would ever look at them again. One
+    targeted sweep under this job (`s2_vectors.schedule_vector_retry`, the route
+    the vector deferral uses), when the longest clock is due. ``deferred`` holds
+    first deferrals only (`_run_s2_batched_phase`). Call it after the job's own
+    status is final, so the retry is not coalesced into this still-active job.
+    """
+    from alma.services.s2_vectors import schedule_vector_retry
+
+    paper_ids = sorted(deferred)
+    clock = max(deferred.values())
+    try:
+        retry_job = schedule_vector_retry(paper_ids, retry_after=clock, parent_job_id=job_id)
+    except Exception as exc:  # the deferrals are durable; the drain still finds them
+        logger.warning("S2 deferral retry not booked for %s: %s", job_id, exc)
+        retry_job = None
+    add_job_log(
+        job_id,
+        f"Semantic Scholar deferred {len(paper_ids)} paper(s); retry "
+        + (
+            f"{retry_job} booked in {int(clock.total_seconds() // 60)} min"
+            if retry_job
+            else "not booked (the hydration drain retries them)"
+        ),
+        level="WARNING" if not retry_job else "INFO",
+        step="s2_deferred",
+        data={
+            "paper_ids": paper_ids,
+            "retry_after_seconds": int(clock.total_seconds()),
+            "retry_job_id": retry_job,
+        },
+    )
+    return retry_job
 
 
 def _select_crossref_abstract_candidates(
@@ -1511,16 +1599,12 @@ def build_enrichment_status(conn: sqlite3.Connection) -> dict[str, Any]:
         """
     ).fetchone()
     retry_waiting = conn.execute(
-        """
+        f"""
         SELECT COUNT(*) AS c
-        FROM paper_enrichment_status
-        WHERE source = ?
-          AND purpose = ?
-          AND status = ?
-          AND next_retry_at IS NOT NULL
-          AND next_retry_at > ?
-        """,
-        (OPENALEX_SOURCE, METADATA_PURPOSE, RETRYABLE_STATUS, _utcnow_iso()),
+        FROM papers p
+        WHERE {maintained_paper_sql("p")}
+          AND {retry_clock_running_sql("p")}
+        """
     ).fetchone()
     # Per-field EXHAUSTED counts: papers still missing a field whose OpenAlex
     # metadata fetch already COMPLETED (`status='enriched'`) — i.e. the source has
@@ -2156,6 +2240,7 @@ def run_corpus_metadata_rehydration(
         claimed_units += processed
 
         s2_summary: Counter[str] = Counter()
+        s2_deferred: dict[str, timedelta] = {}
         if not is_cancellation_requested(job_id) and not _budget_exhausted():
             try:
                 s2_summary = _run_s2_batched_phase(
@@ -2168,6 +2253,7 @@ def run_corpus_metadata_rehydration(
                     is_cancellation_requested=is_cancellation_requested,
                     base_processed=processed,
                     base_total=total,
+                    deferred=s2_deferred,
                 )
             except Exception as exc:
                 logger.warning("Phase 1.5 batched S2 failed: %s", exc)
@@ -2265,7 +2351,8 @@ def run_corpus_metadata_rehydration(
                 f"retry={int(summary['retryable_error'])}; "
                 f"S2 enriched={int(s2_summary.get('enriched', 0))} "
                 f"unchanged={int(s2_summary.get('unchanged', 0))} "
-                f"no_match={int(s2_summary.get('terminal_no_match', 0))}; "
+                f"no_match={int(s2_summary.get('terminal_no_match', 0))} "
+                f"deferred={int(s2_summary.get('retryable_error', 0))}; "
                 f"Crossref abstracts_filled={int(fallback_summary.get('abstract_filled', 0))}; "
                 f"OA/landing abstracts_filled={int(abstract_recovery_summary.get('abstract_filled', 0))}"
             ),
@@ -2316,6 +2403,9 @@ def run_corpus_metadata_rehydration(
                 finished_at=_utcnow_iso(),
             )
             add_job_log(job_id, "OpenAlex metadata rehydration complete", step="done", data=result)
+
+        if s2_deferred:
+            _book_s2_deferral_retry(job_id, s2_deferred, add_job_log=add_job_log)
 
         # Auto-chain to the S2 vector backfill only when this run was
         # *not* started by a manual Settings click. The per-button

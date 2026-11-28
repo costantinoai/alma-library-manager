@@ -1339,10 +1339,16 @@ def assess_corpus(conn: sqlite3.Connection) -> dict[str, Any]:
                 label="Waiting to retry",
                 count=retryable_waiting,
                 total=papers_total,
-                severity="info",
+                queued=retryable_waiting,
+                state=DIM_QUEUED,
+                severity="ok",
+                severity_reason=(
+                    f"{retryable_waiting} queued with a retry time — they run when the clock is due."
+                ),
                 explanation=(
-                    f"{retryable_waiting} papers hit a transient error and are cooling "
-                    "down before an automatic retry — no action needed."
+                    f"{retryable_waiting} papers got no answer from OpenAlex or Semantic "
+                    "Scholar (a rate limit or a transient error) and are cooling down "
+                    "before an automatic retry — no action needed."
                 ),
                 impact="These resolve themselves once their retry clock elapses.",
                 repair_task=None,
@@ -2185,15 +2191,14 @@ def dimension_items(
         """
         params = (model, limit, offset)
     elif key == "ledger.retry_waiting":
+        from alma.services.corpus_rehydrate import retry_clock_next_sql, retry_clock_running_sql
+
         sql = f"""
-            SELECT {_ITEM_COLUMNS}, COALESCE(es.next_retry_at, '') AS extra
+            SELECT {_ITEM_COLUMNS}, COALESCE({retry_clock_next_sql('p')}, '') AS extra
             FROM papers p
-            JOIN paper_enrichment_status es ON es.paper_id = p.id
-            WHERE es.source = 'openalex' AND es.purpose = 'metadata'
-              AND es.status = 'retryable_error'
-              AND es.next_retry_at IS NOT NULL
-              AND es.next_retry_at > strftime('%Y-%m-%dT%H:%M:%f000+00:00', 'now')
-            ORDER BY es.next_retry_at ASC LIMIT ? OFFSET ?
+            WHERE {maintained_paper_sql('p')}
+              AND {retry_clock_running_sql('p')}
+            ORDER BY extra ASC LIMIT ? OFFSET ?
         """
         params = (limit, offset)
     else:

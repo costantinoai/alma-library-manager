@@ -490,11 +490,13 @@ def _fetch_lookup_ids_resilient(
     job_id: str,
     add_job_log: Callable[..., None],
     batch_label: str,
-) -> tuple[dict[str, dict], dict[str, str], dict[str, str]]:
+) -> tuple[dict[str, dict], dict[str, str], dict[str, semantic_scholar.SemanticScholarBatchError]]:
     """Fetch lookup ids and isolate per-id failures.
 
     Returns fetched papers, terminal lookup errors, and retryable lookup errors.
-    Retryable errors must not be recorded as no-match terminal misses.
+    Retryable errors must not be recorded as no-match terminal misses. Each
+    retryable id maps to the request error it hit (``status_code`` 429 when S2
+    rate-limited it), which :func:`defer_s2_vector` turns into the retry clock.
 
     The batching, the 10 MB split and the terminal/retryable classification all
     live in `semantic_scholar.fetch_vectors_for_identifiers` — this used to
@@ -547,7 +549,15 @@ def _fetch_lookup_ids_resilient(
         dict(outcome.rows_by_requested_id),
         {lookup_id: ("not found in Semantic Scholar" if lookup_id in outcome.not_found_ids
                      else "rejected by Semantic Scholar") for lookup_id in outcome.terminal_ids},
-        {lookup_id: "deferred by Semantic Scholar" for lookup_id in outcome.retryable_ids},
+        {
+            lookup_id: semantic_scholar.SemanticScholarBatchError(
+                "rate limited by Semantic Scholar"
+                if lookup_id in outcome.rate_limited_ids
+                else "deferred by Semantic Scholar",
+                status_code=429 if lookup_id in outcome.rate_limited_ids else None,
+            )
+            for lookup_id in outcome.retryable_ids
+        },
     )
 
 

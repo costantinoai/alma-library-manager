@@ -40,7 +40,9 @@ class IdentifierFetchOutcome(Generic[R]):
     coverage gaps as transport failures. `retryable_ids` hit provider/authentication
     failures or congestion and MUST stay
     eligible; collapsing the two is what turned transient rate limits into
-    permanent `terminal_no_match` stamps.
+    permanent `terminal_no_match` stamps. `rate_limited_ids` is the slice of
+    `retryable_ids` the provider answered with HTTP 429, so a caller can give it
+    the short rate-limit clock (`retry_policy.source_error_retry`).
     """
 
     rows_by_requested_id: dict[str, R]
@@ -48,6 +50,7 @@ class IdentifierFetchOutcome(Generic[R]):
     retryable_ids: frozenset[str]
     request_count: int
     not_found_ids: frozenset[str] = frozenset()
+    rate_limited_ids: frozenset[str] = frozenset()
 
 
 class SourceRequestError(RuntimeError):
