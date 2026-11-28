@@ -18,6 +18,7 @@ from alma.core.concurrency import bounded_thread_pool
 from alma.core.db_retry import commit_with_retry
 from alma.core.db_write import write_section
 from alma.core.paper_groups import is_component_row, resolve_paper_root_id
+from alma.core.paper_tiers import promote_to_full
 from alma.core.settings_helpers import setting_float
 from alma.core.sql_helpers import POSITIVE_RATING, standalone_paper_sql
 from alma.core.time import utcnow
@@ -1841,6 +1842,9 @@ def _materialize_slate(
         upsert_specter2_embedding(db, paper_id, candidate)
         staged_paper_ids.append(paper_id)
         materialized_slate.append(candidate)
+    # A slate is shown: its LIGHT papers turn FULL (ledger 106 step 1b). The
+    # caller's ONE target-scoped sweep over `staged_paper_ids` hydrates them.
+    promote_to_full(db, staged_paper_ids, reason="discovery", auto_schedule=False)
     return materialized_slate, staged_paper_ids, skipped_at_save
 
 

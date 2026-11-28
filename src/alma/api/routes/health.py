@@ -317,6 +317,54 @@ def set_operation_config(
     return maintenance.describe_task(db, task, _health_payload(db))
 
 
+@router.get(
+    "/one-time/mark-background-light",
+    summary="Preview the one-time LIGHT marking of background-only works",
+    description=(
+        "Pure read: papers per ingest tier and how many background-only works "
+        "(in the corpus only through a non-followed co-author, never shown, "
+        "saved or rated) the one-time operation would mark LIGHT."
+    ),
+)
+def preview_mark_background_light(
+    db: sqlite3.Connection = Depends(get_db),
+    _user: dict = Depends(get_current_user),
+):
+    from alma.core.paper_tiers import tier_counts
+
+    return tier_counts(db)
+
+
+@router.post(
+    "/one-time/mark-background-light",
+    summary="Mark background-only works LIGHT (declared one-time operation)",
+    description=(
+        "Queues one Activity job that marks the background-only works LIGHT "
+        "(no upkeep, not counted by Health) with tier counts before and after. "
+        "Idempotent: a second run marks nothing. Reversible: a LIGHT paper "
+        "returns to FULL when it is followed, saved or shown."
+    ),
+)
+def run_mark_background_light(
+    _user: dict = Depends(get_current_user),
+):
+    from alma.api.scheduler import activity_envelope
+    from alma.core.paper_tiers import (
+        MARK_BACKGROUND_LIGHT_OPERATION_KEY,
+        schedule_mark_background_works_light,
+    )
+
+    job_id = schedule_mark_background_works_light(trigger_source="user")
+    if not job_id:
+        raise HTTPException(status_code=503, detail="Scheduler unavailable; nothing was queued.")
+    return activity_envelope(
+        job_id,
+        status="queued",
+        operation_key=MARK_BACKGROUND_LIGHT_OPERATION_KEY,
+        message="Mark background-only works LIGHT (one-time)",
+    )
+
+
 def _health_payload(db: sqlite3.Connection) -> dict:
     from alma.services.health_snapshots import stored_planning_payload
 

@@ -46,6 +46,7 @@ from typing import Any
 
 from alma.core.author_names import same_person_name
 from alma.core.db_write import write_section
+from alma.core.paper_tiers import full_tier_sql
 from alma.openalex.client import normalize_openalex_work_id
 from alma.openalex.http import get_client
 from alma.services.corpus_rehydrate import METADATA_PURPOSE, write_ledger
@@ -109,7 +110,8 @@ def _rows_key(
 # One pass over publication_authors: the invariant, the rows' shape and ids,
 # and the paper's stored verdict. Whether that verdict still applies (its
 # lookup_key equals the current :func:`_rows_key`) is decided in Python, so
-# the key has one owner.
+# the key has one owner. LIGHT papers are not Health's (ledger 106 step 1b):
+# only FULL rows are flagged or verified.
 _STACKED_SQL = f"""
     WITH stacked AS (
         SELECT paper_id,
@@ -132,6 +134,7 @@ _STACKED_SQL = f"""
       ON es.paper_id = s.paper_id
      AND es.source = '{SOURCE}'
      AND es.purpose = '{METADATA_PURPOSE}'
+    WHERE {full_tier_sql('p')}
 """
 
 

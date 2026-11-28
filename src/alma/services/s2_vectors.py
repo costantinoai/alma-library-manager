@@ -28,8 +28,8 @@ from collections.abc import Callable
 
 from alma.ai.embedding_sources import EMBEDDING_SOURCE_SEMANTIC_SCHOLAR
 from alma.core.db_write import write_section
+from alma.core.paper_tiers import maintained_paper_sql
 from alma.core.paper_updates import fill_only_update_paper
-from alma.core.sql_helpers import standalone_paper_sql
 from alma.core.time import utcnow
 from alma.core.utils import (
     canonical_lookup_doi,
@@ -410,7 +410,7 @@ def run_s2_vector_backfill(
                 COALESCE(NULLIF(TRIM(p.semantic_scholar_id), ''), '') != ''
                 OR COALESCE(NULLIF(TRIM(p.doi), ''), '') != ''
             )
-            AND {standalone_paper_sql("p")}
+            AND {maintained_paper_sql("p")}
             {target_clause}
             AND NOT EXISTS (
                 SELECT 1 FROM publication_embeddings pe

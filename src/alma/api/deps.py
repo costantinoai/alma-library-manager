@@ -316,8 +316,10 @@ def init_db_schema() -> None:
             # ==============================================================
             # CORE: Papers
             # ==============================================================
+            from alma.core.paper_tiers import INGEST_TIER_COLUMN_DDL
+
             conn.execute(
-                """CREATE TABLE IF NOT EXISTS papers (
+                f"""CREATE TABLE IF NOT EXISTS papers (
                     id TEXT PRIMARY KEY,
 
                     -- Core bibliographic data
@@ -399,6 +401,12 @@ def init_db_schema() -> None:
                     -- Signal aggregation
                     global_signal_score REAL DEFAULT 0.0,
 
+                    -- Ingest tier (ledger 106 step 1b, alma.core.paper_tiers):
+                    -- 'full' = maintained, re-checked, counted by Health;
+                    -- 'light' = fetched once, no upkeep, promoted on
+                    -- follow / save / shown. Same DDL as migration 63.
+                    ingest_tier {INGEST_TIER_COLUMN_DDL},
+
                     -- Resolution tracking (for imports)
                     openalex_resolution_status TEXT,
                     openalex_resolution_reason TEXT,
@@ -414,6 +422,7 @@ def init_db_schema() -> None:
             )
             from alma.core.components import ORPHAN_COMPONENT_INDEX_SQL
             from alma.core.paper_groups import PREPRINT_YEAR_INDEX_SQL
+            from alma.core.paper_tiers import TIER_DDL
             from alma.core.paper_updates import TITLE_KEY_DDL
 
             for idx_sql in [
@@ -437,6 +446,9 @@ def init_db_schema() -> None:
                 # The dedup title key: its (title_key, year) index and the
                 # trigger that clears a key when its title changes.
                 *TITLE_KEY_DDL,
+                # The LIGHT index and the trigger that keeps Library / Inbox
+                # rows FULL (`alma.core.paper_tiers`).
+                *TIER_DDL,
             ]:
                 _safe_execute(conn, idx_sql)
 

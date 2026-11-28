@@ -545,8 +545,15 @@ def upsert_work_sidecars(
     return summary
 
 
-def _upsert_single_paper(conn: sqlite3.Connection, w: dict) -> str | None:
+def _upsert_single_paper(conn: sqlite3.Connection, w: dict, *, tier: str = "full") -> str | None:
     """Upsert a single paper (v3 schema). Returns paper_id (UUID) if successful.
+
+    ``tier`` (``core.paper_tiers``) is the tier a NEW row is written in.
+    ``"light"`` stores identity, metadata and authorships with no upkeep (no
+    hydration ledger row). An existing row keeps its tier: a LIGHT delivery
+    never demotes a FULL paper, and a FULL delivery does not promote a LIGHT
+    one; promotion belongs to the follow / save / shown owners
+    (``paper_tiers.promote_to_full``).
 
     Collision-safe since 2026-04-24: resolves existing rows via the canonical
     triple (openalex_id, doi, title+year) with blank-string → NULL boundary
@@ -556,8 +563,11 @@ def _upsert_single_paper(conn: sqlite3.Connection, w: dict) -> str | None:
     """
     import uuid
 
+    from alma.core.paper_tiers import TIERS
     from alma.core.utils import clean_display_text, normalize_doi, resolve_existing_paper_id
 
+    if tier not in TIERS:
+        raise ValueError(f"unknown ingest tier {tier!r}; expected one of {TIERS}")
     title = clean_display_text((w.get("title") or "").strip())
     if not title:
         return None
@@ -702,13 +712,13 @@ def _upsert_single_paper(conn: sqlite3.Connection, w: dict) -> str | None:
                     id, title, authors, year, journal, abstract, url, doi,
                     publication_date, openalex_id, cited_by_count, source_id,
                     fetched_at, created_at, updated_at, status, work_type,
-                    preprint_source, component_type, parent_paper_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    preprint_source, component_type, parent_paper_id, ingest_tier
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     paper_id, title, authors_str, year, journal, abstract, url, doi,
                     pub_date, openalex_id, cites, source_id,
                     now, now, now, 'tracked', work_type, preprint_source,
-                    component_type, parent_paper_id,
+                    component_type, parent_paper_id, tier,
                 ),
             )
         except sqlite3.IntegrityError as exc:
@@ -1548,7 +1558,7 @@ def backfill_missing_publication_references(
     max_workers: int = 4,
 ) -> dict[str, int]:
     """Backfill missing `publication_references` rows from OpenAlex in batches."""
-    from alma.core.sql_helpers import standalone_paper_sql
+    from alma.core.paper_tiers import maintained_paper_sql
 
     _ensure_schema(conn)
 
@@ -1558,8 +1568,9 @@ def backfill_missing_publication_references(
         "COALESCE(p.openalex_id, '') <> ''",
         "pr.paper_id IS NULL",
         # Count parity with the health/enrichment reference counts (42.1): both
-        # gate the standalone universe, so op-pool == dimension count.
-        standalone_paper_sql("p"),
+        # gate the maintained universe (standalone, FULL tier), so op-pool ==
+        # dimension count.
+        maintained_paper_sql("p"),
         # Drain: skip papers already stamped terminal for references so the pool
         # can reach zero instead of re-walking the same works every run.
         f"""NOT EXISTS (

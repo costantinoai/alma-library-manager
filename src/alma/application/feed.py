@@ -25,6 +25,7 @@ from alma.core.http_sources import (
     source_diagnostics_scope,
 )
 from alma.core.paper_groups import settle_new_paper_group
+from alma.core.paper_tiers import promote_to_full
 from alma.core.paper_updates import fill_only_update_paper
 from alma.core.redaction import redact_sensitive_data, redact_sensitive_text
 from alma.core.settings_helpers import (
@@ -724,6 +725,8 @@ def _insert_feed_item(
         (feed_id, paper_id, author_id, monitor_id, monitor_type, monitor_label, fetched_at),
     )
     created = db.execute("SELECT changes()").fetchone()[0] > 0
+    if created:  # shown: a LIGHT paper turns FULL (ledger 106 1b); the hydration drain sweeps it
+        promote_to_full(db, [paper_id], reason="feed", auto_schedule=False)
     if candidate_outcomes is not None:
         if created:
             reason = "created"

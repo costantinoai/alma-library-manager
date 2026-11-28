@@ -21,6 +21,7 @@ from alma.core.paper_groups import (
     resolve_paper_root_id,
     settle_new_paper_group,
 )
+from alma.core.paper_tiers import promote_to_full, schedule_hydration_after_promotion
 from alma.core.sql_helpers import standalone_paper_sql
 from alma.core.time import utcnow
 from alma.core.utils import (
@@ -967,6 +968,10 @@ def add_to_library(
         "updated_at = ?",
     ]
     params = [rating, rating, notes, now, added_from, now]
+    # Save is a FULL event (ledger 106 step 1b): a LIGHT paper rejoins upkeep.
+    # Before the status write (the Library trigger would otherwise flip the
+    # tier silently, with no re-queue); the sweep is asked after every write.
+    promoted = promote_to_full(db, [paper_id], reason="save", auto_schedule=False)
     cursor = db.execute(
         f"UPDATE papers SET {', '.join(updates)} WHERE id = ?",
         (*params, paper_id),
@@ -981,6 +986,10 @@ def add_to_library(
         ).fetchone()
         if not str((current["reading_status"] if current else "") or "").strip():
             paper_actions.set_reading_status(db, paper_id, default_reading_status)
+    # After every write above, so the after-commit sweep (like the enrichment
+    # one below) never splits this function's writes on an ungated caller.
+    if promoted:
+        schedule_hydration_after_promotion(db, reason="save")
     if cursor.rowcount > 0 and _needs_enrichment(db, paper_id):
         from alma.core.db_write import run_after_gate_release
 

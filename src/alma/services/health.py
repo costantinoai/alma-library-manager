@@ -39,7 +39,7 @@ from alma.ai.graph_versions import with_version
 from alma.application import materialized_views as mv
 from alma.core.compute_profile import profile_fingerprint
 from alma.core.paper_groups import PAPER_GROUP_DEFECT_KEYS
-from alma.core.sql_helpers import standalone_paper_sql
+from alma.core.paper_tiers import maintained_paper_sql
 
 logger = logging.getLogger(__name__)
 
@@ -799,7 +799,7 @@ def embedding_coverage(
             SELECT COUNT(*) AS c
             FROM publication_embeddings pe
             JOIN papers p ON p.id = pe.paper_id
-            WHERE pe.model = ? AND {standalone_paper_sql('p')}
+            WHERE pe.model = ? AND {maintained_paper_sql('p')}
             """,
             (model,),
         ).fetchone()
@@ -811,7 +811,7 @@ def embedding_coverage(
         error = "embedding count failed"
     try:
         pub = conn.execute(
-            f"SELECT COUNT(*) AS c FROM papers p WHERE {standalone_paper_sql('p')}"
+            f"SELECT COUNT(*) AS c FROM papers p WHERE {maintained_paper_sql('p')}"
         ).fetchone()
         pub_count = int((pub["c"] if pub else 0) or 0)
     except Exception as exc:  # noqa: BLE001
@@ -842,7 +842,7 @@ def _count_uncovered_queued(conn: sqlite3.Connection, model: str | None = None) 
     row = conn.execute(
         f"""
         SELECT COUNT(*) AS c FROM papers p
-        WHERE {standalone_paper_sql('p')}
+        WHERE {maintained_paper_sql('p')}
           AND NOT EXISTS (
               SELECT 1 FROM publication_embeddings pe
               WHERE pe.paper_id = p.id AND pe.model = ?
@@ -869,7 +869,7 @@ def _count_uncoverable(conn: sqlite3.Connection, model: str | None = None) -> in
     row = conn.execute(
         f"""
         SELECT COUNT(*) AS c FROM papers p
-        WHERE {standalone_paper_sql('p')}
+        WHERE {maintained_paper_sql('p')}
           AND NOT EXISTS (
               SELECT 1 FROM publication_embeddings pe
               WHERE pe.paper_id = p.id AND pe.model = ?
@@ -1331,12 +1331,12 @@ def assess_corpus(conn: sqlite3.Connection) -> dict[str, Any]:
 _HEALTH_CORPUS_FINGERPRINT_SQL = f"""
     SELECT
       'health-logic-v15',
-      (SELECT COUNT(*) FROM papers p WHERE {standalone_paper_sql('p')}),
+      (SELECT COUNT(*) FROM papers p WHERE {maintained_paper_sql('p')}),
       (SELECT COALESCE(MAX(updated_at),'') FROM papers),
       (SELECT COUNT(*) FROM paper_enrichment_status),
       (SELECT COALESCE(MAX(updated_at),'') FROM paper_enrichment_status),
       (SELECT COUNT(*) FROM publication_embeddings pe
-         JOIN papers p ON p.id = pe.paper_id WHERE {standalone_paper_sql('p')}),
+         JOIN papers p ON p.id = pe.paper_id WHERE {maintained_paper_sql('p')}),
       (SELECT COUNT(*) FROM publication_embedding_fetch_status),
       (SELECT COALESCE(MAX(value),'') FROM discovery_settings WHERE key LIKE '%embedding_model%')
 """
@@ -2042,14 +2042,14 @@ def dimension_items(
 
     pred = _DIMENSION_PREDICATES.get(key)
     if pred is not None:
-        # Every metadata-gap / local-computable count excludes subordinate rows
-        # (build_enrichment_status + _count_local_specter2_candidates both use
-        # standalone_paper_sql), so the drilldown must too or it won't reconcile
+        # Every metadata-gap / local-computable count excludes subordinate and
+        # LIGHT rows (build_enrichment_status + _count_local_specter2_candidates
+        # both use maintained_paper_sql), so the drilldown must too or it won't reconcile
         # with the headline count (H-1). One injection here gates every simple
         # predicate at once.
         sql = (
             f"SELECT {_ITEM_COLUMNS}, '' AS extra FROM papers p "
-            f"WHERE {standalone_paper_sql('p')} AND {pred} {order} LIMIT ? OFFSET ?"
+            f"WHERE {maintained_paper_sql('p')} AND {pred} {order} LIMIT ? OFFSET ?"
         )
         params: tuple[Any, ...] = (limit, offset)
     elif key == "embeddings.s2_vector_missing":
@@ -2063,7 +2063,7 @@ def dimension_items(
                 COALESCE(NULLIF(TRIM(p.semantic_scholar_id), ''), '') <> ''
                 OR COALESCE(NULLIF(TRIM(p.doi), ''), '') <> ''
             )
-            AND {standalone_paper_sql('p')}
+            AND {maintained_paper_sql('p')}
             AND NOT EXISTS (
                 SELECT 1 FROM publication_embeddings pe
                 WHERE pe.paper_id = p.id AND pe.model = '{_SPECTER2_MODEL}'
@@ -2086,7 +2086,7 @@ def dimension_items(
         sql = f"""
             SELECT {_ITEM_COLUMNS}, '' AS extra
             FROM papers p
-            WHERE {standalone_paper_sql('p')}
+            WHERE {maintained_paper_sql('p')}
               AND NOT EXISTS (
                 SELECT 1 FROM publication_embeddings pe
                 WHERE pe.paper_id = p.id AND pe.model = ?

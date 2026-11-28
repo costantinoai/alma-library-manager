@@ -10,7 +10,7 @@ from alma.ai.embedding_sources import source_for_provider_name
 from alma.core.db_write import write_section
 from alma.core.network_policy import UnattendedNetworkRefusedError
 from alma.core.operations.batch_outcome import batch_outcome
-from alma.core.sql_helpers import standalone_paper_sql
+from alma.core.paper_tiers import maintained_paper_sql
 from alma.core.time import utcnow
 from alma.core.utils import normalize_id_list
 
@@ -159,8 +159,10 @@ def run_embedding_computation(
             """
         # Never embed a subordinate row: a dedup twin (preprint merged upward)
         # or a part-of component (figure / SI / dataset / peer-review) is an
-        # inert appendix, not a paper to vectorize. One gate, every scope.
-        standalone_filter = "AND " + standalone_paper_sql("p")
+        # inert appendix, not a paper to vectorize. Nor a LIGHT paper: owner
+        # decision 2026-11-08, no local SPECTER2 for LIGHT ("vector
+        # unavailable" is a valid end state). One gate, every scope.
+        standalone_filter = "AND " + maintained_paper_sql("p")
         target_ids = normalize_id_list(target_paper_ids)
         target_clause = ""
         if target_ids:

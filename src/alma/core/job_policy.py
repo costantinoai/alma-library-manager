@@ -387,6 +387,8 @@ SCHEDULING_MODULES: frozenset[str] = frozenset(
         "services/health_snapshots.py",
         "services/maintenance.py",
         "core/text_index.py",
+        # The one-time LIGHT marking (namespace "papers", ledger 106 step 1b).
+        "core/paper_tiers.py",
     }
 )
 

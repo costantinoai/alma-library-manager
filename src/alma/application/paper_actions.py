@@ -185,6 +185,12 @@ def promote_to_inbox(
         # Already `library` (or some future membership we must not clobber).
         return False
 
+    # An Inbox paper is a full corpus citizen (D28): a LIGHT one rejoins upkeep
+    # (ledger 106 step 1b). Before the status write, which the Inbox trigger
+    # would otherwise follow with a silent flip; the sweep is asked after it.
+    from alma.core.paper_tiers import promote_to_full, schedule_hydration_after_promotion
+
+    promoted = promote_to_full(db, [paper_id], reason="inbox", auto_schedule=False)
     now = utcnow().isoformat()
     cursor = db.execute(
         """
@@ -199,6 +205,8 @@ def promote_to_inbox(
         """,
         (INBOX_STATUS, source, now, paper_id),
     )
+    if promoted:
+        schedule_hydration_after_promotion(db, reason="inbox")
     return cursor.rowcount > 0
 
 

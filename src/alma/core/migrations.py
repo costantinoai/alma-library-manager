@@ -2132,6 +2132,25 @@ def _m_0061_papers_title_key(conn: sqlite3.Connection) -> None:
     logger.info("papers.title_key: keyed %d existing papers", keyed)
 
 
+
+def _m_0063_papers_ingest_tier(conn: sqlite3.Connection) -> None:
+    """Two ingest tiers (ledger 106 step 1b): ``papers.ingest_tier`` + its LIGHT index.
+
+    Every existing row lands FULL through the column default, so nothing
+    changes on upgrade: rows become LIGHT only through the declared one-time
+    operation or a LIGHT writer (``alma.core.paper_tiers``). Number 63: 61 is
+    the title key and 62 the Discovery lane deadline.
+    """
+    from alma.core.paper_tiers import INGEST_TIER_COLUMN_DDL, TIER_DDL
+
+    if not _table_exists(conn, "papers"):
+        return
+    _add_columns(conn, "papers", {"ingest_tier": INGEST_TIER_COLUMN_DDL})
+    if not {"id", "status"} <= _table_columns(conn, "papers"):
+        return  # a partial legacy table: no id to index, no status to guard
+    for statement in TIER_DDL:
+        conn.execute(statement)
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "papers_columns", _m_0001_papers_columns),
     (2, "papers_status_relabels", _m_0002_papers_status_relabels),
@@ -2195,6 +2214,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (60, "source_calls", _m_0060_source_calls),
     (61, "papers_title_key", _m_0061_papers_title_key),
     (62, "discovery_lane_deadline_180", _m_0062_discovery_lane_deadline_180),
+    (63, "papers_ingest_tier", _m_0063_papers_ingest_tier),
 ]
 
 #: The schema version a fully-migrated (or freshly-bootstrapped) DB carries.

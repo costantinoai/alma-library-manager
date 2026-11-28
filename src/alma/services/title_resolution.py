@@ -80,7 +80,7 @@ from alma.core.fetch_pipeline import (
     make_deadline,
     run_staged_fetch_pipeline,
 )
-from alma.core.sql_helpers import standalone_paper_sql
+from alma.core.paper_tiers import maintained_paper_sql
 from alma.core.time import utcnow
 from alma.core.utils import canonical_lookup_doi
 from alma.core.utils import title_tokens as _title_tokens
@@ -230,7 +230,7 @@ _ELIGIBILITY_FROM_WHERE = f"""
           ON fs.paper_id = p.id
          AND fs.model = ?
          AND fs.source = ?
-        WHERE {standalone_paper_sql('p')}
+        WHERE {maintained_paper_sql('p')}
           AND NULLIF(TRIM(p.title), '') IS NOT NULL
           AND NOT EXISTS (
               SELECT 1 FROM publication_embeddings pe

@@ -265,6 +265,12 @@ def apply_follow_state(
             "UPDATE authors SET author_type = 'followed', status = 'active' WHERE id = ?",
             (author_id,),
         )
+        # Follow is a FULL event (ledger 106 step 1b): the author's LIGHT works
+        # rejoin upkeep. Ledger rows only, nothing scheduled from inside this
+        # transaction (see the docstring); the hydration drain sweeps them.
+        from alma.core.paper_tiers import promote_author_works
+
+        promote_author_works(db, author_id, reason="follow")
     else:
         db.execute("DELETE FROM followed_authors WHERE author_id = ?", (author_id,))
         db.execute("UPDATE authors SET author_type = 'background' WHERE id = ?", (author_id,))

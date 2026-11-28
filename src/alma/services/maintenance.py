@@ -706,14 +706,14 @@ def _count_reference_graph(conn: sqlite3.Connection, params=None) -> int:
     references-ledger stamp), so the count converges to the no-fix floor instead
     of freezing above it forever.
     """
-    from alma.core.sql_helpers import standalone_paper_sql
+    from alma.core.paper_tiers import maintained_paper_sql
 
     row = conn.execute(
         f"""
         SELECT COUNT(*) AS n
         FROM papers p
         WHERE COALESCE(TRIM(p.openalex_id), '') <> ''
-          AND {standalone_paper_sql("p")}
+          AND {maintained_paper_sql("p")}
           AND NOT EXISTS (SELECT 1 FROM publication_references r WHERE r.paper_id = p.id)
           AND NOT EXISTS (
               SELECT 1 FROM paper_enrichment_status es

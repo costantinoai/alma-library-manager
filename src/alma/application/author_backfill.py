@@ -1424,9 +1424,12 @@ def _log_batch_step(ctx: Any | None, step: str, message: str) -> None:
 
 
 def _upsert_work(
-    conn: sqlite3.Connection, work: dict, *, now: str
+    conn: sqlite3.Connection, work: dict, *, now: str, tier: str = "full"
 ) -> tuple[str | None, bool]:
     """Upsert one OpenAlex work into `papers`. Returns (paper_id, is_new).
+
+    ``tier`` is the ingest tier of a NEW row (``core.paper_tiers``); see
+    ``_upsert_single_paper``.
 
     Delegates to `openalex.client._upsert_single_paper` so every
     OpenAlex paper insert in the codebase runs through the same
@@ -1461,7 +1464,7 @@ def _upsert_work(
     pre_existing = resolve_existing_paper_id(
         conn, openalex_id=oa_norm, doi=doi_norm, title=title, year=year
     )
-    paper_id = _upsert_single_paper(conn, work)
+    paper_id = _upsert_single_paper(conn, work, tier=tier)
     if paper_id is None:
         return None, False
     return str(paper_id), pre_existing is None

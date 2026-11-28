@@ -15,7 +15,7 @@ from typing import Any
 
 from alma.core.db_write import write_section
 from alma.core.paper_groups import is_preprint_row, record_paper_relations
-from alma.core.sql_helpers import standalone_paper_sql
+from alma.core.paper_tiers import maintained_paper_sql
 from alma.core.time import utcnow
 from alma.core.utils import canonical_lookup_doi, normalize_doi
 from alma.discovery import biorxiv, crossref
@@ -35,7 +35,7 @@ def _pending_rows(conn: sqlite3.Connection, limit: int | None) -> list[sqlite3.R
         FROM papers p
         LEFT JOIN paper_enrichment_status ledger
           ON ledger.paper_id = p.id AND ledger.source = '{SOURCE}'
-        WHERE {standalone_paper_sql('p')}
+        WHERE {maintained_paper_sql('p')}
           AND COALESCE(TRIM(p.doi), '') <> ''
           AND (ledger.next_retry_at IS NULL OR datetime(ledger.next_retry_at) <= datetime('now'))
         ORDER BY (p.status = 'library') DESC, p.id

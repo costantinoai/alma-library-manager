@@ -743,6 +743,10 @@ def _carry_user_scalars(
         for field in ("added_at", "added_from"):
             if _value(loser, field):
                 updates[field] = _value(loser, field)
+    # Ingest tier (ledger 106 step 1b, `core.paper_tiers`): FULL wins, so a group
+    # never loses upkeep because a LIGHT row became its root.
+    if _value(loser, "ingest_tier") == "full" and _value(live_root, "ingest_tier") == "light":
+        updates["ingest_tier"] = "full"
     return updates
 
 

@@ -22,7 +22,8 @@ from alma.core.fetch_outcome import SourceRequestError
 from alma.core.fetch_pipeline import FetchError, run_fetch_write_pipeline
 from alma.core.paper_field_state import authorships_due_sql, defer_due_authorships
 from alma.core.paper_groups import is_standalone_paper
-from alma.core.sql_helpers import standalone_paper_sql
+from alma.core.paper_tiers import FULL as FULL_TIER
+from alma.core.paper_tiers import maintained_paper_sql
 from alma.core.time import utcnow
 from alma.core.utils import (
     normalize_doi,
@@ -202,14 +203,14 @@ def _abstract_missing_sql() -> str:
 def _crossref_need_sql() -> str:
     """Crossref is asked for abstracts only, and only by DOI."""
     return (
-        f"({standalone_paper_sql('p')} AND {_abstract_missing_sql()} "
+        f"({maintained_paper_sql('p')} AND {_abstract_missing_sql()} "
         "AND COALESCE(NULLIF(TRIM(p.doi), ''), '') != '')"
     )
 
 
 def _abstract_recovery_need_sql() -> str:
     """Landing-page abstract recovery needs a missing abstract and somewhere to look."""
-    return f"""({standalone_paper_sql('p')} AND {_abstract_missing_sql()} AND (
+    return f"""({maintained_paper_sql('p')} AND {_abstract_missing_sql()} AND (
         COALESCE(NULLIF(TRIM(p.oa_url), ''), '') != ''
         OR COALESCE(NULLIF(TRIM(p.url), ''), '') != ''
         OR COALESCE(NULLIF(TRIM(p.doi), ''), '') != ''
@@ -279,7 +280,8 @@ def _eligible_status_clause(force: bool) -> str:
 # carrying sidecar state". Reconcile purged those, the next sweep re-created
 # them, and the pair looped forever (observed on a live corpus, 2026-09-20).
 # `canonical_paper_filter` only excludes dedup twins; components need the full
-# `standalone_paper_sql` gate.
+# standalone gate, and LIGHT papers have no upkeep (ledger 106 step 1b):
+# `maintained_paper_sql` is both.
 def _select_openalex_candidates(
     conn: sqlite3.Connection,
     *,
@@ -319,7 +321,7 @@ def _select_openalex_candidates(
          AND es.source = ?
          AND es.purpose = ?
         WHERE COALESCE(NULLIF(TRIM(p.openalex_id), ''), '') != ''
-          AND {standalone_paper_sql('p')}
+          AND {maintained_paper_sql('p')}
           {target_clause}
           AND (
               ({_missing_metadata_clause()} AND {status_clause})
@@ -382,7 +384,7 @@ def _select_s2_candidates(
           ON es.paper_id = p.id
          AND es.source = ?
          AND es.purpose = ?
-        WHERE {standalone_paper_sql('p')}
+        WHERE {maintained_paper_sql('p')}
           {target_clause}
           AND (
               COALESCE(NULLIF(TRIM(p.doi), ''), '') != ''
@@ -445,7 +447,7 @@ def _candidate_count(conn: sqlite3.Connection) -> int:
          AND es.source = ?
          AND es.purpose = ?
         WHERE COALESCE(NULLIF(TRIM(p.openalex_id), ''), '') != ''
-          AND {standalone_paper_sql('p')}
+          AND {maintained_paper_sql('p')}
           AND ((
               {_missing_metadata_clause()}
               AND (
@@ -1455,7 +1457,7 @@ def build_enrichment_status(conn: sqlite3.Connection) -> dict[str, Any]:
                       AND NOT EXISTS (SELECT 1 FROM publication_references pr WHERE pr.paper_id = papers.id)
                      THEN 1 ELSE 0 END) AS missing_references
         FROM papers
-        WHERE {standalone_paper_sql("papers")}
+        WHERE {maintained_paper_sql("papers")}
         """
     ).fetchone()
     retry_waiting = conn.execute(
@@ -1490,7 +1492,7 @@ def build_enrichment_status(conn: sqlite3.Connection) -> dict[str, Any]:
             SUM(CASE WHEN NOT EXISTS (SELECT 1 FROM publication_topics pt WHERE pt.paper_id = papers.id)
                      THEN 1 ELSE 0 END) AS topics
         FROM papers
-        WHERE {standalone_paper_sql("papers")}
+        WHERE {maintained_paper_sql("papers")}
           AND COALESCE(NULLIF(TRIM(openalex_id), ''), '') != ''
           AND EXISTS (
               SELECT 1 FROM paper_enrichment_status es
@@ -1509,7 +1511,7 @@ def build_enrichment_status(conn: sqlite3.Connection) -> dict[str, Any]:
         f"""
         SELECT COUNT(*) AS c
         FROM papers p
-        WHERE {standalone_paper_sql("p")}
+        WHERE {maintained_paper_sql("p")}
           AND COALESCE(NULLIF(TRIM(p.openalex_id), ''), '') != ''
           AND NOT EXISTS (SELECT 1 FROM publication_references pr WHERE pr.paper_id = p.id)
           AND EXISTS (
@@ -1533,7 +1535,7 @@ def build_enrichment_status(conn: sqlite3.Connection) -> dict[str, Any]:
         f"""
         SELECT COUNT(*) AS c
         FROM papers p
-        WHERE {standalone_paper_sql("p")}
+        WHERE {maintained_paper_sql("p")}
           AND COALESCE(NULLIF(TRIM(p.openalex_id), ''), '') != ''
           AND COALESCE(NULLIF(TRIM(p.abstract), ''), '') = ''
           AND EXISTS (
@@ -2371,7 +2373,7 @@ def run_corpus_metadata_rehydration(
                 reconcile_satisfied_pending(conn)
                 queued_row = conn.execute(
                     f"SELECT COUNT(*) AS c FROM papers p "
-                    f"WHERE {standalone_paper_sql('p')} AND {queued_metadata_exists_sql('p')}"
+                    f"WHERE {maintained_paper_sql('p')} AND {queued_metadata_exists_sql('p')}"
                 ).fetchone()
                 queued_remaining = int((queued_row["c"] if queued_row else 0) or 0)
                 if queued_remaining > 0:
@@ -3460,10 +3462,15 @@ def enqueue_pending_hydration(
     """
     _ensure_enrichment_status_table(conn)
     row = conn.execute(
-        "SELECT id, openalex_id, doi, semantic_scholar_id, title, abstract FROM papers WHERE id = ?",
+        "SELECT id, openalex_id, doi, semantic_scholar_id, title, abstract, ingest_tier "
+        "FROM papers WHERE id = ?",
         (paper_id,),
     ).fetchone()
     if row is None or not is_standalone_paper(conn, paper_id):
+        return False
+    # A LIGHT paper has no upkeep (ledger 106 step 1b): no ledger row, no sweep.
+    # `paper_tiers.promote_to_full` enqueues it the moment it turns FULL.
+    if row["ingest_tier"] != FULL_TIER:
         return False
     has_oa = bool(str(row["openalex_id"] or "").strip())
     has_doi = bool(str(row["doi"] or "").strip())
