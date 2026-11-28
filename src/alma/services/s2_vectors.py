@@ -348,6 +348,37 @@ def store_resolved_s2_vector(conn: sqlite3.Connection, *, paper_row, resolution)
     return None
 
 
+def store_candidate_s2_vector(conn: sqlite3.Connection, *, paper_id: str, candidate: dict) -> str | None:
+    """Settle a paper's S2 vector from the retrieval candidate it was saved from.
+
+    The Discovery slate saves candidates the retrieval lanes already fetched;
+    an S2 candidate carries S2's vector as ``specter2_embedding`` (model
+    ``specter2_model``). This hands it to :func:`store_s2_vector_answer`, so
+    the slate stores it and clears the fetch-status row exactly as the vector
+    job does. A candidate without a vector says nothing final: the bulk and
+    recommendation lanes never ask S2 for the vector, so no ``missing_vector``
+    is stamped and the vector job asks later. A vector of another model (a
+    local one, from the frontier) is not an S2 vector and is not stored here.
+
+    Writes only; the caller holds the write unit and refreshes centroids after
+    it (``refresh_centroids_for_papers``) when this returns ``"stored"``.
+    Returns the :func:`store_s2_vector_answer` outcome or ``None``.
+    """
+    if str(candidate.get("specter2_model") or "").strip() != semantic_scholar.S2_SPECTER2_MODEL:
+        return None
+    vector = candidate.get("specter2_embedding")
+    if not isinstance(vector, list) or not vector:
+        return None
+    found = conn.execute(
+        "SELECT id, doi, semantic_scholar_id FROM papers WHERE id = ?", (paper_id,)
+    ).fetchone()
+    if found is None:
+        return None
+    row = {"id": found[0], "doi": found[1], "semantic_scholar_id": found[2]}
+    paper = {"paperId": str(candidate.get("semantic_scholar_id") or ""), "embedding": {"vector": vector}}
+    return store_s2_vector_answer(conn, row=row, paper=paper, lookup_ids=[])
+
+
 def apply_s2_answer(
     conn: sqlite3.Connection,
     *,

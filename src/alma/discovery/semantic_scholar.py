@@ -360,27 +360,6 @@ def upsert_specter2_vector(
     return cursor.rowcount > 0
 
 
-def upsert_specter2_embedding(
-    conn: sqlite3.Connection,
-    paper_id: str,
-    candidate: dict,
-) -> bool:
-    """Upsert the candidate's SPECTER2 vector for ``paper_id``.
-
-    Reads ``candidate["specter2_embedding"]`` (list-of-floats produced
-    by ``extract_specter2_vector``) and stores it via the canonical
-    float16 blob encoder so every writer path agrees with the reader's
-    decode dtype. Returns ``True`` when a row was inserted or upgraded.
-    """
-    vector = candidate.get("specter2_embedding")
-    return upsert_specter2_vector(
-        conn,
-        paper_id,
-        vector,
-        source=EMBEDDING_SOURCE_SEMANTIC_SCHOLAR,
-    )
-
-
 def fetch_papers_batch(
     paper_ids: list[str],
     *,

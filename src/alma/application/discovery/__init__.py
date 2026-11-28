@@ -30,7 +30,8 @@ from alma.discovery.scoring import (
 from alma.discovery.scoring import (
     load_settings as load_scoring_settings,
 )
-from alma.discovery.semantic_scholar import upsert_specter2_embedding
+from alma.discovery.semantic_scholar import S2_SPECTER2_MODEL
+from alma.services.s2_vectors import store_candidate_s2_vector
 
 from .. import library as library_app
 from ..ingest import IngestItem, persist
@@ -1611,6 +1612,7 @@ def _refresh_lens_recommendations(
     with write_section(db, label=f"lens refresh materialize: {lens_id}"):
         materialized_slate, staged_paper_ids, skipped_duplicate_at_save = _materialize_slate(db, slate)
     slate = materialized_slate
+    _refresh_centroids_after_slate(db, slate)
     timings_ms["paper_upsert"] = int(
         round((perf_counter() - phase_started) * 1000)
     )
@@ -1836,13 +1838,32 @@ def _materialize_slate(
             )
         staged_from[paper_id] = described
         candidate["paper_id"] = paper_id
-        upsert_specter2_embedding(db, paper_id, candidate)
+        # The S2 vector the lane already fetched, through the one vector owner.
+        # The caller refreshes centroids for "stored" after its write section.
+        candidate["_s2_vector"] = store_candidate_s2_vector(db, paper_id=paper_id, candidate=candidate)
         staged_paper_ids.append(paper_id)
         materialized_slate.append(candidate)
     # A slate is shown: its LIGHT papers turn FULL (ledger 106 step 1b). The
     # caller's ONE target-scoped sweep over `staged_paper_ids` hydrates them.
     promote_to_full(db, staged_paper_ids, reason="discovery", auto_schedule=False)
     return materialized_slate, staged_paper_ids, skipped_at_save
+
+
+def _refresh_centroids_after_slate(db: sqlite3.Connection, slate: list[dict]) -> None:
+    """After the materialize unit: the author centroids the stored S2 vectors move.
+
+    Same as every other ingest path: the centroid owner opens its own short
+    write section, so this runs after the caller's unit, never inside it.
+    """
+    stored_ids = [str(c["paper_id"]) for c in slate if c.get("_s2_vector") == "stored"]
+    if not stored_ids:
+        return
+    from alma.application.author_backfill import refresh_centroids_for_papers
+
+    try:
+        refresh_centroids_for_papers(db, stored_ids, model=S2_SPECTER2_MODEL)
+    except Exception:  # the vectors are stored; the failure is logged loud
+        logger.error("author centroid refresh after the lens slate failed", exc_info=True)
 
 
 def _persist_refresh(
@@ -1915,7 +1936,7 @@ def _persist_refresh(
     # 50-L NOTE (audited 2026-07-25): candidates already arrive enriched via
     # the ONE canonical route — the staging loop above persists EVERYTHING the
     # retrieval APIs returned (ingest.persist: every column and sidecar, nothing
-    # discarded; upsert_specter2_embedding: source vectors), persist
+    # discarded; s2_vectors.store_candidate_s2_vector: source vectors), persist
     # writes the durable enrichment ledger rows (auto_schedule_hydration=False
     # defers scheduling), and ONE bounded target-scoped
     # schedule_pending_hydration_sweep fires after the loop (S-4/S-9). The
