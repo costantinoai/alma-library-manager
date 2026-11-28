@@ -149,8 +149,19 @@ def wilson_interval(hits: int, n: int, z: float = 1.96) -> tuple[float, float]:
     return (max(0.0, centre - half), min(1.0, centre + half))
 
 
-def work_key(openalex_id: str | None, doi: str | None, title: str | None, paper_id: str) -> str:
-    """The identity of a work across database copies: OpenAlex id, else DOI, else normalised title, else the row id."""
+def work_key(
+    openalex_id: str | None,
+    doi: str | None,
+    title: str | None,
+    paper_id: str,
+    year: int | str | None = None,
+) -> str:
+    """The identity of a work across database copies.
+
+    OpenAlex id, else DOI, else normalised title plus year (two works with one
+    title in different years are two works; a missing year stays out of the
+    key), else the row id.
+    """
     from alma.core.utils import normalize_doi, normalize_openalex_id, normalize_title_key
 
     if openalex_id and normalize_openalex_id(openalex_id):
@@ -158,7 +169,8 @@ def work_key(openalex_id: str | None, doi: str | None, title: str | None, paper_
     if doi and normalize_doi(doi):
         return "doi:" + str(normalize_doi(doi)).lower()
     if title and normalize_title_key(title):
-        return "t:" + normalize_title_key(title)
+        year_text = str(year).strip() if year is not None else ""
+        return "t:" + normalize_title_key(title) + (f":{year_text}" if year_text else "")
     return "id:" + str(paper_id)
 
 
@@ -399,7 +411,7 @@ def run_child(spec: dict[str, Any]) -> None:
         "SELECT id FROM suggestion_sets WHERE lens_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1", (lens["id"],)
     ).fetchone()
     rows = conn.execute(
-        "SELECT r.paper_id, r.source_type, p.openalex_id, p.doi, p.title FROM recommendations r "
+        "SELECT r.paper_id, r.source_type, p.openalex_id, p.doi, p.title, p.year FROM recommendations r "
         "LEFT JOIN papers p ON p.id = r.paper_id WHERE r.suggestion_set_id = ? ORDER BY r.rank LIMIT ?",
         (latest["id"], spec["k"]),
     ).fetchall() if latest else []
@@ -407,7 +419,9 @@ def run_child(spec: dict[str, Any]) -> None:
     result["top_k"] = [r["paper_id"] for r in rows]
     # Decks are compared by WORK: a candidate the refresh adds from outside the corpus gets a new paper id in every
     # run, so two identical decks compared by id looked half different (ledger 109: 23/50 by id, 46/50 by work).
-    result["top_k_works"] = [work_key(r["openalex_id"], r["doi"], r["title"], r["paper_id"]) for r in rows]
+    result["top_k_works"] = [
+        work_key(r["openalex_id"], r["doi"], r["title"], r["paper_id"], year=r["year"]) for r in rows
+    ]
     if latest:
         # The refresh's own accounting (why a slate is shorter than K, e.g. skipped_duplicate_at_save).
         summary = conn.execute("SELECT retrieval_summary FROM suggestion_sets WHERE id = ?", (latest["id"],)).fetchone()
