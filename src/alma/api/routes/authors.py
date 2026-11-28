@@ -6,6 +6,7 @@ import re
 import sqlite3
 import threading
 import uuid
+from alma.core.author_identity import author_operation_key
 from datetime import datetime
 from types import SimpleNamespace
 from typing import Any
@@ -17,7 +18,6 @@ from alma.api.deps import (  # internal helpers for path resolution
     _data_dir,
     get_current_user,
     get_db,
-    normalize_author_id,
     open_db_connection,
 )
 from alma.api.helpers import raise_internal
@@ -2266,7 +2266,7 @@ def discover_author_aliases(
             detail="Author has no OpenAlex ID — set one first via /identifiers",
         )
     name = str(row["name"] or author_id)
-    operation_key = f"authors.discover_aliases:{normalize_author_id(author_id)}"
+    operation_key = author_operation_key("discover_aliases", author_id)
     existing = find_active_job(operation_key)
     if existing:
         return activity_envelope(
@@ -2637,7 +2637,7 @@ def author_id_candidates(
     except (TypeError, ValueError):
         evidence = {}
     stored = isinstance(evidence, dict) and "openalex_candidates" in evidence
-    running = find_active_job(f"authors.identity_profile_refresh:{normalize_author_id(author_id)}")
+    running = find_active_job(author_operation_key("identity_profile_refresh", author_id))
     settings = _id_resolution_settings()
     return {
         "author_id": author_id,
@@ -2688,7 +2688,7 @@ def author_search_scholar_manual(
     if not row:
         raise HTTPException(status_code=404, detail="Author not found")
     name = str(row["name"] or author_id)
-    operation_key = f"authors.scholar_search:{normalize_author_id(author_id)}"
+    operation_key = author_operation_key("scholar_search", author_id)
     existing = find_active_job(operation_key)
     if existing:
         return activity_envelope(
@@ -3079,7 +3079,7 @@ def repair_author(
         )
 
         author_name = str(row["name"] or author_id)
-        operation_key = f"authors.repair:{normalize_author_id(author_id) or author_id}"
+        operation_key = author_operation_key("repair", author_id)
         existing = find_active_job(operation_key)
         if existing:
             return activity_envelope(
@@ -3412,7 +3412,7 @@ def _schedule_identity_lookup(
         set_job_status,
     )
 
-    operation_key = f"authors.identity_profile_refresh:{normalize_author_id(author_id)}"
+    operation_key = author_operation_key("identity_profile_refresh", author_id)
     existing = find_active_job(operation_key)
     if existing:
         running_id = str(existing.get("job_id") or "")
@@ -3491,7 +3491,7 @@ def deep_refresh_author(
     if not row:
         raise HTTPException(status_code=404, detail="Author not found")
     author_name = row["name"] or author_id
-    operation_key = f"authors.deep_refresh:{normalize_author_id(author_id)}"
+    operation_key = author_operation_key("deep_refresh", author_id)
     existing = find_active_job(operation_key)
     if existing:
         return activity_envelope(

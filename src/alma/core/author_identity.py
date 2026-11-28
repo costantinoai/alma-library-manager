@@ -37,6 +37,18 @@ AUTHOR_MERGES_INDEX_DDL = (
 MERGED_ALIAS_SOURCES: tuple[str, ...] = ("manual_merge", "suggestion_import")
 
 
+def author_operation_key(kind: str, author_id: str | None) -> str:
+    """The ONE operation key of an author job (``authors.<kind>:<authors.id>``).
+
+    Keyed by the local ``authors.id`` exactly as stored. It used to go through the
+    OpenAlex id normalizer in some routes, which turned a local hex id starting
+    with ``a`` into ``A...``: the route and the backfill then keyed the same
+    author's deep refresh differently and could run it twice, and a test looking
+    the job up by its key missed it about one time in sixteen (2026-11-28).
+    """
+    return f"authors.{kind}:{str(author_id or '').strip()}"
+
+
 def merged_author_redirects(conn: sqlite3.Connection) -> dict[str, str]:
     """``lower(merged-away id) -> surviving openalex_id``, chains flattened.
 
