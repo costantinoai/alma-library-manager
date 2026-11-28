@@ -75,13 +75,15 @@ _RETRYABLE = "retryable"
 _S2_ONLY = "semantic_match_without_openalex_bridge"
 
 
-def _openalex_answer(resolution: Resolution) -> tuple[dict | None, str | None, str | None]:
-    """``(work, found_by, None)`` or ``(None, None, reason)`` for one resolution.
+def _openalex_answer(resolution: Resolution) -> tuple:
+    """``(work, found_by, None, resolution)`` or ``(None, None, reason, resolution)``.
 
     ``work`` is the OpenAlex row normalised for the writer below (it reads
     fields the record does not carry yet); ``found_by`` is the bridge step that
     found it (``openalex:doi``, ``openalex:id``, ``openalex:doi_from_s2``,
-    ``openalex:title``).
+    ``openalex:title``). The ``resolution`` rides along so the writer stores
+    the S2 vector the route already fetched (ledger 106 step 3b); a 3-tuple
+    (no resolution) is still accepted by :func:`enrich_publication`.
     """
     state = resolution.status_for("openalex")
     if state == "found":
@@ -89,13 +91,35 @@ def _openalex_answer(resolution: Resolution) -> tuple[dict | None, str | None, s
             step for step, outcome in resolution.steps if step.startswith("openalex:") and outcome == "found"
         )
         # `paper_from_openalex` always keeps the raw row.
-        return _normalize_work(resolution.record("openalex").raw or {}), found_by, None
+        return _normalize_work(resolution.record("openalex").raw or {}), found_by, None, resolution
     if state == "retryable":
-        return None, None, _RETRYABLE
-    return None, None, _S2_ONLY if resolution.records else "not_found"
+        return None, None, _RETRYABLE, resolution
+    return None, None, _S2_ONLY if resolution.records else "not_found", resolution
 
 
-def _resolve_works(pubs: list[dict]) -> list[tuple[dict | None, str | None, str | None]]:
+def _store_route_vector(conn: sqlite3.Connection, pub: dict, resolution: Resolution | None) -> str | None:
+    """The S2 vector the paper route already fetched, stored by the vector owner (step 3b)."""
+    if resolution is None:
+        return None
+    from alma.services.s2_vectors import store_resolved_s2_vector
+
+    return store_resolved_s2_vector(conn, paper_row=pub, resolution=resolution)
+
+
+def _refresh_centroids_after_vector(conn: sqlite3.Connection, paper_id: str, vector: str | None) -> None:
+    """After the unit: the centroids a stored vector moves (the owner opens its own section)."""
+    if vector != "stored":
+        return
+    from alma.application.author_backfill import refresh_centroids_for_papers
+    from alma.discovery.semantic_scholar import S2_SPECTER2_MODEL
+
+    try:
+        refresh_centroids_for_papers(conn, [paper_id], model=S2_SPECTER2_MODEL)
+    except Exception:  # the vector is stored; the failure is logged loud
+        logger.error("author centroid refresh after the ingest vector failed for %s", paper_id, exc_info=True)
+
+
+def _resolve_works(pubs: list[dict]) -> list[tuple]:
     """Resolve paper rows through THE paper route, network only, one answer per row in order.
 
     One `resolve_identities` call for the batch: the DOIs go to OpenAlex and
@@ -113,7 +137,7 @@ def _resolve_works(pubs: list[dict]) -> list[tuple[dict | None, str | None, str 
     return [_openalex_answer(resolution) for resolution in resolutions]
 
 
-def _resolve_work(pub: dict) -> tuple[dict | None, str | None, str | None]:
+def _resolve_work(pub: dict) -> tuple:
     """Resolve one paper row (see `_resolve_works`)."""
     return _resolve_works([pub])[0]
 
@@ -152,7 +176,9 @@ def enrich_publication(
     pub = dict(row)
     doi = (pub.get("doi") or "").strip()
     title = (pub.get("title") or "").strip()
-    work, match_source, fail_reason = resolved if resolved is not None else _resolve_work(pub)
+    answer = resolved if resolved is not None else _resolve_work(pub)
+    work, match_source, fail_reason = answer[:3]
+    resolution = answer[3] if len(answer) > 3 else None
 
     if work is None:
         # The network part is done — gate the short status write instead of a
@@ -166,6 +192,8 @@ def enrich_publication(
                 _OA_PENDING if reason.split(":", 1)[0] == _RETRYABLE else _OA_NOT_RESOLVED,
                 reason,
             )
+            vector = _store_route_vector(conn, pub, resolution)
+        _refresh_centroids_after_vector(conn, paper_id, vector)
         return {
             "enriched": False,
             "reason": reason,
@@ -294,6 +322,8 @@ def enrich_publication(
             _OA_RESOLVED,
             f"resolved_via:{match_source or 'unknown'}",
         )
+        vector = _store_route_vector(conn, pub, resolution)
+    _refresh_centroids_after_vector(conn, paper_id, vector)
 
     return {
         "enriched": True,
