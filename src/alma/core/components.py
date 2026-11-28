@@ -268,7 +268,11 @@ def count_linkable_orphan_components(conn: sqlite3.Connection) -> int:
     could in fact link it.
     """
     from alma.core.paper_groups import COMPONENT_WORK_TYPES, is_component_row
+    from alma.core.paper_tiers import full_tier_sql
 
+    # Same scope as the defect map (ingest row 6): an orphan has no target, so
+    # it is in Health's universe only when it is FULL itself.
+    tier = f" AND {full_tier_sql('')}"
     # SQL only PRUNES; `is_component_row` still decides. The prefilter is the two
     # ways a row can possibly be a component (a stamped `component_type`, or a
     # component work_type), so this stays a small read on a health hot path
@@ -279,7 +283,7 @@ def count_linkable_orphan_components(conn: sqlite3.Connection) -> int:
             "SELECT doi, work_type, preprint_source, component_type FROM papers "
             "WHERE parent_paper_id IS NULL AND ("
             "COALESCE(TRIM(component_type), '') <> '' "
-            f"OR LOWER(TRIM(COALESCE(work_type, ''))) IN ({placeholders}))",
+            f"OR LOWER(TRIM(COALESCE(work_type, ''))) IN ({placeholders})){tier}",
             sorted(COMPONENT_WORK_TYPES),
         ).fetchall()
     except sqlite3.OperationalError:

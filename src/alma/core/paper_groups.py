@@ -1287,7 +1287,22 @@ def settle_new_paper_group(
         return pid
     if str(component_type or "").strip():
         parent = str(parent_paper_id or "").strip()
-        if parent:
+        if not parent:
+            # The caller may not have resolved the parent (the importer settles a
+            # row that already carried its type), or the parent arrived after the
+            # first delivery. Ask the one rule that links orphans, so ingest order
+            # never leaves a linkable orphan for Health (ingest row 6).
+            from alma.core.components import resolve_orphan_component_parent
+
+            row = conn.execute(
+                "SELECT doi, work_type FROM papers WHERE id = ? AND COALESCE(parent_paper_id, '') = ''",
+                (pid,),
+            ).fetchone()
+            if row is not None:
+                parent = str(
+                    resolve_orphan_component_parent(conn, doi=row["doi"], work_type=row["work_type"]) or ""
+                ).strip()
+        if parent and parent != pid:
             absorb_paper_group(conn, pid, parent, reason=reason)
             return resolve_paper_root_id(conn, pid, strict=False)
         purge_orphan_subordinate_state(conn, pid)
@@ -1489,20 +1504,39 @@ def paper_group_defect_map(
 
     Every defect counts one occurrence per paper except ``subordinate_sidecars``,
     which counts the child's leftover sidecar ROWS (a single child can hold many).
+
+    Scope (ingest row 6): the maintained universe Health divides by. A defect
+    counts when the flagged row is FULL, or when the row it points at is FULL (a
+    broken pointer into a maintained paper is that paper's defect). A LIGHT row
+    pointing at nothing maintained is never counted, like every other Health
+    number; it is still a row in the corpus and the repair still fixes it.
     """
+    from alma.core.paper_tiers import FULL
+
     ledger: dict[str, dict[str, int]] = {}
+    rows = conn.execute(
+        "SELECT id, doi, journal, work_type, preprint_source, canonical_paper_id, "
+        "parent_paper_id, component_type, status, rating, reading_status, notes, ingest_tier FROM papers"
+    ).fetchall()
+    by_id = {str(row["id"]): row for row in rows}
+
+    def in_scope(paper_id: str) -> bool:
+        row = by_id.get(paper_id)
+        if row is None:
+            return False
+        if str(row["ingest_tier"] or FULL) == FULL:
+            return True
+        target = by_id.get(
+            str(row["canonical_paper_id"] or "").strip() or str(row["parent_paper_id"] or "").strip()
+        )
+        return target is not None and str(target["ingest_tier"] or FULL) == FULL
 
     def flag(paper_id: str, defect: str, occurrences: int = 1) -> None:
-        if occurrences <= 0:
+        if occurrences <= 0 or not in_scope(paper_id):
             return
         entry = ledger.setdefault(paper_id, {})
         entry[defect] = entry.get(defect, 0) + occurrences
 
-    rows = conn.execute(
-        "SELECT id, doi, journal, work_type, preprint_source, canonical_paper_id, "
-        "parent_paper_id, component_type, status, rating, reading_status, notes FROM papers"
-    ).fetchall()
-    by_id = {str(row["id"]): row for row in rows}
     kept_as_papers = not_component_ids(conn)
     for row in rows:
         pid = str(row["id"])
