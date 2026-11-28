@@ -137,6 +137,7 @@ class DerivedCache:
         ttl_s: float,
         soft_fingerprint: Callable[[], Hashable] | None = None,
         revalidate: Revalidation | None = None,
+        rebuild_budget_s: float | None = None,
     ) -> T:
         """Return the value for ``key``, building it at most once at a time.
 
@@ -152,6 +153,19 @@ class DerivedCache:
         current = fingerprint()
         soft = soft_fingerprint() if soft_fingerprint is not None else None
         entry = self._fresh(key, current, ttl_s)
+        if entry is None and rebuild_budget_s and revalidate is not None:
+            # Rebuild budget (light mode, heavy values): a value built less than
+            # `rebuild_budget_s` ago is served after a taste change, also to the
+            # warm job, and stays recorded until the budget has passed. On a
+            # Raspberry Pi each rebuild took 1-5 min and every rating started one
+            # (117 Pi runs 4-5).
+            built = self._entries.get(key)
+            if built is not None and time.monotonic() - built.built_at < rebuild_budget_s:
+                with self._guard:
+                    self._pending[key] = revalidate
+                if not _STRICT.get():
+                    revalidate.request()
+                return built.value
         if entry is None and revalidate is not None and _PAGE_READ.get() and not _STRICT.get():
             # A page read takes the value already built, even after a taste change or
             # its TTL: rebuilding it here kept the Authors page 1-5 min on a Pi (117

@@ -750,6 +750,7 @@ def cached_author_signal_context(db: sqlite3.Connection) -> AuthorSignalContext:
 def _cached_stable_context(db: sqlite3.Connection) -> AuthorSignalContext:
     return cached_taste_value(
         db, "author_signal_context", _build_shared_author_signal_context, taste_stamp=paper_taste_fingerprint,
+        heavy=True,
     )
 
 
@@ -843,6 +844,7 @@ def build_discovery_author_affinity(
         "discovery_author_affinity",
         lambda conn: _affinity_from_context(_cached_stable_context(conn)),
         taste_stamp=paper_taste_fingerprint,
+        heavy=True,
     )
 
 

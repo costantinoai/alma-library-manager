@@ -121,6 +121,7 @@ def compute_ppr_variants(
         lambda conn, scopes, walk_alpha, k: _compute_ppr_variants(conn, seed_scopes=scopes, alpha=walk_alpha, top_k=k),
         key=(tuple(sorted(seed_scopes)), float(alpha), cached_k),
         inputs_stamp=_ppr_inputs_stamp,
+        heavy=True,
     )
     out: dict[str, dict[str, float]] = {}
     for scope in seed_scopes:
