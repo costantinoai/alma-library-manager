@@ -12,10 +12,16 @@ Configuration is resolved via:
 4. Plugin config: config/slack.json or config/slack.config (api_token, default_channel)
 """
 
+import json
 import logging
 import os
 import re
+import threading
+import time
 from datetime import datetime, timezone
+from functools import lru_cache
+from types import SimpleNamespace
+from typing import Any
 
 from alma.core.author_names import parse_author_names
 from alma.core.url_safety import web_link
@@ -103,6 +109,152 @@ def _is_slack_refusal(exc: Exception) -> bool:
     return isinstance(exc, SlackApiError)
 
 
+# ----------------------------------------------------------------------
+# The one Slack client
+# ----------------------------------------------------------------------
+#
+# One ``slack_sdk`` WebClient per token for the whole process (alerts, the
+# Inbox capture sweep, the plugin's checks), so Slack's per-workspace limits are
+# met by one client instead of a new one per notifier. Every attempt it sends is
+# a row in the outgoing-call ledger (``core.call_log``, source ``slack``), and a
+# 429 is waited out for Slack's Retry-After up to the transport's ceiling
+# (``http_sources.MAX_RETRY_AFTER_SECONDS``); a longer pause ends the call with
+# its 429 (``SlackApiError``, error ``ratelimited``), never a silent skip.
+
+SLACK_SOURCE = "slack"
+#: How many times one Slack call waits out a 429 before it fails.
+SLACK_RATE_LIMIT_RETRIES = 2
+# Slack answers most errors as HTTP 200 with ``ok: false``; these say the token
+# itself was refused (the ledger then records the key as not accepted).
+_TOKEN_REFUSALS = frozenset(
+    {"invalid_auth", "not_authed", "account_inactive", "token_revoked", "token_expired"}
+)
+
+_WEB_CLIENTS: dict[str, Any] = {}
+_WEB_CLIENTS_LOCK = threading.Lock()
+
+
+def slack_web_client(token: str) -> Any:
+    """The process's one ``slack_sdk`` WebClient for ``token`` (built on first use)."""
+    from alma.core.provider_pacing import key_fingerprint
+
+    key = key_fingerprint([token])
+    with _WEB_CLIENTS_LOCK:
+        client = _WEB_CLIENTS.get(key)
+        if client is None:
+            from slack_sdk.http_retry import default_retry_handlers
+
+            client = _logged_web_client_class()(
+                token=token,
+                retry_handlers=[*default_retry_handlers(), _rate_limit_handler()],
+            )
+            _WEB_CLIENTS[key] = client
+        return client
+
+
+def _retry_after_seconds(headers: Any) -> float:
+    """Slack's Retry-After in seconds (1 s when it sent none)."""
+    for name, value in dict(headers or {}).items():
+        if str(name).lower() == "retry-after":
+            raw = value[0] if isinstance(value, (list, tuple)) and value else value
+            try:
+                return max(0.0, float(raw))
+            except (TypeError, ValueError):
+                return 1.0
+    return 1.0
+
+
+def _rate_limit_handler() -> Any:
+    """A 429 handler: wait Slack's Retry-After, at most the transport's ceiling."""
+    from slack_sdk.http_retry import RetryHandler
+
+    from alma.core import http_deadline
+    from alma.core.http_sources import MAX_RETRY_AFTER_SECONDS
+
+    class _SlackRateLimitHandler(RetryHandler):
+        def _can_retry(self, *, state, request, response=None, error=None) -> bool:  # noqa: ANN001
+            if response is None or response.status_code != 429:
+                return False
+            wait = _retry_after_seconds(response.headers)
+            if wait > MAX_RETRY_AFTER_SECONDS:
+                logger.warning(
+                    "Slack asked for a %.0f s pause (HTTP 429); not waiting, the call fails", wait
+                )
+                return False
+            return True
+
+        def prepare_for_next_attempt(self, *, state, request, response=None, error=None) -> None:  # noqa: ANN001
+            state.next_attempt_requested = True
+            wait = _retry_after_seconds(response.headers if response is not None else None)
+            logger.info("Slack rate limit (HTTP 429): waiting %.1f s before retrying", wait)
+            http_deadline.deadline_sleep(wait)
+            state.increment_current_attempt()
+
+    return _SlackRateLimitHandler(max_retry_count=SLACK_RATE_LIMIT_RETRIES)
+
+
+@lru_cache(maxsize=1)
+def _logged_web_client_class() -> type:
+    """``WebClient`` whose every HTTP attempt is a row in the outgoing-call ledger.
+
+    ``_perform_urllib_http_request_internal`` is where ``slack_sdk`` sends one
+    attempt (its retry loop calls it again), so each attempt is one row.
+    """
+    from urllib.error import HTTPError
+
+    from slack_sdk import WebClient
+
+    from alma.core.http_sources import record_sdk_call
+
+    class _LoggedWebClient(WebClient):
+        def _perform_urllib_http_request_internal(self, url, req):  # noqa: ANN001, ANN202
+            started = time.monotonic()
+            headers = dict(req.header_items())
+            method = req.get_method()
+            try:
+                resp = super()._perform_urllib_http_request_internal(url, req)
+            except HTTPError as exc:
+                # The body stays unread for slack_sdk, which reads it next.
+                answered = SimpleNamespace(
+                    status_code=exc.code, headers=_lower_keys(exc.headers.items() if exc.headers else ()), content=None,
+                )
+                record_sdk_call(SLACK_SOURCE, method=method, url=url, headers=headers, started=started,
+                                response=answered)
+                raise
+            except Exception as exc:
+                record_sdk_call(SLACK_SOURCE, method=method, url=url, headers=headers, started=started, error=exc)
+                raise
+            body = resp.get("body")
+            answer_error = _answer_error(body)
+            answered = SimpleNamespace(
+                status_code=resp.get("status"), headers=_lower_keys((resp.get("headers") or {}).items()), content=body,
+            )
+            record_sdk_call(SLACK_SOURCE, method=method, url=url, headers=headers, started=started,
+                            response=answered, answer_error=answer_error,
+                            key_rejected=answer_error in _TOKEN_REFUSALS)
+            return resp
+
+    return _LoggedWebClient
+
+
+def _lower_keys(items: Any) -> dict[str, Any]:
+    """Response headers keyed in lower case, as the ledger reads them."""
+    return {str(name).lower(): value for name, value in items}
+
+
+def _answer_error(body: Any) -> str | None:
+    """Slack's ``error`` code from an ``ok: false`` body, else None."""
+    if not isinstance(body, str) or not body.startswith("{"):
+        return None
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        return None
+    if isinstance(payload, dict) and payload.get("ok") is False:
+        return str(payload.get("error") or "ok_false")
+    return None
+
+
 class SlackNotifier:
     """Send rich Block Kit messages to Slack channels.
 
@@ -123,7 +275,6 @@ class SlackNotifier:
     ) -> None:
         self._token = token
         self._default_channel = default_channel
-        self._client = None  # lazy-initialized WebClient
         # Cache: user-supplied name (channel name OR display name) → Slack channel ID.
         # Avoids re-listing on every send within a single process lifetime.
         self._resolved_channel_cache: dict[str, str] = {}
@@ -144,7 +295,7 @@ class SlackNotifier:
     # ------------------------------------------------------------------
 
     def _get_client(self):
-        """Return a ``slack_sdk.WebClient``, creating it on first use.
+        """Return the process's one ``slack_sdk`` WebClient for this token.
 
         Raises:
             RuntimeError: If no token was provided.
@@ -152,19 +303,12 @@ class SlackNotifier:
         from alma.core.network_policy import require_network_access
 
         require_network_access("slack")
-        if self._client is not None:
-            return self._client
-
         if not self._token:
             raise RuntimeError(
                 "Slack token is not configured. Set SLACK_TOKEN env var "
                 "or configure slack_token in Settings."
             )
-
-        from slack_sdk import WebClient
-
-        self._client = WebClient(token=self._token)
-        return self._client
+        return slack_web_client(self._token)
 
     # ------------------------------------------------------------------
     # Public API
