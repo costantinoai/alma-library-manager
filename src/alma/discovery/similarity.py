@@ -117,6 +117,40 @@ def _tokenize_lexical_terms(text: str) -> list[str]:
     return [tok for tok in re.split(r"[^a-z0-9]+", str(text or "").lower()) if len(tok) >= 3]
 
 
+#: Source name of a Hugging Face hub row in the outgoing-call ledger.
+HF_HUB_SOURCE = "huggingface_hub"
+_hub_calls_logged = False
+_hub_calls_lock = threading.Lock()
+
+
+def _log_hub_calls() -> None:
+    """Make every Hugging Face hub request a row in the outgoing-call ledger. Idempotent.
+
+    ``huggingface_hub`` sends through a ``requests`` session from its backend
+    factory (``transformers`` and ``adapters`` download through it too). The
+    factory is replaced by one that builds the library's own default session
+    (read from ``configure_http_backend``'s default, the public way to it) and
+    hooks it (``http_sources.log_requests_session_calls``). The network switch
+    and the scheduler's admission still decide whether a download starts
+    (:meth:`SpecterEmbedder._load_model`).
+    """
+    global _hub_calls_logged
+    with _hub_calls_lock:
+        if _hub_calls_logged:
+            return
+        import inspect
+
+        from huggingface_hub import configure_http_backend
+
+        from alma.core.http_sources import log_requests_session_calls
+
+        default_factory = inspect.signature(configure_http_backend).parameters["backend_factory"].default
+        configure_http_backend(
+            backend_factory=lambda: log_requests_session_calls(default_factory(), HF_HUB_SOURCE)
+        )
+        _hub_calls_logged = True
+
+
 def _extract_scholarly_terms(*parts: str, limit: int = 10) -> list[str]:
     weighted_terms: Counter = Counter()
     for idx, part in enumerate(parts):
@@ -758,12 +792,14 @@ class SpecterEmbedder:
         path: ``adapters`` drops ``local_files_only`` on its own hub lookup
         (``pull_from_hf_model_hub`` calls ``snapshot_download`` without it), so
         a repo id there always asks the hub. It is resolved first because it is
-        the cheapest file to miss.
+        the cheapest file to miss. Every hub request is a row in the
+        outgoing-call ledger (:func:`_log_hub_calls`).
         """
         from adapters import AutoAdapterModel
         from huggingface_hub import snapshot_download
         from transformers import AutoTokenizer
 
+        _log_hub_calls()
         adapter_dir = snapshot_download(self._adapter_name, local_files_only=local_files_only)
         tokenizer = AutoTokenizer.from_pretrained(self._model_name, local_files_only=local_files_only)
         model = AutoAdapterModel.from_pretrained(self._model_name, local_files_only=local_files_only)
