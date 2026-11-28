@@ -50,7 +50,7 @@ from alma.core.identifier_resolution import (
     scholar_url_for_id,
 )
 from alma.core.operations import OperationOutcome, OperationRunner
-from alma.core.resolution import _author_name_alignment, resolve_paper_openalex_work
+from alma.core.resolution import _author_name_alignment
 from alma.core.resolution import (
     get_author_sample_titles as _shared_get_author_sample_titles,
 )
@@ -1313,31 +1313,30 @@ def _follow_author_from_paper_lookup(
 ) -> dict[str, Any]:
     """The follow's network part, in its job: resolve the paper, then the author, then follow.
 
-    1. the paper through the paper resolver (its authorships may name the author
-       with an OpenAlex id: then it is the fast path's follow);
+    1. the paper through THE paper route (`application/ingest.resolve_identities`,
+       one paid OpenAlex title search at most; its OpenAlex authorships may name
+       the author with an OpenAlex id: then it is the fast path's follow);
     2. otherwise the author through THE identity ladder, with the paper's title
        as the sample; the one writer stores what it found;
     3. no stable id at all fails the job loudly with the reason.
     """
     from alma.api.scheduler import add_job_log
-    from alma.openalex.client import upsert_work_sidecars
+    from alma.application.ingest import intent_for_paper, resolve_identities
+    from alma.core.time import utcnow_iso
+    from alma.openalex.client import _normalize_work, upsert_work_sidecars
 
     paper_row = db.execute(
-        "SELECT id, title, authors, abstract, doi, openalex_id, year, publication_date, journal, url FROM papers WHERE id = ?",
+        "SELECT id, title, doi, openalex_id, semantic_scholar_id, semantic_scholar_corpus_id, year, journal, url "
+        "FROM papers WHERE id = ?",
         (paper_id,),
     ).fetchone()
     if not paper_row:
         raise RuntimeError(f"Paper {paper_id} no longer exists")
-    paper_resolution = resolve_paper_openalex_work(
-        {
-            **{
-                key: str(paper_row[key] or "").strip()
-                for key in ("id", "title", "authors", "abstract", "doi", "openalex_id", "publication_date", "journal", "url")
-            },
-            "year": paper_row["year"],
-        }
+    (paper_resolution,) = resolve_identities(
+        [intent_for_paper(paper_row)], observed_at=utcnow_iso(), title_search_budget=1
     )
-    resolved_work = paper_resolution.work or {}
+    openalex_record = paper_resolution.record("openalex")
+    resolved_work = _normalize_work(openalex_record.raw) if openalex_record and openalex_record.raw else {}
     if resolved_work:
         def _persist_paper() -> None:
             db.execute(
@@ -1376,9 +1375,10 @@ def _follow_author_from_paper_lookup(
         run_write_unit(db, _persist_paper, label="follow_from_paper:paper_enrich")
     add_job_log(
         job_id,
-        f"Paper resolved: {'found' if resolved_work else 'not found'} ({paper_resolution.reason or 'no reason'})",
+        f"Paper in OpenAlex: {'found' if resolved_work else 'not found'} "
+        f"(OpenAlex {paper_resolution.status_for('openalex')})",
         step="paper_resolution",
-        data={"openalex_id": resolved_work.get("openalex_id"), "source": paper_resolution.source},
+        data={"openalex_id": resolved_work.get("openalex_id"), "steps": paper_resolution.steps},
     )
 
     authorship = _best_publication_author_match(db, paper_id=paper_id, author_name=author_name)

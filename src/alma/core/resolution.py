@@ -1,11 +1,11 @@
-"""Shared author-matching helpers and the (legacy) paper resolver.
+"""Shared author-matching helpers and the preprint identifier extractors.
 
 The author identity ladder lives in ``application/author_identity.py`` (ledger
 106 step 6d): THE resolver. This module keeps the matching helpers it reuses
-(local authorship candidates, the one name-alignment rule, candidate merge,
-hydration and pick) and ``resolve_paper_openalex_work``, a second paper
-resolver that folds into ``application/ingest.resolve_identities`` next
-(ledger 106, owner order "6d first, then (i), (ii)").
+(local authorship candidates, THE person-name rule, candidate merge, hydration
+and pick) and the arXiv / bioRxiv extractors. Papers resolve through ONE route,
+``application/ingest.resolve_identities`` (ledger 106 item (ii) folded this
+module's old paper resolver into it; `tests/test_paper_resolver_one_owner.py`).
 """
 
 from __future__ import annotations
@@ -13,32 +13,24 @@ from __future__ import annotations
 import logging
 import re
 import sqlite3
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
-from typing import Any
+from typing import Any, TypeVar
 
-from alma.core.author_names import parse_author_names
+from alma.core.author_names import first_last_name
 from alma.core.fetch_outcome import SourceRequestError
 from alma.core.identifier_resolution import normalize_orcid
 from alma.core.utils import normalize_doi
 from alma.core.utils import normalize_text as _normalize_text
-from alma.discovery.semantic_scholar import search_papers as search_semantic_papers
 from alma.openalex.client import (
     _normalize_openalex_author_id,
-    _normalize_work,
-    batch_fetch_works_by_dois,
-    batch_fetch_works_by_openalex_ids,
     fetch_authors_outcome,
-    search_works_by_title,
 )
-from alma.openalex.http import get_client
 
 logger = logging.getLogger(__name__)
 
-# Flip interactive title resolution to the free-but-slow S2-first order when
-# fewer than this many OpenAlex credits remain (paid `?search` ≈ 0.3 s/paper
-# vs S2 ≈ 6 s/paper, measured 2026-07-04 on the real corpus).
-_TITLE_SEARCH_BUDGET_RESERVE = 100
+T = TypeVar("T")
 
 
 @dataclass(slots=True)
@@ -47,16 +39,6 @@ class ResolutionEvidence:
     detail: str
     score: float = 0.0
     payload: dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass(slots=True)
-class PaperResolutionResult:
-    work: dict[str, Any] | None
-    source: str | None
-    reason: str | None
-    confidence: float
-    evidence: list[ResolutionEvidence] = field(default_factory=list)
-    semantic_candidate: dict[str, Any] | None = None
 
 
 def _pick_top_candidate(candidates: list[dict[str, Any]], min_score: float, min_margin: float) -> dict[str, Any] | None:
@@ -140,8 +122,40 @@ def get_author_sample_titles(
     return [str(row["title"] if isinstance(row, sqlite3.Row) else row[0] or "").strip() for row in rows if str(row["title"] if isinstance(row, sqlite3.Row) else row[0] or "").strip()]
 
 
+#: The lowest alignment at which two spellings may name one person: a shared
+#: surname with the same first name, a first initial, or a first-name prefix of
+#: three letters or more ("Jon" / "Jonathan"), or a compound surname of which
+#: the other spelling keeps a part ("Maria Garcia" / "Maria Garcia Lopez").
+#: The same tokens in another order ("Doe Jane" / "Jane Doe") reach it too.
+#: Two full first names that only share an initial ("John" / "Jane",
+#: 0.62-0.72) are below it.
+_SAME_PERSON_ALIGNMENT = 0.74
+
+
 def _person_name_tokens(name: str) -> list[str]:
-    return [token for token in _normalize_text(name).split() if token]
+    """Lower-case name tokens in "First Last" order ("Doe, Jane" reads as "Jane Doe")."""
+    return [token for token in _normalize_text(first_last_name(name)).split() if token]
+
+
+def _compound_surname_match(a: list[str], b: list[str]) -> bool:
+    """True when one spelling keeps part of the other's compound surname.
+
+    "Maria Garcia" / "Maria Garcia Lopez", "M. Garcia" / "Maria Garcia Lopez":
+    the given names agree (equal, or an initial and a full name) and every
+    surname token of the shorter name appears, in order, in the longer name's
+    surname part. "John Doe" / "Jane Doe" never gets here (same last token).
+    """
+    shorter, longer = sorted((a, b), key=len)
+    if len(shorter) < 2:
+        return False
+    given_short, given_long = shorter[0], longer[0]
+    if not (
+        given_short == given_long
+        or (min(len(given_short), len(given_long)) == 1 and given_short[0] == given_long[0])
+    ):
+        return False
+    surname = iter(longer[1:])
+    return all(token in surname for token in shorter[1:])  # in order: `in` consumes the iterator
 
 
 def _author_name_alignment(author_name: str, candidate_name: str) -> float:
@@ -152,13 +166,18 @@ def _author_name_alignment(author_name: str, candidate_name: str) -> float:
         return 0.0
     if source_tokens == candidate_tokens:
         return 1.0
+    if sorted(source_tokens) == sorted(candidate_tokens):
+        # The same tokens in another order ("Doe Jane" / "Jane Doe": surname
+        # first, no comma) name one person; never more than the bar.
+        return _SAME_PERSON_ALIGNMENT
 
     source_first = source_tokens[0]
     candidate_first = candidate_tokens[0]
     source_last = source_tokens[-1]
     candidate_last = candidate_tokens[-1]
     if source_last != candidate_last:
-        return 0.0
+        # A compound surname one spelling shortened ("Garcia" in "Garcia Lopez").
+        return _SAME_PERSON_ALIGNMENT if _compound_surname_match(source_tokens, candidate_tokens) else 0.0
 
     seq_ratio = SequenceMatcher(None, " ".join(source_tokens), " ".join(candidate_tokens)).ratio()
     if source_first == candidate_first:
@@ -171,6 +190,34 @@ def _author_name_alignment(author_name: str, candidate_name: str) -> float:
             return max(0.86, min(0.94, seq_ratio))
         return max(0.62, min(0.72, seq_ratio))
     return 0.0
+
+
+def same_person_name(author_name: str, candidate_name: str) -> bool:
+    """THE yes/no form of the person-name rule (`_author_name_alignment`)."""
+    return _author_name_alignment(author_name, candidate_name) >= _SAME_PERSON_ALIGNMENT
+
+
+#: Two candidates whose alignments are closer than this are a tie: no pick.
+#: A tie links nobody on purpose: a new row is cheap to merge later, a wrong
+#: link silently files one person's papers under another.
+_SAME_PERSON_TIE_MARGIN = 0.05
+
+
+def pick_same_person(author_name: str, candidates: Iterable[tuple[str, T]]) -> T | None:
+    """The one candidate THE rule reads as ``author_name``'s person, or None.
+
+    ``candidates`` are ``(name, item)`` pairs. The best alignment must reach
+    the same-person bar and lead the next by `_SAME_PERSON_TIE_MARGIN` (the
+    ladder's `_pick_top_candidate`): "J. Doe" with a John and a Jane Doe is a
+    tie, so nobody is picked.
+    """
+    ranked = sorted(
+        ({"score": _author_name_alignment(author_name, name), "item": item} for name, item in candidates),
+        key=lambda candidate: candidate["score"],
+        reverse=True,
+    )
+    top = _pick_top_candidate(ranked, min_score=_SAME_PERSON_ALIGNMENT, min_margin=_SAME_PERSON_TIE_MARGIN)
+    return top["item"] if top else None
 
 
 def _candidate_sources(candidate: dict[str, Any]) -> set[str]:
@@ -227,7 +274,7 @@ def score_authorship_candidates(author_name: str, authorship_rows: list[Any]) ->
             name_score = 4.25
         elif alignment >= 0.82:
             name_score = 3.5
-        elif alignment >= 0.74:
+        elif alignment >= _SAME_PERSON_ALIGNMENT:
             name_score = 2.75
         else:
             continue
@@ -426,59 +473,17 @@ def _hydrate_openalex_author_candidates(
     return out
 
 
-def _title_variants(title: str) -> list[str]:
-    base = (title or "").strip()
-    if not base:
-        return []
-    variants = [base]
-    no_brackets = re.sub(r"[\(\[\{].*?[\)\]\}]", " ", base)
-    no_brackets = re.sub(r"\s+", " ", no_brackets).strip(" .,:;")
-    if no_brackets and no_brackets not in variants:
-        variants.append(no_brackets)
-    for sep in (":", " - ", " – ", " — "):
-        if sep in no_brackets:
-            head = no_brackets.split(sep, 1)[0].strip(" .,:;")
-            if len(head) >= 20 and head not in variants:
-                variants.append(head)
-    normalized = _normalize_text(base)
-    if normalized and normalized not in variants:
-        variants.append(normalized)
-    return variants[:5]
-
-
-def _doi_variants(doi_raw: str) -> list[str]:
-    raw = (doi_raw or "").strip()
-    if not raw:
-        return []
-    values = [
-        raw,
-        normalize_doi(raw) or "",
-        re.sub(r"^https?://(dx\.)?doi\.org/", "", raw, flags=re.IGNORECASE),
-        re.sub(r"^doi:\s*", "", raw, flags=re.IGNORECASE),
-    ]
-    out: list[str] = []
-    seen: set[str] = set()
-    for value in values:
-        cleaned = (value or "").strip()
-        key = cleaned.lower()
-        if not cleaned or key in seen:
-            continue
-        seen.add(key)
-        out.append(cleaned)
-    return out
-
-
 def extract_arxiv_id(text: str) -> str | None:
     """First arXiv id in *text* (``2401.12345`` / ``1706.03762v5``), or None.
 
-    THE owner of arXiv id extraction — `library.enrichment` and
-    `application.inbound_capture` both call this rather than keeping their own
-    regexes. `library.enrichment` used to carry a byte-identical copy, and when
-    this one was corrupted (every ``\\d`` written as ``\\\\d``, which in a raw
-    string matches a literal backslash) the duplicate kept working, so nothing
-    surfaced that arXiv resolution here had been dead: `_preprint_hints` handed
-    back an empty ``synthetic_dois`` for every preprint, and the
-    ``10.48550/arXiv.*`` lookup was never attempted. One owner, one regex.
+    THE owner of arXiv id extraction — `application.ingest.intent_for_paper`
+    and `application.inbound_capture` both call this rather than keeping their
+    own regexes. `library.enrichment` used to carry a byte-identical copy, and
+    when this one was corrupted (every ``\\d`` written as ``\\\\d``, which in a
+    raw string matches a literal backslash) the duplicate kept working, so
+    nothing surfaced that arXiv resolution had been dead: no preprint got its
+    ``10.48550/arXiv.*`` DOI, so that lookup was never attempted. One owner,
+    one regex.
     """
     raw = (text or "").strip()
     if not raw:
@@ -518,349 +523,3 @@ def extract_biorxiv_doi(text: str) -> str | None:
     if match:
         return normalize_doi(match.group(1))
     return None
-
-
-def _preprint_hints(pub: dict[str, Any]) -> dict[str, Any]:
-    combined = " ".join(
-        [
-            str(pub.get("doi") or "").strip(),
-            str(pub.get("url") or "").strip(),
-            str(pub.get("title") or "").strip(),
-            str(pub.get("journal") or "").strip(),
-        ]
-    )
-    arxiv_id = extract_arxiv_id(combined)
-    biorxiv_doi = extract_biorxiv_doi(combined)
-    synthetic_dois: list[str] = []
-    if arxiv_id:
-        synthetic_dois.append(f"10.48550/arXiv.{arxiv_id}")
-    if biorxiv_doi:
-        synthetic_dois.append(biorxiv_doi)
-    return {
-        "looks_preprint": bool(arxiv_id or biorxiv_doi or "arxiv" in combined.lower() or "biorxiv" in combined.lower()),
-        "synthetic_dois": synthetic_dois,
-    }
-
-
-def _author_tokens(authors_raw: str) -> set[str]:
-    tokens: set[str] = set()
-    for name in parse_author_names(authors_raw)[:8]:
-        pieces = [piece for piece in re.split(r"\s+", name) if piece]
-        if not pieces:
-            continue
-        tokens.add(pieces[-1].lower())
-        if len(pieces) > 1:
-            tokens.add(pieces[0].lower())
-    return tokens
-
-
-def _score_openalex_work_candidate(candidate: dict[str, Any], pub: dict[str, Any]) -> float:
-    candidate_title = str(candidate.get("display_name") or "").strip()
-    input_title = str(pub.get("title") or "").strip()
-    if not candidate_title or not input_title:
-        return 0.0
-
-    title_a = _normalize_text(input_title)
-    title_b = _normalize_text(candidate_title)
-    if not title_a or not title_b:
-        return 0.0
-
-    title_score = SequenceMatcher(None, title_a, title_b).ratio() * 6.0
-    if title_a == title_b:
-        title_score += 2.0
-    elif title_a in title_b or title_b in title_a:
-        title_score += 1.0
-
-    year_score = 0.0
-    try:
-        src_year = int(pub.get("year")) if pub.get("year") is not None else None
-        candidate_year = int(candidate.get("publication_year")) if candidate.get("publication_year") is not None else None
-        if src_year is not None and candidate_year is not None:
-            if src_year == candidate_year:
-                year_score = 1.5
-            elif abs(src_year - candidate_year) <= 1:
-                year_score = 0.7
-    except Exception:
-        pass
-
-    doi_score = 0.0
-    src_doi = normalize_doi(pub.get("doi") or "")
-    candidate_doi = normalize_doi(candidate.get("doi") or "")
-    if src_doi and candidate_doi and src_doi == candidate_doi:
-        doi_score = 3.0
-
-    author_score = 0.0
-    src_tokens = _author_tokens(str(pub.get("authors") or ""))
-    candidate_tokens: set[str] = set()
-    for authorship in (candidate.get("authorships") or [])[:10]:
-        author_name = str(((authorship or {}).get("author") or {}).get("display_name") or "").strip()
-        for token in re.split(r"\s+", author_name):
-            if token:
-                candidate_tokens.add(token.lower())
-    if src_tokens and candidate_tokens:
-        author_score = min(2.0, 0.8 * len(src_tokens.intersection(candidate_tokens)))
-
-    return round(title_score + year_score + doi_score + author_score, 3)
-
-
-def _score_semantic_candidate(candidate: dict[str, Any], pub: dict[str, Any]) -> float:
-    title = str(candidate.get("title") or "").strip()
-    input_title = str(pub.get("title") or "").strip()
-    if not title or not input_title:
-        return 0.0
-    title_score = SequenceMatcher(None, _normalize_text(input_title), _normalize_text(title)).ratio() * 5.0
-    doi_score = 2.5 if normalize_doi(candidate.get("doi") or "") and normalize_doi(candidate.get("doi") or "") in {normalize_doi(pub.get("doi") or ""), normalize_doi(pub.get("url") or "")} else 0.0
-    author_score = min(1.5, 0.75 * len(_author_tokens(str(pub.get("authors") or "")).intersection(_author_tokens(str(candidate.get("authors") or "")))))
-    year_score = 0.0
-    try:
-        if pub.get("year") is not None and candidate.get("year") is not None:
-            src_year = int(pub.get("year"))
-            cand_year = int(candidate.get("year"))
-            if src_year == cand_year:
-                year_score = 1.0
-            elif abs(src_year - cand_year) <= 1:
-                year_score = 0.4
-    except Exception:
-        pass
-    return round(title_score + doi_score + author_score + year_score, 3)
-
-
-def resolve_paper_openalex_work(
-    pub: dict[str, Any],
-    *,
-    title_search_cache: dict[str, dict[str, Any] | None] | None = None,
-    doi_prefetch: dict[str, dict[str, Any]] | None = None,
-) -> PaperResolutionResult:
-    """Resolve a paper to a normalized OpenAlex work using multiple bridges."""
-    evidence: list[ResolutionEvidence] = []
-    title = str(pub.get("title") or "").strip()
-    title_key = _normalize_text(title)
-    hints = _preprint_hints(pub)
-
-    openalex_id = str(pub.get("openalex_id") or "").strip()
-    if openalex_id:
-        work = batch_fetch_works_by_openalex_ids([openalex_id]).get(_normalize_openalex_author_id(openalex_id))  # type: ignore[arg-type]
-        if not work:
-            normalized_work_id = str(openalex_id).rstrip("/").split("/")[-1]
-            work = batch_fetch_works_by_openalex_ids([normalized_work_id]).get(normalized_work_id)
-        if work:
-            evidence.append(ResolutionEvidence("provided_openalex", "Paper already had an OpenAlex id", 12.0))
-            return PaperResolutionResult(
-                work=_normalize_work(work),
-                source="openalex_id",
-                reason=None,
-                confidence=1.0,
-                evidence=evidence,
-            )
-
-    if doi_prefetch:
-        for doi_try in _doi_variants(str(pub.get("doi") or "")) + list(hints.get("synthetic_dois") or []):
-            normalized = (normalize_doi(doi_try) or doi_try).strip().lower()
-            if normalized and normalized in doi_prefetch:
-                evidence.append(ResolutionEvidence("doi_prefetch", f"Prefetched DOI hit for {normalized}", 11.0))
-                return PaperResolutionResult(
-                    work=_normalize_work(doi_prefetch[normalized]),
-                    source="doi_prefetch",
-                    reason=None,
-                    confidence=0.98,
-                    evidence=evidence,
-                )
-
-    doi_candidates = _doi_variants(str(pub.get("doi") or "")) + list(hints.get("synthetic_dois") or [])
-    if doi_candidates:
-        by_doi = batch_fetch_works_by_dois(doi_candidates, batch_size=min(len(doi_candidates), 10), max_workers=1)
-        for doi_try in doi_candidates:
-            normalized = (normalize_doi(doi_try) or doi_try).strip().lower()
-            work = by_doi.get(normalized)
-            if work:
-                evidence.append(ResolutionEvidence("openalex_doi", f"Resolved paper by DOI {normalized}", 11.5))
-                return PaperResolutionResult(
-                    work=_normalize_work(work),
-                    source="doi",
-                    reason=None,
-                    confidence=0.99,
-                    evidence=evidence,
-                )
-
-    if title_search_cache is not None and title_key and title_key in title_search_cache:
-        cached = title_search_cache[title_key]
-        if cached is not None:
-            evidence.append(ResolutionEvidence("title_cache", f"Resolved from cached title match for '{title[:80]}'", 9.0))
-            return PaperResolutionResult(
-                work=cached,
-                source="title_cached",
-                reason=None,
-                confidence=0.9,
-                evidence=evidence,
-            )
-        return PaperResolutionResult(
-            work=None,
-            source=None,
-            reason="not_found_cached",
-            confidence=0.0,
-            evidence=evidence,
-        )
-
-    # Adaptive title-search order (2026-07-04, benchmarked on the real
-    # corpus): OpenAlex `?search` resolves at ~0.3 s/paper but costs $1.00/1k;
-    # S2 `/paper/search` is free but ~6 s/paper (server-side throttling well
-    # past its nominal 1 RPS). These interactive resolution paths (imports,
-    # enrich-all) run OpenAlex-first while the daily budget is healthy — the
-    # user is waiting — and flip to free-S2-first when credits run low.
-    top_semantic: dict[str, Any] | None = None
-    # A title search that failed (outage, 429) is kept apart from "searched,
-    # nothing matched": the result is then `source_unavailable`, never
-    # `not_found`, and the miss is not cached (ledger 106 step 2c).
-    source_errors: list[SourceRequestError] = []
-
-    def _try_semantic_bridge() -> PaperResolutionResult | None:
-        """Free path: S2 title search, then bridge to OpenAlex via DOI."""
-        nonlocal top_semantic
-        try:
-            semantic_candidates = (
-                search_semantic_papers(title, limit=8, raise_on_rate_limit=True) if title else []
-            )
-        except SourceRequestError as exc:
-            source_errors.append(exc)
-            return None
-        for candidate in semantic_candidates:
-            candidate["score"] = _score_semantic_candidate(candidate, pub)
-        semantic_candidates.sort(key=lambda item: float(item.get("score") or 0.0), reverse=True)
-        top_semantic = _pick_top_candidate(semantic_candidates, min_score=4.2, min_margin=0.6)
-        if not top_semantic:
-            return None
-        semantic_dois = _doi_variants(str(top_semantic.get("doi") or ""))
-        if semantic_dois:
-            bridged = batch_fetch_works_by_dois(semantic_dois, batch_size=min(len(semantic_dois), 10), max_workers=1)
-            for doi_try in semantic_dois:
-                normalized = (normalize_doi(doi_try) or doi_try).strip().lower()
-                work = bridged.get(normalized)
-                if work:
-                    normalized_work = _normalize_work(work)
-                    if title_search_cache is not None and title_key:
-                        title_search_cache[title_key] = normalized_work
-                    evidence.append(
-                        ResolutionEvidence(
-                            "semantic_to_openalex",
-                            f"Semantic Scholar bridged this paper back to OpenAlex via DOI {normalized}",
-                            float(top_semantic.get("score") or 0.0),
-                        )
-                    )
-                    return PaperResolutionResult(
-                        work=normalized_work,
-                        source="semantic_doi_bridge",
-                        reason=None,
-                        confidence=min(0.9, round(float(top_semantic.get("score") or 0.0) / 7.5, 3)),
-                        evidence=evidence,
-                        semantic_candidate=top_semantic,
-                    )
-        # Strong S2 match but no OpenAlex bridge: remember it and still give
-        # the other source a chance before settling for it (tail below).
-        evidence.append(
-            ResolutionEvidence(
-                "semantic_only_match",
-                f"Semantic Scholar found a strong candidate for '{title[:80]}' but no OpenAlex bridge was available",
-                float(top_semantic.get("score") or 0.0),
-            )
-        )
-        return None
-
-    def _try_openalex_title_scored() -> PaperResolutionResult | None:
-        """Paid path: OpenAlex title-variant searches, scored + margin-gated."""
-        openalex_candidates: dict[str, dict[str, Any]] = {}
-        for query in _title_variants(title):
-            try:
-                found = search_works_by_title(query, per_page=10)
-            except SourceRequestError as exc:
-                source_errors.append(exc)
-                return None  # one failed variant: OpenAlex did not answer this title
-            for candidate in found:
-                candidate_id = str(candidate.get("id") or "").strip()
-                if candidate_id:
-                    openalex_candidates[candidate_id] = candidate
-        if not openalex_candidates:
-            return None
-        ranked = sorted(
-            (
-                (
-                    candidate_id,
-                    _score_openalex_work_candidate(candidate, pub),
-                    candidate,
-                )
-                for candidate_id, candidate in openalex_candidates.items()
-            ),
-            key=lambda item: item[1],
-            reverse=True,
-        )
-        top_id, top_score, top_candidate = ranked[0]
-        second_score = ranked[1][1] if len(ranked) > 1 else -1.0
-        min_score = 3.6 if hints.get("looks_preprint") else 4.5
-        min_margin = 0.4 if hints.get("looks_preprint") else 0.75
-        if top_score >= min_score and (len(ranked) == 1 or (top_score - second_score) >= min_margin):
-            normalized = _normalize_work(top_candidate)
-            if title_search_cache is not None and title_key:
-                title_search_cache[title_key] = normalized
-            evidence.append(ResolutionEvidence("openalex_title_scored", f"Scored OpenAlex title candidates for '{title[:80]}'", top_score))
-            return PaperResolutionResult(
-                work=normalized,
-                source="title_scored",
-                reason=None,
-                confidence=min(0.95, round(top_score / 8.0, 3)),
-                evidence=evidence,
-            )
-        evidence.append(
-            ResolutionEvidence(
-                "openalex_title_ambiguous",
-                f"OpenAlex title search for '{title[:80]}' was ambiguous",
-                top_score,
-            )
-        )
-        return None
-
-    openalex_first = not get_client().budget_drained(reserve=_TITLE_SEARCH_BUDGET_RESERVE)
-    attempts = (
-        (_try_openalex_title_scored, _try_semantic_bridge)
-        if openalex_first
-        else (_try_semantic_bridge, _try_openalex_title_scored)
-    )
-    for attempt in attempts:
-        resolved = attempt()
-        if resolved is not None:
-            return resolved
-
-    if source_errors and not top_semantic:
-        evidence.append(
-            ResolutionEvidence(
-                "title_search_unavailable",
-                "; ".join(str(exc)[:120] for exc in source_errors),
-                0.0,
-            )
-        )
-        return PaperResolutionResult(
-            work=None,
-            source=None,
-            reason="source_unavailable",
-            confidence=0.0,
-            evidence=evidence,
-        )
-    if title_search_cache is not None and title_key and not source_errors:
-        title_search_cache[title_key] = None
-    if top_semantic:
-        # Neither the S2 DOI bridge nor the OpenAlex title search produced an
-        # OpenAlex record — settle for the S2-only match (pre-inversion
-        # semantics preserved).
-        return PaperResolutionResult(
-            work=None,
-            source=None,
-            reason="semantic_match_without_openalex_bridge",
-            confidence=min(0.75, round(float(top_semantic.get("score") or 0.0) / 7.5, 3)),
-            evidence=evidence,
-            semantic_candidate=top_semantic,
-        )
-    return PaperResolutionResult(
-        work=None,
-        source=None,
-        reason="not_found",
-        confidence=0.0,
-        evidence=evidence,
-    )
