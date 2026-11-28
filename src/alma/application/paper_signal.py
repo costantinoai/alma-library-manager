@@ -599,11 +599,10 @@ def refresh_library_signal(db: sqlite3.Connection) -> dict:
     import time
 
     from alma.core.derived_cache import database_key
-    from alma.core.sql_helpers import corpus_growth_fingerprint, taste_state_fingerprint
+    from alma.core.sql_helpers import taste_inputs_stamp
 
     key = database_key(db)
-    taste = taste_state_fingerprint(db)
-    corpus = corpus_growth_fingerprint(db)
+    taste, corpus = taste_inputs_stamp(db)
     now = time.monotonic()
     with _signal_state_lock:
         last = _last_signal_state.get(key)

@@ -219,6 +219,18 @@ def taste_state_fingerprint(conn: sqlite3.Connection) -> tuple:
     return tuple(parts)
 
 
+def taste_inputs_stamp(conn: sqlite3.Connection) -> tuple[tuple, tuple]:
+    """``(taste, corpus)`` fingerprints for a job that WRITES a taste-derived value.
+
+    The cached values go through :func:`cached_taste_value`; a writer of a
+    stored taste-derived column (the Library signal job,
+    ``paper_signal.refresh_library_signal``) reads the same two fingerprints
+    here to decide whether its inputs moved, so "what counts as a taste change"
+    keeps one definition.
+    """
+    return taste_state_fingerprint(conn), corpus_growth_fingerprint(conn)
+
+
 def corpus_growth_fingerprint(conn: sqlite3.Connection) -> tuple:
     """MAX(rowid) of every corpus table a taste-derived value reads.
 
