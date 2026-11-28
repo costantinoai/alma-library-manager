@@ -19,7 +19,7 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 from alma.core import addons
-from alma.core.author_names import parse_author_names, surname
+from alma.core.author_names import parse_author_names, same_person_name, surname
 from alma.core.time import utcnow
 from alma.core.utils import doi_version, doi_work_stem, normalize_title_key
 
@@ -496,17 +496,30 @@ def _drop_version_author_duplicates(conn: sqlite3.Connection, loser_id: str, roo
     a person listed only on the preprint keeps the paper. Many new names in one
     merge are logged as a sign the rows were not versions of one work.
     """
-    root_names = {
-        _author_name_key(r[0])
-        for r in conn.execute("SELECT display_name FROM publication_authors WHERE paper_id = ?", (root_id,))
-    }
+    root_rows = conn.execute(
+        "SELECT display_name, openalex_id FROM publication_authors WHERE paper_id = ?", (root_id,)
+    ).fetchall()
+    root_names = {_author_name_key(r[0]) for r in root_rows}
     root_names.discard("")
     if not root_names:
         return  # a root without authors takes the version's list as is
+    root_display = [str(r[0] or "") for r in root_rows if str(r[0] or "").strip()]
+    root_ids = {str(r[1] or "").strip().upper() for r in root_rows} - {""}
+
+    def same_person(name: str, author_id: str) -> bool:
+        # Same OpenAlex profile, same name key, or a name variant of a listed
+        # person ("Y. LeCun" ~ "Yann LeCun"): the matcher the authorship check
+        # judges with, so a merge does not stack what the check calls the same.
+        if str(author_id or "").strip().upper() in root_ids:
+            return True
+        if _author_name_key(name) in root_names:
+            return True
+        return any(same_person_name(name, other) for other in root_display)
+
     rows = conn.execute(
-        "SELECT rowid, display_name FROM publication_authors WHERE paper_id = ?", (loser_id,)
+        "SELECT rowid, display_name, openalex_id FROM publication_authors WHERE paper_id = ?", (loser_id,)
     ).fetchall()
-    same_people = [r[0] for r in rows if _author_name_key(r[1]) in root_names]
+    same_people = [r[0] for r in rows if same_person(str(r[1] or ""), str(r[2] or ""))]
     for chunk_start in range(0, len(same_people), 400):
         chunk = same_people[chunk_start:chunk_start + 400]
         conn.execute(
@@ -522,13 +535,32 @@ def _drop_version_author_duplicates(conn: sqlite3.Connection, loser_id: str, roo
         )
 
 
+def _version_verdict_step(step: Any, root_id: str) -> bool:
+    """Run one step of the merge-time authorship verdict. A failure writes no
+    verdict (the paper stays unverified and Health keeps counting it) and never
+    stops the merge itself; it is logged loudly."""
+    try:
+        return bool(step())
+    except sqlite3.Error as exc:
+        logger.warning("version-merge authorship verdict skipped for %s: %s", root_id, exc)
+        return False
+
+
 def _repoint_table(
     conn: sqlite3.Connection, table: str, loser_id: str, root_id: str
 ) -> int:
     if not table_has_paper_id(conn, table):
         return 0
     try:
+        explained = False
         if table == "publication_authors":
+            # Ingest row 7: a stack the move itself creates is a known version
+            # merge, recorded now instead of waiting for an OpenAlex check.
+            from alma.services import health_authorship_check as authorship_check
+
+            explained = _version_verdict_step(
+                lambda: authorship_check.version_rows_explained(conn, root_id, loser_id), root_id
+            )
             _drop_version_author_duplicates(conn, loser_id, root_id)
         conn.execute(
             f"UPDATE OR IGNORE {table} SET paper_id = ? WHERE paper_id = ?",
@@ -537,6 +569,8 @@ def _repoint_table(
         deleted = conn.execute(
             f"DELETE FROM {table} WHERE paper_id = ?", (loser_id,)
         ).rowcount
+        if explained:
+            _version_verdict_step(lambda: authorship_check.record_version_merge_verdict(conn, root_id), root_id)
         return max(0, int(deleted or 0))
     except sqlite3.OperationalError as exc:
         logger.debug("paper-group repoint skipped on %s: %s", table, exc)
