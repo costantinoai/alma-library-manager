@@ -2304,6 +2304,20 @@ def _suggestion_inputs_stamp(db: sqlite3.Connection) -> tuple:
     return tuple(parts)
 
 
+def author_suggestion_rail_stamp(db: sqlite3.Connection, *, limit: int) -> str:
+    """When the cached rail of ``limit`` was last built, as a string ("" = never).
+
+    The materialized Health authors view puts it in its fingerprint, so Health
+    rebuilds after the rail does and never shows counts from an older rail than
+    the one the Authors page reads (118 row 17: Health showed 0, then 16, one
+    idle period later). Pure read of the in-process cache; never builds.
+    """
+    from alma.core.derived_cache import DERIVED, database_key
+
+    built = DERIVED.built_at(("author_suggestions", int(limit), database_key(db)))
+    return "" if built is None else repr(built)
+
+
 def list_author_suggestions(
     db: sqlite3.Connection,
     *,

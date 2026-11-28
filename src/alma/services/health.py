@@ -1560,11 +1560,20 @@ def assess_authors(conn: sqlite3.Connection) -> dict[str, Any]:
     follow_sev, _, follow_reason = _count_severity(
         n_followed_unresolved, warn_at=1, crit_at=None, noun="followed-but-unresolved authors"
     )
-    # Informational, never escalating: a thin suggestion is a missing-evidence
-    # gap the repair closes on its own schedule, not a broken identity.
+    # A suggestion is a co-author you do not follow (followed authors are never
+    # suggested; following one queues its full-history backfill). Fewer than two
+    # of its papers in the corpus is how every co-author of a saved paper starts:
+    # a known state, never an issue, and ingest does not seed it (118 row 17,
+    # like the unmatched co-authors of row 10). The seed repair stays available
+    # and keeps its own pool (`maintenance.count_thin_suggested_authors`).
+    thin_known = (thin_fixable or 0) + (thin_exhausted or 0) if thin_ok else None
     if thin_ok:
-        thin_sev, _, thin_reason = _count_severity(
-            thin_fixable, warn_at=None, crit_at=None, noun="suggested authors needing papers"
+        thin_sev = "ok"
+        thin_reason = (
+            f"{thin_known} suggested authors have fewer than two papers in the corpus: "
+            "a known state for co-authors you do not follow, not counted."
+            if thin_known
+            else "Every suggested author has at least two papers in the corpus."
         )
     else:
         thin_sev = "warning"
@@ -1634,22 +1643,30 @@ def assess_authors(conn: sqlite3.Connection) -> dict[str, Any]:
             key="authors.needing_papers",
             entity="author",
             label="Suggested authors needing papers",
-            count=thin_fixable if thin_ok else None,
+            # Nothing here is outstanding: every thin suggestion is the known
+            # slice (`exhausted`), like `authors.no_match`'s co-authors.
+            count=0 if thin_ok else None,
             total=total,
             state=DIM_MEASURED if thin_ok else DIM_ERROR,
             severity=thin_sev,
             severity_reason=thin_reason,
-            # Tried-and-terminal subset: OpenAlex holds fewer than two works for
-            # them, so no repair can place them. Split out (never counted as
-            # outstanding) so this row converges to 0 instead of nagging.
-            exhausted=thin_exhausted if thin_ok else None,
+            exhausted=thin_known or None,
             explanation=(
-                f"{thin_fixable} suggested authors have fewer than two papers in the corpus."
-                + (
-                    f" A further {thin_exhausted} were checked, but the source could not "
-                    "supply enough papers; seeding will not retry them automatically."
-                    if thin_exhausted
-                    else ""
+                (
+                    f"{thin_known} suggested authors (co-authors you do not follow) have "
+                    "fewer than two papers in the corpus. That is how a co-author of a "
+                    "saved paper starts, so it is not counted."
+                    + (
+                        f" Seeding can add papers for {thin_fixable} of them if you want to "
+                        "judge those suggestions."
+                        if thin_fixable
+                        else ""
+                    )
+                    + (
+                        f" For {thin_exhausted} the source has no more papers."
+                        if thin_exhausted
+                        else ""
+                    )
                 )
                 if thin_ok
                 else unmeasured_reason(thin_ok, what="Suggested-author paper coverage")
@@ -1900,7 +1917,19 @@ _HEALTH_AUTHORS_FINGERPRINT_SQL = """
 #             net of OpenAlex-verified false positives) + `authorship_check`.
 # 2026.11-2: `authors.no_match` counts followed authors; a co-author nobody
 #             follows with no match is the known slice (ingest row 10).
-_AUTHOR_HEALTH_LOGIC_VERSION = "2026.11-2"
+# 2026.11-3: `authors.needing_papers` counts thin suggestions as the known
+#             slice, not as issues; the view's fingerprint carries the
+#             suggestion rail's build stamp (118 row 17).
+_AUTHOR_HEALTH_LOGIC_VERSION = "2026.11-3"
+
+
+def _authors_fingerprint_extra(conn: sqlite3.Connection) -> str:
+    """The suggestion rail Health reads is an in-process cache no SQL aggregate
+    sees: when it is rebuilt, the authors view is stale too."""
+    from alma.application.authors import SUGGESTION_REVIEW_WINDOW, author_suggestion_rail_stamp
+
+    return author_suggestion_rail_stamp(conn, limit=SUGGESTION_REVIEW_WINDOW)
+
 
 mv.register(
     mv.View(
@@ -1910,6 +1939,7 @@ mv.register(
         ),
         build_fn=assess_authors,
         operation_key="materialize.health.authors",
+        fingerprint_extra=_authors_fingerprint_extra,
     )
 )
 
