@@ -5,6 +5,7 @@ import { ExternalLink, FileSearch, LibraryBig, MessageSquare, PlugZap } from 'lu
 import {
   getApiErrorMessage,
   getPluginConfig,
+  isStillRunning,
   listPlugins,
   setPluginEnabled,
   sweepInboxNow,
@@ -167,6 +168,10 @@ function PluginSetup({ plugin }: { plugin: PluginInfo }) {
   const captureMutation = useMutation({
     mutationFn: sweepInboxNow,
     onSuccess: (result) => {
+      if (isStillRunning(result)) {
+        toast({ title: 'Slack capture still running', description: 'Its result will show in Activity.' })
+        return
+      }
       const captured = result?.captured ?? 0
       toast({
         title: captured

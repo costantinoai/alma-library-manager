@@ -4815,10 +4815,19 @@ export interface InboxSweepResult {
   captured: number
   channels: InboxSweepChannel[]
   errors?: { channel: string; error: string }[]
+  /** The job's verdict line ("Connected to #alma-inbox. No new links to capture."). */
+  message?: string
 }
 
-export function sweepInboxNow(): Promise<InboxSweepResult> {
-  return api.post<InboxSweepResult>('/inbox/sweep')
+/**
+ * Check the capture channels now. The sweep runs as an Activity job; this
+ * waits for it. A channel that could not be read fails the job, so the
+ * promise rejects with the action that fixes it; a sweep still running when
+ * the wait ends resolves as `JobStillRunning`.
+ */
+export async function sweepInboxNow(): Promise<InboxSweepResult | JobStillRunning> {
+  const envelope = await api.post<JobEnvelope>('/inbox/sweep')
+  return waitForActionJob<InboxSweepResult>(envelope.job_id, { timeoutMs: 120_000 })
 }
 
 export type UndoAspect = 'membership' | 'rating' | 'reading' | 'all' | 'last' | 'inbox'

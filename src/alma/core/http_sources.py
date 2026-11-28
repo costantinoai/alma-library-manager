@@ -1571,3 +1571,133 @@ def openalex_usage_delta(before: dict[str, Any], after: dict[str, Any]) -> dict[
         "openalex_credits_remaining": after.get("credits_remaining"),
         "openalex_summary": after.get("summary"),
     }
+
+
+# --- Clients a third-party SDK owns ---------------------------------------------
+#
+# A few integrations talk through a library that opens its own connections:
+# `scholarly` (Google Scholar) and `pyzotero` (Zotero) through an httpx client,
+# the Hugging Face hub (model files) through a requests session. They cannot be
+# sent through `SourceHttpClient._send` without rewriting the library, so they
+# are not paced or retried here. What they must not do is reach out unseen
+# (owner, ledger 106 item i: "We need to know what is reaching out"): each
+# helper below hooks the library's own client so every response it gets is one
+# row in the outgoing-call ledger, attributed to the job or request that made
+# it, with the same secret stripping as every other row. Limits, stated so the
+# ledger is read right: the library's own retries are rows of attempt 1 each,
+# and with an httpx or requests hook an attempt that got no response at all (a
+# refused connection, a timeout) raises in the library without a row. Slack's
+# client is wrapped where it sends one attempt (``slack.client``), so its
+# failed connections are rows too.
+
+_SDK_LOGGED_ATTR = "_alma_call_log_source"
+
+
+def record_sdk_call(
+    source: str,
+    *,
+    method: str,
+    url: str,
+    headers: Any,
+    started: float,
+    response: Any = None,
+    error: BaseException | None = None,
+    read_failure_body: Callable[[], Any] | None = None,
+    answer_error: str | None = None,
+    key_rejected: bool = False,
+) -> None:
+    """One ledger row for one call an SDK client made. Never raises.
+
+    ``response`` is anything with ``status_code``, ``headers`` and (for a
+    failure) ``content``; ``error`` ends an attempt that got no response.
+    ``read_failure_body`` reads a failed response's body first, so its excerpt
+    is kept; a success is never read here, because the library may still be
+    streaming a large body (a model file). ``answer_error`` / ``key_rejected``:
+    an error inside a 2xx body (see ``call_log.record_attempt``).
+    """
+    try:
+        failed = response is not None and (
+            bool(answer_error) or not 200 <= int(getattr(response, "status_code", 0) or 0) < 300
+        )
+        if failed and read_failure_body is not None:
+            read_failure_body()
+        record_attempt(
+            source=source,
+            method=method,
+            url=url,
+            headers=dict(headers or {}),
+            attempt=1,
+            started=started,
+            response=response,
+            error=error,
+            body_read=failed,
+            answer_error=answer_error,
+            key_rejected=key_rejected,
+        )
+    except Exception:  # noqa: BLE001 — the ledger never fails the call it describes
+        logger.warning("Outgoing-call log could not describe a %s call", source, exc_info=True)
+
+
+def log_httpx_client_calls(client: Any, source: str) -> Any:
+    """Record every response ``client`` (an ``httpx.Client`` an SDK owns) receives.
+
+    Adds an event hook pair (public httpx API); idempotent per client. Returns
+    the client, so a factory can wrap what it builds.
+    """
+    if client is None or getattr(client, _SDK_LOGGED_ATTR, None) == source:
+        return client
+    import weakref
+
+    started_at: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+    def _on_request(request: Any) -> None:
+        started_at[request] = time.monotonic()
+
+    def _on_response(response: Any) -> None:
+        request = response.request
+        record_sdk_call(
+            source,
+            method=str(request.method),
+            url=str(request.url),
+            headers=request.headers,
+            started=started_at.pop(request, time.monotonic()),
+            response=response,
+            read_failure_body=response.read,
+        )
+
+    hooks = client.event_hooks
+    client.event_hooks = {
+        "request": [*hooks.get("request", []), _on_request],
+        "response": [*hooks.get("response", []), _on_response],
+    }
+    setattr(client, _SDK_LOGGED_ATTR, source)
+    return client
+
+
+def log_requests_session_calls(session: requests.Session, source: str) -> requests.Session:
+    """Record every response ``session`` (a ``requests.Session`` an SDK uses) receives.
+
+    Adds a response hook (public requests API); idempotent per session. A
+    streamed success is never read, so a large download is not buffered.
+    """
+    if getattr(session, _SDK_LOGGED_ATTR, None) == source:
+        return session
+
+    def _on_response(response: Any, *args: Any, **kwargs: Any) -> Any:
+        elapsed = getattr(response, "elapsed", None)
+        seconds = elapsed.total_seconds() if elapsed is not None else 0.0
+        request = response.request
+        record_sdk_call(
+            source,
+            method=str(getattr(request, "method", "GET") or "GET"),
+            url=str(getattr(request, "url", "") or response.url),
+            headers=getattr(request, "headers", None),
+            started=time.monotonic() - seconds,
+            response=response,
+            read_failure_body=lambda: response.content,
+        )
+        return response
+
+    session.hooks.setdefault("response", []).append(_on_response)
+    setattr(session, _SDK_LOGGED_ATTR, source)
+    return session

@@ -180,7 +180,7 @@ timer; these exist so the loop is observable and forceable. See
 
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/inbox/sweep` | Poll the capture channels now. Idempotent — messages are keyed `(channel, external_id)`, so pressing twice cannot duplicate a paper. 400 when no channel is configured. |
+| `POST` | `/inbox/sweep` | Poll the capture channels now, as an Activity job (`inbox.capture_sweep_manual`): the response is the job envelope, the counts are the job's result, and a channel that cannot be read fails the job with the action that fixes it. Idempotent — messages are keyed `(channel, external_id)`, so pressing twice cannot duplicate a paper. 400 when no channel is configured. |
 | `POST` | `/inbox/messages/{id}/action` | Archive (`{"action":"archive"}`, answers at once) or retry a failed capture with `{"action":"retry","replacement_link":…}`: an Activity job (`inbox.capture.retry:<id>`, envelope) resolves the link and updates the record; the outcome is the job `result`, and a link that still resolves to nothing fails the job |
 
 Triage uses the canonical paper-action route: `POST /papers/{id}/action` with

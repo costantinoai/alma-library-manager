@@ -10,11 +10,9 @@ Do not add hardcoded paths here.
 import logging
 import os
 import sqlite3
-import threading
 import time
 from concurrent.futures import as_completed
 
-from scholarly import scholarly
 from tqdm import tqdm
 
 from alma.core.author_identity import canonical_author_oid
@@ -62,43 +60,28 @@ def _get_default_db_dir():
 DEFAULT_DB_DIR = _get_default_db_dir()
 DEFAULT_DB_PATH = os.path.join(DEFAULT_DB_DIR, DB_NAME)
 
-# Each thread receives its own Scholarly session to avoid cross-thread
-# interference that previously resulted in closed-client errors.
-thread_local = threading.local()
-
-
 def get_scholarly_client():
-    """Return a thread-local :mod:`scholarly` client instance.
+    """Return the one :mod:`scholarly` client (``core.scholar_access``).
 
-    The `scholarly` library is not thread-safe, so sharing a single client across
-    threads can result in the underlying HTTP session being closed unexpectedly.
-    By maintaining a distinct client per thread we keep requests isolated and
-    avoid concurrent access issues.
+    Raises when the network switch is off or the client cannot be used, so a
+    Scholar refresh fails loudly instead of returning nothing. Every page it
+    fetches is a row in the outgoing-call ledger.
     """
+    from alma.core.scholar_access import scholarly_for_publications
 
-    from alma.core.network_policy import require_network_access
-
-    require_network_access("google_scholar")
-    client = getattr(thread_local, "scholarly", None)
-    if client is None:
-        client = scholarly.__class__()
-        thread_local.scholarly = client
-    return client
+    return scholarly_for_publications()
 
 
 def reset_scholarly_session() -> None:
-    """Create a fresh :mod:`scholarly` session for the current thread.
+    """Replace the client's connections after Google Scholar closed one.
 
     When Google Scholar throttles requests, the underlying HTTP client may be
-    closed, causing subsequent requests to fail. Replacing the client within the
-    thread-local storage keeps the workflow resilient without affecting other
-    threads.
+    closed, causing subsequent requests to fail. The new sessions come from the
+    same logged factory (``scholar_access.new_scholar_session``).
     """
+    from alma.core.scholar_access import new_scholar_session
 
-    from alma.core.network_policy import require_network_access
-
-    require_network_access("google_scholar")
-    thread_local.scholarly = scholarly.__class__()
+    new_scholar_session()
 
 
 def _init_db(db_path: str) -> sqlite3.Connection:
@@ -317,10 +300,10 @@ def get_pubs_to_fetch(author_pubs, cached_pubs, from_year, args):
 def fetch_selected_pubs(pubs_to_fetch):
     """Fetch selected publications concurrently.
 
-    Each worker thread uses its own :mod:`scholarly` session, preventing shared
-    state from causing ``RuntimeError`` due to closed HTTP clients. The amount
-    of parallelism is intentionally limited to avoid overwhelming Google
-    Scholar.
+    The workers share the one :mod:`scholarly` client (its sessions are
+    process-wide; an httpx client is thread-safe), and a closed session is
+    replaced by ``reset_scholarly_session``. The amount of parallelism is
+    intentionally limited to avoid overwhelming Google Scholar.
 
     Args:
         pubs_to_fetch: Publications to enrich.
