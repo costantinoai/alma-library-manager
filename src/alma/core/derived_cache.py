@@ -172,6 +172,10 @@ class DerivedCache:
                 return entry.value
         asked = time.monotonic()
         with self._lock_for(key):
+            # Taste may have moved while this caller queued behind a slow
+            # build. Use the state it can read now, never the queued stamp.
+            current = fingerprint()
+            soft = soft_fingerprint() if soft_fingerprint is not None else None
             entry = self._fresh(key, current, ttl_s)
             if entry is not None and entry.soft == soft:
                 return entry.value
