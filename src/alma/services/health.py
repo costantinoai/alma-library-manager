@@ -144,9 +144,12 @@ PAPER_ATTENTION_PREDICATES: dict[str, str] = {
     ),
     "no_abstract": "abstract IS NULL OR LENGTH(TRIM(abstract)) < 40",
     "no_authors": "authors IS NULL OR LENGTH(TRIM(authors)) < 3",
+    # `not_openalex_resolved` is a known state, not a stuck one: every source
+    # answered (OpenAlex has no such work, or only Semantic Scholar knows it;
+    # `library.enrichment._openalex_answer`). Only a resolve still owed (a
+    # source failed, `pending_enrichment`) or a failure is stuck (ingest row 10).
     "enrichment_stuck": (
-        "openalex_resolution_status IN "
-        "('pending_enrichment', 'not_openalex_resolved', 'failed')"
+        "openalex_resolution_status IN ('pending_enrichment', 'failed')"
     ),
 }
 
@@ -210,10 +213,21 @@ _AUTHOR_STATUS_RANK: tuple[tuple[str, int], ...] = (
 # ``dismissed`` is the user's terminal "can't be identified — stop flagging"
 # acknowledgment: excluded here so an accepted author never re-surfaces as a
 # fixable gap (the exact-status counts already skip it, being a new status).
+_AUTHOR_FOLLOWED_SQL = "EXISTS (SELECT 1 FROM followed_authors fa WHERE fa.author_id = a.id)"
 _AUTHOR_FOLLOWED_UNRESOLVED_SQL = (
-    "EXISTS (SELECT 1 FROM followed_authors fa WHERE fa.author_id = a.id) "
+    f"{_AUTHOR_FOLLOWED_SQL} "
     "AND COALESCE(a.openalex_id, '') = '' "
     "AND COALESCE(a.id_resolution_status, '') != 'dismissed'"
+)
+
+# Author tier, like papers (ingest row 10): the authors Health maintains are
+# the followed ones, the people the user asked for. A background author (a
+# co-author written by ingest) whose name search found nothing is a KNOWN
+# state: the search ran and answered, and nobody needs that identity. It is
+# reported as the known slice, never as an issue. Errors and ambiguous
+# candidates stay issues for every author (a failure, or a decision).
+_AUTHOR_KNOWN_NO_MATCH_SQL = (
+    f"COALESCE(a.id_resolution_status, '') = 'no_match' AND NOT ({_AUTHOR_FOLLOWED_SQL})"
 )
 
 
@@ -245,7 +259,8 @@ def author_attention_where_sql() -> str:
     status_list = ", ".join(f"'{s}'" for s in AUTHOR_ATTENTION_STATUSES)
     return (
         f"{_AUTHOR_ACTIVE_SQL}\n"
-        f"           AND (COALESCE(a.id_resolution_status, '') IN ({status_list})\n"
+        f"           AND ((COALESCE(a.id_resolution_status, '') IN ({status_list})\n"
+        f"                 AND NOT ({_AUTHOR_KNOWN_NO_MATCH_SQL}))\n"
         f"           OR ({_AUTHOR_FOLLOWED_UNRESOLVED_SQL}))"
     )
 
@@ -1435,6 +1450,7 @@ def assess_authors(conn: sqlite3.Connection) -> dict[str, Any]:
     """
     total = 0
     n_error = n_no_match = n_review = n_followed_unresolved = 0
+    n_no_match_known = 0
     # H-10: the four status buckets OVERLAP (a followed author can also be an
     # 'error'), so their sum is an ISSUE count, not a head count. This separate
     # DISTINCT-row tally over the shared attention predicate is the honest
@@ -1449,7 +1465,10 @@ def assess_authors(conn: sqlite3.Connection) -> dict[str, Any]:
               SUM(CASE WHEN COALESCE(a.id_resolution_status, '') = 'error'
                        THEN 1 ELSE 0 END) AS n_error,
               SUM(CASE WHEN COALESCE(a.id_resolution_status, '') = 'no_match'
+                        AND NOT ({_AUTHOR_KNOWN_NO_MATCH_SQL})
                        THEN 1 ELSE 0 END) AS n_no_match,
+              SUM(CASE WHEN ({_AUTHOR_KNOWN_NO_MATCH_SQL})
+                       THEN 1 ELSE 0 END) AS n_no_match_known,
               SUM(CASE WHEN COALESCE(a.id_resolution_status, '') = 'needs_manual_review'
                        THEN 1 ELSE 0 END) AS n_review,
               SUM(CASE WHEN ({_AUTHOR_FOLLOWED_UNRESOLVED_SQL})
@@ -1464,6 +1483,7 @@ def assess_authors(conn: sqlite3.Connection) -> dict[str, Any]:
             total = int(row["total"] or 0)
             n_error = int(row["n_error"] or 0)
             n_no_match = int(row["n_no_match"] or 0)
+            n_no_match_known = int(row["n_no_match_known"] or 0)
             n_review = int(row["n_review"] or 0)
             n_followed_unresolved = int(row["n_followed_unresolved"] or 0)
             n_unique_attention = int(row["n_unique_attention"] or 0)
@@ -1521,8 +1541,13 @@ def assess_authors(conn: sqlite3.Connection) -> dict[str, Any]:
     # resolver never bridged is a warning even at count 1 (the user asked for it).
     err_sev, _, err_reason = _count_severity(n_error, warn_at=1, crit_at=10, noun="refresh errors")
     nomatch_sev, _, nomatch_reason = _count_severity(
-        n_no_match, warn_at=10, crit_at=None, noun="unmatched authors"
+        n_no_match, warn_at=10, crit_at=None, noun="unmatched followed authors"
     )
+    if n_no_match_known:
+        nomatch_reason += (
+            f" {n_no_match_known} co-authors you do not follow have no OpenAlex match: "
+            "a known state, not counted."
+        )
     review_sev, _, review_reason = _count_severity(
         n_review, warn_at=None, crit_at=None, noun="ambiguous authors"
     )
@@ -1557,9 +1582,18 @@ def assess_authors(conn: sqlite3.Connection) -> dict[str, Any]:
             label="No OpenAlex match",
             count=n_no_match,
             total=total,
+            exhausted=n_no_match_known or None,
             severity=nomatch_sev,
             severity_reason=nomatch_reason,
-            explanation=f"{n_no_match} authors returned zero OpenAlex candidates by name.",
+            explanation=(
+                f"{n_no_match} followed authors returned zero OpenAlex candidates by name."
+                + (
+                    f" {n_no_match_known} co-authors you do not follow got the same answer; "
+                    "the search ran, so they are a known state and not counted."
+                    if n_no_match_known
+                    else ""
+                )
+            ),
             impact="Without an OpenAlex id an author can't be tracked or deduped automatically.",
             extra_actions=_AUTHOR_REVIEW_ACTION,
         ),
@@ -1858,7 +1892,9 @@ _HEALTH_AUTHORS_FINGERPRINT_SQL = """
 #             layout row (task 67 C2); copy says semantic placement.
 # 2026.11-1: `papers.stacked_authorships` (more than one first/last author row,
 #             net of OpenAlex-verified false positives) + `authorship_check`.
-_AUTHOR_HEALTH_LOGIC_VERSION = "2026.11-1"
+# 2026.11-2: `authors.no_match` counts followed authors; a co-author nobody
+#             follows with no match is the known slice (ingest row 10).
+_AUTHOR_HEALTH_LOGIC_VERSION = "2026.11-2"
 
 mv.register(
     mv.View(
