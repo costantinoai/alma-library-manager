@@ -752,7 +752,13 @@ def _count_topic_normalize(conn: sqlite3.Connection, params=None) -> int:
 
 def _count_library_dedup(conn: sqlite3.Connection, params=None) -> int:
     """Cheap duplicate proxy: papers sharing a normalized DOI beyond the first.
-    A non-zero value means the destructive full dedup pass has real work."""
+    A non-zero value means the destructive full dedup pass has real work.
+
+    Scope (ingest row 6): a DOI group counts when it holds a maintained paper
+    (``maintained_paper_sql``, Health's universe). A FULL row with a LIGHT twin
+    is still a defect of the maintained paper; a group of LIGHT rows only is
+    outside every Health number, like the rest of the LIGHT tier."""
+    from alma.core.paper_tiers import maintained_paper_sql
     from alma.core.sql_helpers import standalone_paper_sql
 
     row = conn.execute(
@@ -761,7 +767,9 @@ def _count_library_dedup(conn: sqlite3.Connection, params=None) -> int:
             SELECT COUNT(*) AS c FROM papers p
             WHERE COALESCE(TRIM(doi), '') <> ''
               AND {standalone_paper_sql("p")}
-            GROUP BY lower(trim(doi)) HAVING COUNT(*) > 1
+            GROUP BY lower(trim(doi))
+            HAVING COUNT(*) > 1
+               AND SUM(CASE WHEN {maintained_paper_sql("p")} THEN 1 ELSE 0 END) > 0
         )
         """
     ).fetchone()

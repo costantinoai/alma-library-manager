@@ -144,9 +144,12 @@ PAPER_ATTENTION_PREDICATES: dict[str, str] = {
     ),
     "no_abstract": "abstract IS NULL OR LENGTH(TRIM(abstract)) < 40",
     "no_authors": "authors IS NULL OR LENGTH(TRIM(authors)) < 3",
+    # `not_openalex_resolved` is a known state, not a stuck one: every source
+    # answered (OpenAlex has no such work, or only Semantic Scholar knows it;
+    # `library.enrichment._openalex_answer`). Only a resolve still owed (a
+    # source failed, `pending_enrichment`) or a failure is stuck (ingest row 10).
     "enrichment_stuck": (
-        "openalex_resolution_status IN "
-        "('pending_enrichment', 'not_openalex_resolved', 'failed')"
+        "openalex_resolution_status IN ('pending_enrichment', 'failed')"
     ),
 }
 
@@ -210,10 +213,21 @@ _AUTHOR_STATUS_RANK: tuple[tuple[str, int], ...] = (
 # ``dismissed`` is the user's terminal "can't be identified — stop flagging"
 # acknowledgment: excluded here so an accepted author never re-surfaces as a
 # fixable gap (the exact-status counts already skip it, being a new status).
+_AUTHOR_FOLLOWED_SQL = "EXISTS (SELECT 1 FROM followed_authors fa WHERE fa.author_id = a.id)"
 _AUTHOR_FOLLOWED_UNRESOLVED_SQL = (
-    "EXISTS (SELECT 1 FROM followed_authors fa WHERE fa.author_id = a.id) "
+    f"{_AUTHOR_FOLLOWED_SQL} "
     "AND COALESCE(a.openalex_id, '') = '' "
     "AND COALESCE(a.id_resolution_status, '') != 'dismissed'"
+)
+
+# Author tier, like papers (ingest row 10): the authors Health maintains are
+# the followed ones, the people the user asked for. A background author (a
+# co-author written by ingest) whose name search found nothing is a KNOWN
+# state: the search ran and answered, and nobody needs that identity. It is
+# reported as the known slice, never as an issue. Errors and ambiguous
+# candidates stay issues for every author (a failure, or a decision).
+_AUTHOR_KNOWN_NO_MATCH_SQL = (
+    f"COALESCE(a.id_resolution_status, '') = 'no_match' AND NOT ({_AUTHOR_FOLLOWED_SQL})"
 )
 
 
@@ -245,7 +259,8 @@ def author_attention_where_sql() -> str:
     status_list = ", ".join(f"'{s}'" for s in AUTHOR_ATTENTION_STATUSES)
     return (
         f"{_AUTHOR_ACTIVE_SQL}\n"
-        f"           AND (COALESCE(a.id_resolution_status, '') IN ({status_list})\n"
+        f"           AND ((COALESCE(a.id_resolution_status, '') IN ({status_list})\n"
+        f"                 AND NOT ({_AUTHOR_KNOWN_NO_MATCH_SQL}))\n"
         f"           OR ({_AUTHOR_FOLLOWED_UNRESOLVED_SQL}))"
     )
 
@@ -854,6 +869,34 @@ def _count_uncovered_queued(conn: sqlite3.Connection, model: str | None = None) 
     return int((row["c"] if row else 0) or 0)
 
 
+def _count_missing_fields_queued(conn: sqlite3.Connection) -> dict[str, int]:
+    """Per field: maintained papers missing it whose OpenAlex metadata fetch is
+    enqueued but not yet attempted (ingest row 1, 41.3 for the per-field dims).
+
+    The metadata fetch fills every one of these fields at once, so a missing
+    field on a queued paper is work in progress, not a defect. Same field
+    predicates as the drilldown (``_DIMENSION_PREDICATES``) and the ONE shared
+    "queued" predicate the identity / S2 / local / coverage counts use, so the
+    card, its drilldown and its queued split cannot drift apart.
+    """
+    from alma.services.corpus_rehydrate import queued_metadata_exists_sql
+
+    fields = list(_MISSING_FIELD_META)
+    sums = ",\n".join(
+        f"SUM(CASE WHEN {_DIMENSION_PREDICATES[f'papers.missing_{field}']} THEN 1 ELSE 0 END) AS q_{field}"
+        for field in fields
+    )
+    row = conn.execute(
+        f"""
+        SELECT {sums}
+        FROM papers p
+        WHERE {maintained_paper_sql('p')}
+          AND {queued_metadata_exists_sql('p')}
+        """
+    ).fetchone()
+    return {field: int((row[f"q_{field}"] if row else 0) or 0) for field in fields}
+
+
 def _count_uncoverable(conn: sqlite3.Connection, model: str | None = None) -> int:
     """Standalone papers that can NEVER get an active-model vector (42.7):
     no vector now, no abstract to compute one locally, AND Semantic Scholar is
@@ -999,6 +1042,10 @@ def assess_corpus(conn: sqlite3.Connection) -> dict[str, Any]:
     uncoverable, _ = _safe_assess(
         "coverage_uncoverable", lambda: _count_uncoverable(conn)
     )
+    fields_queued, _ = _safe_assess(
+        "missing_fields_queued", lambda: _count_missing_fields_queued(conn)
+    )
+    fields_queued = fields_queued or {}
 
     dims: list[dict[str, Any]] = []
 
@@ -1080,9 +1127,24 @@ def assess_corpus(conn: sqlite3.Connection) -> dict[str, Any]:
         # the dimension's actionable count agrees with the repair op's pending.
         exhausted = int(exhausted_by_field.get(field) or 0)
         fixable = max(0, count - exhausted)
-        sev, st, reason = _gap_dim_args(
-            fixable, papers_total, impact=tier, ok=enr_ok, what=f"Papers {why}"
+        # Ingest row 1: the slice whose metadata fetch is queued is work in
+        # progress, graded like identity / S2 / local (41.3). Clamped to the
+        # fixable remainder so it can never make the card calmer than its gap.
+        field_queued = max(0, min(int(fields_queued.get(field) or 0), fixable))
+        sev, st, reason = _gap_dim_args_queued(
+            fixable,
+            papers_total,
+            impact=tier,
+            ok=enr_ok,
+            what=f"Papers {why}",
+            queued=field_queued,
         )
+        if enr_ok and count > 0 and fixable == 0:
+            # Every missing value is a known state: the sources were asked and
+            # have none. Nothing to fix, nothing in progress.
+            reason = (
+                f"All {count} are known gaps: the sources were asked and have no value."
+            )
         explanation = (
             f"{count} papers {why}."
             if enr_ok
@@ -1092,6 +1154,11 @@ def assess_corpus(conn: sqlite3.Connection) -> dict[str, Any]:
             explanation += (
                 f" {exhausted} were already fetched from OpenAlex, which has no value "
                 f"for them — only the remaining {fixable} can still be filled."
+            )
+        if enr_ok and field_queued:
+            explanation += (
+                f" {field_queued} are queued for the OpenAlex metadata fetch, "
+                "which fills them when it runs."
             )
         dims.append(
             _dimension(
@@ -1108,6 +1175,7 @@ def assess_corpus(conn: sqlite3.Connection) -> dict[str, Any]:
                 impact=impact,
                 repair_task=repair,
                 exhausted=exhausted if (enr_ok and exhausted) else None,
+                queued=field_queued if (enr_ok and field_queued) else None,
             )
         )
 
@@ -1328,9 +1396,10 @@ def assess_corpus(conn: sqlite3.Connection) -> dict[str, Any]:
 # v11→v12: relationship integrity now uses the full paper-group defect summary
 # and exposes the paper_group_reconcile repair operation.
 # v13→v14: dimensions expose backend-owned drilldown capability.
+# v15→v16: per-field metadata dims gained the queued split (ingest row 1).
 _HEALTH_CORPUS_FINGERPRINT_SQL = f"""
     SELECT
-      'health-logic-v15',
+      'health-logic-v16',
       (SELECT COUNT(*) FROM papers p WHERE {maintained_paper_sql('p')}),
       (SELECT COALESCE(MAX(updated_at),'') FROM papers),
       (SELECT COUNT(*) FROM paper_enrichment_status),
@@ -1381,6 +1450,7 @@ def assess_authors(conn: sqlite3.Connection) -> dict[str, Any]:
     """
     total = 0
     n_error = n_no_match = n_review = n_followed_unresolved = 0
+    n_no_match_known = 0
     # H-10: the four status buckets OVERLAP (a followed author can also be an
     # 'error'), so their sum is an ISSUE count, not a head count. This separate
     # DISTINCT-row tally over the shared attention predicate is the honest
@@ -1395,7 +1465,10 @@ def assess_authors(conn: sqlite3.Connection) -> dict[str, Any]:
               SUM(CASE WHEN COALESCE(a.id_resolution_status, '') = 'error'
                        THEN 1 ELSE 0 END) AS n_error,
               SUM(CASE WHEN COALESCE(a.id_resolution_status, '') = 'no_match'
+                        AND NOT ({_AUTHOR_KNOWN_NO_MATCH_SQL})
                        THEN 1 ELSE 0 END) AS n_no_match,
+              SUM(CASE WHEN ({_AUTHOR_KNOWN_NO_MATCH_SQL})
+                       THEN 1 ELSE 0 END) AS n_no_match_known,
               SUM(CASE WHEN COALESCE(a.id_resolution_status, '') = 'needs_manual_review'
                        THEN 1 ELSE 0 END) AS n_review,
               SUM(CASE WHEN ({_AUTHOR_FOLLOWED_UNRESOLVED_SQL})
@@ -1410,6 +1483,7 @@ def assess_authors(conn: sqlite3.Connection) -> dict[str, Any]:
             total = int(row["total"] or 0)
             n_error = int(row["n_error"] or 0)
             n_no_match = int(row["n_no_match"] or 0)
+            n_no_match_known = int(row["n_no_match_known"] or 0)
             n_review = int(row["n_review"] or 0)
             n_followed_unresolved = int(row["n_followed_unresolved"] or 0)
             n_unique_attention = int(row["n_unique_attention"] or 0)
@@ -1467,8 +1541,13 @@ def assess_authors(conn: sqlite3.Connection) -> dict[str, Any]:
     # resolver never bridged is a warning even at count 1 (the user asked for it).
     err_sev, _, err_reason = _count_severity(n_error, warn_at=1, crit_at=10, noun="refresh errors")
     nomatch_sev, _, nomatch_reason = _count_severity(
-        n_no_match, warn_at=10, crit_at=None, noun="unmatched authors"
+        n_no_match, warn_at=10, crit_at=None, noun="unmatched followed authors"
     )
+    if n_no_match_known:
+        nomatch_reason += (
+            f" {n_no_match_known} co-authors you do not follow have no OpenAlex match: "
+            "a known state, not counted."
+        )
     review_sev, _, review_reason = _count_severity(
         n_review, warn_at=None, crit_at=None, noun="ambiguous authors"
     )
@@ -1503,9 +1582,18 @@ def assess_authors(conn: sqlite3.Connection) -> dict[str, Any]:
             label="No OpenAlex match",
             count=n_no_match,
             total=total,
+            exhausted=n_no_match_known or None,
             severity=nomatch_sev,
             severity_reason=nomatch_reason,
-            explanation=f"{n_no_match} authors returned zero OpenAlex candidates by name.",
+            explanation=(
+                f"{n_no_match} followed authors returned zero OpenAlex candidates by name."
+                + (
+                    f" {n_no_match_known} co-authors you do not follow got the same answer; "
+                    "the search ran, so they are a known state and not counted."
+                    if n_no_match_known
+                    else ""
+                )
+            ),
             impact="Without an OpenAlex id an author can't be tracked or deduped automatically.",
             extra_actions=_AUTHOR_REVIEW_ACTION,
         ),
@@ -1804,7 +1892,9 @@ _HEALTH_AUTHORS_FINGERPRINT_SQL = """
 #             layout row (task 67 C2); copy says semantic placement.
 # 2026.11-1: `papers.stacked_authorships` (more than one first/last author row,
 #             net of OpenAlex-verified false positives) + `authorship_check`.
-_AUTHOR_HEALTH_LOGIC_VERSION = "2026.11-1"
+# 2026.11-2: `authors.no_match` counts followed authors; a co-author nobody
+#             follows with no match is the known slice (ingest row 10).
+_AUTHOR_HEALTH_LOGIC_VERSION = "2026.11-2"
 
 mv.register(
     mv.View(

@@ -186,6 +186,75 @@ def count_unverified(conn: sqlite3.Connection) -> int:
 
 
 # --------------------------------------------------------------------------
+# Verdict at version merge (ingest row 7): no network
+# --------------------------------------------------------------------------
+
+#: Stored ``reason`` of a verdict written by the version merge, not by OpenAlex.
+VERSION_MERGE_REASON = f"{PREPRINT_MERGE}:version_merge"
+
+
+def _stack_state(conn: sqlite3.Connection, paper_id: str) -> tuple[bool, str, str]:
+    """(stacked, verdict for the current rows, current rows key) of one paper."""
+    rows = conn.execute(
+        "SELECT openalex_id, position FROM publication_authors WHERE paper_id = ?", (paper_id,)
+    ).fetchall()
+    n_first = sum(1 for r in rows if r[1] == "first")
+    n_last = sum(1 for r in rows if r[1] == "last")
+    paper = conn.execute("SELECT openalex_id FROM papers WHERE id = ?", (paper_id,)).fetchone()
+    key = _rows_key(
+        len(rows), n_first, n_last,
+        [str(r[0] or "") for r in rows],
+        paper[0] if paper is not None else None,
+    )
+    stored = conn.execute(
+        "SELECT lookup_key, reason FROM paper_enrichment_status "
+        "WHERE paper_id = ? AND source = ? AND purpose = ?",
+        (paper_id, SOURCE, METADATA_PURPOSE),
+    ).fetchone()
+    verdict = verdict_of(stored[1]) if stored is not None and stored[0] == key else UNVERIFIED
+    return n_first > 1 or n_last > 1, verdict, key
+
+
+def version_rows_explained(conn: sqlite3.Connection, root_id: str, version_id: str) -> bool:
+    """Before a version's author rows move to its root: are both lists sound?
+
+    Sound = not stacked, or stacked with a false-positive verdict for the
+    current rows. Only then can a stack the move creates be explained by the
+    move itself. Read only.
+    """
+    for paper_id in (root_id, version_id):
+        stacked, verdict, _key = _stack_state(conn, paper_id)
+        if stacked and verdict not in FALSE_POSITIVE_VERDICTS:
+            return False
+    return True
+
+
+def record_version_merge_verdict(conn: sqlite3.Connection, root_id: str) -> bool:
+    """After the move: a root now stacked only by its version's rows gets the
+    ``preprint_merge`` verdict that the OpenAlex check would reach (the extra
+    first/last rows are the authors of a merged version), without a call.
+
+    The caller checked :func:`version_rows_explained` before the move. Writes
+    on the caller's connection inside its unit (no commit). Returns whether a
+    verdict was written.
+    """
+    stacked, verdict, key = _stack_state(conn, root_id)
+    if not stacked or verdict != UNVERIFIED:
+        return False
+    write_ledger(
+        conn,
+        paper_id=root_id,
+        source=SOURCE,
+        lookup_key=key,
+        status="enriched",
+        reason=VERSION_MERGE_REASON,
+        fields_filled=[],
+        fields_key="authorships",
+    )
+    return True
+
+
+# --------------------------------------------------------------------------
 # Verification
 # --------------------------------------------------------------------------
 
