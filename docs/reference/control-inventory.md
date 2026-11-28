@@ -709,9 +709,8 @@ Registered in `setup_scheduler`. Network jobs also pass `scheduled_network_refus
 | `_SAME_PERSON_ALIGNMENT` | `src/alma/core/resolution.py` | `0.74` | `same_person_name`, `score_authorship_candidates`, `_author_name_alignment` | Lowest name alignment read as one person (imported authors to tracked or existing authors, local authorship candidates). A name written surname first ("Doe Jane") and a shortened compound surname score exactly this. | no measure | nowhere | live |
 | `_SAME_PERSON_TIE_MARGIN` | `src/alma/core/resolution.py` | `0.05` | `pick_same_person` | Lead the best name match needs over the next; closer is a tie and nobody is picked (imported author names). | no measure | nowhere | live |
 | `TITLE_RESOLUTION_YEAR_DELTA` | `src/alma/services/title_resolution.py` | `1` | `_accept_match` | Year difference allowed in a match. | Health unresolved-identity count. | nowhere | live |
-| `TITLE_RESOLUTION_MAX_RESULTS` | `src/alma/services/title_resolution.py` | `3` | `_fetch_openalex_title_match` | Results considered per title. | Health unresolved-identity count. | nowhere | live |
 | `TITLE_RESOLUTION_PER_RUN_BUDGET` | `src/alma/services/title_resolution.py` | `500` | `run_title_resolution_sweep`, `corpus_rehydrate._run_title_resolution_phase` | Papers attempted per run (the sweep and the hydration sweep's Phase 0). | Job result. | nowhere | live |
-| `OPENALEX_FALLBACK_PER_RUN_BUDGET` | `src/alma/services/title_resolution.py` | `100` | `run_title_resolution_sweep` | Paid OpenAlex fallbacks per run. | Quota readout. | nowhere | live |
+| `OPENALEX_FALLBACK_PER_RUN_BUDGET` | `src/alma/services/title_resolution.py` | `100` | `title_search_plan` | Paid OpenAlex title searches per background run (the sweep and Phase 0), one budget shared by the run's workers. | Quota readout. | nowhere | live |
 | `_PER_RUN_SECONDS` | `src/alma/services/title_resolution.py` | `75.0` | `run_title_resolution_sweep`, `corpus_rehydrate._run_title_resolution_phase` | Time budget of one run (the sweep and Phase 0). | Job result. | nowhere | live |
 
 <!-- inventory: inline -->

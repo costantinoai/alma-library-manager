@@ -518,6 +518,9 @@ class Resolution:
     intent: PaperIntent
     records: list[PaperRecord] = field(default_factory=list)
     steps: list[tuple[str, str]] = field(default_factory=list)
+    #: ``(step, reason, retry_after)`` for a ``retryable`` step whose cause is
+    #: known (a failed title request, a spent budget): the clock a writer stamps.
+    failures: list[tuple[str, str, Any]] = field(default_factory=list)
 
     @property
     def status(self) -> str:
@@ -535,6 +538,20 @@ class Resolution:
             return "retryable"
         return "not_found"
 
+    def retry_reason(self) -> tuple[str, Any]:
+        """``(reason, retry_after)`` for a ``retryable`` resolution: the first known failure.
+
+        The clock is the longest of the known failures (a rate limit waits
+        longer than a transient error); a step that failed without a known
+        cause (an id lookup) reads ``retryable:<step>`` with the transient clock.
+        """
+        from alma.services.retry_policy import TRANSIENT_RETRY_AFTER
+
+        if self.failures:
+            return self.failures[0][1], max(retry for _, _, retry in self.failures)
+        step = next((s for s, o in self.steps if o == "retryable"), "unknown")
+        return f"retryable:{step}", TRANSIENT_RETRY_AFTER
+
     def record(self, source: str) -> PaperRecord | None:
         """The record ``source`` (``openalex``, ``semantic_scholar``) gave, or None."""
         return next((r for r in self.records if r.source == source), None)
@@ -550,6 +567,49 @@ class Resolution:
             return "found"
         return self._unsettled()
 
+
+class TitleSearchBudget:
+    """The paid OpenAlex title searches one run may make, shared by all its workers.
+
+    At most ``limit`` searches; :meth:`stop` (the first 429) ends the spending
+    for the whole run. With ``credit_reserve`` each search first checks that
+    OpenAlex's remaining credits stay above it
+    (`openalex.http.OpenAlexClient.budget_drained`), so a background run never
+    spends the user's reserve. Thread-safe: a run's worker pool passes the same
+    object to every `resolve_identities` call.
+    """
+
+    def __init__(self, limit: int, *, credit_reserve: int | None = None) -> None:
+        import threading
+
+        self._lock = threading.Lock()
+        self._remaining = max(0, int(limit))
+        self.credit_reserve = credit_reserve
+        self.calls = 0
+        self.blocked = False
+
+    def take(self) -> bool:
+        """Claim one search; False when the budget is spent, stopped or the reserve reached."""
+        if self.credit_reserve is not None:
+            from alma.openalex.http import get_client
+
+            if get_client().budget_drained(reserve=self.credit_reserve):
+                return False
+        with self._lock:
+            if self.blocked or self._remaining <= 0:
+                return False
+            self._remaining -= 1
+            self.calls += 1
+            return True
+
+    def stop(self) -> None:
+        """No more paid searches this run (OpenAlex answered 429)."""
+        with self._lock:
+            self.blocked = True
+
+
+#: Title orders `resolve_identities` takes.
+TITLE_ORDERS = ("s2_first", "openalex_first")
 
 #: S2 lookup forms in preference order (the S2 id first when known).
 _S2_LOOKUPS = (
@@ -641,7 +701,12 @@ def _title_judge(res: Resolution) -> PaperIntent | None:
 
 
 def resolve_identities(
-    intents: list[PaperIntent], *, observed_at: str, title_search_budget: int
+    intents: list[PaperIntent],
+    *,
+    observed_at: str,
+    title_search_budget: int | TitleSearchBudget,
+    title_order: str = "s2_first",
+    want_s2_record: bool = False,
 ) -> list[Resolution]:
     """Resolve intents through the identity bridges, network only (no DB).
 
@@ -661,7 +726,8 @@ def resolve_identities(
        by a weaker title guess):
 
        a. S2 ``/paper/search/match`` (free) for an intent with a title that the
-          id steps left with no record; a hit takes the return edge like step 4;
+          id steps left with no record (with ``want_s2_record``: with no S2
+          record); a hit takes the return edge like step 4;
        b. OpenAlex ``/works?search`` (paid, while ``title_search_budget``
           lasts) for every intent that still has no OpenAlex record, including
           one S2 found without a DOI OpenAlex knows. It searches the intent's
@@ -669,7 +735,16 @@ def resolve_identities(
           skips OpenAlex by accident: 0 records ``openalex:title skipped`` and
           a spent budget or a failed request records ``retryable``; either way
           the intent stays eligible for OpenAlex (`Resolution.status_for`),
-          never ``not_found`` on S2's word alone.
+          never ``not_found`` on S2's word alone. A `TitleSearchBudget` is
+          shared by every call that holds it (a run's workers); an int is this
+          call's own.
+
+       ``title_order="openalex_first"`` runs b before a (a user waiting on a
+       run with credits to spare: OpenAlex answers in a fraction of S2's
+       second); S2's title match then skips an intent OpenAlex found by title,
+       whose DOI reaches S2 by id in the hydration sweep's S2 phase.
+       ``want_s2_record`` is for a caller that needs the S2 record itself (the
+       title-resolution sweep: its vector).
 
     Cost per call, for ``n`` intents:
 
@@ -698,6 +773,8 @@ def resolve_identities(
         search_works_by_title,
     )
 
+    if title_order not in TITLE_ORDERS:
+        raise ValueError(f"title_order {title_order!r} not in {TITLE_ORDERS}")
     oa_projection = _WORKS_SELECT_FIELDS.split(",")
     s2_projection = S2_FIELDS.split(",")
     results = [Resolution(intent) for intent in intents]
@@ -809,80 +886,112 @@ def resolve_identities(
     # 4: the return edge for what the S2 id lookups found.
     return_edge(results)
 
-    # 5: title, last, one request per intent (no batch endpoint exists).
+    # 5: title, last, one request per intent (no batch endpoint exists), never
+    # after a failed id lookup (retried instead, never replaced by a weaker
+    # title guess); a failed title step of one source is no reason to skip the
+    # other source.
     from alma.core.fetch_outcome import SourceRequestError
+    from alma.services.retry_policy import RATE_LIMITED_RETRY_AFTER, source_error_retry
 
-    # 5a: S2 title match (free) for what the id steps left with no record and no failed step.
+    shared = title_search_budget if isinstance(title_search_budget, TitleSearchBudget) else None
+    pays = shared is not None or int(title_search_budget) > 0
+    own_budget = [0 if shared is not None else max(0, int(title_search_budget))]
+
+    def failed_id_step(res: Resolution) -> bool:
+        return any(outcome == "retryable" for step, outcome in res.steps if not step.endswith(":title"))
+
+    def take_search() -> bool:
+        if shared is not None:
+            return shared.take()
+        if own_budget[0] <= 0:
+            return False
+        own_budget[0] -= 1
+        return True
+
+    def stop_searches() -> None:
+        if shared is not None:
+            shared.stop()
+        own_budget[0] = 0
+
     s2_match_projection = project_fields("paper.search.match").split(",")
-    by_title = [
-        r for r in results
-        if r.intent.title.strip() and not r.records
-        and not any(outcome == "retryable" for _, outcome in r.steps)
-    ]
-    for res in by_title:
-        try:
-            row = match_paper_by_title(res.intent.title)
-            s2_state = "not_found"
-        except SourceRequestError:
-            row, s2_state = None, "retryable"
-        if row is not None:
-            doi = (row.get("externalIds") or {}).get("DOI")
-            s2_state, _ = _title_candidate(res.intent, row.get("title"), row.get("year"), doi)
-        res.steps.append(("s2:title", s2_state))
-        if s2_state == "found":
-            res.records.append(
-                paper_from_s2(row, projection=s2_match_projection, observed_at=observed_at)
-            )
-    # 5b: the return edge for what the S2 title match found.
-    return_edge(by_title)
 
-    # 5c: OpenAlex title search (paid, within the budget) for every intent that
-    # still has no OpenAlex record, including one S2 found by id or by title
-    # without a DOI OpenAlex knows. Never after a failed id lookup (retried
-    # instead); a failed S2 title match is no reason to skip the other source.
-    budget = max(0, int(title_search_budget))
-    for res in results:
-        if has(res, "openalex") or any(
-            outcome == "retryable" for step, outcome in res.steps if step != "s2:title"
-        ):
-            continue
-        judge = _title_judge(res)
-        if judge is None:
-            continue
-        if title_search_budget <= 0:
-            res.steps.append(("openalex:title", "skipped"))  # caller pays for none
-            continue
-        if budget == 0:
-            res.steps.append(("openalex:title", "retryable"))  # budget spent: never asked
-            continue
-        budget -= 1
-        try:
-            works = search_works_by_title(judge.title, per_page=5)
-        except SourceRequestError as exc:
-            res.steps.append(("openalex:title", "retryable"))
-            if exc.rate_limited:
-                budget = 0  # stop paying into 429s for the rest of this call
-            continue
-        judged = [
-            (*_title_candidate(
-                judge,
-                work.get("display_name"),
-                work.get("publication_year"),
-                work.get("doi"),
-            ), work)
-            for work in works
-        ]
-        found = [(score, work) for state, score, work in judged if state == "found"]
-        if found:
-            best = max(found, key=lambda pair: pair[0])[1]
-            res.steps.append(("openalex:title", "found"))
-            res.records.append(
-                paper_from_openalex(best, projection=oa_projection, observed_at=observed_at)
-            )
-        elif any(state == "rejected" for state, _, _ in judged):
-            res.steps.append(("openalex:title", "rejected"))
-        else:
-            res.steps.append(("openalex:title", "not_found"))
+    def s2_title_step() -> list[Resolution]:
+        """5a: S2 title match (free) for what the earlier steps left without the record wanted."""
+        asked = []
+        for res in results:
+            if not res.intent.title.strip() or failed_id_step(res) or has(res, "semantic_scholar"):
+                continue
+            if res.records and not want_s2_record:
+                continue
+            if ("openalex:title", "found") in res.steps:
+                continue  # its DOI reaches S2 by id in the hydration sweep's S2 phase
+            try:
+                row = match_paper_by_title(res.intent.title)
+                s2_state = "not_found"
+            except SourceRequestError as exc:
+                row, s2_state = None, "retryable"
+                res.failures.append(("s2:title", *source_error_retry(exc)))
+            if row is not None:
+                doi = (row.get("externalIds") or {}).get("DOI")
+                s2_state, _ = _title_candidate(res.intent, row.get("title"), row.get("year"), doi)
+            res.steps.append(("s2:title", s2_state))
+            if s2_state == "found":
+                res.records.append(
+                    paper_from_s2(row, projection=s2_match_projection, observed_at=observed_at)
+                )
+            asked.append(res)
+        return asked
+
+    def openalex_title_step() -> None:
+        """5b: OpenAlex title search (paid, within the budget) for what has no OpenAlex record."""
+        for res in results:
+            if has(res, "openalex") or failed_id_step(res):
+                continue
+            judge = _title_judge(res)
+            if judge is None:
+                continue
+            if not pays:
+                res.steps.append(("openalex:title", "skipped"))  # caller pays for none
+                continue
+            if not take_search():
+                res.steps.append(("openalex:title", "retryable"))  # budget spent: never asked
+                res.failures.append(("openalex:title", "fallback_budget_exhausted", RATE_LIMITED_RETRY_AFTER))
+                continue
+            try:
+                works = search_works_by_title(judge.title, per_page=5)
+            except SourceRequestError as exc:
+                res.steps.append(("openalex:title", "retryable"))
+                res.failures.append(("openalex:title", *source_error_retry(exc)))
+                if exc.rate_limited:
+                    stop_searches()  # stop paying into 429s for the rest of the run
+                continue
+            judged = [
+                (*_title_candidate(
+                    judge,
+                    work.get("display_name"),
+                    work.get("publication_year"),
+                    work.get("doi"),
+                ), work)
+                for work in works
+            ]
+            found = [(score, work) for state, score, work in judged if state == "found"]
+            if found:
+                best = max(found, key=lambda pair: pair[0])[1]
+                res.steps.append(("openalex:title", "found"))
+                res.records.append(
+                    paper_from_openalex(best, projection=oa_projection, observed_at=observed_at)
+                )
+            elif any(state == "rejected" for state, _, _ in judged):
+                res.steps.append(("openalex:title", "rejected"))
+            else:
+                res.steps.append(("openalex:title", "not_found"))
+
+    if title_order == "openalex_first":
+        openalex_title_step()
+        return_edge(s2_title_step())
+    else:
+        return_edge(s2_title_step())  # a hit takes the return edge to OpenAlex
+        openalex_title_step()
     return results
 
 

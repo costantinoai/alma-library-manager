@@ -1,48 +1,39 @@
-"""Title-search-based identity resolution. ADAPTIVE source order.
+"""Title-search-based identity resolution, on the one paper resolver.
 
-Two sources, order picked per run (2026-07-04, driven by the OpenAlex
-usage-based pricing and a real-corpus benchmark: OpenAlex ``?search`` ≈
-0.3 s/paper at $1.00/1k; S2 ``/paper/search`` free but ≈ 6 s/paper under
-server-side throttling):
+Which papers: THE predicate `identity_unresolved_sql` (no identifier at all,
+or no channel to a SPECTER2 vector), shared with Health's
+``identity.unresolved`` and the hydration drain, so the drain queues exactly
+what Health counts (118 ingest defect #3).
 
-- **User-triggered run with a healthy budget → OpenAlex-first.** The user
-  is waiting; the run only picks this order when remaining credits cover
-  the whole run plus the user reserve. The OpenAlex primary is ungated; a
-  miss advances to the free S2 stage.
-- **Background / low-budget run → S2-first.** Free; the paid OpenAlex
-  fallback is capped at ``OPENALEX_FALLBACK_PER_RUN_BUDGET`` searches per
-  outer run. When the cap is hit the paper is stamped retryable (NOT
-  terminal — OpenAlex never saw it) and the next run picks it up.
+How: `application.ingest.resolve_identities`, the one paper resolver (ledger
+106 item (ii)): the ids the paper has first (OpenAlex by DOI / id, S2 by the
+best id), then the title steps. Order per run (`title_search_plan`, 2026-07-04
+benchmark: OpenAlex ``?search`` ≈ 0.3 s/paper at $1.00/1k; S2
+``/paper/search/match`` free but ≈ 1 RPS):
 
-Either way: on a high-confidence Jaccard match we fill identifiers +
-metadata back into ``papers`` (fill-only — never overwrite a curated
-value). Free-data side effect on S2 hits: the FIELDS projection includes
-SPECTER2 embeddings, so the vector is captured in the same response — no
-extra HTTP.
+- **User-triggered run with a healthy budget: OpenAlex first.** The user is
+  waiting; the budget is one search per paper, picked only when the remaining
+  credits cover it plus the user reserve.
+- **Background / low-budget run: S2 first.** Free; the paid OpenAlex search is
+  capped at ``OPENALEX_FALLBACK_PER_RUN_BUDGET`` for the whole run (one
+  `TitleSearchBudget` its workers share), each search checking the credit
+  reserve first. A paper past the cap is stamped retryable, never terminal:
+  OpenAlex never saw it.
 
-Eligibility (the SELECT): papers with a non-empty title that either
-lack a usable identity (no ``semantic_scholar_id`` and no DOI) or
-carry a terminal ``unmatched`` / ``bad_local_doi`` fetch_status row
-for the active SPECTER2 model.
+On a match (token Jaccard ≥ 0.92, |Δyear| ≤ 1) the record is merged through
+THE paper writer (`merge_into_paper`, fill-only), the S2 vector or S2's "no
+vector" through its owner (`s2_vectors.store_resolved_s2_vector`), and the
+OpenAlex / S2 metadata ledgers are stamped so the sweep does not ask again.
 
-Decoupled multi-source fetch/write (tasks/11 + tasks/38): the per-paper
-loop runs through ``core.fetch_pipeline.run_staged_fetch_pipeline`` as TWO
-**independent** source stages — an S2 stage (own pool, 1 RPS) whose MISSES
-flow into an OpenAlex fallback stage (own pool, budget-gated) — both
-feeding a SINGLE writer (this thread) that batches its ``write_section``
-flushes. Because the stages run concurrently, item A's OpenAlex fallback
-fetch happens while item B's S2 fetch is still in flight, and an S2 429
-never stalls the OpenAlex stage or the writer (task 38). Fetch and write
-stay independent channels, so the writer gate is never held across a
-network call. Wall-clock is now dominated by S2's 1 RPS (~75 papers per
-75 s run); the continuation loop drains larger backlogs across runs — the
-trade accepted for making the steady-state sweep free.
+Chunks of papers run on a worker pool (`core.fetch_pipeline`): their id
+lookups are batch requests, and a single writer (the job's thread) applies
+results in batched ``write_section``s, so the writer gate is never held across
+a network call.
 
 Every attempt is stamped in the ``paper_enrichment_status`` ledger
 (``title_resolution`` source): resolved → identifiers; genuine no-match →
-sticky ``terminal_no_match``; rate-limit/error → TTL'd ``retryable_error``.
-The eligibility predicate excludes those, so a stale / non-fetchable title
-leaves the pool and is never re-fetched.
+sticky ``terminal_no_match``; rate-limit/error/budget → ``retryable_error``
+with a clock. The predicate excludes those, so a stale title leaves the pool.
 
 Self-rescheduling: each invocation processes at most
 ``TITLE_RESOLUTION_PER_RUN_BUDGET`` (500) papers OR ``_PER_RUN_SECONDS``
@@ -53,26 +44,25 @@ _MAX_CONTINUATION_DEPTH``, the runner queues a continuation with the same
 ``operation_key`` and the parent's ``trigger_source``. A restart that
 orphans a run mid-flight is healed by ``maintenance.resume_orphaned_sweeps``
 at startup, so a user-initiated backlog drains without a re-click.
-
-The trigger ``papers_clear_fetch_status_on_id_change`` (defined in
-``api/deps.py``) drops the stale ``unmatched`` ledger row when DOI
-or ``semantic_scholar_id`` changes; we also explicitly clear the
-row at the end of every successful resolve as a belt-and-suspenders
-for the openalex_id-only case (the trigger keys on doi + s2_id, not
-openalex_id).
 """
 
 from __future__ import annotations
 
 import logging
 import sqlite3
-import threading
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import timedelta
 
 from alma.ai.embedding_sources import EMBEDDING_SOURCE_SEMANTIC_SCHOLAR
+from alma.application.ingest import (
+    PaperIntent,
+    Resolution,
+    TitleSearchBudget,
+    intent_for_paper,
+    resolve_identities,
+)
 from alma.core.db_write import write_section
-from alma.core.fetch_outcome import SourceRequestError
 from alma.core.fetch_pipeline import (
     FetchError,
     FetchStage,
@@ -82,15 +72,11 @@ from alma.core.fetch_pipeline import (
 )
 from alma.core.paper_tiers import maintained_paper_sql
 from alma.core.time import utcnow
-from alma.core.utils import canonical_lookup_doi
 from alma.core.utils import title_tokens as _title_tokens
+from alma.core.utils import utcnow_iso as _utcnow_iso
 from alma.discovery import semantic_scholar
-from alma.openalex.client import normalize_openalex_work_id, search_works_by_title
-from alma.services.retry_policy import (
-    RATE_LIMITED_RETRY_AFTER,
-    TRANSIENT_RETRY_AFTER,
-    source_error_retry,
-)
+from alma.openalex.client import normalize_openalex_work_id
+from alma.services.retry_policy import TRANSIENT_RETRY_AFTER
 
 logger = logging.getLogger(__name__)
 
@@ -109,19 +95,12 @@ _PER_RUN_SECONDS = 75.0
 # task-37 background-yield gate to exclude this op's own row from the
 # "another operation is active?" check.
 _TITLE_SWEEP_OPERATION_KEY = "ai.title_resolution_sweep"
-# Fetch-pool width for the OpenAlex fallback stage. Clamped down to the
+# Worker width: each worker resolves one chunk of papers. Clamped down to the
 # running job's `fanout_budget` by `bounded_thread_pool` (default 4 for the
-# `ai` maintenance namespace); the per-run `_FallbackGate` caps total paid
-# calls regardless of width.
+# `ai` maintenance namespace); the run's one `TitleSearchBudget` caps the paid
+# OpenAlex searches regardless of width, and the S2 client self-serialises to
+# its 1 RPS.
 _FETCH_WORKERS = 8
-# Worker width for the PRIMARY S2 stage. S2 ``/paper/search`` is 1 RPS even
-# with a key (the source client self-serialises), so a couple of workers is
-# plenty to keep the queue draining concurrently with the fallback stage —
-# no benefit from going wider.
-_S2_FETCH_WORKERS = 2
-# Writer flush size: how many fetched results the single writer batches into
-# one `write_section` (one BEGIN IMMEDIATE → commit) before yielding.
-_WRITE_BATCH_SIZE = 50
 
 # Match threshold. Jaccard token-set on lowercased alpha-numeric
 # tokens. Tight enough that a clean title-only match almost certainly
@@ -129,9 +108,7 @@ _WRITE_BATCH_SIZE = 50
 # punctuation, articles, or acronym expansions.
 TITLE_RESOLUTION_JACCARD_THRESHOLD = 0.92
 TITLE_RESOLUTION_YEAR_DELTA = 1
-TITLE_RESOLUTION_MAX_RESULTS = 3
-TITLE_RESOLUTION_QUERY_MAX_CHARS = 200
-# Per outer-run cap on papers attempted (S2 primary calls). S2 is free but
+# Per outer-run cap on papers attempted. S2 is free but
 # 1 RPS; the `_PER_RUN_SECONDS` deadline is the effective cap per run and
 # the continuation loop drains the rest.
 TITLE_RESOLUTION_PER_RUN_BUDGET = 500
@@ -177,37 +154,6 @@ def _accept_match(
     ):
         return False, score
     return True, score
-
-
-def _pick_best_candidate(
-    candidates: list[dict],
-    *,
-    title: str,
-    local_year: int | None,
-    title_key: str,
-    year_key: str,
-) -> tuple[dict | None, float]:
-    """Return ``(best_candidate, score)`` from a candidate list.
-
-    ``title_key`` and ``year_key`` adapt for the source-specific shapes
-    (OpenAlex: ``display_name`` / ``publication_year``; S2: ``title`` /
-    ``year``). Returns ``(None, 0.0)`` when nothing clears the
-    Jaccard + year-delta thresholds.
-    """
-    best: dict | None = None
-    best_score = 0.0
-    for cand in candidates:
-        cand_title = str(cand.get(title_key) or "").strip()
-        cand_year_raw = cand.get(year_key)
-        try:
-            cand_year = int(cand_year_raw) if cand_year_raw is not None else None
-        except (TypeError, ValueError):
-            cand_year = None
-        accept, score = _accept_match(title, local_year, cand_title, cand_year)
-        if accept and score > best_score:
-            best = cand
-            best_score = score
-    return best, best_score
 
 
 def _present(alias: str, column: str) -> str:
@@ -283,24 +229,6 @@ def identity_unresolved_sql(alias: str = "p") -> str:
         ))"""
 
 
-def _clear_terminal_status_row(
-    conn: sqlite3.Connection, *, paper_id: str, model: str
-) -> None:
-    """Belt-and-suspenders: drop any stale terminal status row.
-
-    The trigger ``papers_clear_fetch_status_on_id_change`` fires on
-    DOI / s2_id changes, so the openalex_id-only resolution path needs
-    explicit cleanup. Cheap (single DELETE keyed on PK).
-    """
-    conn.execute(
-        """
-        DELETE FROM publication_embedding_fetch_status
-        WHERE paper_id = ? AND model = ? AND source = ?
-        """,
-        (paper_id, model, EMBEDDING_SOURCE_SEMANTIC_SCHOLAR),
-    )
-
-
 def _count_remaining_eligible(conn: sqlite3.Connection, *, queued_only: bool = False) -> int:
     """Count papers `identity_unresolved_sql` holds (``queued_only``: and enqueued, never attempted)."""
     extra = ""
@@ -360,53 +288,31 @@ def list_remaining_eligible(
 
 
 # ----------------------------------------------------------------------
-# Fetch / write split for the producer-consumer pipeline (tasks/11).
+# The run: one paper resolver on the network side, one writer on the DB side.
 #
-# The FETCH helpers run on the concurrent pool — network ONLY, no DB. The
-# WRITE helpers run on the single writer thread inside one ``write_section``.
-# This is what decouples the two channels so the writer gate is never held
-# across a network call and a 500-paper run finishes in ~minutes, not ~20.
+# The network side is `application.ingest.resolve_identities`, the one paper
+# resolver (ledger 106 item (ii)): ids first (OpenAlex by DOI / id, S2 by the
+# best id, the return edge), then the title steps in the run's order, the paid
+# OpenAlex search drawing on ONE budget the run's workers share. Chunks of
+# papers run on a worker pool (`core.fetch_pipeline`), so their id lookups are
+# batch requests; the single writer below (this thread) applies each chunk in
+# batched `write_section`s, so the writer gate is never held across a call.
 # ----------------------------------------------------------------------
 
 # Per-paper title-resolution ledger fields key (versioned so a future field
 # change re-opens the pool). Shared shape with corpus_rehydrate Phase 0.
 _TITLE_LEDGER_FIELDS_KEY = "title_resolution_v1"
 _RETRYABLE_STATUS = "retryable_error"
-
-
-class _FallbackGate:
-    """Thread-safe per-run budget + 429 short-circuit for the PAID OpenAlex
-    fallback stage, shared across fetch workers.
-
-    OpenAlex ``/works?search=`` costs $0.001/call, so an S2-cold run must not
-    let a concurrent pool drain the daily credit budget. ``acquire()`` hands
-    out at most ``budget`` paid attempts for the whole outer run and stops
-    once ``block()`` fires (first 429)."""
-
-    def __init__(self, budget: int) -> None:
-        self._lock = threading.Lock()
-        self._remaining = max(0, int(budget))
-        self.blocked = False
-        self.calls = 0
-
-    def acquire(self) -> bool:
-        with self._lock:
-            if self.blocked or self._remaining <= 0:
-                return False
-            self._remaining -= 1
-            self.calls += 1
-            return True
-
-    def block(self) -> None:
-        with self._lock:
-            self.blocked = True
-
-
-def _local_year(row: sqlite3.Row) -> int | None:
-    try:
-        return int(row["year"]) if row["year"] is not None else None
-    except (TypeError, ValueError):
-        return None
+#: Papers per resolver call: their id lookups share one request per source.
+_RESOLVE_CHUNK = 10
+#: Chunks the writer applies in one `write_section`.
+_WRITE_BATCH_CHUNKS = 5
+#: Columns a candidate row carries (what `intent_for_paper` and the writer read).
+_CANDIDATE_COLUMNS = (
+    "p.id, p.title, p.year, p.doi, p.openalex_id, p.semantic_scholar_id, "
+    "p.semantic_scholar_corpus_id, p.url, p.journal, "
+    f"{_FETCH_STATUS_SQL} AS resolution_status"
+)
 
 
 def _title_ledger_key(title: str) -> str:
@@ -416,480 +322,303 @@ def _title_ledger_key(title: str) -> str:
     return f"title:{normalize_title_key(title or '')}"
 
 
-def _fetch_openalex_title_match(
-    title: str, local_year: int | None
-) -> tuple[dict | None, float]:
-    """FETCH (worker): OpenAlex ``/works?search`` → best raw work + score.
-
-    Requests the FULL works projection (``search_works_by_title`` ⇒
-    ``_WORKS_SELECT_FIELDS``), so the returned work already carries
-    abstract/authorships/topics/references — the writer fills ALL of it in
-    one shot, with no Phase-1 re-fetch (B1). A failed request raises
-    `SourceRequestError` (never an empty answer). NO DB writes here.
-    """
-    candidates = search_works_by_title(
-        title[:TITLE_RESOLUTION_QUERY_MAX_CHARS],
-        per_page=TITLE_RESOLUTION_MAX_RESULTS,
-    )
-    if not candidates:
-        return None, 0.0
-    return _pick_best_candidate(
-        candidates,
-        title=title,
-        local_year=local_year,
-        title_key="display_name",
-        year_key="publication_year",
-    )
-
-
-def _fetch_s2_title_match(
-    title: str, local_year: int | None
-) -> tuple[dict | None, float]:
-    """FETCH (worker): S2 ``/paper/search/match`` → (candidate, score).
-
-    Uses the purpose-built title-match endpoint rather than relevance search:
-    this is the one-call-per-paper corpus sweep, so it is the highest-volume S2
-    path in the app, and `/paper/search/match` returns exactly one closest-title
-    row instead of N ranked ones. It still carries ``abstract`` and the SPECTER2
-    vector, which the writer persists for free. NO DB writes here.
-
-    `matchScore` is deliberately ignored — it is unbounded (131.8 on an exact
-    title) and not comparable across queries, so acceptance stays with the
-    local Jaccard 0.92 / |Δyear| ≤ 1 contract in `_pick_best_candidate`.
-    A failed request raises `SourceRequestError` (never an empty answer).
-    """
-    row = semantic_scholar.match_paper_by_title(title[:TITLE_RESOLUTION_QUERY_MAX_CHARS])
-    candidates = [c for c in (semantic_scholar.s2_to_candidate(row),) if c] if row else []
-    if not candidates:
-        return None, 0.0
-    return _pick_best_candidate(
-        candidates,
-        title=title,
-        local_year=local_year,
-        title_key="title",
-        year_key="year",
-    )
-
-
-def _retryable_result(base: dict, source: str, reason: str, retry_after: timedelta) -> dict:
-    """A stage result the writer stamps retryable: the source never answered.
-
-    Carrying ``retry_after`` is what marks it: the miss routers send it straight
-    to the writer, never on to the other source (whose clean miss would then be
-    stamped terminal although this source never looked).
-    """
-    return {**base, "source": source, "resolved": False, "reason": reason,
-            "retry_after": retry_after}
-
-
-# ----------------------------------------------------------------------
-# Two INDEPENDENT source stages (tasks/38). The FREE S2 stage churns the
-# backlog at 1 RPS; its MISSES flow into the PAID OpenAlex fallback stage,
-# budget-gated per run — concurrently. So an S2 429 never stalls the
-# OpenAlex stage or the writer (and vice versa). Both are NETWORK-ONLY
-# workers; the single writer applies their results.
-# ----------------------------------------------------------------------
-
-
-def _fetch_s2_stage(row: sqlite3.Row) -> dict:
-    """STAGE 0 (worker): FREE S2 ``/paper/search`` for one paper's identity.
-
-    Returns a result dict the writer applies (on a hit) or the miss router
-    advances to the OpenAlex fallback stage (on a miss). An S2 429 stamps
-    the paper retryable — never terminal. NETWORK ONLY — never touches the
-    DB.
-    """
-    paper_id = str(row["id"])
-    title = str(row["title"] or "").strip()
-    base: dict = {"paper_id": paper_id, "title": title, "row": row}
-    if not title:
-        return {**base, "source": "none", "resolved": False, "reason": "empty_title"}
-
-    local_year = _local_year(row)
-    try:
-        best_s2, s2_score = _fetch_s2_title_match(title, local_year)
-    except SourceRequestError as exc:
-        return _retryable_result(base, "s2", *source_error_retry(exc))
-    if best_s2 is not None:
-        return {**base, "source": "s2", "resolved": True,
-                "candidate": best_s2, "score": round(s2_score, 4)}
-    return {**base, "source": "s2", "resolved": False, "reason": "s2_no_match"}
-
-
-def _advance_after_s2(row: sqlite3.Row, result: dict) -> sqlite3.Row | None:
-    """Miss router for the S2 stage: hand the row to the OpenAlex fallback
-    stage ONLY on a genuine S2 miss. A hit, an empty-title terminal, or a
-    failed request (retryable) goes straight to the writer. (``FetchError`` is
-    routed to the writer by the pipeline itself — a network error is not a
-    content miss.)"""
-    if (
-        result.get("resolved")
-        or result.get("reason") == "empty_title"
-        or result.get("retry_after") is not None
-    ):
-        return None
-    return row
-
-
-def _fetch_openalex_stage(
-    row: sqlite3.Row, *, fallback_gate: _FallbackGate | None = None
-) -> dict:
-    """PAID OpenAlex ``/works?search`` stage — fallback OR primary.
-
-    Fallback mode (``fallback_gate`` set, S2-first order): guarded by the
-    per-run ``_FallbackGate`` ($0.001/call) — when the budget is spent or a
-    429 has tripped, returns a RETRYABLE budget-exhausted outcome (never
-    terminal: OpenAlex hasn't seen the title, so stamping
-    ``terminal_no_match`` would wrongly evict it from the pool). A genuine
-    both-sources miss is terminal (``title_no_match``).
-
-    Primary mode (``fallback_gate is None``, OpenAlex-first order): ungated —
-    the order was only chosen because the daily budget is healthy — and a
-    miss (``openalex_no_match``) ADVANCES to the free S2 stage instead of
-    terminating. NETWORK ONLY — never touches the DB.
-    """
-    paper_id = str(row["id"])
-    title = str(row["title"] or "").strip()
-    base: dict = {"paper_id": paper_id, "title": title, "row": row}
-    if not title:
-        return {**base, "source": "none", "resolved": False, "reason": "empty_title"}
-    local_year = _local_year(row)
-
-    if fallback_gate is not None:
-        # Live-credit pre-check BEFORE burning a gate slot or a socket: with
-        # the daily pool below one search + the user reserve, every paid call
-        # would 429 into its full backoff ladder — 4 workers grinding those
-        # ladders wedged a sweep for 40+ minutes (2026-07-04 e2e). Retryable,
-        # never terminal: OpenAlex hasn't seen the title.
-        from alma.core.http_sources import RESERVED_USER_CALLS
-        from alma.openalex.http import SEARCH_COST_CREDITS, get_client
-
-        if get_client().budget_drained(reserve=SEARCH_COST_CREDITS + RESERVED_USER_CALLS):
-            return _retryable_result(base, "openalex", "fallback_budget_exhausted",
-                                     RATE_LIMITED_RETRY_AFTER)
-        if not fallback_gate.acquire():
-            return _retryable_result(base, "openalex", "fallback_budget_exhausted",
-                                     RATE_LIMITED_RETRY_AFTER)
-
-    try:
-        best_oa, oa_score = _fetch_openalex_title_match(title, local_year)
-    except SourceRequestError as exc:
-        if exc.rate_limited and fallback_gate is not None:
-            fallback_gate.block()  # first 429: stop spending paid calls this run
-        return _retryable_result(base, "openalex", *source_error_retry(exc))
-    if best_oa is not None:
-        return {**base, "source": "openalex", "resolved": True,
-                "work": best_oa, "score": round(oa_score, 4)}
-    miss_reason = "openalex_no_match" if fallback_gate is None else "title_no_match"
-    return {**base, "source": "openalex", "resolved": False, "reason": miss_reason}
-
-
-def _advance_after_openalex(row: sqlite3.Row, result: dict) -> sqlite3.Row | None:
-    """Miss router for the PRIMARY OpenAlex stage (OpenAlex-first order):
-    hand the row to the free S2 stage ONLY on a genuine OpenAlex miss."""
-    if (
-        result.get("resolved")
-        or result.get("reason") == "empty_title"
-        or result.get("retry_after") is not None
-    ):
-        return None
-    return row
-
-
-def build_title_resolution_stages(
-    fallback_gate: _FallbackGate, *, openalex_first: bool = False
-) -> list[FetchStage]:
-    """The two independent source stages for title resolution (tasks/38).
-
-    Shared by the standalone "Resolve missing identity" sweep AND the
-    corpus-rehydrate Phase-0 twin, so the two resolvers stay unified on ONE
-    staged-pipeline wiring. Background-ops governance (task 37 pause + credit
-    reserve) composes through the runner's ``is_cancelled`` callback
-    (``scheduler.make_background_cancel_check``), not per-stage gating — so the
-    stages stay source-pure here.
-
-    ``openalex_first`` picks the ADAPTIVE order (benchmarked 2026-07-04 on
-    the real corpus: OpenAlex ≈ 0.3 s/paper at $0.001 each; S2 ≈ 6 s/paper,
-    free): user-triggered runs with a healthy budget go OpenAlex-first
-    (ungated primary — the user is waiting; a miss advances to free S2);
-    background runs and low-budget runs go S2-first with the gate-capped
-    paid fallback.
-    """
-    if openalex_first:
-        return [
-            FetchStage(
-                name="openalex_title",
-                fetch_one=_fetch_openalex_stage,  # primary mode: no gate
-                advance_on=_advance_after_openalex,
-                workers=_FETCH_WORKERS,
-                thread_name_prefix="alma-title-oa",
-            ),
-            FetchStage(
-                name="s2_title",
-                fetch_one=_fetch_s2_stage,
-                workers=_S2_FETCH_WORKERS,
-                thread_name_prefix="alma-title-s2",
-            ),
-        ]
-    return [
-        FetchStage(
-            name="s2_title",
-            fetch_one=_fetch_s2_stage,
-            advance_on=_advance_after_s2,
-            workers=_S2_FETCH_WORKERS,
-            thread_name_prefix="alma-title-s2",
-        ),
-        FetchStage(
-            name="openalex_title",
-            fetch_one=lambda row: _fetch_openalex_stage(row, fallback_gate=fallback_gate),
-            workers=_FETCH_WORKERS,
-            thread_name_prefix="alma-title-oa",
-        ),
-    ]
-
-
-def run_title_resolution_pipeline(
-    rows: list,
-    *,
+def select_unresolved(
     conn: sqlite3.Connection,
-    model: str,
-    counters: dict[str, int],
-    fallback_gate: _FallbackGate,
-    is_cancelled: Callable[[], bool],
-    on_progress: Callable[[int, int], None] | None = None,
-    deadline: float | None = None,
-    openalex_first: bool = False,
-) -> PipelineResult:
-    """Run the staged two-source title-resolution pipeline over ``rows``.
+    *,
+    limit: int | None,
+    target_paper_ids: list[str] | tuple[str, ...] | None = None,
+) -> list[sqlite3.Row]:
+    """The papers `identity_unresolved_sql` holds, oldest-dated last, up to ``limit``.
 
-    ONE definition of the resolver wiring (stages + writer), shared by the
-    standalone sweep and corpus-rehydrate Phase 0 — so a fix to the
-    decoupling lands in both. The writer (``_write_title_results``) runs on
-    THIS (caller) thread and owns every DB write. ``openalex_first`` selects
-    the adaptive source order (see ``build_title_resolution_stages``).
+    The one selector of the standalone sweep and the hydration sweep's Phase 0.
     """
-    return run_staged_fetch_pipeline(
-        rows,
-        stages=build_title_resolution_stages(fallback_gate, openalex_first=openalex_first),
-        write_batch=lambda batch: _write_title_results(
-            conn, batch, model=model, counters=counters
-        ),
-        batch_size=_WRITE_BATCH_SIZE,
-        deadline=deadline,
-        is_cancelled=is_cancelled,
-        on_progress=on_progress,
+    from alma.core.utils import normalize_id_list
+
+    params: list = []
+    target_ids = normalize_id_list(target_paper_ids)
+    target_clause = ""
+    if target_ids:
+        target_clause = f"AND p.id IN ({','.join('?' for _ in target_ids)})"
+        params.extend(target_ids)
+    limit_clause = ""
+    if limit is not None:
+        limit_clause = "LIMIT ?"
+        params.append(max(1, int(limit)))
+    return conn.execute(
+        f"""
+        SELECT {_CANDIDATE_COLUMNS}
+        FROM papers p
+        WHERE {identity_unresolved_sql('p')}
+          {target_clause}
+        ORDER BY COALESCE(p.publication_date, '') DESC, p.id
+        {limit_clause}
+        """,
+        params,
+    ).fetchall()
+
+
+def title_search_plan(job_id: str, papers: int) -> tuple[bool, TitleSearchBudget]:
+    """The source order and the paid-search budget of one run (adaptive order).
+
+    A user-facing run (a manual click, the onboarding kick) whose remaining
+    OpenAlex credits cover a search per paper plus the user reserve goes
+    OpenAlex-first: the user is waiting, and the budget is one search per paper.
+    Any other run goes S2-first (free) with the paid OpenAlex search capped at
+    ``OPENALEX_FALLBACK_PER_RUN_BUDGET`` for the whole run, each search first
+    checking that the credits stay above the user reserve. Returns
+    ``(openalex_first, budget)``.
+    """
+    from alma.api.scheduler import get_job_trigger_source, is_user_facing_trigger
+    from alma.core.http_sources import RESERVED_USER_CALLS
+    from alma.openalex.http import SEARCH_COST_CREDITS, get_client
+
+    if is_user_facing_trigger(get_job_trigger_source(job_id)) and not get_client().budget_drained(
+        reserve=papers * SEARCH_COST_CREDITS + RESERVED_USER_CALLS
+    ):
+        return True, TitleSearchBudget(papers)
+    return False, TitleSearchBudget(
+        OPENALEX_FALLBACK_PER_RUN_BUDGET, credit_reserve=SEARCH_COST_CREDITS + RESERVED_USER_CALLS
     )
 
 
-def _apply_openalex_title_match(
-    conn: sqlite3.Connection, paper_id: str, raw_work: dict
-) -> tuple[list[str], str | None]:
-    """WRITE: fill id+doi AND merge the FULL metadata the search already
-    returned (B1 — no Phase-1 re-fetch), then stamp the OpenAlex enrichment
-    ledger ``enriched`` so the rehydrate Phase-1 selector skips this paper.
+def _intent(row: sqlite3.Row) -> PaperIntent:
+    """The resolver's intent for a candidate row; a DOI S2 refused as malformed is left out.
 
-    Returns ``(fields_filled, merged_into)``. ``merged_into`` is non-None
-    when the matched work's openalex_id already belongs to a DIFFERENT paper
-    row — the title search has discovered that THIS row and that owner are the
-    same paper. Rather than leave two canonical rows for the manual, never-auto
-    dedup (which is why Feed / Discovery showed duplicates), we SOFT-merge this
-    row INTO the owner (D3 — ``canonical_paper_id`` stamp, no hard delete;
-    migrates FK / feedback / recommendations, fills the owner's empty scalars)
-    and return the owner id so the caller stamps a terminal ``duplicate_merged``
-    ledger row on the now-hidden loser. Writing the openalex_id onto this row
-    would instead trip the UNIQUE ``idx_papers_openalex_id`` and abort the batch."""
-    from alma.application.ingest import merge_into_paper
-    from alma.openalex.client import _normalize_work
-    from alma.services.corpus_rehydrate import _upsert_enrichment_status, openalex_lookup_key
+    A ``bad_local_doi`` is wrong, so it may not reject the title match that
+    corrects it (`resolve_identities` rejects a candidate whose DOI contradicts
+    the intent's).
+    """
+    intent = intent_for_paper(row)
+    if str(row["resolution_status"] or "") == "bad_local_doi":
+        intent.ids.pop("doi", None)
+    return intent
 
-    oa_id_raw = str(raw_work.get("id") or "").strip()
-    oa_id = normalize_openalex_work_id(oa_id_raw) if oa_id_raw else ""
-    new_doi = canonical_lookup_doi(str(raw_work.get("doi") or "")) or ""
 
+def _resolve_chunk(
+    rows: list[sqlite3.Row], *, budget: TitleSearchBudget, openalex_first: bool
+) -> list[tuple[sqlite3.Row, Resolution]]:
+    """NETWORK (worker): the one paper resolver for a chunk of candidates. No DB."""
+    resolutions = resolve_identities(
+        [_intent(row) for row in rows],
+        observed_at=_utcnow_iso(),
+        title_search_budget=budget,
+        title_order="openalex_first" if openalex_first else "s2_first",
+        want_s2_record=True,
+    )
+    return list(zip(rows, resolutions, strict=True))
+
+
+def _stamp(
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    status: str,
+    reason: str,
+    fields: list[str],
+    retry_after: timedelta | None,
+) -> None:
+    from alma.services.corpus_rehydrate import write_ledger
+
+    write_ledger(
+        conn,
+        paper_id=str(row["id"]),
+        source=_TITLE_RESOLUTION_SOURCE,
+        lookup_key=_title_ledger_key(str(row["title"] or "")),
+        status=status,
+        reason=reason,
+        fields_filled=fields,
+        fields_key=_TITLE_LEDGER_FIELDS_KEY,
+        retry_after=retry_after,
+    )
+
+
+def _apply_resolution(
+    conn: sqlite3.Connection, row: sqlite3.Row, res: Resolution, counters: dict[str, int]
+) -> str | None:
+    """WRITE: one paper's resolution, its vector and its ledger stamps. No network.
+
+    - ``retryable`` (a source failed, the budget ran out): stamped with the
+      failure's clock, never terminal;
+    - ``not_found`` (every source answered no): sticky ``terminal_no_match``,
+      and S2's "no paper" for the vector job when S2 was asked by id;
+    - found, with an OpenAlex id another row owns: this row is the same paper,
+      soft-merged into the owner (D3), stamped terminal ``duplicate_merged``;
+    - found: merged through THE paper writer (`merge_into_paper`, fill-only),
+      the vector or S2's "no vector" through the vector owner
+      (`s2_vectors.store_resolved_s2_vector`), and the OpenAlex / S2 metadata
+      ledgers stamped from what the record carried, so the hydration sweep does
+      not ask the same question again.
+
+    Returns the vector outcome (``"stored"`` when a vector was stored).
+    """
+    from alma.application.ingest import IngestItem, merge_into_paper
+    from alma.services.corpus_rehydrate import (
+        S2_SOURCE,
+        _s2_lookup_key_for_values,
+        _upsert_enrichment_status,
+        openalex_lookup_key,
+        write_ledger,
+    )
+    from alma.services.s2_vectors import store_resolved_s2_vector
+
+    paper_id = str(row["id"])
+    status = res.status
+    if status == "retryable":
+        reason, retry_after = res.retry_reason()
+        _stamp(conn, row, _RETRYABLE_STATUS, reason, [], retry_after)
+        counters["errors"] += 1
+        return None
+    if status == "not_found":
+        store_resolved_s2_vector(conn, paper_row=row, resolution=res)
+        _stamp(conn, row, "terminal_no_match", "title_no_match", [], None)
+        counters["no_match"] += 1
+        return None
+
+    oa = res.record("openalex")
+    oa_id = normalize_openalex_work_id(str(oa.ids.get("openalex") or "")) if oa is not None else ""
     if oa_id:
         owner = conn.execute(
-            "SELECT id FROM papers WHERE openalex_id = ? AND id <> ?",
-            (oa_id, paper_id),
+            "SELECT id FROM papers WHERE openalex_id = ? AND id <> ?", (oa_id, paper_id)
         ).fetchone()
         if owner is not None:
-            # Same-openalex_id ⇒ same paper. Soft-merge THIS row into the owner
-            # (D3 — canonical_paper_id stamp, no hard delete) so Feed / Discovery
-            # collapse to one card, instead of leaving two canonical rows for the
-            # manual, never-auto library_dedup. The owner keeps the unique
-            # openalex_id; the merge migrates this row's FK / feedback /
-            # recommendations and fills any richer scalar it carried.
+            # Same OpenAlex id, same paper: soft-merge THIS row into the owner
+            # (D3, `canonical_paper_id` stamp, no hard delete) so Feed and
+            # Discovery show one card. Writing the id here would trip the UNIQUE
+            # index; the sticky terminal keeps the hidden row out of the pool.
             from alma.application.preprint_dedup import merge_duplicate_paper_rows
 
             owner_id = str(owner["id"])
             merge_duplicate_paper_rows(
-                conn,
-                loser_id=paper_id,
-                keeper_id=owner_id,
-                reason=f"duplicate_identity:{owner_id}",
+                conn, loser_id=paper_id, keeper_id=owner_id, reason=f"duplicate_identity:{owner_id}"
             )
-            return [], owner_id
+            _stamp(conn, row, "terminal_no_match", f"duplicate_merged:{owner_id}", [], None)
+            counters["duplicate_merged"] += 1
+            return None
 
-    # The search response already carries the full works projection: THE
-    # writer merges it now (ids included, fill-only), so Phase 1 does not
-    # re-fetch the same work by openalex_id.
-    work = _normalize_work(raw_work)
-    if new_doi:
-        work["doi"] = new_doi
-    fields_filled = [str(f) for f in merge_into_paper(conn, paper_id, work, path="title_resolution").fields_filled]
-
-    if oa_id:
+    item = IngestItem.from_resolution(res, paper_id=paper_id)
+    fields = [
+        str(name)
+        for name in merge_into_paper(
+            conn, paper_id, item.work, path="title_resolution", source=item.source
+        ).fields_filled
+    ]
+    after = conn.execute(
+        "SELECT id, doi, openalex_id, semantic_scholar_id FROM papers WHERE id = ?", (paper_id,)
+    ).fetchone()
+    vector = store_resolved_s2_vector(conn, paper_row=after, resolution=res)
+    if oa_id and normalize_openalex_work_id(str(after["openalex_id"] or "")) == oa_id:
+        # The record is the full works projection: the sweep's OpenAlex phase
+        # has nothing left to ask for this work.
         _upsert_enrichment_status(
             conn,
             paper_id=paper_id,
             lookup_key=openalex_lookup_key(oa_id),
             status="enriched",
             reason="title_resolution_inline_merge",
-            fields_filled=fields_filled,
+            fields_filled=fields,
         )
-    return fields_filled, None
-
-
-def _apply_s2_title_match(
-    conn: sqlite3.Connection, paper_id: str, candidate: dict
-) -> tuple[list[str], bool]:
-    """WRITE: merge the FULL metadata the S2 search response already carried
-    (same fill semantics as ``s2_vectors._apply_s2_metadata`` + the tldr /
-    influential-count extras of ``corpus_rehydrate._apply_s2_paper``), store
-    the free SPECTER2 vector, then stamp the S2 enrichment ledger
-    ``enriched`` so the rehydrate Phase-1.5 selector doesn't re-fetch the
-    same record (B1 twin of ``_apply_openalex_title_match``).
-    Returns ``(fields_filled, vector_stored)``."""
-    from alma.application.ingest import merge_into_paper
-    from alma.services.corpus_rehydrate import (
-        S2_SOURCE,
-        _s2_lookup_key_for_values,
-        write_ledger,
-    )
-
-    # THE writer, merge mode: ids, text, date and counters fill-only, the
-    # counters by max (S2 is not the authority for OpenAlex-owned columns).
-    work = dict(candidate)
-    work["doi"] = canonical_lookup_doi(str(candidate.get("doi") or "")) or ""
-    fields_filled = [
-        str(f)
-        for f in merge_into_paper(
-            conn, paper_id, work, path="title_resolution", source="semantic_scholar"
-        ).fields_filled
-    ]
-    vector_stored = False
-    vector = candidate.get("specter2_embedding")
-    if isinstance(vector, list) and vector:
-        try:
-            vector_stored = semantic_scholar.upsert_specter2_vector(
-                conn,
-                paper_id,
-                vector,
-                source=EMBEDDING_SOURCE_SEMANTIC_SCHOLAR,
-                created_at=utcnow().isoformat(),
-            )
-        except Exception as exc:
-            logger.warning("title-resolution S2 vector store failed for %s: %s", paper_id, exc)
-
-    # Stamp the S2 metadata ledger from the paper's FINAL identifiers so the
-    # Phase-1.5 selector's lookup-key comparison matches and skips this paper
-    # (fill-only above may have kept a pre-existing doi/s2_id over ours).
-    id_row = conn.execute(
-        "SELECT semantic_scholar_id, doi FROM papers WHERE id = ?", (paper_id,)
-    ).fetchone()
-    if id_row is not None:
+    if res.record("semantic_scholar") is not None:
         write_ledger(
             conn,
             paper_id=paper_id,
             source=S2_SOURCE,
             lookup_key=_s2_lookup_key_for_values(
-                str(id_row["semantic_scholar_id"] or ""), str(id_row["doi"] or "")
+                str(after["semantic_scholar_id"] or ""), str(after["doi"] or "")
             ),
             status="enriched",
             reason="title_resolution_inline_merge",
-            fields_filled=fields_filled,
+            fields_filled=fields,
             fields_key="s2_paper_v1",
         )
-    return fields_filled, vector_stored
+    counters["resolved_via_openalex" if oa is not None else "resolved_via_s2"] += 1
+    if vector == "stored":
+        counters["vectors_captured"] += 1
+        fields.append("specter2_vector")
+    found = ",".join(step for step, outcome in res.steps if outcome == "found")
+    _stamp(conn, row, "enriched", f"title_match:{found}", fields, None)
+    return vector
 
 
 def _write_title_results(
-    conn: sqlite3.Connection,
-    results: list,
-    *,
-    model: str,
-    counters: dict[str, int],
+    conn: sqlite3.Connection, results: list, *, counters: dict[str, int]
 ) -> None:
-    """WRITE stage (caller thread): apply a batch of fetch results in ONE
-    ``write_section``.
+    """WRITE (caller thread): apply a batch of resolved chunks in ONE ``write_section``.
 
-    Stamps a ``title_resolution`` ledger row for EVERY outcome so a
-    stale/non-fetchable title leaves the candidate pool and is not re-fetched
-    next run (the eligibility predicate excludes these). NO network here.
+    Every paper gets a ``title_resolution`` ledger row, so a dead-end title
+    leaves the pool (`identity_unresolved_sql`). A chunk whose resolver raised
+    is stamped retryable for each of its papers. Centroids of the papers that
+    gained a vector are refreshed after the section (their owner writes in its
+    own). NO network here.
     """
-    from alma.services.corpus_rehydrate import write_ledger
-
-    def _stamp(paper_id: str, title: str, status: str, reason: str,
-               fields: list[str], retry_after) -> None:
-        write_ledger(
-            conn,
-            paper_id=paper_id,
-            source=_TITLE_RESOLUTION_SOURCE,
-            lookup_key=_title_ledger_key(title),
-            status=status,
-            reason=reason,
-            fields_filled=fields,
-            fields_key=_TITLE_LEDGER_FIELDS_KEY,
-            retry_after=retry_after,
-        )
-
+    stored: list[str] = []
     with write_section(conn, label="title resolution batch"):
-        for r in results:
-            # A fetch that raised: defer it (retryable) — never a terminal miss.
-            if isinstance(r, FetchError):
-                row = r.item
-                if row is not None:
-                    _stamp(str(row["id"]), str(row["title"] or ""),
-                           _RETRYABLE_STATUS, f"fetch_error:{r.error}", [],
+        for chunk in results:
+            if isinstance(chunk, FetchError):
+                for row in chunk.item or []:
+                    _stamp(conn, row, _RETRYABLE_STATUS, f"fetch_error:{chunk.error}", [],
                            TRANSIENT_RETRY_AFTER)
-                counters["errors"] += 1
+                    counters["errors"] += 1
+                    counters["processed"] += 1
                 continue
+            for row, res in chunk:
+                counters["processed"] += 1
+                if _apply_resolution(conn, row, res, counters) == "stored":
+                    stored.append(str(row["id"]))
+    if stored:
+        try:
+            from alma.application.author_backfill import refresh_centroids_for_papers
 
-            paper_id = str(r["paper_id"])
-            title = str(r["title"])
-            if r.get("resolved"):
-                if r.get("source") == "openalex":
-                    fields, merged_into = _apply_openalex_title_match(conn, paper_id, r["work"])
-                    if merged_into is not None:
-                        # Same-openalex_id duplicate: the row was soft-merged INTO
-                        # its keeper (Feed / Discovery now show one card). Sticky
-                        # terminal keeps the now-hidden loser out of the pool.
-                        _stamp(paper_id, title, "terminal_no_match",
-                               f"duplicate_merged:{merged_into}", fields, None)
-                        counters["duplicate_merged"] += 1
-                        continue
-                    counters["resolved_via_openalex"] += 1
-                else:
-                    fields, vector_stored = _apply_s2_title_match(conn, paper_id, r["candidate"])
-                    counters["resolved_via_s2"] += 1
-                    if vector_stored:
-                        counters["vectors_captured"] += 1
-                # Identity now exists → drop any stale terminal vector-fetch row.
-                _clear_terminal_status_row(conn, paper_id=paper_id, model=model)
-                _stamp(paper_id, title, "enriched",
-                       f"title_match:{r.get('source')}:{r.get('score')}", fields, None)
-            elif r.get("retry_after") is not None:
-                # Retryable, never terminal: the source failed or said "not
-                # now", or the paid budget ran out before OpenAlex saw the
-                # title. Re-enters the pool after the stage's clock.
-                _stamp(paper_id, title, _RETRYABLE_STATUS, str(r.get("reason")), [],
-                       r["retry_after"])
-                counters["errors"] += 1
-            else:
-                # Genuine no-match: sticky terminal so we never re-fetch this
-                # stale / non-fetchable title (user directive, tasks/11 A0).
-                _stamp(paper_id, title, "terminal_no_match",
-                       r.get("reason") or "title_no_match", [], None)
-                counters["no_match"] += 1
+            refresh_centroids_for_papers(conn, stored, model=semantic_scholar.S2_SPECTER2_MODEL)
+        except Exception:
+            logger.warning("author centroid refresh skipped after title resolution", exc_info=True)
+
+
+def new_counters() -> dict[str, int]:
+    """The counters one run reports (Activity result and progress message)."""
+    return dict.fromkeys(
+        ("processed", "resolved_via_openalex", "resolved_via_s2", "vectors_captured",
+         "no_match", "duplicate_merged", "errors"),
+        0,
+    )
+
+
+def run_title_resolution_pipeline(
+    rows: list,
+    *,
+    conn: sqlite3.Connection,
+    counters: dict[str, int],
+    budget: TitleSearchBudget,
+    openalex_first: bool,
+    is_cancelled: Callable[[], bool],
+    on_progress: Callable[[int, int], None] | None = None,
+    deadline: float | None = None,
+) -> PipelineResult:
+    """Resolve ``rows`` through the one paper resolver, chunked on a worker pool.
+
+    ONE definition of the title-resolution run, shared by the standalone sweep
+    and the hydration sweep's Phase 0. The writer (`_write_title_results`)
+    runs on THIS (caller) thread and owns every DB write; ``budget`` is shared
+    by every worker, so the run never pays for more OpenAlex searches than it
+    was given. ``processed`` in the result counts papers, not chunks.
+    """
+    chunks = [rows[i : i + _RESOLVE_CHUNK] for i in range(0, len(rows), _RESOLVE_CHUNK)]
+    stage = FetchStage(
+        fetch_one=lambda chunk: _resolve_chunk(chunk, budget=budget, openalex_first=openalex_first),
+        name="title_resolution",
+        workers=_FETCH_WORKERS,
+        thread_name_prefix="alma-title",
+    )
+    result = run_staged_fetch_pipeline(
+        chunks,
+        stages=[stage],
+        write_batch=lambda batch: _write_title_results(conn, batch, counters=counters),
+        batch_size=_WRITE_BATCH_CHUNKS,
+        deadline=deadline,
+        is_cancelled=is_cancelled,
+        on_progress=(lambda _done, _total: on_progress(counters["processed"], len(rows)))
+        if on_progress is not None
+        else None,
+    )
+    return replace(result, processed=counters["processed"])
 
 
 def run_title_resolution_sweep(
@@ -901,16 +630,13 @@ def run_title_resolution_sweep(
     is_cancellation_requested: Callable[[str], bool],
     continuation_depth: int = 0,
 ) -> None:
-    """Resolve paper identity via S2 (first, free) then OpenAlex (fallback).
+    """Resolve the identity of the papers `identity_unresolved_sql` holds, by title.
 
-    Eligibility: papers with a non-empty title that either lack a
-    usable identity (no ``semantic_scholar_id`` and no DOI) or carry
-    a terminal ``unmatched`` / ``bad_local_doi`` fetch_status row for
-    the active SPECTER2 model. Bounded per outer run by
-    ``min(limit, TITLE_RESOLUTION_PER_RUN_BUDGET)`` papers (S2 calls)
-    and ``OPENALEX_FALLBACK_PER_RUN_BUDGET`` (paid OpenAlex calls).
-    Self-reschedules a continuation job when more remain — see module
-    docstring for the rationale.
+    Through the one paper resolver (`run_title_resolution_pipeline`), in the
+    run's adaptive order (`title_search_plan`). Bounded per outer run by
+    ``min(limit, TITLE_RESOLUTION_PER_RUN_BUDGET)`` papers, the paid OpenAlex
+    budget and ``_PER_RUN_SECONDS``. Self-reschedules a continuation job when
+    more remain (see the module docstring).
     """
     from alma.api.deps import open_db_connection
 
@@ -919,15 +645,7 @@ def run_title_resolution_sweep(
     try:
         budget = max(1, min(int(limit or 500), TITLE_RESOLUTION_PER_RUN_BUDGET))
 
-        rows = conn.execute(
-            f"""
-            SELECT p.id, p.title, p.year, p.doi, p.semantic_scholar_id
-            FROM papers p
-            WHERE {identity_unresolved_sql('p')}
-            LIMIT ?
-            """,
-            (budget,),
-        ).fetchall()
+        rows = select_unresolved(conn, limit=budget)
 
         total = len(rows)
         if total == 0:
@@ -942,28 +660,8 @@ def run_title_resolution_sweep(
             return
 
         # Adaptive order (benchmarked 2026-07-04: OpenAlex ≈ 0.3 s/paper paid,
-        # S2 ≈ 6 s/paper free): a USER-FACING run (manual click or the
-        # onboarding-complete kick) with enough remaining credits for the
-        # whole run + the user reserve goes OpenAlex-first — the user is
-        # waiting. Background / low-budget runs go free-S2-first.
-        from alma.api.scheduler import (
-            get_job_trigger_source as _get_trigger,
-        )
-        from alma.api.scheduler import (
-            is_user_facing_trigger as _is_user_facing,
-        )
-        from alma.core.http_sources import RESERVED_USER_CALLS as _RESERVED
-        from alma.openalex.http import SEARCH_COST_CREDITS
-        from alma.openalex.http import get_client as _oa_client
-
-        # One title = one ?search = SEARCH_COST_CREDITS budget units — size the
-        # reserve in the same unit the credit headers report.
-        openalex_first = (
-            _is_user_facing(_get_trigger(job_id))
-            and not _oa_client().budget_drained(
-                reserve=total * SEARCH_COST_CREDITS + _RESERVED
-            )
-        )
+        # S2 ≈ 6 s/paper free), one paid-search budget for the whole run.
+        openalex_first, search_budget = title_search_plan(job_id, total)
         order_label = "OpenAlex first, S2 fallback" if openalex_first else "S2 first, OpenAlex fallback"
 
         set_job_status(
@@ -981,30 +679,17 @@ def run_title_resolution_sweep(
                 "papers": total,
                 "order": "openalex_first" if openalex_first else "s2_first",
                 "run_budget": budget,
-                "openalex_fallback_budget": OPENALEX_FALLBACK_PER_RUN_BUDGET,
+                "openalex_title_search_budget": total if openalex_first else OPENALEX_FALLBACK_PER_RUN_BUDGET,
                 "continuation_depth": continuation_depth,
             },
         )
 
-        # Decouple the FETCH side (TWO independent source stages — OpenAlex,
-        # then S2 fallback for its misses — each at its own rate, running
-        # concurrently) from the WRITE channel (this thread, batched). Fetchers
-        # are network-only; the single writer below owns every DB write — so the
-        # writer gate is held only for short, batched windows and NEVER across a
-        # network call, and an OpenAlex 429 can't stall the S2 stage or the
-        # writer. A wall-clock deadline caps the run so a uvicorn restart can
-        # orphan at most ~_PER_RUN_SECONDS of work; the continuation/resume
-        # drains the rest. See `core.fetch_pipeline` + `tasks/38` (+ `tasks/11`).
-        counters: dict[str, int] = {
-            "resolved_via_openalex": 0,
-            "resolved_via_s2": 0,
-            "vectors_captured": 0,
-            "no_match": 0,
-            "duplicate_identity": 0,
-            "duplicate_merged": 0,
-            "errors": 0,
-        }
-        fallback_gate = _FallbackGate(OPENALEX_FALLBACK_PER_RUN_BUDGET)
+        # Network on the worker pool (the one paper resolver, chunk by chunk),
+        # every write on this thread in batched write_sections: the writer
+        # gate is never held across a call. The deadline caps the run so a
+        # restart orphans at most ~_PER_RUN_SECONDS of work; the continuation
+        # or the resume drains the rest.
+        counters = new_counters()
 
         # Background governance (task 37 A/C): a BACKGROUND sweep yields the
         # moment the user does anything (pause) or the OpenAlex quota nears the
@@ -1042,7 +727,7 @@ def run_title_resolution_sweep(
                 total=total_now,
                 message=(
                     f"Title resolution: s2={counters['resolved_via_s2']}, "
-                    f"openalex_fallback={counters['resolved_via_openalex']}, "
+                    f"openalex={counters['resolved_via_openalex']}, "
                     f"vectors={counters['vectors_captured']}"
                 ),
             )
@@ -1050,21 +735,20 @@ def run_title_resolution_sweep(
         pipeline_result = run_title_resolution_pipeline(
             rows,
             conn=conn,
-            model=model,
             counters=counters,
-            fallback_gate=fallback_gate,
+            budget=search_budget,
+            openalex_first=openalex_first,
             deadline=make_deadline(_PER_RUN_SECONDS),
             is_cancelled=_is_cancelled,
             on_progress=_progress,
-            openalex_first=openalex_first,
         )
 
         processed = pipeline_result.processed
         resolved_via_openalex = counters["resolved_via_openalex"]
         resolved_via_s2 = counters["resolved_via_s2"]
         vectors_captured = counters["vectors_captured"]
-        openalex_fallback_calls = fallback_gate.calls
-        openalex_rate_limited = fallback_gate.blocked
+        openalex_fallback_calls = search_budget.calls
+        openalex_rate_limited = search_budget.blocked
 
         # Stopped mid-pipeline (do NOT reschedule a continuation either way):
         if pipeline_result.cancelled:
@@ -1155,7 +839,6 @@ def run_title_resolution_sweep(
             "resolved_via_s2": resolved_via_s2,
             "resolved_via_openalex_fallback": resolved_via_openalex,
             "vectors_captured": vectors_captured,
-            "duplicate_identity": counters["duplicate_identity"],
             "duplicate_merged": counters["duplicate_merged"],
             "openalex_fallback_calls": openalex_fallback_calls,
             "openalex_rate_limited": openalex_rate_limited,
@@ -1163,7 +846,7 @@ def run_title_resolution_sweep(
             "remaining_session_budget": remaining_session,
             "continuation_depth": continuation_depth,
             "deadline_hit": deadline_hit,
-            "dropped": dropped,
+            "dropped_chunks": dropped,
             "model": model,
         }
         if no_progress_throttled:

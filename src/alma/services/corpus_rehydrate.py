@@ -53,7 +53,7 @@ S2_SOURCE = "semantic_scholar"
 CROSSREF_SOURCE = "crossref"
 DATACITE_SOURCE = "datacite"
 ABSTRACT_RECOVERY_SOURCE = "abstract_recovery"
-# Synthetic source used by `_resolve_identifiers_via_title`. Phase 4 of
+# Synthetic source of the title-resolution ledger (Phase 0). Phase 4 of
 # `tasks/13_END_TO_END_HYDRATION_VECTOR_CHAIN.md`. Distinct from
 # `openalex` / `semantic_scholar` because the lookup is by title, not
 # by an existing identifier — different inputs, different retry policy.
@@ -1681,33 +1681,13 @@ def _select_title_resolution_candidates(
 ) -> list[sqlite3.Row]:
     """Papers whose identity is unresolved (`_title_resolution_need_sql`), up to ``limit``.
 
-    The predicate already leaves out dead ends (a sticky stamp, or a retry
-    clock still running), so a stale title is not asked again every sweep.
-    Phase 4 of `tasks/13_END_TO_END_HYDRATION_VECTOR_CHAIN.md`.
+    `title_resolution.select_unresolved`, the selector Phase 0 runs with; the
+    predicate already leaves out dead ends (a sticky stamp, or a retry clock
+    still running), so a stale title is not asked again every sweep.
     """
-    bound = "" if limit is None else "LIMIT ?"
-    params: list[Any] = []
-    target_ids = normalize_id_list(target_paper_ids)
-    target_clause = ""
-    if target_ids:
-        target_clause = f"AND p.id IN ({','.join('?' for _ in target_ids)})"
-        params.extend(target_ids)
-    if limit is not None:
-        params.append(int(limit))
-    return list(
-        conn.execute(
-            f"""
-            SELECT p.id, p.title, p.year,
-                   p.openalex_id, p.doi, p.semantic_scholar_id, p.abstract
-            FROM papers p
-            WHERE {_title_resolution_need_sql()}
-              {target_clause}
-            ORDER BY COALESCE(p.publication_date, '') DESC, p.id
-            {bound}
-            """,
-            params,
-        ).fetchall()
-    )
+    from alma.services.title_resolution import select_unresolved
+
+    return select_unresolved(conn, limit=limit, target_paper_ids=target_paper_ids)
 
 
 def _run_title_resolution_phase(
@@ -1719,84 +1699,48 @@ def _run_title_resolution_phase(
     add_job_log: Callable[..., None],
     is_cancellation_requested: Callable[[str], bool],
 ) -> dict[str, int]:
-    """Bulk identifier resolution for title-only papers (Phase 0).
+    """Identity resolution by title for the unresolved papers (Phase 0).
 
-    Decoupled fetch/write via the SAME staged title-resolution pipeline the
-    standalone "Resolve missing identity" sweep uses
-    (`title_resolution.run_title_resolution_pipeline`), so the free S2 stage
-    and the paid OpenAlex fallback run as two INDEPENDENT concurrent source
-    stages and the single writer batches its `write_section` flushes — one
-    title-resolution engine across both ops (DRY; tasks/11 B5 + tasks/38).
-    Every outcome is stamped in the `title_resolution` ledger, so a stale
-    title leaves the pool. Returns a small summary the parent runner attaches
-    to its own job result.
+    The SAME run as the standalone "Resolve missing identity" sweep
+    (`title_resolution.run_title_resolution_pipeline`: the one paper resolver,
+    chunked on a worker pool, one writer), in the same adaptive order with one
+    paid-search budget (`title_search_plan`). Every outcome is stamped in the
+    `title_resolution` ledger, so a stale title leaves the pool. Bounded like
+    the standalone sweep (papers and wall clock): the drain queues every
+    unresolved paper, and the next sweep takes the rest. Returns a small
+    summary the parent runner attaches to its own job result.
     """
     from alma.core.fetch_pipeline import make_deadline
-    from alma.discovery import semantic_scholar
     from alma.services.title_resolution import (
         _PER_RUN_SECONDS,
-        OPENALEX_FALLBACK_PER_RUN_BUDGET,
         TITLE_RESOLUTION_PER_RUN_BUDGET,
-        _FallbackGate,
+        new_counters,
         run_title_resolution_pipeline,
+        select_unresolved,
+        title_search_plan,
     )
 
-    # Bounded like the standalone sweep (papers and wall clock): the drain
-    # queues every unresolved paper, and the next sweep takes the rest.
     cap = TITLE_RESOLUTION_PER_RUN_BUDGET if limit is None else min(int(limit), TITLE_RESOLUTION_PER_RUN_BUDGET)
-    candidates = _select_title_resolution_candidates(
-        conn, limit=cap, target_paper_ids=target_paper_ids
-    )
+    candidates = select_unresolved(conn, limit=cap, target_paper_ids=target_paper_ids)
     summary = {"attempted": 0, "resolved": 0}
     if not candidates:
         return summary
 
     add_job_log(
         job_id,
-        "Phase 0: title-resolution for title-only papers",
+        "Phase 0: title-resolution for unresolved papers",
         step="title_resolution_prepare",
         data={"candidates": len(candidates)},
     )
-
-    model = semantic_scholar.S2_SPECTER2_MODEL
-    counters: dict[str, int] = {
-        "resolved_via_openalex": 0,
-        "resolved_via_s2": 0,
-        "vectors_captured": 0,
-        "no_match": 0,
-        "errors": 0,
-    }
-    # Adaptive order, same policy as the standalone sweep: a user-facing
-    # rehydrate (manual click or the onboarding-complete kick) with a healthy
-    # budget resolves OpenAlex-first (~0.3 s/paper, user waiting); background
-    # runs go free-S2-first (~6 s/paper).
-    from alma.api.scheduler import (
-        get_job_trigger_source as _get_trigger,
-    )
-    from alma.api.scheduler import (
-        is_user_facing_trigger as _is_user_facing,
-    )
-    from alma.core.http_sources import RESERVED_USER_CALLS as _RESERVED
-    from alma.openalex.http import SEARCH_COST_CREDITS
-    from alma.openalex.http import get_client as _oa_client
-
-    # One candidate = one ?search = SEARCH_COST_CREDITS budget units (see
-    # openalex.http) — reserve in credit units, not paper counts.
-    openalex_first = (
-        _is_user_facing(_get_trigger(job_id))
-        and not _oa_client().budget_drained(
-            reserve=len(candidates) * SEARCH_COST_CREDITS + _RESERVED
-        )
-    )
-    fallback_gate = _FallbackGate(OPENALEX_FALLBACK_PER_RUN_BUDGET)
+    openalex_first, budget = title_search_plan(job_id, len(candidates))
+    counters = new_counters()
     result = run_title_resolution_pipeline(
         candidates,
         conn=conn,
-        model=model,
         counters=counters,
-        fallback_gate=fallback_gate,
-        is_cancelled=lambda: is_cancellation_requested(job_id),
+        budget=budget,
         openalex_first=openalex_first,
+        is_cancelled=lambda: is_cancellation_requested(job_id),
         deadline=make_deadline(_PER_RUN_SECONDS),
     )
     summary["attempted"] = result.processed
@@ -1806,7 +1750,13 @@ def _run_title_resolution_phase(
         job_id,
         "Phase 0 title-resolution complete",
         step="title_resolution_done",
-        data={**summary, **counters},
+        data={
+            **summary,
+            **counters,
+            "order": "openalex_first" if openalex_first else "s2_first",
+            "openalex_title_searches": budget.calls,
+            "openalex_rate_limited": budget.blocked,
+        },
     )
     return summary
 
