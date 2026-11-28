@@ -175,26 +175,6 @@ def _parse_json_dict(raw: object) -> dict:
     return {}
 
 
-def _normalize_publication_date(raw: object) -> str | None:
-    text = str(raw or "").strip()
-    if not text:
-        return None
-    cleaned = text.replace("/", "-")
-    full_match = re.match(r"^(\d{4})-(\d{2})-(\d{2})", cleaned)
-    if full_match:
-        year, month, day = full_match.groups()
-        return f"{year}-{month}-{day}"
-    month_match = re.match(r"^(\d{4})-(\d{2})$", cleaned)
-    if month_match:
-        year, month = month_match.groups()
-        return f"{year}-{month}-01"
-    year_match = re.match(r"^(\d{4})$", cleaned)
-    if year_match:
-        year = year_match.group(1)
-        return f"{year}-01-01"
-    return None
-
-
 def _candidate_publication_date(candidate: dict) -> str | None:
     """Return a real YYYY-MM-DD publication date, or None.
 
@@ -204,12 +184,26 @@ def _candidate_publication_date(candidate: dict) -> str | None:
     silently wrong. Consumers should fall back to ``feed_items.fetched_at``
     or ``papers.fetched_at`` when ``publication_date`` is empty — that is
     the historical fetch log the system already maintains.
+
+    The ONE date owner (``core.time``) reads it: ``2024-06`` or ``2024`` is a
+    month or a year, not 1 June or 1 January (release audit 2026-11-28).
     """
-    for key in ("publication_date", "published_date", "date"):
-        normalized = _normalize_publication_date(candidate.get(key))
-        if normalized:
-            return normalized
+    for partial in _candidate_partial_dates(candidate):
+        day = partial.iso_day()
+        if day:
+            return day
     return None
+
+
+def _candidate_partial_dates(candidate: dict) -> list:
+    from alma.core.time import partial_date_from_text
+
+    out = []
+    for key in ("publication_date", "published_date", "date"):
+        partial = partial_date_from_text(candidate.get(key))
+        if partial is not None:
+            out.append(partial)
+    return out
 
 
 def _candidate_year(candidate: dict) -> int | None:
@@ -219,13 +213,8 @@ def _candidate_year(candidate: dict) -> int | None:
             return int(raw_year)
     except (TypeError, ValueError):
         pass
-    publication_date = _candidate_publication_date(candidate)
-    if publication_date:
-        try:
-            return int(publication_date[:4])
-        except (TypeError, ValueError):
-            return None
-    return None
+    partials = _candidate_partial_dates(candidate)
+    return partials[0].year if partials else None
 
 
 def _query_terms(query: str) -> list[str]:
@@ -677,6 +666,7 @@ def _upsert_candidate_paper(
                 institutions=candidate.get("institutions") if isinstance(candidate.get("institutions"), list) else None,
                 authorships=candidate.get("authorships") if isinstance(candidate.get("authorships"), list) else None,
                 referenced_works=candidate.get("referenced_works") if isinstance(candidate.get("referenced_works"), list) else None,
+                authorships_incomplete=candidate.get("authorships_incomplete"),
             )
     except Exception as exc:
         logger.debug("Feed candidate sidecar upsert failed for %s: %s", paper_id, exc)
@@ -2010,6 +2000,9 @@ def _normalize_author_work_to_candidate(work: dict) -> dict:
         "keywords": work.get("keywords") or [],
         "institutions": work.get("institutions") or [],
         "referenced_works": work.get("referenced_works"),
+        # `_normalize_work`'s flag: True = OpenAlex cut the author list at 100,
+        # False = complete (clears an earlier incomplete mark), None = unknown.
+        "authorships_incomplete": work.get("authorships_incomplete"),
         "source_api": "openalex",
     }
 
