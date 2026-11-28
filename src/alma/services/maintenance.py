@@ -30,6 +30,8 @@ and then deleted; forward code reads only the four current keys.
 
 from __future__ import annotations
 
+from alma.core.author_identity import author_operation_key
+
 import hashlib
 import json
 import logging
@@ -505,7 +507,7 @@ def _run_corpus_backfill_stale(job_id: str, cap: int, target_paper_ids=None, par
             break
         author_id = str(cand.get("author_id") or "")
         name = str(cand.get("author_name") or author_id)
-        op_key = f"authors.deep_refresh:{author_id}"
+        op_key = author_operation_key("deep_refresh", author_id)
         if find_active_job(op_key):
             skipped += 1
             add_job_log(job_id, f"{name}: refresh already in flight — skipped", step="author_skipped")

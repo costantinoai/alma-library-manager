@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from alma.core.author_identity import author_operation_key
+
 import logging
 import math
 import sqlite3
@@ -367,7 +369,7 @@ def schedule_followed_author_historical_backfill(
         set_job_status,
     )
 
-    operation_key = f"authors.deep_refresh:{author_key}"
+    operation_key = author_operation_key("deep_refresh", author_key)
     existing = find_active_job(operation_key)
     if existing:
         return activity_envelope(
@@ -539,7 +541,7 @@ def get_followed_author_backfill_status(
                 ORDER BY COALESCE(finished_at, updated_at, started_at) DESC
                 LIMIT 8
                 """,
-                (author_key, f"authors.deep_refresh:{author_key}"),
+                (author_key, author_operation_key("deep_refresh", author_key)),
             ).fetchall()
         except sqlite3.OperationalError:
             rows = []
@@ -779,7 +781,7 @@ def get_followed_author_backfill_status_map(
 
     operation_rows_by_author: dict[str, list[sqlite3.Row]] = {author_id: [] for author_id in author_ids}
     if _table_exists(db, "operation_status"):
-        deep_keys = [f"authors.deep_refresh:{author_id}" for author_id in author_ids]
+        deep_keys = [author_operation_key("deep_refresh", author_id) for author_id in author_ids]
         history_placeholders = ",".join("?" for _ in author_ids)
         deep_placeholders = ",".join("?" for _ in deep_keys)
         try:
