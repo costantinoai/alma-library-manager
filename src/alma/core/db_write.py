@@ -447,17 +447,19 @@ def write_in_timed_sections(
     """Write ``items`` one by one in writer-gated sections cut by time.
 
     THE batch-write loop for gathered data: each section writes items until
-    ``budget_s`` (default :data:`WRITE_SECTION_BUDGET_S`) has passed, commits,
-    and releases the gate, so a foreground write waits at most about one
-    budget. Every section writes at least one item. ``write_one`` must be
+    ``budget_s`` (default :data:`WRITE_SECTION_BUDGET_S`) has passed since it
+    took the gate, commits, and releases the gate. A section holds the gate for
+    about one budget plus one item and its commit; every section writes at least
+    one item. The gate is a plain lock, not a queue, so this bounds each hold,
+    not the order of waiters (release audit 2026-11-28). ``write_one`` must be
     local-only (no network, no inference). Returns the number written.
     """
     budget = WRITE_SECTION_BUDGET_S if budget_s is None else budget_s
     pending = list(items)
     done = 0
     while done < len(pending):
-        ends = time.monotonic() + budget
         with write_section(conn, label=label):
+            ends = time.monotonic() + budget  # from taking the gate, not from asking for it
             while done < len(pending):
                 write_one(pending[done])
                 done += 1

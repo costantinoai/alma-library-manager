@@ -118,16 +118,26 @@ def _write_title_keys(conn: sqlite3.Connection, rows: Iterable) -> int:
 
 
 def refill_missing_title_keys(conn: sqlite3.Connection, *, limit: int = TITLE_KEY_REFILL_BATCH) -> int:
-    """Key up to ``limit`` NULL-key rows in one short gated write. Local, no network.
+    """Key up to ``limit`` NULL-key rows in short gated writes. Local, no network.
 
     The net under the trigger: rows written by a writer that does not call
     :func:`refresh_title_keys` (Feed's candidate insert, a route's title edit)
-    get their key on the next hydration drain tick.
+    get their key on the next hydration drain tick. Read, then keyed in
+    sections cut by time, so a large backlog never holds the gate in one
+    transaction (release audit 2026-11-28).
     """
-    from alma.core.db_write import write_section
+    from alma.core.db_write import write_in_timed_sections
 
-    with write_section(conn, label="refill papers.title_key"):
-        keyed = refresh_title_keys(conn, limit=limit)
+    rows = conn.execute(
+        "SELECT id, title FROM papers WHERE title_key IS NULL ORDER BY rowid LIMIT ?",
+        (int(limit),),
+    ).fetchall()
+    chunks = [rows[i : i + _TITLE_KEY_CHUNK] for i in range(0, len(rows), _TITLE_KEY_CHUNK)]
+    counts: list[int] = []
+    write_in_timed_sections(
+        conn, chunks, lambda chunk: counts.append(_write_title_keys(conn, chunk)), label="refill papers.title_key"
+    )
+    keyed = sum(counts)
     if keyed:
         logger.info("title keys: keyed %d papers", keyed)
     return keyed
