@@ -80,6 +80,9 @@ CADENCES: dict[str, Cadence] = {
     # Rebuilds the cached author and feedback signals after your library, ratings or the corpus changed, so a lens
     # refresh does not build them cold (78.6 s on a Pi). A read-only check when nothing changed.
     "warm_taste_caches": Cadence(unit="minutes", full=10, light=15),
+    # Library signal score: a cheap fingerprint read each tick, a rescore only when
+    # the taste moved (or the corpus grew, at most every 15 min). Local only.
+    "library_signal_refresh": Cadence(unit="minutes", full=1, light=2),
 }
 
 

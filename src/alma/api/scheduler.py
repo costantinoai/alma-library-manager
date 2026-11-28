@@ -954,6 +954,12 @@ def _cadence_jobs() -> dict[str, tuple]:
             "Rebuilds the cached author and feedback signals when your library, ratings or the corpus "
             "changed (checks every {interval} {unit})",
         ),
+        "library_signal_refresh": (
+            library_signal_refresh_periodic,
+            "Library signal refresh",
+            "Rescores your Library's signal after a rating, save, like or feedback "
+            "(checks every {interval} {unit}; local, no network)",
+        ),
     }
 
 
@@ -2224,6 +2230,15 @@ def setup_scheduler() -> None:
     from alma.core.sql_helpers import set_taste_warm_requester
 
     set_taste_warm_requester(_request_taste_warm)
+    # The Library signal score's one home (release audit 2026-11-28: it lived in
+    # the Discovery refresh, which is off by default, so a rating never updated
+    # it). Local, every minute; idle ticks fold in Activity. Its first run
+    # rescores once, so it waits until the start-up work has settled.
+    register_cadence_job(
+        sched,
+        "library_signal_refresh",
+        next_run_time=datetime.now(timezone.utc) + timedelta(seconds=_LIBRARY_SIGNAL_START_DELAY_S),
+    )
 
     # -- Discovery recommendation refresh (interval, opt-in) --------------
     # Runs only when the page/Settings toggle (schedule.refresh_enabled) is on
@@ -2338,6 +2353,8 @@ def shutdown_scheduler() -> None:
 #: Seconds after a start before the taste caches are first warmed: clear of the
 #: start-up reap and bootstrap reads, early enough to beat a first lens refresh.
 _TASTE_WARM_START_DELAY_S = 90
+# The Library signal job's first run (one full rescore) after a start.
+_LIBRARY_SIGNAL_START_DELAY_S = 120
 #: A stale taste-cache read asks for the warm job at most this often: a lens
 #: refresh reads the caches several times, and one rebuild serves them all.
 _TASTE_WARM_REQUEST_MIN_S = 60
@@ -2647,19 +2664,8 @@ def refresh_recommendations_periodic() -> None:
                     data={"lens_id": lens["id"], "subtask_job_id": lens_job_id},
                 )
 
-        # Maintenance home for the Library signal cache (43.2). The composite
-        # depends on library-wide centroid/topic/feedback state that the reads
-        # no longer recompute, so converge `papers.global_signal_score` here on
-        # the idle scheduler. Best-effort — a failure never fails the refresh.
-        try:
-            from alma.application.paper_signal import recompute_library_signal_scores
-
-            rescored = recompute_library_signal_scores(conn)
-            if rescored:
-                logger.info("Recomputed %d Library signal scores (periodic)", rescored)
-        except Exception:
-            logger.debug("periodic library signal recompute skipped", exc_info=True)
-
+        # The Library signal score is no longer converged here: its one home is
+        # the local `library_signal_refresh` job (this refresh is off by default).
         conn.close()
         refreshed = len(lenses) - len(failed_lenses)
         logger.info(
@@ -2784,6 +2790,18 @@ def inbox_capture_sweep_periodic() -> dict | None:
     )
     logger.info("Inbox capture sweep captured %d paper(s)", captured)
     return None
+
+
+def library_signal_refresh_periodic() -> dict:
+    """Periodic: rescore the Library signal when its inputs moved (`paper_signal.refresh_library_signal`)."""
+    from alma.api.deps import open_db_connection
+    from alma.application.paper_signal import refresh_library_signal
+
+    conn = open_db_connection()
+    try:
+        return refresh_library_signal(conn)
+    finally:
+        conn.close()
 
 
 def warm_taste_caches_periodic() -> dict:
