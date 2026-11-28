@@ -239,12 +239,18 @@ _GATE_HOLD_LOG_THRESHOLD_S = 1.0
 # the holder (117 item 5e: units "held" the gate 5-9 s stuck in BEGIN).
 _BEGIN_WAIT_LOG_THRESHOLD_S = 1.0
 _BEGIN_WAITS: dict[int, tuple[str, float]] = {}
+# A unit still holding the gate after this long gets its own stack logged, with
+# every other thread's, WHILE it holds: the hold line after the fact names the
+# label, this one names the line (117 item 5e: a 50 ms lens create held 13 s on
+# the Pi with one core busy and nothing else logged).
+_GATE_HOLD_SNAPSHOT_S = 2.0
+_GATE_HOLDS: dict[int, tuple[str, float]] = {}
 _BEGIN_WAITS_LOCK = threading.Lock()
 _BEGIN_WATCHDOG: threading.Thread | None = None
 
 
-def _other_thread_stacks(skip: set[int]) -> str:
-    """One line per other thread: its name and its innermost app frames."""
+def _other_thread_stacks(skip: set[int], first: int | None = None) -> str:
+    """One line per other thread: its name and its innermost app frames (``first`` leads)."""
     import sys
     import traceback
 
@@ -253,13 +259,19 @@ def _other_thread_stacks(skip: set[int]) -> str:
     for ident, frame in sys._current_frames().items():
         if ident in skip:
             continue
+        # No source-line lookup: reading every frame's file made the snapshot
+        # arrive after the hold it describes had ended.
         own = [
-            f"{f.name}({f.filename.rsplit('/', 1)[-1]}:{f.lineno})"
-            for f in traceback.extract_stack(frame)
-            if "/lib/python3" not in f.filename
-        ]
+            f"{f.f_code.co_name}({f.f_code.co_filename.rsplit('/', 1)[-1]}:{line})"
+            for f, line in traceback.walk_stack(frame)
+            if "/lib/python3" not in f.f_code.co_filename
+        ][:4][::-1]
         if own:
-            lines.append(f"[{names.get(ident, ident)}] " + " > ".join(own[-4:]))
+            line = f"[{names.get(ident, ident)}] " + " > ".join(own)
+            if ident == first:
+                lines.insert(0, line)
+            else:
+                lines.append(line)
     return "; ".join(lines) or "no other app thread"
 
 
@@ -271,6 +283,17 @@ def _begin_watchdog() -> None:
         now = time.monotonic()
         with _BEGIN_WAITS_LOCK:
             waits = dict(_BEGIN_WAITS)
+            holds = dict(_GATE_HOLDS)
+        for ident, (label, started) in holds.items():
+            if now - started > _GATE_HOLD_SNAPSHOT_S and ("hold", ident, started) not in reported:
+                reported.add(("hold", ident, started))
+                logger.warning(
+                    "%s has held the writer gate %.0fms and still holds it. Holder first, "
+                    "then the other threads: %s",
+                    label,
+                    (now - started) * 1000,
+                    _other_thread_stacks({threading.get_ident()}, first=ident),
+                )
         for ident, (label, started) in waits.items():
             if now - started > _BEGIN_WAIT_LOG_THRESHOLD_S and (ident, started) not in reported:
                 reported.add((ident, started))
@@ -282,17 +305,25 @@ def _begin_watchdog() -> None:
                     (now - started) * 1000,
                     _other_thread_stacks({ident, threading.get_ident()}),
                 )
-        reported = {key for key in reported if key[0] in waits}
+        reported = {
+            key
+            for key in reported
+            if (key[0] == "hold" and key[1] in holds) or (key[0] != "hold" and key[0] in waits)
+        }
 
 
-def _begin_immediate(conn: sqlite3.Connection, label: str) -> None:
-    """``BEGIN IMMEDIATE`` with the slow-wait watchdog. The one BEGIN of this module."""
+def _ensure_watchdog() -> None:
     global _BEGIN_WATCHDOG
     if _BEGIN_WATCHDOG is None or not _BEGIN_WATCHDOG.is_alive():
         _BEGIN_WATCHDOG = threading.Thread(
             target=_begin_watchdog, name="alma-begin-watchdog", daemon=True
         )
         _BEGIN_WATCHDOG.start()
+
+
+def _begin_immediate(conn: sqlite3.Connection, label: str) -> None:
+    """``BEGIN IMMEDIATE`` with the slow-wait watchdog. The one BEGIN of this module."""
+    _ensure_watchdog()
     ident = threading.get_ident()
     with _BEGIN_WAITS_LOCK:
         _BEGIN_WAITS[ident] = (label, time.monotonic())
@@ -353,9 +384,15 @@ def _writer_gate(label: str) -> Iterator[None]:
                 )
             _GATE_STATE.held = True
             held_from = time.monotonic()
+            _ensure_watchdog()
+            ident = threading.get_ident()
+            with _BEGIN_WAITS_LOCK:
+                _GATE_HOLDS[ident] = (label, held_from)
             try:
                 yield
             finally:
+                with _BEGIN_WAITS_LOCK:
+                    _GATE_HOLDS.pop(ident, None)
                 _GATE_STATE.held = False
                 held = time.monotonic() - held_from
                 if held > _GATE_HOLD_LOG_THRESHOLD_S:
