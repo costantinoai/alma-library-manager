@@ -213,6 +213,27 @@ def run_gated_or_deferred(fn: Callable[[], None], *, label: str) -> None:
         fn()
 
 
+def _deferred_mark() -> tuple[int, frozenset[str]]:
+    """Where this thread's deferred queue stands: rewind to it if an attempt rolls back."""
+    return (
+        len(getattr(_GATE_STATE, "deferred", None) or ()),
+        frozenset(getattr(_GATE_STATE, "deferred_keys", None) or ()),
+    )
+
+
+def _deferred_rewind(mark: tuple[int, frozenset[str]]) -> None:
+    """Drop the callbacks a rolled-back attempt queued: their rows no longer exist.
+
+    Without this a retried unit ran the first attempt's callback, and its
+    coalesce key suppressed the retry's own (release audit 2026-11-28).
+    """
+    length, keys = mark
+    queue = getattr(_GATE_STATE, "deferred", None)
+    if queue is not None:
+        del queue[length:]
+    _GATE_STATE.deferred_keys = set(keys)
+
+
 def _drain_deferred() -> None:
     queue = getattr(_GATE_STATE, "deferred", None)
     _GATE_STATE.deferred_keys = set()
@@ -526,12 +547,14 @@ def run_write_unit(
         # otherwise raise "cannot start a transaction within a transaction".
         conn.rollback()
         _begin_immediate(conn, label)
+        mark = _deferred_mark()
         try:
             result = unit()
             conn.commit()
             return result
         except BaseException:
             conn.rollback()
+            _deferred_rewind(mark)
             raise
 
     # `_writer_gate` owns the gate, the holder flag, and the deferred-callback
