@@ -29,20 +29,22 @@ from alma.config import (
     get_crossref_mailto,
     get_semantic_scholar_api_key,
 )
-from alma.core.call_log import HeldAttempt, record_attempt, release_attempt
+from alma.core.call_log import HeldAttempt, record_attempt, release_attempt, sent_credentials
 from alma.core.http_deadline import (
-    HttpDeadlineExceededError,
     deadline_sleep,
     release_socket,
     remaining_timeout,
     watch_socket,
 )
+from alma.core.provider_pacing import KeyPacer, ProviderCoolingDownError, key_fingerprint
 from alma.core.redaction import redact_sensitive_text
 from alma.core.url_safety import VettedUrl, clean_remote_text
 
 logger = logging.getLogger(__name__)
 
 _RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
+#: The statuses the transport retries; one left over means its retries ran out.
+RETRYABLE_STATUSES = _RETRYABLE_STATUSES
 # The provider understood and refused THIS request (an unknown seed, a rejected
 # list). Asking again gets the same reply, so unlike a 429, a 5xx or a 401 it is
 # an answer about the request rather than a verdict on the provider's health.
@@ -106,6 +108,17 @@ class SourcePolicy:
     # addresses that were checked, the transport never follows a redirect on
     # its own, and a non-streamed body is capped. See ``_send_guarded``.
     guard_addresses: bool = False
+    # A source that sells calls from a daily credit pool (OpenAlex): the
+    # credits one request costs, from its path and caller params, or None for
+    # a call outside the pool (a quota probe). Set, every priced request passes
+    # ``provider_quota.require_provider_quota`` first, and a 429 that arrives
+    # with fewer credits remaining than the request costs is not retried: the
+    # pool refills at its reset, hours away.
+    request_cost: Callable[[str, dict[str, Any]], int | None] | None = None
+    # False keeps the source out of the per-source summary an operation
+    # reports (``SourceDiagnosticsCollector.summary``); its answers still count
+    # as answers. OpenAlex reports its own usage (``openalex_usage_snapshot``).
+    diagnostics_summary: bool = True
 
 
 # --- Guarded transport (sources that fetch third-party-chosen URLs) ---------
@@ -550,6 +563,17 @@ def source_diagnostics_scope() -> Iterator[SourceDiagnosticsCollector]:
         _ACTIVE_DIAGNOSTICS.reset(token)
 
 
+class _AnswerOnly:
+    """A collector view that only notes answers (``SourcePolicy.diagnostics_summary=False``)."""
+
+    def __init__(self, collector: SourceDiagnosticsCollector) -> None:
+        self._collector = collector
+
+    def record(self, *, status_code: int | None = None, **_: Any) -> None:
+        if status_code is not None and is_provider_answer(status_code):
+            self._collector.mark_answered()
+
+
 def _semantic_headers() -> dict[str, str]:
     key = get_semantic_scholar_api_key()
     if not key:
@@ -583,7 +607,35 @@ def _orcid_headers() -> dict[str, str]:
     return {"Accept": "application/json"}
 
 
+def _openalex_request_cost(path: str, params: dict[str, Any]) -> int | None:
+    """Credits one OpenAlex request costs (its pricing class); None for the quota probe."""
+    from alma.openalex.http import request_credit_cost
+
+    return request_credit_cost(path, params)
+
+
 _POLICIES: dict[str, SourcePolicy] = {
+    "openalex": SourcePolicy(
+        name="openalex",
+        base_url="https://api.openalex.org",
+        # OpenAlex documents at most 10 requests per second per key; 0.11 s
+        # keeps ~10 % headroom, as S2's 1.05 s does. Before this the client
+        # sent with no spacing at all from up to 8 fetch workers.
+        min_interval_seconds=0.11,
+        max_concurrency=8,
+        max_retries=5,
+        max_retry_backoff_seconds=60.0,
+        # A 429 without Retry-After is a per-second burst (a drained daily
+        # pool fails fast on `request_cost`): every caller of the key slows to
+        # one request a second for 30 s.
+        adaptive_throttle_floor_seconds=1.0,
+        adaptive_cooldown_seconds=30.0,
+        default_headers=(("Accept", "application/json"),),
+        # The key is the caller's (``OpenAlexClient`` may run with an explicit
+        # key or none), so it rides each request's headers, not a factory.
+        request_cost=_openalex_request_cost,
+        diagnostics_summary=False,
+    ),
     "semantic_scholar": SourcePolicy(
         name="semantic_scholar",
         base_url="https://api.semanticscholar.org/graph/v1",
@@ -713,20 +765,37 @@ _POLICIES: dict[str, SourcePolicy] = {
 }
 
 
+def _retry_after_seconds(response: Any) -> float | None:
+    """The provider's ``Retry-After`` in seconds (number or HTTP date), uncapped; None without one."""
+    headers = getattr(response, "headers", None) or {}
+    retry_after = headers.get("retry-after") if hasattr(headers, "get") else None
+    if not retry_after:
+        return None
+    try:
+        return max(0.0, float(retry_after))
+    except (TypeError, ValueError):
+        try:
+            return max(0.0, parsedate_to_datetime(retry_after).timestamp() - time.time())
+        except Exception:
+            return None
+
+
 class SourceHttpClient:
     """Source-specific HTTP client with rate limiting and retries."""
 
     def __init__(self, policy: SourcePolicy) -> None:
         self._policy = policy
         self._local = threading.local()
-        self._rate_lock = threading.RLock()
-        self._next_request_at = 0.0
-        # Adaptive throttle: when a 429 is observed, this timestamp is
-        # set to `now + adaptive_cooldown_seconds`. Until then,
-        # `_current_min_interval` returns the larger of its normal
-        # value and `adaptive_throttle_floor_seconds`. Reset to 0
-        # automatically when the cooldown elapses.
-        self._adaptive_floor_until: float = 0.0
+        # Pacing lives in one shared pacer per key (`core.provider_pacing`):
+        # the next slot, a provider-asked cooldown and the 429 floor, seen by
+        # every caller of that key in every process on this machine.
+        self._pacers: dict[str, KeyPacer] = {}
+        self._pacers_lock = threading.Lock()
+        # What the server says about its limits (``X-RateLimit-*``) and what
+        # this process sent, for usage reports and the credit-pool gate.
+        self._stats_lock = threading.Lock()
+        self._rate_state: dict[str, Any] = {"limit": None, "remaining": None, "reset": None}
+        self._usage = {"responses": 0, "retries": 0, "rate_limited": 0}
         # Concurrency is gated dynamically (see `_concurrency_slot`) so
         # the limit can grow/shrink with runtime config — e.g. Crossref
         # moving between anonymous and polite pool when a contact email
@@ -784,51 +853,46 @@ class SourceHttpClient:
             merged.update(self._policy.auth_param_factory() or {})
         return merged
 
-    def _current_min_interval(self) -> float:
+    def _base_min_interval(self) -> float:
+        """The policy's spacing between two requests on one key (a 429 floor is the pacer's)."""
         if self._policy.min_interval_factory is not None:
             try:
-                base = max(0.0, float(self._policy.min_interval_factory()))
+                return max(0.0, float(self._policy.min_interval_factory()))
             except Exception:
-                base = max(0.0, float(self._policy.min_interval_seconds))
-        else:
-            base = max(0.0, float(self._policy.min_interval_seconds))
-        # Adaptive 429 cooldown: while inside the cooldown window,
-        # space requests at the configured floor (e.g. 30 s for S2)
-        # so we stop hammering an upstream that just signalled
-        # overload.
-        floor = float(self._policy.adaptive_throttle_floor_seconds or 0.0)
-        if floor > 0.0:
-            now = time.monotonic()
-            with self._rate_lock:
-                if self._adaptive_floor_until > now:
-                    return max(base, floor)
-                if self._adaptive_floor_until and self._adaptive_floor_until <= now:
-                    # Window elapsed; reset so future rate-limit-free
-                    # runs don't keep paying the floor.
-                    self._adaptive_floor_until = 0.0
-        return base
+                pass
+        return max(0.0, float(self._policy.min_interval_seconds))
 
-    def _arm_adaptive_throttle(self) -> None:
-        """Engage the adaptive cooldown after a 429."""
-        cooldown = float(self._policy.adaptive_cooldown_seconds or 0.0)
-        if cooldown <= 0.0:
-            return
-        with self._rate_lock:
-            new_until = time.monotonic() + cooldown
-            if new_until > self._adaptive_floor_until:
-                self._adaptive_floor_until = new_until
+    def pacer_for(
+        self, params: dict[str, Any] | None = None, headers: dict[str, str] | None = None, data: Any = None
+    ) -> KeyPacer:
+        """The shared pacer of the key these credentials name (``nokey`` without one).
+
+        The key is what the request carries (``call_log.sent_credentials``: a key
+        header, a key or contact parameter), so two OpenAlex keys or the Crossref
+        polite and anonymous pools are paced apart, and every caller of one key,
+        in any process here, shares one queue and one cooldown.
+        """
+        fingerprint = key_fingerprint(sent_credentials(params, headers, data))
+        with self._pacers_lock:
+            pacer = self._pacers.get(fingerprint)
+            if pacer is None:
+                pacer = KeyPacer(self._policy.name, fingerprint)
+                self._pacers[fingerprint] = pacer
+            return pacer
+
+    def _default_pacer(self) -> KeyPacer:
+        """The pacer of the credentials the policy itself adds (its factories)."""
+        return self.pacer_for(self._apply_auth_params(None), self._apply_auth_headers(None))
 
     def is_in_adaptive_cooldown(self) -> bool:
-        """True while a 429-armed cooldown window is still open.
+        """True while this source's key is paused by a recent 429 (a floor or a Retry-After).
 
         Lets callers (e.g. the discovery/feed lane fan-out) skip this source
         for the rest of a refresh pass instead of each lane queuing behind the
-        30 s adaptive floor and waiting out its lane deadline. Read-only — does
-        not reset the window (that happens lazily in `_current_min_interval`)."""
-        if float(self._policy.adaptive_cooldown_seconds or 0.0) <= 0.0:
-            return False
-        with self._rate_lock:
-            return self._adaptive_floor_until > time.monotonic()
+        floor and waiting out its lane deadline. Read-only; never waits behind
+        another caller's pacing sleep (the pacer's lock covers a read, not a wait).
+        """
+        return self._default_pacer().cooling_down()
 
     def _current_max_concurrency(self) -> int:
         if self._policy.max_concurrency_factory is not None:
@@ -851,58 +915,103 @@ class SourceHttpClient:
                 self._active_requests -= 1
                 self._concurrency_cond.notify_all()
 
-    def _wait_for_slot(self) -> None:
-        """Take the next request slot for this source, then wait for it.
+    def _wait_for_slot(self, pacer: KeyPacer | None = None) -> None:
+        """Take the next request slot for this key, then wait for it.
 
-        The slot is RESERVED under ``_rate_lock`` (mine = the later of now and
-        the next free slot; the next free slot moves one interval on) and the
-        wait happens AFTER the lock is released, under this caller's own
-        deadline. Sleeping inside the lock made every other user of it wait out
-        someone else's pacing with no deadline of its own: the next request,
-        and Find & Add's cooldown check before it asks any source (py-spy,
-        2026-11-07: a search sat ~8 s behind a background lens refresh).
+        The slot is RESERVED in the key's shared pacer (``core.provider_pacing``:
+        the later of now, the next free slot and any cooldown the provider asked
+        for; the next free slot moves one interval on) and the wait happens
+        AFTER its lock is released, under this caller's own deadline. Sleeping
+        inside a lock made every other caller wait out someone else's pacing
+        with no deadline of its own (py-spy, 2026-11-07: a search sat ~8 s
+        behind a background lens refresh).
 
         A caller whose budget ends before its slot comes takes no slot: it gets
-        the deadline error at once and the queue does not move. A reservation it
-        could never use would delay every later caller by one interval without a
-        request being sent (Codex review of ledger 113).
+        the deadline error at once and the queue does not move (Codex review of
+        ledger 113). A cooldown longer than :data:`MAX_RETRY_AFTER_SECONDS`
+        raises ``ProviderCoolingDownError`` before anything is sent.
         """
-        interval = self._current_min_interval()
-        with self._rate_lock:
-            now = time.monotonic()
-            slot = max(now, self._next_request_at)
-            budget = remaining_timeout()  # None without a deadline; raises once it has passed
-            if budget is not None and slot - now >= budget:
-                raise HttpDeadlineExceededError("HTTP deadline ends before this source's next request slot")
-            self._next_request_at = slot + interval
-        wait = slot - time.monotonic()
+        pacer = pacer or self._default_pacer()
+        budget = remaining_timeout()  # None without a deadline; raises once it has passed
+        wait = pacer.reserve(
+            self._base_min_interval(), budget=budget, max_cooldown=MAX_RETRY_AFTER_SECONDS
+        )
         if wait > 0:
             deadline_sleep(wait)
 
     def _retry_wait(self, response: requests.Response | None, attempt: int) -> float:
         if response is not None:
-            retry_after = response.headers.get("retry-after")
-            if retry_after:
-                wait: float | None = None
-                try:
-                    wait = max(0.0, float(retry_after))
-                except (TypeError, ValueError):
-                    try:
-                        dt = parsedate_to_datetime(retry_after)
-                        wait = max(0.0, dt.timestamp() - time.time())
-                    except Exception:
-                        wait = None
-                if wait is not None:
-                    # 42.2: honor Retry-After but CAP it. A throttled provider can
-                    # send minutes; an uncapped sleep would sit past a background
-                    # sweep's whole deadline (its runner only re-checks the
-                    # deadline BETWEEN fetches, never mid-sleep). A bounded sleep
-                    # means the worst-case overshoot is one cap, then the sweep
-                    # stops and stays retryable.
-                    return min(wait, MAX_RETRY_AFTER_SECONDS)
+            wait = _retry_after_seconds(response)
+            if wait is not None:
+                # 42.2: honor Retry-After but CAP it. A throttled provider can
+                # send minutes; an uncapped sleep would sit past a background
+                # sweep's whole deadline (its runner only re-checks the
+                # deadline BETWEEN fetches, never mid-sleep). A bounded sleep
+                # means the worst-case overshoot is one cap, then the sweep
+                # stops and stays retryable.
+                return min(wait, MAX_RETRY_AFTER_SECONDS)
         cap = max(1.0, float(self._policy.max_retry_backoff_seconds or 8.0))
         base = min(cap, 0.75 * (2 ** attempt))
         return base + random.uniform(0.0, 0.4)
+
+    def _note_rate_signal(self, pacer: KeyPacer, response: Any) -> float | None:
+        """Tell every caller of this key what a retryable answer said; return its Retry-After.
+
+        A ``Retry-After`` (on a 429 or a 5xx) pauses the key until then. A 429
+        without one arms the policy's floor (``adaptive_throttle_floor_seconds``
+        for ``adaptive_cooldown_seconds``).
+        """
+        retry_after = _retry_after_seconds(response)
+        status = int(response.status_code)
+        if retry_after is None and status != 429:
+            return None
+        floor = status == 429
+        pacer.note_signal(
+            status=status,
+            retry_after_seconds=retry_after,
+            floor_seconds=float(self._policy.adaptive_throttle_floor_seconds or 0.0) if floor else 0.0,
+            floor_window_seconds=float(self._policy.adaptive_cooldown_seconds or 0.0) if floor else 0.0,
+        )
+        return retry_after
+
+    def _note_rate_headers(self, response: Any) -> None:
+        """Keep the server's ``X-RateLimit-Limit/Remaining/Reset``; warn below 10 % left."""
+        headers = getattr(response, "headers", None) or {}
+        values: dict[str, Any] = {}
+        for field in ("limit", "remaining"):
+            raw = headers.get(f"X-RateLimit-{field.capitalize()}")
+            if raw is not None:
+                try:
+                    values[field] = int(raw)
+                except (TypeError, ValueError):
+                    pass
+        reset = headers.get("X-RateLimit-Reset")
+        if reset is not None:
+            values["reset"] = str(reset)
+        with self._stats_lock:
+            self._usage["responses"] += 1
+            self._rate_state.update(values)
+            limit, remaining = self._rate_state["limit"], self._rate_state["remaining"]
+            reset_text = self._rate_state["reset"]
+        if "remaining" in values and limit and remaining is not None and remaining / limit < 0.10:
+            logger.warning(
+                "%s credits running low: %d/%d remaining (resets %s)",
+                self._policy.name, remaining, limit, reset_text or "unknown",
+            )
+
+    def rate_limit_state(self) -> dict[str, Any]:
+        """The last ``X-RateLimit-*`` values this source sent: limit, remaining, reset (None = unknown)."""
+        with self._stats_lock:
+            return dict(self._rate_state)
+
+    def usage(self) -> dict[str, int]:
+        """This process's attempts to this source: responses, retries, rate-limited (429) answers."""
+        with self._stats_lock:
+            return dict(self._usage)
+
+    def _count(self, name: str) -> None:
+        with self._stats_lock:
+            self._usage[name] += 1
 
     def request(
         self,
@@ -941,6 +1050,15 @@ class SourceHttpClient:
 
         require_network_access(self._policy.name)
         url = self._prepare_url(path_or_url)
+        cost: int | None = None
+        if self._policy.request_cost is not None:
+            from urllib.parse import urlsplit
+
+            from alma.core.provider_quota import require_provider_quota
+
+            cost = self._policy.request_cost(urlsplit(url).path, dict(params or {}))
+            if cost is not None:
+                require_provider_quota(self._policy.name, required=int(cost))
         request_params = self._apply_auth_params(params)
         request_headers = self._apply_auth_headers(headers)
         timeout_value = float(timeout or self._policy.default_timeout)
@@ -951,6 +1069,7 @@ class SourceHttpClient:
         send = dict(
             params=request_params, headers=request_headers, json=json, data=data,
             timeout_value=timeout_value, retry_budget=retry_budget, path_label=path_label,
+            cost=cost,
         )
         if self._policy.guard_addresses:
             return self._send_guarded(
@@ -975,6 +1094,7 @@ class SourceHttpClient:
         allow_redirects: bool,
         pin: VettedUrl | None = None,
         held: list[HeldAttempt] | None = None,
+        cost: int | None = None,
     ) -> requests.Response:
         """One request with pacing, retries and diagnostics (see :meth:`request`).
 
@@ -986,10 +1106,19 @@ class SourceHttpClient:
         this returns is held, not queued, and appended to it, so the caller
         can read the streamed body and then ``release_attempt`` the row with
         it (a failed call's excerpt). The caller releases it in a ``finally``.
+
+        Pacing is per key and shared (:meth:`pacer_for`): a 429 or a
+        Retry-After any caller of the key gets slows every caller. A
+        Retry-After longer than :data:`MAX_RETRY_AFTER_SECONDS` ends the
+        request at once with that answer (no sleep can outwait it here), and so
+        does a 429 on a credit pool too low for this request (``cost``).
         """
         request_params = params
         request_headers = headers
+        pacer = self.pacer_for(params, headers, data)
         diagnostics = get_active_source_diagnostics()
+        if diagnostics is not None and not self._policy.diagnostics_summary:
+            diagnostics = _AnswerOnly(diagnostics)
         transport_errors = (requests.exceptions.RequestException, *self._policy.transport_errors)
 
         def _log_call(started: float, attempt: int, session: Any, *, hold: bool = False, **outcome: Any) -> None:
@@ -1021,7 +1150,14 @@ class SourceHttpClient:
         last_resp: requests.Response | None = None
         for attempt in range(retry_budget + 1):
             with self._concurrency_slot():
-                self._wait_for_slot()
+                try:
+                    self._wait_for_slot(pacer)
+                except ProviderCoolingDownError:
+                    # Another caller of this key was told to pause meanwhile:
+                    # this request ends with the answer it already has.
+                    if last_resp is not None:
+                        return last_resp
+                    raise
                 session = self._session()
                 # Before the clock starts: a spent budget raises here, and an
                 # attempt that never left is not a row in the call ledger.
@@ -1050,6 +1186,7 @@ class SourceHttpClient:
                         started_at, attempt, session,
                         hold=held is not None and returned, response=response,
                     )
+                    self._note_rate_headers(response)
                     last_resp = response
                     if diagnostics is not None:
                         diagnostics.record(
@@ -1076,6 +1213,7 @@ class SourceHttpClient:
                         )
                     if attempt >= retry_budget:
                         raise
+                    self._count("retries")
                     wait = self._retry_wait(None, attempt)
                     logger.debug(
                         "Source request error (%s %s attempt %d/%d): %s; retrying in %.2fs",
@@ -1098,15 +1236,31 @@ class SourceHttpClient:
             if response.status_code not in _RETRYABLE_STATUSES:
                 return response
 
-            # Engage adaptive cooldown the first time we see a 429 in
-            # this attempt chain; subsequent retries within the same
-            # request will already be paced by `_current_min_interval`.
+            # Every caller of this key hears it: a Retry-After pauses the key,
+            # a bare 429 arms the floor (see `_note_rate_signal`).
+            retry_after = self._note_rate_signal(pacer, response)
             if response.status_code == 429:
-                self._arm_adaptive_throttle()
+                self._count("rate_limited")
+                remaining = self.rate_limit_state()["remaining"]
+                if cost is not None and remaining is not None and remaining < cost:
+                    # The daily pool cannot cover this request; it refills at
+                    # the reset, hours away. No backoff in this run succeeds.
+                    logger.warning(
+                        "%s daily quota exhausted (%s remaining, resets %s): not retrying %s",
+                        self._policy.name, remaining, self.rate_limit_state()["reset"] or "unknown", path_label,
+                    )
+                    return response
+            if retry_after is not None and retry_after > MAX_RETRY_AFTER_SECONDS:
+                logger.warning(
+                    "%s asked for a %.0f s pause (HTTP %d): every caller of this key waits; not retrying %s",
+                    self._policy.name, retry_after, response.status_code, path_label,
+                )
+                return response
 
             if attempt >= retry_budget:
                 return response
 
+            self._count("retries")
             wait = self._retry_wait(response, attempt)
             logger.debug(
                 "Source returned retryable status (%s %s attempt %d/%d): HTTP %d; retrying in %.2fs",
@@ -1417,3 +1571,133 @@ def openalex_usage_delta(before: dict[str, Any], after: dict[str, Any]) -> dict[
         "openalex_credits_remaining": after.get("credits_remaining"),
         "openalex_summary": after.get("summary"),
     }
+
+
+# --- Clients a third-party SDK owns ---------------------------------------------
+#
+# A few integrations talk through a library that opens its own connections:
+# `scholarly` (Google Scholar) and `pyzotero` (Zotero) through an httpx client,
+# the Hugging Face hub (model files) through a requests session. They cannot be
+# sent through `SourceHttpClient._send` without rewriting the library, so they
+# are not paced or retried here. What they must not do is reach out unseen
+# (owner, ledger 106 item i: "We need to know what is reaching out"): each
+# helper below hooks the library's own client so every response it gets is one
+# row in the outgoing-call ledger, attributed to the job or request that made
+# it, with the same secret stripping as every other row. Limits, stated so the
+# ledger is read right: the library's own retries are rows of attempt 1 each,
+# and with an httpx or requests hook an attempt that got no response at all (a
+# refused connection, a timeout) raises in the library without a row. Slack's
+# client is wrapped where it sends one attempt (``slack.client``), so its
+# failed connections are rows too.
+
+_SDK_LOGGED_ATTR = "_alma_call_log_source"
+
+
+def record_sdk_call(
+    source: str,
+    *,
+    method: str,
+    url: str,
+    headers: Any,
+    started: float,
+    response: Any = None,
+    error: BaseException | None = None,
+    read_failure_body: Callable[[], Any] | None = None,
+    answer_error: str | None = None,
+    key_rejected: bool = False,
+) -> None:
+    """One ledger row for one call an SDK client made. Never raises.
+
+    ``response`` is anything with ``status_code``, ``headers`` and (for a
+    failure) ``content``; ``error`` ends an attempt that got no response.
+    ``read_failure_body`` reads a failed response's body first, so its excerpt
+    is kept; a success is never read here, because the library may still be
+    streaming a large body (a model file). ``answer_error`` / ``key_rejected``:
+    an error inside a 2xx body (see ``call_log.record_attempt``).
+    """
+    try:
+        failed = response is not None and (
+            bool(answer_error) or not 200 <= int(getattr(response, "status_code", 0) or 0) < 300
+        )
+        if failed and read_failure_body is not None:
+            read_failure_body()
+        record_attempt(
+            source=source,
+            method=method,
+            url=url,
+            headers=dict(headers or {}),
+            attempt=1,
+            started=started,
+            response=response,
+            error=error,
+            body_read=failed,
+            answer_error=answer_error,
+            key_rejected=key_rejected,
+        )
+    except Exception:  # noqa: BLE001 — the ledger never fails the call it describes
+        logger.warning("Outgoing-call log could not describe a %s call", source, exc_info=True)
+
+
+def log_httpx_client_calls(client: Any, source: str) -> Any:
+    """Record every response ``client`` (an ``httpx.Client`` an SDK owns) receives.
+
+    Adds an event hook pair (public httpx API); idempotent per client. Returns
+    the client, so a factory can wrap what it builds.
+    """
+    if client is None or getattr(client, _SDK_LOGGED_ATTR, None) == source:
+        return client
+    import weakref
+
+    started_at: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+    def _on_request(request: Any) -> None:
+        started_at[request] = time.monotonic()
+
+    def _on_response(response: Any) -> None:
+        request = response.request
+        record_sdk_call(
+            source,
+            method=str(request.method),
+            url=str(request.url),
+            headers=request.headers,
+            started=started_at.pop(request, time.monotonic()),
+            response=response,
+            read_failure_body=response.read,
+        )
+
+    hooks = client.event_hooks
+    client.event_hooks = {
+        "request": [*hooks.get("request", []), _on_request],
+        "response": [*hooks.get("response", []), _on_response],
+    }
+    setattr(client, _SDK_LOGGED_ATTR, source)
+    return client
+
+
+def log_requests_session_calls(session: requests.Session, source: str) -> requests.Session:
+    """Record every response ``session`` (a ``requests.Session`` an SDK uses) receives.
+
+    Adds a response hook (public requests API); idempotent per session. A
+    streamed success is never read, so a large download is not buffered.
+    """
+    if getattr(session, _SDK_LOGGED_ATTR, None) == source:
+        return session
+
+    def _on_response(response: Any, *args: Any, **kwargs: Any) -> Any:
+        elapsed = getattr(response, "elapsed", None)
+        seconds = elapsed.total_seconds() if elapsed is not None else 0.0
+        request = response.request
+        record_sdk_call(
+            source,
+            method=str(getattr(request, "method", "GET") or "GET"),
+            url=str(getattr(request, "url", "") or response.url),
+            headers=getattr(request, "headers", None),
+            started=time.monotonic() - seconds,
+            response=response,
+            read_failure_body=lambda: response.content,
+        )
+        return response
+
+    session.hooks.setdefault("response", []).append(_on_response)
+    setattr(session, _SDK_LOGGED_ATTR, source)
+    return session

@@ -345,11 +345,22 @@ def schedule_post_hydration_chain(
         conn, target_paper_ids=target_ids or None
     )
     if candidates_text <= 0:
+        # Nothing left for S2: the hydration sweep's S2 phase already settled
+        # every vector S2 can give (ledger 106 step 3b). The papers S2 has no
+        # vector for go straight to the local fill, which runs only where the
+        # profile allows it (local SPECTER2 provider, not light, FULL papers).
         logger.debug("post-hydration chain skipped S2 fetch: zero candidates")
+        local = schedule_post_s2_chain(
+            conn,
+            chain_id=chain_id,
+            trigger_reason=trigger_reason,
+            target_paper_ids=target_ids,
+        )
         return {
             "chain_id": chain_id,
-            "scheduled_jobs": scheduled,
+            "scheduled_jobs": list(local.get("scheduled_jobs") or []),
             "skipped": "no_candidates",
+            "local_fill": local,
             "target_paper_ids": target_ids,
         }
 

@@ -43,10 +43,11 @@ interface OutgoingCallCount {
 /** Calls listed when the fold opens; the summary counts every call. */
 const CALL_PAGE = 200
 
-/** A 2xx is plumbing (neutral), a 429 a warning, anything else, or no answer, a failure. */
+/** A 2xx is plumbing (neutral), a 429 a warning, anything else, no answer, or a 2xx
+ *  that carries an error in its body (Slack's `ok: false`), a failure. */
 function statusTone(call: OutgoingCall): StatusBadgeTone {
   if (call.status === 429) return 'warning'
-  if (call.status != null && call.status >= 200 && call.status < 300) return 'neutral'
+  if (call.status != null && call.status >= 200 && call.status < 300 && !call.error) return 'neutral'
   return 'negative'
 }
 

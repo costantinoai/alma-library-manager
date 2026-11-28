@@ -11,9 +11,11 @@ What this module owns, in the order a call meets it:
    caller (an Activity job, an HTTP request, or neither) to a context variable.
    The scheduler, ``OperationRunner`` and the request middleware set it;
    ``core.concurrency.bounded_thread_pool`` carries it into worker threads.
-2. **The record** — :func:`record_attempt` is called by the two transports
-   (``core.http_sources.SourceHttpClient._send`` and
-   ``openalex.http.OpenAlexClient._send_once``) once per attempt. It builds a
+2. **The record** — :func:`record_attempt` is called by the one transport,
+   ``core.http_sources.SourceHttpClient._send`` (OpenAlex included), once per
+   attempt, and by the hooks ``core.http_sources`` puts on the clients a
+   third-party SDK owns (Google Scholar, Zotero, Slack, the Hugging Face hub),
+   once per response. It builds a
    ~300-byte row and appends it to an in-memory queue. It never touches the
    database and never blocks the call: the queue is bounded and drops its
    OLDEST row when full, counting every drop.
@@ -97,7 +99,7 @@ _ENDPOINT_MAX_CHARS = 500
 _ERROR_MAX_CHARS = 300
 
 # Names whose VALUE is a credential: a header, a query parameter or a form field.
-_KEY_HEADERS = frozenset({"x-api-key", "authorization", "api-key", "x-api-token"})
+_KEY_HEADERS = frozenset({"x-api-key", "authorization", "api-key", "x-api-token", "zotero-api-key"})
 _KEY_FIELDS = frozenset({"api_key", "apikey", "key", "token", "access_token", "member_key"})
 # Identity, not a credential: never in the endpoint, never in the excerpt, but
 # sending it is not "a key was used".
@@ -191,8 +193,10 @@ def record_attempt(
     error: BaseException | None = None,
     body_read: bool = True,
     hold: bool = False,
+    answer_error: str | None = None,
+    key_rejected: bool = False,
 ) -> HeldAttempt | None:
-    """Queue one row for one attempt. Called by the transports, never by a source.
+    """Queue one row for one attempt. Called by the transports and their SDK hooks, never by a source.
 
     ``started`` is the ``time.monotonic()`` taken just before the request was
     sent; ``attempt`` is 1 for the first try. ``response`` is the answer (any
@@ -200,6 +204,11 @@ def record_attempt(
     attempt. ``body_read`` is False for a streamed response: its body belongs
     to the caller, so the size comes from ``Content-Length`` and no excerpt is
     taken.
+
+    ``answer_error`` names an error a provider answered inside a 2xx body
+    (Slack's ``ok: false``): the row is a failed call with that error and its
+    excerpt; ``key_rejected`` says the error was a refused credential, so a
+    sent key reads as not accepted.
 
     ``hold=True`` (a streamed response the transport itself reads next, such as
     a guarded non-streamed request) builds the row but does not queue it: the
@@ -214,6 +223,7 @@ def record_attempt(
         row = _build_row(
             source=source, method=method, url=url, params=params, headers=headers, data=data,
             attempt=attempt, started=started, response=response, error=error, body_read=body_read,
+            answer_error=answer_error, key_rejected=key_rejected,
         )
         held = (
             HeldAttempt(row=list(row), secrets=_credentials(params, headers, data)[1])
@@ -299,6 +309,8 @@ def _build_row(
     response: Any,
     error: BaseException | None,
     body_read: bool,
+    answer_error: str | None = None,
+    key_rejected: bool = False,
 ) -> tuple:
     latency_ms = max(0, int(round((time.monotonic() - started) * 1000)))
     key_sent, secrets = _credentials(params, headers, data)
@@ -317,7 +329,7 @@ def _build_row(
         if body_read:
             body = _body(response)
             response_bytes = len(body) if body is not None else None
-            if status is None or not 200 <= status < 300:
+            if status is None or not 200 <= status < 300 or answer_error:
                 excerpt = (
                     (_excerpt(body, secrets) or None)
                     if body is not None
@@ -328,11 +340,13 @@ def _build_row(
             response_bytes = int(length) if length and length.isdigit() else None
         if status is None or not 200 <= status < 300:
             error_text = f"HTTP {status}" if status else "HTTP (no status)"
+        elif answer_error:
+            error_text = _scrub(str(answer_error), secrets)[:_ERROR_MAX_CHARS]
     elif error is not None:
         error_text = _scrub(f"{type(error).__name__}: {error}", secrets)[:_ERROR_MAX_CHARS]
     key_accepted: int | None = None
     if key_sent and status is not None:
-        if status in (401, 403):
+        if status in (401, 403) or key_rejected:
             key_accepted = 0
         elif 200 <= status < 300:
             key_accepted = 1
@@ -403,6 +417,11 @@ def _credentials(params: Any, headers: Mapping[str, Any] | None, data: Any) -> t
             secrets.append(str(value))
     # Longest first, so a token is never left behind by a shorter match inside it.
     return key_sent, sorted({s for s in secrets if len(s) >= 3}, key=len, reverse=True)
+
+
+def sent_credentials(params: Any, headers: Mapping[str, Any] | None, data: Any = None) -> list[str]:
+    """Every value a request carries as a key or a contact (what pacing keys on; never stored)."""
+    return _credentials(params, headers, data)[1]
 
 
 def _scrub(text: str, secrets: list[str]) -> str:
@@ -646,7 +665,7 @@ def job_call_summary(conn: sqlite3.Connection, job_id: str) -> list[dict[str, An
         """
         SELECT source,
                COUNT(*) AS calls,
-               SUM(CASE WHEN status BETWEEN 200 AND 299 THEN 0 ELSE 1 END) AS failed,
+               SUM(CASE WHEN status BETWEEN 200 AND 299 AND error IS NULL THEN 0 ELSE 1 END) AS failed,
                SUM(CASE WHEN attempt > 1 THEN 1 ELSE 0 END) AS retries,
                SUM(CASE WHEN status = 429 THEN 1 ELSE 0 END) AS rate_limited,
                SUM(key_sent) AS key_sent,

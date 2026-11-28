@@ -11,11 +11,11 @@ full_suite_paths = [
 ]
 
 [groups.authors]
-tests = ["test_core_control_inventory_contract.py", "test_author_*.py", "test_authors_*.py", "test_affiliation_*.py", "test_follow_author_*.py", "test_dedup_orcid_*.py", "test_secondary_author_*.py", "test_suggestion_dedup.py", "test_get_purity_followed_authors.py", "test_scholar_refresh_*.py", "test_request_path_network_exceptions.py"]
+tests = ["test_core_control_inventory_contract.py", "test_author_*.py", "test_authors_*.py", "test_affiliation_*.py", "test_follow_author_*.py", "test_dedup_orcid_*.py", "test_secondary_author_*.py", "test_suggestion_dedup.py", "test_get_purity_followed_authors.py", "test_scholar_refresh_*.py", "test_request_path_network_exceptions.py", "test_http_sdk_call_ledger.py"]
 sources = ["src/alma/api/routes/authors.py", "src/alma/application/author*.py", "src/alma/application/followed_authors.py", "src/alma/services/author*.py", "src/alma/core/author*.py", "src/alma/core/fetcher.py", "src/alma/core/scholar_access.py"]
 
 [groups.discovery]
-tests = ["test_core_control_inventory_contract.py", "test_discovery_*.py", "test_branch_*.py", "test_recommendation_*.py", "test_retrieval_*.py", "test_ranking_*.py", "test_ranker_*.py", "test_scoring_*.py", "test_score_*.py", "test_outcome_*.py", "test_default_weights_*.py", "test_exemplar_*.py", "test_directions.py", "test_citation_fabric.py", "test_cluster_*.py", "test_clustering_*.py", "test_signal_*.py", "test_corpus_paper_feedback.py", "test_venue_monitors.py", "test_find_and_add_ranking.py", "test_find_and_add_stream.py", "test_dismiss_scope_and_valence.py", "test_eval_settings_tool.py", "test_pyspy_check_tool.py"]
+tests = ["test_core_control_inventory_contract.py", "test_discovery_*.py", "test_branch_*.py", "test_recommendation_*.py", "test_retrieval_*.py", "test_ranking_*.py", "test_ranker_*.py", "test_scoring_*.py", "test_score_*.py", "test_outcome_*.py", "test_default_weights_*.py", "test_exemplar_*.py", "test_directions.py", "test_citation_fabric.py", "test_cluster_*.py", "test_clustering_*.py", "test_signal_*.py", "test_corpus_paper_feedback.py", "test_venue_monitors.py", "test_find_and_add_ranking.py", "test_find_and_add_stream.py", "test_dismiss_scope_and_valence.py", "test_eval_settings_tool.py", "test_pyspy_check_tool.py", "test_http_sdk_call_ledger.py"]
 sources = ["src/alma/discovery/**", "src/alma/application/discovery/**", "src/alma/application/seed_profile.py", "src/alma/application/lens*.py", "src/alma/application/semantic_partition.py", "src/alma/application/paper_actions.py", "src/alma/application/signal_projection.py", "src/alma/application/recommendation_outcomes.py", "src/alma/application/outcome_calibration.py", "src/alma/application/gap_radar.py", "src/alma/ai/clustering.py", "src/alma/api/routes/discovery.py", "src/alma/api/routes/lenses.py", "src/alma/api/routes/feedback.py", "src/alma/api/routes/search.py", "src/alma/core/scoring_math.py", "scripts/eval_settings.py", "scripts/eval_settings.example.toml", "scripts/pyspy_check.py"]
 
 [groups.feed]
@@ -23,7 +23,7 @@ tests = ["test_core_control_inventory_contract.py", "test_feed_*.py", "test_venu
 sources = ["src/alma/application/feed*.py", "src/alma/application/paper_actions.py", "src/alma/api/routes/feed.py", "src/alma/services/feed*.py"]
 
 [groups.library]
-tests = ["test_core_control_inventory_contract.py", "test_undo_save_rating.py", "test_undo_save_replaces_dislike.py", "test_undo_last_action.py", "test_library_*.py", "test_paper_collection_*.py", "test_collection_*.py", "test_reading_status_*.py", "test_hide_library_*.py", "test_rating_contract_*.py"]
+tests = ["test_core_control_inventory_contract.py", "test_undo_save_rating.py", "test_undo_save_replaces_dislike.py", "test_undo_last_action.py", "test_library_*.py", "test_paper_collection_*.py", "test_collection_*.py", "test_reading_status_*.py", "test_hide_library_*.py", "test_rating_contract_*.py", "test_http_sdk_call_ledger.py"]
 sources = ["src/alma/application/library*.py", "src/alma/application/paper_actions.py", "src/alma/api/routes/library.py", "src/alma/library/**"]
 
 [groups.imports]
@@ -52,10 +52,10 @@ sources = ["src/alma/api/scheduler.py", "src/alma/core/db_write.py", "src/alma/c
 
 [groups.sources]
 tests = ["test_core_control_inventory_contract.py", "test_find_add_source_settings.py", "test_find_and_add_stream.py", "test_openalex_*.py", "test_open_access_*.py", "test_shadow_*.py", "test_unpaywall_*.py", "test_europe_*.py", "test_preprint_*.py", "test_datacite_*.py", "test_http_*.py", "test_url_*.py", "test_source_identifier_*.py", "test_text_repair.py", "test_html_meta.py", "test_fetch_pipeline.py", "test_doi_hygiene_*.py", "test_enrich_*.py", "test_p0_network_health.py", "test_call_log.py", "test_outgoing_http_one_transport_guard.py"]
-sources = ["src/alma/openalex/**", "src/alma/core/call_log.py", "src/alma/core/http_sources.py", "src/alma/application/openalex_manual.py", "src/alma/services/corpus_rehydrate.py", "src/alma/services/*source*.py", "src/alma/services/preprint_abstract.py", "src/alma/core/fetcher.py", "src/alma/core/url_safety.py", "src/alma/services/pdf*.py"]
+sources = ["src/alma/openalex/**", "src/alma/core/call_log.py", "src/alma/core/http_sources.py", "src/alma/core/provider_pacing.py", "src/alma/application/openalex_manual.py", "src/alma/services/corpus_rehydrate.py", "src/alma/services/*source*.py", "src/alma/services/preprint_abstract.py", "src/alma/core/fetcher.py", "src/alma/core/url_safety.py", "src/alma/services/pdf*.py"]
 
 [groups.plugins]
-tests = ["test_core_control_inventory_contract.py", "test_addons_*.py", "test_plugin_*.py", "test_integration_plugins_*.py", "test_channel_registry.py", "test_alerts_*.py", "test_auto_tagger_*.py", "test_pdf_*.py", "test_shadow_libraries.py", "test_open_access_sources.py", "test_redaction_*.py", "test_slack_resolve_errors.py", "test_core_map_extraction_contract.py", "test_signal_lab_extraction_contract.py", "test_core_email_extraction_contract.py"]
+tests = ["test_core_control_inventory_contract.py", "test_addons_*.py", "test_plugin_*.py", "test_integration_plugins_*.py", "test_channel_registry.py", "test_alerts_*.py", "test_auto_tagger_*.py", "test_pdf_*.py", "test_shadow_libraries.py", "test_open_access_sources.py", "test_redaction_*.py", "test_slack_resolve_errors.py", "test_core_map_extraction_contract.py", "test_signal_lab_extraction_contract.py", "test_core_email_extraction_contract.py", "test_http_sdk_call_ledger.py"]
 sources = ["src/alma/core/addons.py", "src/alma/addons/**", "scripts/addon_smoke.py", "src/alma/api/routes/addons.py", "src/alma/plugins/**", "src/alma/application/pdf_schema.py", "src/alma/application/pdfs/**", "src/alma/services/pdf*.py", "src/alma/services/inbox_channels/**", "src/alma/slack/**", "src/alma/api/routes/plugins.py", "src/alma/application/connection_status.py"]
 
 [groups.core]

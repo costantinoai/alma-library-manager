@@ -57,7 +57,7 @@ from alma.core.db_write import (
 from alma.core.fetch_outcome import SourceRequestError
 from alma.core.operations.batch_outcome import batch_outcome
 from alma.core.paper_groups import is_standalone_paper
-from alma.core.sql_helpers import standalone_paper_sql
+from alma.core.sql_helpers import standalone_paper_sql, taste_paper_sql
 from alma.core.utils import (
     canonical_lookup_doi,
 )
@@ -240,17 +240,85 @@ def refresh_author_centroid(
         return _write_author_centroid(conn, computed)
 
 
+_READER_CHUNK = 500
+
+
+def centroid_reader_oids(
+    conn: sqlite3.Connection,
+    oids: list[str],
+    *,
+    model: str,
+) -> set[str]:
+    """Which of these authors a centroid reader can use beyond one paper (step 4b).
+
+    The readers (ledger 106 step 4b, read 2026-11-28):
+
+    * ``author_signal.AuthorSignalContext.load_centroids`` (Authors page cards,
+      author suggestions, ``build_discovery_author_affinity`` for Discovery):
+      the similarity component of an author's signal;
+    * ``paper_signal.load_library_state`` (``author_centroid_sim``): the
+      ``author_alignment`` component of a paper's score (Feed, Discovery) and
+      the seed-author ranking in ``author_network``.
+
+    Both read every author of a first-class paper, so "who is read" alone does
+    not bound the set. What bounds it is what a centroid adds: the centroid of
+    an author with ONE embedded paper is that paper's vector, which the same
+    readers already score as the paper's own ``embedding_sim``. One consortium
+    paper (2,932 authors) made 2,932 such copies per vector write. A centroid
+    is kept for an author who is
+
+    * in ``authors`` (followed, or a Library author ALMa tracks), or
+    * an author of a taste paper (Library or rated up: Library signal, the
+      suggestion rails, the network seeds), or
+    * on two or more embedded first-class papers (a profile, not a copy).
+
+    Reads only; chunked ``IN`` lists on the ``lower(openalex_id)`` index.
+    """
+    wanted = sorted({str(o or "").strip().lower() for o in oids if str(o or "").strip()})
+    keep: set[str] = set()
+    for start in range(0, len(wanted), _READER_CHUNK):
+        chunk = wanted[start:start + _READER_CHUNK]
+        marks = ",".join("?" * len(chunk))
+        try:
+            rows = conn.execute(
+                f"""
+                SELECT lower(pa.openalex_id) AS oid
+                FROM publication_authors pa
+                JOIN papers p ON p.id = pa.paper_id
+                LEFT JOIN publication_embeddings pe
+                  ON pe.paper_id = pa.paper_id AND pe.model = ?
+                WHERE lower(pa.openalex_id) IN ({marks})
+                  AND {standalone_paper_sql('p')}
+                GROUP BY lower(pa.openalex_id)
+                HAVING COUNT(DISTINCT pe.paper_id) >= 2
+                    OR MAX(CASE WHEN {taste_paper_sql('p')} THEN 1 ELSE 0 END) = 1
+                UNION
+                SELECT lower(trim(a.openalex_id)) AS oid
+                FROM authors a
+                WHERE lower(trim(a.openalex_id)) IN ({marks})
+                """,
+                (model, *chunk, *chunk),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            # No `authors` table (a minimal schema): every author stays in.
+            return set(wanted)
+        keep.update(str(row["oid"]) for row in rows if row["oid"])
+    return keep
+
+
 def refresh_centroids_for_papers(
     conn: sqlite3.Connection,
     paper_ids: list[str],
     *,
     model: str | None = None,
 ) -> int:
-    """Recompute every author's centroid touched by these papers.
+    """Recompute the centroids its readers use for the authors of these papers.
 
     Call this after a batch `publication_embeddings` insert so the
     cached centroids stay in lock-step with the embedding corpus.
-    Returns the count of centroids updated.
+    Returns the count of centroids updated. Only the authors
+    :func:`centroid_reader_oids` keeps are computed (step 4b); a co-author
+    with one embedded paper gets no copy of that paper's vector.
 
     Owns its write window (golden rule 1): every centroid is read and
     averaged with the writer gate free, then all are stored in ONE short
@@ -279,8 +347,10 @@ def refresh_centroids_for_papers(
         ).fetchall()
     except sqlite3.OperationalError:
         return 0
+    resolved = _centroid_model(conn, model)
+    oids = sorted(centroid_reader_oids(conn, [row["oid"] for row in rows], model=resolved))
     computed = [
-        c for row in rows if (c := compute_author_centroid(conn, row["oid"], model=model)) is not None
+        c for oid in oids if (c := compute_author_centroid(conn, oid, model=resolved)) is not None
     ]
     if conn.in_transaction:
         # Writes the caller left open would block the section; settle them.
@@ -1485,6 +1555,7 @@ def _ensure_authorship_row(
 __all__ = [
     "refresh_author_works_and_vectors",
     "backfill_all_resolved_authors",
+    "centroid_reader_oids",
     "refresh_author_centroid",
     "refresh_centroids_for_papers",
     "seed_papers_for_author",
