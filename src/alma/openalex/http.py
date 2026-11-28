@@ -1,5 +1,9 @@
-"""Centralized OpenAlex HTTP client with API-key auth, rate-limit tracking,
-and retry logic.
+"""OpenAlex's adapter on the one source transport (``core.http_sources``).
+
+The ``openalex`` ``SourceHttpClient`` sends every request: network switch,
+credit-pool gate, pacing, retries, ``X-RateLimit-*`` reading and the
+outgoing-call log. This module keeps what is OpenAlex's own: the key header,
+response caches, the per-page clamp and the pricing classes.
 
 As of Feb 2026, OpenAlex requires an API key for all requests (the polite
 pool based on ``mailto`` has been discontinued).  A free key gets 10,000
@@ -36,12 +40,9 @@ import dataclasses
 import json
 import logging
 import os
-import random
 import re
 import threading
 import time
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -49,8 +50,15 @@ import requests
 from requests.structures import CaseInsensitiveDict
 
 from alma.config import get_openalex_api_key, get_openalex_email
-from alma.core.call_log import record_attempt
-from alma.core.http_sources import get_active_source_diagnostics, is_provider_answer
+from alma.core.http_sources import (
+    RETRYABLE_STATUSES,
+    SourceHttpClient,
+    get_active_source_diagnostics,
+    get_source_http_client,
+    is_provider_answer,
+)
+from alma.core.network_policy import ExternalAccessError
+from alma.core.provider_pacing import ProviderCoolingDownError
 from alma.core.redaction import redact_sensitive_text
 
 logger = logging.getLogger(__name__)
@@ -58,20 +66,8 @@ logger = logging.getLogger(__name__)
 BASE_URL = "https://api.openalex.org"
 _UNSET = object()
 
-# Retryable HTTP status codes
-_RETRYABLE_STATUSES = frozenset({429, 500, 502, 503})
-
-# Retry configuration
-_MAX_RETRIES = 5
-_BACKOFF_BASE = 1.0  # seconds
-_BACKOFF_MAX = 60.0  # seconds
-_JITTER_MAX = 1.0  # seconds
-
-# Credit warning threshold (warn when remaining < 10% of limit)
-_CREDIT_WARN_FRACTION = 0.10
-
-# Log credit summary every N requests
-_CREDIT_LOG_INTERVAL = 50
+# Pacing, retries, backoff and the low-credit warning belong to the transport:
+# the ``openalex`` policy in ``core/http_sources.py``.
 
 # Response cache configuration (best-effort in-process cache).
 _CACHE_TTL_SECONDS = 300
@@ -153,6 +149,19 @@ def classify_request(path: str, params: dict[str, Any] | None = None) -> str:
     return "list"
 
 
+def request_credit_cost(path: str, params: dict[str, Any] | None = None) -> int | None:
+    """Credits one request costs (``X-RateLimit`` units); None for the ``/rate-limit`` probe.
+
+    The transport's credit-pool gate reads this (``SourcePolicy.request_cost``):
+    a priced request (a free singleton included, as before) passes the quota
+    gate; the probe that reads the pool stays outside it.
+    """
+    clean = path if path.startswith("/") else f"/{path}"
+    if clean.rstrip("/") == "/rate-limit":
+        return None
+    return _CLASS_COST_CREDITS.get(classify_request(clean, params), 1)
+
+
 @dataclasses.dataclass
 class OperationStats:
     """Tracks API-usage statistics for a single logical operation.
@@ -198,8 +207,14 @@ def _note_answer(resp: requests.Response) -> None:
 
 
 class OpenAlexClient:
-    """HTTP client for the OpenAlex API with auth, rate-limit tracking, and
-    automatic retries.
+    """OpenAlex on the one source transport: what is OpenAlex's own, nothing else.
+
+    Every request is sent by the ``openalex`` :class:`~alma.core.http_sources.SourceHttpClient`
+    (``core/http_sources.py``), which owns the network switch, the credit-pool
+    gate, pacing, retries and backoff, the drained-pool fail-fast, the
+    ``X-RateLimit-*`` reading and the outgoing-call log. This adapter keeps the
+    OpenAlex-only parts: the key header, the response caches, the per-page
+    clamp, the pricing classes and the usage figures built on them.
 
     Parameters
     ----------
@@ -218,23 +233,9 @@ class OpenAlexClient:
         self._api_key = _resolve_api_key() if api_key is _UNSET else api_key
         self._mailto = mailto or get_openalex_email()
 
-        # Per-thread sessions so the client is safe to call from a concurrent
-        # fetch pool (`core.fetch_pipeline`). A shared `requests.Session` is not
-        # guaranteed thread-safe; a thread-local one keeps connection pooling
-        # while removing the hazard — same pattern as `SourceHttpClient`.
-        self._local = threading.local()
-        # Guards the rate-limit / usage counters below against lost updates when
-        # several fetch workers update them concurrently.
+        # Guards the counters below against lost updates when several fetch
+        # workers update them concurrently.
         self._stats_lock = threading.Lock()
-
-        # Rate-limit bookkeeping
-        self._rate_limit: int | None = None  # X-RateLimit-Limit
-        self._rate_remaining: int | None = None  # X-RateLimit-Remaining
-        self._credits_used: int | None = None  # X-RateLimit-Credits-Used
-        self._rate_reset: str | None = None  # X-RateLimit-Reset
-        self._request_count: int = 0
-        self._retry_count: int = 0
-        self._rate_limited_events: int = 0
         self._calls_saved_by_cache: int = 0
         # Upstream calls by cost class (cache hits excluded) — backs the
         # per-class spend estimate in the usage snapshot / ApiBudgetCard.
@@ -251,19 +252,10 @@ class OpenAlexClient:
         self._op_negative_cache: set[str] | None = None
         self._op_stats: OperationStats | None = None
 
-    def _session(self) -> requests.Session:
-        """Return this thread's `requests.Session` (lazily created).
-
-        Thread-local so concurrent fetch-pool workers never share one
-        Session; each carries the same ``User-Agent`` and reuses its own
-        connection pool.
-        """
-        session = getattr(self._local, "session", None)
-        if session is None:
-            session = requests.Session()
-            session.headers.update({"User-Agent": "ALMa/2.0"})
-            self._local.session = session
-        return session
+    @staticmethod
+    def _transport() -> SourceHttpClient:
+        """The one OpenAlex transport (shared by every adapter instance)."""
+        return get_source_http_client("openalex")
 
     # ------------------------------------------------------------------
     # Operation-scoped cache
@@ -290,6 +282,7 @@ class OpenAlexClient:
             print(stats.summary())
         """
         stats = OperationStats(name=name)
+        usage_before = self._transport().usage()
         prev_cache = self._op_cache
         prev_neg = self._op_negative_cache
         prev_stats = self._op_stats
@@ -299,6 +292,9 @@ class OpenAlexClient:
         try:
             yield stats
         finally:
+            usage_after = self._transport().usage()
+            stats.retry_count += usage_after["retries"] - usage_before["retries"]
+            stats.rate_limited_events += usage_after["rate_limited"] - usage_before["rate_limited"]
             self._op_cache = prev_cache
             self._op_negative_cache = prev_neg
             self._op_stats = prev_stats
@@ -466,9 +462,9 @@ class OpenAlexClient:
         if not self._api_key:
             return None
         try:
-            # Direct request — bypass cache so we always get live values.
-            resp = self._send_once(f"{BASE_URL}/rate-limit", timeout=timeout)
-            self._update_rate_limits(resp)
+            # Bypass the cache so the values are live; one attempt, through the
+            # transport's network switch and credit gate (the probe costs none).
+            resp = self._probe_rate_limit(timeout)
             if resp.status_code != 200:
                 return None
             data = resp.json() or {}
@@ -499,8 +495,7 @@ class OpenAlexClient:
         if not self._api_key:
             return {"configured": False, "valid": None, "detail": "No API key set."}
         try:
-            resp = self._send_once(f"{BASE_URL}/rate-limit", timeout=timeout)
-            self._update_rate_limits(resp)
+            resp = self._probe_rate_limit(timeout)
         except Exception as exc:
             return {
                 "configured": True,
@@ -550,47 +545,23 @@ class OpenAlexClient:
         """
         return {"Authorization": f"Bearer {self._api_key}"} if self._api_key else {}
 
-    # ------------------------------------------------------------------
-    # The one send
-    # ------------------------------------------------------------------
-
-    def _send_once(
-        self,
-        url: str,
-        *,
-        params: dict[str, Any] | None = None,
-        timeout: float,
-        stream: bool = False,
-        attempt: int = 1,
-    ) -> requests.Response:
-        """Send ONE GET with the key header: the only place this client reaches out.
-
-        Every attempt — the retried calls of :meth:`_request_with_retry` and the
-        direct ``/rate-limit`` probes — passes here, so each one is a row in the
-        outgoing-call ledger (``core.call_log``): status, latency, bytes, key
-        sent and accepted, and on failure the start of the body. The row is
-        queued in memory; nothing here writes the database.
-        """
-        headers = self._auth_headers()
-        session = self._session()
-        started = time.monotonic()
-        try:
-            resp = session.get(url, params=params, headers=headers, timeout=timeout, stream=stream)
-        except Exception as exc:
-            record_attempt(
-                source="openalex", method="GET", url=url, params=params, headers=headers,
-                attempt=attempt, started=started, error=exc,
-            )
-            raise
-        record_attempt(
-            source="openalex", method="GET", url=url, params=params, headers=headers,
-            attempt=attempt, started=started, response=resp, body_read=not stream,
+    def _probe_rate_limit(self, timeout: float) -> requests.Response:
+        """GET ``/rate-limit`` once: no cache, no retry, the transport's gates."""
+        return self._transport().get(
+            "/rate-limit", headers=self._auth_headers(), timeout=timeout, max_retries=0
         )
-        return resp
 
     # ------------------------------------------------------------------
-    # Retry logic
+    # The request path
     # ------------------------------------------------------------------
+
+    def _count_call(self, url: str, params: dict[str, Any]) -> None:
+        """One upstream call per logical request, under its pricing class."""
+        cost_class = classify_request(urlsplit(url).path, params)
+        if self._op_stats:
+            self._op_stats.calls_total += 1
+        with self._stats_lock:
+            self._class_counts[cost_class] = self._class_counts.get(cost_class, 0) + 1
 
     def _request_with_retry(
         self,
@@ -601,12 +572,16 @@ class OpenAlexClient:
         stream: bool = False,
         cache: bool = True,
     ) -> requests.Response:
-        """Execute a GET with bounded exponential backoff on retryable errors.
+        """Serve from a cache, or send through the transport and cache the answer.
+
+        The transport retries 429 / 5xx with backoff (honouring Retry-After)
+        and stops at once when the daily pool cannot cover the request. A
+        retryable status left after that raises ``HTTPError``, as it always
+        has; a transport failure raises with its text cleaned of credentials.
 
         ``cache=False`` bypasses both response caches (read and write) — for
         file downloads, which are neither reusable nor small. ``stream=True``
-        returns before the body is read (the caller owns ``close()``); a
-        streamed response that is retried is closed first.
+        returns before the body is read (the caller owns ``close()``).
         """
         cache_key = self._cache_key(url, params)
 
@@ -623,127 +598,28 @@ class OpenAlexClient:
                 _note_answer(cached)
                 return cached
 
-        from alma.core.network_policy import require_network_access
-
-        require_network_access("openalex")
-
-        cost_class = classify_request(urlsplit(url).path, params)
-        from alma.core.provider_quota import require_provider_quota
-
-        require_provider_quota(
-            "openalex",
-            required=_CLASS_COST_CREDITS.get(cost_class, 1),
-        )
-
-        # Track call in operation stats
-        if self._op_stats:
-            self._op_stats.calls_total += 1
-
-        # Count one upstream call per logical request (cache hits returned
-        # above; retries below don't re-count) under its pricing class.
-        with self._stats_lock:
-            self._class_counts[cost_class] = self._class_counts.get(cost_class, 0) + 1
-
-        last_exc: Exception | None = None
-        last_resp: requests.Response | None = None
-
-        for attempt in range(_MAX_RETRIES + 1):
-            try:
-                resp = self._send_once(
-                    url, params=params, timeout=timeout, stream=stream, attempt=attempt + 1
-                )
-                self._update_rate_limits(resp)
-                last_resp = resp
-
-                if resp.status_code not in _RETRYABLE_STATUSES:
-                    if cache:
-                        self._store_cached_response(cache_key, resp, fallback_url=url)
-                        self._op_cache_put(cache_key, resp, fallback_url=url)
-                    _note_answer(resp)
-                    return resp
-                if stream:
-                    # Unread body: release the connection before any backoff.
-                    resp.close()
-
-                if resp.status_code == 429:
-                    self._rate_limited_events += 1
-                    if self._op_stats:
-                        self._op_stats.rate_limited_events += 1
-                    # Daily quota exhausted: this 429's header (just parsed by
-                    # _update_rate_limits above) reports 0 remaining, and the pool
-                    # only refills at X-RateLimit-Reset (hours away) — no backoff
-                    # within this run can succeed. Fail fast instead of sleeping
-                    # _MAX_RETRIES × up to 60s, which is the "hangs forever" on a
-                    # drained key (seen live on the id-candidates path). A
-                    # transient per-second burst 429 still reports remaining > 0
-                    # and takes the normal backoff path below.
-                    with self._stats_lock:
-                        remaining = self._rate_remaining
-                    # "Exhausted" is class-relative: a search needs
-                    # SEARCH_COST_CREDITS units, so a pool sitting at 1-9
-                    # remaining is just as dead for searches as 0 — the old
-                    # `<= 0` check let drained-pool searches grind full backoff
-                    # ladders for hours (2026-07-04 onboarding e2e wedge).
-                    daily_exhausted = remaining is not None and remaining < _CLASS_COST_CREDITS.get(
-                        cost_class, 1
-                    )
-                    if daily_exhausted:
-                        logger.warning(
-                            "OpenAlex daily quota exhausted (0 remaining, resets %s) — "
-                            "failing fast on %s instead of retrying",
-                            self._rate_reset or "unknown",
-                            url,
-                        )
-                        break
-
-                if attempt >= _MAX_RETRIES:
-                    break
-
-                # Retryable status -- back off
-                self._retry_count += 1
-                if self._op_stats:
-                    self._op_stats.retry_count += 1
-                wait = self._retry_wait(resp, attempt)
-                logger.warning(
-                    "OpenAlex %d on %s (attempt %d/%d), retrying in %.1fs",
-                    resp.status_code,
-                    url,
-                    attempt + 1,
-                    _MAX_RETRIES + 1,
-                    wait,
-                )
-                time.sleep(wait)
-
-            except requests.exceptions.RequestException as exc:
-                last_exc = exc
-                if attempt >= _MAX_RETRIES:
-                    break
-                self._retry_count += 1
-                if self._op_stats:
-                    self._op_stats.retry_count += 1
-                wait = self._backoff_wait(attempt)
-                logger.warning(
-                    "OpenAlex request error on %s (attempt %d/%d): %s, retrying in %.1fs",
-                    url,
-                    attempt + 1,
-                    _MAX_RETRIES + 1,
-                    redact_sensitive_text(str(exc)),
-                    wait,
-                )
-                time.sleep(wait)
-
-        # Exhausted retries
-        if last_exc is not None:
-            raise _sanitized_exception(last_exc) from None
-        if last_resp is not None:
-            raise requests.exceptions.HTTPError(
-                f"OpenAlex returned {last_resp.status_code} after {_MAX_RETRIES + 1} attempts: {url}",
-                response=last_resp,
+        try:
+            resp = self._transport().get(
+                url, params=params, headers=self._auth_headers(), timeout=timeout, stream=stream
             )
-        # If we got here from status-code retries, raise for the last response
-        raise requests.exceptions.HTTPError(
-            f"OpenAlex request failed after {_MAX_RETRIES + 1} attempts: {url}"
-        )
+        except (ExternalAccessError, ProviderCoolingDownError):
+            raise  # refused or paused before sending: nothing went out, nothing to count
+        except requests.RequestException as exc:
+            self._count_call(url, params)
+            raise _sanitized_exception(exc) from None
+        self._count_call(url, params)
+
+        if resp.status_code in RETRYABLE_STATUSES:
+            if stream:
+                resp.close()
+            raise requests.exceptions.HTTPError(
+                f"OpenAlex returned {resp.status_code} after its retries: {url}",
+                response=resp,
+            )
+        if cache:
+            self._store_cached_response(cache_key, resp, fallback_url=url)
+            self._op_cache_put(cache_key, resp, fallback_url=url)
+        return resp
 
     @staticmethod
     def _cache_key(url: str, params: dict[str, Any]) -> str:
@@ -813,99 +689,6 @@ class OpenAlexClient:
                 for stale_key, _entry in items[:trim]:
                     self._response_cache.pop(stale_key, None)
 
-    @staticmethod
-    def _backoff_wait(attempt: int) -> float:
-        """Compute wait time: exponential backoff capped at ``_BACKOFF_MAX``
-        plus random jitter."""
-        exp = min(_BACKOFF_BASE * (2 ** attempt), _BACKOFF_MAX)
-        jitter = random.uniform(0, _JITTER_MAX)
-        return exp + jitter
-
-    @staticmethod
-    def _retry_wait(resp: requests.Response, attempt: int) -> float:
-        """Compute retry wait time honoring Retry-After when present.
-
-        ``Retry-After`` can be an integer seconds value or an HTTP-date.
-        Falls back to exponential backoff + jitter.
-        """
-        retry_after = (resp.headers.get("Retry-After") or "").strip()
-        if retry_after:
-            try:
-                seconds = float(retry_after)
-                if seconds >= 0:
-                    return min(seconds, _BACKOFF_MAX)
-            except ValueError:
-                try:
-                    target = parsedate_to_datetime(retry_after)
-                    if target.tzinfo is None:
-                        target = target.replace(tzinfo=timezone.utc)
-                    now = datetime.now(timezone.utc)
-                    seconds = (target - now).total_seconds()
-                    if seconds >= 0:
-                        return min(seconds, _BACKOFF_MAX)
-                except Exception:
-                    pass
-        return OpenAlexClient._backoff_wait(attempt)
-
-    # ------------------------------------------------------------------
-    # Rate-limit tracking
-    # ------------------------------------------------------------------
-
-    def _update_rate_limits(self, resp: requests.Response) -> None:
-        """Parse rate-limit headers and log warnings when credits run low."""
-        headers = resp.headers
-
-        limit_str = headers.get("X-RateLimit-Limit")
-        remaining_str = headers.get("X-RateLimit-Remaining")
-        reset_str = headers.get("X-RateLimit-Reset")
-
-        # Lock the counter/field block so concurrent fetch workers don't lose
-        # updates (these counters back the usage snapshot in Settings/Activity).
-        with self._stats_lock:
-            if limit_str is not None:
-                try:
-                    self._rate_limit = int(limit_str)
-                except ValueError:
-                    pass
-            if remaining_str is not None:
-                try:
-                    self._rate_remaining = int(remaining_str)
-                except ValueError:
-                    pass
-            # X-RateLimit-Credits-Used is the cost of *this* request (0 or 1),
-            # not cumulative.  Derive cumulative used from limit - remaining.
-            if self._rate_limit is not None and self._rate_remaining is not None:
-                self._credits_used = self._rate_limit - self._rate_remaining
-            if reset_str is not None:
-                self._rate_reset = reset_str
-
-            self._request_count += 1
-
-        # Warn when remaining credits are low
-        if (
-            self._rate_limit is not None
-            and self._rate_remaining is not None
-            and self._rate_limit > 0
-        ):
-            fraction_remaining = self._rate_remaining / self._rate_limit
-            if fraction_remaining < _CREDIT_WARN_FRACTION:
-                logger.warning(
-                    "OpenAlex credits running low: %d/%d remaining (resets %s)",
-                    self._rate_remaining,
-                    self._rate_limit,
-                    self._rate_reset or "unknown",
-                )
-
-        # Periodic credit usage log
-        if self._request_count % _CREDIT_LOG_INTERVAL == 0:
-            logger.info(
-                "OpenAlex usage after %d requests: %s credits used, %s remaining (limit %s)",
-                self._request_count,
-                self._credits_used if self._credits_used is not None else "?",
-                self._rate_remaining if self._rate_remaining is not None else "?",
-                self._rate_limit if self._rate_limit is not None else "?",
-            )
-
     # ------------------------------------------------------------------
     # Introspection
     # ------------------------------------------------------------------
@@ -913,37 +696,40 @@ class OpenAlexClient:
     @property
     def rate_limit(self) -> int | None:
         """Total credit budget in the current window, or ``None`` if unknown."""
-        return self._rate_limit
+        return self._transport().rate_limit_state()["limit"]
 
     @property
     def rate_remaining(self) -> int | None:
         """Credits remaining in the current window, or ``None`` if unknown."""
-        return self._rate_remaining
+        return self._transport().rate_limit_state()["remaining"]
 
     @property
     def credits_used(self) -> int | None:
-        """Total credits used in the current window, or ``None`` if unknown."""
-        return self._credits_used
+        """Credits used in the current window (limit − remaining), or ``None`` if unknown."""
+        state = self._transport().rate_limit_state()
+        if state["limit"] is None or state["remaining"] is None:
+            return None
+        return state["limit"] - state["remaining"]
 
     @property
     def rate_reset(self) -> str | None:
         """Raw ``X-RateLimit-Reset`` string from the last response, or ``None``."""
-        return self._rate_reset
+        return self._transport().rate_limit_state()["reset"]
 
     @property
     def request_count(self) -> int:
-        """Number of requests made through this client instance."""
-        return self._request_count
+        """Responses OpenAlex sent this process."""
+        return self._transport().usage()["responses"]
 
     @property
     def retry_count(self) -> int:
-        """Number of retry attempts performed by this client instance."""
-        return self._retry_count
+        """Retries the transport made to OpenAlex this process."""
+        return self._transport().usage()["retries"]
 
     @property
     def rate_limited_events(self) -> int:
-        """Number of 429 events observed by this client instance."""
-        return self._rate_limited_events
+        """429 answers from OpenAlex this process."""
+        return self._transport().usage()["rate_limited"]
 
     @property
     def calls_saved_by_cache(self) -> int:
@@ -972,7 +758,7 @@ class OpenAlexClient:
         """True when the server-reported remaining credits are known and at or
         below *reserve*. Singleton requests stay free regardless — callers use
         this to decide when to flip known-ID fetches to the singleton path."""
-        remaining = self._rate_remaining
+        remaining = self.rate_remaining
         return remaining is not None and remaining <= max(0, int(reserve))
 
     def credits_summary(self) -> str:
@@ -980,10 +766,10 @@ class OpenAlexClient:
         def _v(x: Any) -> str:
             return str(x) if x is not None else "?"
         return (
-            f"{_v(self._credits_used)} credits used, "
-            f"{_v(self._rate_remaining)} remaining "
-            f"(limit {_v(self._rate_limit)}, {self._request_count} requests, "
-            f"{self._retry_count} retries, {self._rate_limited_events} rate-limited, "
+            f"{_v(self.credits_used)} credits used, "
+            f"{_v(self.rate_remaining)} remaining "
+            f"(limit {_v(self.rate_limit)}, {self.request_count} requests, "
+            f"{self.retry_count} retries, {self.rate_limited_events} rate-limited, "
             f"{self._calls_saved_by_cache} cache-saved)"
         )
 
