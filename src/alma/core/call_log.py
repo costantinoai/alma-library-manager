@@ -190,7 +190,8 @@ def record_attempt(
     response: Any = None,
     error: BaseException | None = None,
     body_read: bool = True,
-) -> None:
+    hold: bool = False,
+) -> HeldAttempt | None:
     """Queue one row for one attempt. Called by the transports, never by a source.
 
     ``started`` is the ``time.monotonic()`` taken just before the request was
@@ -200,6 +201,12 @@ def record_attempt(
     to the caller, so the size comes from ``Content-Length`` and no excerpt is
     taken.
 
+    ``hold=True`` (a streamed response the transport itself reads next, such as
+    a guarded non-streamed request) builds the row but does not queue it: the
+    returned :class:`HeldAttempt` goes to :func:`release_attempt` once the body
+    is read, so a failed call still keeps its excerpt. The caller releases it
+    in a ``finally``.
+
     Never raises and never blocks: a logging fault must not fail the call it
     describes, so it is reported at WARNING and the call goes on.
     """
@@ -208,9 +215,53 @@ def record_attempt(
             source=source, method=method, url=url, params=params, headers=headers, data=data,
             attempt=attempt, started=started, response=response, error=error, body_read=body_read,
         )
+        held = (
+            HeldAttempt(row=list(row), secrets=_credentials(params, headers, data)[1])
+            if hold
+            else None
+        )
     except Exception:
         logger.warning("Outgoing-call log could not describe a %s call", source, exc_info=True)
+        return None
+    if held is not None:
+        return held
+    _queue_row(row)
+    return None
+
+
+@dataclass
+class HeldAttempt:
+    """A built row waiting for its body (see ``record_attempt(hold=True)``)."""
+
+    row: list[Any]
+    secrets: list[str]
+    released: bool = False
+
+
+def release_attempt(held: HeldAttempt | None, body: bytes | None = None) -> None:
+    """Queue a held row, with the size and failure excerpt of ``body`` when read.
+
+    ``body`` is the response body the transport read after the attempt was
+    recorded; None when it was not read (the caller streams it, or the read
+    failed), and the row keeps what ``record_attempt`` knew. The excerpt is
+    taken and redacted by the same :func:`_excerpt` as a body read at once.
+    Releasing twice queues once. Never raises.
+    """
+    if held is None or held.released:
         return
+    held.released = True
+    try:
+        if body is not None:
+            held.row[_ROW_RESPONSE_BYTES] = len(body)
+            status = held.row[_ROW_STATUS]
+            if status is None or not 200 <= status < 300:
+                held.row[_ROW_EXCERPT] = _excerpt(body, held.secrets) or None
+    except Exception:
+        logger.warning("Outgoing-call log could not attach a response body", exc_info=True)
+    _queue_row(tuple(held.row))
+
+
+def _queue_row(row: tuple) -> None:
     _enqueue(row)
     if len(_pending) >= _FLUSH_BATCH_ROWS:
         _wake.set()
@@ -286,6 +337,7 @@ def _build_row(
         elif 200 <= status < 300:
             key_accepted = 1
     origin = current_origin()
+    # Keep the _ROW_* indexes below in step with this order.
     return (
         utcnow().isoformat(),
         origin.job_id,
@@ -305,6 +357,12 @@ def _build_row(
         key_accepted,
         excerpt,
     )
+
+
+# Positions in a row tuple that :func:`release_attempt` fills in.
+_ROW_STATUS = 9
+_ROW_RESPONSE_BYTES = 12
+_ROW_EXCERPT = 16
 
 
 def _header(headers: Any, name: str) -> str | None:

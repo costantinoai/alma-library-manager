@@ -29,7 +29,7 @@ from alma.config import (
     get_crossref_mailto,
     get_semantic_scholar_api_key,
 )
-from alma.core.call_log import record_attempt
+from alma.core.call_log import HeldAttempt, record_attempt, release_attempt
 from alma.core.http_deadline import (
     HttpDeadlineExceededError,
     deadline_sleep,
@@ -974,19 +974,25 @@ class SourceHttpClient:
         stream: bool,
         allow_redirects: bool,
         pin: VettedUrl | None = None,
+        held: list[HeldAttempt] | None = None,
     ) -> requests.Response:
         """One request with pacing, retries and diagnostics (see :meth:`request`).
 
         ``pin`` (guarded requests only) makes a curl session connect to the
         vetted addresses and nothing else; a ``requests`` session is pinned by
         its mounted :class:`GuardedAdapter` instead.
+
+        ``held`` (a list the caller owns): the call-ledger row of the response
+        this returns is held, not queued, and appended to it, so the caller
+        can read the streamed body and then ``release_attempt`` the row with
+        it (a failed call's excerpt). The caller releases it in a ``finally``.
         """
         request_params = params
         request_headers = headers
         diagnostics = get_active_source_diagnostics()
         transport_errors = (requests.exceptions.RequestException, *self._policy.transport_errors)
 
-        def _log_call(started: float, attempt: int, session: Any, **outcome: Any) -> None:
+        def _log_call(started: float, attempt: int, session: Any, *, hold: bool = False, **outcome: Any) -> None:
             # One row per attempt in the outgoing-call ledger (`core.call_log`).
             # Queued in memory: never a database write on the call path. The
             # session's own headers count too, so a key a policy puts there is
@@ -995,7 +1001,7 @@ class SourceHttpClient:
                 sent_headers = {**dict(getattr(session, "headers", None) or {}), **request_headers}
             except Exception:  # noqa: BLE001 — a header view must never fail the call
                 sent_headers = request_headers
-            record_attempt(
+            row = record_attempt(
                 source=self._policy.name,
                 method=method.upper(),
                 url=url,
@@ -1005,8 +1011,11 @@ class SourceHttpClient:
                 attempt=attempt + 1,
                 started=started,
                 body_read=not stream,
+                hold=hold,
                 **outcome,
             )
+            if row is not None and held is not None:
+                held.append(row)
 
         last_exc: Exception | None = None
         last_resp: requests.Response | None = None
@@ -1032,7 +1041,15 @@ class SourceHttpClient:
                             allow_redirects=allow_redirects,
                         )
                     elapsed_ms = (time.monotonic() - started_at) * 1000.0
-                    _log_call(started_at, attempt, session, response=response)
+                    # The attempt this call returns (no retry follows) is
+                    # held for a caller that reads its body next.
+                    returned = (
+                        response.status_code not in _RETRYABLE_STATUSES or attempt >= retry_budget
+                    )
+                    _log_call(
+                        started_at, attempt, session,
+                        hold=held is not None and returned, response=response,
+                    )
                     last_resp = response
                     if diagnostics is not None:
                         diagnostics.record(
@@ -1139,21 +1156,39 @@ class SourceHttpClient:
         current_method = method.upper()
         proxy = trusted_egress_proxy()
         for _hop in range(GUARDED_MAX_REDIRECTS + 1):
-            if proxy:
-                # The proxy resolves and enforces the private-address ACL; this
-                # process neither resolves nor pins, and has no peer to check,
-                # so the request must go through the proxy and nowhere else.
-                vetted = vet_url(url, resolve=False)
-                _refuse_literal_private_host(vetted.host)
-                _check_proxy_route(self._session(), proxy)
-                response = self._send(current_method, vetted.url, stream=True, allow_redirects=False, pin=None, **send)
-            else:
-                vetted = vet_url(url)
-                response = self._send(current_method, vetted.url, stream=True, allow_redirects=False, pin=vetted, **send)
-                _check_peer(response, vetted)
-            location = response.headers.get("Location") if response.status_code in _REDIRECT_STATUSES else None
-            if not location or not allow_redirects:
-                return response if stream else _read_capped(response, max_body_bytes or GUARDED_MAX_BODY_BYTES)
+            # The hop's ledger row waits for the body this method reads, so a
+            # failed answer keeps its excerpt (`call_log.release_attempt`).
+            held: list[HeldAttempt] = []
+            body: bytes | None = None
+            try:
+                if proxy:
+                    # The proxy resolves and enforces the private-address ACL; this
+                    # process neither resolves nor pins, and has no peer to check,
+                    # so the request must go through the proxy and nowhere else.
+                    vetted = vet_url(url, resolve=False)
+                    _refuse_literal_private_host(vetted.host)
+                    _check_proxy_route(self._session(), proxy)
+                    response = self._send(
+                        current_method, vetted.url, stream=True, allow_redirects=False,
+                        pin=None, held=held, **send,
+                    )
+                else:
+                    vetted = vet_url(url)
+                    response = self._send(
+                        current_method, vetted.url, stream=True, allow_redirects=False,
+                        pin=vetted, held=held, **send,
+                    )
+                    _check_peer(response, vetted)
+                location = response.headers.get("Location") if response.status_code in _REDIRECT_STATUSES else None
+                if not location or not allow_redirects:
+                    if stream:
+                        return response
+                    response = _read_capped(response, max_body_bytes or GUARDED_MAX_BODY_BYTES)
+                    body = response.content
+                    return response
+            finally:
+                for row in held:
+                    release_attempt(row, body)
             response.close()
             url = vet_url(location, base=vetted.url, resolve=False).url  # resolved on the next pass
             send["params"] = {}  # the query string belonged to the first request
