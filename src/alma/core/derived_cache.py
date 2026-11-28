@@ -177,7 +177,14 @@ class DerivedCache:
                 return entry.value
             reason = self._why_build(key, current, soft, ttl_s)
             started = time.monotonic()
-            value = build()
+            # A page read may take an old value only for what it reads itself:
+            # inside a build, nested reads rebuild what moved, or the new value
+            # would be built from stale inputs and stored as current.
+            page_token = _PAGE_READ.set(False)
+            try:
+                value = build()
+            finally:
+                _PAGE_READ.reset(page_token)
             self.builds += 1
             took = time.monotonic() - started
             if took > _SLOW_BUILD_LOG_S:
