@@ -125,7 +125,10 @@ class OnlineAuthorSearchResult(BaseModel):
 class OnlineSearchSaveRequest(BaseModel):
     action: str = Field(
         ...,
-        description="One of add | like | love | dislike (shared 3/4/5/1 contract).",
+        description=(
+            "One of add | like | love | dislike (shared 3/4/5/1 contract), or track: "
+            "bring the paper in with no verdict and no membership change."
+        ),
     )
     openalex_id: str | None = None
     doi: str | None = None
@@ -152,6 +155,28 @@ class OnlineSearchSaveRequest(BaseModel):
     collection_ids: list[str] = Field(
         default_factory=list,
         description="Existing collection ids selected by the paper-card chooser.",
+    )
+    reading_status: str | None = Field(
+        default=None,
+        description=(
+            "Put the paper on the reading list with this state (reading | done | excluded) "
+            "when it has none yet. Not for dislike."
+        ),
+    )
+    added_at: str | None = Field(
+        default=None,
+        description=(
+            "Restore: the ISO date-time of an earlier save (rebuild from an older database). "
+            "Used only when this add moves the paper into the Library."
+        ),
+    )
+    added_from: str | None = Field(
+        default=None,
+        pattern=r"^[a-z][a-z0-9_]{0,39}$",
+        description=(
+            "Restore: the provenance of an earlier save (import, discovery, feed, ...). "
+            "Default online_search. When set it wins over the row's own provenance."
+        ),
     )
 
 
@@ -1192,7 +1217,8 @@ _ONLINE_SAVE_OPERATION_KEY = "imports.online_save"
         "Queues one background Activity job that resolves the work (OpenAlex, "
         "else the supplied multi-source `candidate`) and applies the shared "
         "`3/4/5/1` rating contract. add lands in Library with "
-        "`added_from='online_search'`; like/love rate only; dislike writes a "
+        "`added_from='online_search'`; like/love rate only; track brings the work in "
+        "with no verdict (a tracked row, optionally on the reading list); dislike writes a "
         "negative feedback event and marks the paper dismissed (unless it is "
         "already in Library). Returns the job envelope; the saved row "
         "(`paper_id, action, rating, status, match_source, added_from, title`) "
@@ -1203,6 +1229,7 @@ def online_source_search_save(
     req: OnlineSearchSaveRequest,
     _user: dict = Depends(get_current_user),
 ):
+    from alma.application.openalex_manual import TRACK_ACTION
     from alma.application.paper_actions import ACTION_RATINGS
     from alma.core.job_envelope import schedule_with_envelope
 
@@ -1215,8 +1242,17 @@ def online_source_search_save(
             detail="One of openalex_id / doi / link / title / query is required",
         )
     action = (req.action or "").strip().lower()
-    if action not in ACTION_RATINGS:
+    if action not in ACTION_RATINGS and action != TRACK_ACTION:
         raise HTTPException(status_code=400, detail=f"Invalid action: {req.action!r}")
+    if req.added_at:
+        from alma.application.library import restored_save_time
+
+        try:
+            restored_save_time(req.added_at)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if req.reading_status is not None and action == "dislike":
+        raise HTTPException(status_code=400, detail="A dislike does not go on the reading list")
 
     # One job per request: a double click joins the running save, while the
     # same paper saved into other collections is its own job.
@@ -1278,6 +1314,9 @@ def _run_online_save_job(job_id: str, req: OnlineSearchSaveRequest, action: str)
             collection_name=req.collection_name,
             collection_ids=req.collection_ids,
             parent_job_id=job_id,
+            default_reading_status=req.reading_status,
+            added_at=req.added_at,
+            **({"added_from": req.added_from, "override_added_from": True} if req.added_from else {}),
         )
     finally:
         conn.close()

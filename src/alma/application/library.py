@@ -845,6 +845,7 @@ def add_to_library(
     default_reading_status: str | None = None,
     override_added_from: bool = False,
     parent_job_id: str | None = None,
+    added_at: str | None = None,
 ) -> bool:
     """Move a paper to library status.
 
@@ -862,11 +863,16 @@ def add_to_library(
     stamps this moment, replacing any ingest date Feed or an upsert left on the
     row; a paper already saved keeps its date, so a re-save, a Like or an import
     of a saved paper does not move it. Removing and saving again is a new save.
+    ``added_at`` names that moment when it is not now: the date of a save made
+    earlier, restored by a rebuild from an older database (ledger 118). It must
+    be an ISO date-time not in the future (``ValueError`` otherwise) and, like
+    now, only applies to the transition into the Library.
     """
     paper_id = _action_root(db, paper_id) or ""
     if not paper_id:
         return False
     now = utcnow().isoformat()
+    saved_at = restored_save_time(added_at) if added_at else now
     added_from_clause = (
         "added_from = ?"
         if override_added_from
@@ -881,7 +887,7 @@ def add_to_library(
         added_from_clause,
         "updated_at = ?",
     ]
-    params = [rating, rating, notes, now, added_from, now]
+    params = [rating, rating, notes, saved_at, added_from, now]
     # Save is a FULL event (ledger 106 step 1b): a LIGHT paper rejoins upkeep.
     # Before the status write (the Library trigger would otherwise flip the
     # tier silently, with no re-queue); the sweep is asked after every write.
@@ -921,6 +927,21 @@ def add_to_library(
             label="add_to_library",
         )
     return cursor.rowcount > 0
+
+
+def restored_save_time(value: str) -> str:
+    """An earlier save time, validated: ISO 8601, not in the future. Returned as given (trimmed)."""
+    from datetime import datetime, timezone
+
+    text = str(value or "").strip()
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError(f"added_at {value!r} is not an ISO date-time") from exc
+    aware = parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    if aware > datetime.now(timezone.utc):
+        raise ValueError(f"added_at {value!r} is in the future")
+    return text
 
 
 def dismiss_paper(db: sqlite3.Connection, paper_id: str) -> bool:
