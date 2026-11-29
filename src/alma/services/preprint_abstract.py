@@ -15,11 +15,12 @@ owns the fill-only write + ledger.
 Recovery order (fastest / highest-precision first):
 1. arXiv id from a `10.48550/arXiv.*` DOI or an `arxiv.org/abs|pdf/*` URL.
 2. bioRxiv/medRxiv DOI from a `10.1101/*` DOI or a `*rxiv.org/content/*` URL.
-3. arXiv **title search** — finds a twin we hold no link to, accepted only on
-   an exact normalized-title-key match within a small year window.
 
-bioRxiv has no keyword-search endpoint (recent-window only), so it is
-direct-DOI/URL only; the title-search fallback is arXiv-specific.
+Direct identifiers only. An arXiv title search (a twin we hold no link to) was
+removed in ledger 118: on a fresh rebuild it found 0 abstracts for 141 papers
+while costing ~260 arXiv calls per followed author at arXiv's 3 s pace, most of
+them refused. arXiv ids now arrive through the Semantic Scholar batch
+(`externalIds.ArXiv`) and OpenAlex `ids`, which feed route 1.
 """
 
 from __future__ import annotations
@@ -114,8 +115,6 @@ def _biorxiv_ref_from_identifiers(
 
 def recover_preprint_abstract(
     *,
-    title: str | None,
-    year: int | None,
     doi: str | None,
     urls: list[str] | None = None,
 ) -> tuple[str, str]:
@@ -124,8 +123,7 @@ def recover_preprint_abstract(
     Returns ``(abstract, reason)``. ``abstract`` is non-empty only when a
     usable abstract was found; ``reason`` always describes the outcome so the
     caller can stamp the recovery ledger (``arxiv_twin_abstract`` /
-    ``biorxiv_twin_abstract`` / ``arxiv_title_twin_abstract`` /
-    ``no_preprint_twin``). Network is performed here (via the source clients);
+    ``biorxiv_twin_abstract`` / ``no_preprint_twin``). Network is performed here (via the source clients);
     no DB access.
     """
     # Lazy import breaks the corpus_rehydrate <-> preprint_abstract cycle and
@@ -148,12 +146,5 @@ def recover_preprint_abstract(
         abstract = biorxiv.fetch_abstract_by_doi(preprint_doi, server=server)
         if _is_usable_recovered_abstract(abstract):
             return (abstract, "biorxiv_twin_abstract")
-
-    # 3. arXiv title search — last resort; strict title-key + year match guards
-    #    against a confident wrong hit from arXiv's huge corpus.
-    if title:
-        abstract = arxiv.find_abstract_for_title(title, year=year)
-        if _is_usable_recovered_abstract(abstract):
-            return (abstract, "arxiv_title_twin_abstract")
 
     return ("", "no_preprint_twin")

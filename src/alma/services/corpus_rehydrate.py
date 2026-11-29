@@ -2800,13 +2800,7 @@ def _fetch_abstract_recovery(row: sqlite3.Row) -> dict:
     # outranks landing-page scraping. Returns "" → fall through to channel 2.
     from alma.services.preprint_abstract import recover_preprint_abstract
 
-    try:
-        year_val = int(row["year"]) if row["year"] is not None else None
-    except (TypeError, ValueError):
-        year_val = None
     twin_abstract, twin_reason = recover_preprint_abstract(
-        title=str(row["title"] or ""),
-        year=year_val,
         doi=doi,
         urls=urls,
     )
