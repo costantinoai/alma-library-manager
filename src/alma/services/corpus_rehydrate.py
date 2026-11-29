@@ -687,6 +687,7 @@ def _run_s2_batched_phase(
     into ``deferred`` (first deferrals only) so the run can book the retry
     (`s2_vectors.schedule_vector_retry`) once it has finished (118 row 18).
     """
+    from alma.application.author_backfill import take_centroid_refresh_counts
     from alma.services.s2_vectors import (
         _fetch_lookup_ids_resilient,
         _lookup_ids_for_row,
@@ -756,6 +757,7 @@ def _run_s2_batched_phase(
         # window rides one writer-gated IMMEDIATE transaction (commit on
         # exit). Job-status calls stay OUTSIDE the section: they write
         # through a separate connection and would contend with our lock.
+        take_centroid_refresh_counts()  # count only this section's refresh
         with write_section(conn, label="corpus_rehydrate s2 batch"):
             for row in chunk_rows:
                 paper_id = str(row["id"])
@@ -874,8 +876,10 @@ def _run_s2_batched_phase(
                 )
                 processed += 1
 
-        # Co-author centroids of the stored vectors refresh after the section
-        # through the vector owner's hook (`author_backfill.refresh_centroids_after_write`).
+        # Co-author centroids of the stored vectors refreshed when the section
+        # committed, through the vector owner's hook
+        # (`author_backfill.refresh_centroids_after_write`, which logs on this job).
+        summary.update(take_centroid_refresh_counts())
         set_job_status(
             job_id,
             status="running",

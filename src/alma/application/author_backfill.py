@@ -398,26 +398,93 @@ def refresh_centroids_after_write(
     ids = {str(pid).strip() for pid in paper_ids or () if str(pid or "").strip()}
     if not ids:
         return
-    pending: dict[str, dict[str, set[str]]] = getattr(_CENTROID_PENDING, "by_model", None) or {}
+    from alma.core.call_log import current_job_id
+
+    pending: dict[str, dict[str, Any]] = getattr(_CENTROID_PENDING, "by_model", None) or {}
     _CENTROID_PENDING.by_model = pending
-    key = model or ""
-    slot = pending.setdefault(key, {"all": set(), "missing": set()})
+    # Keyed by the RESOLVED model: a writer naming the model and one leaving it
+    # to the active model must share one pass, never compute an author twice.
+    key = _centroid_model(conn, model)
+    slot = pending.setdefault(key, {"all": set(), "missing": set(), "job_id": None})
     slot["missing" if missing_only else "all"].update(ids)
+    slot["job_id"] = slot["job_id"] or current_job_id()
 
     def fire() -> None:
         batch = pending.pop(key, None)
         if not batch or not (batch["all"] or batch["missing"]):
             return
+        outcome = {"authors": 0, "updated": 0, "failed": 0, "reason": ""}
         try:
-            resolved = _centroid_model(conn, model)
+            resolved = key
             oids = _embedded_author_oids(conn, batch["all"], model=resolved, missing_only=False)
             oids |= _embedded_author_oids(conn, batch["missing"] - batch["all"], model=resolved, missing_only=True)
+            outcome["authors"] = len(oids)
             if oids:
-                _refresh_centroids_for_oids(conn, oids, model=resolved)
-        except Exception:  # the writes are committed; the maintenance op still lists the authors
+                outcome["updated"] = _refresh_centroids_for_oids(conn, oids, model=resolved)
+        except Exception as exc:  # the writes are committed; the maintenance op still lists the authors
             logger.error("author centroid refresh after a write failed", exc_info=True)
+            outcome["failed"] = max(1, outcome["authors"] - outcome["updated"])
+            outcome["reason"] = f"{type(exc).__name__}: {exc}"
+        _report_centroid_refresh(conn, outcome, job_id=batch["job_id"])
 
     run_after_gate_release(fire, conn=conn, label="author centroids", coalesce_key=f"author_centroids:{key}")
+
+
+def _report_centroid_refresh(conn: sqlite3.Connection, outcome: dict[str, Any], *, job_id: str | None) -> None:
+    """Golden rule 3 for the post-write refresh: counts and the failure reason.
+
+    Inside a job (`call_log.current_job_id` where the writer called the hook)
+    one step line goes on that job's log. With no job (a request's own write)
+    only a failure is recorded, as its own Activity row through the foreground
+    writer (`operations.activity.record_foreground_action`). The counts also
+    add up on this thread for the caller's summary
+    (:func:`take_centroid_refresh_counts`).
+    """
+    totals = getattr(_CENTROID_PENDING, "totals", None) or Counter()
+    _CENTROID_PENDING.totals = totals
+    totals["centroids_updated"] += int(outcome["updated"])
+    totals["centroid_refresh_failed"] += int(outcome["failed"])
+    failed = bool(outcome["failed"])
+    message = (
+        f"Author centroid refresh failed for {outcome['failed']} author(s): {outcome['reason']}"
+        if failed
+        else f"Author centroids refreshed: {outcome['updated']} of {outcome['authors']} co-author(s)"
+    )
+    try:
+        if job_id:
+            from alma.api.scheduler import add_job_log
+
+            add_job_log(
+                job_id,
+                message,
+                level="WARNING" if failed else "INFO",
+                step="centroid_refresh_failed" if failed else "centroid_refresh",
+                data=dict(outcome),
+            )
+        elif failed:
+            from alma.core.operations.activity import record_foreground_action
+
+            record_foreground_action(
+                conn,
+                operation_key="authors.centroid_refresh",
+                message=message,
+                result=dict(outcome),
+                status="failed",
+            )
+    except Exception:
+        logger.warning("author centroid refresh not reported in Activity: %s", message, exc_info=True)
+
+
+def take_centroid_refresh_counts() -> Counter[str]:
+    """The post-write centroid refreshes that ran on this thread since the last
+    call (``centroids_updated``, ``centroid_refresh_failed``), then reset.
+
+    A writer reads it right after its write section, whose commit ran the
+    refresh, to put the counts in its own summary.
+    """
+    totals = getattr(_CENTROID_PENDING, "totals", None) or Counter()
+    _CENTROID_PENDING.totals = Counter()
+    return totals
 
 
 # -- centroid-only recompute (task-29 Checkpoint C: split from deep refresh) ---
@@ -1643,6 +1710,7 @@ __all__ = [
     "backfill_all_resolved_authors",
     "refresh_author_centroid",
     "refresh_centroids_after_write",
+    "take_centroid_refresh_counts",
     "refresh_centroids_for_papers",
     "seed_papers_for_author",
     "count_local_papers_for_author",
