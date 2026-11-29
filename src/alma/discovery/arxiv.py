@@ -10,7 +10,7 @@ from alma.core.fetch_outcome import TRANSPORT_FAILURES, SourceRequestError
 from alma.core.http_sources import get_source_http_client
 from alma.core.network_policy import ExternalAccessError
 from alma.core.scoring_math import rank_score
-from alma.core.utils import normalize_doi, normalize_title_key
+from alma.core.utils import normalize_doi
 
 logger = logging.getLogger(__name__)
 
@@ -73,7 +73,7 @@ def _fetch_entries(params: dict) -> list[ET.Element]:
     """Issue one arXiv `/api/query` request and return its Atom entries.
 
     Shared by `search_works` (free-text) and the lookups
-    (`fetch_work_by_id`, `find_abstract_for_title`) so all reuse the same
+    (`fetch_work_by_id`) so all reuse the same
     HTTP + XML-parse path. ``[]`` means arXiv answered with no entry. A failed
     request (transport error, timeout, non-200 status, a body that is not an
     Atom feed) raises `SourceRequestError`, never an empty answer (ledger 106
@@ -186,53 +186,3 @@ def fetch_abstract_by_id(arxiv_id: str) -> str:
     """
     candidate = fetch_work_by_id(arxiv_id)
     return str((candidate or {}).get("abstract") or "").strip()
-
-
-def find_abstract_for_title(
-    title: str,
-    *,
-    year: int | None = None,
-    year_tolerance: int = 2,
-) -> str:
-    """Return the abstract of the arXiv preprint whose title matches *title*.
-
-    The "find a twin we have no link to" path for abstract recovery: search
-    arXiv by the published paper's title, then accept a hit ONLY when its
-    normalized title key matches exactly (the high-precision signal
-    `preprint_dedup` trusts) AND its year is within ±`year_tolerance`. This
-    strictness is what keeps arXiv's huge corpus from returning a confident
-    wrong match. Returns "" when nothing matches.
-
-    Uses the **title field** (`ti:"…"`) rather than the `all:` field that
-    `search_works` uses for discovery — arXiv's `all:` relevance ranking
-    routinely buries the exact-title paper below loosely-related hits, so a
-    title-field phrase query is required for this exact-match intent.
-    """
-    title = (title or "").strip()
-    target_key = normalize_title_key(title)
-    if not target_key:
-        return ""
-    # Drop embedded double-quotes so they can't break the quoted phrase query.
-    phrase = title.replace('"', " ").strip()
-    params = {
-        "search_query": f'ti:"{phrase}"',
-        "start": 0,
-        "max_results": 5,
-        "sortBy": "relevance",
-        "sortOrder": "descending",
-    }
-    for entry in _lookup_entries(params):
-        candidate = _entry_to_candidate(entry, 0.0)
-        if not candidate or normalize_title_key(candidate.get("title")) != target_key:
-            continue
-        cand_year = candidate.get("year")
-        if (
-            year is not None
-            and isinstance(cand_year, int)
-            and abs(cand_year - year) > year_tolerance
-        ):
-            continue
-        abstract = str(candidate.get("abstract") or "").strip()
-        if abstract:
-            return abstract
-    return ""

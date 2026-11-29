@@ -136,6 +136,14 @@ class SourcePolicy:
     # the provider's documented window where it has one; the comment at each
     # policy says which. None = DEFAULT_RATE_LIMIT_RETRY_WINDOW_SECONDS.
     rate_limit_retry_window_seconds: float | None = None
+    # True: a rate-limit status with no Retry-After pauses EVERY caller of the
+    # key for ``rate_limit_retry_window_seconds`` (the pacer's cooldown; later
+    # callers get ``ProviderCoolingDownError`` unsent, a stand-in 429 that
+    # books the same job clock). For a provider that refuses a whole client for
+    # a while, so a refusal on one item must not be followed by calls for the
+    # next ones (arXiv, ledger 118: 180 refusals in 12 min at 3.1 s spacing).
+    # False: only the 429 floor above slows the key.
+    rate_limit_pauses_key: bool = False
     # Requests one key (one IP without a key) may send per UTC day; the pacer
     # counts them across processes and refuses the next one with a 429 that
     # waits for the next UTC midnight (``KeyPacer.reserve``). None = no cap.
@@ -797,6 +805,10 @@ _POLICIES: dict[str, SourcePolicy] = {
         # No provider figure for a wait after a refusal ("we may further limit
         # or block your access"); ALMa choice: 10 minutes, to stay clear of a block.
         rate_limit_retry_window_seconds=600.0,
+        # arXiv refuses the client, not the request: measured on the Pi
+        # (ledger 118, 2026-11-29) every call after the first 429 was refused
+        # for ~12 min. So the whole key pauses for the window.
+        rate_limit_pauses_key=True,
         default_headers=(("Accept", "application/atom+xml"),),
     ),
     "biorxiv": SourcePolicy(
@@ -1201,9 +1213,12 @@ class SourceHttpClient:
         floor = status in self._policy.rate_limit_statuses
         if retry_after is None and not floor:
             return None
+        key_pause = retry_after
+        if key_pause is None and floor and self._policy.rate_limit_pauses_key:
+            key_pause = rate_limit_retry_window_seconds(self._policy.name)
         pacer.note_signal(
             status=status,
-            retry_after_seconds=retry_after,
+            retry_after_seconds=key_pause,
             floor_seconds=float(self._policy.adaptive_throttle_floor_seconds or 0.0) if floor else 0.0,
             floor_window_seconds=float(self._policy.adaptive_cooldown_seconds or 0.0) if floor else 0.0,
         )
