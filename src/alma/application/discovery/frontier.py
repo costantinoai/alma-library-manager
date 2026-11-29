@@ -1066,14 +1066,8 @@ def _s2_seed_pools(db: sqlite3.Connection) -> tuple[list[str], list[str]]:
     ).fetchall()
 
     def identifier(row: sqlite3.Row) -> str:
-        s2_id = str(row["semantic_scholar_id"] or "").strip()
-        if s2_id:
-            return s2_id
-        doi = str(row["doi"] or "").strip()
-        if doi:
-            return f"DOI:{doi}"
-        corpus_id = str(row["semantic_scholar_corpus_id"] or "").strip()
-        return f"CorpusID:{corpus_id}" if corpus_id else ""
+        # THE owner of a paper's S2 lookup id (S2 id > DOI > ... > corpus id).
+        return semantic_scholar.best_s2_lookup_id(semantic_scholar.s2_lookup_namespaces(row)) or ""
 
     positive: list[str] = []
     negative: list[str] = []
@@ -1265,8 +1259,4 @@ def _mark_vector_failures(
 
 
 def _strip_lookup_prefix(identifier: str) -> str:
-    text = str(identifier or "").strip()
-    for prefix in ("DOI:", "CorpusId:", "CorpusID:", "ARXIV:", "PMID:", "PMCID:"):
-        if text.upper().startswith(prefix.upper()):
-            return text[len(prefix) :]
-    return text
+    return semantic_scholar.strip_s2_lookup_prefix(identifier)

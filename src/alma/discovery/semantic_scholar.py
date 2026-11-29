@@ -184,6 +184,116 @@ class SemanticScholarBatchError(SourceRequestError):
         super().__init__(message, source="semantic_scholar", status_code=status_code)
 
 
+# --- THE S2 lookup id of a paper (ledger 118 row 32) -------------------------
+# One owner for "which id do we send S2 for this paper, in which spelling".
+# S2 resolves a paper by any of these forms on `/paper/batch` and `/paper/{id}`
+# (graph/v1/swagger.json, read 2026-11-06: `CorpusId:<id>`, `DOI:<doi>`,
+# `ARXIV:<id>`, `MAG:<id>` e.g. `MAG:112218234`, `PMID:<id>` e.g.
+# `PMID:19872477`, `PMCID:<id>` e.g. `PMCID:2323736`, without the PMC prefix).
+# The title match (`/paper/search/match`, one request per paper, ~1 RPS) is
+# the last resort for a paper with none of them: the batch answers 500 ids
+# per request. Namespaces are the ingest record's (`PaperRecord.ids`).
+#: ``(namespace, S2 prefix)`` in preference order: the S2 paperId, then the
+#: published identifiers (DOI > arXiv > PubMed > PMC > MAG), then the corpus id.
+S2_LOOKUP_ORDER: tuple[tuple[str, str], ...] = (
+    ("s2", ""),
+    ("doi", "DOI:"),
+    ("arxiv", "ARXIV:"),
+    ("pmid", "PMID:"),
+    ("pmcid", "PMCID:"),
+    ("mag", "MAG:"),
+    ("corpus_id", "CorpusId:"),
+)
+_S2_LOOKUP_PREFIXES = tuple(prefix for _, prefix in S2_LOOKUP_ORDER if prefix) + ("CorpusID:",)
+
+
+def s2_lookup_id(namespace: str, value: Any) -> str | None:
+    """The S2 lookup id for one identifier (``DOI:10.x/y``, ``PMCID:2323736``), or None.
+
+    Each value is read through its normaliser; a malformed one (a DOI failing
+    `validate_doi_shape`, a non-numeric PubMed id) is None, never sent: it
+    would only cost a guaranteed 400 or 404.
+    """
+    from alma.core.utils import (
+        canonical_lookup_doi,
+        normalize_mag_id,
+        normalize_pmcid,
+        normalize_pmid,
+        validate_doi_shape,
+    )
+
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if namespace == "s2":
+        return text
+    if namespace == "doi":
+        doi = canonical_lookup_doi(text) or ""
+        return f"DOI:{doi}" if doi and validate_doi_shape(doi) else None
+    if namespace == "arxiv":
+        return f"ARXIV:{text}"
+    if namespace == "pmid":
+        pmid = normalize_pmid(text)
+        return f"PMID:{pmid}" if pmid else None
+    if namespace == "pmcid":
+        pmcid = normalize_pmcid(text)
+        return f"PMCID:{pmcid[3:]}" if pmcid else None
+    if namespace == "mag":
+        mag = normalize_mag_id(text)
+        return f"MAG:{mag}" if mag else None
+    if namespace == "corpus_id":
+        return f"CorpusId:{text}" if text.isdigit() else None
+    raise ValueError(f"no S2 lookup form for namespace {namespace!r}")
+
+
+def s2_lookup_ids(ids: Any, *, namespaces: tuple[str, ...] | None = None) -> list[str]:
+    """Every S2 lookup id ``ids`` (a namespace → value mapping) yields, best first.
+
+    ``namespaces`` limits the forms (a caller whose ledger keys on the S2 id and
+    DOI only). Order is `S2_LOOKUP_ORDER`; duplicates drop.
+    """
+    out: list[str] = []
+    for namespace, _prefix in S2_LOOKUP_ORDER:
+        if namespaces is not None and namespace not in namespaces:
+            continue
+        lookup = s2_lookup_id(namespace, (ids or {}).get(namespace))
+        if lookup:
+            out.append(lookup)
+    return list(dict.fromkeys(out))
+
+
+def best_s2_lookup_id(ids: Any) -> str | None:
+    """The one S2 lookup id to send for a paper (`S2_LOOKUP_ORDER`), or None."""
+    found = s2_lookup_ids(ids)
+    return found[0] if found else None
+
+
+def s2_lookup_namespaces(row: Any) -> dict[str, str]:
+    """A stored ``papers`` row's identifiers in lookup namespaces (missing columns skipped)."""
+    out: dict[str, str] = {}
+    keys = set(row.keys()) if hasattr(row, "keys") else set()
+    for namespace, column in (
+        ("s2", "semantic_scholar_id"),
+        ("doi", "doi"),
+        ("pmid", "pmid"),
+        ("pmcid", "pmcid"),
+        ("mag", "mag_id"),
+        ("corpus_id", "semantic_scholar_corpus_id"),
+    ):
+        if column in keys and str(row[column] or "").strip():
+            out[namespace] = str(row[column]).strip()
+    return out
+
+
+def strip_s2_lookup_prefix(identifier: str) -> str:
+    """The bare value of an S2 lookup id (``DOI:10.x/y`` → ``10.x/y``); a paperId unchanged."""
+    text = str(identifier or "").strip()
+    for prefix in _S2_LOOKUP_PREFIXES:
+        if text.upper().startswith(prefix.upper()):
+            return text[len(prefix):]
+    return text
+
+
 # --- Payload + identifier budgeting (task 61 F7) -----------------------------
 # `/paper/batch` enforces THREE independent caps on one response (verbatim from
 # graph/v1/swagger.json): "Can only process 500 paper ids at a time. Can only
@@ -1021,7 +1131,9 @@ def fetch_related_papers(doi: str, limit: int = 20) -> list[dict]:
     # DOI:<doi>, ARXIV:<id>, ..."), so the separate resolve call this function
     # used to make was pure waste — one of S2's 1 req/s slots per seed, fanned
     # out across every seed DOI in the graph lane.
-    seed_ref = f"DOI:{doi}"
+    seed_ref = s2_lookup_id("doi", doi)
+    if not seed_ref:
+        return []
     half_limit = max(limit // 2, 5)
     relation_items: list[tuple[str, float]] = []
     client = get_source_http_client("semantic_scholar")

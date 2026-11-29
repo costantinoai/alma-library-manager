@@ -114,14 +114,11 @@ def _lookup_ids_for_values(semantic_scholar_id: str, doi: str) -> list[str]:
     back twice, deduped response-side), but that robustness is worth more than
     the density — so task 11 deliberately did NOT trim the DOI here (B4).
     """
-    out: list[str] = []
-    s2_id = str(semantic_scholar_id or "").strip()
-    doi = canonical_lookup_doi(str(doi or "")) or ""
-    if s2_id:
-        out.append(s2_id)
-    if doi and validate_doi_shape(doi):
-        out.append(f"DOI:{doi}")
-    return list(dict.fromkeys(out))
+    # Spelling and validation: THE owner, `semantic_scholar.s2_lookup_ids`.
+    # This job's ledger (`_lookup_key_for_values`) keys on these two ids only.
+    return semantic_scholar.s2_lookup_ids(
+        {"s2": semantic_scholar_id, "doi": doi}, namespaces=("s2", "doi")
+    )
 
 
 def _lookup_ids_for_row(row: sqlite3.Row) -> list[str]:
@@ -862,7 +859,9 @@ def run_s2_vector_backfill(
                     paper = (fetched_by_s2.get(s2_id) if s2_id else None) or (
                         fetched_by_doi.get(doi) if doi else None
                     ) or (
-                        fetched_by_request.get(f"DOI:{doi}") if doi else None
+                        fetched_by_request.get(semantic_scholar.s2_lookup_id("doi", doi) or "")
+                        if doi
+                        else None
                     ) or (
                         fetched_by_request.get(s2_id) if s2_id else None
                     )

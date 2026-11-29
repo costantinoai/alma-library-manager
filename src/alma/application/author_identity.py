@@ -510,9 +510,11 @@ def _s2_author_id_from_dois(dois: list[str], name: str) -> str | None:
     author eligible instead of reading "no S2 profile".
     """
     from alma.application.ingest import paper_from_s2
-    from alma.discovery.semantic_scholar import fetch_vectors_for_identifiers
+    from alma.discovery.semantic_scholar import fetch_vectors_for_identifiers, s2_lookup_id
 
-    requested = {f"DOI:{doi}": doi.lower() for doi in dois}
+    requested = {
+        lookup: doi.lower() for doi in dois if (lookup := s2_lookup_id("doi", doi))
+    }
     outcome = fetch_vectors_for_identifiers(list(requested), fields=",".join(_S2_BRIDGE_FIELDS))
     observed_at = utcnow().isoformat()
     votes: Counter[str] = Counter()

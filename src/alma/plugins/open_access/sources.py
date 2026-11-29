@@ -200,15 +200,13 @@ class SemanticScholarSource:
     tier: str = "open"
 
     def candidates(self, ref: PaperRef) -> list[PdfCandidate]:
-        from alma.discovery.semantic_scholar import fetch_open_access_pdf
+        from alma.discovery.semantic_scholar import best_s2_lookup_id, fetch_open_access_pdf
 
-        if ref.doi:
-            lookup = f"DOI:{ref.doi}"
-        elif ref.arxiv_id:
-            lookup = f"ARXIV:{ref.arxiv_id}"
-        elif ref.semantic_scholar_id:
-            lookup = ref.semantic_scholar_id
-        else:
+        # THE owner of a paper's S2 lookup id (S2 id > DOI > arXiv).
+        lookup = best_s2_lookup_id(
+            {"s2": ref.semantic_scholar_id, "doi": ref.doi, "arxiv": ref.arxiv_id}
+        )
+        if not lookup:
             return []
         pdf = fetch_open_access_pdf(lookup)
         if not pdf:
