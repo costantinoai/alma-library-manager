@@ -878,12 +878,21 @@ def _count_missing_fields_queued(conn: sqlite3.Connection) -> dict[str, int]:
     predicates as the drilldown (``_DIMENSION_PREDICATES``) and the ONE shared
     "queued" predicate the identity / S2 / local / coverage counts use, so the
     card, its drilldown and its queued split cannot drift apart.
-    """
-    from alma.services.corpus_rehydrate import queued_metadata_exists_sql
 
+    A missing abstract is also queued while abstract recovery, its last
+    channel, has not tried the paper (`corpus_rehydrate.abstract_untried_sql`):
+    a FULL ingest stamps the OpenAlex fetch as done, so the OpenAlex queue
+    alone read a follow's fresh works as critical (118 row 29).
+    """
+    from alma.services.corpus_rehydrate import abstract_untried_sql, queued_metadata_exists_sql
+
+    queued_fetch = queued_metadata_exists_sql("p")
+    queued_by_field = dict.fromkeys(_MISSING_FIELD_META, queued_fetch)
+    queued_by_field["abstract"] = f"({queued_fetch} OR {abstract_untried_sql()})"
     fields = list(_MISSING_FIELD_META)
     sums = ",\n".join(
-        f"SUM(CASE WHEN {_DIMENSION_PREDICATES[f'papers.missing_{field}']} THEN 1 ELSE 0 END) AS q_{field}"
+        f"SUM(CASE WHEN {_DIMENSION_PREDICATES[f'papers.missing_{field}']} "
+        f"AND {queued_by_field[field]} THEN 1 ELSE 0 END) AS q_{field}"
         for field in fields
     )
     row = conn.execute(
@@ -891,7 +900,6 @@ def _count_missing_fields_queued(conn: sqlite3.Connection) -> dict[str, int]:
         SELECT {sums}
         FROM papers p
         WHERE {maintained_paper_sql('p')}
-          AND {queued_metadata_exists_sql('p')}
         """
     ).fetchone()
     return {field: int((row[f"q_{field}"] if row else 0) or 0) for field in fields}
@@ -1405,7 +1413,7 @@ def assess_corpus(conn: sqlite3.Connection) -> dict[str, Any]:
 # v15→v16: per-field metadata dims gained the queued split (ingest row 1).
 _HEALTH_CORPUS_FINGERPRINT_SQL = f"""
     SELECT
-      'health-logic-v16',
+      'health-logic-v17',
       (SELECT COUNT(*) FROM papers p WHERE {maintained_paper_sql('p')}),
       (SELECT COALESCE(MAX(updated_at),'') FROM papers),
       (SELECT COUNT(*) FROM paper_enrichment_status),

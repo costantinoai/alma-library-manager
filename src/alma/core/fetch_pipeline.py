@@ -89,6 +89,11 @@ just honors whatever ``is_cancelled`` it is handed.
 Stopping: the pipeline stops *submitting* new work when ``deadline``
 elapses or ``is_cancelled()`` returns True, then drains the in-flight
 futures, flushes the remainder, and returns a :class:`PipelineResult`.
+The deadline is also checked when a worker takes an item: the window holds
+more items than the pool runs (a queue of up to 4x the workers), so an item
+still queued at the deadline is NOT fetched. It goes nowhere (no writer, no
+stamp) and is counted in ``not_started``; it stays untried and eligible for
+the next run (118 row 31: a 75 s Phase 0 ran 18 min on a queued window).
 ``stopped_early`` tells the caller whether work remained (so it can
 schedule a continuation).
 """
@@ -135,6 +140,9 @@ class PipelineResult:
     # (42.2). They stay eligible and are retried next run — the defect was the
     # SILENCE, not the drop, so the count is surfaced for a truthful message.
     dropped: int = 0
+    # Items a worker took off the queue after the deadline and never fetched
+    # (118 row 31). Unwritten, so the next run takes them as untried.
+    not_started: int = 0
 
 
 def _always_terminal(item: Any, result: Any) -> Any | None:
@@ -171,13 +179,21 @@ def make_deadline(seconds: float | None) -> float | None:
     return time.monotonic() + float(seconds)
 
 
-def _safe_stage(fetch_one: Callable[[Any], Any]) -> Callable[[Any], Any]:
+#: A worker's answer for an item it took after the deadline: not fetched.
+_NOT_STARTED = object()
+
+
+def _safe_stage(fetch_one: Callable[[Any], Any], deadline: float | None = None) -> Callable[[Any], Any]:
     """Wrap a stage's ``fetch_one`` with source-diagnostics binding + an
     exception trap, so one bad item becomes a :class:`FetchError` result
-    instead of tearing down the pool."""
+    instead of tearing down the pool. Past ``deadline`` the item is not
+    fetched at all (``_NOT_STARTED``): a queued item must not outlive the run's
+    wall-clock budget. Only the clock is read here, never the DB."""
     bound = bind_source_diagnostics(fetch_one)
 
     def _run(item: Any) -> Any:
+        if deadline is not None and time.monotonic() >= deadline:
+            return _NOT_STARTED
         try:
             return bound(item)
         except BaseException as exc:  # noqa: BLE001 - delivered to the writer
@@ -216,7 +232,7 @@ def run_staged_fetch_pipeline(
     n = len(stages)
     batch_size = max(1, int(batch_size))
     flush_interval_s = max(0.05, float(flush_interval_s))
-    safe_fetch = [_safe_stage(s.fetch_one) for s in stages]
+    safe_fetch = [_safe_stage(s.fetch_one, deadline) for s in stages]
 
     deadline_hit = False
     cancelled = False
@@ -237,6 +253,7 @@ def run_staged_fetch_pipeline(
 
     processed = 0
     dropped = 0
+    not_started = 0
     pending: list[Any] = []
     last_flush = time.monotonic()
 
@@ -316,6 +333,10 @@ def run_staged_fetch_pipeline(
                     result = fut.result()
                 except BaseException as exc:  # noqa: BLE001 - defensive; _safe_stage traps
                     result = FetchError(item, exc)
+                if result is _NOT_STARTED:
+                    not_started += 1
+                    deadline_hit = True
+                    continue
                 _route(stage_i, item, result)
             _flush()
             # Refill the stage-0 window unless we've been told to stop submitting.
@@ -333,6 +354,7 @@ def run_staged_fetch_pipeline(
         deadline_hit=deadline_hit,
         cancelled=cancelled,
         dropped=dropped,
+        not_started=not_started,
     )
 
 
