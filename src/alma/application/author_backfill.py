@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+import threading
 from collections import Counter
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
@@ -295,7 +296,15 @@ def refresh_centroids_for_papers(
     except sqlite3.OperationalError:
         return 0
     resolved = _centroid_model(conn, model)
-    oids = sorted({str(row["oid"]) for row in rows if row["oid"]})
+    return _refresh_centroids_for_oids(conn, {str(row["oid"]) for row in rows if row["oid"]}, model=resolved)
+
+
+def _refresh_centroids_for_oids(conn: sqlite3.Connection, author_oids: set[str], *, model: str) -> int:
+    """Compute and store these authors' centroids: gate-free compute, then one
+    short section per :data:`CENTROID_WRITE_CHUNK_AUTHORS` chunk (one section
+    for a small set). The gate must be free (the callers check)."""
+    resolved = model
+    oids = sorted(author_oids)
     if conn.in_transaction:
         # Writes the caller left open would block the section; settle them.
         commit_unless_gated(conn, label="author centroids pre-write")
@@ -315,6 +324,100 @@ def refresh_centroids_for_papers(
                 if _write_author_centroid(conn, item):
                     updated += 1
     return updated
+
+
+_CENTROID_PENDING = threading.local()
+
+
+def _embedded_author_oids(
+    conn: sqlite3.Connection, paper_ids: set[str], *, model: str, missing_only: bool
+) -> set[str]:
+    """Authors of these papers, for the papers holding a ``model`` vector;
+    with ``missing_only``, only those with no centroid of ``model`` yet."""
+    ids = sorted(paper_ids)
+    out: set[str] = set()
+    missing_clause = (
+        "AND NOT EXISTS (SELECT 1 FROM author_centroids ac "
+        "WHERE ac.author_openalex_id = lower(trim(pa.openalex_id)) AND ac.model = ?)"
+        if missing_only
+        else ""
+    )
+    for start in range(0, len(ids), 500):
+        chunk = ids[start:start + 500]
+        marks = ",".join("?" * len(chunk))
+        params: list[Any] = [model, *chunk]
+        if missing_only:
+            params.append(model)
+        out.update(
+            str(row[0])
+            for row in conn.execute(
+                f"""
+                SELECT DISTINCT lower(trim(pa.openalex_id))
+                FROM publication_authors pa
+                JOIN publication_embeddings pe ON pe.paper_id = pa.paper_id AND pe.model = ?
+                WHERE pa.paper_id IN ({marks})
+                  AND COALESCE(TRIM(pa.openalex_id), '') <> ''
+                  {missing_clause}
+                """,
+                params,
+            )
+        )
+    return out
+
+
+def refresh_centroids_after_write(
+    conn: sqlite3.Connection,
+    paper_ids: list[str] | tuple[str, ...] | set[str],
+    *,
+    model: str | None = None,
+    missing_only: bool = False,
+) -> None:
+    """THE hook for "a paper's vector or authorships changed": its co-authors'
+    centroids follow, whatever route made the change (118 row 21).
+
+    Called by the writers that make a co-author's centroid stale: the vector
+    owner (`s2_vectors.store_s2_vector_answer`, the local embedding job) and the
+    authorship writers (`openalex.client._upsert_authorships`, used by every
+    `ingest.persist` / `merge_into_paper` sidecar write, and
+    :func:`_ensure_authorship_row`, the author backfill's link). Inside a write
+    unit the ids accumulate per thread and ONE refresh runs after the unit
+    commits (`db_write.run_after_gate_release`, coalesced per model), so a
+    batch computes each author once. Only papers that hold a vector of the
+    model are refreshed: an authorship on an unembedded paper moves no centroid.
+
+    ``missing_only`` is for a write that changed neither the vector nor the
+    author list (`ingest.persist` matching an existing row, e.g. a save of a
+    paper the author backfill already stored): only its co-authors that have no
+    centroid yet are computed, so a re-delivery heals a gap without rewriting
+    current centroids. One pass per author per unit over both kinds; the
+    compute and the chunked short sections are
+    :func:`_refresh_centroids_for_oids` (never over a newer centroid).
+    """
+    from alma.core.db_write import run_after_gate_release
+
+    ids = {str(pid).strip() for pid in paper_ids or () if str(pid or "").strip()}
+    if not ids:
+        return
+    pending: dict[str, dict[str, set[str]]] = getattr(_CENTROID_PENDING, "by_model", None) or {}
+    _CENTROID_PENDING.by_model = pending
+    key = model or ""
+    slot = pending.setdefault(key, {"all": set(), "missing": set()})
+    slot["missing" if missing_only else "all"].update(ids)
+
+    def fire() -> None:
+        batch = pending.pop(key, None)
+        if not batch or not (batch["all"] or batch["missing"]):
+            return
+        try:
+            resolved = _centroid_model(conn, model)
+            oids = _embedded_author_oids(conn, batch["all"], model=resolved, missing_only=False)
+            oids |= _embedded_author_oids(conn, batch["missing"] - batch["all"], model=resolved, missing_only=True)
+            if oids:
+                _refresh_centroids_for_oids(conn, oids, model=resolved)
+        except Exception:  # the writes are committed; the maintenance op still lists the authors
+            logger.error("author centroid refresh after a write failed", exc_info=True)
+
+    run_after_gate_release(fire, conn=conn, label="author centroids", coalesce_key=f"author_centroids:{key}")
 
 
 # -- centroid-only recompute (task-29 Checkpoint C: split from deep refresh) ---
@@ -1532,12 +1635,14 @@ def _ensure_authorship_row(
         """,
         (paper_id, oid, display or ""),
     )
+    refresh_centroids_after_write(conn, [paper_id])
 
 
 __all__ = [
     "refresh_author_works_and_vectors",
     "backfill_all_resolved_authors",
     "refresh_author_centroid",
+    "refresh_centroids_after_write",
     "refresh_centroids_for_papers",
     "seed_papers_for_author",
     "count_local_papers_for_author",

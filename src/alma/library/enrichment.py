@@ -112,19 +112,6 @@ def _store_route_vector(conn: sqlite3.Connection, pub: dict, resolution: Resolut
     return store_resolved_s2_vector(conn, paper_row=pub, resolution=resolution)
 
 
-def _refresh_centroids_after_vector(conn: sqlite3.Connection, paper_id: str, vector: str | None) -> None:
-    """After the unit: the centroids a stored vector moves (the owner opens its own section)."""
-    if vector != "stored":
-        return
-    from alma.application.author_backfill import refresh_centroids_for_papers
-    from alma.discovery.semantic_scholar import S2_SPECTER2_MODEL
-
-    try:
-        refresh_centroids_for_papers(conn, [paper_id], model=S2_SPECTER2_MODEL)
-    except Exception:  # the vector is stored; the failure is logged loud
-        logger.error("author centroid refresh after the ingest vector failed for %s", paper_id, exc_info=True)
-
-
 def _resolve_works(pubs: list[dict]) -> list[tuple]:
     """Resolve paper rows through THE paper route, network only, one answer per row in order.
 
@@ -201,8 +188,7 @@ def enrich_publication(
                 _OA_PENDING if reason.split(":", 1)[0] == _RETRYABLE else _OA_NOT_RESOLVED,
                 reason,
             )
-            vector = _store_route_vector(conn, pub, resolution)
-        _refresh_centroids_after_vector(conn, paper_id, vector)
+            _store_route_vector(conn, pub, resolution)
         return {
             "enriched": False,
             "reason": reason,
@@ -223,8 +209,7 @@ def enrich_publication(
             _OA_RESOLVED,
             f"resolved_via:{match_source or 'unknown'}",
         )
-        vector = _store_route_vector(conn, pub, resolution)
-    _refresh_centroids_after_vector(conn, paper_id, vector)
+        _store_route_vector(conn, pub, resolution)
 
     return {
         "enriched": True,

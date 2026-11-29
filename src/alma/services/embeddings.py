@@ -44,6 +44,7 @@ def run_embedding_computation(
     from alma.ai.environment import get_dependency_environment
     from alma.ai.providers import get_active_provider
     from alma.api.deps import open_db_connection
+    from alma.application.author_backfill import refresh_centroids_after_write
 
     conn = open_db_connection()
 
@@ -362,7 +363,6 @@ def run_embedding_computation(
                             f"Provider returned {len(embeddings)} embeddings for {len(payload)} inputs"
                         )
 
-                    inserted_paper_ids: list[str] = []
                     with write_section(conn, label="embeddings batch"):
                         for (row, _text), emb in zip(payload, embeddings):
                             conn.execute(
@@ -377,25 +377,10 @@ def run_embedding_computation(
                                     utcnow().isoformat(),
                                 ),
                             )
-                            inserted_paper_ids.append(str(row["id"]))
                             processed += 1
-                    # Keep `author_centroids` coherent with the new
-                    # embeddings — D12 `paper_signal.author_alignment`
-                    # reads cached centroids on every score pass.
-                    try:
-                        from alma.application.author_backfill import (
-                            refresh_centroids_for_papers,
-                        )
-
-                        # The owner computes with the gate free, then writes in
-                        # one short section of its own (117 item 5e).
-                        refresh_centroids_for_papers(
-                            conn, inserted_paper_ids, model=storage_model
-                        )
-                    except Exception:
-                        logger.warning(
-                            "author centroid refresh skipped after batch insert",
-                            exc_info=True,
+                        # Co-author centroids follow after the section (118 row 21).
+                        refresh_centroids_after_write(
+                            conn, [str(row["id"]) for row, _text in payload], model=storage_model
                         )
                 except Exception as batch_exc:
                     add_job_log(
@@ -426,6 +411,7 @@ def run_embedding_computation(
                                         utcnow().isoformat(),
                                     ),
                                 )
+                                refresh_centroids_after_write(conn, [str(row["id"])], model=storage_model)
                         except Exception as exc:
                             _record_error(row, exc)
                         finally:

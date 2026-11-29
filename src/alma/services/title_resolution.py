@@ -545,11 +545,10 @@ def _write_title_results(
 
     Every paper gets a ``title_resolution`` ledger row, so a dead-end title
     leaves the pool (`identity_unresolved_sql`). A chunk whose resolver raised
-    is stamped retryable for each of its papers. Centroids of the papers that
-    gained a vector are refreshed after the section (their owner writes in its
-    own). NO network here.
+    is stamped retryable for each of its papers. Co-author centroids of the
+    papers that gained a vector refresh after the section through the vector
+    owner's hook (`author_backfill.refresh_centroids_after_write`). NO network here.
     """
-    stored: list[str] = []
     with write_section(conn, label="title resolution batch"):
         for chunk in results:
             if isinstance(chunk, FetchError):
@@ -561,15 +560,7 @@ def _write_title_results(
                 continue
             for row, res in chunk:
                 counters["processed"] += 1
-                if _apply_resolution(conn, row, res, counters) == "stored":
-                    stored.append(str(row["id"]))
-    if stored:
-        try:
-            from alma.application.author_backfill import refresh_centroids_for_papers
-
-            refresh_centroids_for_papers(conn, stored, model=semantic_scholar.S2_SPECTER2_MODEL)
-        except Exception:
-            logger.warning("author centroid refresh skipped after title resolution", exc_info=True)
+                _apply_resolution(conn, row, res, counters)
 
 
 def new_counters() -> dict[str, int]:

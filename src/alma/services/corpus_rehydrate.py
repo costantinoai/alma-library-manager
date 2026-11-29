@@ -687,7 +687,6 @@ def _run_s2_batched_phase(
     into ``deferred`` (first deferrals only) so the run can book the retry
     (`s2_vectors.schedule_vector_retry`) once it has finished (118 row 18).
     """
-    from alma.discovery import semantic_scholar
     from alma.services.s2_vectors import (
         _fetch_lookup_ids_resilient,
         _lookup_ids_for_row,
@@ -751,7 +750,6 @@ def _run_s2_batched_phase(
                 fetched_by_doi[doi] = paper
 
         summary["remote_calls"] += 1 if lookup_ids else 0
-        vector_paper_ids: list[str] = []
 
         # Network I/O for this chunk is done (_fetch_lookup_ids_resilient
         # above) — the per-row writes below are local-only, so the whole
@@ -850,8 +848,6 @@ def _run_s2_batched_phase(
                 # carries `embedding.specter_v2`; `_apply_s2_paper` settles the
                 # vector, or S2's "no vector", through the vector owner, so the
                 # vector job has nothing left to ask S2 for these papers.
-                if "specter2_vector" in fields_filled:
-                    vector_paper_ids.append(paper_id)
 
                 if fields_filled:
                     status_value = "enriched"
@@ -878,24 +874,8 @@ def _run_s2_batched_phase(
                 )
                 processed += 1
 
-        if vector_paper_ids:
-            # After the section: the owner reads and averages with the gate
-            # free, then writes the centroids its readers use (step 4b).
-            from alma.application.author_backfill import refresh_centroids_for_papers
-
-            try:
-                summary["centroids_updated"] += refresh_centroids_for_papers(
-                    conn, vector_paper_ids, model=semantic_scholar.S2_SPECTER2_MODEL
-                )
-            except Exception as exc:  # the vectors stay stored; the failure is logged loud
-                logger.warning("centroid refresh after the S2 phase failed: %s", exc, exc_info=True)
-                summary["centroid_refresh_failed"] += 1
-                add_job_log(
-                    job_id,
-                    f"Author centroid refresh after the S2 batch failed: {exc}",
-                    level="WARNING",
-                    step="centroid_refresh_failed",
-                )
+        # Co-author centroids of the stored vectors refresh after the section
+        # through the vector owner's hook (`author_backfill.refresh_centroids_after_write`).
         set_job_status(
             job_id,
             status="running",
