@@ -591,7 +591,7 @@ def new_counters() -> dict[str, int]:
     """The counters one run reports (Activity result and progress message)."""
     return dict.fromkeys(
         ("processed", "resolved_via_openalex", "resolved_via_s2", "vectors_captured",
-         "no_match", "duplicate_merged", "errors", "s2_deferred", "retry_booked"),
+         "no_match", "duplicate_merged", "errors", "s2_deferred", "retry_booked", "not_reached"),
         0,
     )
 
@@ -619,6 +619,11 @@ def run_title_resolution_pipeline(
     After the run, the papers a rate limit deferred for the first time get one
     targeted retry when their clock is due (`_book_rate_limited_retry`, under
     ``parent_job_id`` in Activity); a repeat deferral waits for the drain.
+
+    ``deadline`` bounds the run: a chunk a worker takes after it is not asked
+    (`core.fetch_pipeline`), so its papers stay untried, read as queued in
+    Health, and the next run (the drain, a booked retry, the standalone
+    sweep's continuation) takes them. ``not_reached`` counts them (118 row 31).
     """
     chunks = [rows[i : i + _RESOLVE_CHUNK] for i in range(0, len(rows), _RESOLVE_CHUNK)]
     stage = FetchStage(
@@ -638,6 +643,7 @@ def run_title_resolution_pipeline(
         if on_progress is not None
         else None,
     )
+    counters["not_reached"] += max(0, len(rows) - counters["processed"])
     counters["retry_booked"] += _book_rate_limited_retry(
         conn, [str(row["id"]) for row in rows], parent_job_id=parent_job_id
     )
