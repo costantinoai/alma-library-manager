@@ -230,12 +230,23 @@ def identity_unresolved_sql(alias: str = "p") -> str:
 
 
 def _count_remaining_eligible(conn: sqlite3.Connection, *, queued_only: bool = False) -> int:
-    """Count papers `identity_unresolved_sql` holds (``queued_only``: and enqueued, never attempted)."""
+    """Count papers `identity_unresolved_sql` holds (``queued_only``: and not tried yet).
+
+    Not tried yet: the OpenAlex fetch is queued, or title resolution has not
+    tried the paper (`corpus_rehydrate.source_untried_sql`; its selector takes a
+    paper with no row, so the sweep and the drain will). A FULL ingest stamps
+    the OpenAlex fetch as done, so the OpenAlex queue alone read a follow's
+    no-DOI works as 72 unresolved while the follow's own sweep still had them
+    in hand (118 row 29).
+    """
     extra = ""
     if queued_only:
-        from alma.services.corpus_rehydrate import queued_metadata_exists_sql
+        from alma.services.corpus_rehydrate import queued_metadata_exists_sql, source_untried_sql
 
-        extra = f" AND {queued_metadata_exists_sql('p')}"
+        extra = (
+            f" AND ({queued_metadata_exists_sql('p')}"
+            f" OR {source_untried_sql(_TITLE_RESOLUTION_SOURCE, 'p')})"
+        )
     row = conn.execute(
         f"SELECT COUNT(*) AS c FROM papers p WHERE {identity_unresolved_sql('p')}{extra}"
     ).fetchone()
@@ -446,7 +457,13 @@ def _apply_resolution(
       the vector or S2's "no vector" through the vector owner
       (`s2_vectors.store_resolved_s2_vector`), and the OpenAlex / S2 metadata
       ledgers stamped from what the record carried, so the hydration sweep does
-      not ask the same question again.
+      not ask the same question again;
+    - found by OpenAlex while the Semantic Scholar lookup failed (a 429 on the
+      title match): what OpenAlex gave is merged, but the paper is stamped
+      retryable with the failure's clock, not ``enriched``. The S2 lookup is
+      the only channel to a vector for a no-DOI work; a sticky stamp after a
+      failed request dropped it for good (118 row 29: 71 of 119 S2 calls
+      answered 429 on the Pi pilot). Only a lookup S2 answered is a known state.
 
     Returns the vector outcome (``"stored"`` when a vector was stored).
     """
@@ -533,6 +550,13 @@ def _apply_resolution(
     if vector == "stored":
         counters["vectors_captured"] += 1
         fields.append("specter2_vector")
+    if res.record("semantic_scholar") is None and any(
+        outcome == "retryable" for step, outcome in res.steps if step.startswith("s2:")
+    ):
+        reason, retry_after = res.retry_reason()
+        _stamp(conn, row, _RETRYABLE_STATUS, reason, fields, retry_after)
+        counters["s2_deferred"] += 1
+        return vector
     found = ",".join(step for step, outcome in res.steps if outcome == "found")
     _stamp(conn, row, "enriched", f"title_match:{found}", fields, None)
     return vector
@@ -567,7 +591,7 @@ def new_counters() -> dict[str, int]:
     """The counters one run reports (Activity result and progress message)."""
     return dict.fromkeys(
         ("processed", "resolved_via_openalex", "resolved_via_s2", "vectors_captured",
-         "no_match", "duplicate_merged", "errors"),
+         "no_match", "duplicate_merged", "errors", "s2_deferred", "retry_booked"),
         0,
     )
 
@@ -582,6 +606,7 @@ def run_title_resolution_pipeline(
     is_cancelled: Callable[[], bool],
     on_progress: Callable[[int, int], None] | None = None,
     deadline: float | None = None,
+    parent_job_id: str | None = None,
 ) -> PipelineResult:
     """Resolve ``rows`` through the one paper resolver, chunked on a worker pool.
 
@@ -590,6 +615,10 @@ def run_title_resolution_pipeline(
     runs on THIS (caller) thread and owns every DB write; ``budget`` is shared
     by every worker, so the run never pays for more OpenAlex searches than it
     was given. ``processed`` in the result counts papers, not chunks.
+
+    After the run, the papers a rate limit deferred for the first time get one
+    targeted retry when their clock is due (`_book_rate_limited_retry`, under
+    ``parent_job_id`` in Activity); a repeat deferral waits for the drain.
     """
     chunks = [rows[i : i + _RESOLVE_CHUNK] for i in range(0, len(rows), _RESOLVE_CHUNK)]
     stage = FetchStage(
@@ -609,7 +638,53 @@ def run_title_resolution_pipeline(
         if on_progress is not None
         else None,
     )
+    counters["retry_booked"] += _book_rate_limited_retry(
+        conn, [str(row["id"]) for row in rows], parent_job_id=parent_job_id
+    )
     return replace(result, processed=counters["processed"])
+
+
+def _book_rate_limited_retry(
+    conn: sqlite3.Connection, paper_ids: list[str], *, parent_job_id: str | None
+) -> int:
+    """Book one targeted hydration sweep for this run's first rate-limit deferrals.
+
+    A title lookup a provider refused with a rate limit is stamped retryable
+    with a short clock (`retry_policy.rate_limited_retry_after`). Without a
+    booked run it waited for the unattended drain (every 6 h on a light
+    profile), and Health counted it as unresolved once the clock ran out. One
+    targeted sweep (Phase 0 takes the papers again) starts when the earliest
+    clock is due, nested under the run in Activity; a paper deferred again
+    (``attempts`` > 1) is left to the drain, so a lasting rate limit cannot
+    loop. Reads only; call it outside any write unit. Returns the papers booked.
+    """
+    if not paper_ids:
+        return 0
+    rows = conn.execute(
+        f"""
+        SELECT paper_id, next_retry_at FROM paper_enrichment_status
+        WHERE source = ? AND purpose = ? AND status = ?
+          AND attempts = 1 AND reason LIKE '%rate_limited'
+          AND next_retry_at IS NOT NULL
+          AND paper_id IN ({",".join("?" for _ in paper_ids)})
+        """,
+        (_TITLE_RESOLUTION_SOURCE, _METADATA_PURPOSE, _RETRYABLE_STATUS, *paper_ids),
+    ).fetchall()
+    if not rows:
+        return 0
+    from datetime import datetime
+
+    from alma.services.corpus_rehydrate import schedule_pending_hydration_sweep
+
+    now = utcnow().replace(tzinfo=None)
+    due = min(datetime.fromisoformat(str(r["next_retry_at"])).replace(tzinfo=None) for r in rows)
+    schedule_pending_hydration_sweep(
+        reason="title_resolution_retry",
+        target_paper_ids=[str(r["paper_id"]) for r in rows],
+        parent_job_id=parent_job_id,
+        start_after=max(timedelta(seconds=1), due - now),
+    )
+    return len(rows)
 
 
 def run_title_resolution_sweep(
@@ -732,6 +807,7 @@ def run_title_resolution_sweep(
             deadline=make_deadline(_PER_RUN_SECONDS),
             is_cancelled=_is_cancelled,
             on_progress=_progress,
+            parent_job_id=job_id,
         )
 
         processed = pipeline_result.processed

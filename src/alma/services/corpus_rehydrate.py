@@ -284,9 +284,55 @@ def s2_retry_clock_sql(alias: str = "p") -> str:
     )"""
 
 
+def source_untried_sql(source: str, alias: str = "p") -> str:
+    """NOT EXISTS predicate: ``source`` has not tried this paper yet.
+
+    No ``source`` ledger row at all, or only a pending one never attempted
+    (status pending/queued, attempts=0). The hydration sweep and its drain
+    select such a paper for that source on their own (the abstract-recovery
+    and title-resolution selectors take a paper with no row), so its gap is
+    work in progress, not a defect. Since a FULL ingest stamps the OpenAlex
+    row as fetched (118 row 1), the OpenAlex-only `queued_metadata_exists_sql`
+    no longer sees that work: a followed author's 385 works read as 150
+    critical missing abstracts and 72 unresolved identities while the follow's
+    own sweep still had them in hand (118 row 29, Pi pilot 2026-11-29).
+    """
+    return f"""NOT EXISTS (
+        SELECT 1 FROM paper_enrichment_status utes
+        WHERE utes.paper_id = {alias}.id
+          AND utes.source = '{source}'
+          AND utes.purpose = '{METADATA_PURPOSE}'
+          AND NOT (
+              COALESCE(utes.status, '') IN ('pending', 'queued')
+              AND COALESCE(utes.attempts, 0) = 0
+          )
+    )"""
+
+
+def abstract_untried_sql() -> str:
+    """A missing abstract whose last channel, abstract recovery, has not tried yet (alias ``p``).
+
+    Recovery (Unpaywall, landing page, preprint twin) runs after OpenAlex,
+    Semantic Scholar and Crossref and is the channel whose terminal stamp makes
+    the gap a known state (`build_enrichment_status` ``exhausted``). Until it
+    has tried, the paper is queued work; once it has, the gap is either
+    exhausted or a retry with a clock. Disjoint from the exhausted slice.
+    """
+    return f"({_abstract_recovery_need_sql()} AND {source_untried_sql(ABSTRACT_RECOVERY_SOURCE)})"
+
+
+#: The metadata sources whose running retry clock is THE "waiting to retry" set.
+#: Title resolution is one: a title search that met a rate limit is stamped
+#: with a clock and leaves ``identity.unresolved`` while it runs, so it must
+#: show here rather than vanish (118 row 29).
+RETRY_CLOCK_SOURCES = (OPENALEX_SOURCE, S2_SOURCE, TITLE_RESOLUTION_SOURCE)
+_RETRY_CLOCK_SOURCES_SQL = ", ".join(f"'{source}'" for source in RETRY_CLOCK_SOURCES)
+
+
 def retry_clock_running_sql(alias: str = "p") -> str:
-    """EXISTS predicate: a metadata source (OpenAlex or Semantic Scholar) did not
-    answer for this paper and its retry clock is still running.
+    """EXISTS predicate: a metadata source (`RETRY_CLOCK_SOURCES`: OpenAlex,
+    Semantic Scholar, title resolution) did not answer for this paper and its
+    retry clock is still running.
 
     THE "waiting to retry" set: Health's ``ledger.retry_waiting`` count and its
     drilldown both read it, so a deferred S2 metadata fetch (a 429 on
@@ -296,7 +342,7 @@ def retry_clock_running_sql(alias: str = "p") -> str:
     return f"""EXISTS (
         SELECT 1 FROM paper_enrichment_status rwes
         WHERE rwes.paper_id = {alias}.id
-          AND rwes.source IN ('{OPENALEX_SOURCE}', '{S2_SOURCE}')
+          AND rwes.source IN ({_RETRY_CLOCK_SOURCES_SQL})
           AND rwes.purpose = '{METADATA_PURPOSE}'
           AND rwes.status = '{RETRYABLE_STATUS}'
           AND rwes.next_retry_at > strftime('%Y-%m-%dT%H:%M:%f', 'now')
@@ -309,7 +355,7 @@ def retry_clock_next_sql(alias: str = "p") -> str:
     return f"""(
         SELECT MIN(rwes.next_retry_at) FROM paper_enrichment_status rwes
         WHERE rwes.paper_id = {alias}.id
-          AND rwes.source IN ('{OPENALEX_SOURCE}', '{S2_SOURCE}')
+          AND rwes.source IN ({_RETRY_CLOCK_SOURCES_SQL})
           AND rwes.purpose = '{METADATA_PURPOSE}'
           AND rwes.status = '{RETRYABLE_STATUS}'
           AND rwes.next_retry_at > strftime('%Y-%m-%dT%H:%M:%f', 'now')
@@ -1828,6 +1874,7 @@ def _run_title_resolution_phase(
         openalex_first=openalex_first,
         is_cancelled=lambda: is_cancellation_requested(job_id),
         deadline=make_deadline(_PER_RUN_SECONDS),
+        parent_job_id=job_id,
     )
     summary["attempted"] = result.processed
     summary["resolved"] = counters["resolved_via_openalex"] + counters["resolved_via_s2"]
