@@ -19,6 +19,7 @@ from alma.openalex.client import (
     complete_capped_authorships,
 )
 from alma.openalex.http import get_client
+from alma.openalex.work_types import is_ingested_work_type, with_ingested_work_types
 
 logger = logging.getLogger(__name__)
 
@@ -231,7 +232,7 @@ def fetch_related_works(
         related_resp = client.get(
             "/works",
             params={
-                "filter": f"related_to:{resolved_work_id}",
+                "filter": with_ingested_work_types(f"related_to:{resolved_work_id}"),
                 "per-page": min(limit, 100),
                 "select": "id,doi,display_name,authorships,primary_location,publication_year,publication_date,cited_by_count",
             },
@@ -307,7 +308,9 @@ def fetch_related_works(
 
         for w_id in bare_ids:
             w = work_map.get(w_id)
-            if not w:
+            # Fetched by id, so not type-filtered on the server: the same owner
+            # keeps this fallback to the types the fast path asks for.
+            if not w or not is_ingested_work_type(w.get("type")):
                 continue
             position = id_order.get(w_id, len(bare_ids))
             mapped = _work_to_result(w, rank_score(position, len(bare_ids)))
@@ -357,8 +360,10 @@ def search_works(
         "sort": "relevance_score:desc",
         "select": _WORKS_SELECT_FIELDS,
     }
-    if from_year:
-        params["filter"] = f"from_publication_date:{from_year}-01-01"
+    # Only the work types ALMa ingests, with the year bound when there is one.
+    params["filter"] = with_ingested_work_types(
+        f"from_publication_date:{from_year}-01-01" if from_year else None
+    )
 
     body = request_json(
         get_client(),
@@ -471,7 +476,7 @@ def fetch_citing_works(
         resp = client.get(
             "/works",
             params={
-                "filter": f"cites:{openalex_id}",
+                "filter": with_ingested_work_types(f"cites:{openalex_id}"),
                 "sort": "cited_by_count:desc",
                 "per-page": min(limit, 100),
                 "select": "id,doi,display_name,authorships,primary_location,publication_year,publication_date,cited_by_count",
@@ -538,7 +543,7 @@ def fetch_recent_works_for_source(
     filter_parts = [f"primary_location.source.id:{sid}"]
     if from_year:
         filter_parts.append(f"from_publication_date:{from_year}-01-01")
-    filter_str = ",".join(filter_parts)
+    filter_str = with_ingested_work_types(",".join(filter_parts))
 
     try:
         resp = client.get(

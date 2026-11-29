@@ -1005,9 +1005,11 @@ def refresh_author_works_and_vectors(
 
         # Phase 2: paginate through all works. A failed page RAISES (→ the
         # retryable outcome below), so a partial walk can never be stamped
-        # `fetched`. An empty page does not end the walk: the client drops
-        # works outside its type allowlist, so a page can be all-filtered while
-        # the cursor still has more — only a missing `next_cursor` is the end.
+        # `fetched`. OpenAlex returns only the work types ALMa ingests
+        # (`openalex.work_types`, filtered on the server). An empty page still
+        # does not end the walk: the client drops file-looking titles, so a page
+        # can be all-filtered while the cursor has more. Only a missing
+        # `next_cursor` is the end.
         cursor: str | None = "*"
         works: list[dict] = []
         total_hint = declared or None
@@ -1325,8 +1327,9 @@ def seed_papers_for_author(
         return summary
     candidates = page.get("results") or []
     next_cursor = page.get("next_cursor")
-    # What upstream actually HOLDS for this author. `total` is the OpenAlex
-    # result count; the page length is the floor when the meta count is absent.
+    # What upstream actually HOLDS for this author, counted over the work types
+    # ALMa ingests (the request filters them on the server). `total` is the
+    # OpenAlex result count; the page length is the floor when it is absent.
     declared = page.get("total")
     declared_works = int(declared) if isinstance(declared, int) else len(candidates)
     summary["declared_works"] = declared_works
@@ -1335,12 +1338,13 @@ def seed_papers_for_author(
         summary["skipped"] = True
         summary["reason"] = "no_works"
         # Terminality is decided by what OpenAlex HOLDS (`meta.count`), never by
-        # the length of this list. `fetch_works_page_for_author` filters client
-        # side — work types outside its allowlist (dataset, dissertation,
-        # editorial…) and file-looking titles are dropped — so an author with a
-        # full catalogue of filtered-out types arrives here with an empty list
-        # and no error. Stamping that terminal retired seedable authors
-        # permanently (finding B-3, 2026-07-26).
+        # the length of this list. The request asks only for the work types
+        # ALMa ingests (`openalex.work_types`), so `meta.count` counts those:
+        # an author whose catalogue is all datasets or editorials declares 0
+        # and is exhausted, as they should be. File-looking titles are still
+        # dropped client side, so an author with ingestible works can arrive
+        # here with an empty list and no error; stamping that terminal retired
+        # seedable authors permanently (finding B-3, 2026-07-26).
         #
         # An upstream ERROR never reaches here (it raised above and is
         # retryable); only a genuinely empty catalogue is terminal.
@@ -1348,7 +1352,7 @@ def seed_papers_for_author(
             _record_seed_attempt(
                 conn, oid_norm, status=SEED_STATUS_EXHAUSTED,
                 declared_works=declared_works, local_papers=existing,
-                reason=f"OpenAlex holds only {declared_works} work(s) for this author",
+                reason=f"OpenAlex holds only {declared_works} ingestible work(s) for this author",
             )
         _log("seed_fetch", f"No usable works on page 1 for {oid_norm}")
         return summary
@@ -1453,16 +1457,16 @@ def seed_papers_for_author(
 
     # Record the outcome so the health gap can CONVERGE. An author still short of
     # the threshold after we have seen their whole upstream catalogue can never
-    # clear it — OpenAlex simply has fewer than `target_papers` works for them
-    # (observed live: two suggested authors with exactly one work in the entire
-    # index). Marking that terminal is what stops `authors.unplaceable` counting
+    # clear it — OpenAlex simply has fewer than `target_papers` works of an
+    # ingested type for them (observed live: two suggested authors with exactly
+    # one work in the entire index). Marking that terminal is what stops `authors.unplaceable` counting
     # them forever and every repair reporting "Seeded 0 of N".
     if final_local >= target_papers:
         status = SEED_STATUS_SEEDED
         reason = ""
     elif declared_works < target_papers:
         status = SEED_STATUS_EXHAUSTED
-        reason = f"OpenAlex holds only {declared_works} work(s) for this author"
+        reason = f"OpenAlex holds only {declared_works} ingestible work(s) for this author"
     elif catalogue_walked:
         # We walked the cursor to its end and STILL could not reach the target.
         # Upstream's count says it has enough works; every one of them either

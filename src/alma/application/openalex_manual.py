@@ -39,6 +39,7 @@ from alma.openalex.client import (
     search_authors,
 )
 from alma.openalex.http import get_client
+from alma.openalex.work_types import with_ingested_work_types
 
 logger = logging.getLogger(__name__)
 
@@ -327,7 +328,8 @@ def fetch_top_cited_titles_by_author(
             resp = client.get(
                 "/works",
                 params={
-                    "filter": f"authorships.author.id:{author_oid}",
+                    # Titles of papers, not of the author's datasets or reviews of others.
+                    "filter": with_ingested_work_types(f"authorships.author.id:{author_oid}"),
                     "sort": "cited_by_count:desc",
                     "per-page": n,
                     "select": "title,cited_by_count",
@@ -380,7 +382,7 @@ def _search_works_raw(query: str, *, limit: int = 20) -> list[dict]:
             resp = client.get(
                 "/works",
                 params={
-                    "filter": f"author.id:{aid}",
+                    "filter": with_ingested_work_types(f"author.id:{aid}"),
                     "per-page": each_limit,
                     "sort": "cited_by_count:desc",
                     "select": _WORKS_SELECT_FIELDS,
@@ -407,6 +409,8 @@ def _search_works_raw(query: str, *, limit: int = 20) -> list[dict]:
     search_q = q.split(":", 1)[1].strip() if q.lower().startswith("title:") else q
     if not search_q:
         return []
+    # A lookup of the work the user named, so no type filter
+    # (`alma.openalex.work_types`): an editorial asked for is still found.
     resp = client.get(
         "/works",
         params={
