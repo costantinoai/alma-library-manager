@@ -992,7 +992,13 @@ def _resolve_work_from_inputs(
     title: str | None,
     query: str | None,
 ) -> tuple[dict | None, str]:
-    """Return the best OpenAlex work for the given input fields (or None)."""
+    """Return the best OpenAlex work for the given input fields (or None).
+
+    The source is ``"doi"`` (`ASKED_DOI_SOURCE`) ONLY when OpenAlex answered the
+    ``doi`` argument itself (``/works/doi:<doi>``). A DOI found inside a link or a
+    query is tagged ``link:doi`` / ``query:doi``, so an asked-DOI alias can never
+    come from a work some other input chose (`asked_doi_aliases`).
+    """
     if openalex_id and str(openalex_id).strip():
         work = _fetch_work_by_openalex_id(str(openalex_id).strip())
         if work:
@@ -1000,18 +1006,44 @@ def _resolve_work_from_inputs(
     if doi and str(doi).strip():
         work = _fetch_work_by_doi(str(doi).strip())
         if work:
-            return work, "doi"
+            return work, ASKED_DOI_SOURCE
     if link and str(link).strip():
         work, source = _resolve_raw_work_for_query(str(link).strip())
         if work:
-            return work, source
+            return work, _not_asked(source, "link")
     if title and str(title).strip():
         work, source = _resolve_raw_work_for_query(f"title:{str(title).strip()}")
         if work:
-            return work, source
+            return work, _not_asked(source, "title")
     if query and str(query).strip():
-        return _resolve_raw_work_for_query(str(query).strip())
+        work, source = _resolve_raw_work_for_query(str(query).strip())
+        return work, _not_asked(source, "query")
     return None, "not_found"
+
+
+#: The match source of a work OpenAlex returned for the asked ``doi`` argument, and only that.
+ASKED_DOI_SOURCE = "doi"
+
+
+def _not_asked(source: str, branch: str) -> str:
+    """Tag an identifier found inside a link / title / query so it never reads as the asked DOI."""
+    return f"{branch}:{source}" if source in (ASKED_DOI_SOURCE, "openalex_id") else source
+
+
+def asked_doi_aliases(doi: str | None, match_source: str, *, source: str = "openalex") -> tuple[str, ...]:
+    """The asked DOI to keep as an alias, or nothing. THE rule (owner decision 2026-11-29, ledger 118).
+
+    Only a DOI OpenAlex itself answered (``/works/doi:<doi>`` -> match source
+    `ASKED_DOI_SOURCE`) with an OpenAlex record (not a candidate fallback). The
+    writer (`ingest._record_alias_dois`) then keeps it only when the stored work
+    carries another DOI: that is the confirmed redirect to a merged work. A DOI
+    sent next to an OpenAlex id, a link, a title or a query never becomes an
+    alias of the work those chose (untrusted input, e.g. an Inbox message).
+    """
+    clean = normalize_doi(doi or "")
+    if clean and match_source == ASKED_DOI_SOURCE and source == "openalex":
+        return (clean,)
+    return ()
 
 
 def resolve_work_metadata(
@@ -1199,7 +1231,7 @@ def save_online_search_result(
             # THE paper writer; the save targets the group root it settled on.
             [result] = persist(
                 db,
-                [IngestItem(work=work, source=source, alias_dois=(doi,) if doi else ())],
+                [IngestItem(work=work, source=source, alias_dois=asked_doi_aliases(doi, match_source, source=source))],
                 tier="full",
                 origin=added_from or "online_search",
                 path="online_save",

@@ -416,6 +416,7 @@ def persist_capture(
       ``error``      resolution failed; retryable on a later sweep
     """
     from alma.application.ingest import IngestItem, persist
+    from alma.application.openalex_manual import asked_doi_aliases
     from alma.application.paper_actions import LIBRARY_STATUS, promote_to_inbox
 
     extracted = resolved.extracted
@@ -438,7 +439,7 @@ def persist_capture(
         [result] = persist(
             db,
             [IngestItem(work=work, key=message.external_id, source=source,
-                        alias_dois=(extracted.doi,) if extracted.doi else ())],
+                        alias_dois=asked_doi_aliases(extracted.doi, match_source, source=source))],
             tier="full",
             origin=message.channel,
             path="inbox_capture",
