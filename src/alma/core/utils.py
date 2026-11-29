@@ -668,6 +668,54 @@ def normalize_orcid(orcid_val: str | None) -> str | None:
     return raw
 
 
+def _last_id_segment(value: str | None) -> str:
+    """The last path segment of a URL-or-bare identifier, stripped (``""`` when empty)."""
+    raw = str(value or "").strip()
+    if raw.startswith(("http://", "https://")):
+        raw = raw.rstrip("/").rsplit("/", 1)[-1]
+    return raw.strip()
+
+
+def normalize_pmid(value: str | None) -> str | None:
+    """A PubMed id as its bare digits (``"19872477"``), or None when not one.
+
+    OpenAlex gives the URL form (``https://pubmed.ncbi.nlm.nih.gov/19872477``),
+    Semantic Scholar the bare digits. The stored form of ``papers.pmid``.
+    """
+    raw = _last_id_segment(value)
+    if raw.upper().startswith("PMID:"):
+        raw = raw[5:].strip()
+    return raw if raw.isdigit() else None
+
+
+def normalize_pmcid(value: str | None) -> str | None:
+    """A PubMed Central id as ``PMC<digits>``, or None when not one.
+
+    OpenAlex gives the URL form (``https://www.ncbi.nlm.nih.gov/pmc/articles/123``,
+    with or without the ``PMC`` prefix), Semantic Scholar the bare digits. The
+    stored form of ``papers.pmcid``; the S2 lookup form drops the prefix
+    (`discovery.semantic_scholar.s2_lookup_id`).
+    """
+    raw = _last_id_segment(value)
+    if raw.upper().startswith("PMCID:"):
+        raw = raw[6:].strip()
+    if raw.upper().startswith("PMC"):
+        raw = raw[3:]
+    return f"PMC{raw}" if raw.isdigit() else None
+
+
+def normalize_mag_id(value: str | int | None) -> str | None:
+    """A Microsoft Academic Graph paper id as its bare digits, or None when not one.
+
+    OpenAlex ``ids.mag`` and Semantic Scholar ``externalIds.MAG`` both give digits
+    (OpenAlex as a string or a number). The stored form of ``papers.mag_id``.
+    """
+    raw = _last_id_segment(None if value is None else str(value))
+    if raw.upper().startswith("MAG:"):
+        raw = raw[4:].strip()
+    return raw if raw.isdigit() else None
+
+
 def normalize_openalex_id(value: str | None) -> str:
     """Normalize an OpenAlex author ID to the canonical bare ``A…`` form.
 

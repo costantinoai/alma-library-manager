@@ -340,6 +340,12 @@ def init_db_schema() -> None:
                     -- Semantic Scholar identifiers
                     semantic_scholar_id TEXT,
                     semantic_scholar_corpus_id TEXT,
+                    -- Other external ids OpenAlex gives (bare digits; pmcid
+                    -- as PMC<digits>): S2 batch lookup keys for a work
+                    -- without a DOI. Same DDL as migration 64.
+                    pmid TEXT,
+                    pmcid TEXT,
+                    mag_id TEXT,
                     work_type TEXT,
                     language TEXT,
                     is_oa INTEGER DEFAULT 0,

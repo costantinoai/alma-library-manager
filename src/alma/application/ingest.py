@@ -50,7 +50,7 @@ from alma.core.records import (  # noqa: F401  (re-exported: the record vocabula
     _top_level,
 )
 from alma.core.time import PartialDate, partial_date_from_text
-from alma.core.utils import normalize_doi
+from alma.core.utils import normalize_doi, normalize_mag_id, normalize_pmcid, normalize_pmid
 
 T = TypeVar("T")
 logger = logging.getLogger(__name__)
@@ -158,7 +158,7 @@ OPENALEX_READ = frozenset(
     {
         "id", "doi", "display_name", "publication_year", "publication_date", "abstract_inverted_index",
         "primary_location", "cited_by_count", "authorships", "topics", "type", "language", "open_access",
-        "is_retracted", "referenced_works", "referenced_works_count", "concepts",
+        "is_retracted", "referenced_works", "referenced_works_count", "concepts", "ids",
     }
 )  # fmt: skip
 #: Fields the record does not carry; THE writer (`persist`) stores each one
@@ -188,6 +188,7 @@ def paper_from_openalex(
         _decode_abstract,
         _normalize_openalex_author_id,
         normalize_openalex_work_id,
+        openalex_external_ids,
     )
 
     asked = _top_level(projection)
@@ -198,6 +199,9 @@ def paper_from_openalex(
         rec.ids["openalex"] = work_id
     if doi := normalize_doi(raw.get("doi")):
         rec.ids["doi"] = doi
+    # The other ids OpenAlex knows (`ids`: pmid, pmcid, mag): the S2 batch
+    # resolves a work without a DOI by them (`semantic_scholar.S2_LOOKUP_ORDER`).
+    rec.ids.update(openalex_external_ids(raw.get("ids")))
 
     rec.title = _field(
         "display_name" in asked or "title" in asked, (raw.get("display_name") or "").strip(), prov
@@ -331,7 +335,17 @@ _S2_ID_NAMESPACES = {
     "ArXiv": "arxiv",
     "PubMed": "pmid",
     "PubMedCentral": "pmcid",
+    "MAG": "mag",
     "CorpusId": "corpus_id",
+}
+#: The ids an OpenAlex record lends the S2 id step (`resolve_identities` step 3).
+_OPENALEX_S2_BRIDGE_IDS = frozenset({"pmid", "pmcid", "mag"})
+#: Namespace → normaliser for a delivered id (one stored spelling per kind).
+_ID_NORMALISERS = {
+    "doi": normalize_doi,
+    "pmid": normalize_pmid,
+    "pmcid": normalize_pmcid,
+    "mag": normalize_mag_id,
 }
 
 
@@ -354,9 +368,10 @@ def paper_from_s2(
             else None
         )
         if value is not None and str(value).strip():
-            rec.ids[namespace] = (
-                normalize_doi(str(value)) if namespace == "doi" else str(value).strip()
-            )
+            normalise = _ID_NORMALISERS.get(namespace)
+            normalised = normalise(str(value)) if normalise else str(value).strip()
+            if normalised:
+                rec.ids[namespace] = normalised
     if row.get("corpusId") is not None:
         rec.ids.setdefault("corpus_id", str(row["corpusId"]))
 
@@ -480,14 +495,16 @@ def intent_for_paper(row: Any) -> PaperIntent:
     def text(name: str) -> str:
         return str(pub.get(name) or "").strip()
 
+    from alma.discovery.semantic_scholar import s2_lookup_namespaces
+
     ids: dict[str, str] = {}
-    for namespace, column in (
-        ("doi", "doi"),
-        ("openalex", "openalex_id"),
-        ("s2", "semantic_scholar_id"),
-        ("corpus_id", "semantic_scholar_corpus_id"),
-    ):
-        value = normalize_doi(text(column)) if namespace == "doi" else text(column)
+    if openalex_id := text("openalex_id"):
+        ids["openalex"] = openalex_id
+    # The S2-askable ids the row stores (S2 id, DOI, PubMed, PMC, MAG, corpus
+    # id): one column map, `semantic_scholar.s2_lookup_namespaces`.
+    for namespace, value in s2_lookup_namespaces(row).items():
+        if namespace == "doi":
+            value = normalize_doi(value) or ""
         if value:
             ids[namespace] = value
     named = " ".join(text(name) for name in ("doi", "url", "title", "journal"))
@@ -611,16 +628,6 @@ class TitleSearchBudget:
 #: Title orders `resolve_identities` takes.
 TITLE_ORDERS = ("s2_first", "openalex_first")
 
-#: S2 lookup forms in preference order (the S2 id first when known).
-_S2_LOOKUPS = (
-    ("s2", ""),
-    ("doi", "DOI:"),
-    ("arxiv", "ARXIV:"),
-    ("pmid", "PMID:"),
-    ("pmcid", "PMCID:"),
-    ("corpus_id", "CorpusId:"),
-)
-
 
 def _outcome_of(requested: str, outcome) -> str:
     if requested in outcome.rows_by_requested_id:
@@ -719,7 +726,9 @@ def resolve_identities(
     2. OpenAlex by OpenAlex id for intents step 1 did not find;
     3. Semantic Scholar ``/paper/batch`` (full projection incl. the SPECTER2
        vector), by the best known id, then by the next alternate id only for an
-       explicit miss;
+       explicit miss (`semantic_scholar.S2_LOOKUP_ORDER`: S2 id, DOI, arXiv,
+       PubMed, PMC, MAG, corpus id; the intent's ids and those its OpenAlex
+       record carries);
     4. the return edge: a DOI that S2 revealed and OpenAlex was not asked for
        goes to OpenAlex once (a visited set prevents cycles);
     5. title, last, never after a failed id lookup (retried, never replaced
@@ -752,7 +761,7 @@ def resolve_identities(
       drained credit budget, take the free singleton path), each batch miss
       re-asked once alone; the return edges add at most one such round each.
     - S2: one ``/paper/batch`` round per id form tried (the best id first, the
-      next form only after an explicit miss, so at most six rounds), each round
+      next form only after an explicit miss, so at most seven rounds), each round
       cut by `plan_paper_batch` to fit the response cap: the full projection
       carries the 768-d SPECTER2 vector (about 20 kB a row), so a round of more
       than about 400 ids is several requests. Every caller pays for the vectors,
@@ -832,19 +841,34 @@ def resolve_identities(
         ],
     )
 
-    # 3: S2, best id first; the next alternate only after an explicit miss.
-    tried: dict[int, int] = {}  # result index -> position in _S2_LOOKUPS already tried
+    # 3: S2 by id (`/paper/batch`), best id first; the next alternate only
+    # after an explicit miss. The ids are the intent's plus the PubMed, PMC and
+    # MAG ids an OpenAlex record of steps 1-2 revealed (`ids`,
+    # `openalex_external_ids`): a work without a DOI then resolves in the batch
+    # instead of one title match per paper (118 row 32). Only those three: a
+    # DOI OpenAlex gave is not the intent's (the arXiv DOI is synthetic), and
+    # the intent's own value wins a clash. Order and spelling: THE owner,
+    # `semantic_scholar.s2_lookup_ids`.
+    from alma.discovery.semantic_scholar import s2_lookup_ids
+
+    def lookup_ids(res: Resolution) -> list[str]:
+        known: dict[str, str] = {}
+        for record in res.records:
+            if record.source == "openalex":
+                known.update({k: v for k, v in record.ids.items() if k in _OPENALEX_S2_BRIDGE_IDS})
+        known.update(res.intent.ids)
+        return s2_lookup_ids(known)
+
+    candidates = [lookup_ids(res) for res in results]
+    tried: dict[int, int] = {}  # result index -> how many of its lookup ids were sent
     pending = list(range(len(results)))
     while pending:
         asks: dict[str, list[int]] = {}
         for idx in pending:
-            ids = results[idx].intent.ids
-            for pos in range(tried.get(idx, -1) + 1, len(_S2_LOOKUPS)):
-                namespace, prefix = _S2_LOOKUPS[pos]
-                if ids.get(namespace):
-                    asks.setdefault(f"{prefix}{ids[namespace]}", []).append(idx)
-                    tried[idx] = pos
-                    break
+            pos = tried.get(idx, 0)
+            if pos < len(candidates[idx]):
+                asks.setdefault(candidates[idx][pos], []).append(idx)
+                tried[idx] = pos + 1
         if not asks:
             break
         outcome = fetch_vectors_for_identifiers(list(asks), fields=S2_FIELDS)
@@ -1042,6 +1066,7 @@ _JSON_COLUMNS = frozenset({"keywords", "sdgs", "counts_by_year"})
 _FILL_COLUMNS = (
     "authors", "journal", "abstract", "url", "work_type", "language", "preprint_source", "tldr",
     "semantic_scholar_id", "semantic_scholar_corpus_id", "volume", "issue", "first_page", "last_page",
+    "pmid", "pmcid", "mag_id",
 )  # fmt: skip
 #: Columns set only while NULL (structural facts and the legacy source key).
 _FILL_NULL_COLUMNS = ("year", "component_type", "parent_paper_id", "source_id")
@@ -1112,6 +1137,9 @@ def s2_payload(rec: PaperRecord) -> dict[str, Any]:
         "doi": rec.ids.get("doi") or "",
         "semantic_scholar_id": rec.ids.get("s2") or "",
         "semantic_scholar_corpus_id": rec.ids.get("corpus_id") or "",
+        "pmid": rec.ids.get("pmid") or "",
+        "pmcid": rec.ids.get("pmcid") or "",
+        "mag_id": rec.ids.get("mag") or "",
         "abstract": rec.abstract.value or "",
         "authors": ", ".join(a.name for a in (rec.authorships.value or ()) if a.name),
         "year": published.year if published else None,
@@ -1252,6 +1280,9 @@ def _column_values(work: Mapping[str, Any]) -> dict[str, Any]:
         "openalex_id": normalize_openalex_work_id(_text_of(work.get("openalex_id"))) or None,
         "semantic_scholar_id": _text_of(work.get("semantic_scholar_id")) or None,
         "semantic_scholar_corpus_id": _text_of(work.get("semantic_scholar_corpus_id")) or None,
+        "pmid": normalize_pmid(_text_of(work.get("pmid"))),
+        "pmcid": normalize_pmcid(_text_of(work.get("pmcid"))),
+        "mag_id": normalize_mag_id(_text_of(work.get("mag_id"))),
         "year": _payload_year(work),
         "publication_date": publication_day(work),
         "cited_by_count": _int_of(first("num_citations", "cited_by_count")),

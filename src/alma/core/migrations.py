@@ -2151,6 +2151,21 @@ def _m_0063_papers_ingest_tier(conn: sqlite3.Connection) -> None:
     for statement in TIER_DDL:
         conn.execute(statement)
 
+
+def _m_0064_papers_external_ids(conn: sqlite3.Connection) -> None:
+    """``papers.pmid`` / ``pmcid`` / ``mag_id``: the S2-askable ids OpenAlex gives (118 row 32).
+
+    A work without a DOI resolves on the Semantic Scholar batch by its PubMed,
+    PMC or MAG id (`semantic_scholar.S2_LOOKUP_ORDER`) instead of one title
+    match per paper. Existing rows stay NULL; the next OpenAlex fetch of a work
+    fills them (fill-only, `ingest._merge_updates`). Number 64: 63 is the
+    ingest tier.
+    """
+    if not _table_exists(conn, "papers"):
+        return
+    _add_columns(conn, "papers", {"pmid": "TEXT", "pmcid": "TEXT", "mag_id": "TEXT"})
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "papers_columns", _m_0001_papers_columns),
     (2, "papers_status_relabels", _m_0002_papers_status_relabels),
@@ -2215,6 +2230,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (61, "papers_title_key", _m_0061_papers_title_key),
     (62, "discovery_lane_deadline_180", _m_0062_discovery_lane_deadline_180),
     (63, "papers_ingest_tier", _m_0063_papers_ingest_tier),
+    (64, "papers_external_ids", _m_0064_papers_external_ids),
 ]
 
 #: The schema version a fully-migrated (or freshly-bootstrapped) DB carries.

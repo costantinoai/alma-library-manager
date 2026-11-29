@@ -666,11 +666,11 @@ def _discover_similar_with_meta_and_conn(
             openalex_citing_fetched += f
             openalex_citing_skipped += s
 
-        if s2_source_enabled and (s2_id or doi or corpus_id):
-            # Prefer native S2 paperId; DOI: and CorpusID: forms also accepted.
-            seed_id = s2_id or (f"DOI:{doi}" if doi else f"CorpusID:{corpus_id}")
-            from alma.discovery import semantic_scholar as s2_mod
+        from alma.discovery import semantic_scholar as s2_mod
 
+        # THE owner of a paper's S2 lookup id (native paperId first).
+        seed_id = s2_mod.best_s2_lookup_id({"s2": s2_id, "doi": doi, "corpus_id": corpus_id})
+        if s2_source_enabled and seed_id:
             try:
                 # CS papers of all years: measured to re-find Library papers even
                 # for non-CS seeds (ledger 104 item 8); OpenAlex lanes above

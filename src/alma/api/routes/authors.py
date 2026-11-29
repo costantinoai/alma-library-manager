@@ -1341,7 +1341,8 @@ def _follow_author_from_paper_lookup(
     from alma.core.time import utcnow_iso
 
     paper_row = db.execute(
-        "SELECT id, title, doi, openalex_id, semantic_scholar_id, semantic_scholar_corpus_id, year, journal, url "
+        "SELECT id, title, doi, openalex_id, semantic_scholar_id, semantic_scholar_corpus_id, "
+        "pmid, pmcid, mag_id, year, journal, url "
         "FROM papers WHERE id = ?",
         (paper_id,),
     ).fetchone()

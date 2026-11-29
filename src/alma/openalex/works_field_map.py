@@ -111,6 +111,16 @@ WORKS_FIELD_MAP: dict[str, tuple[Landing, ...]] = {
     "institutions_distinct_count": (("column", "papers.institutions_count"),),
     # _normalize_work "countries_distinct_count" → ingest._merge_updates countries_count
     "countries_distinct_count": (("column", "papers.countries_count"),),
+    # openalex_external_ids (pmid / pmcid / mag) → _normalize_work "pmid"/"pmcid"/"mag_id"
+    # → ingest._merge_updates set_if_empty; paper_from_openalex → record ids, which
+    # resolve_identities sends to the S2 batch (118 row 32). ids.doi / ids.openalex
+    # repeat the top-level doi / id.
+    "ids": (
+        ("column", "papers.pmid"),
+        ("column", "papers.pmcid"),
+        ("column", "papers.mag_id"),
+        ("record", "ids"),
+    ),
 }
 
 
