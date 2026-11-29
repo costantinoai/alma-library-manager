@@ -386,9 +386,11 @@ def fetch_papers_batch(
     if raise_on_error and outcome.retryable_ids:
         # Retryable failures must reach the caller as retryable, so a sweep
         # leaves those papers eligible instead of stamping a permanent miss.
+        # 429 only when S2 said "slow down": the caller's retry clock
+        # (`retry_policy.source_error_retry`) depends on it.
         raise SemanticScholarBatchError(
             f"Semantic Scholar paper batch deferred for {len(outcome.retryable_ids)} ids",
-            status_code=429,
+            status_code=429 if outcome.rate_limited_ids else None,
         )
     if raise_on_error and outcome.terminal_ids and not outcome.rows_by_requested_id:
         raise SemanticScholarBatchError(
@@ -440,6 +442,7 @@ def _resilient_batch(
     terminal: set[str] = set()
     not_found: set[str] = set()
     retryable: set[str] = set()
+    rate_limited: set[str] = set()
     requests_made = 0
     stopped = False  # auth refused or field contract broken: nothing else can succeed
 
@@ -520,6 +523,8 @@ def _resilient_batch(
 
         if status == 429 or status >= 500:
             retryable.update(chunk)
+            if status == 429:
+                rate_limited.update(chunk)
             return
 
         # Remaining client errors may be identifier-specific. Isolate the id.
@@ -540,6 +545,7 @@ def _resilient_batch(
         retryable_ids=frozenset(retryable),
         request_count=requests_made,
         not_found_ids=frozenset(not_found),
+        rate_limited_ids=frozenset(rate_limited & retryable),
     )
 
 

@@ -296,6 +296,16 @@ class DerivedCache:
         finally:
             _PAGE_READ.reset(token)
 
+    def built_at(self, key: Hashable) -> float | None:
+        """When the value under ``key`` was last built (monotonic), or None.
+
+        A stamp for a reader that copies the value elsewhere (Health counts the
+        suggestion rail): when the stamp moves, its copy is stale.
+        """
+        with self._guard:
+            entry = self._entries.get(key)
+        return entry.built_at if entry is not None else None
+
     def invalidate(self, key: Hashable) -> None:
         """Forget one value: the next ``get`` rebuilds it (an explicit recheck)."""
         with self._guard:

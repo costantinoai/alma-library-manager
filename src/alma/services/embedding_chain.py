@@ -295,6 +295,7 @@ def _schedule_with_envelope(
     queued_message: str,
     runner_factory: Callable[[str], Callable[..., Any]],
     log_data: dict[str, Any] | None = None,
+    parent_job_id: str | None = None,
 ) -> str | None:
     """Chain-coordinator wrapper around :func:`core.job_envelope.schedule_with_envelope`.
 
@@ -312,6 +313,7 @@ def _schedule_with_envelope(
         runner_factory=runner_factory,
         chain_id=chain_id,
         chain_step=chain_step,
+        parent_job_id=parent_job_id,
         log_message="Auto-queued by chain coordinator",
         log_data=log_data,
     )
@@ -323,6 +325,7 @@ def schedule_post_hydration_chain(
     chain_id: str | None = None,
     trigger_reason: str = "post_hydration",
     parent_trigger_source: str | None = None,
+    parent_job_id: str | None = None,
     limit: int | None = None,
     target_paper_ids: list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
@@ -330,7 +333,9 @@ def schedule_post_hydration_chain(
 
     ``parent_trigger_source`` is the finishing run's trigger: the hop's trigger
     comes from `scheduler.follow_on_trigger`, so a follow-on of a user's action
-    (or the onboarding kick) stays user-facing end-to-end.
+    (or the onboarding kick) stays user-facing end-to-end. ``parent_job_id`` is
+    the finishing run's job id: the queued hop names it as its parent, so
+    Activity nests the chained job under the operation that started it.
 
     Returns ``{"chain_id": str, "scheduled_jobs": list[str]}``.
     """
@@ -357,6 +362,7 @@ def schedule_post_hydration_chain(
             chain_id=chain_id,
             trigger_reason=trigger_reason,
             parent_trigger_source=parent_trigger_source,
+            parent_job_id=parent_job_id,
             target_paper_ids=target_ids,
         )
         return {
@@ -393,6 +399,7 @@ def schedule_post_hydration_chain(
         chain_id=chain_id,
         chain_step="s2_fetch",
         trigger_source=_hop_trigger(trigger_reason, parent_trigger_source),
+        parent_job_id=parent_job_id,
         queued_message=(
             f"S2 vector fetch auto-queued for up to {min(candidates_text, s2_limit)} "
             f"of {candidates_text} candidate(s)"
@@ -421,6 +428,7 @@ def schedule_post_s2_chain(
     chain_id: str | None = None,
     trigger_reason: str = "post_s2_fetch",
     parent_trigger_source: str | None = None,
+    parent_job_id: str | None = None,
     limit: int | None = None,
     target_paper_ids: list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
@@ -485,6 +493,7 @@ def schedule_post_s2_chain(
         chain_id=chain_id,
         chain_step="local_specter2_fill",
         trigger_source=_hop_trigger(trigger_reason, parent_trigger_source),
+        parent_job_id=parent_job_id,
         queued_message=(
             f"Local SPECTER2 fill auto-queued for "
             f"{min(candidates, local_limit or candidates)} candidate(s)"

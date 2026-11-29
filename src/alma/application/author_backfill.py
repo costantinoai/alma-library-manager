@@ -57,7 +57,7 @@ from alma.core.db_write import (
 from alma.core.fetch_outcome import SourceRequestError
 from alma.core.operations.batch_outcome import batch_outcome
 from alma.core.paper_groups import is_standalone_paper
-from alma.core.sql_helpers import standalone_paper_sql, taste_paper_sql
+from alma.core.sql_helpers import standalone_paper_sql
 from alma.core.utils import (
     canonical_lookup_doi,
 )
@@ -240,70 +240,16 @@ def refresh_author_centroid(
         return _write_author_centroid(conn, computed)
 
 
-_READER_CHUNK = 500
+CENTROID_WRITE_CHUNK_AUTHORS = 100
+"""Most author centroids one write section stores, and the batch size above
+which :func:`refresh_centroids_for_papers` writes in chunks.
 
-
-def centroid_reader_oids(
-    conn: sqlite3.Connection,
-    oids: list[str],
-    *,
-    model: str,
-) -> set[str]:
-    """Which of these authors a centroid reader can use beyond one paper (step 4b).
-
-    The readers (ledger 106 step 4b, read 2026-11-28):
-
-    * ``author_signal.AuthorSignalContext.load_centroids`` (Authors page cards,
-      author suggestions, ``build_discovery_author_affinity`` for Discovery):
-      the similarity component of an author's signal;
-    * ``paper_signal.load_library_state`` (``author_centroid_sim``): the
-      ``author_alignment`` component of a paper's score (Feed, Discovery) and
-      the seed-author ranking in ``author_network``.
-
-    Both read every author of a first-class paper, so "who is read" alone does
-    not bound the set. What bounds it is what a centroid adds: the centroid of
-    an author with ONE embedded paper is that paper's vector, which the same
-    readers already score as the paper's own ``embedding_sim``. One consortium
-    paper (2,932 authors) made 2,932 such copies per vector write. A centroid
-    is kept for an author who is
-
-    * in ``authors`` (followed, or a Library author ALMa tracks), or
-    * an author of a taste paper (Library or rated up: Library signal, the
-      suggestion rails, the network seeds), or
-    * on two or more embedded first-class papers (a profile, not a copy).
-
-    Reads only; chunked ``IN`` lists on the ``lower(openalex_id)`` index.
-    """
-    wanted = sorted({str(o or "").strip().lower() for o in oids if str(o or "").strip()})
-    keep: set[str] = set()
-    for start in range(0, len(wanted), _READER_CHUNK):
-        chunk = wanted[start:start + _READER_CHUNK]
-        marks = ",".join("?" * len(chunk))
-        try:
-            rows = conn.execute(
-                f"""
-                SELECT lower(pa.openalex_id) AS oid
-                FROM publication_authors pa
-                JOIN papers p ON p.id = pa.paper_id
-                LEFT JOIN publication_embeddings pe
-                  ON pe.paper_id = pa.paper_id AND pe.model = ?
-                WHERE lower(pa.openalex_id) IN ({marks})
-                  AND {standalone_paper_sql('p')}
-                GROUP BY lower(pa.openalex_id)
-                HAVING COUNT(DISTINCT pe.paper_id) >= 2
-                    OR MAX(CASE WHEN {taste_paper_sql('p')} THEN 1 ELSE 0 END) = 1
-                UNION
-                SELECT lower(trim(a.openalex_id)) AS oid
-                FROM authors a
-                WHERE lower(trim(a.openalex_id)) IN ({marks})
-                """,
-                (model, *chunk, *chunk),
-            ).fetchall()
-        except sqlite3.OperationalError:
-            # No `authors` table (a minimal schema): every author stays in.
-            return set(wanted)
-        keep.update(str(row["oid"]) for row in rows if row["oid"])
-    return keep
+Every co-author of an embedded paper keeps a centroid (owner, 2026-11-28, after
+the offline Discovery eval of ledger 118: "keep all, cap big papers"). A consortium paper
+lists thousands of authors (2,932 on one), so its centroids are computed and
+written a chunk at a time: the gate is held for one chunk's upserts, never for
+the whole author list.
+"""
 
 
 def refresh_centroids_for_papers(
@@ -312,18 +258,19 @@ def refresh_centroids_for_papers(
     *,
     model: str | None = None,
 ) -> int:
-    """Recompute the centroids its readers use for the authors of these papers.
+    """Recompute the centroid of every author of these papers.
 
-    Call this after a batch `publication_embeddings` insert so the
-    cached centroids stay in lock-step with the embedding corpus.
-    Returns the count of centroids updated. Only the authors
-    :func:`centroid_reader_oids` keeps are computed (step 4b); a co-author
-    with one embedded paper gets no copy of that paper's vector.
+    Call this after a batch `publication_embeddings` insert, after the vector
+    write section, so the cached centroids stay in lock-step with the embedding
+    corpus. Returns the count of centroids updated. The authors are coalesced
+    over the batch: one compute per author, however many of the papers list them.
 
-    Owns its write window (golden rule 1): every centroid is read and
-    averaged with the writer gate free, then all are stored in ONE short
-    section. Do not wrap it in a section: that would hold the gate across
-    the whole batch again (7.6 s in 117 item 5e) and raises
+    Owns its write window (golden rule 1): every centroid is read and averaged
+    with the writer gate free, then stored in a short section. Up to
+    :data:`CENTROID_WRITE_CHUNK_AUTHORS` authors that is one section; a larger
+    batch (a consortium paper) computes and writes one chunk at a time, each
+    chunk its own section. Do not wrap it in a section: that would hold the gate
+    across the whole batch again (7.6 s in 117 item 5e) and raises
     ``NestedWriteUnitError``.
     """
 
@@ -348,18 +295,25 @@ def refresh_centroids_for_papers(
     except sqlite3.OperationalError:
         return 0
     resolved = _centroid_model(conn, model)
-    oids = sorted(centroid_reader_oids(conn, [row["oid"] for row in rows], model=resolved))
-    computed = [
-        c for oid in oids if (c := compute_author_centroid(conn, oid, model=resolved)) is not None
-    ]
+    oids = sorted({str(row["oid"]) for row in rows if row["oid"]})
     if conn.in_transaction:
         # Writes the caller left open would block the section; settle them.
         commit_unless_gated(conn, label="author centroids pre-write")
     updated = 0
-    with write_section(conn, label="author centroids write"):
-        for item in computed:
-            if _write_author_centroid(conn, item):
-                updated += 1
+    chunk = len(oids) if len(oids) <= CENTROID_WRITE_CHUNK_AUTHORS else CENTROID_WRITE_CHUNK_AUTHORS
+    for start in range(0, len(oids), max(1, chunk)):
+        # Compute with the gate free, then one short section for this chunk.
+        computed = [
+            c
+            for oid in oids[start:start + chunk]
+            if (c := compute_author_centroid(conn, oid, model=resolved)) is not None
+        ]
+        if not computed:
+            continue
+        with write_section(conn, label="author centroids write"):
+            for item in computed:
+                if _write_author_centroid(conn, item):
+                    updated += 1
     return updated
 
 
@@ -1583,7 +1537,6 @@ def _ensure_authorship_row(
 __all__ = [
     "refresh_author_works_and_vectors",
     "backfill_all_resolved_authors",
-    "centroid_reader_oids",
     "refresh_author_centroid",
     "refresh_centroids_for_papers",
     "seed_papers_for_author",

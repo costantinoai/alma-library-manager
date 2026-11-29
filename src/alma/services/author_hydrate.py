@@ -1529,6 +1529,7 @@ def schedule_pending_author_hydration_sweep(
         trigger_source=follow_on_trigger(reason, parent_job_id=parent_job_id),
         queued_message=queued_message,
         runner_factory=_runner_factory,
+        parent_job_id=parent_job_id,
         log_message="Auto-queued author metadata hydration",
         log_data={
             "reason": reason,
@@ -1545,7 +1546,6 @@ def schedule_pending_author_hydration_sweep(
             "started_at": _utcnow_iso(),
             "processed": 0,
             "total": len(target_ids) or bounded_limit or 0,
-            **({"parent_job_id": parent_job_id} if parent_job_id else {}),
         },
     )
 
