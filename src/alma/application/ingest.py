@@ -1694,6 +1694,14 @@ def persist(
     outcome.hydration_ids = list(dict.fromkeys(hydrate))
     if sweep and outcome.hydration_ids:
         _schedule_sweep(conn, outcome.hydration_ids, path=path, parent_job_id=parent_job_id)
+    # A stored paper that already holds a vector: every co-author has a centroid
+    # after this unit, whatever wrote the vector or the list earlier (118 row 21).
+    # A new vector or author list refreshes through its own writer's hook.
+    roots = [r.root_id for r in outcome.results if r.root_id and not r.component]
+    if roots:
+        from alma.application.author_backfill import refresh_centroids_after_write
+
+        refresh_centroids_after_write(conn, roots, missing_only=True)
     return outcome
 
 

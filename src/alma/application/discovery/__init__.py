@@ -1612,7 +1612,6 @@ def _refresh_lens_recommendations(
     with write_section(db, label=f"lens refresh materialize: {lens_id}"):
         materialized_slate, staged_paper_ids, skipped_duplicate_at_save = _materialize_slate(db, slate)
     slate = materialized_slate
-    _refresh_centroids_after_slate(db, slate)
     timings_ms["paper_upsert"] = int(
         round((perf_counter() - phase_started) * 1000)
     )
@@ -1847,23 +1846,6 @@ def _materialize_slate(
     # caller's ONE target-scoped sweep over `staged_paper_ids` hydrates them.
     promote_to_full(db, staged_paper_ids, reason="discovery", auto_schedule=False)
     return materialized_slate, staged_paper_ids, skipped_at_save
-
-
-def _refresh_centroids_after_slate(db: sqlite3.Connection, slate: list[dict]) -> None:
-    """After the materialize unit: the author centroids the stored S2 vectors move.
-
-    Same as every other ingest path: the centroid owner opens its own short
-    write section, so this runs after the caller's unit, never inside it.
-    """
-    stored_ids = [str(c["paper_id"]) for c in slate if c.get("_s2_vector") == "stored"]
-    if not stored_ids:
-        return
-    from alma.application.author_backfill import refresh_centroids_for_papers
-
-    try:
-        refresh_centroids_for_papers(db, stored_ids, model=S2_SPECTER2_MODEL)
-    except Exception:  # the vectors are stored; the failure is logged loud
-        logger.error("author centroid refresh after the lens slate failed", exc_info=True)
 
 
 def _persist_refresh(

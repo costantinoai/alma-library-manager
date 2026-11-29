@@ -273,6 +273,11 @@ def store_s2_vector_answer(
             created_at=utcnow().isoformat(),
         )
         _clear_fetch_status(conn, paper_id=paper_id, model=model)
+        if stored:
+            # Its co-authors' centroids follow, after the caller's unit (118 row 21).
+            from alma.application.author_backfill import refresh_centroids_after_write
+
+            refresh_centroids_after_write(conn, [paper_id], model=model)
     except Exception as exc:  # recorded as a retryable `error` row, never lost
         logger.warning("S2 vector store failed for %s: %s", paper_id, exc)
         _upsert_fetch_status(
@@ -396,7 +401,7 @@ def store_resolved_s2_vector(conn: sqlite3.Connection, *, paper_row, resolution)
 
     ``paper_row`` is the paper's row as read before the write (``id``, ``doi``,
     ``semantic_scholar_id``). Writes only; the caller holds the write unit and
-    refreshes centroids after it (``refresh_centroids_for_papers``) when this
+    has its co-author centroids refreshed by the vector owner when this
     returns ``"stored"``. Returns the :func:`store_s2_vector_answer` outcome,
     ``"unmatched"`` when every S2 id lookup answered "no", or ``None`` when S2
     said nothing final about the vector (not asked, a failed request, or a
@@ -435,7 +440,7 @@ def store_candidate_s2_vector(conn: sqlite3.Connection, *, paper_id: str, candid
     local one, from the frontier) is not an S2 vector and is not stored here.
 
     Writes only; the caller holds the write unit and refreshes centroids after
-    it (``refresh_centroids_for_papers``) when this returns ``"stored"``.
+    it through the vector owner's hook when this returns ``"stored"``.
     Returns the :func:`store_s2_vector_answer` outcome or ``None``.
     """
     if str(candidate.get("specter2_model") or "").strip() != semantic_scholar.S2_SPECTER2_MODEL:
@@ -792,7 +797,6 @@ def run_s2_vector_backfill(
             batch_missing_before = missing
             batch_unmatched_before = unmatched
             batch_lookup_failures_before = lookup_failures
-            batch_inserted_paper_ids: list[str] = []
             fetched_by_s2 = {
                 str(paper.get("paperId") or "").strip(): paper
                 for paper in fetched.values()
@@ -930,25 +934,9 @@ def run_s2_vector_backfill(
                         errors += 1
                     elif outcome == "stored":
                         stored += 1
-                        batch_inserted_paper_ids.append(paper_id)
 
-            # Keep `author_centroids` coherent with the new embeddings.
-            if batch_inserted_paper_ids:
-                try:
-                    from alma.application.author_backfill import (
-                        refresh_centroids_for_papers,
-                    )
-
-                    # The owner computes with the gate free, then writes in
-                    # one short section of its own (117 item 5e).
-                    refresh_centroids_for_papers(
-                        conn, batch_inserted_paper_ids, model=model
-                    )
-                except Exception:
-                    logger.warning(
-                        "author centroid refresh skipped after S2 batch",
-                        exc_info=True,
-                    )
+            # Co-author centroids: `store_s2_vector_answer` hooked them; they refresh
+            # once after this section (`author_backfill.refresh_centroids_after_write`).
             add_job_log(
                 job_id,
                 "S2/SPECTER2 vector batch processed",

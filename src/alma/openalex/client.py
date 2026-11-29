@@ -405,6 +405,11 @@ def _upsert_authorships(
                 )
                 inserted += 1
                 written.add(oaid.lower())
+        if inserted:
+            # Co-authors of an embedded paper follow its author list (118 row 21).
+            from alma.application.author_backfill import refresh_centroids_after_write
+
+            refresh_centroids_after_write(conn, [paper_id])
         return inserted
     except sqlite3.OperationalError as e:
         logger.warning("Failed to upsert authorships for paper %s: %s", paper_id, e)
