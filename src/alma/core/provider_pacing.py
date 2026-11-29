@@ -159,6 +159,7 @@ class KeyPacer:
         *,
         budget: float | None = None,
         max_cooldown: float | None = None,
+        daily_cap: int | None = None,
     ) -> float:
         """Take the next slot for this key; return how long to wait for it (sleep AFTER this returns).
 
@@ -166,29 +167,54 @@ class KeyPacer:
         the provider asked for. Inside a floor window (a 429 with no
         Retry-After) the step to the following slot is at least the floor.
 
-        Two explicit refusals, both before a slot is taken (the queue does not
+        Three explicit refusals, all before a slot is taken (the queue does not
         move): a cooldown longer than ``max_cooldown`` raises
         :class:`ProviderCoolingDownError`; a slot that comes after the caller's
-        remaining ``budget`` raises ``HttpDeadlineExceededError``.
+        remaining ``budget`` raises ``HttpDeadlineExceededError``; with
+        ``daily_cap``, the request past that many slots this UTC day raises
+        :class:`ProviderCoolingDownError` with the wait until the next UTC
+        midnight, and the key cools down until then (``cooling_down`` is True),
+        so every caller of the key, in any process here, is refused unsent.
         """
         from alma.core.http_deadline import HttpDeadlineExceededError
 
+        capped_for: float | None = None
         with self._state() as state:
             now = time.time()
-            cooldown_until = _num(state, "cooldown_until")
-            if max_cooldown is not None and cooldown_until - now > max_cooldown:
-                wait = cooldown_until - now
-                raise ProviderCoolingDownError(
-                    f"{self.source} asked for a pause of {wait:.0f} s more on this key; nothing was sent",
-                    retry_after_seconds=wait,
-                )
-            slot = max(now, _num(state, "next_at"), cooldown_until)
-            if budget is not None and slot - now >= budget:
-                raise HttpDeadlineExceededError(f"{self.source}: the next request slot comes after the deadline")
-            step = max(0.0, float(interval))
-            if _num(state, "floor_until") > now:
-                step = max(step, _num(state, "floor_seconds"))
-            state["next_at"] = slot + step
+            if daily_cap is not None:
+                # One read and one change under the lock: two callers at the
+                # cap cannot both pass it.
+                day = time.strftime("%Y-%m-%d", time.gmtime(now))
+                if state.get("day") != day:
+                    state["day"] = day
+                    state["day_count"] = 0
+                if int(state.get("day_count") or 0) >= int(daily_cap):
+                    capped_for = 86400.0 - (now % 86400.0)  # to the next 00:00 UTC
+                    state["cooldown_until"] = max(_num(state, "cooldown_until"), now + capped_for)
+            if capped_for is None:
+                cooldown_until = _num(state, "cooldown_until")
+                if max_cooldown is not None and cooldown_until - now > max_cooldown:
+                    wait = cooldown_until - now
+                    raise ProviderCoolingDownError(
+                        f"{self.source} asked for a pause of {wait:.0f} s more on this key; nothing was sent",
+                        retry_after_seconds=wait,
+                    )
+                slot = max(now, _num(state, "next_at"), cooldown_until)
+                if budget is not None and slot - now >= budget:
+                    raise HttpDeadlineExceededError(f"{self.source}: the next request slot comes after the deadline")
+                step = max(0.0, float(interval))
+                if _num(state, "floor_until") > now:
+                    step = max(step, _num(state, "floor_seconds"))
+                state["next_at"] = slot + step
+                if daily_cap is not None:
+                    state["day_count"] = int(state.get("day_count") or 0) + 1
+        if capped_for is not None:
+            # Raised after the state block, so the cooldown set above is written.
+            raise ProviderCoolingDownError(
+                f"{self.source}: {daily_cap} requests sent today (UTC) on this key, the daily cap; "
+                "nothing was sent",
+                retry_after_seconds=capped_for,
+            )
         return max(0.0, slot - now)
 
     def note_signal(

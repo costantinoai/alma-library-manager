@@ -324,7 +324,7 @@ def defer_s2_vector(
     A failed request (a 429, a timeout, a 5xx) is never "no vector": the paper
     stays fetchable, its vector ledger row says why (``error``), and its S2
     enrichment row gets the retry clock of `retry_policy.source_error_retry`
-    (10 minutes after a rate limit), which the hydration sweep's S2 phase
+    (S2's rate-limit window after a 429), which the hydration sweep's S2 phase
     honours. Health counts it as queued while that clock runs (118 ingest
     defect #12). Writes only; the caller holds the write unit. Returns the
     clock, for the caller to book the retry (:func:`schedule_vector_retry`).

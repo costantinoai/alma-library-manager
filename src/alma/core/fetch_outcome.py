@@ -61,17 +61,32 @@ class SourceRequestError(RuntimeError):
     miss, or a malformed answer. A caller turns it into a retryable outcome
     with a clock. Admission refusals (network switched off, quota reserve) are
     NOT wrapped: they stay `ExternalAccessError` and stop the operation.
+
+    ``retry_after_seconds`` is when the provider said to ask again, read from
+    its answer by `http_sources.provider_retry_after_seconds` (a Retry-After,
+    a daily reset); None when it said nothing. The job clock
+    (`retry_policy.source_error_retry`) uses it.
     """
 
-    def __init__(self, message: str, *, source: str, status_code: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        source: str,
+        status_code: int | None = None,
+        retry_after_seconds: float | None = None,
+    ) -> None:
         super().__init__(message)
         self.source = source
         self.status_code = status_code
+        self.retry_after_seconds = retry_after_seconds
 
     @property
     def rate_limited(self) -> bool:
-        """The provider said "slow down" (HTTP 429)."""
-        return self.status_code == 429
+        """The provider said "slow down": a 429, or another status its policy names (ORCID's 503)."""
+        from alma.core.http_sources import is_rate_limit_status
+
+        return self.status_code == 429 or is_rate_limit_status(self.source, self.status_code)
 
 
 def failure_kind(exc: BaseException) -> str:
@@ -92,7 +107,7 @@ def failure_kind(exc: BaseException) -> str:
     if isinstance(exc, ExternalAccessError):
         return "refused"
     if isinstance(exc, SourceRequestError):
-        if exc.status_code == 429:
+        if exc.rate_limited:
             return "rate_limited"
         if exc.status_code is not None:
             return "http_error"
@@ -114,6 +129,15 @@ def failure_kind(exc: BaseException) -> str:
     if isinstance(exc, requests.exceptions.RequestException):
         return "unreachable"
     return "internal"
+
+
+def _provider_retry_after(source: str, response: Any, status: int | None) -> float | None:
+    """When a rate-limited answer said to ask again (`http_sources.provider_retry_after_seconds`); else None."""
+    from alma.core.http_sources import is_rate_limit_status, provider_retry_after_seconds
+
+    if response is None or not (status == 429 or is_rate_limit_status(source, status)):
+        return None
+    return provider_retry_after_seconds(source, response)
 
 
 def request_json(
@@ -150,16 +174,23 @@ def request_json(
     except TRANSPORT_FAILURES as exc:
         # Only a failed REQUEST is "not now". A local failure (a read-only
         # config folder, a bug) is not the provider's: it propagates, loud.
-        status = getattr(getattr(exc, "response", None), "status_code", None)
+        failed = getattr(exc, "response", None)
+        status = getattr(failed, "status_code", None)
         if status in miss_statuses:
             return None
-        raise SourceRequestError(f"{what} failed: {exc}", source=source, status_code=status) from exc
+        raise SourceRequestError(
+            f"{what} failed: {exc}", source=source, status_code=status,
+            retry_after_seconds=_provider_retry_after(source, failed, status),
+        ) from exc
     if resp.status_code in miss_statuses:
         return None
     if resp.status_code != 200:
         if on_error_response is not None:
             on_error_response(resp)
-        raise SourceRequestError(f"{what} HTTP {resp.status_code}", source=source, status_code=resp.status_code)
+        raise SourceRequestError(
+            f"{what} HTTP {resp.status_code}", source=source, status_code=resp.status_code,
+            retry_after_seconds=_provider_retry_after(source, resp, resp.status_code),
+        )
     try:
         return resp.json()
     except ValueError as exc:

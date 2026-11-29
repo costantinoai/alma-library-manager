@@ -891,7 +891,7 @@ def resolve_identities(
     # title guess); a failed title step of one source is no reason to skip the
     # other source.
     from alma.core.fetch_outcome import SourceRequestError
-    from alma.services.retry_policy import RATE_LIMITED_RETRY_AFTER, source_error_retry
+    from alma.services.retry_policy import rate_limited_retry_after, source_error_retry
 
     shared = title_search_budget if isinstance(title_search_budget, TitleSearchBudget) else None
     pays = shared is not None or int(title_search_budget) > 0
@@ -955,7 +955,12 @@ def resolve_identities(
                 continue
             if not take_search():
                 res.steps.append(("openalex:title", "retryable"))  # budget spent: never asked
-                res.failures.append(("openalex:title", "fallback_budget_exhausted", RATE_LIMITED_RETRY_AFTER))
+                # The run's budget ends on its own limit, on the credit reserve
+                # or on a 429 (`TitleSearchBudget.stop`): the OpenAlex clock
+                # waits for a spent daily pool's reset and is short otherwise.
+                res.failures.append(
+                    ("openalex:title", "fallback_budget_exhausted", rate_limited_retry_after("openalex"))
+                )
                 continue
             try:
                 works = search_works_by_title(judge.title, per_page=5)

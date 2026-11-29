@@ -682,8 +682,8 @@ def _run_s2_batched_phase(
 
     A paper S2 did not answer for (a 429, a 5xx, a transport error) is deferred
     through the vector owner (`s2_vectors.defer_s2_vector`): the same call
-    carries its metadata and its vector, so it gets the same clock (10 minutes
-    after a rate limit, `retry_policy.source_error_retry`). Its id and clock go
+    carries its metadata and its vector, so it gets the same clock
+    (`retry_policy.source_error_retry`; S2's rate-limit window after a 429). Its id and clock go
     into ``deferred`` (first deferrals only) so the run can book the retry
     (`s2_vectors.schedule_vector_retry`) once it has finished (118 row 18).
     """
