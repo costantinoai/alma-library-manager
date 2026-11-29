@@ -257,7 +257,8 @@ def enrich_all_unenriched(
     rows = conn.execute(
         """
         SELECT p.id, p.title, p.doi, p.openalex_id, p.semantic_scholar_id,
-               p.semantic_scholar_corpus_id, p.url, p.journal, p.year
+               p.semantic_scholar_corpus_id, p.pmid, p.pmcid, p.mag_id,
+               p.url, p.journal, p.year
         FROM papers p
         LEFT JOIN publication_topics pt
             ON p.id = pt.paper_id

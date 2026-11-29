@@ -321,7 +321,7 @@ _WRITE_BATCH_CHUNKS = 5
 #: Columns a candidate row carries (what `intent_for_paper` and the writer read).
 _CANDIDATE_COLUMNS = (
     "p.id, p.title, p.year, p.doi, p.openalex_id, p.semantic_scholar_id, "
-    "p.semantic_scholar_corpus_id, p.url, p.journal, "
+    "p.semantic_scholar_corpus_id, p.pmid, p.pmcid, p.mag_id, p.url, p.journal, "
     f"{_FETCH_STATUS_SQL} AS resolution_status"
 )
 

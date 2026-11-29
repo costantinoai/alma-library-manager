@@ -1534,6 +1534,9 @@ _WORKS_SELECT_FIELDS = ",".join([
     "keywords", "referenced_works", "referenced_works_count", "biblio",
     "sustainable_development_goals",
     "institutions_distinct_count", "countries_distinct_count",
+    # The work's other external ids (pmid, pmcid, mag): the Semantic Scholar
+    # batch resolves a work without a DOI by them (118 row 32).
+    "ids",
 ])
 
 # Lean select for candidate SCORING paths (title/identity matching reads only
@@ -1713,6 +1716,26 @@ def fetch_referenced_works_for_openalex_id(
     ]
 
 
+def openalex_external_ids(raw_ids: Any) -> dict[str, str]:
+    """The S2-askable ids in an OpenAlex work's ``ids`` object, in record namespaces.
+
+    ``{"pmid": "19872477", "pmcid": "PMC2323736", "mag": "112218234"}``, each
+    through its normaliser (`core.utils`); a missing or malformed id is left
+    out. ``ids.doi`` and ``ids.openalex`` are the work's top-level ``doi`` and
+    ``id`` (read there).
+    """
+    from alma.core.utils import normalize_mag_id, normalize_pmcid, normalize_pmid
+
+    if not isinstance(raw_ids, dict):
+        return {}
+    found = {
+        "pmid": normalize_pmid(raw_ids.get("pmid")),
+        "pmcid": normalize_pmcid(raw_ids.get("pmcid")),
+        "mag": normalize_mag_id(raw_ids.get("mag")),
+    }
+    return {name: value for name, value in found.items() if value}
+
+
 def _normalize_work(w: dict) -> dict:
     """Normalize a raw OpenAlex work dict into a standard internal format.
 
@@ -1833,6 +1856,8 @@ def _normalize_work(w: dict) -> dict:
         if isinstance(kw, dict) and (kw.get("keyword") or kw.get("display_name") or "").strip()
     ]
 
+    external_ids = openalex_external_ids((w or {}).get("ids"))
+
     # Citation percentile
     pctile_raw = (w or {}).get("cited_by_percentile_year") or {}
     cited_by_percentile = {
@@ -1863,6 +1888,10 @@ def _normalize_work(w: dict) -> dict:
         "institutions": insts,
         # Extended fields
         "openalex_id": (w or {}).get("id") or "",
+        # The other external ids (`ids`), stored on `papers.pmid/pmcid/mag_id`.
+        "pmid": external_ids.get("pmid", ""),
+        "pmcid": external_ids.get("pmcid", ""),
+        "mag_id": external_ids.get("mag", ""),
         "type": (w or {}).get("type") or "",
         "language": (w or {}).get("language") or "",
         "open_access": open_access,
