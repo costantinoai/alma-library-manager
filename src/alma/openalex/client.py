@@ -37,6 +37,7 @@ from alma.core.utils import (
     utcnow_iso,
 )
 from alma.openalex.http import get_client
+from alma.openalex.work_types import is_ingested_work_type, with_ingested_work_types
 
 logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
@@ -117,8 +118,8 @@ def fetch_works_for_author(
             mailto=mailto,
         )
         works.extend(page["results"])
-        # An empty page is not the end of the catalogue — client-side filtering
-        # can empty one — so only a None cursor ends the walk.
+        # An empty page is not the end of the catalogue (the file-title guard
+        # can empty one), so only a None cursor ends the walk.
         cursor = page["next_cursor"]
     logger.info("OpenAlex fetched %d works for author %s", len(works), author_openalex_id)
     return works
@@ -152,10 +153,12 @@ def fetch_works_page_for_author(
     co-authors, and the works dialog showed an empty list — while two of those
     callers already wrapped the call in ``try/except`` that could never fire.
 
-    An empty ``results`` list is therefore never an error — but it is not the
-    end of the catalogue either: works outside the type allowlist and
-    file-looking titles are dropped client-side, so a page can come back empty
-    while ``next_cursor`` still points at more. Only a ``None`` cursor ends a walk.
+    OpenAlex returns only the work types ALMa ingests (`alma.openalex.work_types`,
+    filtered on the server), so ``total`` (``meta.count``) counts those works,
+    not every record of the author. An empty ``results`` list is never an error,
+    but it is not the end of the catalogue either: file-looking titles are
+    dropped client-side, so a page can come back empty while ``next_cursor``
+    still points at more. Only a ``None`` cursor ends a walk.
     """
     client = get_client()
     oaid = _normalize_openalex_author_id(author_openalex_id)
@@ -164,7 +167,9 @@ def fetch_works_page_for_author(
         # OpenAlex wants a date, not a year, as the lower bound.
         filt = f"{filt},from_publication_date:{from_year}-01-01"
     params = {
-        "filter": filt,
+        # Only ingested types: a dataset-heavy author no longer costs a page per
+        # 100 datasets that the client would drop.
+        "filter": with_ingested_work_types(filt),
         "per-page": max(1, min(per_page, 100)),
         "cursor": cursor or "*",
         "sort": sort,
@@ -180,12 +185,8 @@ def fetch_works_page_for_author(
         title = (w or {}).get("display_name") or ""
         if _looks_like_file_title(title):
             continue
-        wtype = (w or {}).get("type")
-        allowed_types = {
-            "journal-article", "proceedings-article", "book-chapter",
-            "report", "book", "preprint", "posted-content", "article",
-        }
-        if wtype and wtype not in allowed_types:
+        # Guard behind the server filter, from the same owner.
+        if not is_ingested_work_type((w or {}).get("type")):
             continue
         kept.append(w)
     # A listed author list stops at 100: complete it before anyone reads it.
@@ -866,7 +867,8 @@ def batch_fetch_recent_works_for_authors(
         filter_parts = [author_filter]
         if from_year:
             filter_parts.append(f"from_publication_date:{from_year}-01-01")
-        filter_str = ",".join(filter_parts)
+        # Only the work types ALMa ingests (one owner, `openalex.work_types`).
+        filter_str = with_ingested_work_types(",".join(filter_parts))
 
         # Use cursor pagination to fetch all matching works
         cursor: str | None = "*"
@@ -965,7 +967,7 @@ def batch_fetch_recent_works_for_authors(
                     resp = client.get(
                         "/works",
                         params={
-                            "filter": ",".join(author_filter_parts),
+                            "filter": with_ingested_work_types(",".join(author_filter_parts)),
                             "sort": "publication_date:desc",
                             "per-page": min(100, per_author_limit - len(recent)),
                             "cursor": author_cursor,
@@ -1006,6 +1008,9 @@ def search_works_by_title(query: str, *, per_page: int = 10) -> list[dict]:
     Asks for the full ``_WORKS_SELECT_FIELDS`` projection, so a hit carries
     everything the writers read. This is a PAID call (search credits): callers
     budget it.
+
+    Not type-filtered (`alma.openalex.work_types`): it resolves a work the user
+    already named, whatever its type.
     """
     text = (query or "").strip()
     if not text:
@@ -1638,7 +1643,7 @@ def fetch_citing_works_for_openalex_id(
         source="openalex",
         what=what,
         params={
-            "filter": f"cites:{normalized}",
+            "filter": with_ingested_work_types(f"cites:{normalized}"),
             "per-page": bounded,
             "sort": sort_param,
             "select": _WORKS_SELECT_FIELDS,
