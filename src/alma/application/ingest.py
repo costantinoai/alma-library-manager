@@ -1066,7 +1066,11 @@ class IngestItem:
     caller already owns (enrichment, title resolution): the payload is merged
     into it, with no dedup, no insert, no settle and no hydration enqueue (the
     caller runs that row's upkeep). ``new_row`` holds columns only a NEW row
-    takes (``added_at``, ``notes``, ``rating``, ...).
+    takes (``added_at``, ``notes``, ``rating``, ...). ``alias_dois`` are the
+    DOIs the caller ASKED for: one the stored paper does not carry (OpenAlex
+    answered a DOI with the work it merged it into, e.g. the journal version of
+    a preprint) is kept as an alias of the root, so a later lookup by that DOI
+    finds the same paper (owner decision 2026-11-29, ledger 118).
     """
 
     work: Mapping[str, Any]
@@ -1074,6 +1078,7 @@ class IngestItem:
     source: str = ""
     paper_id: str | None = None
     new_row: Mapping[str, Any] = field(default_factory=dict)
+    alias_dois: tuple[str, ...] = ()
 
     @classmethod
     def from_resolution(cls, res: Resolution, *, paper_id: str | None = None) -> IngestItem | None:
@@ -1681,6 +1686,8 @@ def persist(
             continue
         root = settle_new_paper_group(conn, paper_id, doi=None, reason=f"ingest:{path}", is_new=result.is_new)
         result.root_id = root
+        if item.alias_dois:
+            _record_alias_dois(conn, root, item.alias_dois, path=path)
         # A re-delivered preprint describes the preprint: its sidecars must not
         # replace those of the published root it resolved to.
         if root == paper_id:
@@ -1703,6 +1710,34 @@ def persist(
 
         refresh_centroids_after_write(conn, roots, missing_only=True)
     return outcome
+
+
+#: `paper_relations.relation` of a DOI the user asked for that the stored paper does not carry.
+DOI_ALIAS_RELATION = "alias"
+
+
+def _record_alias_dois(conn, root_id: str, dois: Sequence[str], *, path: str) -> int:
+    """Keep each asked-for DOI that is not the root's own DOI as an alias of the root.
+
+    The one place an alias is written. Stored as a same-work relation
+    (`core.paper_groups.record_paper_relations`, DOI work stem), so the group
+    settle treats a later row with that DOI as the same work, and the dedup
+    ladder (`core.utils.resolve_existing_paper_ids`) answers a lookup by it
+    with this root. A DOI equal to the root's own (any version) is skipped.
+    """
+    from alma.core.paper_groups import record_paper_relations
+    from alma.core.utils import doi_work_stem
+
+    row = conn.execute("SELECT doi FROM papers WHERE id = ?", (root_id,)).fetchone()
+    own = doi_work_stem(row["doi"] if row else None)
+    aliases = [
+        (DOI_ALIAS_RELATION, doi)
+        for doi in dict.fromkeys(str(d or "").strip() for d in dois)
+        if doi and doi_work_stem(doi) and doi_work_stem(doi) != own
+    ]
+    if not aliases:
+        return 0
+    return record_paper_relations(conn, root_id, aliases, source=f"asked:{path}")
 
 
 def _unchanged_sidecars(conn, paper_id: str, payload: dict[str, Any]) -> None:

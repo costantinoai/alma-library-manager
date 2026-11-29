@@ -437,7 +437,8 @@ def persist_capture(
         # THE paper writer; a new row is first seen from this channel.
         [result] = persist(
             db,
-            [IngestItem(work=work, key=message.external_id, source=source)],
+            [IngestItem(work=work, key=message.external_id, source=source,
+                        alias_dois=(extracted.doi,) if extracted.doi else ())],
             tier="full",
             origin=message.channel,
             path="inbox_capture",

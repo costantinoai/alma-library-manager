@@ -980,6 +980,9 @@ def _personal_fit(
 # have to mean the same thing forever.
 _ONLINE_SEARCH_ACTION_RATINGS = paper_actions.ACTION_RATINGS
 
+#: Bring a paper in without a verdict or a membership change (see `save_online_search_result`).
+TRACK_ACTION = "track"
+
 
 def _resolve_work_from_inputs(
     *,
@@ -1091,6 +1094,7 @@ def save_online_search_result(
     collection_name: str | None = None,
     collection_ids: list[str] | None = None,
     parent_job_id: str | None = None,
+    added_at: str | None = None,
 ) -> dict:
     """Resolve a work + apply the shared add/like/love/dislike contract.
 
@@ -1136,9 +1140,22 @@ def save_online_search_result(
     ``parent_job_id`` — the background job running this save, forwarded to
     ``add_to_library`` so the enrichment it schedules nests under that job
     in Activity.
+
+    ``action='track'`` brings the paper in with NO verdict and NO membership
+    change: a tracked row (or the row it already is), no rating, no feedback
+    event; ``default_reading_status`` still puts it on the reading list. It is
+    how a paper the user kept outside the Library (reading list, dismissed)
+    comes back on a rebuild (ledger 118 decisions 0c/0d).
+
+    ``added_at`` restores the date of an earlier save (a rebuild from an older
+    database); forwarded to ``add_to_library``, which uses it only for the
+    transition into the Library. ``None`` = now.
+
+    The DOI asked for is kept as an alias of the stored paper when OpenAlex
+    answered it with another work (``IngestItem.alias_dois``).
     """
     action = (action or "add").strip().lower()
-    if action not in _ONLINE_SEARCH_ACTION_RATINGS:
+    if action not in _ONLINE_SEARCH_ACTION_RATINGS and action != TRACK_ACTION:
         raise ValueError(f"Invalid action: {action!r}")
 
     raw_work, match_source = _resolve_work_from_inputs(
@@ -1182,7 +1199,7 @@ def save_online_search_result(
             # THE paper writer; the save targets the group root it settled on.
             [result] = persist(
                 db,
-                [IngestItem(work=work, source=source)],
+                [IngestItem(work=work, source=source, alias_dois=(doi,) if doi else ())],
                 tier="full",
                 origin=added_from or "online_search",
                 path="online_save",
@@ -1216,8 +1233,35 @@ def save_online_search_result(
                     "no candidate metadata to fall back on."
                 )
 
-        target_rating = _ONLINE_SEARCH_ACTION_RATINGS[action]
         now = utcnow().isoformat()
+
+        def _stamp_resolved() -> None:
+            db.execute(
+                """
+                UPDATE papers
+                SET openalex_resolution_status = 'openalex_resolved',
+                    openalex_resolution_reason = ?,
+                    openalex_resolution_updated_at = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (f"{added_from}:{ms}", now, now, pid),
+            )
+
+        if action == TRACK_ACTION:
+            # No verdict, no membership change: only the provenance a deliberate
+            # caller names and the reading list (its own axis, D2).
+            if override_added_from:
+                db.execute("UPDATE papers SET added_from = ? WHERE id = ? AND status <> 'library'", (added_from, pid))
+            if default_reading_status:
+                current = db.execute("SELECT reading_status FROM papers WHERE id = ?", (pid,)).fetchone()
+                if not str((current["reading_status"] if current else "") or "").strip():
+                    paper_actions.set_reading_status(db, pid, default_reading_status)
+            _stamp_resolved()
+            row = db.execute("SELECT rating FROM papers WHERE id = ?", (pid,)).fetchone()
+            return pid, ms, int((row["rating"] if row else 0) or 0)
+
+        target_rating = _ONLINE_SEARCH_ACTION_RATINGS[action]
         previous = paper_actions.state_before_action(db, pid)
         current_rating = previous["rating"]
         eff = target_rating
@@ -1234,6 +1278,7 @@ def save_online_search_result(
                 default_reading_status=default_reading_status,
                 override_added_from=override_added_from,
                 parent_job_id=parent_job_id,
+                added_at=added_at,
             )
             for collection_id in selected_collection_ids:
                 library_app.insert_collection_item(db, collection_id, pid)
@@ -1274,17 +1319,7 @@ def save_online_search_result(
         # referenced-works fetch here would be a redundant upstream round-trip
         # on the user-facing save path.
 
-        db.execute(
-            """
-            UPDATE papers
-            SET openalex_resolution_status = 'openalex_resolved',
-                openalex_resolution_reason = ?,
-                openalex_resolution_updated_at = ?,
-                updated_at = ?
-            WHERE id = ?
-            """,
-            (f"{added_from}:{ms}", now, now, pid),
-        )
+        _stamp_resolved()
         library_app.sync_surface_resolution(
             db,
             pid,
