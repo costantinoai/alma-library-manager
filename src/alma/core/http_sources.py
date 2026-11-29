@@ -36,7 +36,7 @@ from alma.core.http_deadline import (
     remaining_timeout,
     watch_socket,
 )
-from alma.core.provider_pacing import KeyPacer, ProviderCoolingDownError, key_fingerprint
+from alma.core.provider_pacing import NO_KEY, KeyPacer, ProviderCoolingDownError, key_fingerprint
 from alma.core.redaction import redact_sensitive_text
 from alma.core.url_safety import VettedUrl, clean_remote_text
 
@@ -55,6 +55,11 @@ _REFUSAL_STATUSES = frozenset({400, 404, 410, 422})
 # longer than this, or it sleeps past its own deadline. Bounded → worst-case
 # overshoot is one cap, then the between-fetch deadline check stops the run.
 MAX_RETRY_AFTER_SECONDS = 60.0
+#: Job-level wait after a rate limit for a source whose provider documents no
+#: window (``SourcePolicy.rate_limit_retry_window_seconds`` = None). No provider
+#: figure; ALMa choice: the clock every source had before 2026-11-29, long enough
+#: that a congested provider is not asked again by the next sweep at once.
+DEFAULT_RATE_LIMIT_RETRY_WINDOW_SECONDS = 600.0
 _ACTIVE_DIAGNOSTICS: ContextVar[SourceDiagnosticsCollector | None] = ContextVar(
     "alma_active_source_diagnostics",
     default=None,
@@ -72,12 +77,14 @@ class SourcePolicy:
     default_headers: tuple[tuple[str, str], ...] = ()
     auth_header_factory: Callable[[], dict[str, str]] | None = None
     auth_param_factory: Callable[[], dict[str, str]] | None = None
-    # Factories return the *current* rate budget per request. They let
-    # polite-pool eligibility (e.g. a contact email added through the
-    # Settings UI after startup) take effect immediately, instead of
-    # being frozen at import time.
-    min_interval_factory: Callable[[], float] | None = None
-    max_concurrency_factory: Callable[[], int] | None = None
+    # Factories return the rate budget of ONE request, from whether it
+    # carries a credential (a key header, a key or contact parameter:
+    # ``call_log.sent_credentials``, what the pacer keys on). So an OpenAlex
+    # key, or a Crossref contact email added in Settings after startup, is
+    # paced by its own documented limit from its first request, and a
+    # keyless call next to it by the keyless one.
+    min_interval_factory: Callable[[bool], float] | None = None
+    max_concurrency_factory: Callable[[bool], int] | None = None
     # Cap on the per-attempt retry backoff. Some sources (Semantic
     # Scholar's anonymous shared pool, Crossref under load) can stay
     # 429-blocked for tens of seconds; an 8 s cap means we give up
@@ -119,6 +126,20 @@ class SourcePolicy:
     # reports (``SourceDiagnosticsCollector.summary``); its answers still count
     # as answers. OpenAlex reports its own usage (``openalex_usage_snapshot``).
     diagnostics_summary: bool = True
+    # The statuses with which this provider says "slow down". 429 everywhere;
+    # ORCID also answers a burst over its limit with 503. A status here arms
+    # the 429 floor, counts as rate limited and gets the rate-limit job clock
+    # (``retry_policy.rate_limited_retry_after``), not the 6 h transient one.
+    rate_limit_statuses: frozenset[int] = frozenset({429})
+    # Seconds until a JOB asks again after a rate limit whose answer carried
+    # no time of its own (no Retry-After, no daily reset). The value comes from
+    # the provider's documented window where it has one; the comment at each
+    # policy says which. None = DEFAULT_RATE_LIMIT_RETRY_WINDOW_SECONDS.
+    rate_limit_retry_window_seconds: float | None = None
+    # Requests one key (one IP without a key) may send per UTC day; the pacer
+    # counts them across processes and refuses the next one with a 429 that
+    # waits for the next UTC midnight (``KeyPacer.reserve``). None = no cap.
+    daily_request_cap: int | None = None
 
 
 # --- Guarded transport (sources that fetch third-party-chosen URLs) ---------
@@ -588,19 +609,65 @@ def _crossref_params() -> dict[str, str]:
     return {"mailto": mailto}
 
 
-def _crossref_min_interval() -> float:
-    # Crossref retuned its REST limits on 2025-12-01 (first change since 2013).
-    # The *list/search* path — which is what ALMa hits via /works?query — is now
-    # the stricter ceiling: polite = 3 req/s (3 concurrent), anonymous = 1 req/s.
-    # (Single-record /works/{doi} is looser at 10 req/s polite, but we pace to the
-    # search ceiling since search dominates and one client serves both.) Crossref
-    # also advertises live limits via X-Rate-Limit-Limit / -Interval headers; a
-    # future enhancement is to read those and adapt dynamically.
-    return 0.34 if get_crossref_mailto() else 1.05
+# --- Provider limits (read 2026-11-29; quotes and URLs in tasks/118/evidence/provider_rate_limits.md)
+#
+# Each constant names the page its figure comes from. "No provider figure; ALMa
+# choice" marks a value the provider does not document, with the reason for it.
+
+# Crossref, https://crossref.org/documentation/retrieve-metadata/rest-api/access-and-authentication/
+# and https://community.crossref.org/t/refining-rest-api-limits-for-improved-stability-and-reliability/16137 :
+# filters and queries (what ALMa sends to /works?query) 1 req/s with 1 at once
+# anonymous, 3 req/s with 3 at once with a `mailto` (polite); a single DOI
+# lookup allows 5 and 10 req/s. One client serves both, so it paces at the
+# stricter query ceiling, with ~5 % headroom.
+CROSSREF_ANONYMOUS_MIN_INTERVAL_SECONDS = 1.05
+CROSSREF_POLITE_MIN_INTERVAL_SECONDS = 0.34
+CROSSREF_ANONYMOUS_MAX_CONCURRENCY = 1
+CROSSREF_POLITE_MAX_CONCURRENCY = 3
+
+# OpenAlex, https://help.openalex.org/how-to-use-the-api/rate-limits-and-authentication :
+# per second, all requests, "no key 10, free key or prepaid 30" (Member tiers
+# 50). ALMa cannot tell a free key from a Member key, so a key is paced as a
+# free key, both with ~10 % headroom. The page warns that "parallel bursts can
+# be refused even below them".
+OPENALEX_KEYLESS_MIN_INTERVAL_SECONDS = 0.11  # ~9 req/s of the documented 10
+OPENALEX_KEYED_MIN_INTERVAL_SECONDS = 0.037  # ~27 req/s of the documented 30
+# Requests in flight at once. The pacer spaces the send times, so this bounds
+# how many answers can be outstanding, not the rate. No provider figure; ALMa
+# choice: about the documented per-second rate times a typical answer time
+# (~0.4 s), so no slot sits waiting on the pacer and nothing piles up to go out
+# together after a pause, which the page warns may be refused.
+OPENALEX_KEYLESS_MAX_CONCURRENCY = 4
+OPENALEX_KEYED_MAX_CONCURRENCY = 8
+
+# ORCID, https://info.orcid.org/faq/what-are-the-api-limits/ : the anonymous
+# public API (no token: what ALMa sends) allows "12 req/sec", "40 burst/sec" and
+# "25k reads/day" "(Per IP address)"; "If you exceed the burst, you will get a
+# 503 response"; over the quota "you will be blocked from making further
+# requests within the timeframe".
+ORCID_ANONYMOUS_MIN_INTERVAL_SECONDS = 0.09  # ~11 req/s of the documented 12
+# The page does not say when its day starts; ALMa counts UTC days (ALMa choice).
+# 10 % under the documented 25 000, because the quota is per IP address and
+# another ALMa (or anything else) behind the same address spends it too.
+ORCID_ANONYMOUS_DAILY_READS = 22_500
 
 
-def _crossref_max_concurrency() -> int:
-    return 3 if get_crossref_mailto() else 1
+def _crossref_min_interval(polite: bool) -> float:
+    """A request with a ``mailto`` (a contact credential) is in the polite pool."""
+    return CROSSREF_POLITE_MIN_INTERVAL_SECONDS if polite else CROSSREF_ANONYMOUS_MIN_INTERVAL_SECONDS
+
+
+def _crossref_max_concurrency(polite: bool) -> int:
+    return CROSSREF_POLITE_MAX_CONCURRENCY if polite else CROSSREF_ANONYMOUS_MAX_CONCURRENCY
+
+
+def _openalex_min_interval(keyed: bool) -> float:
+    """A request that carries an API key is paced as a free key; one without, as keyless."""
+    return OPENALEX_KEYED_MIN_INTERVAL_SECONDS if keyed else OPENALEX_KEYLESS_MIN_INTERVAL_SECONDS
+
+
+def _openalex_max_concurrency(keyed: bool) -> int:
+    return OPENALEX_KEYED_MAX_CONCURRENCY if keyed else OPENALEX_KEYLESS_MAX_CONCURRENCY
 
 
 def _orcid_headers() -> dict[str, str]:
@@ -618,18 +685,28 @@ _POLICIES: dict[str, SourcePolicy] = {
     "openalex": SourcePolicy(
         name="openalex",
         base_url="https://api.openalex.org",
-        # OpenAlex documents at most 10 requests per second per key; 0.11 s
-        # keeps ~10 % headroom, as S2's 1.05 s does. Before this the client
-        # sent with no spacing at all from up to 8 fetch workers.
-        min_interval_seconds=0.11,
-        max_concurrency=8,
+        # Paced by whether the request carries a key (constants above): the
+        # static values are the keyless ones, which the factories return
+        # without a key.
+        min_interval_seconds=OPENALEX_KEYLESS_MIN_INTERVAL_SECONDS,
+        max_concurrency=OPENALEX_KEYLESS_MAX_CONCURRENCY,
+        min_interval_factory=_openalex_min_interval,
+        max_concurrency_factory=_openalex_max_concurrency,
+        # The rate-limit page: "Implement exponential backoff when you hit a
+        # 429"; no retry count or cap given. 5 retries up to 60 s: ALMa choice.
         max_retries=5,
         max_retry_backoff_seconds=60.0,
-        # A 429 without Retry-After is a per-second burst (a drained daily
-        # pool fails fast on `request_cost`): every caller of the key slows to
-        # one request a second for 30 s.
+        # A per-second 429 comes with "Retry-After seconds (usually 1)", which
+        # the transport honours; a drained daily pool fails fast on
+        # `request_cost`. For a 429 with no Retry-After (undocumented) every
+        # caller of the key slows to one request a second for 30 s: ALMa choice.
         adaptive_throttle_floor_seconds=1.0,
         adaptive_cooldown_seconds=30.0,
+        # The limits are per second ("A per-second `429` costs nothing"), so
+        # a job may ask again at the shortest job clock
+        # (`retry_policy.MIN_RATE_LIMITED_RETRY_AFTER`). A spent daily budget
+        # waits for its X-RateLimit-Reset instead (`provider_retry_after_seconds`).
+        rate_limit_retry_window_seconds=60.0,
         default_headers=(("Accept", "application/json"),),
         # The key is the caller's (``OpenAlexClient`` may run with an explicit
         # key or none), so it rides each request's headers, not a factory.
@@ -639,42 +716,52 @@ _POLICIES: dict[str, SourcePolicy] = {
     "semantic_scholar": SourcePolicy(
         name="semantic_scholar",
         base_url="https://api.semanticscholar.org/graph/v1",
-        # 1 request per second documented limit even with an API key
-        # (per https://www.semanticscholar.org/product/api/tutorial).
-        # 1.05 s gives ~5% headroom against clock skew + GC pauses.
+        # https://www.semanticscholar.org/product/api : "The introductory rate
+        # limit for an API key is 1 RPS on all endpoints". 1.05 s gives ~5 %
+        # headroom against clock skew and GC pauses. Without a key, requests
+        # share "1000 requests per second shared among all unauthenticated
+        # users" (same page): no per-client figure, so the same 1.05 s.
         min_interval_seconds=1.05,
         max_concurrency=1,
-        # Bumped from 3 → 5: the anonymous shared pool (5 000 req /
-        # 5 min, all users worldwide) can stay congested for tens of
-        # seconds; 3 retries × 8 s cap = ~11 s total wait, not enough
-        # when the global pool is exhausted. 5 retries × 60 s cap =
-        # up to ~2 minutes total, which clears nearly every 429 we've
-        # seen in practice.
+        # The docs give no retry window and send no Retry-After ("You've hit
+        # the rate limit, slow down your requests", product/api/tutorial).
+        # Measured, not documented: 3 retries with an 8 s cap (~11 s) gave up
+        # while S2 was still answering 429; 5 retries with a 60 s cap (up to
+        # ~2 min) cleared nearly every 429 seen in practice.
         max_retries=5,
         max_retry_backoff_seconds=60.0,
-        # On any 429, freeze the per-request interval at 10 s for the
-        # next 30 s so we stop firing hot calls into a busy upstream.
-        # Measured 2026-07-04 (keyed, exact 1.05 s pacing, raw requests):
-        # S2 429s ~25% of calls even when fully compliant and sends NO
-        # Retry-After, and the next call typically succeeds — so these are
-        # transient server-side congestion blips, not "we're too fast".
+        # On any 429, hold the per-request interval at 10 s for the next 30 s.
+        # Measured, not documented (2026-07-04, keyed, exact 1.05 s pacing, raw
+        # requests): S2 429s ~25 % of calls even when fully compliant and
+        # sends NO Retry-After, and the next call typically succeeds, so these
+        # are transient server-side congestion blips, not "we're too fast".
         # The previous 30 s/60 s setting amplified every blip into a ~6×
-        # per-paper slowdown on search sweeps. Resets automatically once
-        # the cooldown window elapses; a fresh 429 re-arms it.
+        # per-paper slowdown on search sweeps. Resets once the window ends; a
+        # fresh 429 re-arms it.
         adaptive_throttle_floor_seconds=10.0,
         adaptive_cooldown_seconds=30.0,
+        # No provider figure; ALMa choice, not measured: the measurement above
+        # only shows that blips clear inside the in-job retries (~2 min). A
+        # 429 that outlives them is congestion of unknown length, so the job
+        # keeps the 10 minutes it had.
+        rate_limit_retry_window_seconds=600.0,
         default_headers=(("Accept", "application/json"),),
         auth_header_factory=_semantic_headers,
     ),
     "crossref": SourcePolicy(
         name="crossref",
         base_url="https://api.crossref.org",
-        # Static fields are the anonymous-pool fallback; the factories
-        # below are consulted per request so the polite pool kicks in
-        # the moment a contact email is configured at runtime.
-        min_interval_seconds=0.25,
-        max_concurrency=1,
+        # The factories decide per request (constants above), so the polite
+        # pool applies the moment a contact email is set at runtime. The
+        # static values are the anonymous ones, which the factories return
+        # without a contact.
+        min_interval_seconds=CROSSREF_ANONYMOUS_MIN_INTERVAL_SECONDS,
+        max_concurrency=CROSSREF_ANONYMOUS_MAX_CONCURRENCY,
         max_retries=3,
+        # The limits are per second (both pages above); Crossref gives no
+        # wait after a 429 ("back off"), so a job asks again at the shortest
+        # job clock.
+        rate_limit_retry_window_seconds=60.0,
         default_headers=(("Accept", "application/json"),),
         auth_param_factory=_crossref_params,
         min_interval_factory=_crossref_min_interval,
@@ -683,37 +770,57 @@ _POLICIES: dict[str, SourcePolicy] = {
     "datacite": SourcePolicy(
         name="datacite",
         base_url="https://api.datacite.org",
-        # DataCite asks for "reasonable" use and publishes no hard figure; this
-        # matches the Crossref pacing we already consider polite. The lookup is
-        # only ever made for DOIs Crossref does not know, which is a small tail.
+        # https://support.datacite.org/docs/is-there-a-rate-limit-for-making-requests-against-the-datacite-apis :
+        # "a top level hard limit imposed by DataCite's firewall of 3000
+        # requests in a 5 minute window, based on IP address" (10 req/s).
+        # 0.25 s (4 req/s) stays well under it. Kept, not raised: the lookup is
+        # only made for DOIs Crossref does not know (at most
+        # `_DATACITE_LOOKUP_LIMIT` per sweep), so a faster pace saves seconds,
+        # and the limit is per IP, shared with anything else on the network.
         min_interval_seconds=0.25,
         max_concurrency=1,
         max_retries=3,
+        # The documented window is 5 minutes.
+        rate_limit_retry_window_seconds=300.0,
         default_headers=(("Accept", "application/json"),),
     ),
     "arxiv": SourcePolicy(
         name="arxiv",
         guard_addresses=True,
         base_url="https://export.arxiv.org",
+        # https://info.arxiv.org/help/api/tou.html : "make no more than one
+        # request every three seconds, and limit requests to a single
+        # connection at a time"; 3.1 s gives a little headroom.
         min_interval_seconds=3.1,
         max_concurrency=1,
         max_retries=2,
+        # No provider figure for a wait after a refusal ("we may further limit
+        # or block your access"); ALMa choice: 10 minutes, to stay clear of a block.
+        rate_limit_retry_window_seconds=600.0,
         default_headers=(("Accept", "application/atom+xml"),),
     ),
     "biorxiv": SourcePolicy(
         name="biorxiv",
         base_url="https://api.biorxiv.org",
+        # No provider figure (https://api.biorxiv.org/ states no limit); ALMa
+        # choice: ~3 req/s, the pace of the other open endpoints, and 10
+        # minutes after a rate limit.
         min_interval_seconds=0.35,
         max_concurrency=1,
         max_retries=2,
+        rate_limit_retry_window_seconds=600.0,
         default_headers=(("Accept", "application/json"),),
     ),
     "unpaywall": SourcePolicy(
         name="unpaywall",
         base_url="https://api.unpaywall.org/v2",
+        # No provider figure read (the API page returned no text on
+        # 2026-11-29); ALMa choice: ~8 req/s for the few lookups ALMa makes,
+        # 10 minutes after a rate limit.
         min_interval_seconds=0.12,
         max_concurrency=1,
         max_retries=2,
+        rate_limit_retry_window_seconds=600.0,
         default_headers=(("Accept", "application/json"),),
         auth_param_factory=lambda: (
             {"email": get_contact_email()} if get_contact_email() else {}
@@ -722,13 +829,17 @@ _POLICIES: dict[str, SourcePolicy] = {
     "europe_pmc": SourcePolicy(
         name="europe_pmc",
         base_url="https://www.ebi.ac.uk/europepmc/webservices/rest",
-        # EBI publishes no hard per-second figure for the REST service and asks
-        # only that clients be reasonable. ~5 req/s is well inside what the
-        # service tolerates and matches how we pace the other unauthenticated
-        # open endpoints.
+        # Europe PMC staff, https://groups.google.com/a/ebi.ac.uk/g/epmc-webservices/c/x3PLL09mels
+        # (Oct 2024; the official REST page was not readable): "the current
+        # rate limit of 10 requests per second (or 500 per minute)";
+        # "Exceeding the limit queues your requests, and excessive traffic may
+        # result in timeouts". 0.2 s with 2 at once (at most 5 req/s, 300 a
+        # minute) stays under both; kept.
         min_interval_seconds=0.2,
         max_concurrency=2,
         max_retries=3,
+        # The documented window is a minute.
+        rate_limit_retry_window_seconds=60.0,
         default_headers=(("Accept", "application/json"),),
     ),
     # PMC open-access article files on AWS (the PMC OA web service `oa.fcgi`
@@ -739,30 +850,144 @@ _POLICIES: dict[str, SourcePolicy] = {
         name="pmc_oa",
         guard_addresses=True,
         base_url="https://pmc-oa-opendata.s3.amazonaws.com",
+        # No provider figure (https://pmc.ncbi.nlm.nih.gov/tools/pmcaws/ states
+        # no limit; S3 itself serves thousands a second); ALMa choice: 5 req/s
+        # is plenty for one paper's PDF at a time, 10 minutes after a refusal.
         min_interval_seconds=0.2,
         max_concurrency=2,
         max_retries=2,
+        rate_limit_retry_window_seconds=600.0,
         default_headers=(("Accept", "*/*"),),
     ),
     "publisher": SourcePolicy(
         name="publisher",
         guard_addresses=True,
         base_url="",
+        # Any publisher host: no provider figure; ALMa choice: one request
+        # every 0.5 s across all hosts, one retry, 10 minutes after a refusal.
         min_interval_seconds=0.5,
         max_concurrency=1,
         max_retries=1,
+        rate_limit_retry_window_seconds=600.0,
         default_headers=(("Accept", "text/html,application/xhtml+xml"),),
     ),
     "orcid": SourcePolicy(
         name="orcid",
         base_url="https://pub.orcid.org/v3.0",
-        min_interval_seconds=0.04,
+        # Anonymous limits (constants above): ~11 req/s of the documented 12,
+        # a burst answered with 503 counts as a rate limit, and the daily read
+        # quota per IP is counted by the pacer.
+        min_interval_seconds=ORCID_ANONYMOUS_MIN_INTERVAL_SECONDS,
         max_concurrency=1,
         max_retries=2,
+        rate_limit_statuses=frozenset({429, 503}),
+        daily_request_cap=ORCID_ANONYMOUS_DAILY_READS,
+        # The documented rate is per second; a job asks again at the shortest
+        # job clock. A spent daily quota waits for the next UTC day instead.
+        rate_limit_retry_window_seconds=60.0,
         default_headers=(("Accept", "application/json"),),
         auth_header_factory=_orcid_headers,
     ),
 }
+
+
+def seconds_to_next_utc_midnight(now: float | None = None) -> float:
+    """Seconds from ``now`` (``time.time()``) to the next 00:00 UTC: where daily quotas reset."""
+    current = time.time() if now is None else float(now)
+    return 86400.0 - (current % 86400.0)
+
+
+def _reset_at(raw: Any) -> float | None:
+    """``X-RateLimit-Reset`` as an absolute ``time.time()``, or None when unreadable.
+
+    OpenAlex sends "Seconds until reset (midnight UTC)"; a value past a
+    billion is read as an epoch timestamp instead, as other providers send.
+    """
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    if value < 0:
+        return None
+    return value if value > 1e9 else time.time() + value
+
+
+def _daily_budget_spent(response: Any) -> bool:
+    """True when a 429 says the daily pool is spent, not the per-second rate.
+
+    OpenAlex: ``"reason": "daily_budget"`` "means today's budget is spent; it
+    resets at midnight UTC" (help.openalex.org rate-limits page), or the
+    answer carries ``X-RateLimit-Remaining: 0``.
+    """
+    headers = getattr(response, "headers", None) or {}
+    raw = headers.get("X-RateLimit-Remaining") if hasattr(headers, "get") else None
+    try:
+        if raw is not None and int(raw) <= 0:
+            return True
+    except (TypeError, ValueError):
+        pass
+    try:
+        body = response.json()
+    except Exception:  # noqa: BLE001 — no body, a streamed body or not JSON: no reason given
+        return False
+    return isinstance(body, dict) and body.get("reason") == "daily_budget"
+
+
+def _policy_named(source: str) -> SourcePolicy | None:
+    """The policy of a built-in source, or of a plugin source that has a client."""
+    key = (source or "").strip().lower()
+    if key in _POLICIES:
+        return _POLICIES[key]
+    with _CLIENTS_LOCK:
+        client = _CLIENTS.get(key)
+    return client._policy if client is not None else None
+
+
+def is_rate_limit_status(source: str, status_code: int | None) -> bool:
+    """True when ``status_code`` is how ``source`` says "slow down" (``SourcePolicy.rate_limit_statuses``)."""
+    if status_code is None:
+        return False
+    policy = _policy_named(source)
+    statuses = policy.rate_limit_statuses if policy is not None else frozenset({429})
+    return int(status_code) in statuses
+
+
+def rate_limit_retry_window_seconds(source: str) -> float:
+    """The job-level wait after a rate limit that named no time (``SourcePolicy.rate_limit_retry_window_seconds``)."""
+    policy = _policy_named(source)
+    window = policy.rate_limit_retry_window_seconds if policy is not None else None
+    return float(window) if window is not None else DEFAULT_RATE_LIMIT_RETRY_WINDOW_SECONDS
+
+
+def provider_retry_after_seconds(source: str, response: Any = None) -> float | None:
+    """When the provider said ``source`` may be asked again, in seconds from now; None if it said nothing.
+
+    THE reader of a provider's own retry signal, for the job-level clock
+    (``retry_policy.rate_limited_retry_after``). In order:
+
+    1. a spent daily pool (``_daily_budget_spent``: OpenAlex): its
+       ``X-RateLimit-Reset``, else the next UTC midnight; never a per-second
+       ``Retry-After`` the same answer may carry;
+    2. the answer's ``Retry-After`` (a stand-in 429 from the pacer carries the
+       cooldown or the daily cap's wait the same way);
+    3. with no answer at hand, the source's last ``X-RateLimit-*`` state: a
+       pool the server last reported at 0 waits for its reset.
+    """
+    if response is not None:
+        if int(getattr(response, "status_code", 0) or 0) == 429 and _daily_budget_spent(response):
+            headers = getattr(response, "headers", None) or {}
+            reset_at = _reset_at(headers.get("X-RateLimit-Reset")) if hasattr(headers, "get") else None
+            now = time.time()
+            return reset_at - now if reset_at is not None and reset_at > now else seconds_to_next_utc_midnight(now)
+        retry_after = _retry_after_seconds(response)
+        if retry_after is not None:
+            return retry_after
+    policy = _policy_named(source)
+    if policy is None:
+        return None
+    with _CLIENTS_LOCK:
+        client = _CLIENTS.get(policy.name)
+    return client.daily_budget_reset_seconds() if client is not None else None
 
 
 def _retry_after_seconds(response: Any) -> float | None:
@@ -795,6 +1020,9 @@ class SourceHttpClient:
         # this process sent, for usage reports and the credit-pool gate.
         self._stats_lock = threading.Lock()
         self._rate_state: dict[str, Any] = {"limit": None, "remaining": None, "reset": None}
+        # When the last ``X-RateLimit-Reset`` ends, as a ``time.time()``: the
+        # header counts seconds from its own response, so it is kept absolute.
+        self._reset_at: float | None = None
         self._usage = {"responses": 0, "retries": 0, "rate_limited": 0}
         # Concurrency is gated dynamically (see `_concurrency_slot`) so
         # the limit can grow/shrink with runtime config — e.g. Crossref
@@ -853,11 +1081,12 @@ class SourceHttpClient:
             merged.update(self._policy.auth_param_factory() or {})
         return merged
 
-    def _base_min_interval(self) -> float:
-        """The policy's spacing between two requests on one key (a 429 floor is the pacer's)."""
+    def _base_min_interval(self, pacer: KeyPacer | None = None) -> float:
+        """The policy's spacing between two requests on ``pacer``'s key (a 429 floor is the pacer's)."""
         if self._policy.min_interval_factory is not None:
+            keyed = (pacer or self._default_pacer()).fingerprint != NO_KEY
             try:
-                return max(0.0, float(self._policy.min_interval_factory()))
+                return max(0.0, float(self._policy.min_interval_factory(keyed)))
             except Exception:
                 pass
         return max(0.0, float(self._policy.min_interval_seconds))
@@ -894,18 +1123,20 @@ class SourceHttpClient:
         """
         return self._default_pacer().cooling_down()
 
-    def _current_max_concurrency(self) -> int:
+    def _current_max_concurrency(self, pacer: KeyPacer | None = None) -> int:
         if self._policy.max_concurrency_factory is not None:
+            keyed = (pacer or self._default_pacer()).fingerprint != NO_KEY
             try:
-                return max(1, int(self._policy.max_concurrency_factory()))
+                return max(1, int(self._policy.max_concurrency_factory(keyed)))
             except Exception:
                 pass
         return max(1, int(self._policy.max_concurrency))
 
     @contextmanager
-    def _concurrency_slot(self) -> Iterator[None]:
+    def _concurrency_slot(self, pacer: KeyPacer | None = None) -> Iterator[None]:
+        limit = self._current_max_concurrency(pacer)
         with self._concurrency_cond:
-            while self._active_requests >= self._current_max_concurrency():
+            while self._active_requests >= limit:
                 self._concurrency_cond.wait(timeout=remaining_timeout())
             self._active_requests += 1
         try:
@@ -934,7 +1165,10 @@ class SourceHttpClient:
         pacer = pacer or self._default_pacer()
         budget = remaining_timeout()  # None without a deadline; raises once it has passed
         wait = pacer.reserve(
-            self._base_min_interval(), budget=budget, max_cooldown=MAX_RETRY_AFTER_SECONDS
+            self._base_min_interval(pacer),
+            budget=budget,
+            max_cooldown=MAX_RETRY_AFTER_SECONDS,
+            daily_cap=self._policy.daily_request_cap,
         )
         if wait > 0:
             deadline_sleep(wait)
@@ -957,15 +1191,16 @@ class SourceHttpClient:
     def _note_rate_signal(self, pacer: KeyPacer, response: Any) -> float | None:
         """Tell every caller of this key what a retryable answer said; return its Retry-After.
 
-        A ``Retry-After`` (on a 429 or a 5xx) pauses the key until then. A 429
-        without one arms the policy's floor (``adaptive_throttle_floor_seconds``
-        for ``adaptive_cooldown_seconds``).
+        A ``Retry-After`` (on a 429 or a 5xx) pauses the key until then. A
+        rate-limit status (``SourcePolicy.rate_limit_statuses``) without one
+        arms the policy's floor (``adaptive_throttle_floor_seconds`` for
+        ``adaptive_cooldown_seconds``).
         """
         retry_after = _retry_after_seconds(response)
         status = int(response.status_code)
-        if retry_after is None and status != 429:
+        floor = status in self._policy.rate_limit_statuses
+        if retry_after is None and not floor:
             return None
-        floor = status == 429
         pacer.note_signal(
             status=status,
             retry_after_seconds=retry_after,
@@ -986,11 +1221,15 @@ class SourceHttpClient:
                 except (TypeError, ValueError):
                     pass
         reset = headers.get("X-RateLimit-Reset")
+        reset_at = None
         if reset is not None:
             values["reset"] = str(reset)
+            reset_at = _reset_at(reset)
         with self._stats_lock:
             self._usage["responses"] += 1
             self._rate_state.update(values)
+            if reset_at is not None:
+                self._reset_at = reset_at
             limit, remaining = self._rate_state["limit"], self._rate_state["remaining"]
             reset_text = self._rate_state["reset"]
         if "remaining" in values and limit and remaining is not None and remaining / limit < 0.10:
@@ -1003,6 +1242,22 @@ class SourceHttpClient:
         """The last ``X-RateLimit-*`` values this source sent: limit, remaining, reset (None = unknown)."""
         with self._stats_lock:
             return dict(self._rate_state)
+
+    def daily_budget_reset_seconds(self) -> float | None:
+        """Seconds until a spent daily pool refills, from the last answer; None when it is not spent.
+
+        Spent means the server said ``X-RateLimit-Remaining: 0`` (OpenAlex).
+        The wait is its ``X-RateLimit-Reset``, else the next UTC midnight, when
+        OpenAlex documents the reset.
+        """
+        with self._stats_lock:
+            remaining, reset_at = self._rate_state["remaining"], self._reset_at
+        if remaining is None or remaining > 0:
+            return None
+        now = time.time()
+        if reset_at is not None and reset_at > now:
+            return reset_at - now
+        return seconds_to_next_utc_midnight(now)
 
     def usage(self) -> dict[str, int]:
         """This process's attempts to this source: responses, retries, rate-limited (429) answers."""
@@ -1149,7 +1404,7 @@ class SourceHttpClient:
         last_exc: Exception | None = None
         last_resp: requests.Response | None = None
         for attempt in range(retry_budget + 1):
-            with self._concurrency_slot():
+            with self._concurrency_slot(pacer):
                 try:
                     self._wait_for_slot(pacer)
                 except ProviderCoolingDownError:
@@ -1239,7 +1494,7 @@ class SourceHttpClient:
             # Every caller of this key hears it: a Retry-After pauses the key,
             # a bare 429 arms the floor (see `_note_rate_signal`).
             retry_after = self._note_rate_signal(pacer, response)
-            if response.status_code == 429:
+            if response.status_code in self._policy.rate_limit_statuses:
                 self._count("rate_limited")
                 remaining = self.rate_limit_state()["remaining"]
                 if cost is not None and remaining is not None and remaining < cost:
