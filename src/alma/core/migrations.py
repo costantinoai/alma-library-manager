@@ -2381,9 +2381,11 @@ def apply_pending_migrations(conn: sqlite3.Connection) -> None:
     if not _table_exists(conn, "papers"):
         # Fresh database: nothing to migrate FROM. Bootstrap DDL owns it.
         # Marked before the first table exists, so a cut-short bootstrap is
-        # recognised on the next start. Committed at once: it must outlive a crash.
+        # recognised on the next start. No transaction is open here (nothing
+        # has been written yet), so the pragma is stored at once and outlives
+        # a crash or the caller's rollback (pinned by
+        # `test_migration_interrupted_bootstrap`).
         conn.execute(f"PRAGMA application_id = {_BOOTSTRAP_IN_PROGRESS_ID}")
-        conn.commit()
         return
     for mig_version, name, fn in MIGRATIONS:
         if mig_version <= version:
