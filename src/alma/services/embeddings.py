@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, field
 
-from alma.ai.embedding_sources import source_for_provider_name
+from alma.ai.embedding_sources import (
+    EMBEDDING_SOURCE_SEMANTIC_SCHOLAR,
+    source_for_provider_name,
+)
 from alma.core.db_write import write_section
 from alma.core.network_policy import UnattendedNetworkRefusedError
 from alma.core.operations.batch_outcome import batch_outcome
@@ -30,6 +34,72 @@ def prepare_publication_embedding_text(title: str, abstract: str) -> str:
     return prepare_text_specter2(title or "", abstract or "")
 
 
+@dataclass
+class LocalStoreOutcome:
+    """What one `store_local_vectors` call did, by paper id."""
+
+    written: list[str] = field(default_factory=list)
+    # Semantic Scholar's vector is already stored: it stays.
+    kept_s2: list[str] = field(default_factory=list)
+    # The paper's title or abstract changed after the vector was computed.
+    text_changed: list[str] = field(default_factory=list)
+
+
+def store_local_vectors(
+    conn: sqlite3.Connection,
+    items: Iterable[tuple[str, Sequence[float], str]],
+    *,
+    model: str,
+    source: str,
+) -> LocalStoreOutcome:
+    """Store locally computed vectors. The one writer of non-S2 vectors (ledger 121 step 2).
+
+    ``items`` are ``(paper_id, vector, text the vector was computed from)``.
+    The model runs outside any write, so the stored state can have moved since
+    the paper was picked. Checked here, inside the caller's write section:
+
+    * a Semantic Scholar vector for (paper, model) is never replaced: S2's
+      vector is the reference, and `semantic_scholar.store_s2_vector` replaces a
+      local one when it arrives later (the other half of the same rule);
+    * a vector whose text is no longer the paper's text is not stored: the
+      paper is picked again with its new text.
+
+    A local vector replaces an older local one. The co-author centroid refresh
+    is asked for the papers actually written, never for a skipped one.
+    """
+    from alma.application import author_backfill
+    from alma.core.vector_blob import encode_vector
+
+    outcome = LocalStoreOutcome()
+    for paper_id, vector, text in items:
+        pid = str(paper_id)
+        row = conn.execute("SELECT title, abstract FROM papers WHERE id = ?", (pid,)).fetchone()
+        current = prepare_publication_embedding_text(row["title"] or "", row["abstract"] or "") if row else ""
+        if current != text:
+            outcome.text_changed.append(pid)
+            continue
+        cursor = conn.execute(
+            """
+            INSERT INTO publication_embeddings (paper_id, embedding, model, source, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(paper_id, model) DO UPDATE SET
+                embedding  = excluded.embedding,
+                source     = excluded.source,
+                created_at = excluded.created_at
+            WHERE publication_embeddings.source != ?
+            """,
+            (pid, encode_vector(vector), model, source, utcnow().isoformat(), EMBEDDING_SOURCE_SEMANTIC_SCHOLAR),
+        )
+        if cursor.rowcount > 0:
+            outcome.written.append(pid)
+        else:
+            outcome.kept_s2.append(pid)
+    if outcome.written:
+        # Co-author centroids follow after the section (118 row 21).
+        author_backfill.refresh_centroids_after_write(conn, outcome.written, model=model)
+    return outcome
+
+
 def run_embedding_computation(
     job_id: str,
     *,
@@ -44,7 +114,6 @@ def run_embedding_computation(
     from alma.ai.environment import get_dependency_environment
     from alma.ai.providers import get_active_provider
     from alma.api.deps import open_db_connection
-    from alma.application.author_backfill import refresh_centroids_after_write
 
     conn = open_db_connection()
 
@@ -294,6 +363,14 @@ def run_embedding_computation(
         error_types: dict[str, int] = {}
         error_details_logged = 0
         batch_size = 16
+        # Computed but not stored, each with its reason (`store_local_vectors`).
+        kept_s2 = 0
+        text_changed = 0
+
+        def _count_store(outcome: LocalStoreOutcome) -> None:
+            nonlocal kept_s2, text_changed
+            kept_s2 += len(outcome.kept_s2)
+            text_changed += len(outcome.text_changed)
 
         def _record_error(row: sqlite3.Row, exc: Exception, step: str = "embed_error") -> None:
             nonlocal errors, error_details_logged
@@ -352,8 +429,6 @@ def run_embedding_computation(
 
             if payload:
                 try:
-                    from alma.core.vector_blob import encode_vector
-
                     # Model inference stays OUTSIDE the write section — it
                     # can take 100-500ms per batch and must not hold the
                     # writer gate / SQLite write lock.
@@ -364,24 +439,15 @@ def run_embedding_computation(
                         )
 
                     with write_section(conn, label="embeddings batch"):
-                        for (row, _text), emb in zip(payload, embeddings):
-                            conn.execute(
-                                "INSERT OR REPLACE INTO publication_embeddings "
-                                "(paper_id, embedding, model, source, created_at) "
-                                "VALUES (?, ?, ?, ?, ?)",
-                                (
-                                    row["id"],
-                                    encode_vector(emb),
-                                    storage_model,
-                                    source_for_provider_name(provider.name),
-                                    utcnow().isoformat(),
-                                ),
+                        _count_store(
+                            store_local_vectors(
+                                conn,
+                                [(str(row["id"]), emb, text) for (row, text), emb in zip(payload, embeddings)],
+                                model=storage_model,
+                                source=source_for_provider_name(provider.name),
                             )
-                            processed += 1
-                        # Co-author centroids follow after the section (118 row 21).
-                        refresh_centroids_after_write(
-                            conn, [str(row["id"]) for row, _text in payload], model=storage_model
                         )
+                    processed += len(payload)
                 except Exception as batch_exc:
                     add_job_log(
                         job_id,
@@ -389,8 +455,6 @@ def run_embedding_computation(
                         level="WARNING",
                         step="batch_fallback",
                     )
-                    from alma.core.vector_blob import encode_vector
-
                     for row, text in payload:
                         try:
                             # Inference outside the write section; each item
@@ -399,19 +463,14 @@ def run_embedding_computation(
                             # item's inference.
                             emb = provider.embed([text])[0]
                             with write_section(conn, label="embeddings item"):
-                                conn.execute(
-                                    "INSERT OR REPLACE INTO publication_embeddings "
-                                    "(paper_id, embedding, model, source, created_at) "
-                                    "VALUES (?, ?, ?, ?, ?)",
-                                    (
-                                        row["id"],
-                                        encode_vector(emb),
-                                        storage_model,
-                                        source_for_provider_name(provider.name),
-                                        utcnow().isoformat(),
-                                    ),
+                                _count_store(
+                                    store_local_vectors(
+                                        conn,
+                                        [(str(row["id"]), emb, text)],
+                                        model=storage_model,
+                                        source=source_for_provider_name(provider.name),
+                                    )
                                 )
-                                refresh_centroids_after_write(conn, [str(row["id"])], model=storage_model)
                         except Exception as exc:
                             _record_error(row, exc)
                         finally:
@@ -430,7 +489,12 @@ def run_embedding_computation(
                     job_id,
                     f"Progress {processed}/{total} (errors={errors}, skipped_empty={skipped_empty}, scope={scope})",
                     step="progress",
-                    data={"error_types": dict(error_types), "scope": scope},
+                    data={
+                        "error_types": dict(error_types),
+                        "scope": scope,
+                        "kept_s2_vector": kept_s2,
+                        "text_changed": text_changed,
+                    },
                 )
             i += batch_size
 
@@ -443,12 +507,20 @@ def run_embedding_computation(
                 "total": total,
                 "errors": errors,
                 "skipped_empty": skipped_empty,
+                "kept_s2_vector": kept_s2,
+                "text_changed": text_changed,
                 "error_types": dict(error_types),
                 "scope": scope,
                 "target_paper_ids": target_ids,
                 "limit": limit,
             },
         )
+        not_stored = ""
+        if kept_s2 or text_changed:
+            not_stored = (
+                f"; {kept_s2} not stored, Semantic Scholar's vector arrived first"
+                f"; {text_changed} not stored, the paper's text changed meanwhile"
+            )
         set_job_status(
             job_id,
             status="completed",
@@ -457,7 +529,7 @@ def run_embedding_computation(
             errors=errors,
             message=(
                 f"Completed ({scope}): {processed - errors - skipped_empty}/{total} embeddings computed "
-                f"({errors} errors, {skipped_empty} empty texts skipped)"
+                f"({errors} errors, {skipped_empty} empty texts skipped{not_stored})"
             ),
             # An empty text was never encoded, so it is not an attempt.
             result={
