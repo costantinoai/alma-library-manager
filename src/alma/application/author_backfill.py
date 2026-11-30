@@ -108,6 +108,8 @@ def _settle_works_outcome(
             openalex_id,
             model=semantic_scholar.S2_SPECTER2_MODEL,
         )
+        # Read by `centroid_settled_with_works`: the caller must not compute it again.
+        summary["centroid_settled"] = True
     except Exception as exc:
         logger.error(
             "author centroid refresh failed for %s: %s", openalex_id, exc, exc_info=True
@@ -115,6 +117,18 @@ def _settle_works_outcome(
         summary["centroid_updated"] = False
         summary["centroid_error"] = f"{type(exc).__name__}: {exc}"
         log("centroid_failed", f"Centroid refresh failed: {exc}")
+
+
+def centroid_settled_with_works(summary: Any) -> bool:
+    """True when the backfill that returned ``summary`` already recomputed the centroid.
+
+    The one rule for callers that refresh an author and then want a current
+    centroid (ledger 122 step 1): `_settle_works_outcome` computed it from the
+    vectors this refresh left, so a second compute reads the same rows. False
+    when the settle-time compute failed or the summary comes from another path;
+    the caller then computes it itself, so the author never ends without one.
+    """
+    return isinstance(summary, Mapping) and summary.get("centroid_settled") is True
 
 
 # -- centroid maintenance --------------------------------------------

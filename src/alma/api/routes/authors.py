@@ -654,6 +654,7 @@ def _refresh_author_cache_impl(
     # deep refresh. None when modern backfill didn't run or its profile fetch
     # errored.
     backfill_profile: AuthorRecord | None = None
+    backfill_summary: dict | None = None
     openalex_failure: Exception | None = None
     # "N vectors deferred (rate limited)": the outcome names vectors S2 did not give.
     vectors_note = ""
@@ -817,17 +818,32 @@ def _refresh_author_cache_impl(
                     step="profile_refresh",
                 )
 
-    with write_section(db, label="author refresh: centroid"):
+    # The backfill recomputes the centroid when it settles the works outcome; the
+    # same vectors are not averaged a second time here. Computed here only when
+    # that did not happen (Scholar path, failed settle-time compute).
+    from alma.application.author_backfill import centroid_settled_with_works
+
+    centroid_with_works = centroid_settled_with_works(backfill_summary)
+    if centroid_with_works:
+        centroid_refreshed = bool(backfill_summary.get("centroid_updated"))
+    else:
+        # The owner reads and averages with the writer gate free and opens its
+        # own short write section.
         centroid_refreshed = refresh_author_centroid_safe(db, openalex_id)
     if job_id:
         add_job_log(
             job_id,
             (
-                f"Centroid recompute for {author_name}: "
+                f"Centroid for {author_name}: "
                 f"{'updated' if centroid_refreshed else 'no embeddings yet / skipped'}"
+                f"{' (with the works refresh)' if centroid_with_works else ''}"
             ),
             step="centroid_refresh",
-            data={"openalex_id": openalex_id, "updated": bool(centroid_refreshed)},
+            data={
+                "openalex_id": openalex_id,
+                "updated": bool(centroid_refreshed),
+                "computed_by": "works_refresh" if centroid_with_works else "author_refresh",
+            },
         )
 
     total_count = authors_app.get_author_publication_count(
