@@ -39,7 +39,7 @@ from alma.openalex.client import (
     search_authors,
 )
 from alma.openalex.http import get_client
-from alma.openalex.work_types import with_ingested_work_types
+from alma.openalex.work_types import keep_ingested_works, with_ingested_work_types
 
 logger = logging.getLogger(__name__)
 
@@ -396,7 +396,7 @@ def _search_works_raw(query: str, *, limit: int = 20) -> list[dict]:
                     resp.status_code,
                 )
                 continue
-            for work in (resp.json() or {}).get("results") or []:
+            for work in keep_ingested_works((resp.json() or {}).get("results")):
                 wid = str(work.get("id") or "").strip()
                 if not wid or wid in seen:
                     continue

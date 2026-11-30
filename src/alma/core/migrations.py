@@ -2166,6 +2166,48 @@ def _m_0064_papers_external_ids(conn: sqlite3.Connection) -> None:
     _add_columns(conn, "papers", {"pmid": "TEXT", "pmcid": "TEXT", "mag_id": "TEXT"})
 
 
+def _m_0065_drop_osf_components(conn: sqlite3.Connection) -> None:
+    """Delete the OSF project folders and files ingested as papers (ledger 118).
+
+    OpenAlex lists folders and files of OSF projects as "preprint" works with no
+    DOI ("Manuscript", "Supplementary", "04_analysis"); a real OSF preprint
+    always carries an OSF-minted DOI. Listing paths drop them since 0.25.2
+    (`openalex.work_types.is_osf_component`); this removes the ones already
+    stored: 235 of 7,695 papers of 62 followed authors on a fresh rebuild.
+
+    Stored as: no DOI, and the source name (`papers.journal`) starts with "OSF "
+    or the landing page (`papers.url`) is on osf.io. Only a paper nothing
+    depends on goes (`application.authors._PAPER_IS_DISPOSABLE_SQL`, the check
+    an unfollow uses): anything the user saved, rated, tagged or acted on stays.
+    The delete cascades to the paper's own rows, as an unfollow's does.
+    """
+    needed = (
+        "papers", "collection_items", "publication_tags", "paper_pdfs", "lens_signals",
+        "inbox_messages", "recommendations", "feed_items", "feedback_events",
+    )
+    missing = [t for t in needed if not _table_exists(conn, t)]
+    if missing:
+        logger.info("drop_osf_components: skipped, tables missing: %s", ", ".join(missing))
+        return
+    from alma.application.authors import _PAPER_IS_DISPOSABLE_SQL
+
+    deleted = conn.execute(
+        f"""
+        DELETE FROM papers WHERE id IN (
+            SELECT p.id FROM papers p
+            WHERE COALESCE(TRIM(p.doi), '') = ''
+              AND (
+                  lower(TRIM(COALESCE(p.journal, ''))) LIKE 'osf %'
+                  OR lower(COALESCE(p.url, '')) LIKE 'http%://osf.io/%'
+                  OR lower(COALESCE(p.url, '')) LIKE 'http%://%.osf.io/%'
+              )
+              AND {_PAPER_IS_DISPOSABLE_SQL}
+        )
+        """
+    ).rowcount
+    logger.info("drop_osf_components: deleted %d OSF project components", deleted)
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "papers_columns", _m_0001_papers_columns),
     (2, "papers_status_relabels", _m_0002_papers_status_relabels),
@@ -2231,6 +2273,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (62, "discovery_lane_deadline_180", _m_0062_discovery_lane_deadline_180),
     (63, "papers_ingest_tier", _m_0063_papers_ingest_tier),
     (64, "papers_external_ids", _m_0064_papers_external_ids),
+    (65, "drop_osf_components", _m_0065_drop_osf_components),
 ]
 
 #: The schema version a fully-migrated (or freshly-bootstrapped) DB carries.
