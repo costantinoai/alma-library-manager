@@ -41,7 +41,7 @@ import logging
 import sqlite3
 import threading
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from datetime import datetime, timezone
 from typing import Any
 
@@ -620,8 +620,15 @@ def _fetch_missing_s2_vectors_for_author(
     *,
     log: Callable[..., None] | None = None,
     parent_job_id: str | None = None,
+    skip_paper_ids: Collection[str] = (),
 ) -> Counter[str]:
     """Fetch missing S2/SPECTER2 vectors for one author's local papers.
+
+    ``skip_paper_ids`` are papers another S2 request of the same run already
+    covers: the hydration sweep the backfill schedules asks S2 once for their
+    metadata AND vector (`corpus_rehydrate.papers_the_s2_sweep_will_ask`).
+    They are left out here and counted as ``vectors_in_sweep``, so a new paper
+    is sent to S2 once, not twice (118 defect 39).
 
     A failed S2 request (a 429 from the shared pool, a timeout) defers its
     papers through the vector owner (`s2_vectors.defer_s2_vector`: retryable,
@@ -694,8 +701,12 @@ def _fetch_missing_s2_vectors_for_author(
     lookups: list[tuple[str, str]] = []
     pending_by_id: dict[str, sqlite3.Row] = {}
     bad_doi_rows: list[sqlite3.Row] = []
+    skip = {str(pid) for pid in skip_paper_ids}
     for row in pending:
         paper_id = str(row["id"])
+        if paper_id in skip:
+            summary["vectors_in_sweep"] += 1
+            continue
         pending_by_id[paper_id] = row
         lookup_ids = _lookup_ids_for_row(row)
         if lookup_ids:
@@ -855,7 +866,14 @@ def _fetch_missing_s2_vectors_for_author(
 
 def _take_vector_summary(summary: dict[str, Any], vector_summary: Mapping[str, Any]) -> None:
     """Copy a vector pass's counts into the backfill summary."""
-    for key in ("vectors_fetched", "vectors_missing", "vector_fetch_errors", "vectors_deferred", "vectors_rate_limited"):
+    for key in (
+        "vectors_fetched",
+        "vectors_missing",
+        "vector_fetch_errors",
+        "vectors_deferred",
+        "vectors_rate_limited",
+        "vectors_in_sweep",
+    ):
         summary[key] = int(vector_summary.get(key) or 0)
 
 
@@ -917,6 +935,7 @@ def refresh_author_works_and_vectors(
         "vector_fetch_errors": 0,
         "vectors_deferred": 0,
         "vectors_rate_limited": 0,
+        "vectors_in_sweep": 0,
         "centroid_updated": False,
         "skipped": False,
         # Pass the OpenAlex profile we already fetched in Phase 1 back to
@@ -1064,38 +1083,47 @@ def refresh_author_works_and_vectors(
 
         write_in_timed_sections(conn, works, _write_work, label="author_backfill works upsert")
 
-        # Phase 4: identify papers still missing an S2-sourced SPECTER2
-        # vector, then batch-fetch via Semantic Scholar. The vector model
-        # is always Semantic Scholar's SPECTER2 model, not the app's active
-        # provider model.
+        # Phase 4: route newly-inserted works through the CENTRAL enrichment
+        # ledger so they get abstract recovery → S2 metadata and vector → local
+        # fill like every other entry path (task 47 Phase 9). Batched: the
+        # writer enqueued them already; this is the run's ONE sweep. The sweep
+        # is idempotent (fixed key) and enqueue only writes pending rows for
+        # genuinely-missing fields, so fully-hydrated works cost nothing.
+        #
+        # Which of them the sweep's S2 call covers is read BEFORE the sweep is
+        # scheduled (it may start at once and move their ledger rows).
+        in_sweep: set[str] = set()
+        if new_paper_ids:
+            try:
+                from alma.services.corpus_rehydrate import (
+                    papers_the_s2_sweep_will_ask,
+                    schedule_pending_hydration_sweep,
+                )
+
+                covered = papers_the_s2_sweep_will_ask(conn, new_paper_ids)
+                sweep_job = schedule_pending_hydration_sweep(
+                    reason="author_backfill",
+                    target_paper_ids=new_paper_ids,
+                    parent_job_id=job_id_of(ctx),
+                )
+                # No sweep, no cover: the vector pass below keeps those papers.
+                in_sweep = covered if sweep_job else set()
+            except Exception as exc:
+                _log("enrich_enqueue_skipped", f"Author enrichment enqueue skipped: {exc}")
+
+        # Phase 4.5: papers still missing an S2-sourced SPECTER2 vector that the
+        # sweep does NOT cover (works that were already stored, light-tier
+        # works) are fetched here. One S2 request per paper: what the sweep
+        # asks is left to the sweep. The vector model is always Semantic
+        # Scholar's SPECTER2 model, not the app's active provider model.
         vector_summary = _fetch_missing_s2_vectors_for_author(
             conn,
             oid_norm,
             log=_log,
             parent_job_id=job_id_of(ctx),
+            skip_paper_ids=in_sweep,
         )
         _take_vector_summary(summary, vector_summary)
-
-        # Phase 4.5: route newly-inserted works through the CENTRAL enrichment
-        # ledger so they get abstract recovery → S2 vectors → local fill like
-        # every other entry path. Previously author-backfill was the one cold
-        # entry path: works S2 had no vector for stayed `missing_vector` forever
-        # with no metadata recovery and no local fill (task 47 Phase 9). Batched:
-        # one gated ledger write + one coalesced sweep for the whole run. The
-        # sweep is idempotent (fixed key) and enqueue only writes pending rows
-        # for genuinely-missing fields, so fully-hydrated works cost nothing.
-        if new_paper_ids:
-            try:
-                from alma.services.corpus_rehydrate import schedule_pending_hydration_sweep
-
-                # The writer enqueued them already; this is the run's ONE sweep.
-                schedule_pending_hydration_sweep(
-                    reason="author_backfill",
-                    target_paper_ids=new_paper_ids,
-                    parent_job_id=job_id_of(ctx),
-                )
-            except Exception as exc:
-                _log("enrich_enqueue_skipped", f"Author enrichment enqueue skipped: {exc}")
 
         # Phase 5: record the works outcome, then recompute the centroid — as
         # two separate gated units (see `_settle_works_outcome`).

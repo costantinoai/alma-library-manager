@@ -704,6 +704,23 @@ def _fetch_openalex_chunk(chunk_ids: list[str]) -> tuple[dict[str, dict], dict[s
     return _request(clean_ids)
 
 
+def papers_the_s2_sweep_will_ask(
+    conn: sqlite3.Connection, paper_ids: list[str] | tuple[str, ...] | set[str]
+) -> set[str]:
+    """Of ``paper_ids``, those the sweep's Semantic Scholar phase will ask.
+
+    The sweep's own candidate rule answers (`_select_s2_candidates`), so a
+    caller cannot drift from it. That one S2 call carries the paper's vector
+    with its metadata: a caller about to schedule the sweep for these papers
+    must not ask S2 for their vector itself (118 defect 39: every new paper of
+    a followed author was sent to S2 twice).
+    """
+    ids = [str(pid).strip() for pid in paper_ids if str(pid or "").strip()]
+    if not ids:
+        return set()
+    return {str(row["id"]) for row in _select_s2_candidates(conn, limit=None, target_paper_ids=ids)}
+
+
 def _run_s2_batched_phase(
     conn: sqlite3.Connection,
     *,

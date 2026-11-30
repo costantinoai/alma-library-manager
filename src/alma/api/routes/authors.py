@@ -715,6 +715,11 @@ def _refresh_author_cache_impl(
                         f"{backfill_summary.get('papers_new', 0)} new / "
                         f"{backfill_summary.get('papers_updated', 0)} updated, "
                         f"{backfill_summary.get('vectors_fetched', 0)} vectors"
+                        + (
+                            f", {backfill_summary.get('vectors_in_sweep')} more with the metadata sweep"
+                            if backfill_summary.get("vectors_in_sweep")
+                            else ""
+                        )
                         + (f", {vectors_note}" if vectors_note else "")
                     ),
                     step="refresh_openalex_done",
