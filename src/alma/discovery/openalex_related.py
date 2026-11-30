@@ -19,7 +19,7 @@ from alma.openalex.client import (
     complete_capped_authorships,
 )
 from alma.openalex.http import get_client
-from alma.openalex.work_types import is_ingested_work_type, with_ingested_work_types
+from alma.openalex.work_types import is_ingested_work, keep_ingested_works, with_ingested_work_types
 
 logger = logging.getLogger(__name__)
 
@@ -239,7 +239,7 @@ def fetch_related_works(
             timeout=20,
         )
         if related_resp.status_code == 200:
-            works = (related_resp.json() or {}).get("results") or []
+            works = keep_ingested_works((related_resp.json() or {}).get("results"))
             results: list[dict] = []
             for i, w in enumerate(works[:limit]):
                 mapped = _work_to_result(w, rank_score(i, len(works)))
@@ -310,7 +310,7 @@ def fetch_related_works(
             w = work_map.get(w_id)
             # Fetched by id, so not type-filtered on the server: the same owner
             # keeps this fallback to the types the fast path asks for.
-            if not w or not is_ingested_work_type(w.get("type")):
+            if not w or not is_ingested_work(w):
                 continue
             position = id_order.get(w_id, len(bare_ids))
             mapped = _work_to_result(w, rank_score(position, len(bare_ids)))
@@ -375,7 +375,7 @@ def search_works(
         miss_statuses=(),
     )
     works = _results_list(body, what="OpenAlex work search")
-    works = complete_capped_authorships(works)
+    works = complete_capped_authorships(keep_ingested_works(works))
     results: list[dict] = []
     total = max(len(works), 1)
     for i, w in enumerate(works):
@@ -490,7 +490,7 @@ def fetch_citing_works(
             )
             return []
 
-        works = (resp.json() or {}).get("results") or []
+        works = keep_ingested_works((resp.json() or {}).get("results"))
         results: list[dict] = []
 
         for i, w in enumerate(works):
@@ -566,7 +566,7 @@ def fetch_recent_works_for_source(
             )
             return []
 
-        works = complete_capped_authorships((resp.json() or {}).get("results") or [])
+        works = complete_capped_authorships(keep_ingested_works((resp.json() or {}).get("results")))
         results: list[dict] = []
         for i, w in enumerate(works):
             mapped = _work_to_result(w, rank_score(i, len(works)))

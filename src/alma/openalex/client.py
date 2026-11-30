@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 import sqlite3
 from collections.abc import Callable, Iterable
 from typing import Any, Literal, TypeVar
@@ -37,7 +36,7 @@ from alma.core.utils import (
     utcnow_iso,
 )
 from alma.openalex.http import get_client
-from alma.openalex.work_types import is_ingested_work_type, with_ingested_work_types
+from alma.openalex.work_types import keep_ingested_works, with_ingested_work_types
 
 logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
@@ -179,16 +178,9 @@ def fetch_works_page_for_author(
     resp.raise_for_status()
     data = resp.json() or {}
 
-    batch = data.get("results", []) or []
-    kept: list[dict] = []
-    for w in batch:
-        title = (w or {}).get("display_name") or ""
-        if _looks_like_file_title(title):
-            continue
-        # Guard behind the server filter, from the same owner.
-        if not is_ingested_work_type((w or {}).get("type")):
-            continue
-        kept.append(w)
+    # Guard behind the server filter, from the same owner: type, file names,
+    # OSF project components.
+    kept = keep_ingested_works(data.get("results"))
     # A listed author list stops at 100: complete it before anyone reads it.
     results = [_normalize_work(w) for w in complete_capped_authorships(kept)]
 
@@ -216,19 +208,6 @@ def _decode_abstract(inv_index: dict[str, list[int]] | None) -> str | None:
             if 0 <= pos < len(words):
                 words[pos] = word
     return " ".join([w for w in words if w])
-
-
-def _looks_like_file_title(title: str) -> bool:
-    if not title:
-        return False
-    t = title.strip().lower()
-    # Typical file extensions
-    if re.search(r"\.(zip|tar|tar\.gz|gz|bz2|7z|rar|mat|csv|tsv|xlsx|xls|docx?|pptx?|txt)$", t):
-        return True
-    # Likely file-like if contains no spaces and has an extension
-    if ('.' in t) and (' ' not in t):
-        return True
-    return False
 
 
 def _ensure_schema(conn: sqlite3.Connection) -> None:
@@ -900,10 +879,10 @@ def batch_fetch_recent_works_for_authors(
             data = resp.json() or {}
             # Complete capped author lists BEFORE matching works to authors: the
             # filter matched the full list, the answer shows only 100 of it.
-            results = complete_capped_authorships(data.get("results") or [])
-
-            if not results:
+            page = data.get("results") or []
+            if not page:
                 break
+            results = complete_capped_authorships(keep_ingested_works(page))
 
             for work in results:
                 # Map work to each author from this chunk that appears
@@ -981,7 +960,7 @@ def batch_fetch_recent_works_for_authors(
                         op_stats.batch_requests += 1
                         op_stats.batch_items += 1
                     data = resp.json() or {}
-                    recent.extend(complete_capped_authorships(data.get("results") or []))
+                    recent.extend(complete_capped_authorships(keep_ingested_works(data.get("results"))))
                     author_cursor = (data.get("meta") or {}).get("next_cursor")
                     if not author_cursor or len(recent) >= per_author_limit:
                         break
@@ -1658,7 +1637,7 @@ def fetch_citing_works_for_openalex_id(
     results = payload.get("results") if isinstance(payload, dict) else None
     if not isinstance(results, list):
         raise SourceRequestError(f"{what}: no results list", source="openalex")
-    return complete_capped_authorships(results)
+    return complete_capped_authorships(keep_ingested_works(results))
 
 
 def fetch_referenced_works_for_openalex_id(

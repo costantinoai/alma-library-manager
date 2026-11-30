@@ -23,6 +23,10 @@ included types go into a request.
 
 from __future__ import annotations
 
+import re
+from collections.abc import Iterable
+from urllib.parse import urlsplit
+
 #: Work types ALMa ingests, in the order the filter lists them.
 INGESTED_WORK_TYPES: tuple[str, ...] = (
     # Original research, usually in a journal (papers, brief communications,
@@ -93,3 +97,54 @@ def is_ingested_work_type(work_type: object) -> bool:
     """
     value = str(work_type or "").strip().lower()
     return not value or value in INGESTED_WORK_TYPES
+
+
+# A file name, not a paper title: an extension at the end, or a dotted name
+# with no space ("fig2.png", "data.zip").
+_FILE_EXTENSION = re.compile(r"\.(zip|tar|tar\.gz|gz|bz2|7z|rar|mat|csv|tsv|xlsx|xls|docx?|pptx?|txt)$")
+
+
+def looks_like_file_title(title: object) -> bool:
+    """Whether a listed work's title is a file name rather than a paper title."""
+    t = str(title or "").strip().lower()
+    if not t:
+        return False
+    return bool(_FILE_EXTENSION.search(t)) or ("." in t and " " not in t)
+
+
+def is_osf_component(work: dict) -> bool:
+    """An OSF project folder or file that OpenAlex lists as a ``preprint``.
+
+    A real OSF preprint (PsyArXiv, OSF Preprints...) always carries a DOI that
+    OSF mints (``10.31234``, ``10.31219``, ``10.17605``...). A record hosted on
+    OSF with NO DOI is a project node: "Manuscript", "Supplementary",
+    "04_analysis", "HopLab@KULeuven" (ledger 118, fresh rebuild 2026-11-30:
+    235 such rows among 7,695 works of 62 followed authors).
+    """
+    if str(work.get("doi") or "").strip():
+        return False
+    location = work.get("primary_location") or {}
+    host = (urlsplit(str(location.get("landing_page_url") or "")).hostname or "").lower()
+    source = str(((location.get("source") or {}).get("display_name")) or "").strip().lower()
+    return host == "osf.io" or host.endswith(".osf.io") or source.startswith("osf ")
+
+
+def is_ingested_work(work: object) -> bool:
+    """Whether a LISTED OpenAlex work is a paper ALMa ingests.
+
+    The ONE client-side check behind the server's type filter, used by every
+    path that lists works ALMa has not named: an ingested type, a title that is
+    not a file name, and not an OSF project component.
+    """
+    if not isinstance(work, dict):
+        return False
+    return (
+        is_ingested_work_type(work.get("type"))
+        and not looks_like_file_title(work.get("display_name") or work.get("title"))
+        and not is_osf_component(work)
+    )
+
+
+def keep_ingested_works(works: Iterable[object] | None) -> list[dict]:
+    """The listed works that pass `is_ingested_work`, in order."""
+    return [w for w in (works or []) if is_ingested_work(w)]  # type: ignore[misc]
