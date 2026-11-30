@@ -317,6 +317,8 @@ def _build_ai_feature_registry(
 
 def _build_s2_backfill_status(conn: sqlite3.Connection, model: str) -> dict:
     """Return S2 vector backfill eligibility counts for the corpus."""
+    from alma.services.s2_dispatch import s2_vector_final_sql
+
     fetch_status_available = table_exists(conn, "publication_embedding_fetch_status")
     try:
         if fetch_status_available:
@@ -343,19 +345,14 @@ def _build_s2_backfill_status(conn: sqlite3.Connection, model: str) -> dict:
                         END
                     ) AS ineligible_missing
                 FROM papers p
-                LEFT JOIN publication_embedding_fetch_status fs
-                  ON fs.paper_id = p.id
-                 AND fs.model = ?
-                 AND fs.source = 'semantic_scholar'
-                 AND fs.lookup_key = lower(trim(COALESCE(p.semantic_scholar_id, ''))) || '|' || lower(trim(COALESCE(p.doi, '')))
                 WHERE NOT EXISTS (
                     SELECT 1 FROM publication_embeddings pe
                     WHERE pe.paper_id = p.id AND pe.model = ?
                 )
                 AND {standalone_paper_sql('p')}
-                AND COALESCE(fs.status, '') NOT IN ('unmatched', 'missing_vector', 'lookup_error', 'bad_local_doi')
+                AND NOT {s2_vector_final_sql('p')}
                 """,
-                (model, model),
+                (model,),
             ).fetchone()
         else:
             row = conn.execute(
@@ -437,20 +434,15 @@ def _build_s2_backfill_status(conn: sqlite3.Connection, model: str) -> dict:
                         END
                     ) AS eligible_missing
                 FROM papers p
-                LEFT JOIN publication_embedding_fetch_status fs
-                  ON fs.paper_id = p.id
-                 AND fs.model = ?
-                 AND fs.source = 'semantic_scholar'
-                 AND fs.lookup_key = lower(trim(COALESCE(p.semantic_scholar_id, ''))) || '|' || lower(trim(COALESCE(p.doi, '')))
                 WHERE NOT EXISTS (
                     SELECT 1 FROM publication_embeddings pe
                     WHERE pe.paper_id = p.id AND pe.model = ?
                 )
                 AND {standalone_paper_sql('p')}
-                AND COALESCE(fs.status, '') NOT IN ('unmatched', 'missing_vector', 'lookup_error', 'bad_local_doi')
+                AND NOT {s2_vector_final_sql('p')}
                 GROUP BY COALESCE(NULLIF(p.status, ''), 'unknown')
                 """,
-                (model, model),
+                (model,),
             ).fetchall()
         else:
             status_rows = conn.execute(

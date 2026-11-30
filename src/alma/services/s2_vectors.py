@@ -618,38 +618,24 @@ def run_s2_vector_backfill(
         inner_limit = min(limit, _PER_RUN_PAPERS)
         target_ids = normalize_id_list(target_paper_ids)
         target_clause = ""
-        params: list[object] = [model, FETCH_SOURCE]
+        params: list[object] = []
         if target_ids:
             target_clause = f"AND p.id IN ({','.join('?' for _ in target_ids)})"
             params.extend(target_ids)
-        params.extend([model, FETCH_SOURCE, inner_limit])
-        # Skip a paper only if it already has an *S2-sourced* vector for
-        # this model. Locally-computed vectors (source='local', and any
-        # other non-S2 source) are deliberately treated as upgradeable —
-        # remote S2 embeddings take priority, so as soon as S2 grows
-        # coverage for a paper we re-fetch and overwrite the local fill.
+        params.append(inner_limit)
+        # The one rule (`s2_dispatch`): an id S2 can be asked with, no
+        # S2-sourced vector yet (a local vector is upgradeable: S2's replaces
+        # it), no final answer for the current ids, and no S2 retry clock
+        # running. A paper S2 refused a moment ago waits for its clock.
+        from alma.services.s2_dispatch import s2_vector_due_sql
+
         rows = conn.execute(
             f"""
             SELECT p.id, p.title, p.year, p.doi, p.semantic_scholar_id
             FROM papers p
-            LEFT JOIN publication_embedding_fetch_status fs
-              ON fs.paper_id = p.id
-             AND fs.model = ?
-             AND fs.source = ?
-             AND fs.lookup_key = lower(trim(COALESCE(p.semantic_scholar_id, ''))) || '|' || lower(trim(COALESCE(p.doi, '')))
-            WHERE (
-                COALESCE(NULLIF(TRIM(p.semantic_scholar_id), ''), '') != ''
-                OR COALESCE(NULLIF(TRIM(p.doi), ''), '') != ''
-            )
+            WHERE {s2_vector_due_sql("p")}
             AND {maintained_paper_sql("p")}
             {target_clause}
-            AND NOT EXISTS (
-                SELECT 1 FROM publication_embeddings pe
-                WHERE pe.paper_id = p.id
-                  AND pe.model = ?
-                  AND pe.source = ?
-            )
-            AND COALESCE(fs.status, '') NOT IN ('unmatched', 'missing_vector', 'lookup_error', 'bad_local_doi')
             ORDER BY COALESCE(p.fetched_at, p.updated_at, p.created_at, '') DESC, p.id ASC
             LIMIT ?
             """,
@@ -1028,7 +1014,7 @@ def run_s2_vector_backfill(
         ) > 0
         remaining_session_budget = max(0, limit - processed)
         remaining_eligible = _count_s2_fetch_candidates(
-            conn, target_paper_ids=target_ids or None
+            conn, target_paper_ids=target_ids or None, due_only=True
         )
         will_continue = (
             not is_cancellation_requested(job_id)

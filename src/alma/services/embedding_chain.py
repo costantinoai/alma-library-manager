@@ -143,35 +143,22 @@ def _has_local_specter2_provider(conn: sqlite3.Connection) -> bool:
 
 
 def _count_s2_fetch_terminal(conn: sqlite3.Connection) -> int:
-    """Papers with a DOI/s2_id and no active-model vector that are TERMINAL in the
-    S2 fetch ledger — Semantic Scholar was tried and has no vector for them
-    (``missing_vector`` / ``unmatched`` / ``lookup_error`` / ``bad_local_doi``).
-    The complement of ``_count_s2_fetch_candidates``: these will NOT be re-fetched,
-    so the Health page surfaces them as 'no fix via S2 — only local fill helps'."""
-    try:
-        from alma.discovery.semantic_scholar import S2_SPECTER2_MODEL
+    """Papers with a DOI/s2_id and no S2 vector that are FINAL in the S2 fetch
+    ledger: Semantic Scholar was asked and has no vector for their current ids
+    (`s2_dispatch.S2_VECTOR_FINAL_STATUSES`). The complement of
+    ``_count_s2_fetch_candidates``: these will NOT be re-fetched, so the Health
+    page surfaces them as 'no fix via S2 — only local fill helps'."""
+    from alma.services.s2_dispatch import s2_vector_final_sql, s2_vector_stored_sql
 
-        model = S2_SPECTER2_MODEL
+    try:
         row = conn.execute(
             f"""
             SELECT COUNT(*) AS c
             FROM papers p
-            JOIN publication_embedding_fetch_status fs
-              ON fs.paper_id = p.id
-             AND fs.model = ?
-             AND fs.source = 'semantic_scholar'
-            WHERE COALESCE(fs.status, '') IN (
-                'unmatched', 'missing_vector', 'lookup_error', 'bad_local_doi'
-            )
-            AND NOT EXISTS (
-                SELECT 1 FROM publication_embeddings pe
-                WHERE pe.paper_id = p.id
-                  AND pe.model = ?
-                  AND pe.source = 'semantic_scholar'
-            )
+            WHERE {s2_vector_final_sql("p")}
+            AND NOT {s2_vector_stored_sql("p")}
             AND {maintained_paper_sql("p")}
-            """,
-            (model, model),
+            """
         ).fetchone()
         return int((row["c"] if row else 0) or 0)
     except sqlite3.OperationalError:
@@ -183,57 +170,43 @@ def _count_s2_fetch_candidates(
     *,
     target_paper_ids: list[str] | tuple[str, ...] | None = None,
     queued_only: bool = False,
+    due_only: bool = False,
 ) -> int:
-    """Estimate of papers eligible for the next S2 vector backfill run.
+    """Papers Semantic Scholar may still give a vector for (`s2_dispatch`).
 
-    Mirrors the SELECT in `run_s2_vector_backfill` (DOI or s2_id, no
-    active-model vector yet, no terminal fetch_status row). Used only
-    to skip scheduling when zero — coarse over- / under-counts are
-    fine. ``queued_only`` (41.3) ANDs the shared enqueued-never-attempted
-    predicate so Health can show the "queued" split for this dimension.
+    The default counts the whole gap, waiting papers included: what Health shows
+    as fetchable. ``queued_only`` (41.3) keeps the part that is waiting: enqueued
+    and never attempted, or deferred with a retry clock running (a 429).
+    ``due_only`` keeps what a fetch run asks now; the callers that decide
+    whether to start or continue a run use it, so no run starts for papers that
+    all wait on a clock.
     """
-    try:
-        from alma.discovery.semantic_scholar import S2_SPECTER2_MODEL
+    from alma.services.s2_dispatch import s2_vector_due_sql, s2_vector_gap_sql
 
-        model = S2_SPECTER2_MODEL
+    try:
         target_ids = normalize_id_list(target_paper_ids)
         target_clause = ""
-        params: list[Any] = [model]
+        params: list[Any] = []
         if target_ids:
             target_clause = f"AND p.id IN ({','.join('?' for _ in target_ids)})"
             params.extend(target_ids)
-        params.append(model)
         queued_clause = ""
         if queued_only:
-            # Enqueued and never attempted, or deferred with a retry clock
-            # running (a 429): both are waiting, not missing.
-            from alma.services.corpus_rehydrate import queued_metadata_exists_sql, s2_retry_clock_sql
+            from alma.services.corpus_rehydrate import (
+                queued_metadata_exists_sql,
+                s2_retry_clock_sql,
+            )
 
             queued_clause = f"AND ({queued_metadata_exists_sql('p')} OR {s2_retry_clock_sql('p')})"
+        rule = s2_vector_due_sql("p") if due_only else s2_vector_gap_sql("p")
         row = conn.execute(
             f"""
             SELECT COUNT(*) AS c
             FROM papers p
-            LEFT JOIN publication_embedding_fetch_status fs
-              ON fs.paper_id = p.id
-             AND fs.model = ?
-             AND fs.source = 'semantic_scholar'
-            WHERE (
-                COALESCE(NULLIF(TRIM(p.semantic_scholar_id), ''), '') != ''
-                OR COALESCE(NULLIF(TRIM(p.doi), ''), '') != ''
-            )
+            WHERE {rule}
             AND {maintained_paper_sql("p")}
             {target_clause}
             {queued_clause}
-            AND NOT EXISTS (
-                SELECT 1 FROM publication_embeddings pe
-                WHERE pe.paper_id = p.id
-                  AND pe.model = ?
-                  AND pe.source = 'semantic_scholar'
-            )
-            AND COALESCE(fs.status, '') NOT IN (
-                'unmatched', 'missing_vector', 'lookup_error', 'bad_local_doi'
-            )
             """,
             params,
         ).fetchone()
@@ -349,7 +322,7 @@ def schedule_post_hydration_chain(
     )
 
     candidates_text = _count_s2_fetch_candidates(
-        conn, target_paper_ids=target_ids or None
+        conn, target_paper_ids=target_ids or None, due_only=True
     )
     if candidates_text <= 0:
         # Nothing left for S2: the hydration sweep's S2 phase already settled

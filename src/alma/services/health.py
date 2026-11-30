@@ -911,7 +911,7 @@ def _count_uncoverable(conn: sqlite3.Connection, model: str | None = None) -> in
     terminal for them (tried, no vector). They move OUT of the coverage
     denominator into an explicit "N uncoverable" slice rather than sit as a
     permanent low-coverage warning no repair op could ever clear."""
-    from alma.discovery.semantic_scholar import S2_SPECTER2_MODEL
+    from alma.services.s2_dispatch import s2_vector_final_sql
 
     if model is None:
         from alma.discovery.similarity import get_active_embedding_model
@@ -926,13 +926,9 @@ def _count_uncoverable(conn: sqlite3.Connection, model: str | None = None) -> in
               WHERE pe.paper_id = p.id AND pe.model = ?
           )
           AND COALESCE(NULLIF(TRIM(p.abstract), ''), '') = ''
-          AND EXISTS (
-              SELECT 1 FROM publication_embedding_fetch_status fs
-              WHERE fs.paper_id = p.id AND fs.model = ? AND fs.source = 'semantic_scholar'
-                AND COALESCE(fs.status, '') IN ('unmatched', 'missing_vector', 'lookup_error', 'bad_local_doi')
-          )
+          AND {s2_vector_final_sql('p')}
         """,
-        (model, S2_SPECTER2_MODEL),
+        (model,),
     ).fetchone()
     return int((row["c"] if row else 0) or 0)
 
@@ -2190,24 +2186,13 @@ def dimension_items(
         )
         params: tuple[Any, ...] = (limit, offset)
     elif key == "embeddings.s2_vector_missing":
+        from alma.services.s2_dispatch import s2_vector_gap_sql
+
         sql = f"""
             SELECT {_ITEM_COLUMNS}, '' AS extra
             FROM papers p
-            LEFT JOIN publication_embedding_fetch_status fs
-              ON fs.paper_id = p.id AND fs.model = '{_SPECTER2_MODEL}'
-                 AND fs.source = 'semantic_scholar'
-            WHERE (
-                COALESCE(NULLIF(TRIM(p.semantic_scholar_id), ''), '') <> ''
-                OR COALESCE(NULLIF(TRIM(p.doi), ''), '') <> ''
-            )
+            WHERE {s2_vector_gap_sql('p')}
             AND {maintained_paper_sql('p')}
-            AND NOT EXISTS (
-                SELECT 1 FROM publication_embeddings pe
-                WHERE pe.paper_id = p.id AND pe.model = '{_SPECTER2_MODEL}'
-                  AND pe.source = 'semantic_scholar'
-            )
-            AND COALESCE(fs.status, '') NOT IN
-                ('unmatched', 'missing_vector', 'lookup_error', 'bad_local_doi')
             {order} LIMIT ? OFFSET ?
         """
         params = (limit, offset)
