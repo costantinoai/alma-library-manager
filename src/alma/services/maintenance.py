@@ -530,10 +530,10 @@ def _run_corpus_backfill_stale(job_id: str, cap: int, target_paper_ids=None, par
         conn2 = open_db_connection()
         try:
             from alma.api.routes.authors import _refresh_author_cache_impl
-            from alma.core.db_write import commit_with_retry
 
+            # The refresh commits its own write sections; nothing is pending
+            # when it returns (traced, ledger 122 step 2).
             _refresh_author_cache_impl(conn2, author_id, mode="deep", job_id=child_id)
-            commit_with_retry(conn2, label="corpus_backfill_stale_author")
             set_job_status(child_id, status="completed", finished_at=utcnow().isoformat())
             done += 1
             add_job_log(job_id, f"{name}: backfill completed", step="author_done")

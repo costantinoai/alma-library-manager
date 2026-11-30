@@ -15,7 +15,6 @@ from typing import Any
 
 from alma.core.components import classify_component
 from alma.core.concurrency import bounded_thread_pool
-from alma.core.db_retry import commit_with_retry
 from alma.core.db_write import write_section
 from alma.core.paper_groups import is_component_row, resolve_paper_root_id
 from alma.core.paper_tiers import promote_to_full

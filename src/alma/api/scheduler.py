@@ -49,7 +49,7 @@ from apscheduler.triggers.date import DateTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
 from alma.core.concurrency import enter_job_fanout
-from alma.core.db_retry import commit_with_retry
+from alma.core.db_write import write_section
 from alma.core.operations.batch_outcome import settle_batch_fields
 from alma.core.redaction import redact_sensitive_data, redact_sensitive_text
 from alma.core.time import utcnow
@@ -2646,12 +2646,15 @@ def refresh_recommendations_periodic() -> None:
         if not lenses:
             logger.info("No active lenses found — creating default 'Library Global' lens")
             try:
-                new_lens = create_lens(
-                    conn,
-                    name="Library Global",
-                    context_type="library_global",
-                )
-                commit_with_retry(conn, label="refresh_recommendations_periodic bootstrap")
+                # `create_lens` writes on the caller's connection: the caller
+                # owns the unit (as the route does). Committed before any lane
+                # work starts.
+                with write_section(conn, label="default lens"):
+                    new_lens = create_lens(
+                        conn,
+                        name="Library Global",
+                        context_type="library_global",
+                    )
                 lenses = [new_lens]
             except sqlite3.OperationalError:
                 conn.close()
@@ -2687,9 +2690,8 @@ def refresh_recommendations_periodic() -> None:
                 )
                 if result is None:
                     raise LookupError(f"lens {lens['id']} not found (deleted during the run)")
-                # refresh_lens_recommendations self-gates its lane writes; this
-                # flushes any residual on the scheduler's own connection.
-                commit_with_retry(conn, label="refresh_recommendations_periodic")
+                # refresh_lens_recommendations commits its own write sections;
+                # nothing is pending here (traced, ledger 122 step 2).
                 inserted = (result or {}).get("inserted", 0)
                 total_inserted += inserted
                 lens_results.append(
@@ -3055,9 +3057,8 @@ def maintain_citation_graph_periodic() -> None:
         conn = open_db_connection()
         try:
             references = backfill_missing_publication_references(conn, limit=500)
-            # backfill_missing_publication_references self-gates its upsert window
-            # (write_section); this flushes any residual on this own connection.
-            commit_with_retry(conn, label="citation graph reference backfill")
+            # backfill_missing_publication_references commits its own upsert
+            # sections; nothing is pending here (traced, ledger 122 step 2).
             # Golden rule 3: each stage leaves a step log with its counts, so a
             # run that did nothing is visibly a run that did nothing.
             add_job_log(
