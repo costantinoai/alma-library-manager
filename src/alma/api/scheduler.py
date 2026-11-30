@@ -3388,6 +3388,7 @@ def drain_pending_hydration_periodic() -> dict | None:
     try:
         from alma.core.db_write import run_write_unit
         from alma.services.embedding_chain import (
+            _count_s2_fetch_candidates,
             clear_post_hydration_chain_pending,
             is_post_hydration_chain_pending,
             schedule_post_hydration_chain,
@@ -3399,14 +3400,26 @@ def drain_pending_hydration_periodic() -> dict | None:
             ok, reason = may_background_run(conn2)
             if not ok:
                 note_periodic_skip(f"vector chain re-arm and local fill check deferred: {reason}")
-            elif is_post_hydration_chain_pending(conn2):
-                if network_refusal is not None:
+            else:
+                chain_pending = is_post_hydration_chain_pending(conn2)
+                # Stored due work starts the chain too (ledger 120 step 2): a retry
+                # clock or a recheck interval that has passed leaves no marker,
+                # and the retry job booked for a refused paper does not survive a
+                # restart. The stored clock does.
+                s2_due = not chain_pending and _count_s2_fetch_candidates(conn2, due_only=True) > 0
+                if not (chain_pending or s2_due):
+                    pass
+                elif network_refusal is not None:
                     log_scheduled_refusal("S2 vector chain re-arm", network_refusal)
                 else:
-                    chain = schedule_post_hydration_chain(conn2, trigger_reason="chain_rearm")
+                    chain = schedule_post_hydration_chain(
+                        conn2, trigger_reason="chain_rearm" if chain_pending else "s2_due"
+                    )
                     # Duty discharged when we armed the S2 fetch OR there is
                     # nothing left to chain — clear the marker either way.
-                    if chain.get("scheduled_jobs") or chain.get("skipped") == "no_candidates":
+                    if chain_pending and (
+                        chain.get("scheduled_jobs") or chain.get("skipped") == "no_candidates"
+                    ):
                         run_write_unit(
                             conn2,
                             lambda: clear_post_hydration_chain_pending(conn2),

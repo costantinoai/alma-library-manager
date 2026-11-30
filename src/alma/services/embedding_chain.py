@@ -176,12 +176,17 @@ def _count_s2_fetch_candidates(
 
     The default counts the whole gap, waiting papers included: what Health shows
     as fetchable. ``queued_only`` (41.3) keeps the part that is waiting: enqueued
-    and never attempted, or deferred with a retry clock running (a 429).
+    and never attempted, deferred with a retry clock running (a 429), or a
+    recent paper whose next recheck is not due yet.
     ``due_only`` keeps what a fetch run asks now; the callers that decide
     whether to start or continue a run use it, so no run starts for papers that
     all wait on a clock.
     """
-    from alma.services.s2_dispatch import s2_vector_due_sql, s2_vector_gap_sql
+    from alma.services.s2_dispatch import (
+        s2_vector_due_sql,
+        s2_vector_gap_sql,
+        s2_vector_waiting_sql,
+    )
 
     try:
         target_ids = normalize_id_list(target_paper_ids)
@@ -192,12 +197,9 @@ def _count_s2_fetch_candidates(
             params.extend(target_ids)
         queued_clause = ""
         if queued_only:
-            from alma.services.corpus_rehydrate import (
-                queued_metadata_exists_sql,
-                s2_retry_clock_sql,
-            )
+            from alma.services.corpus_rehydrate import queued_metadata_exists_sql
 
-            queued_clause = f"AND ({queued_metadata_exists_sql('p')} OR {s2_retry_clock_sql('p')})"
+            queued_clause = f"AND ({queued_metadata_exists_sql('p')} OR {s2_vector_waiting_sql('p')})"
         rule = s2_vector_due_sql("p") if due_only else s2_vector_gap_sql("p")
         row = conn.execute(
             f"""

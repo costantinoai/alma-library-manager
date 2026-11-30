@@ -40,6 +40,7 @@ from alma.application import materialized_views as mv
 from alma.core.compute_profile import profile_fingerprint
 from alma.core.paper_groups import PAPER_GROUP_DEFECT_KEYS
 from alma.core.paper_tiers import maintained_paper_sql
+from alma.services.s2_dispatch import s2_passed_clocks_sql
 
 logger = logging.getLogger(__name__)
 
@@ -1410,9 +1411,11 @@ def assess_corpus(conn: sqlite3.Connection) -> dict[str, Any]:
 # and exposes the paper_group_reconcile repair operation.
 # v13→v14: dimensions expose backend-owned drilldown capability.
 # v15→v16: per-field metadata dims gained the queued split (ingest row 1).
+# v17→v18: S2 clocks and rechecks that have passed are part of the fingerprint
+# (ledger 120 step 2): a wait that ends changes no row.
 _HEALTH_CORPUS_FINGERPRINT_SQL = f"""
     SELECT
-      'health-logic-v17',
+      'health-logic-v18',
       (SELECT COUNT(*) FROM papers p WHERE {maintained_paper_sql('p')}),
       (SELECT COALESCE(MAX(updated_at),'') FROM papers),
       (SELECT COUNT(*) FROM paper_enrichment_status),
@@ -1420,7 +1423,8 @@ _HEALTH_CORPUS_FINGERPRINT_SQL = f"""
       (SELECT COUNT(*) FROM publication_embeddings pe
          JOIN papers p ON p.id = pe.paper_id WHERE {maintained_paper_sql('p')}),
       (SELECT COUNT(*) FROM publication_embedding_fetch_status),
-      (SELECT COALESCE(MAX(value),'') FROM discovery_settings WHERE key LIKE '%embedding_model%')
+      (SELECT COALESCE(MAX(value),'') FROM discovery_settings WHERE key LIKE '%embedding_model%'),
+      {s2_passed_clocks_sql()}
 """
 
 
