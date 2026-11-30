@@ -784,21 +784,10 @@ def _run_s2_batched_phase(
             batch_label=f"s2_metadata:{start}",
         )
 
-        # Index responses by paperId AND DOI for downstream matching.
-        fetched_by_s2: dict[str, dict] = {}
-        fetched_by_doi: dict[str, dict] = {}
-        for paper in fetched.values():
-            pid = str(paper.get("paperId") or "").strip()
-            if pid:
-                fetched_by_s2[pid] = paper
-            doi = ""
-            try:
-                doi = str((paper.get("externalIds") or {}).get("DOI") or "").strip().lower()
-            except Exception:
-                doi = ""
-            if doi:
-                fetched_by_doi[doi] = paper
-
+        # `fetched` is keyed by the id that was ASKED. An answer belongs to the
+        # paper that asked for it, whatever `paperId` or DOI S2 returns: S2
+        # answers a merged paper's old id under its new one, and often returns
+        # no DOI at all (ledger 120 step 3).
         summary["remote_calls"] += 1 if lookup_ids else 0
 
         # Network I/O for this chunk is done (_fetch_lookup_ids_resilient
@@ -810,16 +799,21 @@ def _run_s2_batched_phase(
         with write_section(conn, label="corpus_rehydrate s2 batch"):
             for row in chunk_rows:
                 paper_id = str(row["id"])
-                s2_id = str(row["semantic_scholar_id"] or "").strip()
-                doi = str(row["doi"] or "").strip()
-                paper = (
-                    fetched_by_s2.get(s2_id) if s2_id else None
-                ) or (
-                    fetched_by_doi.get(doi.lower()) if doi else None
-                )
                 lookup_key = _lookup_key_for_row(row)
+                # The request ran outside any write. A paper whose ids changed
+                # meanwhile (an edit, a merge, a resolution) is another question
+                # now: nothing is written for the old ids, and the next run asks
+                # with the new ones (no ledger row for them yet).
+                current = conn.execute(
+                    "SELECT semantic_scholar_id, doi FROM papers WHERE id = ?", (paper_id,)
+                ).fetchone()
+                if current is None or _lookup_key_for_row(current) != lookup_key:
+                    summary["identity_changed"] += 1
+                    processed += 1
+                    continue
+                row_lookup_ids = paper_lookup_ids.get(paper_id, [])
+                paper = next((fetched[item] for item in row_lookup_ids if item in fetched), None)
                 if paper is None:
-                    row_lookup_ids = paper_lookup_ids.get(paper_id, [])
                     retry_errors = [
                         retryable_lookup_errors[item]
                         for item in row_lookup_ids
