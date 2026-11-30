@@ -165,6 +165,25 @@ def _count_s2_fetch_terminal(conn: sqlite3.Connection) -> int:
         return 0
 
 
+def _count_s2_recheck_waiting(conn: sqlite3.Connection) -> int:
+    """Recent papers S2 had no vector for, waiting for their next scheduled ask
+    (`s2_dispatch`): neither an open gap nor final. Health names them in a note."""
+    from alma.services.s2_dispatch import s2_vector_asked_again_later_sql
+
+    try:
+        row = conn.execute(
+            f"""
+            SELECT COUNT(*) AS c
+            FROM papers p
+            WHERE {s2_vector_asked_again_later_sql("p")}
+            AND {maintained_paper_sql("p")}
+            """
+        ).fetchone()
+        return int((row["c"] if row else 0) or 0)
+    except sqlite3.OperationalError:
+        return 0
+
+
 def _count_s2_fetch_candidates(
     conn: sqlite3.Connection,
     *,
@@ -174,10 +193,11 @@ def _count_s2_fetch_candidates(
 ) -> int:
     """Papers Semantic Scholar may still give a vector for (`s2_dispatch`).
 
-    The default counts the whole gap, waiting papers included: what Health shows
-    as fetchable. ``queued_only`` (41.3) keeps the part that is waiting: enqueued
-    and never attempted, deferred with a retry clock running (a 429), or a
-    recent paper whose next recheck is not due yet.
+    The default counts the open gap, papers waiting on a retry clock included:
+    what Health shows as fetchable. ``queued_only`` (41.3) keeps the part that
+    is waiting: enqueued and never attempted, or deferred with a retry clock
+    running (a 429). A recent paper that is only asked again later is not in
+    the gap (`_count_s2_recheck_waiting`).
     ``due_only`` keeps what a fetch run asks now; the callers that decide
     whether to start or continue a run use it, so no run starts for papers that
     all wait on a clock.

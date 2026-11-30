@@ -416,9 +416,14 @@ def _gap_dim_args_queued(
     ok: AssessorOutcome,
     what: str,
     queued: int = 0,
+    queued_text: str = "queued for background enrichment — they run when the app is idle",
+    queued_short: str = "queued for background enrichment",
 ) -> tuple[Severity, str, str]:
     """Like ``_gap_dim_args`` but treats enqueued-but-never-attempted rows as
     background work-in-progress, not a defect (41.3).
+
+    ``queued_text`` / ``queued_short`` say what the waiting part waits for, when
+    it is not the app being idle (a provider's retry time).
 
     When (nearly) the entire gap is queued, the dimension is a calm ``queued``
     state ("N queued — runs when idle"), not a warning — so a freshly-onboarded
@@ -438,12 +443,12 @@ def _gap_dim_args_queued(
         return (
             "ok",
             DIM_QUEUED,
-            f"{q} of {c} are queued for background enrichment — they run when the app is idle.",
+            f"{q} of {c} are {queued_text}.",
         )
     remainder = c - q
     sev, _st, reason = _assess_gap(remainder, total, impact=impact)
     if q > 0:
-        reason = f"{remainder} to fix now · {q} queued for background enrichment. {reason}"
+        reason = f"{remainder} to fix now · {q} {queued_short}. {reason}"
     return sev, DIM_MEASURED, reason
 
 
@@ -969,6 +974,7 @@ def assess_corpus(conn: sqlite3.Connection) -> dict[str, Any]:
         _count_local_specter2_candidates,
         _count_s2_fetch_candidates,
         _count_s2_fetch_terminal,
+        _count_s2_recheck_waiting,
     )
 
     # H-2: every assessor runs through _safe_assess, so a failure becomes a typed
@@ -987,6 +993,7 @@ def assess_corpus(conn: sqlite3.Connection) -> dict[str, Any]:
     coverage = embedding_coverage(conn)  # carries its own ``error`` flag (assessed below)
     s2_missing, s2_ok = _safe_assess("s2_fetch_candidates", lambda: _count_s2_fetch_candidates(conn))
     s2_terminal, _ = _safe_assess("s2_fetch_terminal", lambda: _count_s2_fetch_terminal(conn))
+    s2_asked_later, _ = _safe_assess("s2_recheck_waiting", lambda: _count_s2_recheck_waiting(conn))
     local_computable, local_ok = _safe_assess(
         "local_specter2_candidates", lambda: _count_local_specter2_candidates(conn)
     )
@@ -1273,6 +1280,24 @@ def assess_corpus(conn: sqlite3.Connection) -> dict[str, Any]:
         ok=s2_ok,
         what="Papers that can fetch a Semantic Scholar vector",
         queued=s2_queued,
+        # A refused paper waits for Semantic Scholar's retry time, not for idle.
+        queued_text=(
+            "waiting: queued, or held until Semantic Scholar's retry time "
+            "(it refuses many requests); they are asked again on their own"
+        ),
+        queued_short="waiting (queued, or held until Semantic Scholar's retry time)",
+    )
+    # Recent papers S2 had nothing for: asked again on a schedule, so they are
+    # neither a gap to fix now nor final. Named, never counted as fetchable.
+    from alma.services.s2_dispatch import S2_RECHECK_HORIZON_DAYS, S2_RECHECK_INTERVAL_DAYS
+
+    s2_later = int(s2_asked_later or 0)
+    s2_later_note = (
+        f" {s2_later} recent paper{'s' if s2_later != 1 else ''} Semantic Scholar had no vector for yet "
+        f"{'are' if s2_later != 1 else 'is'} asked again every {S2_RECHECK_INTERVAL_DAYS} days, "
+        f"until {S2_RECHECK_HORIZON_DAYS} days after publication."
+        if s2_later
+        else ""
     )
     dims.append(
         _dimension(
@@ -1289,7 +1314,7 @@ def assess_corpus(conn: sqlite3.Connection) -> dict[str, Any]:
             explanation=(
                 f"{s2_missing} papers have a DOI/S2 id and could fetch a precomputed "
                 "SPECTER2 vector from Semantic Scholar. Papers that Semantic Scholar "
-                "has no vector for fall through to local compute below."
+                "has no vector for fall through to local compute below." + s2_later_note
                 if s2_ok
                 else unmeasured_reason(s2_ok, what="Papers that can fetch a Semantic Scholar vector")
             ),

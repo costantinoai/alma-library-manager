@@ -649,12 +649,29 @@ def run_s2_vector_backfill(
 
         total = len(rows)
         if total == 0:
+            from alma.services.embedding_chain import (
+                _count_s2_fetch_candidates,
+                _count_s2_recheck_waiting,
+            )
+
+            # Nothing is due: say what still waits and for what, so "nothing to
+            # do" is not read as "nothing left".
+            on_clock = _count_s2_fetch_candidates(conn, target_paper_ids=target_ids or None) if not target_ids else 0
+            later = _count_s2_recheck_waiting(conn) if not target_ids else 0
+            parts = ["No papers are due at Semantic Scholar"]
+            if on_clock:
+                parts.append(f"{on_clock} wait for its retry time")
+            if later:
+                parts.append(
+                    f"{later} recent paper{'s' if later != 1 else ''} it had no vector for "
+                    f"{'are' if later != 1 else 'is'} asked again later"
+                )
             set_job_status(
                 job_id,
                 status="completed",
                 processed=0,
                 total=0,
-                message="No papers need S2/SPECTER2 vectors",
+                message="; ".join(parts),
                 finished_at=utcnow().isoformat(),
             )
             return

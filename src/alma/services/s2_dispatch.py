@@ -16,17 +16,18 @@ has vector      an S2-sourced row in `publication_embeddings` for the S2 model
 final           a fetch-status row for the CURRENT lookup key with a status in
                 `S2_VECTOR_FINAL_STATUSES`; asked again only when the key
                 changes (the ids of the paper changed)
-recheck         like final, but the paper is recent and S2 said "not found" or
-                "no vector": S2 indexes new papers weeks after OpenAlex, so
+asked again     like final, but the paper is recent and S2 said "not found" or
+later           "no vector": S2 indexes new papers weeks after OpenAlex, so
                 the answer is asked again every `S2_RECHECK_INTERVAL_DAYS`
                 while the paper is younger than `S2_RECHECK_HORIZON_DAYS`.
                 Derived from the row's `updated_at` and the paper's
-                `publication_date`: no stored clock. Not final.
-waiting         a gap whose S2 clock is running (S2 refused a moment ago), or
-                a recheck whose next ask is not due yet
-due             a gap that is not waiting: never asked, an `error` row whose
-                clock has passed, a deferred row stored without a clock, or a
-                recheck whose interval has passed
+                `publication_date`: no stored clock. Until the interval has
+                passed the paper is NOT an open gap (S2 has nothing to give
+                now) and not final either; Health names it apart.
+waiting         an open gap whose S2 clock is running (S2 refused a moment ago)
+due             an open gap with no clock running: never asked, an `error` row
+                whose clock has passed, a deferred row stored without a clock,
+                or a recent paper whose recheck interval has passed
 ==============  ==============================================================
 
 ``gap`` = waiting + due = what Health shows as fetchable. ``due`` = what a
@@ -128,34 +129,44 @@ def s2_vector_recheck_due_sql(alias: str = "p") -> str:
     )
 
 
+def s2_vector_recheck_waiting_sql(alias: str = "p") -> str:
+    """A recent paper S2 had nothing for, whose next ask is not due yet."""
+    return f"({s2_vector_recheck_sql(alias)} AND NOT {s2_vector_recheck_due_sql(alias)})"
+
+
 def s2_vector_final_sql(alias: str = "p") -> str:
     """S2 gave a final answer without a vector for the paper's current ids."""
     return f"({_answer_row_sql(alias, S2_VECTOR_FINAL_STATUSES)} AND NOT {s2_vector_recheck_sql(alias)})"
 
 
 def s2_vector_gap_sql(alias: str = "p") -> str:
-    """S2 may still give this paper a vector: waiting papers included."""
+    """An open gap: S2 can be asked for this paper's vector, now or when its clock ends.
+
+    A recent paper that is only asked again later is not in it: S2 has answered
+    and has nothing to give until the next ask.
+    """
     return (
         f"({s2_channel_sql(alias)} AND NOT {s2_vector_stored_sql(alias)} "
-        f"AND NOT {s2_vector_final_sql(alias)})"
-    )
-
-
-def _s2_waiting_sql(alias: str = "p") -> str:
-    return (
-        f"({s2_retry_clock_sql(alias)} "
-        f"OR ({s2_vector_recheck_sql(alias)} AND NOT {s2_vector_recheck_due_sql(alias)}))"
+        f"AND NOT {s2_vector_final_sql(alias)} AND NOT {s2_vector_recheck_waiting_sql(alias)})"
     )
 
 
 def s2_vector_waiting_sql(alias: str = "p") -> str:
-    """A gap that waits: its S2 clock is running, or its next recheck is not due."""
-    return f"({s2_vector_gap_sql(alias)} AND {_s2_waiting_sql(alias)})"
+    """An open gap whose S2 clock is running."""
+    return f"({s2_vector_gap_sql(alias)} AND {s2_retry_clock_sql(alias)})"
 
 
 def s2_vector_due_sql(alias: str = "p") -> str:
-    """A gap S2 is asked about now."""
-    return f"({s2_vector_gap_sql(alias)} AND NOT {_s2_waiting_sql(alias)})"
+    """An open gap S2 is asked about now."""
+    return f"({s2_vector_gap_sql(alias)} AND NOT {s2_retry_clock_sql(alias)})"
+
+
+def s2_vector_asked_again_later_sql(alias: str = "p") -> str:
+    """No S2 vector, and the only thing left is the next scheduled ask (Health's note)."""
+    return (
+        f"({s2_channel_sql(alias)} AND NOT {s2_vector_stored_sql(alias)} "
+        f"AND {s2_vector_recheck_waiting_sql(alias)})"
+    )
 
 
 def s2_passed_clocks_sql() -> str:
