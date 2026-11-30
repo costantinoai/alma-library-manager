@@ -9,6 +9,10 @@ backfill, local SPECTER2 fill) shares the same lifecycle:
    ``set_job_status(status='queued', operation_key=...)``, log the
    queued event, and call ``schedule_immediate`` with the runner.
 
+Steps 1 and the stamp of step 2 run under one process lock
+(:func:`start_or_join`), so two callers cannot both read "none" and each
+start a job. One process owns the scheduler (one uvicorn worker).
+
 The scheduler module is imported lazily so this helper stays importable
 from CLI / test contexts where the FastAPI app isn't wired. Returns
 ``None`` when the scheduler can't be loaded; callers treat that as a
@@ -17,6 +21,7 @@ no-op.
 from __future__ import annotations
 
 import hashlib
+import threading
 import uuid
 from collections.abc import Callable, Iterable, Mapping
 from datetime import timedelta
@@ -43,7 +48,22 @@ def target_scoped_operation_key(
     return f"{operation_key}:{scope}:{digest}"
 
 
-def schedule_with_envelope(
+_launch_lock = threading.RLock()
+"""Held from "is a job active for this key" until the new row is published.
+
+Re-entrant, so a status hook that launches a follow-on cannot deadlock. Never
+taken while holding the scheduler's status lock, and released before the
+runner is handed to the scheduler: only the lookup and one status write run
+under it.
+"""
+
+
+def schedule_with_envelope(**kwargs: Any) -> str | None:
+    """:func:`start_or_join` for callers that only need the job id."""
+    return start_or_join(**kwargs)[0]
+
+
+def start_or_join(
     *,
     operation_key: str,
     job_id_prefix: str,
@@ -58,11 +78,14 @@ def schedule_with_envelope(
     log_data: Mapping[str, Any] | None = None,
     extra_status_fields: Mapping[str, Any] | None = None,
     start_after: timedelta | None = None,
-) -> str | None:
+) -> tuple[str | None, bool]:
     """Schedule ``runner_factory(job_id)`` under an idempotent Activity job.
 
-    Returns the active or newly-queued ``job_id``; returns ``None`` when
-    the scheduler is not importable (e.g., during tests or CLI tools).
+    Returns ``(job_id, joined)``: the active job and ``True`` when one was
+    already in flight for ``operation_key``, else the newly queued job and
+    ``False``. ``(None, False)`` when the scheduler is not importable (e.g.,
+    during tests or CLI tools). Finding and publishing are one step: of two
+    callers at once, one starts the job and the other joins it.
 
     Optional kwargs let callers stamp:
 
@@ -85,13 +108,7 @@ def schedule_with_envelope(
             set_job_status,
         )
     except Exception:
-        return None
-
-    existing = find_active_job(operation_key)
-    if existing:
-        return str(existing.get("job_id") or "") or None
-
-    job_id = f"{job_id_prefix}_{uuid.uuid4().hex[:10]}"
+        return None, False
 
     status_kwargs: dict[str, Any] = {
         "status": "queued",
@@ -107,7 +124,14 @@ def schedule_with_envelope(
         status_kwargs["parent_job_id"] = parent_job_id
     if extra_status_fields:
         status_kwargs.update(extra_status_fields)
-    set_job_status(job_id, **status_kwargs)
+
+    with _launch_lock:
+        existing = find_active_job(operation_key)
+        if existing:
+            return str(existing.get("job_id") or "") or None, True
+        job_id = f"{job_id_prefix}_{uuid.uuid4().hex[:10]}"
+        # Published before the lock is released: the next caller finds this row.
+        set_job_status(job_id, **status_kwargs)
 
     log_payload: dict[str, Any] = {}
     if chain_id is not None:
@@ -136,6 +160,6 @@ def schedule_with_envelope(
             result={"resume_at": resume_at.isoformat(), "message": text},
         )
         run_job_later(job_id, runner_factory(job_id), delay_seconds=start_after.total_seconds())
-        return job_id
+        return job_id, False
     schedule_immediate(job_id, runner_factory(job_id))
-    return job_id
+    return job_id, False
