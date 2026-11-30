@@ -2327,15 +2327,29 @@ def refuse_newer_database(db_path: Path) -> None:
     _refuse_if_newer(version, db_path)
 
 
+#: ``PRAGMA application_id`` of a FRESH database while its bootstrap DDL runs
+#: ("ALMB"). Set before the first table is created, cleared by the stamp. A file
+#: that still carries it was cut short mid-bootstrap: it is a half-built
+#: current-shape database, never an old one (118 defect 28).
+_BOOTSTRAP_IN_PROGRESS_ID = 0x414C4D42
+
+
+def _bootstrap_in_progress(conn: sqlite3.Connection) -> bool:
+    return int(conn.execute("PRAGMA application_id").fetchone()[0]) == _BOOTSTRAP_IN_PROGRESS_ID
+
+
 def stamp_schema_version(conn: sqlite3.Connection) -> None:
     """Pin ``user_version`` to ``SCHEMA_VERSION`` without running anything.
 
     Called at the end of ``init_db_schema`` so a FRESH database (whose
     bootstrap DDL just created the current shape) never replays the
-    legacy migrations. No-op on an already-stamped DB.
+    legacy migrations. No-op on an already-stamped DB. Also clears the
+    bootstrap mark: the file is complete from here on.
     """
     if _get_user_version(conn) < SCHEMA_VERSION:
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+    if _bootstrap_in_progress(conn):
+        conn.execute("PRAGMA application_id = 0")
 
 
 def apply_pending_migrations(conn: sqlite3.Connection) -> None:
@@ -2344,7 +2358,12 @@ def apply_pending_migrations(conn: sqlite3.Connection) -> None:
     Call once at startup, before the bootstrap DDL asserts indexes.
     Fresh databases (no ``papers`` table) are skipped entirely — the
     bootstrap DDL creates the current shape and ``stamp_schema_version``
-    pins the version afterwards.
+    pins the version afterwards. A fresh database is marked first
+    (``_BOOTSTRAP_IN_PROGRESS_ID``): if the bootstrap is cut short, the next
+    start finds the mark, skips the migrations again and lets the bootstrap
+    DDL (idempotent) finish the file. Without the mark a half-built file,
+    which has a ``papers`` table and no stamp, was read as an old database
+    and every legacy migration replayed on it (118 defect 28).
 
     Each migration commits individually and advances ``user_version``;
     a failure raises (startup aborts loudly) and leaves the version at
@@ -2355,8 +2374,16 @@ def apply_pending_migrations(conn: sqlite3.Connection) -> None:
     _refuse_if_newer(version, conn.execute("PRAGMA database_list").fetchone()[2])
     if version == SCHEMA_VERSION:
         return
+    if _bootstrap_in_progress(conn):
+        # A first start cut short: still a fresh database. Bootstrap DDL finishes it.
+        logger.warning("Database bootstrap was interrupted earlier; completing it now")
+        return
     if not _table_exists(conn, "papers"):
         # Fresh database: nothing to migrate FROM. Bootstrap DDL owns it.
+        # Marked before the first table exists, so a cut-short bootstrap is
+        # recognised on the next start. Committed at once: it must outlive a crash.
+        conn.execute(f"PRAGMA application_id = {_BOOTSTRAP_IN_PROGRESS_ID}")
+        conn.commit()
         return
     for mig_version, name, fn in MIGRATIONS:
         if mig_version <= version:
