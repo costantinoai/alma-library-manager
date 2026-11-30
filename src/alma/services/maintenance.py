@@ -531,9 +531,13 @@ def _run_corpus_backfill_stale(job_id: str, cap: int, target_paper_ids=None, par
         try:
             from alma.api.routes.authors import _refresh_author_cache_impl
 
+            from alma.api.scheduler import settle_stray_write
+
             # The refresh commits its own write sections; nothing is pending
-            # when it returns (traced, ledger 122 step 2).
+            # when it returns (traced, ledger 122 step 2). If that ever stops
+            # holding, the write is saved and reported.
             _refresh_author_cache_impl(conn2, author_id, mode="deep", job_id=child_id)
+            settle_stray_write(conn2, child_id, after="the author refresh")
             set_job_status(child_id, status="completed", finished_at=utcnow().isoformat())
             done += 1
             add_job_log(job_id, f"{name}: backfill completed", step="author_done")

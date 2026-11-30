@@ -49,7 +49,7 @@ from apscheduler.triggers.date import DateTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
 from alma.core.concurrency import enter_job_fanout
-from alma.core.db_write import write_section
+from alma.core.db_write import save_stray_write, write_section
 from alma.core.operations.batch_outcome import settle_batch_fields
 from alma.core.redaction import redact_sensitive_data, redact_sensitive_text
 from alma.core.time import utcnow
@@ -2691,7 +2691,9 @@ def refresh_recommendations_periodic() -> None:
                 if result is None:
                     raise LookupError(f"lens {lens['id']} not found (deleted during the run)")
                 # refresh_lens_recommendations commits its own write sections;
-                # nothing is pending here (traced, ledger 122 step 2).
+                # nothing is pending here (traced, ledger 122 step 2). If that
+                # ever stops holding, the write is saved and reported.
+                settle_stray_write(conn, lens_job_id, after="the lens refresh")
                 inserted = (result or {}).get("inserted", 0)
                 total_inserted += inserted
                 lens_results.append(
@@ -3058,7 +3060,9 @@ def maintain_citation_graph_periodic() -> None:
         try:
             references = backfill_missing_publication_references(conn, limit=500)
             # backfill_missing_publication_references commits its own upsert
-            # sections; nothing is pending here (traced, ledger 122 step 2).
+            # sections; nothing is pending here (traced, ledger 122 step 2). If
+            # that ever stops holding, the write is saved and reported.
+            settle_stray_write(conn, job_id, after="the reference backfill")
             # Golden rule 3: each stage leaves a step log with its counts, so a
             # run that did nothing is visibly a run that did nothing.
             add_job_log(
@@ -3555,6 +3559,27 @@ def _raise_if_cancel_checkpoint(job_id: str, *, step: str | None = None) -> None
         return
     if st.get("cancel_requested") and str(st.get("status") or "").lower() not in _TERMINAL_STATUSES:
         raise JobCancelled(str(st.get("message") or "Operation cancelled"))
+
+
+def settle_stray_write(conn: sqlite3.Connection, job_id: str | None, *, after: str) -> bool:
+    """After a step that commits its own writes: save and REPORT anything it left unsaved.
+
+    The job-side half of `db_write.save_stray_write`: the write is kept, and the
+    job's Activity log gets an error naming the step, so the defect is seen
+    instead of the data being dropped when the job closes its connection.
+    """
+    if not save_stray_write(conn, label=after):
+        return False
+    if job_id:
+        add_job_log(
+            job_id,
+            f"A write was still unsaved after {after}. It was saved now; "
+            "the step must save its own writes (defect, please report).",
+            level="ERROR",
+            step="stray_write",
+            data={"after": after},
+        )
+    return True
 
 
 def add_job_log(

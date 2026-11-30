@@ -511,6 +511,29 @@ def commit_unless_gated(conn: sqlite3.Connection, *, label: str = "db write") ->
     commit_with_retry(conn, label=label)
 
 
+def save_stray_write(conn: sqlite3.Connection, *, label: str) -> bool:
+    """Save a write a finished step left unsaved on its caller's connection.
+
+    A step that writes must commit its own :func:`write_section`. A caller that
+    owns the connection calls this after such a step: nothing pending is the
+    normal case and returns ``False``. A pending write is a defect in the step,
+    and the two quiet endings are both wrong: closing the connection drops the
+    write (lost data, no trace), committing it without a word hides the defect.
+    So it is committed (with lock retry), logged as an error, and ``True`` goes
+    back so the caller reports it where the owner looks (the job's Activity log,
+    `scheduler.settle_stray_write`).
+
+    Inside a write unit of this thread the unit owns the commit: ``False``.
+    """
+    if not conn.in_transaction or gate_held_by_current_thread():
+        return False
+    logger.error(
+        "stray write after %s: saved by the caller; the step must commit its own write section", label
+    )
+    commit_with_retry(conn, label=f"stray write after {label}")
+    return True
+
+
 def run_write_unit(
     conn: sqlite3.Connection,
     unit: Callable[[], T],
