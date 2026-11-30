@@ -1296,7 +1296,10 @@ def assess_corpus(conn: sqlite3.Connection) -> dict[str, Any]:
                 if s2_ok
                 else unmeasured_reason(s2_ok, what="Papers that can fetch a Semantic Scholar vector")
             ),
-            impact="Fetched vectors are higher quality than local fallbacks and need no GPU.",
+            # Not "higher quality": measured 2026-11-30 on 300 papers, the local
+            # SPECTER2 model gives the same vectors as Semantic Scholar (cosine
+            # median 1.0000). What a fetched vector saves is the computing.
+            impact="A fetched vector is the same as a locally computed one and costs no local computing.",
             repair_task="s2_vector",
             # Tried + terminal at S2 (no vector / unmatched): not re-fetched — only
             # local compute can help. Split out so they don't read as actionable here.
