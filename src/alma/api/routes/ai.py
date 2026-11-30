@@ -317,7 +317,7 @@ def _build_ai_feature_registry(
 
 def _build_s2_backfill_status(conn: sqlite3.Connection, model: str) -> dict:
     """Return S2 vector backfill eligibility counts for the corpus."""
-    from alma.services.s2_dispatch import s2_vector_final_sql
+    from alma.services.s2_dispatch import s2_lookup_key_sql, s2_vector_final_sql
 
     fetch_status_available = table_exists(conn, "publication_embedding_fetch_status")
     try:
@@ -405,7 +405,7 @@ def _build_s2_backfill_status(conn: sqlite3.Connection, model: str) -> dict:
               ON fs.paper_id = p.id
              AND fs.model = ?
              AND fs.source = 'semantic_scholar'
-             AND fs.lookup_key = lower(trim(COALESCE(p.semantic_scholar_id, ''))) || '|' || lower(trim(COALESCE(p.doi, '')))
+             AND fs.lookup_key = {s2_lookup_key_sql('p')}
             WHERE NOT EXISTS (
                 SELECT 1 FROM publication_embeddings pe
                 WHERE pe.paper_id = p.id AND pe.model = ?

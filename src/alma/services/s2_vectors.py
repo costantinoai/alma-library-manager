@@ -332,7 +332,12 @@ def defer_s2_vector(
     clock, for the caller to book the retry (:func:`schedule_vector_retry`).
     """
     from alma.core.fetch_outcome import SourceRequestError
-    from alma.services.corpus_rehydrate import RETRYABLE_STATUS, S2_SOURCE, write_ledger
+    from alma.services.corpus_rehydrate import (
+        RETRYABLE_STATUS,
+        S2_FIELDS_KEY,
+        S2_SOURCE,
+        write_ledger,
+    )
     from alma.services.retry_policy import TRANSIENT_RETRY_AFTER, source_error_retry
 
     if isinstance(exc, SourceRequestError):
@@ -357,7 +362,7 @@ def defer_s2_vector(
         status=RETRYABLE_STATUS,
         reason=reason,
         fields_filled=[],
-        fields_key="s2_paper_v1",
+        fields_key=S2_FIELDS_KEY,
         retry_after=retry_after,
     )
     return retry_after

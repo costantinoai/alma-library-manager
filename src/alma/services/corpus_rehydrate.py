@@ -68,6 +68,8 @@ OPENALEX_WORKS_FIELDS_KEY = (
 )
 TERMINAL_STATUSES = {"enriched", "unchanged", "terminal_no_match"}
 RETRYABLE_STATUS = "retryable_error"
+# The S2 row's `fields_key`: a row written for another field set is asked again.
+S2_FIELDS_KEY = "s2_paper_v1"
 # How long to wait before re-fetching an OpenAlex work that returned no
 # new fields last time. OpenAlex backfills abstracts months after first
 # indexing (especially for ARVO / Journal of Vision proceedings and other
@@ -480,10 +482,10 @@ def _select_s2_candidates(
     if limit is not None:
         params.append(max(1, int(limit)))
         limit_clause = "LIMIT ?"
-    lookup_expr = (
-        "lower(trim(COALESCE(p.semantic_scholar_id, ''))) || '|' || "
-        "lower(trim(COALESCE(p.doi, '')))"
-    )
+    # The one S2 rule (`s2_dispatch`): which papers S2 can be asked about, and
+    # which of them are due for metadata now.
+    from alma.services.s2_dispatch import s2_channel_sql, s2_metadata_due_sql
+
     return conn.execute(
         f"""
         SELECT
@@ -500,24 +502,8 @@ def _select_s2_candidates(
          AND es.purpose = ?
         WHERE {maintained_paper_sql('p')}
           {target_clause}
-          AND (
-              COALESCE(NULLIF(TRIM(p.doi), ''), '') != ''
-              OR COALESCE(NULLIF(TRIM(p.semantic_scholar_id), ''), '') != ''
-          )
-          AND (
-              es.paper_id IS NULL
-              OR COALESCE(es.lookup_key, '') != {lookup_expr}
-              OR COALESCE(es.fields_key, '') != 's2_paper_v1'
-              OR COALESCE(es.status, '') IN ('pending', 'queued')
-              OR (
-                  es.status IN ('{RETRYABLE_STATUS}', 'unchanged')
-                  AND (es.next_retry_at IS NULL OR es.next_retry_at <= ?)
-              )
-              OR COALESCE(es.status, '') NOT IN (
-                  'enriched', 'unchanged', 'terminal_no_match',
-                  '{RETRYABLE_STATUS}', 'pending', 'queued'
-              )
-          )
+          AND {s2_channel_sql('p')}
+          AND {s2_metadata_due_sql('es', 'p')}
         ORDER BY
             CASE WHEN COALESCE(NULLIF(TRIM(p.tldr), ''), '') = '' THEN 0 ELSE 1 END,
             CASE WHEN COALESCE(NULLIF(TRIM(p.abstract), ''), '') = '' THEN 0 ELSE 1 END,
@@ -877,7 +863,7 @@ def _run_s2_batched_phase(
                         status="terminal_no_match",
                         reason=terminal_reason or "s2_no_match",
                         fields_filled=[],
-                        fields_key="s2_paper_v1",
+                        fields_key=S2_FIELDS_KEY,
                     )
                     # The vector job would ask S2 the same question again.
                     store_s2_no_match(
@@ -903,7 +889,7 @@ def _run_s2_batched_phase(
                         status=RETRYABLE_STATUS,
                         reason=str(exc),
                         fields_filled=[],
-                        fields_key="s2_paper_v1",
+                        fields_key=S2_FIELDS_KEY,
                         retry_after=TRANSIENT_RETRY_AFTER,
                     )
                     summary["retryable_error"] += 1
@@ -934,7 +920,7 @@ def _run_s2_batched_phase(
                     status=status_value,
                     reason=reason,
                     fields_filled=fields_filled,
-                    fields_key="s2_paper_v1",
+                    fields_key=S2_FIELDS_KEY,
                     retry_after=retry,
                 )
                 processed += 1
@@ -3054,7 +3040,7 @@ def enqueue_pending_hydration(
     if has_s2 or has_doi:
         sources_to_queue.append((
             S2_SOURCE,
-            "s2_paper_v1",
+            S2_FIELDS_KEY,
             _s2_lookup_key_for_values(
                 str(row["semantic_scholar_id"] or ""),
                 str(row["doi"] or ""),

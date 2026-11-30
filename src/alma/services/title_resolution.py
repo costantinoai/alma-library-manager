@@ -469,6 +469,7 @@ def _apply_resolution(
     """
     from alma.application.ingest import IngestItem, merge_into_paper
     from alma.services.corpus_rehydrate import (
+        S2_FIELDS_KEY,
         S2_SOURCE,
         _s2_lookup_key_for_values,
         _upsert_enrichment_status,
@@ -544,7 +545,7 @@ def _apply_resolution(
             status="enriched",
             reason="title_resolution_inline_merge",
             fields_filled=fields,
-            fields_key="s2_paper_v1",
+            fields_key=S2_FIELDS_KEY,
         )
     counters["resolved_via_openalex" if oa is not None else "resolved_via_s2"] += 1
     if vector == "stored":

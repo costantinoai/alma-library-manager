@@ -33,7 +33,7 @@ from __future__ import annotations
 
 from alma.ai.embedding_sources import EMBEDDING_SOURCE_SEMANTIC_SCHOLAR
 from alma.discovery.semantic_scholar import S2_SPECTER2_MODEL
-from alma.services.corpus_rehydrate import s2_retry_clock_sql
+from alma.services.corpus_rehydrate import RETRYABLE_STATUS, S2_FIELDS_KEY, s2_retry_clock_sql
 from alma.services.s2_vectors import TERMINAL_FETCH_STATUSES
 
 S2_VECTOR_FINAL_STATUSES: tuple[str, ...] = tuple(sorted(TERMINAL_FETCH_STATUSES))
@@ -98,3 +98,29 @@ def s2_vector_waiting_sql(alias: str = "p") -> str:
 def s2_vector_due_sql(alias: str = "p") -> str:
     """A gap S2 is asked about now."""
     return f"({s2_vector_gap_sql(alias)} AND NOT {s2_retry_clock_sql(alias)})"
+
+
+def s2_metadata_due_sql(ledger_alias: str = "es", alias: str = "p") -> str:
+    """The S2 metadata row of a paper is due now. Takes ONE bound value: the time.
+
+    ``ledger_alias`` is the caller's LEFT JOIN of `paper_enrichment_status` on
+    the S2 source and the metadata purpose. Due: no row yet; the row was
+    written for other ids or another field set; enqueued; deferred or
+    "unchanged" with a clock that has passed or was never stored (rows of
+    older versions); or a status this version does not know.
+    """
+    es = ledger_alias
+    return f"""(
+        {es}.paper_id IS NULL
+        OR COALESCE({es}.lookup_key, '') != {s2_lookup_key_sql(alias)}
+        OR COALESCE({es}.fields_key, '') != '{S2_FIELDS_KEY}'
+        OR COALESCE({es}.status, '') IN ('pending', 'queued')
+        OR (
+            {es}.status IN ('{RETRYABLE_STATUS}', 'unchanged')
+            AND ({es}.next_retry_at IS NULL OR {es}.next_retry_at <= ?)
+        )
+        OR COALESCE({es}.status, '') NOT IN (
+            'enriched', 'unchanged', 'terminal_no_match',
+            '{RETRYABLE_STATUS}', 'pending', 'queued'
+        )
+    )"""
