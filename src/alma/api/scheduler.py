@@ -213,16 +213,42 @@ def worker_process_alive(status: dict) -> bool:
     return _pid_runs_marker(pid, str(status.get("worker_marker") or ""))
 
 
-def job_worker_is_alive(status: dict) -> bool:
-    """Is SOMETHING still advancing this job — a local thread or a child process?
+def _start_clock_id(job_id: str) -> str:
+    """The scheduler id of the clock `run_job_later` books for ``job_id``."""
+    return f"{job_id}__resume"
 
-    The single predicate the orphan sweep consults before closing a row. Both
-    halves matter: `has_running_thread` covers ordinary in-process runners,
+
+def has_pending_start_clock(job_id: str) -> bool:
+    """True when THIS process's scheduler holds a start clock for ``job_id``.
+
+    `run_job_later` books that clock for a job that must wait: a retry on a
+    provider's clock, a paused run's resume. Until it fires the job has no
+    thread and writes nothing, yet it will run. The clock lives in memory, so
+    after a restart the answer is False and the row is a real orphan.
+    """
+    # Read the scheduler this process already has; never start one for a lookup.
+    if not job_id or _scheduler is None:
+        return False
+    try:
+        return _scheduler.get_job(_start_clock_id(job_id)) is not None
+    except Exception as exc:
+        logger.debug("Start-clock lookup failed for %s: %s", job_id, exc)
+        return False
+
+
+def job_worker_is_alive(status: dict) -> bool:
+    """Is SOMETHING still advancing this job: a thread, a child process or a start clock?
+
+    The single predicate for "quiet, but not dead": the orphan sweep consults it
+    before closing a row and `find_active_job` before calling a row gone.
+    `has_running_thread` covers ordinary in-process runners,
     `worker_process_alive` covers process-isolated graph builds (including ones
-    adopted across a restart).
+    adopted across a restart), `has_pending_start_clock` covers a job booked to
+    start later (118 defect 37: the sweep cancelled every booked retry while it
+    waited for its 10-minute clock).
     """
     job_id = str(status.get("job_id") or "")
-    return has_running_thread(job_id) or worker_process_alive(status)
+    return has_running_thread(job_id) or worker_process_alive(status) or has_pending_start_clock(job_id)
 
 
 def kill_job_thread(job_id: str) -> bool:
@@ -429,6 +455,19 @@ def _is_stale_active_status(status: dict, stale_after_seconds: int = 300) -> boo
     # against naive UTC wall-clock so the 300 s stale threshold is
     # meaningful regardless of local timezone.
     return utcnow() - stamp > timedelta(seconds=max(1, int(stale_after_seconds)))
+
+
+def _is_abandoned(status: dict, stale_after_seconds: int = 300) -> bool:
+    """An active-looking row that nothing is advancing: quiet too long AND no worker or clock behind it.
+
+    A quiet job is not a dead job. Long CPU-bound work (a corpus layout fit) can
+    run for many minutes between status writes, and a booked retry writes
+    nothing until its clock fires. Closing such a row cancels it AND frees its
+    operation_key, so the next caller starts a duplicate: the 5-minute rebuild
+    loop on the corpus author network (2026-07-25/26) and the cancelled retries
+    of 118 defect 37. Needs ``status["job_id"]``.
+    """
+    return _is_stale_active_status(status, stale_after_seconds) and not job_worker_is_alive(status)
 
 
 def _persist_job_status(job_id: str, status: dict) -> None:
@@ -2058,20 +2097,8 @@ def _reap_orphan_jobs_now(stale_after_seconds: int = 300) -> int:
             stale_jobs = []
             for row in rows:
                 job = _row_to_status(row)
-                if not _is_stale_active_status(job, stale_after_seconds):
-                    continue
-                # A quiet job is not a dead job. Long CPU-bound work (a corpus
-                # layout fit) can run for many minutes between status writes,
-                # and closing its row here used to cancel it AND free its
-                # operation_key dedup, so the client's next poll started a
-                # duplicate build — the 5-minute rebuild loop observed on the
-                # corpus author network (2026-07-25/26). Only close a row when
-                # nothing is advancing it.
-                if job_worker_is_alive(job):
-                    logger.debug(
-                        "Orphan sweep: %s is quiet but its worker is alive; leaving it",
-                        job.get("job_id"),
-                    )
+                # Only close a row when nothing is advancing it (`_is_abandoned`).
+                if not _is_abandoned(job, stale_after_seconds):
                     continue
                 stale_jobs.append(job)
             if stale_jobs:
@@ -3454,23 +3481,21 @@ def find_active_job(operation_key: str) -> dict | None:
     """Read the latest active job by operation key without writing or scheduling.
 
     Active statuses are ``queued``, ``scheduled``, and ``running``.
-    Stale rows are excluded without changing them. Startup and the periodic
-    orphan sweep own cleanup; stored-data GETs also use this lookup.
+    Abandoned rows (`_is_abandoned`: quiet too long with no worker or start
+    clock behind them) are excluded without changing them. Startup and the
+    periodic orphan sweep own cleanup; stored-data GETs also use this lookup.
     """
     if not operation_key:
         return None
-    candidates: list[tuple[str, dict]] = []
     with _job_lock:
-        candidates.extend(
-            (job_id, st)
+        active = [
+            (job_id, dict(st))
             for job_id, st in _job_status.items()
-            if st.get("operation_key") == operation_key
-            and st.get("status") in _ACTIVE_STATUSES
-            and not _is_stale_active_status(st)
-        )
-    for st in _load_active_statuses_from_db(operation_key):
-        if not _is_stale_active_status(st):
-            candidates.append((str(st.get("job_id")), st))
+            if st.get("operation_key") == operation_key and st.get("status") in _ACTIVE_STATUSES
+        ]
+    active.extend((str(st.get("job_id")), st) for st in _load_active_statuses_from_db(operation_key))
+    # Liveness is looked up outside `_job_lock`: it asks the scheduler.
+    candidates = [(job_id, st) for job_id, st in active if not _is_abandoned({**st, "job_id": job_id})]
     if not candidates:
         return None
     candidates.sort(key=lambda item: str(item[1].get("updated_at") or ""))
@@ -3883,13 +3908,28 @@ def run_job_later(job_id: str, func: Callable[[], object], *, delay_seconds: flo
     """
     run_at = datetime.now() + timedelta(seconds=max(1.0, float(delay_seconds)))
     get_scheduler().add_job(
-        schedule_immediate,
+        _start_after_clock,
         trigger=DateTrigger(run_date=run_at),
         args=[job_id, func],
-        id=f"{job_id}__resume",
+        id=_start_clock_id(job_id),
         replace_existing=True,
         misfire_grace_time=3600,
     )
+
+
+def _start_after_clock(job_id: str, func: Callable[[], object]) -> bool:
+    """The start clock of ``job_id`` has fired: hand the job to a worker.
+
+    The row has been quiet for the whole wait and its clock is gone once this
+    returns, so a `scheduled` row is stamped `queued` first. That gives it the
+    grace of any freshly queued job while it waits for a free worker; without
+    the stamp the orphan sweep could close it between the clock and the worker.
+    A row cancelled during the wait is left as it is (`schedule_immediate`'s
+    wrapper ends it).
+    """
+    if (get_job_status(job_id) or {}).get("status") == "scheduled":
+        set_job_status(job_id, status="queued")
+    return schedule_immediate(job_id, func)
 
 
 def _is_deferred(status: dict) -> bool:
