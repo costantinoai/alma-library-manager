@@ -11,7 +11,7 @@ full_suite_paths = [
 ]
 
 [groups.authors]
-tests = ["test_core_control_inventory_contract.py", "test_author_*.py", "test_authors_*.py", "test_affiliation_*.py", "test_follow_author_*.py", "test_dedup_orcid_*.py", "test_secondary_author_*.py", "test_suggestion_dedup.py", "test_get_purity_followed_authors.py", "test_scholar_refresh_*.py", "test_request_path_network_exceptions.py", "test_http_sdk_call_ledger.py"]
+tests = ["test_core_control_inventory_contract.py", "test_author_*.py", "test_authors_*.py", "test_affiliation_*.py", "test_follow_author_*.py", "test_dedup_orcid_*.py", "test_secondary_author_*.py", "test_suggestion_dedup.py", "test_get_purity_followed_authors.py", "test_scholar_refresh_*.py", "test_request_path_network_exceptions.py", "test_http_sdk_call_ledger.py", "test_migration_*.py"]
 sources = ["src/alma/api/routes/authors.py", "src/alma/application/author*.py", "src/alma/application/followed_authors.py", "src/alma/services/author*.py", "src/alma/core/author*.py", "src/alma/core/fetcher.py", "src/alma/core/scholar_access.py"]
 
 [groups.discovery]
