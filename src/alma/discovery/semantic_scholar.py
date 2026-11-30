@@ -146,6 +146,24 @@ def _response_detail(resp: Any) -> str:
         return (getattr(resp, "text", "") or "")[:300]
 
 
+# `POST /paper/batch` answers 400 with this text when it knows NONE of the ids
+# sent. Checked against the live API (2026-11-30): two well-formed unknown DOIs
+# get it; one unknown plus one known get 200 with a null row.
+_NO_KNOWN_PAPER_IDS_MARKER = "no valid paper ids given"
+
+
+def is_no_known_paper_ids_error(resp: Any) -> bool:
+    """True when S2 answered a paper batch with "none of these ids is known".
+
+    The verdict covers every id of the request, like a null row for each: all
+    are "not found", in the one call already made. Reading it as "one id may be
+    bad" split the batch down to single ids, up to 2k-1 calls for k unknown
+    papers (118 defect 38).
+    """
+    status = getattr(resp, "status_code", None)
+    return status == 400 and _NO_KNOWN_PAPER_IDS_MARKER in _response_detail(resp).lower()
+
+
 def is_field_contract_error(resp: Any) -> bool:
     """True when S2 rejected the REQUEST's field list, not the ids in it.
 
@@ -537,6 +555,8 @@ def _resilient_batch(
       stops.
     - 429, 5xx, transport errors: retryable.
     - Oversized response: split; the ids are fine.
+    - 400 "No valid paper ids given": S2 knows none of the ids; all are "not
+      found", no split (`is_no_known_paper_ids_error`).
     - Any other 4xx may be one bad id: split down to single ids; a single id that
       still fails is terminal.
 
@@ -635,6 +655,12 @@ def _resilient_batch(
             retryable.update(chunk)
             if status == 429:
                 rate_limited.update(chunk)
+            return
+
+        # S2 knows none of these ids: the answer a null row gives, for all of them.
+        if is_no_known_paper_ids_error(resp):
+            not_found.update(chunk)
+            terminal.update(chunk)
             return
 
         # Remaining client errors may be identifier-specific. Isolate the id.
