@@ -243,6 +243,15 @@ def run_embedding_computation(
         target_clause = ""
         if target_ids:
             target_clause = f"AND p.id IN ({','.join('?' for _ in target_ids)})"
+        # Order of work (owner): Library, reading list and rated papers, then the
+        # Feed's window, then the rest; inside a tier the newest fetch first.
+        from alma.services.work_priority import paper_priority_tier_sql, priority_tier_params
+
+        order_clause = (
+            f"ORDER BY {paper_priority_tier_sql('p')}, "
+            "COALESCE(p.fetched_at, p.updated_at, p.created_at, '') DESC, p.id ASC"
+        )
+        order_params: list[object] = list(priority_tier_params())
         limit_clause = ""
         limit_params: list[object] = []
         if limit is not None:
@@ -263,10 +272,10 @@ def run_embedding_computation(
                 {standalone_filter}
                 {local_specter2_text_filter}
                 {target_clause}
-                ORDER BY COALESCE(p.fetched_at, p.updated_at, p.created_at, '') DESC, p.id ASC
+                {order_clause}
                 {limit_clause}
                 """,
-                [storage_model, *target_ids, *limit_params],
+                [storage_model, *target_ids, *order_params, *limit_params],
             ).fetchall()
         elif scope == "stale":
             # A paper is "stale" for the active model if it has vectors under
@@ -286,10 +295,10 @@ def run_embedding_computation(
                 {standalone_filter}
                 {local_specter2_text_filter}
                 {target_clause}
-                ORDER BY COALESCE(p.fetched_at, p.updated_at, p.created_at, '') DESC, p.id ASC
+                {order_clause}
                 {limit_clause}
                 """,
-                [storage_model, storage_model, *target_ids, *limit_params],
+                [storage_model, storage_model, *target_ids, *order_params, *limit_params],
             ).fetchall()
         elif scope == "all":
             rows = conn.execute(
@@ -300,10 +309,10 @@ def run_embedding_computation(
                 {standalone_filter}
                 {local_specter2_text_filter}
                 {target_clause}
-                ORDER BY COALESCE(p.fetched_at, p.updated_at, p.created_at, '') DESC, p.id ASC
+                {order_clause}
                 {limit_clause}
                 """,
-                [*target_ids, *limit_params],
+                [*target_ids, *order_params, *limit_params],
             ).fetchall()
         else:
             rows = conn.execute(
@@ -316,10 +325,10 @@ def run_embedding_computation(
                 {standalone_filter}
                 {local_specter2_text_filter}
                 {target_clause}
-                ORDER BY COALESCE(p.fetched_at, p.updated_at, p.created_at, '') DESC, p.id ASC
+                {order_clause}
                 {limit_clause}
                 """,
-                [storage_model, *target_ids, *limit_params],
+                [storage_model, *target_ids, *order_params, *limit_params],
             ).fetchall()
 
         total = len(rows)
