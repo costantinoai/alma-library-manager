@@ -34,14 +34,15 @@ def prepare_publication_embedding_text(title: str, abstract: str) -> str:
     return prepare_text_specter2(title or "", abstract or "")
 
 
-#: A small machine (the ONNX embedder of the lite image: about 2.8 s per paper on
-#: one thread of a Raspberry Pi 4) fills in slices: one job embeds this many
-#: papers or runs this long, ends, and the next slice starts after the pause.
-#: Whatever waits for quiet gets it every few minutes, and nothing is one job of
-#: hours. The torch backend is not sliced: a GPU fills thousands in seconds.
-SMALL_BACKEND_SLICE_PAPERS = 50
+#: A small machine (the ONNX embedder of the lite image: 0.12 s per paper on one
+#: thread of the Raspberry Pi 4, measured 2026-12-01) fills in slices: one job
+#: embeds this many papers or runs this long, ends, and the next slice starts
+#: after a short breath. Whatever waits for quiet gets it every few minutes, and
+#: nothing is one job of hours; the fill also stops at once when the owner uses
+#: the app. The torch backend is not sliced: a GPU fills thousands in seconds.
+SMALL_BACKEND_SLICE_PAPERS = 2000
 SMALL_BACKEND_SLICE_SECONDS = 300.0
-SMALL_BACKEND_SLICE_PAUSE_S = 60.0
+SMALL_BACKEND_SLICE_PAUSE_S = 5.0
 _FILL_OPERATION_KEY = "embeddings.local_specter2_fill"
 
 

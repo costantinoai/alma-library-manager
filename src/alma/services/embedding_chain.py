@@ -497,8 +497,8 @@ def schedule_post_s2_chain(
             f"Local SPECTER2 fill auto-queued for "
             f"{min(candidates, local_limit or candidates)} candidate(s)"
         ),
-        # A small machine works in slices: the next one waits a moment, so
-        # whatever waits for quiet gets it (`embeddings.SMALL_BACKEND_SLICE_PAUSE_S`).
+        # A small machine works in slices: the next one starts after a short
+        # breath, so a waiting job gets its turn (`embeddings.SMALL_BACKEND_SLICE_PAUSE_S`).
         start_after=start_after,
         runner_factory=_runner_factory,
         log_data={
