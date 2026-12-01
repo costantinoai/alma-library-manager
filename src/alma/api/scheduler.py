@@ -1490,6 +1490,20 @@ def anchored_next_run(
 # ---------------------------------------------------------------------------
 
 
+def _resume_time_ahead(result_json: object, now: datetime) -> bool:
+    """True when a row's ``result.resume_at`` is still in the future."""
+    try:
+        result = json.loads(result_json) if isinstance(result_json, str) else (result_json or {})
+        resume_at = datetime.fromisoformat(str(result.get("resume_at") or ""))
+    except (TypeError, ValueError, AttributeError):
+        return False
+    if resume_at.tzinfo is None and now.tzinfo is not None:
+        resume_at = resume_at.replace(tzinfo=now.tzinfo)
+    elif resume_at.tzinfo is not None and now.tzinfo is None:
+        resume_at = resume_at.replace(tzinfo=None)
+    return resume_at > now
+
+
 def active_job_namespaces(
     conn: sqlite3.Connection, *, exclude_operation_key: str | None = None
 ) -> tuple[set[str], int]:
@@ -1502,18 +1516,25 @@ def active_job_namespaces(
     background sweep re-checking the gate doesn't count itself as "another op"."""
     try:
         rows = conn.execute(
-            "SELECT operation_key FROM operation_status "
+            "SELECT operation_key, status, result_json FROM operation_status "
             "WHERE status IN ('queued', 'scheduled', 'running', 'cancelling')"
         ).fetchall()
     except sqlite3.OperationalError:
         return set(), 0
     exclude = str(exclude_operation_key or "")
+    now = utcnow()
     namespaces: set[str] = set()
     total = 0
     for row in rows:
-        key = str((row["operation_key"] if isinstance(row, sqlite3.Row) else row[0]) or "")
+        key = str(row[0] or "")
         # A periodic run's envelope is not work; what it starts is counted itself.
         if not key or (exclude and key == exclude) or is_periodic_envelope(key):
+            continue
+        # A row waiting for its start time (a retry on a provider's clock, a paused
+        # run's resume) holds no thread and no writer until then. Counting it kept
+        # the Pi's local fill from ever starting while S2 retries were booked
+        # (ledger 123): it counts again once its time has come.
+        if str(row[1] or "") == "scheduled" and _resume_time_ahead(row[2], now):
             continue
         total += 1
         namespaces.add(key.split(".", 1)[0].split(":", 1)[0])
