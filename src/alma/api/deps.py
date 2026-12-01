@@ -130,6 +130,12 @@ def default_ai_provider() -> str:
 
     if all(module_available(m) for m in ("adapters", "transformers", "torch", "numpy")):
         return "local"
+    # No torch, but the converted SPECTER2 model of the lite image is there
+    # (ledger 121): the small ONNX embedder is the local provider.
+    from alma.discovery import onnx_embedder
+
+    if onnx_embedder.model_present():
+        return "local"
     return "none"
 
 

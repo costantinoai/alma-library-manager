@@ -196,7 +196,14 @@ def get_active_provider(conn: sqlite3.Connection) -> LocalEmbeddingProvider | No
     from alma.core.compute_profile import is_light
 
     if is_light(conn):
-        return None  # light profile: no AI computation, whatever is selected
+        # Light profile: no torch and no heavy computation, whatever is
+        # selected. The one local computation it runs is the small ONNX
+        # embedder of the lite image (ledger 121): a paper Semantic Scholar has
+        # no vector for still gets one. `ai.provider = none` switches it off.
+        provider = LocalEmbeddingProvider(
+            model_key=_read_setting(conn, "ai.local_model", DEFAULT_LOCAL_MODEL)
+        )
+        return provider if provider.backend == ONNX_BACKEND else None
     # Keep optional imports aligned with the dependency env selected in Settings.
     activate_dependency_environment(conn)
 
@@ -209,16 +216,27 @@ def get_active_provider(conn: sqlite3.Connection) -> LocalEmbeddingProvider | No
     return provider
 
 
+def light_can_embed() -> bool:
+    """Light mode has a local embedder on this machine: the ONNX model, and no torch needed.
+
+    The capability, whatever `ai.provider` says: the embedding task exists and
+    Settings shows the switch. Whether it RUNS is `get_active_provider`.
+    """
+    return LocalEmbeddingProvider().backend == ONNX_BACKEND
+
+
 def light_mode_reason(conn: sqlite3.Connection) -> str | None:
-    """In words for the user, why no AI computation runs: light mode, or None.
+    """In words for the user, why no vector can be computed: light mode, or None.
 
     The ONE message every refused AI action shows (compute vectors, semantic
-    search, the Health task), so the reason reads the same everywhere.
+    search, the Health task), so the reason reads the same everywhere. Not
+    given where light mode has its own embedder (`light_can_embed`): there the
+    reason, if any, is that the provider is switched off.
     """
     from alma.core.compute_profile import compute_profile_status
 
     status = compute_profile_status(conn)
-    if status.profile != "light":
+    if status.profile != "light" or light_can_embed():
         return None
     if status.forced_by_env:
         return "AI is off: this server runs in light mode (set by its operator)."

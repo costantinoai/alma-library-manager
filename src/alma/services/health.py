@@ -1242,7 +1242,13 @@ def assess_corpus(conn: sqlite3.Connection) -> dict[str, Any]:
     # fixed). Fetching Semantic Scholar vectors is network work and stays.
     from alma.core.compute_profile import is_light
 
+    # "light" here = no local vectors are computed on this machine. Light mode
+    # with its own embedder switched on (ledger 121) is checked like full.
     light = is_light(conn)
+    if light:
+        from alma.ai.providers import get_active_provider
+
+        light = get_active_provider(conn) is None
     if not light:
         dims.append(
             _dimension(

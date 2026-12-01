@@ -530,7 +530,6 @@ def _run_corpus_backfill_stale(job_id: str, cap: int, target_paper_ids=None, par
         conn2 = open_db_connection()
         try:
             from alma.api.routes.authors import _refresh_author_cache_impl
-
             from alma.api.scheduler import settle_stray_write
 
             # The refresh commits its own write sections; nothing is pending
@@ -2327,14 +2326,17 @@ def _last_success_at(conn: sqlite3.Connection, operation_key: str) -> str | None
 def task_in_profile(conn: sqlite3.Connection, task: MaintenanceTask) -> bool:
     """Whether ``task`` exists on this compute profile.
 
-    Light mode has no local AI: a task that needs an embedding provider is not
-    listed, planned, counted or run there (task 101). Everything that fetches
-    or repairs data, including Semantic Scholar vectors, stays.
+    Light mode has no heavy local AI: a task that needs an embedding provider is
+    not listed, planned, counted or run there (task 101), unless the machine has
+    light mode's own embedder (the ONNX model of the lite image, ledger 121).
+    Everything that fetches or repairs data, including Semantic Scholar vectors,
+    stays.
     """
     if "embedding_provider" in task.requirements:
+        from alma.ai.providers import light_can_embed
         from alma.core.compute_profile import is_light
 
-        return not is_light(conn)
+        return not is_light(conn) or light_can_embed()
     return True
 
 

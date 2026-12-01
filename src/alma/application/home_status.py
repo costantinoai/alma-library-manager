@@ -579,14 +579,15 @@ def assess(db: sqlite3.Connection, *, now: datetime | None = None) -> list[dict[
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=timezone.utc)
 
+    from alma.ai.providers import get_active_provider
     from alma.core.compute_profile import is_light
 
     pills: list[dict[str, Any]] = [
         _automation(db),
         _feed(db, now=moment),
         _discovery(db, now=moment),
-        # Light mode runs no local AI: the vector pill is not shown at all.
-        *([] if is_light(db) else [_embeddings(db)]),
+        # Light mode without its own embedder computes no vectors: no vector pill.
+        *([] if is_light(db) and get_active_provider(db) is None else [_embeddings(db)]),
         _inbox_pill(db, now=moment),
         *addons.home_pills(db, moment),
         *_supplier_pills(db, now=moment),

@@ -99,6 +99,14 @@ def is_available() -> bool:
     return backend_status()[0]
 
 
+def model_present() -> bool:
+    """The runtime packages and the model files are there. No checksum: for defaults read at import."""
+    folder = model_dir()
+    return all(module_available(name) for name in _REQUIRED_MODULES) and all(
+        (folder / name).is_file() for name in (MODEL_FILE, TOKENIZER_FILE, SUMS_FILE)
+    )
+
+
 class OnnxSpecterEmbedder:
     """Lazy SPECTER2 embedder on ONNX Runtime. One instance per process."""
 

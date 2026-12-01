@@ -2208,6 +2208,42 @@ def _m_0065_drop_osf_components(conn: sqlite3.Connection) -> None:
     logger.info("drop_osf_components: deleted %d OSF project components", deleted)
 
 
+def _m_0066_ai_provider_local_on_lite_with_onnx(conn: sqlite3.Connection) -> None:
+    """Turn the local embedder on once where the lite image now has one (ledger 121).
+
+    Until this version a machine without torch stored ``ai.provider = 'none'``
+    at its first start: there was nothing local to run. The lite image now
+    carries SPECTER2 as an ONNX model, and a new database on it defaults to
+    ``local`` (`deps.default_ai_provider`). This flips an EXISTING ``none`` to
+    ``local`` when that model is present and the machine has no torch, as
+    migration 31 did for torch machines (D19): the stored ``none`` was the old
+    default there, not a choice. Runs once (versioned), so a ``none`` chosen
+    afterwards in Settings sticks. ``ALMA_DEFAULT_AI_PROVIDER`` is respected.
+    No schema change.
+    """
+    import os
+
+    from alma.ai.import_state import module_available
+    from alma.discovery import onnx_embedder
+
+    if not _table_exists(conn, "discovery_settings"):
+        return
+    override = os.environ.get("ALMA_DEFAULT_AI_PROVIDER", "").strip().lower()
+    if override in ("none", "local"):
+        if override == "local":
+            conn.execute(
+                "UPDATE discovery_settings SET value = 'local' WHERE key = 'ai.provider' AND value = 'none'"
+            )
+        return
+    if all(module_available(m) for m in ("adapters", "transformers", "torch", "numpy")):
+        return  # a torch machine: migration 31's case, and a 'none' there is a choice
+    if not onnx_embedder.model_present():
+        return
+    conn.execute(
+        "UPDATE discovery_settings SET value = 'local' WHERE key = 'ai.provider' AND value = 'none'"
+    )
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "papers_columns", _m_0001_papers_columns),
     (2, "papers_status_relabels", _m_0002_papers_status_relabels),
@@ -2274,6 +2310,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (63, "papers_ingest_tier", _m_0063_papers_ingest_tier),
     (64, "papers_external_ids", _m_0064_papers_external_ids),
     (65, "drop_osf_components", _m_0065_drop_osf_components),
+    (66, "ai_provider_local_on_lite_with_onnx", _m_0066_ai_provider_local_on_lite_with_onnx),
 ]
 
 #: The schema version a fully-migrated (or freshly-bootstrapped) DB carries.
