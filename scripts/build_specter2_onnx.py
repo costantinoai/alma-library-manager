@@ -7,9 +7,11 @@ ONNX with the `[CLS]` vector as its one output, and quantised to 8-bit. The
 result runs on a small machine without torch (ONNX Runtime, about 330 MB of
 memory on a Raspberry Pi 4).
 
-The output folder gets `model.onnx`, `tokenizer.json`, `SHA256SUMS`, and the
-`LICENSE` and `README.md` of `third_party/specter2-onnx/` (Apache 2.0 text and
-the statement of changes that the license asks for).
+The output folder gets `model.onnx`, `tokenizer.json`, `selftest.json` (one
+text and the vector this model gives for it on the build machine: the app
+recomputes it at first load and refuses to run where the result differs),
+`SHA256SUMS`, and the `LICENSE` and `README.md` of `third_party/specter2-onnx/`
+(Apache 2.0 text and the statement of changes that the license asks for).
 
 Needs torch, transformers, adapters, onnx and onnxruntime. It runs at build
 time only (a Docker build stage, or a developer's machine); nothing of it is
@@ -22,6 +24,7 @@ Usage: build_specter2_onnx.py <out_dir> [--offline]
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
 import sys
@@ -35,6 +38,10 @@ ADAPTER_KEY = "specter2"
 MAX_TOKENS = 512
 OPSET = 14
 NOTICES = Path(__file__).resolve().parents[1] / "third_party" / "specter2-onnx"
+SELFTEST_TEXT = (
+    "Attention is all you need[SEP]We propose a network architecture based solely on attention "
+    "mechanisms, dispensing with recurrence and convolutions entirely."
+)
 
 
 def _sha256(path: Path) -> str:
@@ -109,7 +116,29 @@ def main(argv: list[str]) -> int:
     shutil.copyfile(Path(base_dir) / "tokenizer.json", out / "tokenizer.json")
     for name in ("LICENSE", "README.md"):
         shutil.copyfile(NOTICES / name, out / name)
-    sums = "".join(f"{_sha256(out / name)}  {name}\n" for name in ("model.onnx", "tokenizer.json"))
+
+    # The reference vector: this very file, run as the app runs it.
+    import numpy as np
+    import onnxruntime
+    from tokenizers import Tokenizer
+
+    plain = Tokenizer.from_file(str(out / "tokenizer.json"))
+    plain.enable_truncation(max_length=MAX_TOKENS)
+    plain.no_padding()
+    item = plain.encode(SELFTEST_TEXT)
+    session = onnxruntime.InferenceSession(str(out / "model.onnx"), providers=["CPUExecutionProvider"])
+    vector = session.run(["cls"], {
+        "input_ids": np.asarray([item.ids], dtype=np.int64),
+        "attention_mask": np.asarray([item.attention_mask], dtype=np.int64),
+        "token_type_ids": np.asarray([item.type_ids], dtype=np.int64),
+    })[0][0]
+    (out / "selftest.json").write_text(
+        json.dumps({"text": SELFTEST_TEXT, "vector": [round(float(x), 6) for x in vector]})
+    )
+
+    sums = "".join(
+        f"{_sha256(out / name)}  {name}\n" for name in ("model.onnx", "tokenizer.json", "selftest.json")
+    )
     (out / "SHA256SUMS").write_text(sums)
     print(sums, end="")
     print(f"wrote {out} ({(out / 'model.onnx').stat().st_size} bytes of model)")

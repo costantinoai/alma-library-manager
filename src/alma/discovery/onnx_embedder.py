@@ -34,6 +34,12 @@ DEFAULT_MODEL_DIR = "/opt/alma/models/specter2-onnx"
 MODEL_FILE = "model.onnx"
 TOKENIZER_FILE = "tokenizer.json"
 SUMS_FILE = "SHA256SUMS"
+SELFTEST_FILE = "selftest.json"
+#: Lowest cosine between the reference vector of the model folder and what this
+#: machine computes for the same text. The same file on another CPU differs in
+#: the last digits only; a runtime that mishandles the 8-bit kernels gives
+#: unrelated vectors (measured under ARM emulation: cosine about -0.07).
+SELFTEST_MIN_COSINE = 0.98
 EMBEDDING_DIM = 768
 _REQUIRED_MODULES = ("onnxruntime", "tokenizers", "numpy")
 
@@ -84,7 +90,7 @@ def _check_folder(folder: Path) -> tuple[bool, str]:
         parts = line.split()
         if len(parts) == 2:
             expected[parts[1].lstrip("*")] = parts[0]
-    for name in (MODEL_FILE, TOKENIZER_FILE):
+    for name in (MODEL_FILE, TOKENIZER_FILE, SELFTEST_FILE):
         path = folder / name
         if not path.is_file():
             return False, f"{name} is missing in {folder}"
@@ -103,7 +109,7 @@ def model_present() -> bool:
     """The runtime packages and the model files are there. No checksum: for defaults read at import."""
     folder = model_dir()
     return all(module_available(name) for name in _REQUIRED_MODULES) and all(
-        (folder / name).is_file() for name in (MODEL_FILE, TOKENIZER_FILE, SUMS_FILE)
+        (folder / name).is_file() for name in (MODEL_FILE, TOKENIZER_FILE, SELFTEST_FILE, SUMS_FILE)
     )
 
 
@@ -154,6 +160,14 @@ class OnnxSpecterEmbedder:
             tokenizer = Tokenizer.from_file(str(folder / TOKENIZER_FILE))
             tokenizer.enable_truncation(max_length=self._max_length)
             tokenizer.no_padding()
+            problem = _selftest_problem(folder, session, tokenizer)
+            if problem:
+                # Wrong vectors are worse than none: they would be stored and
+                # ranked on. The backend is off for this process, with the reason.
+                with _lock:
+                    _checked[str(folder)] = (False, problem)
+                logger.error("SPECTER2 ONNX model refused: %s", problem)
+                raise RuntimeError(f"SPECTER2 ONNX model cannot be used: {problem}")
             self._session, self._tokenizer = session, tokenizer
             logger.info("SPECTER2 ONNX model loaded from %s (%d thread(s))", folder, self._threads)
             return session, tokenizer
@@ -163,19 +177,51 @@ class OnnxSpecterEmbedder:
         import numpy as np
 
         session, tokenizer = self._load()
-        vectors = []
         # One text per run, never a padded batch: with 8-bit weights a padded
         # batch gives slightly different vectors than the same texts alone
         # (measured: cosine down to 0.995), and one CPU thread gains nothing
         # from batching. A paper's vector must not depend on its neighbours.
-        for text in texts:
-            item = tokenizer.encode(str(text or "").strip() or "empty")
-            feeds = {
-                "input_ids": np.asarray([item.ids], dtype=np.int64),
-                "attention_mask": np.asarray([item.attention_mask], dtype=np.int64),
-                "token_type_ids": np.asarray([item.type_ids], dtype=np.int64),
-            }
-            vectors.append(session.run(["cls"], feeds)[0][0])
+        vectors = [_run_one(session, tokenizer, str(text or "").strip() or "empty") for text in texts]
         if not vectors:
             return np.zeros((0, EMBEDDING_DIM), dtype=np.float32)
         return np.asarray(np.stack(vectors), dtype=np.float32)
+
+
+def _run_one(session, tokenizer, text: str):
+    import numpy as np
+
+    item = tokenizer.encode(text)
+    feeds = {
+        "input_ids": np.asarray([item.ids], dtype=np.int64),
+        "attention_mask": np.asarray([item.attention_mask], dtype=np.int64),
+        "token_type_ids": np.asarray([item.type_ids], dtype=np.int64),
+    }
+    return session.run(["cls"], feeds)[0][0]
+
+
+def _selftest_problem(folder: Path, session, tokenizer) -> str | None:
+    """Recompute the folder's reference vector on this machine; a reason when it differs.
+
+    The checksum says the file is the one that was built. It cannot say that
+    this machine's runtime computes with it correctly: under ARM emulation the
+    same file gave vectors unrelated to the right ones. One text, once per
+    process, before any paper is embedded.
+    """
+    import json
+
+    import numpy as np
+
+    try:
+        reference = json.loads((folder / SELFTEST_FILE).read_text())
+        expected = np.asarray(reference["vector"], dtype=np.float32)
+        got = np.asarray(_run_one(session, tokenizer, str(reference["text"])), dtype=np.float32)
+    except Exception as exc:
+        return f"its self-test could not run ({type(exc).__name__}: {exc})"
+    denominator = float(np.linalg.norm(expected) * np.linalg.norm(got))
+    cosine = float(expected @ got) / denominator if denominator > 0 and expected.shape == got.shape else 0.0
+    if cosine < SELFTEST_MIN_COSINE:
+        return (
+            f"this machine computes a wrong vector with it (self-test cosine {cosine:.3f}, "
+            f"needs {SELFTEST_MIN_COSINE}); no vector is computed here"
+        )
+    return None

@@ -37,7 +37,8 @@ The tokenizer file (`tokenizer.json`) is copied unchanged from `allenai/specter2
 | `tokenizer.json` | the tokenizer of `allenai/specter2_base`, unchanged |
 | `LICENSE` | Apache License 2.0 |
 | `README.md` | this file |
-| `SHA256SUMS` | checksums of `model.onnx` and `tokenizer.json`, checked before the model is used |
+| `selftest.json` | one text and the vector the model gives for it on the build machine; recomputed at first load, and the model is not used where the result differs |
+| `SHA256SUMS` | checksums of `model.onnx`, `tokenizer.json` and `selftest.json`, checked before the model is used |
 
 ## Not part of ALMa's own license
 
