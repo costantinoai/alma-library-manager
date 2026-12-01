@@ -2244,6 +2244,48 @@ def _m_0066_ai_provider_local_on_lite_with_onnx(conn: sqlite3.Connection) -> Non
     )
 
 
+def _m_0067_s2_no_match_asked_again_once(conn: sqlite3.Connection) -> None:
+    """Ask Semantic Scholar once more about every paper it "did not know" (ledger 120).
+
+    Until this version the S2 metadata phase matched an answer by the `paperId`
+    and DOI S2 returned, not by the id it had asked with. S2 answers a merged
+    paper's old id under its new one and often returns no DOI, so the answer
+    matched no paper and the paper was stored as unknown to S2: a final
+    ``terminal_no_match`` row in the metadata ledger, plus an ``unmatched``
+    vector row that is final for a paper older than a year
+    (`s2_dispatch.S2_RECHECK_HORIZON_DAYS`). Such a paper kept no S2 vector and
+    no S2 summary. A stored mark does not say whether it was right, so all of
+    them go: with no ledger row the paper is due again under the ordinary rule
+    (`s2_dispatch.s2_metadata_due_sql`), is asked in the usual batches (500 ids
+    a request), and a paper S2 really does not know gets its mark back, this
+    time from an answer matched by the asked id. The vector job's own
+    ``unmatched`` rows stay: it always matched by the asked id. Runs once
+    (versioned). No schema change.
+    """
+    if not _table_exists(conn, "paper_enrichment_status"):
+        return
+    suspects = """
+        SELECT paper_id FROM paper_enrichment_status
+        WHERE source = 'semantic_scholar' AND purpose = 'metadata'
+          AND status = 'terminal_no_match'
+    """
+    if _table_exists(conn, "publication_embedding_fetch_status"):
+        conn.execute(
+            f"""
+            DELETE FROM publication_embedding_fetch_status
+            WHERE source = 'semantic_scholar' AND status = 'unmatched'
+              AND paper_id IN ({suspects})
+            """
+        )
+    conn.execute(
+        """
+        DELETE FROM paper_enrichment_status
+        WHERE source = 'semantic_scholar' AND purpose = 'metadata'
+          AND status = 'terminal_no_match'
+        """
+    )
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "papers_columns", _m_0001_papers_columns),
     (2, "papers_status_relabels", _m_0002_papers_status_relabels),
@@ -2311,6 +2353,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (64, "papers_external_ids", _m_0064_papers_external_ids),
     (65, "drop_osf_components", _m_0065_drop_osf_components),
     (66, "ai_provider_local_on_lite_with_onnx", _m_0066_ai_provider_local_on_lite_with_onnx),
+    (67, "s2_no_match_asked_again_once", _m_0067_s2_no_match_asked_again_once),
 ]
 
 #: The schema version a fully-migrated (or freshly-bootstrapped) DB carries.
