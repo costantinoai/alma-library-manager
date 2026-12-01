@@ -753,7 +753,6 @@ Constants nothing reads. They do nothing and can go.
 <!-- inventory: constant -->
 | Control | Defined in | Default | Read by | Controls | Calibrate | Exposed | Status |
 |---|---|---|---|---|---|---|---|
-| `_GRAPH_WARMUP_DELAY_SECONDS` | `src/alma/api/scheduler.py` | `90` | Nothing | Delay of the removed map warm-up. | no measure | nowhere | no-op |
 
 ## Frontend preferences
 

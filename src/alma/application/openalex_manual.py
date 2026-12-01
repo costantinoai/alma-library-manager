@@ -497,39 +497,6 @@ def _find_existing_paper(
     ).fetchone()
 
 
-def _decorate_result(db: sqlite3.Connection, normalized_work: dict) -> dict:
-    openalex_id = str(normalized_work.get("openalex_id") or "").strip()
-    doi = str(normalized_work.get("doi") or "").strip()
-    title = str(normalized_work.get("title") or "").strip()
-    year_raw = normalized_work.get("year")
-    try:
-        year = int(year_raw) if year_raw not in (None, "") else None
-    except (TypeError, ValueError):
-        year = None
-    existing = _find_existing_paper(
-        db,
-        openalex_id=openalex_id,
-        doi=doi,
-        title=title,
-        year=year,
-    )
-    return {
-        "openalex_id": openalex_id,
-        "title": title,
-        "authors": str(normalized_work.get("authors") or "").strip(),
-        "abstract": str(normalized_work.get("abstract") or "").strip(),
-        "year": normalized_work.get("year"),
-        "publication_date": normalized_work.get("publication_date"),
-        "journal": str(normalized_work.get("journal") or "").strip(),
-        "doi": doi,
-        "url": str(normalized_work.get("pub_url") or "").strip(),
-        "cited_by_count": int(normalized_work.get("num_citations") or 0),
-        "paper_id": str((existing["id"] if existing else "") or "") or None,
-        "paper_status": str((existing["status"] if existing else "") or "") or None,
-        "in_library": bool(existing and str(existing["status"] or "") == "library"),
-    }
-
-
 def _build_personal_scorer(db: sqlite3.Connection):
     settings = load_settings(db)
     positive, negative = get_rated_publications(db)

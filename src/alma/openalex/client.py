@@ -1518,15 +1518,6 @@ _WORKS_SELECT_FIELDS = ",".join([
     "ids",
 ])
 
-# Lean select for candidate SCORING paths (title/identity matching reads only
-# title, doi, year, authors, citations). The full 25-field projection pulls
-# `abstract_inverted_index` / `referenced_works` / `counts_by_year` for
-# nothing on those paths — same credit cost, but ~10× the payload.
-_WORKS_SCORING_SELECT = ",".join([
-    "id", "doi", "display_name", "publication_year", "publication_date",
-    "authorships", "cited_by_count",
-])
-
 #: OpenAlex LIST answers (``/works?filter=`` / ``?search=``) carry at most this
 #: many authorships per work; a single-work answer carries them all. Verified
 #: live 2026-11-07 (ledger 106 step 3): one paper had 2,932 authorships alone

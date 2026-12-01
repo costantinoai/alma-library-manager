@@ -103,10 +103,6 @@ _ORPHAN_REAP_MESSAGE = "Orphaned across process restart; auto-cancelled"
 # clears while the user is still looking at it, long enough to stay clear of the
 # 300 s staleness threshold that protects a genuinely in-flight job.
 _ORPHAN_REAP_INTERVAL_MINUTES = 5
-# Delay before the startup map warm-up fires. Long enough to be clear of
-# bootstrap/migrations and the first page load, short enough that a fresh
-# install has its maps before the user finishes onboarding.
-_GRAPH_WARMUP_DELAY_SECONDS = 90
 _ORPHAN_REAP_ERROR = (
     "Backend process restarted or exited while this job was running; "
     "ALMa marked the abandoned worker as cancelled on the next startup. "
@@ -3110,24 +3106,6 @@ def maintain_citation_graph_periodic() -> None:
         add_job_log(
             job_id, f"Fatal error: {type(exc).__name__}: {exc}", step="fatal", level="error"
         )
-
-
-
-
-
-
-# Staleness that the ordinary idle gate must not be allowed to postpone forever.
-# A never-built view means the user is looking at a "Building…" plate with
-# nothing behind it; an overdue one has already been deferred for a full extra
-# age window. Both escalate to the weaker gate (yield to the USER, not to every
-# background sibling), so a busy machine still converges.
-_URGENT_STALE_REASONS = {"never_built", "age_overdue"}
-
-
-
-
-
-
 
 
 def _operation_log_retention_days() -> int:
