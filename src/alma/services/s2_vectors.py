@@ -499,12 +499,12 @@ def apply_s2_answer(
     """
     from alma.application.ingest import merge_into_paper, s2_work
 
-    filled = [
-        str(name)
-        for name in merge_into_paper(
-            conn, str(row["id"]), s2_work(paper), path=path, source="semantic_scholar"
-        ).fields_filled
-    ]
+    merged = merge_into_paper(conn, str(row["id"]), s2_work(paper), path=path, source="semantic_scholar")
+    filled = [str(name) for name in merged.fields_filled]
+    # The DOI S2 gave may have folded this row into the paper that already had it
+    # (`persist` merge mode): the vector belongs to the paper that stays.
+    if merged.root_id and merged.root_id != str(row["id"]):
+        row = conn.execute("SELECT * FROM papers WHERE id = ?", (merged.root_id,)).fetchone() or row
     return filled, store_s2_vector_answer(conn, row=row, paper=paper, lookup_ids=lookup_ids)
 
 

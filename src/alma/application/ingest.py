@@ -1268,6 +1268,9 @@ def _column_values(work: Mapping[str, Any]) -> dict[str, Any]:
         return next((work.get(n) for n in names if work.get(n) not in (None, "")), None)
 
     doi = normalize_doi(_text_of(first("doi"))) or normalize_doi(_text_of(work.get("canonical_doi")))
+    # One stored spelling: a DOI is case-insensitive, OpenAlex sends it lower-case and
+    # Semantic Scholar in the publisher's capitals; the twin lookup compares the stored text.
+    doi = doi.lower() if doi else doi
     title = clean(work.get("title"))
     url = _text_of(first("pub_url", "url"))
     values: dict[str, Any] = {
@@ -1666,7 +1669,16 @@ def persist(
                 continue
             filled = _merge_row(conn, item.paper_id, values, authoritative=authoritative)
             result = PersistResult(item.key, "matched", item.paper_id, item.paper_id, fields_filled=filled)
-            result.sidecars = _write_sidecars(conn, upsert_work_sidecars, item.paper_id, item.work, result)
+            if "doi" in filled:
+                # A DOI the row did not have is a new identity: the row may be a second
+                # record of a paper already stored under that DOI (two OpenAlex records,
+                # one found by its MAG id; ledger 123). Settle it as a new row is settled.
+                result.root_id = settle_new_paper_group(
+                    conn, item.paper_id, doi=None, reason=f"merge_doi:{path}", is_new=True
+                )
+            # A row that just folded into its twin is inert: its sidecars would be orphans.
+            if result.root_id in (None, item.paper_id):
+                result.sidecars = _write_sidecars(conn, upsert_work_sidecars, item.paper_id, item.work, result)
             outcome.results.append(result)
             continue
         if not values.get("title"):
