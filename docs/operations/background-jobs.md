@@ -282,6 +282,7 @@ Some jobs run on a schedule, not just on demand:
 | Inbox capture sweep | every 5 min (light: 15 min) | `INBOX_SWEEP_INTERVAL_MINUTES` |
 | Health snapshots, forced rebuild | every 30 min (light: 2 h) | `ALMA_HEALTH_SNAPSHOT_INTERVAL_MINUTES` |
 | Pending hydration drain | every 15 min (light: 6 h) | `ALMA_HYDRATION_DRAIN_INTERVAL_MINUTES` |
+| Local vector fill check | every 15 min (light: 15 min) | `ALMA_LOCAL_FILL_CHECK_INTERVAL_MINUTES` |
 | Author suggestion refresh check | every 6 h (light: 24 h) | `ALMA_AUTHOR_SUGGESTION_REFRESH_INTERVAL_HOURS` |
 | Idle maintenance healer | every hour (light: 6 h) | `ALMA_IDLE_MAINTENANCE_INTERVAL_HOURS` |
 | Scoring calibration | every 12 h (light: 7 days) | Settings `schedule.scoring_calibration_interval_hours` |

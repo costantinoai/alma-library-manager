@@ -86,6 +86,7 @@ profile.
 | `SCHOLAR_RETRY_DELAYS` | `20,40,60` | Comma-separated retry backoff (seconds) for external fetches. |
 | `ALMA_AUTHOR_SUGGESTION_REFRESH_INTERVAL_HOURS` | `6` (light: `24`) | How often suggested authors are recomputed in the background. |
 | `ALMA_HYDRATION_DRAIN_INTERVAL_MINUTES` | `15` (light: `360`) | How often the pending-hydration ledger is drained (the sweep that fills missing metadata, abstracts and identifiers). |
+| `ALMA_LOCAL_FILL_CHECK_INTERVAL_MINUTES` | `15` (light: `15`) | How often ALMa checks for papers it can embed on this machine and starts the local vector fill. |
 | `ALMA_IDLE_MAINTENANCE_INTERVAL_HOURS` | `1` (light: `6`) | How often idle-time maintenance (vacuum, checkpoint, reconciliation) may run. |
 | `ALMA_HEALTH_SNAPSHOT_INTERVAL_MINUTES` | `30` (light: `120`) | How often Health rebuilds every snapshot whatever its fingerprint says (minimum 5). Changes refresh it sooner anyway: a save or a finished job asks for one refresh, at most one a minute, and only views whose inputs moved are rebuilt. |
 | `ALMA_OPERATION_LOG_RETENTION_DAYS` | unset | Trim `operation_logs` older than N days during maintenance. Unset keeps everything. |

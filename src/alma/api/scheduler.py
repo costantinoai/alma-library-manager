@@ -956,6 +956,11 @@ def _cadence_jobs() -> dict[str, tuple]:
             "Resumes the coalescing hydration dispatcher every {interval} {unit} "
             "when durable ledger rows are pending",
         ),
+        "local_fill_check": (
+            local_fill_check_periodic,
+            "Local vector fill check",
+            "Starts the local SPECTER2 fill every {interval} {unit} when papers can be embedded here",
+        ),
         "refresh_author_suggestions": (
             refresh_author_suggestions_periodic,
             "Periodic author suggestion refresh",
@@ -2425,6 +2430,7 @@ def setup_scheduler() -> None:
     # the durable ledgers hold pending rows, so work enqueued before a restart
     # resumes under ONE dispatcher. Idempotent (find_active_job), low cadence.
     register_cadence_job(sched, "hydration_drain")
+    register_cadence_job(sched, "local_fill_check")
 
     # Resume self-rescheduling sweeps that the previous process orphaned
     # mid-run (the reaper above cancelled them but cannot re-arm their
@@ -3398,7 +3404,6 @@ def drain_pending_hydration_periodic() -> dict | None:
             clear_post_hydration_chain_pending,
             is_post_hydration_chain_pending,
             schedule_post_hydration_chain,
-            schedule_post_s2_chain,
         )
 
         conn2 = open_db_connection()
@@ -3431,16 +3436,7 @@ def drain_pending_hydration_periodic() -> dict | None:
                             lambda: clear_post_hydration_chain_pending(conn2),
                             label="clear post-hydration chain pending",
                         )
-            # Coverage-driven LOCAL convergence (task 47 P9): fill has-abstract
-            # papers still missing an active-model vector that the ledger-driven
-            # chain misses — papers whose S2 stage cleared the ledger BEFORE the
-            # local provider was enabled, or that slipped the chain.
-            # `schedule_post_s2_chain` is the canonical local-fill scheduler: it
-            # self-skips when the provider isn't local SPECTER2 or there are no
-            # candidates, and is idempotent by operation key — a cheap COUNT when
-            # converged, a bounded batched job only when there's real residual.
-            if ok:
-                schedule_post_s2_chain(conn2, trigger_reason="coverage_sweep")
+            # The local-fill check has its own cadence: `local_fill_check_periodic`.
         finally:
             conn2.close()
     except Exception as exc:
@@ -3448,6 +3444,33 @@ def drain_pending_hydration_periodic() -> dict | None:
         failures.append(f"vector chain re-arm or local fill check failed: {type(exc).__name__}: {exc}")
     if failures:
         return {"status": "failed", "message": "Pending hydration drain: " + "; ".join(failures)}
+    return None
+
+
+def local_fill_check_periodic() -> dict | None:
+    """Start the local vector fill when papers can be embedded here (ledger 123).
+
+    Coverage-driven LOCAL convergence (task 47 P9): has-abstract papers still
+    missing an active-model vector, whatever the S2 stage did with them.
+    `schedule_post_s2_chain` is the canonical local-fill scheduler: it skips when
+    the provider is not local SPECTER2 or there are no candidates, and joins a
+    running fill (one operation key). Waits while the background gate refuses.
+    """
+    from alma.api.deps import open_db_connection
+    from alma.services import embedding_chain
+
+    conn = open_db_connection()
+    try:
+        ok, reason = may_background_run(conn)
+        if not ok:
+            note_periodic_skip(f"local fill check deferred: {reason}")
+            return None
+        embedding_chain.schedule_post_s2_chain(conn, trigger_reason="coverage_sweep")
+    except Exception as exc:
+        logger.exception("local fill check failed")
+        return {"status": "failed", "message": f"Local fill check failed: {type(exc).__name__}: {exc}"}
+    finally:
+        conn.close()
     return None
 
 

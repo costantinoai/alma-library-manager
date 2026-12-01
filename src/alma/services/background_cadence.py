@@ -57,6 +57,13 @@ CADENCES: dict[str, Cadence] = {
     "hydration_drain": Cadence(
         unit="minutes", full=15, light=360, env="ALMA_HYDRATION_DRAIN_INTERVAL_MINUTES",
     ),
+    # Starts the local vector fill when papers can be embedded here (a local count;
+    # the fill itself gives way to the owner). Not the drain's slow light cadence:
+    # every restart cancels a running fill, and on the Pi it then waited up to six
+    # hours (ledger 123).
+    "local_fill_check": Cadence(
+        unit="minutes", full=15, light=15, env="ALMA_LOCAL_FILL_CHECK_INTERVAL_MINUTES",
+    ),
     # TTL probe for the author-suggestion network caches (idle-gated).
     "refresh_author_suggestions": Cadence(
         unit="hours", full=6, light=24, env="ALMA_AUTHOR_SUGGESTION_REFRESH_INTERVAL_HOURS",
