@@ -126,6 +126,8 @@ docs/
 !requirements.txt
 !requirements-core.txt
 !requirements-ai.txt
+!requirements-onnx.txt
+!requirements-onnx-build.txt
 
 # -----------------------------------------------------------------------------
 # Version Control
@@ -189,6 +191,8 @@ node_modules/
 !requirements.txt
 !requirements-core.txt
 !requirements-ai.txt
+!requirements-onnx.txt
+!requirements-onnx-build.txt
 docker-compose*.yml
 !docker-compose.yml
 Dockerfile.dev
