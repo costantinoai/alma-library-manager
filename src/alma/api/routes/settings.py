@@ -381,14 +381,27 @@ class ComputeProfileResponse(BaseModel):
     profile: str
     stored: str
     forced_by_env: bool
+    # Light mode's own embedder (the ONNX model of the lite image, ledger 121):
+    # whether this machine has it, and whether it is switched on (`ai.provider`).
+    light_embedder: bool = False
+    light_embedder_on: bool = False
+
+
+def _compute_profile_response(db: sqlite3.Connection) -> ComputeProfileResponse:
+    from alma.ai.providers import configured_provider_name, light_can_embed
+    from alma.core.compute_profile import compute_profile_status
+
+    return ComputeProfileResponse(
+        **compute_profile_status(db).to_wire(),
+        light_embedder=light_can_embed(),
+        light_embedder_on=configured_provider_name(db) == "local",
+    )
 
 
 @router.get("/compute-profile", response_model=ComputeProfileResponse)
 def get_compute_profile(db: sqlite3.Connection = Depends(get_db)) -> ComputeProfileResponse:
     """The profile in force, the stored choice, and whether the server's env decides."""
-    from alma.core.compute_profile import compute_profile_status
-
-    return ComputeProfileResponse(**compute_profile_status(db).to_wire())
+    return _compute_profile_response(db)
 
 
 @router.put("/compute-profile", response_model=ComputeProfileResponse)
@@ -429,7 +442,7 @@ def update_compute_profile(
         ),
         result={"profile": payload.profile, "previous": current.profile, "cadences": cadences},
     )
-    return ComputeProfileResponse(**compute_profile_status(db).to_wire())
+    return _compute_profile_response(db)
 
 
 @router.get("/export")

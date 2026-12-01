@@ -4132,6 +4132,10 @@ export interface ComputeProfileStatus {
   stored: 'full' | 'light'
   /** True when the server's ALMA_COMPUTE_PROFILE decides (the lite image). */
   forced_by_env: boolean
+  /** This machine has light mode's own embedder (the small ONNX model of the lite image). */
+  light_embedder?: boolean
+  /** That embedder is switched on (`ai.provider = local`). */
+  light_embedder_on?: boolean
 }
 
 export function getComputeProfile(): Promise<ComputeProfileStatus> {
@@ -4140,6 +4144,11 @@ export function getComputeProfile(): Promise<ComputeProfileStatus> {
 
 export function updateComputeProfile(profile: 'full' | 'light'): Promise<ComputeProfileStatus> {
   return api.put<ComputeProfileStatus>('/settings/compute-profile', { profile })
+}
+
+/** Light mode's own embedder on or off: the provider setting, through its one writer. */
+export function setLightEmbedder(on: boolean): Promise<unknown> {
+  return api.post('/ai/configure', { provider: on ? 'local' : 'none' })
 }
 
 export function getGovernanceSettings(): Promise<GovernanceSettings> {
