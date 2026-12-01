@@ -1236,6 +1236,19 @@ def save_online_search_result(
                     "no candidate metadata to fall back on."
                 )
 
+        # A work no action may land on (an orphan component: a correction whose
+        # article, or a figure whose paper, is not in the corpus) is stored, but
+        # the save says so instead of reporting a save that did nothing (ledger 119).
+        from alma.core.paper_groups import resolve_action_paper_id
+
+        if resolve_action_paper_id(db, pid) is None:
+            kind = db.execute("SELECT component_type FROM papers WHERE id = ?", (pid,)).fetchone()
+            kind_name = str((kind["component_type"] if kind else "") or "part of another paper")
+            raise ValueError(
+                f"This work is a {kind_name}, not a paper of its own, and the paper it belongs to "
+                "is not in ALMa: nothing was saved. Save the paper itself (its own DOI or title)."
+            )
+
         now = utcnow().isoformat()
 
         def _stamp_resolved() -> None:

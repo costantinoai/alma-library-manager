@@ -188,7 +188,7 @@ def resolve_component(
     parent_doi = parent_doi or rel_parent
     parent_paper_id: str | None = None
     if component_type == COMPONENT_CORRECTION:
-        return component_type, _corrected_paper_id(conn, title)
+        return component_type, _corrected_paper_id(conn, title, doi=doi)
     if parent_doi:
         parent_paper_id = resolve_existing_paper_id(conn, doi=parent_doi)
         if parent_paper_id:
@@ -219,18 +219,26 @@ def _kept_as_paper(conn: sqlite3.Connection, doi: str | None) -> bool:
         return False
 
 
-def _corrected_paper_id(conn: sqlite3.Connection, title: str | None) -> str | None:
-    """The one standalone paper a correction's title names, when it is in the corpus."""
+def _corrected_paper_id(conn: sqlite3.Connection, title: str | None, *, doi: str | None = None) -> str | None:
+    """The one standalone paper a correction's title names, when it is in the corpus.
+
+    "Correction to: <title>" names its article. A correction typed so by OpenAlex
+    (`erratum`) often repeats the article's own title instead (Curr Opin Neurobiol
+    2003, ledger 119): then that title is the name. The correction's own row
+    (``doi``) is never its own article.
+    """
     from alma.core.sql_helpers import standalone_paper_sql
 
-    target = corrected_title(title)
+    target = corrected_title(title) or str(title or "").strip()
     key = normalize_title_key(target)
     words = re.findall(r"[^\W\d_]{5,}", target or "")
     if not key or not words:
         return None
+    own_doi = normalize_doi(doi) or ""
     rows = conn.execute(
-        f"SELECT p.id, p.title FROM papers p WHERE {standalone_paper_sql('p')} AND p.title LIKE ?",
-        (f"%{max(words, key=len)}%",),
+        f"SELECT p.id, p.title FROM papers p WHERE {standalone_paper_sql('p')} AND p.title LIKE ? "
+        "AND lower(COALESCE(p.doi, '')) != ?",
+        (f"%{max(words, key=len)}%", own_doi.lower()),
     ).fetchall()
     matches = [str(row["id"]) for row in rows if normalize_title_key(row["title"]) == key]
     return matches[0] if len(matches) == 1 else None
