@@ -1,0 +1,5 @@
+# Runtime of the converted SPECTER2 model (ONNX, 8-bit) in the `-lite` image.
+# Installed in lite only: the normal image runs SPECTER2 on torch.
+# Both ship wheels for linux x86_64 and aarch64 (the Pi) on Python 3.11.
+onnxruntime==1.32.0
+tokenizers==0.21.4

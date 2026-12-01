@@ -118,6 +118,8 @@ dmypy.json
 # -----------------------------------------------------------------------------
 docs/
 *.md
+# The statement of changes that ships with the converted SPECTER2 model.
+!third_party/specter2-onnx/README.md
 !README.md
 *.rst
 *.txt

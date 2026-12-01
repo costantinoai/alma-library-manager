@@ -15,9 +15,10 @@
 #   - VARIANT=lite             — core only. No torch / transformers /
 #     adapters. Discovery branches (HDBSCAN/KMeans), the Insights
 #     Graph (UMAP/t-SNE), and TF-IDF similarity all still work — those
-#     deps live in core. What you lose is the local embedding encoder;
-#     in lite you rely on Semantic Scholar's cached vectors. Suitable for
-#     Raspberry Pi or other low-memory hosts.
+#     deps live in core. The embedding encoder is SPECTER2 converted to
+#     ONNX with 8-bit weights (stage 1b, about 110 MB, ONNX Runtime): it
+#     covers the papers Semantic Scholar has no vector for, without
+#     torch. Suitable for Raspberry Pi or other low-memory hosts.
 #
 # Build:
 #   docker build --build-arg VARIANT=normal -t alma:normal .
@@ -53,6 +54,42 @@ COPY frontend/ ./
 # strips types regardless, and we don't want in-progress type errors
 # on host branches to break image builds.
 RUN npm run build:docker
+
+# -----------------------------------------------------------------------------
+# Stage 1b: SPECTER2 as ONNX, for the lite variant
+# -----------------------------------------------------------------------------
+# The lite image has no torch, so it carries SPECTER2 converted to ONNX with
+# 8-bit weights (`scripts/build_specter2_onnx.py`): a Raspberry Pi computes the
+# embedding of a paper Semantic Scholar has no vector for. The conversion needs
+# torch once, here, on the BUILD machine's own platform: the resulting file is
+# the same for every target, and running torch under emulation would take
+# hours. The folder it writes holds the model, its tokenizer, their checksums,
+# the Apache 2.0 text and the statement of changes (third_party/specter2-onnx).
+# For the normal variant the stage leaves an empty folder.
+FROM --platform=$BUILDPLATFORM python:3.11-slim AS onnx-model
+
+ARG VARIANT=normal
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    HF_HUB_DISABLE_TELEMETRY=1
+
+WORKDIR /build
+COPY requirements-onnx-build.txt ./
+RUN if [ "$VARIANT" = "lite" ]; then \
+        pip install --no-cache-dir \
+            --index-url https://download.pytorch.org/whl/cpu \
+            --extra-index-url https://pypi.org/simple \
+            -r requirements-onnx-build.txt ; \
+    fi
+COPY scripts/build_specter2_onnx.py ./scripts/
+COPY third_party/specter2-onnx/ ./third_party/specter2-onnx/
+RUN mkdir -p /opt/alma/models && \
+    if [ "$VARIANT" = "lite" ]; then \
+        python scripts/build_specter2_onnx.py /opt/alma/models/specter2-onnx ; \
+    fi
 
 # -----------------------------------------------------------------------------
 # Stage 2: Builder — Install Python dependencies into a venv
@@ -100,7 +137,7 @@ WORKDIR /app
 COPY requirements-core.txt ./
 RUN pip install --no-cache-dir -r requirements-core.txt
 
-COPY requirements-ai.txt ./
+COPY requirements-ai.txt requirements-onnx.txt ./
 RUN if [ "$VARIANT" = "normal" ]; then \
         if [ "$TORCH_VARIANT" = "cpu" ]; then \
             echo "[alma:normal] Installing torch from PyTorch CPU-only wheelhouse" ; \
@@ -116,7 +153,8 @@ RUN if [ "$VARIANT" = "normal" ]; then \
             exit 1 ; \
         fi ; \
     elif [ "$VARIANT" = "lite" ]; then \
-        echo "[alma:lite] Skipping local SPECTER2 encoder (transformers / adapters / torch)" ; \
+        echo "[alma:lite] No torch: SPECTER2 runs on ONNX Runtime (requirements-onnx.txt)" ; \
+        pip install --no-cache-dir -r requirements-onnx.txt ; \
     else \
         echo "ERROR: Unknown VARIANT='$VARIANT'. Expected 'normal' or 'lite'." >&2 ; \
         exit 1 ; \
@@ -164,6 +202,9 @@ WORKDIR /app
 # install in /opt/venv references /app/src — both paths exist here, so
 # imports resolve cleanly.
 COPY --from=builder /opt/venv /opt/venv
+# The converted SPECTER2 model with its license and statement of changes (lite);
+# an empty folder in the normal image.
+COPY --from=onnx-model /opt/alma/models /opt/alma/models
 COPY --from=builder /app/pyproject.toml ./pyproject.toml
 COPY --from=builder /app/src ./src
 
