@@ -1493,6 +1493,11 @@ def _select_abstract_recovery_candidates(
             p.oa_url,
             p.url,
             p.doi,
+            p.status,
+            p.rating,
+            p.reading_status,
+            p.publication_date,
+            p.year,
             es.lookup_key AS stored_key,
             (
                 es.paper_id IS NULL
@@ -2621,6 +2626,10 @@ _HYDRATE_FIELDS = (
     "influential_citation_count",
     "tldr",
     "oa_url",
+    # Abstract recovery reads them to decide whether pages are asked (`_may_fetch_abstract_pages`).
+    "status",
+    "rating",
+    "reading_status",
 )
 
 
@@ -2787,12 +2796,45 @@ def write_ledger(
     )
 
 
-def _abstract_recovery_lookup_key(row: sqlite3.Row) -> str:
-    """Fingerprint only local inputs; changing a URL/DOI immediately rearms."""
+#: Owner 2026-12-01 ("Your papers + recent ones"): publisher pages and Unpaywall
+#: are asked for an abstract only for the owner's papers and papers published within
+#: this many days. On the Pi's corpus none of the owner's papers needed it, 134 of
+#: 11,318 papers gained a vector through it, and a filled abstract cost about 60
+#: page fetches. Other papers get the preprint-twin lookup only.
+ABSTRACT_PAGES_RECENT_DAYS = 730
+_TWIN_ONLY_KEY_SUFFIX = "|twin_only"
 
-    return "|".join(
+
+def _may_fetch_abstract_pages(row: sqlite3.Row) -> bool:
+    """The owner's paper (Library, reading list, rated) or one published within two years.
+
+    Reads the columns directly: a row without them is a caller's bug, never "an old paper".
+    """
+    if str(row["status"] or "") == "library" or int(row["rating"] or 0) != 0:
+        return True
+    if str(row["reading_status"] or "").strip():
+        return True
+    from alma.core.time import utcnow
+
+    cutoff = (utcnow() - timedelta(days=ABSTRACT_PAGES_RECENT_DAYS)).date()
+    published = str(row["publication_date"] or "").strip()
+    if published[:10] and published[:10] >= cutoff.isoformat():
+        return True
+    year = str(row["year"] or "").strip()
+    return not published and year.isdigit() and int(year) >= cutoff.year
+
+
+def _abstract_recovery_lookup_key(row: sqlite3.Row) -> str:
+    """Fingerprint only local inputs; changing a URL/DOI immediately rearms.
+
+    A paper that may not use pages carries a suffix, so it is asked again, with
+    pages, once it joins the Library or is rated.
+    """
+
+    key = "|".join(
         str(row[field] or "").strip().lower() for field in ("oa_url", "url", "doi")
     )
+    return key if _may_fetch_abstract_pages(row) else key + _TWIN_ONLY_KEY_SUFFIX
 
 
 def _fetch_abstract_recovery(row: sqlite3.Row) -> dict:
@@ -2819,7 +2861,8 @@ def _fetch_abstract_recovery(row: sqlite3.Row) -> dict:
             urls.append(value)
 
     doi = canonical_lookup_doi(str(row["doi"] or "")) or ""
-    if doi:
+    pages = _may_fetch_abstract_pages(row)
+    if doi and pages:
         for value in _unpaywall_urls_for_doi(doi):
             if value and value not in urls:
                 urls.append(value)
@@ -2845,8 +2888,8 @@ def _fetch_abstract_recovery(row: sqlite3.Row) -> dict:
 
     # Channel 2 — landing-page <meta>-tag scrape (oa_url / url / Unpaywall).
     abstract = ""
-    reason = "no_candidate_urls"
-    for url in urls:
+    reason = "no_candidate_urls" if pages else "pages_not_asked_older_tracked_paper"
+    for url in urls if pages else []:
         if url.lower().endswith(".pdf"):
             continue
         fetched = _fetch_html_abstract(url)
