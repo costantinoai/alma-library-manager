@@ -738,15 +738,17 @@ _POLICIES: dict[str, SourcePolicy] = {
         # ~2 min) cleared nearly every 429 seen in practice.
         max_retries=5,
         max_retry_backoff_seconds=60.0,
-        # On any 429, hold the per-request interval at 10 s for the next 30 s.
+        # On any 429, hold the per-request interval at 3 s for the next 30 s.
         # Measured, not documented (2026-07-04, keyed, exact 1.05 s pacing, raw
         # requests): S2 429s ~25 % of calls even when fully compliant and
         # sends NO Retry-After, and the next call typically succeeds, so these
         # are transient server-side congestion blips, not "we're too fast".
-        # The previous 30 s/60 s setting amplified every blip into a ~6×
-        # per-paper slowdown on search sweeps. Resets once the window ends; a
-        # fresh 429 re-arms it.
-        adaptive_throttle_floor_seconds=10.0,
+        # Measured again on the Pi (2026-12-01, keyed, 40 calls per arm, backoff
+        # after each 429; ledger 119 step 3): 1.05 s apart 80 % refused and 0.6
+        # good calls a minute, 3 s 58 % and 2.5, 10 s 65 % and 0.7. A longer
+        # pause does not lower refusals, it only lowers the answers: 3 s, not
+        # the earlier 10 s. Resets once the window ends; a fresh 429 re-arms it.
+        adaptive_throttle_floor_seconds=3.0,
         adaptive_cooldown_seconds=30.0,
         # No provider figure; ALMa choice, not measured: the measurement above
         # only shows that blips clear inside the in-job retries (~2 min). A
