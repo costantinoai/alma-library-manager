@@ -146,14 +146,9 @@ def run_embedding_computation(
         provider_runtime = {"provider": provider.name, "model": provider.model_name}
         try:
             if provider.name == "local":
-                model_config = getattr(provider, "model_config", None)
-                from alma.discovery.similarity import SpecterEmbedder
-
-                embedder = SpecterEmbedder.get_instance(
-                    model_name=provider.model_name,
-                    max_length=getattr(model_config, "max_tokens", 512),
-                )
-                provider_runtime["device"] = embedder.device
+                # Loads the model once, on whichever runtime this machine has
+                # (torch, or the ONNX model of the lite image).
+                provider_runtime.update(provider.preflight())
             add_job_log(
                 job_id,
                 f"Embedding provider ready: {provider.name}"

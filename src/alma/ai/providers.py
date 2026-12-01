@@ -46,6 +46,12 @@ LOCAL_MODELS: dict[str, LocalModelConfig] = {
 
 DEFAULT_LOCAL_MODEL = "specter2-base"
 
+#: The runtimes that can compute a local SPECTER2 vector. Both write under the
+#: same model key; the ONNX one is 8-bit (cosine to torch about 0.99).
+TORCH_BACKEND = "specter2"
+ONNX_BACKEND = "specter2-onnx"
+_TORCH_MODULES = ("adapters", "transformers", "torch", "numpy")
+
 #: Every value `ai.provider` can hold.
 PROVIDERS: tuple[str, ...] = ("none", "local")
 
@@ -77,15 +83,59 @@ class LocalEmbeddingProvider:
     def model_name(self) -> str:
         return self._config.hf_id
 
+    @property
+    def backend(self) -> str | None:
+        """The runtime that computes vectors on this machine, or ``None``.
+
+        The torch stack where it is installed (full precision, GPU when there
+        is one); else the converted ONNX model of the lite image
+        (`discovery.onnx_embedder`), which needs no torch. Imports nothing heavy
+        and loads no model.
+        """
+        if all(module_available(module) for module in _TORCH_MODULES):
+            return TORCH_BACKEND
+        from alma.discovery import onnx_embedder
+
+        return ONNX_BACKEND if onnx_embedder.is_available() else None
+
     def is_available(self) -> bool:
-        """Check if the configured local embedding stack is installed."""
-        return all(
-            module_available(module)
-            for module in ("adapters", "transformers", "torch", "numpy")
+        """Whether a local SPECTER2 runtime can run here (torch, or the ONNX model)."""
+        return self.backend is not None
+
+    def unavailable_reason(self) -> str | None:
+        """Why no local runtime can run here, for Settings and Activity; ``None`` when one can."""
+        if self.backend is not None:
+            return None
+        from alma.discovery import onnx_embedder
+
+        return (
+            "Local SPECTER2 needs torch, transformers and adapters, or the converted ONNX model "
+            f"(ONNX: {onnx_embedder.backend_status()[1]})"
         )
+
+    def preflight(self) -> dict[str, str]:
+        """Load the model and say what runs: backend, device, threads. For the job log."""
+        if self.backend == ONNX_BACKEND:
+            from alma.discovery.onnx_embedder import OnnxSpecterEmbedder
+
+            embedder = OnnxSpecterEmbedder.get_instance(max_length=self._config.max_tokens)
+            embedder.encode(["preflight"])
+            return {"backend": ONNX_BACKEND, "device": "cpu", "threads": str(embedder.threads)}
+        from alma.discovery.similarity import SpecterEmbedder
+
+        embedder = SpecterEmbedder.get_instance(
+            model_name=self._config.hf_id,
+            max_length=self._config.max_tokens,
+        )
+        return {"backend": TORCH_BACKEND, "device": str(embedder.device)}
 
     def embed(self, texts: list[str]) -> list[list[float]]:
         """Embed texts using the configured local model."""
+        if self.backend == ONNX_BACKEND:
+            from alma.discovery.onnx_embedder import OnnxSpecterEmbedder
+
+            embeddings = OnnxSpecterEmbedder.get_instance(max_length=self._config.max_tokens).encode(texts)
+            return [row.tolist() for row in embeddings]
         from alma.discovery.similarity import SpecterEmbedder
 
         embedder = SpecterEmbedder.get_instance(
@@ -200,7 +250,7 @@ def list_available_providers(
     if local_available:
         local_reason = None
     else:
-        local_reason = "Local SPECTER2 requires adapters, transformers, torch, and numpy"
+        local_reason = local_provider.unavailable_reason()
     # Probe torch for the device the local SPECTER2 encoder will use.
     # Match SpecterEmbedder._resolve_device() exactly: prefer CUDA when
     # torch sees an available GPU, otherwise CPU. Done with a small

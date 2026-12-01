@@ -124,6 +124,7 @@ scripts/*
 !scripts/test_local.py
 !scripts/test_groups.toml
 !scripts/addon_smoke.py
+!scripts/build_specter2_onnx.py
 !scripts/discovery_evidence_audit.py
 !scripts/eval_settings.py
 !scripts/eval_settings.example.toml

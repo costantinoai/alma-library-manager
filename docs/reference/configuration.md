@@ -113,6 +113,7 @@ an existing install points it at a different (probably empty) profile.
 | `ALMA_CONFIG_DIR` | OS config dir | Directory holding `.env` and `settings.json`. Docker sets it to `/app`. |
 | `ALMA_SETTINGS_PATH` | `<config dir>/settings.json` | Exact settings file. Docker pins it into the data volume so settings survive image upgrades. |
 | `ALMA_DEFAULT_AI_PROVIDER` | auto | Forces the embedding compute provider (`none` or `local`; any other value is ignored) instead of auto-detecting. Defaults to `local` when torch is importable (D19). |
+| `ALMA_ONNX_MODEL_DIR` | `/opt/alma/models/specter2-onnx` | Folder of the converted SPECTER2 model (ONNX, 8-bit) that computes embeddings where torch is not installed (the `-lite` image). Built by `scripts/build_specter2_onnx.py`; license and list of changes in `third_party/specter2-onnx/`. |
 
 ### Slack (legacy env aliases)
 

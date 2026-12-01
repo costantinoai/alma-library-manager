@@ -360,6 +360,7 @@ Names and purposes only. They live in the secret store and can also come from th
 | `ALMA_OPERATION_LOG_RETENTION_DAYS` | `src/alma/api/scheduler.py` | `30` | `_operation_log_retention_days` | Days of `operation_logs` kept. | Database size. | env | live |
 | `ALMA_BACKUP_RETAIN` | `src/alma/api/routes/library_mgmt.py` | `5` | `_backup_retain_count` | Backups kept on disk. | no measure | env | live |
 | `ALMA_DEFAULT_AI_PROVIDER` | `src/alma/api/deps.py` | follows the environment | `default_ai_provider`, migration | Forces the first-run embedding provider. | Health embedding coverage. | env | live |
+| `ALMA_ONNX_MODEL_DIR` | `src/alma/discovery/onnx_embedder.py` | `/opt/alma/models/specter2-onnx` | `onnx_embedder.model_dir` | Folder of the converted SPECTER2 model (ONNX, 8-bit) the local provider uses where torch is not installed. The folder must hold `model.onnx`, `tokenizer.json` and their `SHA256SUMS`; a file that does not match its checksum makes the provider unavailable, with the reason shown. | Health embedding coverage. | env | live |
 | `SCHOLAR_RETRY_DELAYS` | `src/alma/core/fetcher.py` | `20,40,60` | module load of `core.fetcher` | Retry delays of the legacy Scholar scraper. | no measure | env | live |
 
 ### Credentials and contact
