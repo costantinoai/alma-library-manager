@@ -1295,12 +1295,13 @@ def assess_corpus(conn: sqlite3.Connection) -> dict[str, Any]:
     )
     # Papers S2 had nothing for: asked again on a schedule (`s2_dispatch`), so
     # they are neither a gap to fix now nor final. Named, never counted as fetchable.
-    from alma.services.s2_dispatch import S2_RECHECK_INTERVAL_DAYS
+    from alma.services.s2_dispatch import S2_NOT_FOUND_RECHECK_DAYS, S2_RECHECK_INTERVAL_DAYS
 
     s2_later = int(s2_asked_later or 0)
     s2_later_note = (
         f" {s2_later} paper{'s' if s2_later != 1 else ''} Semantic Scholar did not know or had no vector for yet "
-        f"{'are' if s2_later != 1 else 'is'} asked again every {S2_RECHECK_INTERVAL_DAYS} days."
+        f"{'are' if s2_later != 1 else 'is'} asked again ({S2_NOT_FOUND_RECHECK_DAYS} days after a \"not found\", "
+        f"{S2_RECHECK_INTERVAL_DAYS} days after a \"no vector\")."
         if s2_later
         else ""
     )

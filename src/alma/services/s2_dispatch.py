@@ -19,8 +19,9 @@ final           a fetch-status row for the CURRENT lookup key with a status in
 asked again     like final, but S2 said "not found" (any paper: S2's DOI lookup
 later           failed for papers it has always known, 2026-12-01), or "no
                 vector" for a recent paper (S2 indexes new papers weeks after
-                OpenAlex). Asked again every `S2_RECHECK_INTERVAL_DAYS`; "no
-                vector" only while the paper is younger than
+                OpenAlex). "Not found" is asked again every
+                `S2_NOT_FOUND_RECHECK_DAYS`, "no vector" every
+                `S2_RECHECK_INTERVAL_DAYS` and only while the paper is younger than
                 `S2_RECHECK_HORIZON_DAYS`. Derived from the row's `updated_at`
                 and the paper's `publication_date`: no stored clock. Until the interval has
                 passed the paper is NOT an open gap (S2 has nothing to give
@@ -60,6 +61,10 @@ S2_VECTOR_FINAL_STATUSES: tuple[str, ...] = tuple(sorted(TERMINAL_FETCH_STATUSES
 S2_RECHECK_ANY_AGE_STATUSES: tuple[str, ...] = ("unmatched",)
 S2_RECHECK_RECENT_STATUSES: tuple[str, ...] = ("missing_vector",)
 S2_RECHECK_INTERVAL_DAYS = 30
+# "Not found" is asked again sooner: S2's own lookup fails for days at a time
+# (2026-12-01), and the cost is small (500 papers a request). Owner 2026-12-01:
+# S2 where possible, nothing waits on it for a month.
+S2_NOT_FOUND_RECHECK_DAYS = 7
 S2_RECHECK_HORIZON_DAYS = 365
 
 _SQL_NOW = "strftime('%Y-%m-%dT%H:%M:%f', 'now')"
@@ -119,9 +124,18 @@ def _recent_paper_sql(alias: str = "p") -> str:
 
 
 def _recheck_answer_sql(alias: str, *, older_than_days: int | None = None) -> str:
-    """An answer that is asked again: "not found" at any age, "no vector" while recent."""
-    any_age = _answer_row_sql(alias, S2_RECHECK_ANY_AGE_STATUSES, older_than_days=older_than_days)
-    recent = _answer_row_sql(alias, S2_RECHECK_RECENT_STATUSES, older_than_days=older_than_days)
+    """An answer that is asked again: "not found" at any age, "no vector" while recent.
+
+    ``older_than_days`` set (any value) = only those whose own interval has passed:
+    `S2_NOT_FOUND_RECHECK_DAYS` for "not found", `S2_RECHECK_INTERVAL_DAYS` for "no vector".
+    """
+    due = older_than_days is not None
+    any_age = _answer_row_sql(
+        alias, S2_RECHECK_ANY_AGE_STATUSES, older_than_days=S2_NOT_FOUND_RECHECK_DAYS if due else None
+    )
+    recent = _answer_row_sql(
+        alias, S2_RECHECK_RECENT_STATUSES, older_than_days=S2_RECHECK_INTERVAL_DAYS if due else None
+    )
     return f"({any_age} OR ({_recent_paper_sql(alias)} AND {recent}))"
 
 
@@ -132,7 +146,7 @@ def s2_vector_recheck_sql(alias: str = "p") -> str:
 
 def s2_vector_recheck_due_sql(alias: str = "p") -> str:
     """A recheck whose interval has passed since the last answer."""
-    return _recheck_answer_sql(alias, older_than_days=S2_RECHECK_INTERVAL_DAYS)
+    return _recheck_answer_sql(alias, older_than_days=S2_NOT_FOUND_RECHECK_DAYS)
 
 
 def s2_vector_recheck_waiting_sql(alias: str = "p") -> str:
