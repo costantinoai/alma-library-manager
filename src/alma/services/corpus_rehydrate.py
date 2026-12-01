@@ -478,6 +478,12 @@ def _select_s2_candidates(
         target_clause = f"AND p.id IN ({','.join('?' for _ in target_ids)})"
         params.extend(target_ids)
     params.append(_utcnow_iso())
+    # Order of work (owner): Library, reading list and rated papers, then the
+    # Feed's window, then the rest (`work_priority`). S2 refuses about half of
+    # the requests, so what is asked first is what is answered first.
+    from alma.services.work_priority import paper_priority_tier_sql, priority_tier_params
+
+    params.extend(priority_tier_params())
     limit_clause = ""
     if limit is not None:
         params.append(max(1, int(limit)))
@@ -505,6 +511,7 @@ def _select_s2_candidates(
           AND {s2_channel_sql('p')}
           AND {s2_metadata_due_sql('es', 'p')}
         ORDER BY
+            {paper_priority_tier_sql('p')},
             CASE WHEN COALESCE(NULLIF(TRIM(p.tldr), ''), '') = '' THEN 0 ELSE 1 END,
             CASE WHEN COALESCE(NULLIF(TRIM(p.abstract), ''), '') = '' THEN 0 ELSE 1 END,
             COALESCE(p.fetched_at, p.updated_at, p.created_at, '') DESC,

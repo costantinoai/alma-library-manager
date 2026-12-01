@@ -649,6 +649,10 @@ def run_s2_vector_backfill(
         if target_ids:
             target_clause = f"AND p.id IN ({','.join('?' for _ in target_ids)})"
             params.extend(target_ids)
+        # Order of work (owner): the owner's papers first (`work_priority`).
+        from alma.services.work_priority import paper_priority_tier_sql, priority_tier_params
+
+        params.extend(priority_tier_params())
         params.append(inner_limit)
         # The one rule (`s2_dispatch`): an id S2 can be asked with, no
         # S2-sourced vector yet (a local vector is upgradeable: S2's replaces
@@ -663,7 +667,8 @@ def run_s2_vector_backfill(
             WHERE {s2_vector_due_sql("p")}
             AND {maintained_paper_sql("p")}
             {target_clause}
-            ORDER BY COALESCE(p.fetched_at, p.updated_at, p.created_at, '') DESC, p.id ASC
+            ORDER BY {paper_priority_tier_sql("p")},
+                     COALESCE(p.fetched_at, p.updated_at, p.created_at, '') DESC, p.id ASC
             LIMIT ?
             """,
             params,
