@@ -737,6 +737,7 @@ def _run_s2_batched_phase(
     (`s2_vectors.schedule_vector_retry`) once it has finished (118 row 18).
     """
     from alma.application.author_backfill import take_centroid_refresh_counts
+    from alma.discovery.semantic_scholar import SemanticScholarBatchError
     from alma.services.s2_vectors import (
         _fetch_lookup_ids_resilient,
         _lookup_ids_for_row,
@@ -777,7 +778,7 @@ def _run_s2_batched_phase(
         for row in chunk_rows:
             lookup_ids.extend(paper_lookup_ids.get(str(row["id"]), []))
         lookup_ids = list(dict.fromkeys(lookup_ids))
-        fetched, terminal_lookup_errors, retryable_lookup_errors = _fetch_lookup_ids_resilient(
+        fetched, terminal_lookup_errors, retryable_lookup_errors, provider_stopped = _fetch_lookup_ids_resilient(
             lookup_ids,
             job_id=job_id,
             add_job_log=add_job_log,
@@ -934,6 +935,29 @@ def _run_s2_batched_phase(
                 f"no_match={int(summary['terminal_no_match'])}"
             ),
         )
+        if provider_stopped:
+            # S2 refused the request itself (the key, or a field): the job log
+            # says why, once. The next chunk would be refused too, so the papers
+            # not sent yet get the same clock without a request.
+            summary["provider_stopped"] = 1
+            unsent = rows[start + chunk_size:]
+            refusal = SemanticScholarBatchError(
+                f"not sent: Semantic Scholar refused the request ({provider_stopped})"
+            )
+            for at in range(0, len(unsent), chunk_size):
+                with write_section(conn, label="corpus_rehydrate s2 stop"):
+                    for row in unsent[at:at + chunk_size]:
+                        current = conn.execute(
+                            "SELECT semantic_scholar_id, doi FROM papers WHERE id = ?", (str(row["id"]),)
+                        ).fetchone()
+                        if current is None or _lookup_key_for_row(current) != _lookup_key_for_row(row):
+                            continue
+                        defer_s2_vector(
+                            conn, row=row, lookup_ids=paper_lookup_ids.get(str(row["id"]), []), exc=refusal
+                        )
+                        summary["deferred_unsent"] += 1
+                        summary["retryable_error"] += 1
+            break
 
     add_job_log(
         job_id,

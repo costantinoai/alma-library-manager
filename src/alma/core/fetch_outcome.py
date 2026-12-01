@@ -43,6 +43,12 @@ class IdentifierFetchOutcome(Generic[R]):
     permanent `terminal_no_match` stamps. `rate_limited_ids` is the slice of
     `retryable_ids` the provider answered with HTTP 429, so a caller can give it
     the short rate-limit clock (`retry_policy.source_error_retry`).
+
+    `stopped` names why the provider refused the REQUEST ITSELF, so that no
+    further request of the same kind can succeed until it is fixed:
+    ``"access_refused"`` (the key, HTTP 401/403) or ``"field_contract"`` (a
+    field the provider does not serve). The ids are in `retryable_ids`; a caller
+    that loops over chunks stops sending and says so once.
     """
 
     rows_by_requested_id: dict[str, R]
@@ -51,6 +57,7 @@ class IdentifierFetchOutcome(Generic[R]):
     request_count: int
     not_found_ids: frozenset[str] = frozenset()
     rate_limited_ids: frozenset[str] = frozenset()
+    stopped: str | None = None
 
 
 class SourceRequestError(RuntimeError):

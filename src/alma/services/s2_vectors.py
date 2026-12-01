@@ -491,16 +491,28 @@ def apply_s2_answer(
     return filled, store_s2_vector_answer(conn, row=row, paper=paper, lookup_ids=lookup_ids)
 
 
+S2_STOP_TEXT = {
+    "access_refused": "Semantic Scholar refused the API key (HTTP 401/403): check the key in Settings.",
+    "field_contract": (
+        "Semantic Scholar rejected a field this version asks for: this needs a fix in ALMa (please report)."
+    ),
+}
+"""What the owner reads when S2 refuses the request itself (`IdentifierFetchOutcome.stopped`)."""
+
+
 def _fetch_lookup_ids_resilient(
     lookup_ids: list[str],
     *,
     job_id: str,
     add_job_log: Callable[..., None],
     batch_label: str,
-) -> tuple[dict[str, dict], dict[str, str], dict[str, semantic_scholar.SemanticScholarBatchError]]:
+) -> tuple[dict[str, dict], dict[str, str], dict[str, semantic_scholar.SemanticScholarBatchError], str | None]:
     """Fetch lookup ids and isolate per-id failures.
 
-    Returns fetched papers, terminal lookup errors, and retryable lookup errors.
+    Returns fetched papers, terminal lookup errors, retryable lookup errors, and
+    the reason S2 refused the request itself (``None`` normally). With a reason,
+    no further request can succeed: the caller stops sending (`S2_STOP_TEXT`
+    went to the job log here, once per refused call).
     Retryable errors must not be recorded as no-match terminal misses. Each
     retryable id maps to the request error it hit (``status_code`` 429 when S2
     rate-limited it), which :func:`defer_s2_vector` turns into the retry clock.
@@ -514,11 +526,20 @@ def _fetch_lookup_ids_resilient(
     """
     deduped = [item for item in dict.fromkeys(lookup_ids) if item]
     if not deduped:
-        return {}, {}, {}
+        return {}, {}, {}, None
 
     outcome = semantic_scholar.fetch_vectors_for_identifiers(deduped)
 
-    if outcome.retryable_ids:
+    if outcome.stopped:
+        add_job_log(
+            job_id,
+            S2_STOP_TEXT.get(outcome.stopped, f"Semantic Scholar refused the request ({outcome.stopped})")
+            + " Nothing more is sent in this run; the papers stay queued.",
+            level="ERROR",
+            step="s2_provider_stopped",
+            data={"batch": batch_label, "reason": outcome.stopped, "requests": outcome.request_count},
+        )
+    elif outcome.retryable_ids:
         add_job_log(
             job_id,
             "S2/SPECTER2 vector fetch deferred by upstream service",
@@ -565,6 +586,7 @@ def _fetch_lookup_ids_resilient(
             )
             for lookup_id in outcome.retryable_ids
         },
+        outcome.stopped,
     )
 
 
@@ -789,7 +811,7 @@ def run_s2_vector_backfill(
                 for row in batch_rows
                 for lookup_id in paper_lookup_ids.get(str(row["id"]), [])
             ]
-            fetched, terminal_lookup_errors, retryable_lookup_errors = _fetch_lookup_ids_resilient(
+            fetched, terminal_lookup_errors, retryable_lookup_errors, provider_stopped = _fetch_lookup_ids_resilient(
                 batch_ids,
                 job_id=job_id,
                 add_job_log=add_job_log,
@@ -977,6 +999,10 @@ def run_s2_vector_backfill(
                     f"bad lookup {lookup_failures}, lookup errors {errors}"
                 ),
             )
+            if provider_stopped:
+                # S2 refused the request itself (the job log says why): the
+                # next chunk would be refused too. The papers stay queued.
+                break
 
         set_job_status(
             job_id,

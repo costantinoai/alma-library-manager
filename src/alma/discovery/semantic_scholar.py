@@ -575,9 +575,10 @@ def _resilient_batch(
     rate_limited: set[str] = set()
     requests_made = 0
     stopped = False  # auth refused or field contract broken: nothing else can succeed
+    stop_reason: str | None = None
 
     def _run(chunk: list[str]) -> None:
-        nonlocal requests_made, stopped
+        nonlocal requests_made, stopped, stop_reason
         if stopped:
             retryable.update(chunk)
             return
@@ -630,11 +631,13 @@ def _resilient_batch(
         status = int(resp.status_code)
         if is_field_contract_error(resp):
             stopped = True
+            stop_reason = "field_contract"
             retryable.update(chunk)
             log_contract_error(path, resp, context=f"{len(chunk)} ids; all left retryable")
             return
         if status in (401, 403):
             stopped = True
+            stop_reason = "access_refused"
             retryable.update(chunk)
             logger.warning(
                 "Semantic Scholar batch access failed (HTTP %d) on %s; check API key/access. "
@@ -682,6 +685,7 @@ def _resilient_batch(
         request_count=requests_made,
         not_found_ids=frozenset(not_found),
         rate_limited_ids=frozenset(rate_limited & retryable),
+        stopped=stop_reason,
     )
 
 
