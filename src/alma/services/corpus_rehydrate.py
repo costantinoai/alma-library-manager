@@ -499,6 +499,9 @@ def _select_s2_candidates(
             p.title,
             p.doi,
             p.semantic_scholar_id,
+            p.pmid,
+            p.pmcid,
+            p.mag_id,
             p.abstract,
             es.status AS s2_status
         FROM papers p

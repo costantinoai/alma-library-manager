@@ -121,12 +121,29 @@ def _lookup_ids_for_values(semantic_scholar_id: str, doi: str) -> list[str]:
     )
 
 
+#: The ids that may take a slot the S2 id or the DOI leaves free, best first
+#: (`semantic_scholar.S2_LOOKUP_ORDER`). S2 resolves them when its DOI lookup
+#: fails (2026-12-01: 82 of 100 MAG-only papers known, DOIs "not found").
+_SECOND_CHANCE_NAMESPACES = ("arxiv", "pmid", "pmcid", "mag")
+
+
 def _lookup_ids_for_row(row: sqlite3.Row) -> list[str]:
-    """Return S2 Graph API lookup ids for one local paper."""
-    return _lookup_ids_for_values(
+    """Return S2 Graph API lookup ids for one local paper: at most `LOOKUP_IDS_PER_PAPER`.
+
+    The S2 id and the DOI first; a slot either leaves free takes the paper's
+    next id in `S2_LOOKUP_ORDER` (PubMed, PMC, MAG). The stored lookup key
+    stays ``<s2 id>|<doi>``.
+    """
+    ids = _lookup_ids_for_values(
         str(row["semantic_scholar_id"] or ""),
         str(row["doi"] or ""),
     )
+    if len(ids) < LOOKUP_IDS_PER_PAPER:
+        extra = semantic_scholar.s2_lookup_ids(
+            semantic_scholar.s2_lookup_namespaces(row), namespaces=_SECOND_CHANCE_NAMESPACES
+        )
+        ids = list(dict.fromkeys(ids + extra))[:LOOKUP_IDS_PER_PAPER]
+    return ids
 
 
 def _lookup_key_for_values(semantic_scholar_id: str, doi: str) -> str:
@@ -662,7 +679,7 @@ def run_s2_vector_backfill(
 
         rows = conn.execute(
             f"""
-            SELECT p.id, p.title, p.year, p.doi, p.semantic_scholar_id
+            SELECT p.id, p.title, p.year, p.doi, p.semantic_scholar_id, p.pmid, p.pmcid, p.mag_id
             FROM papers p
             WHERE {s2_vector_due_sql("p")}
             AND {maintained_paper_sql("p")}

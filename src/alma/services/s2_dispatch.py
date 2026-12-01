@@ -79,11 +79,9 @@ def s2_lookup_key_sql(alias: str = "p") -> str:
 
 
 def s2_channel_sql(alias: str = "p") -> str:
-    """The paper has an id S2 can be asked with (S2 id or DOI)."""
-    return (
-        f"(COALESCE(NULLIF(TRIM({alias}.semantic_scholar_id), ''), '') != '' "
-        f"OR COALESCE(NULLIF(TRIM({alias}.doi), ''), '') != '')"
-    )
+    """The paper has an id S2 can be asked with (S2 id, DOI, PubMed, PMC or MAG id)."""
+    columns = ("semantic_scholar_id", "doi", "pmid", "pmcid", "mag_id")
+    return "(" + " OR ".join(f"COALESCE(NULLIF(TRIM({alias}.{c}), ''), '') != ''" for c in columns) + ")"
 
 
 def s2_vector_stored_sql(alias: str = "p") -> str:
