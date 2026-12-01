@@ -34,6 +34,17 @@ def prepare_publication_embedding_text(title: str, abstract: str) -> str:
     return prepare_text_specter2(title or "", abstract or "")
 
 
+#: A small machine (the ONNX embedder of the lite image: about 2.8 s per paper on
+#: one thread of a Raspberry Pi 4) fills in slices: one job embeds this many
+#: papers or runs this long, ends, and the next slice starts after the pause.
+#: Whatever waits for quiet gets it every few minutes, and nothing is one job of
+#: hours. The torch backend is not sliced: a GPU fills thousands in seconds.
+SMALL_BACKEND_SLICE_PAPERS = 50
+SMALL_BACKEND_SLICE_SECONDS = 300.0
+SMALL_BACKEND_SLICE_PAUSE_S = 60.0
+_FILL_OPERATION_KEY = "embeddings.local_specter2_fill"
+
+
 @dataclass
 class LocalStoreOutcome:
     """What one `store_local_vectors` call did, by paper id."""
@@ -358,6 +369,34 @@ def run_embedding_computation(
         error_types: dict[str, int] = {}
         error_details_logged = 0
         batch_size = 16
+
+        # A small machine: one paper at a time, in slices, giving way to the
+        # user between papers (ledger 121 step 4). A user-started run never
+        # yields; it is still sliced.
+        from alma.ai.providers import ONNX_BACKEND
+
+        small = getattr(provider, "backend", None) == ONNX_BACKEND
+        yield_sink: dict[str, str] = {}
+        should_stop = None
+        if small:
+            from time import monotonic
+
+            from alma.api.scheduler import get_job_trigger_source, make_background_cancel_check
+
+            batch_size = 1
+            slice_started = monotonic()
+            should_stop = make_background_cancel_check(
+                conn,
+                job_id,
+                _FILL_OPERATION_KEY,
+                lambda _job: False,  # the user-cancel branch below keeps its own ending
+                trigger_source=get_job_trigger_source(job_id),
+                sink=yield_sink,
+                budget_source=None,  # local work spends no provider quota
+                min_interval_s=0.0,
+            )
+        sliced = False
+        yielded = False
         # Computed but not stored, each with its reason (`store_local_vectors`).
         kept_s2 = 0
         text_changed = 0
@@ -411,6 +450,13 @@ def run_embedding_computation(
                     },
                 )
                 return
+            if small:
+                if should_stop is not None and should_stop():
+                    yielded = True
+                    break
+                if processed >= SMALL_BACKEND_SLICE_PAPERS or monotonic() - slice_started >= SMALL_BACKEND_SLICE_SECONDS:
+                    sliced = True
+                    break
 
             chunk = rows[i:i + batch_size]
             payload: list[tuple[sqlite3.Row, str]] = []
@@ -516,6 +562,25 @@ def run_embedding_computation(
                 f"; {kept_s2} not stored, Semantic Scholar's vector arrived first"
                 f"; {text_changed} not stored, the paper's text changed meanwhile"
             )
+        left = max(0, total - processed)
+        # An empty text was never encoded, so it is not an attempt.
+        result: dict = {
+            "batch": batch_outcome(attempted=processed - skipped_empty, failed=errors, noun="papers")
+        }
+        stopped_early = ""
+        if yielded:
+            result["yielded"] = True
+            result["yield_reason"] = yield_sink.get("reason", "")
+            stopped_early = f"; paused for you with {left} left, resumes when the app is idle"
+            add_job_log(
+                job_id,
+                yield_sink.get("message") or "Paused for user activity; resumes when idle",
+                step=yield_sink.get("reason") or "background_yield",
+                data={"embedded": processed, "left": left},
+            )
+        elif sliced:
+            result["slice"] = {"embedded": processed, "left": left}
+            stopped_early = f"; {left} left, next slice in {int(SMALL_BACKEND_SLICE_PAUSE_S)} s"
         set_job_status(
             job_id,
             status="completed",
@@ -524,16 +589,27 @@ def run_embedding_computation(
             errors=errors,
             message=(
                 f"Completed ({scope}): {processed - errors - skipped_empty}/{total} embeddings computed "
-                f"({errors} errors, {skipped_empty} empty texts skipped{not_stored})"
+                f"({errors} errors, {skipped_empty} empty texts skipped{not_stored}{stopped_early})"
             ),
-            # An empty text was never encoded, so it is not an attempt.
-            result={
-                "batch": batch_outcome(
-                    attempted=processed - skipped_empty, failed=errors, noun="papers"
-                )
-            },
+            result=result,
             finished_at=utcnow().isoformat(),
         )
+        if sliced and left > 0:
+            # Booked after this job's own ending, so the launcher starts a new
+            # job instead of joining this one. After a yield nothing is booked:
+            # the idle tick starts the fill again when the app is idle.
+            from datetime import timedelta
+
+            from alma.services import embedding_chain
+
+            embedding_chain.schedule_post_s2_chain(
+                conn,
+                trigger_reason="local_fill_slice",
+                parent_job_id=job_id,
+                limit=limit,
+                target_paper_ids=target_ids or None,
+                start_after=timedelta(seconds=SMALL_BACKEND_SLICE_PAUSE_S),
+            )
     except Exception as exc:
         logger.exception("Embedding computation failed: %s", exc)
         set_job_status(

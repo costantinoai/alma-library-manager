@@ -1704,7 +1704,7 @@ def background_yield_reason(
     operation_key: str,
     *,
     trigger_source: str | None,
-    budget_source: str = "openalex",
+    budget_source: str | None = "openalex",
     phase: str = "continue",
 ) -> tuple[str, str] | None:
     """Should a running BACKGROUND sweep stop NOW, and why? (task 37 A pause + C abort).
@@ -1730,6 +1730,8 @@ def background_yield_reason(
     ok, reason = gate(conn, exclude_operation_key=operation_key)
     if not ok:
         return (BG_PAUSED_FOR_USER, f"Paused for user activity ({reason}); will resume when idle")
+    if budget_source is None:
+        return None  # local work (the embedding fill): it spends no provider quota
     refusal = _budget_refusal(conn, budget_source)
     if refusal is not None:
         return (refusal[0], f"Stopped: {refusal[1]}")
@@ -1934,7 +1936,7 @@ def make_background_cancel_check(
     *,
     trigger_source: str | None,
     sink: dict,
-    budget_source: str = "openalex",
+    budget_source: str | None = "openalex",
     min_interval_s: float = 2.0,
 ) -> Callable[[], bool]:
     """Build the ``is_cancelled`` callable a BACKGROUND sweep feeds its pipeline

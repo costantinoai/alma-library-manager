@@ -45,6 +45,7 @@ import logging
 import sqlite3
 import uuid
 from collections.abc import Callable
+from datetime import timedelta
 from typing import Any
 
 from alma.core.job_envelope import target_scoped_operation_key
@@ -291,6 +292,7 @@ def _schedule_with_envelope(
     runner_factory: Callable[[str], Callable[..., Any]],
     log_data: dict[str, Any] | None = None,
     parent_job_id: str | None = None,
+    start_after: timedelta | None = None,
 ) -> str | None:
     """Chain-coordinator wrapper around :func:`core.job_envelope.schedule_with_envelope`.
 
@@ -301,6 +303,7 @@ def _schedule_with_envelope(
     from alma.core.job_envelope import schedule_with_envelope
 
     return schedule_with_envelope(
+        start_after=start_after,
         operation_key=operation_key,
         job_id_prefix=job_id_prefix,
         trigger_source=trigger_source,
@@ -426,6 +429,7 @@ def schedule_post_s2_chain(
     parent_job_id: str | None = None,
     limit: int | None = None,
     target_paper_ids: list[str] | tuple[str, ...] | None = None,
+    start_after: timedelta | None = None,
 ) -> dict[str, Any]:
     """After S2 vector backfill: queue local SPECTER2 fill if useful.
 
@@ -493,6 +497,9 @@ def schedule_post_s2_chain(
             f"Local SPECTER2 fill auto-queued for "
             f"{min(candidates, local_limit or candidates)} candidate(s)"
         ),
+        # A small machine works in slices: the next one waits a moment, so
+        # whatever waits for quiet gets it (`embeddings.SMALL_BACKEND_SLICE_PAUSE_S`).
+        start_after=start_after,
         runner_factory=_runner_factory,
         log_data={
             "limit": local_limit,
