@@ -690,7 +690,7 @@ def run_s2_vector_backfill(
                 parts.append(f"{on_clock} wait for its retry time")
             if later:
                 parts.append(
-                    f"{later} recent paper{'s' if later != 1 else ''} it had no vector for "
+                    f"{later} paper{'s' if later != 1 else ''} it did not know or had no vector for "
                     f"{'are' if later != 1 else 'is'} asked again later"
                 )
             set_job_status(

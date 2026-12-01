@@ -16,12 +16,13 @@ has vector      an S2-sourced row in `publication_embeddings` for the S2 model
 final           a fetch-status row for the CURRENT lookup key with a status in
                 `S2_VECTOR_FINAL_STATUSES`; asked again only when the key
                 changes (the ids of the paper changed)
-asked again     like final, but the paper is recent and S2 said "not found" or
-later           "no vector": S2 indexes new papers weeks after OpenAlex, so
-                the answer is asked again every `S2_RECHECK_INTERVAL_DAYS`
-                while the paper is younger than `S2_RECHECK_HORIZON_DAYS`.
-                Derived from the row's `updated_at` and the paper's
-                `publication_date`: no stored clock. Until the interval has
+asked again     like final, but S2 said "not found" (any paper: S2's DOI lookup
+later           failed for papers it has always known, 2026-12-01), or "no
+                vector" for a recent paper (S2 indexes new papers weeks after
+                OpenAlex). Asked again every `S2_RECHECK_INTERVAL_DAYS`; "no
+                vector" only while the paper is younger than
+                `S2_RECHECK_HORIZON_DAYS`. Derived from the row's `updated_at`
+                and the paper's `publication_date`: no stored clock. Until the interval has
                 passed the paper is NOT an open gap (S2 has nothing to give
                 now) and not final either; Health names it apart.
 waiting         an open gap whose S2 clock is running (S2 refused a moment ago)
@@ -52,9 +53,12 @@ from alma.services.corpus_rehydrate import (
 from alma.services.s2_vectors import TERMINAL_FETCH_STATUSES
 
 S2_VECTOR_FINAL_STATUSES: tuple[str, ...] = tuple(sorted(TERMINAL_FETCH_STATUSES))
-# Answers that can change as S2 indexes a new paper. A malformed DOI or a
-# lookup S2 rejects does not change with time.
-S2_RECHECK_STATUSES: tuple[str, ...] = ("missing_vector", "unmatched")
+# Answers that can change with time. "Not found" at any age: S2's own lookup
+# fails at times (2026-12-01: "not found" for a Nature 2015 DOI). "No vector"
+# only for a recent paper: S2 indexes new papers late, old ones stay as they are.
+# A malformed DOI or a lookup S2 rejects does not change with time.
+S2_RECHECK_ANY_AGE_STATUSES: tuple[str, ...] = ("unmatched",)
+S2_RECHECK_RECENT_STATUSES: tuple[str, ...] = ("missing_vector",)
 S2_RECHECK_INTERVAL_DAYS = 30
 S2_RECHECK_HORIZON_DAYS = 365
 
@@ -116,17 +120,21 @@ def _recent_paper_sql(alias: str = "p") -> str:
     return f"COALESCE({alias}.publication_date, '') >= date('now', '-{S2_RECHECK_HORIZON_DAYS} days')"
 
 
+def _recheck_answer_sql(alias: str, *, older_than_days: int | None = None) -> str:
+    """An answer that is asked again: "not found" at any age, "no vector" while recent."""
+    any_age = _answer_row_sql(alias, S2_RECHECK_ANY_AGE_STATUSES, older_than_days=older_than_days)
+    recent = _answer_row_sql(alias, S2_RECHECK_RECENT_STATUSES, older_than_days=older_than_days)
+    return f"({any_age} OR ({_recent_paper_sql(alias)} AND {recent}))"
+
+
 def s2_vector_recheck_sql(alias: str = "p") -> str:
-    """A recent paper S2 answered without a vector: asked again later, not final."""
-    return f"({_recent_paper_sql(alias)} AND {_answer_row_sql(alias, S2_RECHECK_STATUSES)})"
+    """S2 answered without a vector, and the answer can change: asked again later, not final."""
+    return _recheck_answer_sql(alias)
 
 
 def s2_vector_recheck_due_sql(alias: str = "p") -> str:
     """A recheck whose interval has passed since the last answer."""
-    return (
-        f"({_recent_paper_sql(alias)} AND "
-        f"{_answer_row_sql(alias, S2_RECHECK_STATUSES, older_than_days=S2_RECHECK_INTERVAL_DAYS)})"
-    )
+    return _recheck_answer_sql(alias, older_than_days=S2_RECHECK_INTERVAL_DAYS)
 
 
 def s2_vector_recheck_waiting_sql(alias: str = "p") -> str:

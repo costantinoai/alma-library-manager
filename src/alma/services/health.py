@@ -1293,15 +1293,14 @@ def assess_corpus(conn: sqlite3.Connection) -> dict[str, Any]:
         ),
         queued_short="waiting (queued, or held until Semantic Scholar's retry time)",
     )
-    # Recent papers S2 had nothing for: asked again on a schedule, so they are
-    # neither a gap to fix now nor final. Named, never counted as fetchable.
-    from alma.services.s2_dispatch import S2_RECHECK_HORIZON_DAYS, S2_RECHECK_INTERVAL_DAYS
+    # Papers S2 had nothing for: asked again on a schedule (`s2_dispatch`), so
+    # they are neither a gap to fix now nor final. Named, never counted as fetchable.
+    from alma.services.s2_dispatch import S2_RECHECK_INTERVAL_DAYS
 
     s2_later = int(s2_asked_later or 0)
     s2_later_note = (
-        f" {s2_later} recent paper{'s' if s2_later != 1 else ''} Semantic Scholar had no vector for yet "
-        f"{'are' if s2_later != 1 else 'is'} asked again every {S2_RECHECK_INTERVAL_DAYS} days, "
-        f"until {S2_RECHECK_HORIZON_DAYS} days after publication."
+        f" {s2_later} paper{'s' if s2_later != 1 else ''} Semantic Scholar did not know or had no vector for yet "
+        f"{'are' if s2_later != 1 else 'is'} asked again every {S2_RECHECK_INTERVAL_DAYS} days."
         if s2_later
         else ""
     )
