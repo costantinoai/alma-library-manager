@@ -36,17 +36,24 @@ the layout builders' import closure so
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 
-from alma.core.sql_helpers import POSITIVE_RATING, standalone_paper_sql, taste_paper_sql
+from alma.core.sql_helpers import (
+    POSITIVE_RATING,
+    inadmissible_paper_ids_sql,
+    standalone_paper_sql,
+    taste_paper_sql,
+)
 
 # Restart probability complement. 0.85 is the classic PageRank damping factor;
 # lower values keep the walk tighter around the seeds.
 DEFAULT_ALPHA = 0.85
 
-# Power-iteration bounds. Convergence on a citation graph of this size is fast;
-# the cap exists so a pathological graph cannot stall a refresh.
-MAX_ITERATIONS = 60
+# The walk stops when one step changes it by less than this (L1). On the Pi copy
+# (8,383 papers, 81,610 edges) both scopes reach it in 57 to 59 steps, and the
+# top 2,000 then equal the fully converged walk's (task 128 step 4,
+# tasks/128/ppr_parity.log). The step cap follows from it: see _iteration_cap.
 CONVERGENCE_TOL = 1e-8
 
 # Seed scopes. `library` = everything you kept; `loved` = only what you rated
@@ -89,8 +96,33 @@ def compute_ppr(
 
 
 def _ppr_inputs_stamp(db: sqlite3.Connection) -> tuple:
-    """The graph substrate's size beyond growth: counts, so a removed reference or paper moves it too."""
-    refs = db.execute("SELECT COUNT(*) FROM publication_references").fetchone()
+    """Stamp the graph substrate the cached walk read, beyond corpus growth.
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        Connection the stamp is read on.
+
+    Returns
+    -------
+    tuple
+        ``((reference count, sum of referenced work ids), (paper count,))``.
+
+    Notes
+    -----
+    The counts move when a reference or a paper is removed. The sum of the
+    referenced work ids moves when one reference is replaced by another to a
+    different work, which keeps every count (task 127 finding 10b). Both come
+    from one scan of ``publication_references`` (0.04 s for 481,362 rows on
+    the Pi copy). A reference moved to another citing paper with the same
+    target is not seen: catching it needs a join or per-row string work
+    (0.3 to 0.4 s on the same copy).
+    """
+    # One scan gives the edge count and the edge-content signature.
+    refs = db.execute(
+        "SELECT COUNT(*), TOTAL(referenced_work_id) FROM publication_references"
+    ).fetchone()
+    # The paper count moves when a node of the graph is removed.
     papers = db.execute("SELECT COUNT(*) FROM papers").fetchone()
     return (tuple(refs or ()), tuple(papers or ()))
 
@@ -111,6 +143,14 @@ def compute_ppr_variants(
     build the one value a lens refresh reads: a cold walk inside the graph lane
     took 65 s on a Pi under load and the lane was dropped (117 Pi run 3).
     Callers get their own copy.
+
+    Only papers a deck may show fill the slice (task 127 finding 5): the walk
+    drops the inadmissible ones before its own cut, and this read drops them
+    again from the cached walk with the admission state read now. The cache
+    key need not carry the admission state: a paper judged, hidden or merged
+    after the walk was cached is removed here, so a stale cached value can only
+    hold fewer admissible papers, never an inadmissible one. Scores keep the
+    walk's normalisation.
     """
     from alma.core.sql_helpers import cached_taste_value
 
@@ -123,9 +163,15 @@ def compute_ppr_variants(
         inputs_stamp=_ppr_inputs_stamp,
         heavy=True,
     )
+    # The admission state now, so a cached walk never serves a paper judged since.
+    inadmissible = _inadmissible_ids(db)
     out: dict[str, dict[str, float]] = {}
     for scope in seed_scopes:
-        scores = cached.get(scope) or {}
+        scores = {
+            pid: score
+            for pid, score in (cached.get(scope) or {}).items()
+            if pid not in inadmissible
+        }
         if len(scores) > top_k:
             top = sorted(scores.items(), key=lambda item: (-item[1], item[0]))[: int(top_k)]
             out[scope] = dict(top)
@@ -145,106 +191,204 @@ def _compute_ppr_variants(
     alpha: float,
     top_k: int,
 ) -> dict[str, dict[str, float]]:
-    """The walks themselves (see ``compute_ppr_variants``)."""
+    """The walks themselves (see ``compute_ppr_variants``): every scope in one block walk.
 
-    invalid = [
-        scope
-        for scope in seed_scopes
-        if scope not in (SEED_LIBRARY, SEED_LOVED)
-    ]
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        Connection the graph, the seeds and the admission state are read on.
+    seed_scopes : tuple of str
+        :data:`SEED_LIBRARY` and/or :data:`SEED_LOVED`.
+    alpha : float
+        Probability of following an edge rather than restarting, in (0, 1).
+    top_k : int
+        How many scored papers each scope keeps.
+
+    Returns
+    -------
+    dict
+        ``{scope: {paper_id: score}}``, scores scaled so each scope's best is 1.
+    """
+    invalid = [scope for scope in seed_scopes if scope not in (SEED_LIBRARY, SEED_LOVED)]
     if invalid:
         raise ValueError(
-            f"seed_scope must be {SEED_LIBRARY!r} or {SEED_LOVED!r}, "
-            f"got {invalid[0]!r}"
+            f"seed_scope must be {SEED_LIBRARY!r} or {SEED_LOVED!r}, got {invalid[0]!r}"
         )
+    if not 0.0 < alpha < 1.0:
+        raise ValueError(f"alpha must lie strictly between 0 and 1, got {alpha!r}")
     if not seed_scopes:
         return {}
 
     import numpy as np
-    from scipy import sparse
 
     edges = _load_edges(db)
     if not edges:
         return {scope: {} for scope in seed_scopes}
+    node_by_index, transition, dangling = _transition_matrix(edges)
+    index_of = {node: index for index, node in enumerate(node_by_index)}
 
-    nodes: dict[str, int] = {}
-    for src, dst in edges:
-        if src not in nodes:
-            nodes[src] = len(nodes)
-        if dst not in nodes:
-            nodes[dst] = len(nodes)
-    node_by_index = [""] * len(nodes)
-    for node, index in nodes.items():
-        node_by_index[index] = node
+    def rows_of(ids) -> np.ndarray:
+        """The graph rows of the given paper ids (ids outside the graph are skipped)."""
+        return np.fromiter((index_of[i] for i in ids if i in index_of), dtype=np.int64)
 
-    rows = np.fromiter(
-        (nodes[src] for src, _ in edges),
-        dtype=np.int32,
-        count=len(edges),
+    # One restart column per scope: uniform over that scope's seeds in the graph.
+    scopes = list(dict.fromkeys(seed_scopes))
+    seed_rows = {scope: rows_of(_load_seed_ids(db, scope)) for scope in scopes}
+    restart = np.zeros((len(node_by_index), len(scopes)), dtype=np.float64)
+    for column, scope in enumerate(scopes):
+        if seed_rows[scope].size:
+            restart[seed_rows[scope], column] = 1.0 / seed_rows[scope].size
+    rank = _power_iterate(transition, dangling, restart, alpha)
+
+    # Seeds and papers no deck may show are dropped before the cut, so the
+    # top_k slots go to proposable papers only (task 127 finding 5).
+    inadmissible = np.zeros(len(node_by_index), dtype=bool)
+    inadmissible[rows_of(_inadmissible_ids(db))] = True
+    output: dict[str, dict[str, float]] = {}
+    for column, scope in enumerate(scopes):
+        excluded = inadmissible.copy()
+        excluded[seed_rows[scope]] = True
+        output[scope] = _top_scores(node_by_index, rank[:, column], excluded, top_k)
+    return output
+
+
+def _transition_matrix(edges: list[tuple[str, str]]) -> tuple:
+    """Index the graph's papers and build the walk's column-stochastic transition matrix.
+
+    Parameters
+    ----------
+    edges : list of (str, str)
+        ``(citing_paper_id, cited_paper_id)`` pairs, both local papers.
+
+    Returns
+    -------
+    node_by_index : list of str
+        The papers' ids, sorted, so a row's index orders it by id.
+    transition : scipy.sparse.csr_matrix
+        Citations read in both directions, each column scaled to sum to 1
+        (float64, the walk's own precision).
+    dangling : numpy.ndarray
+        True for a paper with no edge (its mass returns through the restart).
+    """
+    import numpy as np
+    from scipy import sparse
+
+    # One sorted index for every paper an edge touches; each edge end becomes its row.
+    node_by_index = sorted({node for edge in edges for node in edge})
+    index_of = {node: index for index, node in enumerate(node_by_index)}
+    ends = np.fromiter(
+        (index_of[node] for edge in edges for node in edge), dtype=np.int64, count=2 * len(edges)
     )
-    cols = np.fromiter(
-        (nodes[dst] for _, dst in edges),
-        dtype=np.int32,
-        count=len(edges),
-    )
-    data = np.ones(len(edges), dtype=np.float32)
+    n_nodes = len(node_by_index)
     adjacency = sparse.coo_matrix(
-        (data, (rows, cols)),
-        shape=(len(nodes), len(nodes)),
+        (np.ones(len(edges), dtype=np.float64), (ends[0::2], ends[1::2])),
+        shape=(n_nodes, n_nodes),
     ).tocsr()
+    # A citation links both papers, whichever cites the other.
     adjacency = adjacency + adjacency.T
 
     # Column-normalise to a stochastic matrix. Dangling mass returns through
     # the personalized restart distribution, not a uniform/global substitute.
     out_degree = np.asarray(adjacency.sum(axis=0)).ravel()
-    inv = np.divide(
-        1.0,
-        out_degree,
-        out=np.zeros_like(out_degree),
-        where=out_degree > 0,
-    )
-    transition = adjacency @ sparse.diags(inv)
-    dangling = out_degree == 0
+    inv = np.divide(1.0, out_degree, out=np.zeros_like(out_degree), where=out_degree > 0)
+    transition = (adjacency @ sparse.diags(inv)).tocsr()
+    return node_by_index, transition, out_degree == 0
 
-    output: dict[str, dict[str, float]] = {}
-    for scope in dict.fromkeys(seed_scopes):
-        seeds = _load_seed_ids(db, scope)
-        seed_idx = [nodes[seed] for seed in seeds if seed in nodes]
-        if not seed_idx:
-            output[scope] = {}
-            continue
 
-        restart = np.zeros(len(nodes), dtype=np.float64)
-        restart[seed_idx] = 1.0 / len(seed_idx)
-        rank = restart.copy()
-        for _ in range(MAX_ITERATIONS):
-            dangling_mass = float(rank[dangling].sum())
-            nxt = alpha * (
-                (transition @ rank) + (dangling_mass * restart)
-            ) + (1.0 - alpha) * restart
-            total = nxt.sum()
-            if total > 0:
-                nxt /= total
-            if np.abs(nxt - rank).sum() < CONVERGENCE_TOL:
-                rank = nxt
-                break
-            rank = nxt
+def _iteration_cap(alpha: float) -> int:
+    """The number of steps after which every walk has met :data:`CONVERGENCE_TOL`.
 
-        seed_set = set(seeds)
-        scored = [
-            (node_by_index[index], float(rank[index]))
-            for index in np.argsort(rank)[::-1]
-            if node_by_index[index] not in seed_set and rank[index] > 0.0
-        ][: max(1, top_k)]
-        if not scored:
-            output[scope] = {}
-            continue
-        top = scored[0][1] or 1.0
-        output[scope] = {
-            node: round(score / top, 6)
-            for node, score in scored
-        }
-    return output
+    Parameters
+    ----------
+    alpha : float
+        Probability of following an edge, in (0, 1).
+
+    Returns
+    -------
+    int
+        The smallest k with ``2 * alpha**k < CONVERGENCE_TOL``, plus one.
+
+    Notes
+    -----
+    One step contracts the walk by ``alpha`` in L1 and two distributions differ
+    by at most 2, so the change of step k is at most ``2 * alpha**(k - 1)``.
+    The cap therefore never stops a walk before its tolerance: 119 steps at
+    alpha 0.85, where a fixed cap of 60 relied on the graph mixing fast.
+    """
+    return math.ceil(math.log(CONVERGENCE_TOL / 2.0) / math.log(alpha)) + 1
+
+
+def _power_iterate(transition, dangling, restart, alpha: float):
+    """Run the personalized walks of all restart columns in one sparse product per step.
+
+    Parameters
+    ----------
+    transition : scipy.sparse.csr_matrix
+        (n, n) column-stochastic transition matrix.
+    dangling : numpy.ndarray
+        (n,) True for a paper with no edge.
+    restart : numpy.ndarray
+        (n, k) restart distributions, one column per scope (an all-zero column
+        stays zero).
+    alpha : float
+        Probability of following an edge rather than restarting.
+
+    Returns
+    -------
+    numpy.ndarray
+        (n, k) stationary distributions. A column stops moving at the first
+        step that changes it by less than :data:`CONVERGENCE_TOL` (L1), so each
+        equals the walk of its scope alone.
+    """
+    import numpy as np
+
+    rank = restart.copy()
+    moving = np.ones(restart.shape[1], dtype=bool)
+    for _ in range(_iteration_cap(alpha)):
+        # Mass on papers with no edge restarts from the seeds, as the teleport does.
+        dangling_mass = rank[dangling].sum(axis=0)
+        nxt = alpha * (transition @ rank + restart * dangling_mass) + (1.0 - alpha) * restart
+        # Renormalise each walk against rounding drift (an empty column stays zero).
+        totals = nxt.sum(axis=0)
+        nxt /= np.where(totals > 0, totals, 1.0)
+        change = np.abs(nxt - rank).sum(axis=0)
+        # Only the columns still moving take the step; a converged column is final.
+        rank[:, moving] = nxt[:, moving]
+        moving &= change >= CONVERGENCE_TOL
+        if not moving.any():
+            break
+    return rank
+
+
+def _top_scores(node_by_index, rank, excluded, top_k: int) -> dict[str, float]:
+    """The ``top_k`` best-scored proposable papers of one walk, best scaled to 1.
+
+    Parameters
+    ----------
+    node_by_index : list of str
+        (n,) paper ids, sorted.
+    rank : numpy.ndarray
+        (n,) the walk's stationary distribution.
+    excluded : numpy.ndarray
+        (n,) True for a seed or a paper no deck may show.
+    top_k : int
+        How many papers to keep (at least one).
+
+    Returns
+    -------
+    dict
+        ``{paper_id: score}`` best first, ties by paper id; empty when no
+        paper is reachable.
+    """
+    import numpy as np
+
+    candidates = np.flatnonzero(~excluded & (rank > 0.0))
+    if not candidates.size:
+        return {}
+    # Highest score first; equal scores in id order (rows are sorted by id).
+    order = candidates[np.lexsort((candidates, -rank[candidates]))][: max(1, top_k)]
+    top = float(rank[order[0]]) or 1.0
+    return {str(node_by_index[index]): round(float(rank[index]) / top, 6) for index in order}
 
 
 def _load_edges(db: sqlite3.Connection) -> list[tuple[str, str]]:
@@ -269,6 +413,24 @@ def _load_edges(db: sqlite3.Connection) -> list[tuple[str, str]]:
         """
     ).fetchone()[0]
     return [(str(src), str(dst)) for src, dst in json.loads(edges) if src and dst]
+
+
+def _inadmissible_ids(db: sqlite3.Connection) -> set[str]:
+    """Ids of the papers no non-collection lens may propose.
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        Connection the ids are read on.
+
+    Returns
+    -------
+    set of str
+        The rows named by ``sql_helpers.inadmissible_paper_ids_sql``: Library,
+        judged, rejected and subordinate papers.
+    """
+    rows = db.execute(inadmissible_paper_ids_sql(collection_lens=False)).fetchall()
+    return {str(row[0]) for row in rows if row[0]}
 
 
 def _load_seed_ids(db: sqlite3.Connection, seed_scope: str) -> list[str]:

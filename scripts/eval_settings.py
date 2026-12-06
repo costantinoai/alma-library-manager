@@ -17,8 +17,9 @@ its own process on its own fresh copy of the source database, offline
    saves and later feedback are hidden too), the Library lens is refreshed for
    real, and the report counts how many hidden works come back in its top K,
    with a Wilson interval, the mean reciprocal
-   rank, the lane that found each one, how far each target got (staged pool,
-   deck, exploration slot, with the slate's random seed), and a paired
+   rank, the lane that found each one, how far each target got (returned by a
+   retriever, staged pool, deck, exploration slot drawn with one seed per fold
+   shared by every variant), and a paired
    difference against the baseline variant (the first one) whose interval
    resamples groups of targets: import batches, or the manuscripts that cite
    them. The outcome AUC fits are reported as diagnostics only.
@@ -39,6 +40,7 @@ data does not show a difference.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sqlite3
@@ -201,7 +203,32 @@ def work_key(
     return "id:" + str(paper_id)
 
 
-def held_out_hits(targets: list[Any], deck: list[Any], staged: list[Any]) -> list[dict[str, Any]]:
+def fold_exploration_seed(fold: int) -> int:
+    """The exploration seed of one fold, the same for every variant.
+
+    The deck's exploration slots are a random draw; with one seed per fold, two
+    variants differ by their setting, not by their draw.
+
+    Parameters
+    ----------
+    fold : int
+        Fold index (0-based).
+
+    Returns
+    -------
+    int
+        A 63-bit seed derived from the fold index.
+    """
+    digest = hashlib.sha256(f"eval_settings fold {fold}".encode()).digest()
+    return int.from_bytes(digest[:8], "big") >> 1
+
+
+def held_out_hits(
+    targets: list[Any],
+    deck: list[Any],
+    staged: list[Any],
+    lane_candidates: dict[str, list[str]],
+) -> list[dict[str, Any]]:
     """How far each target work got in one refresh: a work counts once, however many rows carry it.
 
     A target stored as two paper rows is one work, and a deck row of the same
@@ -211,6 +238,8 @@ def held_out_hits(targets: list[Any], deck: list[Any], staged: list[Any]) -> lis
     (``discovery_ranking_candidates``: merged, scored and cut to the staging
     size), which retrievers returned it there, and whether its deck slot was an
     exploration slot (drawn at random, so not a property of the setting).
+    Before all of that: which retrievers returned it at all, before scoring
+    and the staging cut (``found_by``).
 
     Parameters
     ----------
@@ -221,15 +250,21 @@ def held_out_hits(targets: list[Any], deck: list[Any], staged: list[Any]) -> lis
     staged : list of mappings
         The staged pool, with the target fields plus ``lanes`` (retriever ids
         of its retrieval hits) and ``exploration`` (1 for an exploration slot).
+    lane_candidates : dict[str, list[str]]
+        Per retriever, the candidate keys it returned before the staging cut
+        (the refresh's ``retrieval_summary["lane_candidates"]``). A target row
+        is matched by its own candidate key (``candidate_dedup_key``).
 
     Returns
     -------
     list[dict[str, Any]]
         One entry per target work, in the order the works first appear among
-        the targets: ``work`` (its key), ``paper_ids`` (the target rows),
-        ``rank`` (best rank in the deck, 1-based, or ``None``), ``lane``,
-        ``staged``, ``lanes`` (sorted) and ``explored``.
+        the targets: ``work`` (its key), ``found_by`` (retrievers, sorted),
+        ``paper_ids`` (the target rows), ``rank`` (best rank in the deck,
+        1-based, or ``None``), ``lane``, ``staged``, ``lanes`` (sorted) and
+        ``explored``.
     """
+    from alma.core.utils import candidate_dedup_key
 
     def key(r: Any) -> str:
         return work_key(r["openalex_id"], r["doi"], r["title"], r["paper_id"], year=r["year"])
@@ -245,10 +280,18 @@ def held_out_hits(targets: list[Any], deck: list[Any], staged: list[Any]) -> lis
         entry = pool.setdefault(key(r), {"lanes": set(), "explored": False})
         entry["lanes"].update(r["lanes"])
         entry["explored"] = entry["explored"] or bool(r["exploration"])
-    # Group the target rows by work, keeping the order in which works first appear.
+    # Per candidate key: every retriever that returned it before the staging cut.
+    retrievers_of: dict[str, set[str]] = {}
+    for retriever, keys in lane_candidates.items():
+        for candidate_key in keys:
+            retrievers_of.setdefault(candidate_key, set()).add(retriever)
+    # Group the target rows by work, keeping the order in which works first appear;
+    # a work is found by a retriever that returned any of its rows.
     works: dict[str, list[str]] = {}
+    found: dict[str, set[str]] = {}
     for r in targets:
         works.setdefault(key(r), []).append(r["paper_id"])
+        found.setdefault(key(r), set()).update(retrievers_of.get(candidate_dedup_key(dict(r)), ()))
     out = []
     for w, ids in works.items():
         rank, lane = first.get(w, (None, None))
@@ -256,6 +299,7 @@ def held_out_hits(targets: list[Any], deck: list[Any], staged: list[Any]) -> lis
         out.append(
             {
                 "work": w,
+                "found_by": sorted(found[w]),
                 "paper_ids": ids,
                 "rank": rank,
                 "lane": lane,
@@ -663,7 +707,12 @@ def run_child(spec: dict[str, Any]) -> None:
     started = time.perf_counter()
     try:
         refresh_lens_recommendations(
-            conn, lens["id"], trigger_source="script", limit=spec["k"], rebuild_branches=True
+            conn,
+            lens["id"],
+            trigger_source="script",
+            limit=spec["k"],
+            rebuild_branches=True,
+            exploration_seed=spec["exploration_seed"],
         )
     except (
         Exception
@@ -698,6 +747,7 @@ def run_child(spec: dict[str, Any]) -> None:
         for r in rows
     ]
     staged: list[dict[str, Any]] = []
+    lane_candidates: dict[str, list[str]] = {}
     result["slate_policy"] = None
     if latest:
         # The refresh's own accounting (why a slate is shorter than K, e.g. skipped_duplicate_at_save).
@@ -709,6 +759,8 @@ def run_child(spec: dict[str, Any]) -> None:
         except (TypeError, ValueError):
             retrieval_summary = {}
         result["refresh_filters"] = retrieval_summary.get("filters")
+        # What each retriever returned before scoring and the staging cut.
+        lane_candidates = retrieval_summary.get("lane_candidates") or {}
         # The slate's random step: the seed its exploration slots were drawn with
         # and the pool sizes around the staging cut, as the refresh stored them.
         diversity = retrieval_summary.get("diversity") or {}
@@ -771,7 +823,9 @@ def run_child(spec: dict[str, Any]) -> None:
     missing = sorted(set(target_ids) - set(target_rows))
     if missing:
         raise SystemExit(f"{len(missing)} targets are not in the copy, e.g. {missing[:5]}")
-    result["held_out"] = held_out_hits([target_rows[pid] for pid in target_ids], rows, staged)
+    result["held_out"] = held_out_hits(
+        [target_rows[pid] for pid in target_ids], rows, staged, lane_candidates
+    )
     result["timings"] = timings
     result["heavy_modules_loaded"] = sorted(
         {m.split(".")[0] for m in sys.modules if m.split(".")[0] in HEAVY_MODULES}
@@ -851,6 +905,8 @@ def _run_one(variant: Variant, fold: int, plan: dict[str, Any], args, work: Path
         "cut": plan["cut"],
         "edges_from": plan["edges_from"],
         "k": args.k,
+        # One exploration draw per fold, the same for every variant.
+        "exploration_seed": fold_exploration_seed(fold),
         "result": str(run_dir / "result.json"),
     }
     (run_dir / "spec.json").write_text(json.dumps(spec), encoding="utf-8")
@@ -961,9 +1017,12 @@ def aggregate(
         # How far the targets got: staged pool, deck, exploration slot; and which
         # retrievers returned the staged ones (a work found by two counts in both).
         staged_by_lane: dict[str, int] = {}
+        found_by_lane: dict[str, int] = {}
         for h in held:
             for lane in h["lanes"]:
                 staged_by_lane[lane] = staged_by_lane.get(lane, 0) + 1
+            for lane in h["found_by"]:
+                found_by_lane[lane] = found_by_lane.get(lane, 0) + 1
         summary[v.name] = {
             "description": v.description,
             "env": v.env,
@@ -980,10 +1039,12 @@ def aggregate(
             "mrr": round(sum(1 / h["rank"] for h in hits) / max(1, len(held)), 4),
             "hits_by_lane": lanes,
             "stages": {
+                "found": sum(bool(h["found_by"]) for h in held),
                 "staged": sum(h["staged"] for h in held),
                 "top_k": len(hits),
                 "explored": sum(h["explored"] for h in held),
             },
+            "found_by_lane": dict(sorted(found_by_lane.items())),
             "staged_by_lane": dict(sorted(staged_by_lane.items())),
             "rng_seeds": [(run["slate_policy"] or {}).get("rng_seed") for run in folds],
             "timings": {
@@ -1169,19 +1230,24 @@ def render_report(meta: dict[str, Any], agg: dict[str, Any]) -> str:
         "",
         "### How far the targets got (lane stages)",
         "",
-        "Staged: in the scored pool the refresh kept (merged, scored, cut to the staging size), with the retrievers",
-        "that returned it. Exploration: deck slots drawn at random with the seed shown, so a hit there is luck, not",
-        "the setting; the refresh draws a new seed each time, which is why repeats of one setting differ.",
+        "Found: returned by at least one retriever, before scoring and the staging cut. Staged: in the scored pool",
+        "the refresh kept (merged, scored, cut to the staging size), with the retrievers that returned it.",
+        "Exploration: deck slots drawn at random with the seed shown, one seed per fold for every variant, so",
+        "variants share the draw; a hit there is still luck, not the setting.",
         "",
-        "| variant | staged | in top k | via exploration slot | exploration seed per fold | staged by retriever |",
-        "|---|---|---|---|---|---|",
+        "| variant | found by a lane | staged | in top k | via exploration slot | exploration seed per fold | found by retriever | staged by retriever |",
+        "|---|---|---|---|---|---|---|---|",
     ]
     for name, s in rows.items():
         st, n = s["stages"], s["held_out_n"]
         seeds = ", ".join("–" if seed is None else str(seed) for seed in s["rng_seeds"]) or "–"
         by_lane = ", ".join(f"{lane} {count}" for lane, count in s["staged_by_lane"].items()) or "–"
+        found_lane = (
+            ", ".join(f"{lane} {count}" for lane, count in s["found_by_lane"].items()) or "–"
+        )
         out.append(
-            f"| {name} | {st['staged']}/{n} | {st['top_k']}/{n} | {st['explored']} | {seeds} | {by_lane} |"
+            f"| {name} | {st['found']}/{n} | {st['staged']}/{n} | {st['top_k']}/{n} | {st['explored']} "
+            f"| {seeds} | {found_lane} | {by_lane} |"
         )
     out += [
         "",
@@ -1206,8 +1272,8 @@ def render_report(meta: dict[str, Any], agg: dict[str, Any]) -> str:
         "  no retrieval evidence, feedback and preference read all-time events, positions were chosen by an earlier ranker.",
         "- The as-of replay hides later Library saves and later feedback events; other state written later (reading",
         "  list of papers outside the Library, the preference accumulator, the stored calibration, derived caches) stays.",
-        "- Lane stages start at the staged pool: what a lane returned but the staging cut dropped is not stored,",
-        "  so 'found by a lane' is only counted for staged candidates.",
+        "- 'Found by a lane' matches a target by its candidate key (DOI, else OpenAlex id, else title and year); a",
+        "  lane that returned the work under another identity is not counted.",
         "- Timings come from this machine, one run at a time; compare them with each other, not with another host.",
         "- A transform simulates a state (for example light mode after months without local vectors); derived tables built",
         "  from the removed data (author centroids, calibration) are not rebuilt.",

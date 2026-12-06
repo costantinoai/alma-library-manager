@@ -8,13 +8,15 @@ from typing import Any
 
 from alma.core.sql_helpers import (
     IN_ID_LIST,
+    admissible_candidate_sql,
     id_list,
+    inadmissible_paper_ids_sql,
+    inadmissible_work_ids_sql,
     standalone_citer_sql,
     standalone_paper_sql,
-    unjudged_candidate_sql,
 )
 
-from ..ppr import SEED_LIBRARY, SEED_LOVED, compute_ppr_variants
+from ..ppr import PPR_CACHED_TOP_K, SEED_LIBRARY, SEED_LOVED, compute_ppr_variants
 from ._common import (
     FAMILY_CITATION,
     LOCAL_PAPER_SELECT,
@@ -33,13 +35,17 @@ def _retrieve_graph_channel(
 ) -> tuple[list[dict], dict[str, Any]]:
     """Retrieve graph candidates without any HTTP on refresh hot path."""
 
-    del lens
+    # The deck admission rule depends on the lens type (a collection lens keeps
+    # Library papers); every sub-run applies it before its own budget.
+    collection_lens = lens.get("context_type") == "collection"
     seed_ids = [str(seed.get("id") or "").strip() for seed in seeds]
     seed_ids = [paper_id for paper_id in seed_ids if paper_id]
     if not seed_ids:
         return [], _summary()
 
-    direct = _direct_reference_candidates(db, seed_ids, limit=max(limit * 2, 50))
+    direct = _direct_reference_candidates(
+        db, seed_ids, limit=max(limit * 2, 50), collection_lens=collection_lens
+    )
     attach_hits(
         direct,
         family=FAMILY_CITATION,
@@ -53,6 +59,7 @@ def _retrieve_graph_channel(
         db,
         seed_ids,
         limit=max(limit * 2, 50),
+        collection_lens=collection_lens,
     )
     attach_hits(
         coupling,
@@ -67,6 +74,7 @@ def _retrieve_graph_channel(
         db,
         seed_ids,
         limit=max(limit * 2, 50),
+        collection_lens=collection_lens,
     )
     attach_hits(
         cocitation,
@@ -77,15 +85,17 @@ def _retrieve_graph_channel(
         query_key="lens_seeds",
     )
 
-    ppr_scores = compute_ppr_variants(
-        db,
-        top_k=max(limit * 3, 100),
-    )
+    # The walk is cached at PPR_CACHED_TOP_K, so reading all of it costs no
+    # extra walk. Admission runs over that whole ranking and the budget is cut
+    # after it, so a dropped paper never takes an eligible paper's slot.
+    ppr_budget = max(limit * 3, 100)
+    ppr_scores = compute_ppr_variants(db, top_k=PPR_CACHED_TOP_K)
     ppr_library = _ppr_candidates(
         db,
         ppr_scores[SEED_LIBRARY],
         score_field="ppr_library",
-    )
+        collection_lens=collection_lens,
+    )[:ppr_budget]
     attach_hits(
         ppr_library,
         family=FAMILY_CITATION,
@@ -99,7 +109,8 @@ def _retrieve_graph_channel(
         db,
         ppr_scores[SEED_LOVED],
         score_field="ppr_loved",
-    )
+        collection_lens=collection_lens,
+    )[:ppr_budget]
     attach_hits(
         ppr_loved,
         family=FAMILY_CITATION,
@@ -159,7 +170,28 @@ def _direct_reference_candidates(
     seed_ids: list[str],
     *,
     limit: int,
+    collection_lens: bool = False,
 ) -> list[dict]:
+    """Works the lens seeds cite, ranked by how many corpus papers cite them.
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        Open connection.
+    seed_ids : list[str]
+        The lens seed paper ids.
+    limit : int
+        The lane's budget of cited works.
+    collection_lens : bool
+        True for a collection lens (deck admission rule).
+
+    Returns
+    -------
+    list[dict]
+        Candidates in rank order, local papers and frontier leads.
+    """
+    # A cited work the deck would drop is excluded before the LIMIT, so the
+    # budget goes to works the deck can show (task 127 finding 5).
     rows = db.execute(
         f"""
         SELECT CAST(pr.referenced_work_id AS TEXT) AS rid,
@@ -173,6 +205,7 @@ def _direct_reference_candidates(
             WHERE paper_id {IN_ID_LIST}
         )
           AND {standalone_citer_sql("pr.paper_id")}
+          AND pr.referenced_work_id NOT IN ({inadmissible_work_ids_sql(collection_lens=collection_lens)})
         GROUP BY pr.referenced_work_id
         ORDER BY corpus_overlap DESC, seed_overlap DESC, pr.referenced_work_id
         LIMIT ?
@@ -183,7 +216,7 @@ def _direct_reference_candidates(
         return []
 
     work_ids = [f"W{row['rid']}" for row in rows]
-    candidates = _candidates_by_openalex_id(db, work_ids)
+    candidates = _candidates_by_openalex_id(db, work_ids, collection_lens=collection_lens)
     top_overlap = max(int(row["corpus_overlap"] or 0) for row in rows) or 1
     out: list[dict] = []
     for row in rows:
@@ -211,9 +244,29 @@ def _bibliographic_coupling_candidates(
     seed_ids: list[str],
     *,
     limit: int,
+    collection_lens: bool = False,
 ) -> list[dict]:
-    """Local papers sharing references with the lens seeds."""
+    """Local papers sharing references with the lens seeds.
 
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        Open connection.
+    seed_ids : list[str]
+        The lens seed paper ids.
+    limit : int
+        The lane's budget of coupled papers.
+    collection_lens : bool
+        True for a collection lens (deck admission rule).
+
+    Returns
+    -------
+    list[dict]
+        Candidates in rank order.
+    """
+    # The coupled paper is both the citing row and the candidate: excluding the
+    # inadmissible ids drops subordinate citers (D15) and papers the deck would
+    # drop, before the LIMIT.
     rows = db.execute(
         f"""
         WITH seed_references AS (
@@ -227,7 +280,7 @@ def _bibliographic_coupling_candidates(
         JOIN seed_references sr
           ON sr.referenced_work_id = pr.referenced_work_id
         WHERE pr.paper_id NOT {IN_ID_LIST}
-          AND {standalone_citer_sql("pr.paper_id")}
+          AND pr.paper_id NOT IN ({inadmissible_paper_ids_sql(collection_lens=collection_lens)})
         GROUP BY pr.paper_id
         ORDER BY overlap DESC, pr.paper_id
         LIMIT ?
@@ -237,6 +290,7 @@ def _bibliographic_coupling_candidates(
     candidates = _candidates_by_paper_id(
         db,
         [str(row["paper_id"]) for row in rows],
+        collection_lens=collection_lens,
     )
     top_overlap = max((int(row["overlap"] or 0) for row in rows), default=1)
     out: list[dict] = []
@@ -264,8 +318,26 @@ def _cocitation_candidates(
     seed_ids: list[str],
     *,
     limit: int,
+    collection_lens: bool = False,
 ) -> list[dict]:
-    """Works cited alongside a lens seed by papers in the local corpus."""
+    """Works cited alongside a lens seed by papers in the local corpus.
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        Open connection.
+    seed_ids : list[str]
+        The lens seed paper ids.
+    limit : int
+        The lane's budget of co-cited works.
+    collection_lens : bool
+        True for a collection lens (deck admission rule).
+
+    Returns
+    -------
+    list[dict]
+        Candidates in rank order, local papers and frontier leads.
+    """
 
     seed_rows = db.execute(
         f"""
@@ -296,6 +368,7 @@ def _cocitation_candidates(
         FROM publication_references pr
         JOIN seed_citers sc ON sc.paper_id = pr.paper_id
         WHERE pr.referenced_work_id NOT {IN_ID_LIST}
+          AND pr.referenced_work_id NOT IN ({inadmissible_work_ids_sql(collection_lens=collection_lens)})
         GROUP BY pr.referenced_work_id
         ORDER BY cocitation_count DESC, pr.referenced_work_id
         LIMIT ?
@@ -305,6 +378,7 @@ def _cocitation_candidates(
     candidates = _candidates_by_openalex_id(
         db,
         [f"W{row['rid']}" for row in rows],
+        collection_lens=collection_lens,
     )
     top_count = max(
         (int(row["cocitation_count"] or 0) for row in rows),
@@ -333,8 +407,10 @@ def _cocitation_candidates(
 def _candidates_by_paper_id(
     db: sqlite3.Connection,
     paper_ids: list[str],
+    *,
+    collection_lens: bool,
 ) -> dict[str, dict]:
-    """Load current-schema paper candidates in bounded chunks."""
+    """Load the admissible paper candidates in bounded chunks."""
 
     out: dict[str, dict] = {}
     for offset in range(0, len(paper_ids), 400):
@@ -345,7 +421,7 @@ def _candidates_by_paper_id(
             SELECT {LOCAL_PAPER_SELECT}
             FROM papers
             WHERE id IN ({placeholders})
-              AND {unjudged_candidate_sql('')}
+              AND {admissible_candidate_sql('', collection_lens=collection_lens)}
               AND {standalone_paper_sql('papers')}
             """,
             chunk,
@@ -358,7 +434,10 @@ def _candidates_by_paper_id(
 def _candidates_by_openalex_id(
     db: sqlite3.Connection,
     work_ids: list[str],
+    *,
+    collection_lens: bool,
 ) -> dict[str, dict]:
+    """Load the admissible corpus papers, else the live frontier leads, by OpenAlex id."""
     work_ids = list(dict.fromkeys(work_ids))
     out: dict[str, dict] = {}
     for offset in range(0, len(work_ids), 400):
@@ -369,7 +448,7 @@ def _candidates_by_openalex_id(
             SELECT {LOCAL_PAPER_SELECT}
             FROM papers
             WHERE openalex_id IN ({placeholders})
-              AND {unjudged_candidate_sql('')}
+              AND {admissible_candidate_sql('', collection_lens=collection_lens)}
               AND {standalone_paper_sql('papers')}
             """,
             chunk,
@@ -421,7 +500,26 @@ def _ppr_candidates(
     scores: dict[str, float],
     *,
     score_field: str,
+    collection_lens: bool = False,
 ) -> list[dict]:
+    """The admissible papers of a PPR ranking, in its order.
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        Open connection.
+    scores : dict[str, float]
+        ``{paper_id: score}`` in rank order.
+    score_field : str
+        The candidate field that carries the score (``ppr_library``, ``ppr_loved``).
+    collection_lens : bool
+        True for a collection lens (deck admission rule).
+
+    Returns
+    -------
+    list[dict]
+        Candidates in the ranking's order; the caller cuts its budget.
+    """
     if not scores:
         return []
     by_id: dict[str, dict] = {}
@@ -434,7 +532,7 @@ def _ppr_candidates(
             SELECT {LOCAL_PAPER_SELECT}
             FROM papers
             WHERE id IN ({placeholders})
-              AND {unjudged_candidate_sql('')}
+              AND {admissible_candidate_sql('', collection_lens=collection_lens)}
               AND {standalone_paper_sql('papers')}
             """,
             chunk,

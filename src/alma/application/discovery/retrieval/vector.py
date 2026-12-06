@@ -26,7 +26,12 @@ import sqlite3
 from dataclasses import dataclass
 from typing import Any
 
-from alma.core.sql_helpers import IN_ID_LIST, id_list, standalone_paper_sql
+from alma.core.sql_helpers import (
+    IN_ID_LIST,
+    admissible_candidate_sql,
+    id_list,
+    standalone_paper_sql,
+)
 from alma.discovery import similarity as sim_module
 
 from ..branch_attribution import branch_can_retrieve
@@ -58,11 +63,35 @@ _PROBE_SHARE_DIVISOR = 4
 # topic by definition and a single centroid is the honest summary.
 _MIN_SEEDS_FOR_BRANCHING = 8
 
+# Pool rows scored at a time: bounds the float32 upcast of the float16 buffer
+# (2,048 x 768 x 4 bytes, about 6 MiB) whatever the corpus size.
+_SCORE_BLOCK_ROWS = 2048
+
+
 @dataclass(frozen=True)
 class _VectorPool:
+    """The vectors one refresh may retrieve: admissible corpus rows plus the frontier.
+
+    Attributes
+    ----------
+    buffer : VectorBuffer
+        The shared float16 buffer of the model's stored vectors.
+    rows : numpy.ndarray
+        Buffer row indices of the admissible corpus papers, in buffer order.
+    keys : tuple of str
+        Pool key of every pool position: the corpus paper ids (same order as
+        ``rows``), then ``frontier:<key>`` for each frontier row.
+    frontier : numpy.ndarray or None
+        Float32 unit vectors of the frontier rows, or None without any.
+    frontier_metadata : tuple of dict
+        Candidate fields of each frontier row.
+    """
+
+    buffer: Any
+    rows: Any
     keys: tuple[str, ...]
-    matrix: Any
-    metadata: tuple[dict, ...]
+    frontier: Any
+    frontier_metadata: tuple[dict, ...]
 
 
 def _retrieve_vector_channel(
@@ -89,7 +118,12 @@ def _retrieve_vector_channel(
     if not centroids:
         return []
 
-    pool = _load_search_pool(db, active_model, exclude=set(seed_vectors))
+    pool = _load_search_pool(
+        db,
+        active_model,
+        exclude=set(seed_vectors),
+        collection_lens=lens.get("context_type") == "collection",
+    )
     if pool is None:
         return []
 
@@ -97,14 +131,22 @@ def _retrieve_vector_channel(
     # candidate near two branches accumulates two hits — genuine multi-region
     # evidence rather than a single averaged score.
     per_centroid = max(1, int(round(limit / max(1, len(centroids)))) + 5)
-    probing = {
-        str(branch["id"]) for branch in resolved_branches or [] if branch.get("is_probing")
-    }
+    probing = {str(branch["id"]) for branch in resolved_branches or [] if branch.get("is_probing")}
+    # Score every pool row against every centroid once, then keep each
+    # centroid's share with the exact top-k; only the winners get metadata.
+    scores = _score_pool(pool, [centroid for _branch_id, centroid in centroids])
+    # A probing branch searches at a quarter share: enough to earn verdicts.
+    shares = [
+        max(2, per_centroid // _PROBE_SHARE_DIVISOR) if branch_id in probing else per_centroid
+        for branch_id, _centroid in centroids
+    ]
+    hits = [_top_hits(pool, row, share) for row, share in zip(scores, shares)]
+    metadata = _hit_metadata(
+        db, pool, {key for centroid_hits in hits for key, _index in centroid_hits}
+    )
     merged: dict[str, dict] = {}
-    for branch_id, centroid in centroids:
-        # A probing branch searches at a quarter share: enough to earn verdicts.
-        share = max(2, per_centroid // _PROBE_SHARE_DIVISOR) if branch_id in probing else per_centroid
-        ranked = _search(centroid, pool, limit=share)
+    for (branch_id, _centroid), row, centroid_hits in zip(centroids, scores, hits):
+        ranked = _ranked_hits(row, centroid_hits, metadata)
         attach_hits(
             ranked,
             family=FAMILY_SEMANTIC,
@@ -337,63 +379,75 @@ def _direction_centroids(
 
 
 def _load_search_pool(
-    db: sqlite3.Connection, active_model: str, *, exclude: set[str]
+    db: sqlite3.Connection,
+    active_model: str,
+    *,
+    exclude: set[str],
+    collection_lens: bool,
 ) -> _VectorPool | None:
-    """Every searchable vector: corpus rows plus frontier rows.
+    """Every searchable vector: admissible corpus rows plus frontier rows.
 
-    Frontier entries carry no ``paper_id`` — they are not corpus rows yet —
-    which is exactly what marks them as genuinely new suggestions downstream.
+    The corpus rows come from the shared float16 buffer of the model's vectors
+    (one per vector generation); only the admission filter is read per refresh,
+    so a nearest-neighbour slot never goes to a paper staging would drop
+    (task 127 finding 5). Frontier entries carry no ``paper_id`` — they are not
+    corpus rows yet — which is exactly what marks them as genuinely new
+    suggestions downstream.
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        Open connection.
+    active_model : str
+        The embedding model whose vectors are searched.
+    exclude : set[str]
+        Paper ids left out (the lens seeds).
+    collection_lens : bool
+        True for a collection lens (deck admission rule).
+
+    Returns
+    -------
+    _VectorPool or None
+        The pool, or None when no vector is searchable.
     """
-    from alma.core.vector_blob import decode_vector
+    from alma.core.vector_blob import corpus_vector_buffer
 
-    keys: list[str] = []
-    vectors: list[Any] = []
-    metadata: list[dict] = []
+    buffer = corpus_vector_buffer(db, active_model)
+    # The papers the deck may show today, by id only (no blob is read here).
+    admissible = {
+        str(row[0])
+        for row in db.execute(
+            f"""
+            SELECT pe.paper_id
+            FROM publication_embeddings pe
+            JOIN papers p ON p.id = pe.paper_id
+            WHERE pe.model = ?
+              AND {admissible_candidate_sql('p', collection_lens=collection_lens)}
+              AND {standalone_paper_sql('p')}
+            """,
+            [active_model],
+        ).fetchall()
+    }
+    # Filter before the cut: the pool holds admissible, non-seed buffer rows.
+    rows = np.asarray(
+        [
+            index
+            for index, paper_id in enumerate(buffer.keys)
+            if paper_id in admissible and paper_id not in exclude
+        ],
+        dtype=np.int64,
+    )
+    keys = [buffer.keys[index] for index in rows]
 
-    rows = db.execute(
-        f"""
-        SELECT pe.paper_id, pe.embedding, p.title, p.authors, p.url, p.doi,
-               p.year, p.journal, p.cited_by_count, p.openalex_id
-        FROM publication_embeddings pe
-        JOIN papers p ON p.id = pe.paper_id
-        WHERE pe.model = ? AND p.status NOT IN ('dismissed', 'removed')
-          AND {standalone_paper_sql('p')}
-        """,
-        [active_model],
-    ).fetchall()
-    for row in rows:
-        paper_id = str(row["paper_id"] or "")
-        if not paper_id or paper_id in exclude:
-            continue
-        try:
-            unit = _unit(decode_vector(row["embedding"]))
-        except Exception:
-            continue
-        if unit is None:
-            continue
-        keys.append(paper_id)
-        vectors.append(unit)
-        metadata.append(
-            {
-                "paper_id": paper_id,
-                "title": row["title"] or "",
-                "authors": row["authors"] or "",
-                "url": row["url"] or "",
-                "doi": row["doi"] or "",
-                "openalex_id": row["openalex_id"] or "",
-                "year": row["year"],
-                "journal": row["journal"] or "",
-                "cited_by_count": row["cited_by_count"] or 0,
-            }
-        )
-
+    frontier_vectors: list[Any] = []
+    frontier_metadata: list[dict] = []
     for frontier_key, vector, meta in load_frontier_vectors(db, model=active_model):
         unit = _unit(vector)
         if unit is None:
             continue
         keys.append(f"frontier:{frontier_key}")
-        vectors.append(unit)
-        metadata.append(
+        frontier_vectors.append(unit)
+        frontier_metadata.append(
             {
                 **meta,
                 "frontier_key": frontier_key,
@@ -406,38 +460,155 @@ def _load_search_pool(
             }
         )
 
-    if not vectors:
+    if not keys:
         return None
     return _VectorPool(
+        buffer=buffer,
+        rows=rows,
         keys=tuple(keys),
-        matrix=np.vstack(vectors).astype(np.float32, copy=False),
-        metadata=tuple(metadata),
+        frontier=(
+            np.vstack(frontier_vectors).astype(np.float32, copy=False) if frontier_vectors else None
+        ),
+        frontier_metadata=tuple(frontier_metadata),
     )
 
 
-def _search(centroid: Any, pool: _VectorPool, *, limit: int) -> list[dict]:
-    """Cosine-rank the whole pool against one centroid.
+def _score_pool(pool: _VectorPool, centroids: list[Any]) -> list[Any]:
+    """Cosine of every pool row with each centroid.
 
     Scores every row rather than sampling: a previous `max_scan` cap stopped
     after an arbitrary slice in SQLite row order, so the lane returned the
-    best-N-of-an-arbitrary-1000 instead of the best-N-of-the-corpus. With
-    float16 vectors and a numpy dot this is milliseconds.
-    """
-    if not pool.keys:
-        return []
-    sims = pool.matrix @ centroid
+    best-N-of-an-arbitrary-1000 instead of the best-N-of-the-corpus. The
+    float16 buffer is upcast one block of rows at a time and each block is
+    shared by every centroid.
 
-    top_idx = np.argsort(sims)[::-1][: max(1, limit)]
+    Parameters
+    ----------
+    pool : _VectorPool
+        The searchable vectors.
+    centroids : list of numpy.ndarray
+        Unit query vectors.
+
+    Returns
+    -------
+    list of numpy.ndarray
+        One 1-D score array per centroid, aligned with ``pool.keys``.
+    """
+    parts: list[list[Any]] = [[] for _ in centroids]
+    corpus_count = len(pool.rows)
+    # One float32 unit block of pool positions at a time (corpus rows, then
+    # frontier rows), every centroid per block. Blocks start at multiples of
+    # the block size, so each row keeps its position in the BLAS kernel and
+    # its cosine is bit-identical to one product over the whole pool.
+    for start in range(0, len(pool.keys), _SCORE_BLOCK_ROWS):
+        stop = min(start + _SCORE_BLOCK_ROWS, len(pool.keys))
+        blocks = []
+        if start < corpus_count:
+            blocks.append(pool.buffer.unit_rows(pool.rows[start : min(stop, corpus_count)]))
+        if stop > corpus_count:
+            blocks.append(
+                pool.frontier[max(start, corpus_count) - corpus_count : stop - corpus_count]
+            )
+        units = blocks[0] if len(blocks) == 1 else np.vstack(blocks)
+        for part, centroid in zip(parts, centroids):
+            part.append(units @ centroid)
+    return [np.concatenate(part) for part in parts]
+
+
+def _top_hits(pool: _VectorPool, scores: Any, limit: int) -> list[tuple[str, int]]:
+    """The ``limit`` best pool positions for one centroid, best first.
+
+    Parameters
+    ----------
+    pool : _VectorPool
+        The searchable vectors.
+    scores : numpy.ndarray
+        The centroid's scores, aligned with ``pool.keys``.
+    limit : int
+        How many hits to keep.
+
+    Returns
+    -------
+    list of tuple
+        ``(pool key, pool position)``; equal scores ordered by key.
+    """
+    from alma.core.vector_blob import top_k_desc
+
+    return [
+        (pool.keys[index], int(index)) for index in top_k_desc(scores, max(1, limit), pool.keys)
+    ]
+
+
+def _hit_metadata(db: sqlite3.Connection, pool: _VectorPool, keys: set[str]) -> dict[str, dict]:
+    """Candidate fields of the hit pool keys: corpus rows read now, frontier rows kept.
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        Open connection.
+    pool : _VectorPool
+        The searchable vectors.
+    keys : set of str
+        Pool keys of every hit.
+
+    Returns
+    -------
+    dict
+        Pool key to candidate fields.
+    """
+    out: dict[str, dict] = {}
+    paper_ids = [key for key in keys if not key.startswith("frontier:")]
+    if paper_ids:
+        for row in db.execute(
+            f"""
+            SELECT id, title, authors, url, doi, year, journal, cited_by_count, openalex_id
+            FROM papers WHERE id {IN_ID_LIST}
+            """,
+            [id_list(paper_ids)],
+        ).fetchall():
+            out[str(row["id"])] = {
+                "paper_id": str(row["id"]),
+                "title": row["title"] or "",
+                "authors": row["authors"] or "",
+                "url": row["url"] or "",
+                "doi": row["doi"] or "",
+                "openalex_id": row["openalex_id"] or "",
+                "year": row["year"],
+                "journal": row["journal"] or "",
+                "cited_by_count": row["cited_by_count"] or 0,
+            }
+    corpus_count = len(pool.rows)
+    for position, key in enumerate(pool.keys[corpus_count:]):
+        if key in keys:
+            out[key] = pool.frontier_metadata[position]
+    return out
+
+
+def _ranked_hits(scores: Any, hits: list[tuple[str, int]], metadata: dict[str, dict]) -> list[dict]:
+    """One centroid's hits as candidate dicts, best first.
+
+    Parameters
+    ----------
+    scores : numpy.ndarray
+        The centroid's cosine scores, aligned with the pool keys.
+    hits : list of tuple
+        ``(pool key, pool position)`` from :func:`_top_hits`.
+    metadata : dict
+        Pool key to candidate fields, from :func:`_hit_metadata`.
+
+    Returns
+    -------
+    list of dict
+        Candidates with the cosine mapped to [0, 1] as ``score``.
+    """
     out: list[dict] = []
-    for idx in top_idx:
-        score = float((sims[idx] + 1.0) / 2.0)
+    for key, index in hits:
+        score = float((scores[index] + 1.0) / 2.0)
         if score <= 0.0:
             continue
-        key = pool.keys[int(idx)]
-        meta = pool.metadata[int(idx)]
         out.append(
             {
-                **meta,
+                **metadata[key],
                 "_pool_key": key,
                 # `source_type` drives the diversity round-robin. `source_key`
                 # is deliberately unset — the per-source-key cap is for external

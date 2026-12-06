@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from alma.ai.import_state import module_available
+from alma.core.vector_blob import MODEL_DIMS
 
 if TYPE_CHECKING:
     import numpy
@@ -40,7 +41,7 @@ SELFTEST_FILE = "selftest.json"
 #: the last digits only; a runtime that mishandles the 8-bit kernels gives
 #: unrelated vectors (measured under ARM emulation: cosine about -0.07).
 SELFTEST_MIN_COSINE = 0.98
-EMBEDDING_DIM = 768
+EMBEDDING_DIM = MODEL_DIMS["allenai/specter2_base"]
 _REQUIRED_MODULES = ("onnxruntime", "tokenizers", "numpy")
 
 _checked: dict[str, tuple[bool, str]] = {}

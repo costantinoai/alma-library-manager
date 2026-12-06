@@ -55,6 +55,9 @@ class LocalStoreOutcome:
     kept_s2: list[str] = field(default_factory=list)
     # The paper's title or abstract changed after the vector was computed.
     text_changed: list[str] = field(default_factory=list)
+    # The model returned no usable vector: ``(paper id, reason)`` from
+    # `vector_blob.validate_vector` (wrong dimension, non-finite, zero norm).
+    refused: list[tuple[str, str]] = field(default_factory=list)
 
 
 def store_local_vectors(
@@ -76,11 +79,15 @@ def store_local_vectors(
     * a vector whose text is no longer the paper's text is not stored: the
       paper is picked again with its new text.
 
+    * a vector that is not a usable embedding of ``model`` (wrong dimension,
+      a non-finite value, zero norm) is not stored: it is listed in
+      ``refused`` with the reason and logged.
+
     A local vector replaces an older local one. The co-author centroid refresh
     is asked for the papers actually written, never for a skipped one.
     """
     from alma.application import author_backfill
-    from alma.core.vector_blob import encode_vector
+    from alma.core.vector_blob import VectorRefusedError, encode_vector
 
     outcome = LocalStoreOutcome()
     for paper_id, vector, text in items:
@@ -89,6 +96,13 @@ def store_local_vectors(
         current = prepare_publication_embedding_text(row["title"] or "", row["abstract"] or "") if row else ""
         if current != text:
             outcome.text_changed.append(pid)
+            continue
+        # The one admission check refuses a vector no reader can use.
+        try:
+            blob = encode_vector(vector, model=model)
+        except VectorRefusedError as exc:
+            logger.warning("Local vector for %s not stored: %s", pid, exc.reason)
+            outcome.refused.append((pid, exc.reason))
             continue
         cursor = conn.execute(
             """
@@ -100,7 +114,7 @@ def store_local_vectors(
                 created_at = excluded.created_at
             WHERE publication_embeddings.source != ?
             """,
-            (pid, encode_vector(vector), model, source, utcnow().isoformat(), EMBEDDING_SOURCE_SEMANTIC_SCHOLAR),
+            (pid, blob, model, source, utcnow().isoformat(), EMBEDDING_SOURCE_SEMANTIC_SCHOLAR),
         )
         if cursor.rowcount > 0:
             outcome.written.append(pid)
@@ -410,11 +424,17 @@ def run_embedding_computation(
         # Computed but not stored, each with its reason (`store_local_vectors`).
         kept_s2 = 0
         text_changed = 0
+        refused = 0
+        # (paper id, reason) of each refused vector, logged in the summary: this
+        # counter runs inside the write section, where no job log is written.
+        refused_reasons: list[tuple[str, str]] = []
 
         def _count_store(outcome: LocalStoreOutcome) -> None:
-            nonlocal kept_s2, text_changed
+            nonlocal kept_s2, text_changed, refused
             kept_s2 += len(outcome.kept_s2)
             text_changed += len(outcome.text_changed)
+            refused += len(outcome.refused)
+            refused_reasons.extend(outcome.refused)
 
         def _record_error(row: sqlite3.Row, exc: Exception, step: str = "embed_error") -> None:
             nonlocal errors, error_details_logged
@@ -545,6 +565,7 @@ def run_embedding_computation(
                         "scope": scope,
                         "kept_s2_vector": kept_s2,
                         "text_changed": text_changed,
+                        "vector_refused": refused,
                     },
                 )
             i += batch_size
@@ -560,6 +581,10 @@ def run_embedding_computation(
                 "skipped_empty": skipped_empty,
                 "kept_s2_vector": kept_s2,
                 "text_changed": text_changed,
+                "vector_refused": refused,
+                "vector_refused_reasons": [
+                    {"paper_id": pid, "reason": why} for pid, why in refused_reasons
+                ],
                 "error_types": dict(error_types),
                 "scope": scope,
                 "target_paper_ids": target_ids,
@@ -567,15 +592,18 @@ def run_embedding_computation(
             },
         )
         not_stored = ""
-        if kept_s2 or text_changed:
+        if kept_s2 or text_changed or refused:
             not_stored = (
                 f"; {kept_s2} not stored, Semantic Scholar's vector arrived first"
                 f"; {text_changed} not stored, the paper's text changed meanwhile"
+                f"; {refused} not stored, the model's vector was not usable"
             )
         left = max(0, total - processed)
         # An empty text was never encoded, so it is not an attempt.
         result: dict = {
-            "batch": batch_outcome(attempted=processed - skipped_empty, failed=errors, noun="papers")
+            "batch": batch_outcome(
+                attempted=processed - skipped_empty, failed=errors + refused, noun="papers"
+            )
         }
         stopped_early = ""
         if yielded:

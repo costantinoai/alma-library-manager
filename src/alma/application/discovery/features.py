@@ -23,7 +23,11 @@ from .value_keys import candidate_value_keys
 # current version alone, so a bump retires every earlier row from learning and
 # evaluation. The exposure-only `branch_attribution`, `branch_evidence` and
 # `value_keys` did not bump; a v6 row may simply lack them.
-FEATURE_SCHEMA_VERSION = "discovery-features-v6"
+# v7 (2026-12-06, ledger 127): the `retrieval_rrf_*` reward keys now carry the
+# lens's channel weight (Andrea: the weight acts on the final score), and every
+# candidate is hydrated from the corpus whatever lane found it, so a v6 row and a
+# v7 row measure different things under the same names.
+FEATURE_SCHEMA_VERSION = "discovery-features-v7"
 
 _SCALAR_DIAGNOSTICS = (
     "semantic_similarity_centroid_raw",
@@ -104,12 +108,14 @@ def build_feature_snapshot(
             for family, detail in breakdown.items()
             if family in {"lexical", "vector", "graph", "external"}
             and isinstance(detail, dict)
-            and "rrf" in detail
+            and "lens_rrf" in detail
         }
     for family in ("lexical", "semantic", "citation", "taste"):
         detail = retrieval_breakdown.get(family) or {}
+        # The family's rank reading scaled by the lens's channel weight
+        # (`retrieval/merge.py`), so the lens weights move the final score.
         reward[f"retrieval_rrf_{family}"] = _feature(
-            detail.get("rrf"),
+            detail.get("lens_rrf"),
             available=bool(detail),
             evidence_count=sum(
                 1

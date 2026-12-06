@@ -145,7 +145,9 @@ def compute_author_centroid(
     taken BEFORE the read and becomes the row's ``updated_at``, so a vector that
     lands after the read still marks the centroid stale, and a newer centroid
     is never overwritten by this one (release audit 2026-11-28). The blob is ``None``
-    when the author has no usable embedding (the cached row must then go).
+    when the author has no usable embedding, or the mean of their embeddings is
+    refused by `vector_blob.validate_vector` (zero norm; logged with the reason):
+    the cached row must then go.
     Returns ``None`` when there is nothing to decide (no id, no numpy, no
     model, tables missing). Runs with the writer gate FREE: the read and the
     mean are the slow part (117 item 5e: 7.6 s under the gate).
@@ -183,7 +185,7 @@ def compute_author_centroid(
         ).fetchall()
     except sqlite3.OperationalError:
         return None
-    from alma.core.vector_blob import decode_vectors_uniform, encode_vector
+    from alma.core.vector_blob import VectorRefusedError, decode_vectors_uniform, encode_vector
 
     # Uniform decoder so a single rogue legacy-fp32 paper row can't
     # blow up the centroid build with "all input arrays must have the
@@ -191,7 +193,14 @@ def compute_author_centroid(
     matrix, _ = decode_vectors_uniform(row["embedding"] for row in rows)
     if matrix.size == 0:
         return (oid, model, None, 0, read_at)
-    return (oid, model, encode_vector(np.mean(matrix, axis=0)), int(matrix.shape[0]), read_at)
+    # The mean can be unusable (opposite vectors give the zero vector): then the
+    # author has no usable centroid, the cached row goes, and the log says why.
+    try:
+        blob = encode_vector(np.mean(matrix, axis=0))
+    except VectorRefusedError as exc:
+        logger.warning("author %s: centroid not stored (%s)", oid, exc.reason)
+        return (oid, model, None, 0, read_at)
+    return (oid, model, blob, int(matrix.shape[0]), read_at)
 
 
 def _write_author_centroid(
@@ -853,6 +862,8 @@ def _fetch_missing_s2_vectors_for_author(
                     vectors_found += 1
                 elif outcome == "missing_vector":
                     summary["vectors_missing"] += 1
+                elif outcome == "refused_vector":
+                    summary["vectors_refused"] += 1
         if log is not None:
             log(
                 "fetch_vectors",
@@ -883,6 +894,7 @@ def _take_vector_summary(summary: dict[str, Any], vector_summary: Mapping[str, A
     for key in (
         "vectors_fetched",
         "vectors_missing",
+        "vectors_refused",
         "vector_fetch_errors",
         "vectors_deferred",
         "vectors_rate_limited",
@@ -946,6 +958,7 @@ def refresh_author_works_and_vectors(
         "papers_updated": 0,
         "vectors_fetched": 0,
         "vectors_missing": 0,
+        "vectors_refused": 0,
         "vector_fetch_errors": 0,
         "vectors_deferred": 0,
         "vectors_rate_limited": 0,

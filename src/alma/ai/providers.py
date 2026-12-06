@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from alma.ai.environment import activate_dependency_environment
 from alma.ai.import_state import module_available
 from alma.core.settings_helpers import upsert_discovery_setting
+from alma.core.vector_blob import MODEL_DIMS
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +36,7 @@ LOCAL_MODELS: dict[str, LocalModelConfig] = {
     "specter2-base": LocalModelConfig(
         key="specter2-base",
         hf_id="allenai/specter2_base",
-        dimension=768,
+        dimension=MODEL_DIMS["allenai/specter2_base"],
         max_tokens=512,
         query_prefix="",
         display_name="SPECTER2 Base",

@@ -485,6 +485,132 @@ def unjudged_candidate_sql(alias: str = "p") -> str:
     )
 
 
+def admissible_candidate_sql(alias: str = "p", *, collection_lens: bool) -> str:
+    """SQL predicate for papers a lens deck may show, by their own lifecycle state.
+
+    The ONE deck admission rule, applied by every lane before its LIMIT or
+    slice so a budget slot never goes to a paper the deck would drop, and read
+    by the deck's own admission loop through :func:`is_admissible_candidate`
+    (task 127 finding 5). A rejected paper is never shown (D3). A collection
+    lens keeps Library papers, so you can file them into its collection; a
+    paper outside the Library is shown only while it is unjudged: not on the
+    reading list and not rated up (D6). Every other lens shows only unjudged
+    papers outside the Library. Membership of the lens's own collection is a
+    per-lens join and stays in the admission loop.
+
+    Parameters
+    ----------
+    alias : str
+        The ``papers`` table alias; empty for an unaliased table.
+    collection_lens : bool
+        True for a collection lens.
+
+    Returns
+    -------
+    str
+        The predicate, without a leading ``AND``.
+    """
+    p = f"{alias}." if alias else ""
+    # Unjudged: no reading-list state and no 4-5 rating.
+    unjudged = (
+        f"COALESCE(TRIM({p}reading_status), '') = '' "
+        f"AND COALESCE({p}rating, 0) < {POSITIVE_RATING}"
+    )
+    if collection_lens:
+        return (
+            f"({not_rejected_sql(alias)} "
+            f"AND (COALESCE({p}status, '') = 'library' OR ({unjudged})))"
+        )
+    return f"({unjudged_candidate_sql(alias)} AND {unjudged})"
+
+
+def is_admissible_candidate(
+    status: str | None,
+    rating: int | None,
+    reading_status: str | None,
+    *,
+    collection_lens: bool,
+) -> bool:
+    """The rule of :func:`admissible_candidate_sql` for one row already read.
+
+    Parameters
+    ----------
+    status : str or None
+        The paper's ``status``.
+    rating : int or None
+        The paper's ``rating``.
+    reading_status : str or None
+        The paper's ``reading_status``.
+    collection_lens : bool
+        True for a collection lens.
+
+    Returns
+    -------
+    bool
+        True when the deck may show the paper.
+    """
+    # Same reading of NULL as the SQL: COALESCE to '' and 0.
+    state = status or ""
+    if state in ("dismissed", "removed"):
+        return False
+    unjudged = not (reading_status or "").strip() and int(rating or 0) < POSITIVE_RATING
+    if collection_lens:
+        return state == "library" or unjudged
+    return state != "library" and unjudged
+
+
+def inadmissible_paper_ids_sql(*, collection_lens: bool) -> str:
+    """Subquery naming the papers no lane may spend a slot on.
+
+    Rows the deck would drop (:func:`admissible_candidate_sql`) and
+    subordinate rows (:func:`standalone_paper_sql`). Lanes exclude with
+    ``column NOT IN (...)``: the excluded rows are the few Library, judged and
+    subordinate ones, so SQLite keeps its index plan on the large tables (the
+    lesson of :func:`standalone_citer_sql`).
+
+    Parameters
+    ----------
+    collection_lens : bool
+        True for a collection lens.
+
+    Returns
+    -------
+    str
+        A ``SELECT`` of paper ids, without parentheses.
+    """
+    return (
+        "SELECT xp.id FROM papers xp WHERE NOT ("
+        f"{admissible_candidate_sql('xp', collection_lens=collection_lens)} "
+        f"AND {standalone_paper_sql('xp')})"
+    )
+
+
+def inadmissible_work_ids_sql(*, collection_lens: bool) -> str:
+    """Subquery naming, as integer OpenAlex work ids, the corpus works no lane may propose.
+
+    The same rows as :func:`inadmissible_paper_ids_sql`, keyed the way
+    ``publication_references.referenced_work_id`` stores a work (``W123`` is
+    ``123``). A work with no corpus row is not named: it may still be a
+    frontier lead.
+
+    Parameters
+    ----------
+    collection_lens : bool
+        True for a collection lens.
+
+    Returns
+    -------
+    str
+        A ``SELECT`` of integer work ids, without parentheses.
+    """
+    return (
+        "SELECT CAST(SUBSTR(xw.openalex_id, 2) AS INTEGER) FROM papers xw "
+        "WHERE xw.openalex_id GLOB 'W[0-9]*' AND NOT ("
+        f"{admissible_candidate_sql('xw', collection_lens=collection_lens)} "
+        f"AND {standalone_paper_sql('xw')})"
+    )
+
+
 def standalone_paper_sql_for_db(
     conn: sqlite3.Connection,
     alias: str = "p",

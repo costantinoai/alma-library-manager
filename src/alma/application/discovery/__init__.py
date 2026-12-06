@@ -19,8 +19,14 @@ from alma.core.db_write import write_section
 from alma.core.paper_groups import is_component_row, resolve_paper_root_id
 from alma.core.paper_tiers import promote_to_full
 from alma.core.settings_helpers import setting_float
-from alma.core.sql_helpers import POSITIVE_RATING, standalone_paper_sql
+from alma.core.sql_helpers import (
+    IN_ID_LIST,
+    id_list,
+    is_admissible_candidate,
+    standalone_paper_sql,
+)
 from alma.core.time import utcnow
+from alma.core.vector_blob import vector_generation
 from alma.discovery import similarity as sim_module
 from alma.discovery.scoring import (
     compute_preference_profile,
@@ -121,6 +127,7 @@ from .retrieval import (
     _retrieve_lexical_channel,
     _retrieve_vector_channel,
 )
+from .retrieval._common import hydrate_local_candidates
 from .scoring_loop import SIGNAL_NAMES, ScoringContext, score_candidates
 
 # --- D-9: re-exported from .seed_profile (moved out of this god-module) ---
@@ -184,9 +191,44 @@ _LENS_REFRESH_GATE = Lock()
 # Scoring cache — library-derived artifacts that are stable between refreshes
 # ---------------------------------------------------------------------------
 
-def _library_fingerprint(positive_ids: list[str], negative_ids: list[str]) -> str:
-    """Compute a stable hash of the library state used for scoring."""
-    payload = "|".join(sorted(positive_ids)) + "||" + "|".join(sorted(negative_ids))
+
+def _library_fingerprint(
+    db: sqlite3.Connection,
+    model: str,
+    positive_ids: list[str],
+    negative_ids: list[str],
+) -> str:
+    """A stable hash of the seed papers and of their vectors' generation.
+
+    The centroid and exemplar caches are built from the seeds' vectors, so the
+    key must move when a seed vector is replaced in place (same paper, same
+    model), not only when the seed set changes (task 127 finding 10a). A
+    replacement writes a new ``created_at`` (the upsert) or a new rowid (a
+    delete and insert); the count catches a vector added or removed.
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        Open connection.
+    model : str
+        The active embedding model.
+    positive_ids, negative_ids : list[str]
+        The positive and negative seed paper ids.
+
+    Returns
+    -------
+    str
+        16 hex characters.
+    """
+    # The vector generation of every seed row of the active model (the shared owner).
+    generation = vector_generation(db, model, [*positive_ids, *negative_ids])
+    payload = (
+        "|".join(sorted(positive_ids))
+        + "||"
+        + "|".join(sorted(negative_ids))
+        + "||"
+        + "|".join(str(value) for value in tuple(generation))
+    )
     return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
 
@@ -279,8 +321,13 @@ def refresh_lens_recommendations(
     limit: int = 50,
     ctx=None,
     rebuild_branches: bool = False,
+    exploration_seed: int | None = None,
 ) -> dict | None:
-    """Queue concurrent lens refreshes behind one local-retrieval work slot."""
+    """Queue concurrent lens refreshes behind one local-retrieval work slot.
+
+    ``exploration_seed`` fixes the random draw of the deck's exploration slots
+    (an evaluation compares settings on the same draw); None draws a fresh one.
+    """
     waiting_since = perf_counter()
     with _LENS_REFRESH_GATE:
         waited_ms = int(round((perf_counter() - waiting_since) * 1000))
@@ -302,6 +349,7 @@ def refresh_lens_recommendations(
             limit=limit,
             ctx=ctx,
             rebuild_branches=rebuild_branches,
+            exploration_seed=exploration_seed,
         )
 
 
@@ -313,6 +361,7 @@ def _refresh_lens_recommendations(
     limit: int = 50,
     ctx=None,
     rebuild_branches: bool = False,
+    exploration_seed: int | None = None,
 ) -> dict | None:
     """Generate per-lens recommendations using 4 retrieval channels."""
     overall_start = perf_counter()
@@ -768,12 +817,17 @@ def _refresh_lens_recommendations(
     )
     for candidate in merged.values():
         attribute_candidate(candidate, resolved_branches)
+    # Every corpus candidate is scored on its stored row, whichever lane found
+    # it (task 127 finding 7a).
+    hydrated_count = hydrate_local_candidates(db, merged.values())
+    lane_candidates = _lane_candidate_keys(merged, limit=limit)
     timings_ms["merge"] = int(round((perf_counter() - phase_started) * 1000))
     _log(
         "merge_result",
         f"Lens '{lens_name}': merged into {len(merged)} unique candidates",
         data={
             "unique_candidates": len(merged),
+            "hydrated_from_corpus": hydrated_count,
             "channel_weights": channel_weights,
         },
     )
@@ -799,7 +853,7 @@ def _refresh_lens_recommendations(
     positive_ids = [str(p.get("id") or "") for p in positive_pubs if p.get("id")]
     negative_ids = [str(p.get("id") or "") for p in negative_pubs if p.get("id")]
     active_embedding_model = sim_module.get_active_embedding_model(db)
-    lib_fp = f"{active_embedding_model}:{_library_fingerprint(positive_ids, negative_ids)}"
+    lib_fp = f"{active_embedding_model}:{_library_fingerprint(db, active_embedding_model, positive_ids, negative_ids)}"
 
     # Compute/cache embedding centroids for text similarity
     phase_started = perf_counter()
@@ -909,6 +963,77 @@ def _refresh_lens_recommendations(
     # Citation-fabric scoring features (task 47 §7): candidate→paper coupling +
     # co-citation strengths vs the high-signal set, precomputed once (see below).
     citation_fabric_map: dict[str, Any] = {}
+    # Identity first: it serves the vector lookup and the citation fabric,
+    # and the fabric needs no vectors (task 127 finding 7c).
+    # Map each candidate key to a real DB paper_id for the
+    # embedding lookup. External / graph lane candidates carry a
+    # fresh UUID `id` rather than a paper_id — look them up via
+    # openalex_id / doi / semantic_scholar_id so we can reuse the
+    # existing embedding instead of treating them as embedding-less.
+    # Without this, `text_similarity_mode` collapses to "lexical"
+    # for every external candidate and semantic ranking goes dark.
+    candidate_paper_ids: dict[str, str] = {}
+    unresolved_keys: list[str] = []
+    external_lookup_terms: dict[str, dict[str, str]] = {}
+    for key, candidate in merged.items():
+        if key not in candidate_text_map:
+            continue
+        pid = str(candidate.get("paper_id") or "").strip()
+        if pid:
+            candidate_paper_ids[key] = pid
+            continue
+        # Best-effort identity resolution for keys that have no
+        # paper_id yet. The candidate may already exist in `papers`
+        # under a different surrogate key.
+        terms: dict[str, str] = {}
+        oa = str(candidate.get("openalex_id") or "").strip()
+        if oa:
+            terms["openalex_id"] = oa
+        doi = str(candidate.get("doi") or "").strip().lower()
+        if doi:
+            terms["doi"] = doi
+        s2 = str(candidate.get("semantic_scholar_id") or "").strip()
+        if s2:
+            terms["semantic_scholar_id"] = s2
+        if terms:
+            external_lookup_terms[key] = terms
+            unresolved_keys.append(key)
+
+    if external_lookup_terms:
+        for col in ("openalex_id", "doi", "semantic_scholar_id"):
+            values = [
+                (k, terms[col])
+                for k, terms in external_lookup_terms.items()
+                if col in terms and k not in candidate_paper_ids
+            ]
+            if not values:
+                continue
+            value_to_keys: dict[str, list[str]] = defaultdict(list)
+            for k, v in values:
+                if col == "doi":
+                    v = v.lower()
+                value_to_keys[v].append(k)
+            for chunk in _chunked(list(value_to_keys.keys()), 200):
+                placeholders = ", ".join("?" for _ in chunk)
+                if col == "doi":
+                    rows = db.execute(
+                        f"SELECT id, LOWER(doi) AS lookup FROM papers "
+                        f"WHERE LOWER(doi) IN ({placeholders})",
+                        chunk,
+                    ).fetchall()
+                else:
+                    rows = db.execute(
+                        f"SELECT id, {col} AS lookup FROM papers "
+                        f"WHERE {col} IN ({placeholders})",
+                        chunk,
+                    ).fetchall()
+                for row in rows:
+                    for matched_key in value_to_keys.get(str(row["lookup"] or ""), []):
+                        if matched_key not in candidate_paper_ids:
+                            candidate_paper_ids[matched_key] = resolve_paper_root_id(
+                                db, str(row["id"]), strict=False
+                            )
+
     if cached_embeddings_available and candidate_text_map:
         # First choice: vectors already returned by the retrieval transport.
         # They are usable only when their declared model exactly matches the
@@ -943,75 +1068,6 @@ def _refresh_lens_recommendations(
             candidate_embedding_map[key] = decoded
             in_memory_embedding_count += 1
 
-        # Map each candidate key to a real DB paper_id for the
-        # embedding lookup. External / graph lane candidates carry a
-        # fresh UUID `id` rather than a paper_id — look them up via
-        # openalex_id / doi / semantic_scholar_id so we can reuse the
-        # existing embedding instead of treating them as embedding-less.
-        # Without this, `text_similarity_mode` collapses to "lexical"
-        # for every external candidate and semantic ranking goes dark.
-        candidate_paper_ids: dict[str, str] = {}
-        unresolved_keys: list[str] = []
-        external_lookup_terms: dict[str, dict[str, str]] = {}
-        for key, candidate in merged.items():
-            if key not in candidate_text_map:
-                continue
-            pid = str(candidate.get("paper_id") or "").strip()
-            if pid:
-                candidate_paper_ids[key] = pid
-                continue
-            # Best-effort identity resolution for keys that have no
-            # paper_id yet. The candidate may already exist in `papers`
-            # under a different surrogate key.
-            terms: dict[str, str] = {}
-            oa = str(candidate.get("openalex_id") or "").strip()
-            if oa:
-                terms["openalex_id"] = oa
-            doi = str(candidate.get("doi") or "").strip().lower()
-            if doi:
-                terms["doi"] = doi
-            s2 = str(candidate.get("semantic_scholar_id") or "").strip()
-            if s2:
-                terms["semantic_scholar_id"] = s2
-            if terms:
-                external_lookup_terms[key] = terms
-                unresolved_keys.append(key)
-
-        if external_lookup_terms:
-            for col in ("openalex_id", "doi", "semantic_scholar_id"):
-                values = [
-                    (k, terms[col])
-                    for k, terms in external_lookup_terms.items()
-                    if col in terms and k not in candidate_paper_ids
-                ]
-                if not values:
-                    continue
-                value_to_keys: dict[str, list[str]] = defaultdict(list)
-                for k, v in values:
-                    if col == "doi":
-                        v = v.lower()
-                    value_to_keys[v].append(k)
-                for chunk in _chunked(list(value_to_keys.keys()), 200):
-                    placeholders = ", ".join("?" for _ in chunk)
-                    if col == "doi":
-                        rows = db.execute(
-                            f"SELECT id, LOWER(doi) AS lookup FROM papers "
-                            f"WHERE LOWER(doi) IN ({placeholders})",
-                            chunk,
-                        ).fetchall()
-                    else:
-                        rows = db.execute(
-                            f"SELECT id, {col} AS lookup FROM papers "
-                            f"WHERE {col} IN ({placeholders})",
-                            chunk,
-                        ).fetchall()
-                    for row in rows:
-                        for matched_key in value_to_keys.get(str(row["lookup"] or ""), []):
-                            if matched_key not in candidate_paper_ids:
-                                candidate_paper_ids[matched_key] = resolve_paper_root_id(
-                                    db, str(row["id"]), strict=False
-                                )
-
         if candidate_paper_ids:
             pid_to_keys: dict[str, list[str]] = defaultdict(list)
             for key, pid in candidate_paper_ids.items():
@@ -1043,19 +1099,18 @@ def _refresh_lens_recommendations(
                         candidate_embedding_map[matched_key] = decoded
                         reused_embedding_count += 1
 
-        # Batched, local-only citation-fabric strengths for every candidate that
-        # resolved to a local paper — coupling (shared references) + co-citation
-        # (shared citers) against the loved/saved set. One precompute; no
-        # per-candidate DB access in the scoring loop.
-        if candidate_paper_ids and positive_ids:
-            pos_titles = {
-                str(p.get("id")): str(p.get("title") or "")
-                for p in positive_pubs
-                if p.get("id")
-            }
-            citation_fabric_map = build_citation_fabric_maps(
-                db, candidate_paper_ids, positive_ids, title_lookup=pos_titles
-            )
+    # Batched, local-only citation-fabric strengths for every candidate that
+    # resolved to a local paper — coupling (shared references) + co-citation
+    # (shared citers) against the loved/saved set. One precompute; no
+    # per-candidate DB access in the scoring loop. Outside the vector block:
+    # the fabric reads references, not vectors.
+    if candidate_paper_ids and positive_ids:
+        pos_titles = {
+            str(p.get("id")): str(p.get("title") or "") for p in positive_pubs if p.get("id")
+        }
+        citation_fabric_map = build_citation_fabric_maps(
+            db, candidate_paper_ids, positive_ids, title_lookup=pos_titles
+        )
     timings_ms["candidate_embedding_batch"] = int(round((perf_counter() - phase_started) * 1000))
     _log(
         "scoring_inputs",
@@ -1403,6 +1458,9 @@ def _refresh_lens_recommendations(
         "frontier_size": int(external_summary.get("frontier_size") or 0),
         "diversity": diversity_summary,
         "lost_lanes": lost_lanes,
+        # What each retriever returned before scoring and the staging cut, so an
+        # evaluation can tell "no lane found it" from "found, then ranked out".
+        "lane_candidates": lane_candidates,
         "feature_schema_version": FEATURE_SCHEMA_VERSION,
         "feature_timestamp": feature_timestamp,
     }
@@ -1550,24 +1608,17 @@ def _refresh_lens_recommendations(
         ):
             skipped_work_type += 1
             continue
-        paper_status = status_by_paper.get(paper_id, "tracked")
-        if lens_collection_id:
-            # Collection lens: hide dismissed/removed and papers already IN this
-            # collection, but KEEP Library papers that live in other collections
-            # so the user can add them here. (reading_status only hides papers
-            # not already in the Library — a saved paper's reading queue state
-            # shouldn't hide it from an "add to this collection" surface.)
-            if (
-                paper_id in in_linked_collection
-                or paper_status in ("dismissed", "removed")
-                or (paper_status != "library" and reading_status_by_paper.get(paper_id))
-            ):
-                skipped_library += 1
-                continue
-        elif (
-            paper_status in ("library", "dismissed", "removed")
-            or reading_status_by_paper.get(paper_id)
-            or rating_by_paper.get(paper_id, 0) >= POSITIVE_RATING
+        # The one deck admission rule every lane already applied before its
+        # budget (`admissible_candidate_sql`), read here on the staged row: a
+        # collection lens keeps Library papers so you can file them into it;
+        # every lens hides rejected papers and judged papers outside the
+        # Library. A collection lens also hides what is already in its own
+        # collection, a per-lens join the lanes do not make.
+        if paper_id in in_linked_collection or not is_admissible_candidate(
+            status_by_paper.get(paper_id, "tracked"),
+            rating_by_paper.get(paper_id, 0),
+            reading_status_by_paper.get(paper_id),
+            collection_lens=lens.get("context_type") == "collection",
         ):
             skipped_library += 1
             continue
@@ -1596,6 +1647,7 @@ def _refresh_lens_recommendations(
     slate, slate_summary = build_slate(
         eligible_candidates,
         limit=max(1, limit),
+        random_seed=exploration_seed,
         floor_branch_ids=[
             str(branch["id"]) for branch in resolved_branches if branch.get("is_active")
         ],
@@ -1755,6 +1807,37 @@ def _refresh_lens_recommendations(
         "branch_structure": branch_structure,
         "inserted": inserted,
         "lost_lanes": lost_lanes,
+    }
+
+
+def _lane_candidate_keys(merged: dict[str, dict], *, limit: int) -> dict[str, list[str]]:
+    """Per retriever, the candidate keys it returned, best rank first.
+
+    Read from the merged candidates' retrieval hits, before scoring and the
+    staging cut.
+
+    Parameters
+    ----------
+    merged : dict[str, dict]
+        Merged candidates by candidate key.
+    limit : int
+        The lane limit; each list is cut to it.
+
+    Returns
+    -------
+    dict[str, list[str]]
+        ``{retriever_id: [candidate_key, ...]}``, retrievers sorted by id.
+    """
+    # Best (lowest) rank each retriever gave each candidate.
+    best: dict[str, dict[str, int]] = {}
+    for key, candidate in merged.items():
+        for hit in candidate.get("retrieval_hits") or []:
+            ranks = best.setdefault(str(hit["retriever_id"]), {})
+            rank = int(hit["rank"])
+            ranks[key] = min(rank, ranks.get(key, rank))
+    return {
+        retriever: sorted(ranks, key=lambda k: (ranks[k], k))[: max(1, int(limit))]
+        for retriever, ranks in sorted(best.items())
     }
 
 

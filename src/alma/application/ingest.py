@@ -36,7 +36,6 @@ vector extractor), and add only the presence and provenance layer. The
 from __future__ import annotations
 
 import logging
-import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, TypeVar
@@ -51,12 +50,10 @@ from alma.core.records import (  # noqa: F401  (re-exported: the record vocabula
 )
 from alma.core.time import PartialDate, partial_date_from_text
 from alma.core.utils import normalize_doi, normalize_mag_id, normalize_pmcid, normalize_pmid
+from alma.core.vector_blob import VectorRefusedError, validate_vector
 
 T = TypeVar("T")
 logger = logging.getLogger(__name__)
-
-#: SPECTER2 vectors (S2 `embedding.specter_v2` and the local encoder) are 768-d.
-SPECTER2_DIM = 768
 
 
 @dataclass(frozen=True)
@@ -136,16 +133,24 @@ def _role(position: int, total: int, stated: str | None = None) -> str:
 
 
 def validated_vector(raw: Iterable[float] | None, *, model: str) -> Vector | None:
-    """A :class:`Vector`, or ``None`` when the values are not a usable SPECTER2 vector."""
+    """A :class:`Vector`, or ``None`` when the values are not a usable vector of ``model``.
+
+    The check is `vector_blob.validate_vector`, the one admission check (the
+    model's dimension from ``MODEL_DIMS``, finite, non-zero norm); a refusal is
+    logged with its reason.
+    """
     if raw is None:
         return None
+    # Materialise once: ``raw`` may be a one-shot iterable.
     try:
         values = tuple(float(v) for v in raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as exc:
+        logger.warning("ingest vector refused: values are not numbers (%s)", exc)
         return None
-    if len(values) != SPECTER2_DIM or not all(math.isfinite(v) for v in values):
-        return None
-    if not any(values):
+    try:
+        validate_vector(values, model=model)
+    except VectorRefusedError as exc:
+        logger.warning("ingest vector refused: %s", exc.reason)
         return None
     return Vector(values, model)
 

@@ -23,7 +23,7 @@ from alma.core.rotation import RotationWindow, load_cursor, save_cursors, take_w
 from alma.core.sql_helpers import standalone_paper_sql, taste_paper_sql, taste_papers_cte
 from alma.core.time import utcnow
 from alma.core.utils import candidate_dedup_key
-from alma.core.vector_blob import decode_vector, encode_vector
+from alma.core.vector_blob import VectorRefusedError, decode_vector, encode_vector
 from alma.discovery import semantic_scholar
 from alma.openalex.client import (
     _normalize_work,
@@ -617,11 +617,11 @@ def upsert_frontier_candidates(
     for frontier_key, candidate in prepared.items():
         vector = candidate.get("specter2_embedding")
         model = str(candidate.get("specter2_model") or "").strip()
+        # Only an S2 SPECTER2 vector is stored; a refused one leaves the lead
+        # without its vector (logged with the reason).
         vector_blob = (
-            encode_vector(vector)
-            if isinstance(vector, list)
-            and vector
-            and model == semantic_scholar.S2_SPECTER2_MODEL
+            _frontier_vector_blob(frontier_key, vector, model)
+            if isinstance(vector, list) and vector and model == semantic_scholar.S2_SPECTER2_MODEL
             else None
         )
         provenance = candidate.get("_field_provenance") or {}
@@ -750,7 +750,11 @@ def fill_frontier_vectors(
         ).strip()
         bare = _strip_lookup_prefix(requested_id)
         s2_id = str(paper.get("paperId") or "").strip()
-        vector_updates.append((encode_vector(vector), model, s2_id, now, bare))
+        # A refused vector is not written: the lead stays without it (logged).
+        blob = _frontier_vector_blob(bare, vector, model)
+        if blob is None:
+            continue
+        vector_updates.append((blob, model, s2_id, now, bare))
 
     # Write phase.
     if vector_updates:
@@ -797,6 +801,60 @@ def fill_frontier_vectors(
     )
 
 
+def _frontier_vector_blob(lead: str, vector: list[float], model: str) -> bytes | None:
+    """Encode a lead's vector for storage, or None with a warning when it is refused.
+
+    The one writer-side check of frontier vectors, shared by the candidate
+    upsert and the vector fill: the vector must pass
+    `vector_blob.validate_vector` for its model. A refused vector leaves the
+    lead without its vector, and the log names the lead and the reason.
+
+    Parameters
+    ----------
+    lead : str
+        The frontier key or lookup identifier, for the log.
+    vector : list of float
+        The vector to store.
+    model : str
+        The model key the vector is stored under.
+
+    Returns
+    -------
+    bytes or None
+        The storage bytes, or None when the vector is refused.
+    """
+    try:
+        return encode_vector(vector, model=model)
+    except VectorRefusedError as exc:
+        logger.warning("frontier lead %s: vector not stored (%s)", lead, exc.reason)
+        return None
+
+
+def _stored_frontier_vector(row: sqlite3.Row) -> Any | None:
+    """Decode a lead's stored vector, or None with a warning when the blob is unreadable.
+
+    The one reader of ``discovery_frontier.vector`` for both routes (the vector
+    lane and the lexical/external read-back), so a bad row is handled the same
+    way everywhere: the lead stays a candidate without its vector, and the log
+    names it, instead of one row stopping a lane or vanishing silently.
+
+    Parameters
+    ----------
+    row : sqlite3.Row
+        A ``discovery_frontier`` row with ``frontier_key`` and ``vector``.
+
+    Returns
+    -------
+    numpy.ndarray or None
+        The decoded vector, or None when the blob cannot be decoded.
+    """
+    try:
+        return decode_vector(row["vector"])
+    except (TypeError, ValueError) as exc:
+        logger.warning("frontier lead %s: stored vector unreadable (%s)", row["frontier_key"], exc)
+        return None
+
+
 def load_frontier_vectors(
     db: sqlite3.Connection,
     *,
@@ -818,11 +876,13 @@ def load_frontier_vectors(
     ).fetchall()
     out: list[tuple[str, Any, dict[str, Any]]] = []
     for row in rows:
+        vector = _stored_frontier_vector(row)
+        if vector is None:
+            continue
         try:
-            vector = decode_vector(row["vector"])
             metadata = json.loads(row["metadata"] or "{}")
         except (TypeError, ValueError):
-            continue
+            metadata = {}
         if not isinstance(metadata, dict):
             metadata = {}
         metadata.update(
@@ -851,6 +911,11 @@ def iter_frontier_candidates(
     A generator so a reader that only scores leads (the lexical lane) never
     holds the decoded frontier: one lead's metadata is ~6 KB of JSON and
     ~30 KB once decoded, ~280 MB for 9k live leads (task 111).
+
+    A lead with a stored vector carries it as ``specter2_embedding`` and
+    ``specter2_model``, as the vector lane's pool does, so a lead found by the
+    lexical or external route is scored with its vector too (task 127
+    finding 7b).
     """
 
     keys = list(dict.fromkeys(str(key) for key in frontier_keys if str(key)))
@@ -861,7 +926,7 @@ def iter_frontier_candidates(
             f"""
             SELECT frontier_key, title, authors, doi, openalex_id, s2_id, year,
                    venue, cited_by_count, coupling_count, metadata,
-                   field_provenance
+                   field_provenance, vector, vector_model
             FROM discovery_frontier
             WHERE frontier_key IN ({placeholders})
               AND terminal_at IS NULL
@@ -901,6 +966,13 @@ def iter_frontier_candidates(
                     ),
                 }
             )
+            # The vector lives in its own column, not in the metadata JSON.
+            vector = (
+                _stored_frontier_vector(row) if row["vector"] is not None and row["vector_model"] else None
+            )
+            if vector is not None:
+                candidate["specter2_embedding"] = vector.tolist()
+                candidate["specter2_model"] = row["vector_model"]
             yield candidate
 
 
@@ -1148,9 +1220,9 @@ def _merge_frontier_metadata(
         "influential_citation_count",
         "coupling_count",
     }
-    for field, value in incoming.items():
-        current = merged.get(field)
-        if field == "_field_provenance":
+    for key, value in incoming.items():
+        current = merged.get(key)
+        if key == "_field_provenance":
             left = current if isinstance(current, dict) else {}
             right = value if isinstance(value, dict) else {}
             combined: dict[str, list[str]] = {}
@@ -1177,29 +1249,29 @@ def _merge_frontier_metadata(
                         ]
                     )
                 )
-            merged[field] = combined
-        elif field in union_fields:
+            merged[key] = combined
+        elif key in union_fields:
             left = current if isinstance(current, list) else []
             right = value if isinstance(value, list) else []
             seen = {json.dumps(item, sort_keys=True, default=str) for item in left}
-            merged[field] = list(left)
+            merged[key] = list(left)
             for item in right:
                 key = json.dumps(item, sort_keys=True, default=str)
                 if key not in seen:
                     seen.add(key)
-                    merged[field].append(item)
-        elif field in max_fields:
-            merged[field] = max(
+                    merged[key].append(item)
+        elif key in max_fields:
+            merged[key] = max(
                 float(current or 0.0),
                 float(value or 0.0),
             )
-        elif field == "specter2_embedding":
+        elif key == "specter2_embedding":
             if value:
-                merged[field] = value
+                merged[key] = value
         elif isinstance(current, dict) and isinstance(value, dict):
-            merged[field] = {**current, **value}
+            merged[key] = {**current, **value}
         elif current in (None, "", [], {}) and value not in (None, "", [], {}):
-            merged[field] = value
+            merged[key] = value
     return merged
 
 

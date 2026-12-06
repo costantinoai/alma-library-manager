@@ -19,7 +19,7 @@ from alma.core.network_policy import ExternalAccessError
 from alma.core.scoring_math import query_match_score, query_tokens, rank_score
 from alma.core.time import utcnow
 from alma.core.utils import normalize_doi
-from alma.core.vector_blob import encode_vector
+from alma.core.vector_blob import VectorRefusedError, encode_vector, validate_vector
 
 logger = logging.getLogger(__name__)
 
@@ -425,8 +425,29 @@ def _is_response_too_large(resp: Any) -> bool:
     return "10 mb" in detail or "too large" in detail or "response size" in detail
 
 
-def extract_specter2_vector(paper: dict) -> list[float] | None:
-    """Return a Semantic Scholar SPECTER2 vector when present."""
+def specter2_vector_admission(paper: dict) -> tuple[list[float] | None, str | None]:
+    """Read the SPECTER2 vector of a Semantic Scholar paper record and check it.
+
+    The one reader of the vector's place in an S2 record. A caller that must
+    tell "S2 sent no vector" from "S2 sent a vector we refuse" (the vector
+    job's fetch status) uses this; the others use
+    :func:`extract_specter2_vector`.
+
+    Parameters
+    ----------
+    paper : dict
+        One S2 paper record, with the vector under ``embedding`` (``vector``
+        or ``specter_v2``) or under the flat key ``embedding.specter_v2``.
+
+    Returns
+    -------
+    tuple of (list of float or None, str or None)
+        ``(vector, None)`` for a usable vector; ``(None, None)`` when the
+        record has no vector; ``(None, reason)`` when
+        `vector_blob.validate_vector` refuses it (wrong dimension, non-finite,
+        zero norm).
+    """
+    # The vector sits under one of three shapes of the record.
     embedding = paper.get("embedding")
     raw: Any = None
     if isinstance(embedding, dict):
@@ -435,13 +456,35 @@ def extract_specter2_vector(paper: dict) -> list[float] | None:
         raw = paper.get("embedding.specter_v2")
     if isinstance(raw, dict):
         raw = raw.get("vector")
-    if not isinstance(raw, list):
-        return None
+    if not isinstance(raw, list) or not raw:
+        return None, None
+    # The one admission check: a vector no reader can use is not passed on.
     try:
-        vector = [float(value) for value in raw]
-    except (TypeError, ValueError):
-        return None
-    return vector or None
+        validate_vector(raw, model=S2_SPECTER2_MODEL)
+    except VectorRefusedError as exc:
+        return None, exc.reason
+    return [float(value) for value in raw], None
+
+
+def extract_specter2_vector(paper: dict) -> list[float] | None:
+    """Return the usable SPECTER2 vector of a Semantic Scholar paper record.
+
+    Parameters
+    ----------
+    paper : dict
+        One S2 paper record; see :func:`specter2_vector_admission`.
+
+    Returns
+    -------
+    list of float or None
+        The vector, or ``None`` when the record has none or the one it has is
+        refused by `vector_blob.validate_vector` (wrong dimension, non-finite,
+        zero norm); a refusal is logged with its reason.
+    """
+    vector, refusal = specter2_vector_admission(paper)
+    if refusal is not None:
+        logger.warning("S2 vector of %s refused: %s", paper.get("paperId") or "?", refusal)
+    return vector
 
 
 def upsert_specter2_vector(
@@ -458,12 +501,32 @@ def upsert_specter2_vector(
     ``S2_SPECTER2_MODEL``. They overwrite local/provider fallbacks for
     the same paper+model, but an existing S2-sourced row is left intact
     to avoid redundant rewrites during repeated sweeps.
+
+    Parameters
+    ----------
+    conn : sqlite3.Connection
+        Connection inside the caller's write unit.
+    paper_id : str
+        The paper the vector belongs to.
+    vector : list of float
+        The SPECTER2 vector.
+    source : str
+        Provenance stored with the row.
+    created_at : str or None
+        Timestamp stored with the row; now when ``None``.
+
+    Returns
+    -------
+    bool
+        ``True`` when a row was written. ``False`` when an S2 row is already
+        stored, or when `vector_blob.validate_vector` refused the vector
+        (logged with the reason; no row is written).
     """
-    if not isinstance(vector, list) or not vector:
-        return False
+    # The one admission check: a refused vector leaves no row, and says why.
     try:
-        blob = encode_vector(vector)
-    except (TypeError, ValueError):
+        blob = encode_vector(vector, model=S2_SPECTER2_MODEL)
+    except VectorRefusedError as exc:
+        logger.warning("SPECTER2 vector for %s not stored: %s", paper_id, exc.reason)
         return False
     cursor = conn.execute(
         """

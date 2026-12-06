@@ -8,6 +8,10 @@ and the graph channel import from here.
 
 from __future__ import annotations
 
+import sqlite3
+from collections.abc import Iterable
+
+from alma.core.sql_helpers import IN_ID_LIST, id_list
 from alma.core.time import utcnow
 from alma.core.utils import candidate_dedup_key
 from alma.discovery.scoring import parse_author_names
@@ -112,6 +116,51 @@ def local_paper_candidate(row) -> dict:
     if row["referenced_works_count"] is not None:
         candidate["referenced_works_count"] = row["referenced_works_count"]
     return candidate
+
+
+def hydrate_local_candidates(db: sqlite3.Connection, candidates: Iterable[dict]) -> int:
+    """Fill every corpus candidate from its stored row, whichever lane found it.
+
+    A lane returns what its own query selected: the vector lane's pool reads a
+    few light columns, so a paper it alone found reached scoring without its
+    abstract, date, FWCI or retraction state, and a retracted paper missed its
+    penalty (task 127 finding 7a). One batch read of ``LOCAL_PAPER_SELECT`` for
+    the merged candidates gives each the same facts. A stored value replaces
+    the lane's; a blank stored text keeps what the lane brought.
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        Open connection.
+    candidates : Iterable[dict]
+        Merged candidates; those with a ``paper_id`` are updated in place.
+
+    Returns
+    -------
+    int
+        How many candidates were filled from a stored row.
+    """
+    by_id: dict[str, list[dict]] = {}
+    for candidate in candidates:
+        paper_id = str(candidate.get("paper_id") or "").strip()
+        if paper_id:
+            by_id.setdefault(paper_id, []).append(candidate)
+    if not by_id:
+        return 0
+    # One read for all candidates: the id list is one bound JSON parameter.
+    rows = db.execute(
+        f"SELECT {LOCAL_PAPER_SELECT} FROM papers WHERE id {IN_ID_LIST}",
+        [id_list(by_id)],
+    ).fetchall()
+    filled = 0
+    for row in rows:
+        stored = local_paper_candidate(row)
+        for candidate in by_id.get(str(row["id"]), []):
+            # Keep a lane's text when the row has none (`local_paper_candidate`
+            # turns a missing text into "").
+            candidate.update({k: v for k, v in stored.items() if v != "" or k not in candidate})
+            filled += 1
+    return filled
 
 
 def attach_hits(

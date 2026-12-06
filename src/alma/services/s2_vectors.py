@@ -261,12 +261,29 @@ def store_s2_vector_answer(
 
     Writes only; the caller holds the write unit. Returns ``"stored"`` (new or
     upgraded S2 vector), ``"present"`` (the S2 vector was already stored),
-    ``"missing_vector"`` (S2 knows the paper but has no vector) or ``"error"``.
+    ``"missing_vector"`` (S2 knows the paper but has no vector),
+    ``"refused_vector"`` (S2 sent a vector that `vector_blob.validate_vector`
+    refuses; recorded under the ``missing_vector`` status, which every selector
+    and the local fill already treat as "no usable S2 vector", with the
+    refusal reason) or ``"error"``.
     """
     model = semantic_scholar.S2_SPECTER2_MODEL
     paper_id = str(row["id"])
     status_lookup_key, status_lookup_ids = _lookup_status_for_s2_paper(row, paper, lookup_ids)
-    vector = semantic_scholar.extract_specter2_vector(paper)
+    vector, refusal = semantic_scholar.specter2_vector_admission(paper)
+    # S2 sent a vector no reader can use: its own outcome, with the reason.
+    if refusal is not None:
+        logger.warning("S2 vector for %s refused: %s", paper_id, refusal)
+        _upsert_fetch_status(
+            conn,
+            row=row,
+            model=model,
+            status="missing_vector",
+            reason=f"Semantic Scholar's embedding.specter_v2 was refused: {refusal}",
+            lookup_ids=status_lookup_ids,
+            lookup_key=status_lookup_key,
+        )
+        return "refused_vector"
     if not vector:
         _upsert_fetch_status(
             conn,
@@ -761,6 +778,7 @@ def run_s2_vector_backfill(
         processed = 0
         stored = 0
         missing = 0
+        refused = 0
         unmatched = 0
         errors = 0
         lookup_failures = 0
@@ -844,6 +862,7 @@ def run_s2_vector_backfill(
 
             batch_stored_before = stored
             batch_missing_before = missing
+            batch_refused_before = refused
             batch_unmatched_before = unmatched
             batch_lookup_failures_before = lookup_failures
             fetched_by_s2 = {
@@ -981,6 +1000,8 @@ def run_s2_vector_backfill(
                     )
                     if outcome == "missing_vector":
                         missing += 1
+                    elif outcome == "refused_vector":
+                        refused += 1
                     elif outcome == "error":
                         errors += 1
                     elif outcome == "stored":
@@ -999,6 +1020,7 @@ def run_s2_vector_backfill(
                     "fetched": len(fetched),
                     "stored": stored - batch_stored_before,
                     "missing_vectors": missing - batch_missing_before,
+                    "refused_vectors": refused - batch_refused_before,
                     "unmatched_papers": unmatched - batch_unmatched_before,
                     "bad_local_doi": bad_local_doi - batch_bad_local_doi_before,
                     "terminal_lookup_failures": lookup_failures - batch_lookup_failures_before,
@@ -1016,7 +1038,7 @@ def run_s2_vector_backfill(
                 total=total,
                 errors=errors,
                 message=(
-                    f"S2 fetch only: stored {stored}, no vector {missing}, "
+                    f"S2 fetch only: stored {stored}, no vector {missing}, refused vector {refused}, "
                     f"unmatched {unmatched}, bad local DOI {bad_local_doi}, "
                     f"bad lookup {lookup_failures}, lookup errors {errors}"
                 ),
@@ -1033,7 +1055,7 @@ def run_s2_vector_backfill(
             total=total,
             errors=errors,
             message=(
-                f"S2 fetch complete: stored {stored}, no vector {missing}, "
+                f"S2 fetch complete: stored {stored}, no vector {missing}, refused vector {refused}, "
                 f"unmatched {unmatched}, bad local DOI {bad_local_doi}, "
                 f"bad lookup {lookup_failures}, lookup errors {errors}"
             ),
@@ -1041,6 +1063,7 @@ def run_s2_vector_backfill(
                 "processed": total,
                 "stored": stored,
                 "missing_vectors": missing,
+                "refused_vectors": refused,
                 "unmatched": unmatched,
                 "bad_local_doi": bad_local_doi,
                 "lookup_failures": lookup_failures,
@@ -1057,6 +1080,7 @@ def run_s2_vector_backfill(
             data={
                 "stored": stored,
                 "missing_vectors": missing,
+                "refused_vectors": refused,
                 "unmatched": unmatched,
                 "bad_local_doi": bad_local_doi,
                 "lookup_failures": lookup_failures,
@@ -1080,7 +1104,7 @@ def run_s2_vector_backfill(
         from alma.services.embedding_chain import _count_s2_fetch_candidates
 
         made_progress = (
-            stored + missing + unmatched + lookup_failures + bad_local_doi
+            stored + missing + refused + unmatched + lookup_failures + bad_local_doi
         ) > 0
         remaining_session_budget = max(0, limit - processed)
         remaining_eligible = _count_s2_fetch_candidates(

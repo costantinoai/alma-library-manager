@@ -320,6 +320,13 @@ def _merge_channel_candidates(
         for family in family_evidence
     }
     weight_total = sum(positive_weights.values()) or float(len(positive_weights) or 1)
+    # The lens's heaviest channel: the ranker reads each family's rank scaled
+    # by its channel weight over this one (`lens_rrf`), so the lens weights act
+    # on the final score (Andrea 2026-12-06, task 127 finding 6). A channel at
+    # the top weight keeps its full rank reading; a channel at weight 0 adds none.
+    top_channel_weight = max(
+        (max(0.0, float(w or 0.0)) for w in channel_weights.values()), default=0.0
+    )
     for key, value in merged.items():
         family_components: dict[str, dict[str, float | int]] = {}
         fused = 0.0
@@ -331,11 +338,15 @@ def _merge_channel_candidates(
             weight = positive_weights[family] / weight_total
             contribution = weight * normalized_rrf
             fused += contribution
+            lens_scale = (
+                positive_weights[family] / top_channel_weight if top_channel_weight > 0 else 0.0
+            )
             family_components[family] = {
                 "rank": rank,
                 "rrf": round(normalized_rrf, 6),
                 "weight": round(weight, 6),
                 "weighted": round(contribution, 6),
+                "lens_rrf": round(normalized_rrf * lens_scale, 6),
             }
         hits = hits_by_key[key]
         families = sorted({hit.family for hit in hits})

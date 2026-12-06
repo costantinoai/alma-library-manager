@@ -18,10 +18,14 @@ place if we ever migrate to int8 quantization.
 from __future__ import annotations
 
 import logging
+import math
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 
 import numpy as np
+
+from alma.core.sql_helpers import IN_ID_LIST, id_list
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +44,10 @@ RUNTIME_DTYPE = np.float32
 _STORAGE_BYTES = np.dtype(STORAGE_DTYPE).itemsize  # 2
 _LEGACY_BYTES = 4  # float32
 
+# Rows upcast to float32 at a time when a buffer is built: bounds the temporary
+# copy (2,048 x 768 x 4 bytes, about 6 MiB) whatever the corpus size.
+_BUFFER_BLOCK_ROWS = 2048
+
 
 def cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
     """Cosine similarity between two 1-D embedding vectors.
@@ -56,15 +64,113 @@ def cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.dot(a, b) / (norm_a * norm_b))
 
 
-def encode_vector(vec) -> bytes:
-    """Cast a vector to the storage dtype and return its raw bytes.
+#: Dimension of the vectors of each embedding model the database stores. The one
+#: owner of this table: a writer names its model and the dimension is read here.
+#: SPECTER2 (Semantic Scholar's ``embedding.specter_v2`` and the local torch and
+#: ONNX encoders, all stored under this key) gives 768 values.
+MODEL_DIMS: dict[str, int] = {"allenai/specter2_base": 768}
 
-    Accepts anything ``np.asarray`` can consume: a list, a tuple, or an
-    existing numpy array of any float dtype. **Always** stores as
-    float16 — every writer must go through this helper so the storage
-    dtype is invariant.
+
+class VectorRefusedError(ValueError):
+    """A vector that is not a usable embedding and must not be stored.
+
+    Parameters
+    ----------
+    reason : str
+        Why the vector was refused, for the writer's log and outcome.
     """
-    return np.asarray(vec, dtype=STORAGE_DTYPE).tobytes()
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+def validate_vector(vec, *, model: str | None = None) -> np.ndarray:
+    """Check that a vector is a usable embedding and cast it to the storage dtype.
+
+    Task 127 finding 13: writers stored any length, non-finite values and the
+    zero vector, and one such row broke every reader that stacks rows. This is
+    the one admission check; :func:`encode_vector` calls it, so every writer
+    gets it.
+
+    Parameters
+    ----------
+    vec : array_like
+        The vector: a list, a tuple or a numpy array of numbers.
+    model : str or None
+        The model key the vector is stored under. When given, the vector must
+        have that model's dimension from :data:`MODEL_DIMS`, and a model absent
+        from the table is refused. Writers of ``publication_embeddings`` and
+        frontier vectors pass it; derived vectors (a centroid of stored rows)
+        do not.
+
+    Returns
+    -------
+    numpy.ndarray
+        The vector in :data:`STORAGE_DTYPE`, 1-D.
+
+    Raises
+    ------
+    VectorRefusedError
+        When the values are not numbers, the array is not 1-D or is empty, the
+        dimension is not the model's, a value is not finite before or after the
+        float16 cast, or the norm is zero.
+    """
+    # Values that are not numbers cannot be cast at all.
+    try:
+        wide = np.asarray(vec, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise VectorRefusedError(f"values are not numbers: {exc}") from exc
+    # One row per vector: a scalar, a matrix or an empty list is not a vector.
+    if wide.ndim != 1 or wide.size == 0:
+        raise VectorRefusedError(f"shape {wide.shape} is not a non-empty 1-D vector")
+    # The dimension must be the model's, read from the one table.
+    if model is not None:
+        if model not in MODEL_DIMS:
+            raise VectorRefusedError(f"model {model!r} has no known dimension")
+        if wide.size != MODEL_DIMS[model]:
+            raise VectorRefusedError(
+                f"dimension {wide.size} is not {MODEL_DIMS[model]} for {model!r}"
+            )
+    # NaN or inf in the input.
+    if not np.all(np.isfinite(wide)):
+        raise VectorRefusedError("a value is not finite")
+    # A finite value beyond the float16 range (about 65504) becomes inf when stored.
+    with np.errstate(over="ignore"):
+        stored = wide.astype(STORAGE_DTYPE)
+    if not np.all(np.isfinite(stored)):
+        raise VectorRefusedError("a value overflows the float16 storage")
+    # The zero vector has no direction, so every cosine with it is undefined.
+    if not np.any(stored):
+        raise VectorRefusedError("the norm is zero")
+    return stored
+
+
+def encode_vector(vec, *, model: str | None = None) -> bytes:
+    """Validate a vector, cast it to the storage dtype and return its raw bytes.
+
+    Every writer goes through this helper, so the storage dtype is invariant
+    and no unusable vector is stored.
+
+    Parameters
+    ----------
+    vec : array_like
+        The vector: a list, a tuple or a numpy array of numbers.
+    model : str or None
+        The model key the vector is stored under; see :func:`validate_vector`.
+
+    Returns
+    -------
+    bytes
+        The float16 bytes to store.
+
+    Raises
+    ------
+    VectorRefusedError
+        When :func:`validate_vector` refuses the vector. The writer turns it
+        into an explicit outcome with the reason.
+    """
+    return validate_vector(vec, model=model).tobytes()
 
 
 def decode_vector(blob: bytes, *, expected_dim: int | None = None) -> np.ndarray:
@@ -227,6 +333,217 @@ def decode_vectors_uniform(
     return np.stack(kept), kept_mask
 
 
+@dataclass(frozen=True)
+class VectorBuffer:
+    """Every stored vector of one model, kept as one float16 matrix.
+
+    Built once per vector generation (:func:`corpus_vector_buffer`) and shared
+    by every reader of the whole corpus: the vector lane and the
+    semantic-neighbour projection. The matrix stays in the storage dtype, half
+    the memory of a float32 copy; readers upcast the rows they score.
+
+    Attributes
+    ----------
+    keys : tuple of str
+        Paper id of each row, in ``publication_embeddings`` rowid order.
+    rows : dict of str to int
+        Row index of each paper id.
+    matrix : numpy.ndarray
+        Shape ``(n, d)``, float16, read-only: the stored values.
+    norms : numpy.ndarray
+        Shape ``(n,)``, float32: each row's norm, computed as
+        ``np.linalg.norm`` of the row's float32 decode, so a unit row is
+        bit-identical to ``decode_vector(blob) / float(norm)``.
+    """
+
+    keys: tuple[str, ...]
+    rows: dict[str, int]
+    matrix: np.ndarray
+    norms: np.ndarray
+
+    def unit_rows(self, index: np.ndarray) -> np.ndarray:
+        """Float32 unit vectors of the given rows.
+
+        Parameters
+        ----------
+        index : numpy.ndarray
+            Integer row indices.
+
+        Returns
+        -------
+        numpy.ndarray
+            Shape ``(len(index), d)``, float32: each row divided by its norm.
+        """
+        out = np.empty((len(index), self.matrix.shape[1]), dtype=RUNTIME_DTYPE)
+        # Block by block, so the only full-size array is the result: upcast the
+        # stored rows into it, then divide them in place by their float32 norms
+        # (the same float32 division as the decoded row divided by its norm).
+        for start in range(0, len(index), _BUFFER_BLOCK_ROWS):
+            rows = index[start : start + _BUFFER_BLOCK_ROWS]
+            block = out[start : start + len(rows)]
+            block[...] = self.matrix[rows]
+            np.divide(block, self.norms[rows, None], out=block)
+        return out
+
+
+def vector_generation(
+    conn: sqlite3.Connection, model: str, paper_ids: Sequence[str] | None = None
+) -> tuple:
+    """A cheap read that moves whenever a stored vector of ``model`` changes.
+
+    The count catches a row added or removed, the newest ``created_at`` a
+    replacement written by the upsert, the rowid sum a delete and re-insert.
+    The one owner of this signal: the corpus vector buffer keys on it, and the
+    Discovery centroid cache keys on it for the seed rows only.
+
+    Parameters
+    ----------
+    conn : sqlite3.Connection
+        Open connection.
+    model : str
+        The embedding model key.
+    paper_ids : sequence of str, optional
+        Restrict the read to these papers (one primary-key lookup each);
+        None reads every vector of the model.
+
+    Returns
+    -------
+    tuple
+        ``(count, newest created_at, rowid sum)``.
+    """
+    # All vectors of the model, or only the named papers' rows.
+    if paper_ids is None:
+        sql, params = "WHERE model = ?", [model]
+    else:
+        sql, params = f"WHERE model = ? AND paper_id {IN_ID_LIST}", [model, id_list(list(paper_ids))]
+    return tuple(
+        conn.execute(
+            f"SELECT COUNT(*), MAX(created_at), TOTAL(rowid) FROM publication_embeddings {sql}", params
+        ).fetchone()
+    )
+
+
+def _build_vector_buffer(conn: sqlite3.Connection, model: str) -> VectorBuffer:
+    """Read every stored vector of ``model`` into one float16 matrix.
+
+    Parameters
+    ----------
+    conn : sqlite3.Connection
+        Open connection.
+    model : str
+        The embedding model key.
+
+    Returns
+    -------
+    VectorBuffer
+        The buffer; zero-norm rows are left out, as every reader skips them.
+
+    Raises
+    ------
+    ValueError
+        When the rows do not all have the same byte length (one matrix needs
+        one dimension; a stacking reader raised the same way before).
+    """
+    rows = conn.execute(
+        "SELECT paper_id, embedding FROM publication_embeddings WHERE model = ? ORDER BY rowid",
+        (model,),
+    ).fetchall()
+    lengths = {len(row[1]) for row in rows}
+    if len(lengths) > 1:
+        raise ValueError(f"vectors of {model!r} have mixed byte lengths {sorted(lengths)}")
+    dim = lengths.pop() // _STORAGE_BYTES if lengths else 0
+    # One preallocated float16 matrix, filled row by row from the blobs.
+    matrix = np.empty((len(rows), dim), dtype=STORAGE_DTYPE)
+    for index, row in enumerate(rows):
+        matrix[index] = np.frombuffer(row[1], dtype=STORAGE_DTYPE)
+    # Each norm exactly as np.linalg.norm of the float32 row computes it (a BLAS
+    # dot per row); a vectorised sum rounds differently and would move cosines.
+    norms = np.empty(len(rows), dtype=RUNTIME_DTYPE)
+    for start in range(0, len(rows), _BUFFER_BLOCK_ROWS):
+        block = matrix[start : start + _BUFFER_BLOCK_ROWS].astype(RUNTIME_DTYPE)
+        norms[start : start + len(block)] = [np.linalg.norm(vec) for vec in block]
+    # A zero vector has no direction; every reader skipped it, so the buffer does.
+    keep = np.flatnonzero(norms > 0.0)
+    if len(keep) < len(rows):
+        logger.warning(
+            "vector buffer for %s left out %d zero vector(s)", model, len(rows) - len(keep)
+        )
+        matrix, norms = matrix[keep], norms[keep]
+    keys = tuple(str(rows[index][0]) for index in keep)
+    matrix.setflags(write=False)
+    norms.setflags(write=False)
+    return VectorBuffer(
+        keys=keys,
+        rows={key: index for index, key in enumerate(keys)},
+        matrix=matrix,
+        norms=norms,
+    )
+
+
+def corpus_vector_buffer(conn: sqlite3.Connection, model: str) -> VectorBuffer:
+    """The one float16 buffer of ``model``'s vectors, rebuilt per vector generation.
+
+    Cached process-wide in :data:`alma.core.derived_cache.DERIVED` under the
+    database and model; :func:`vector_generation` is the fingerprint, so a new,
+    replaced or removed vector rebuilds it on the next read. Callers must
+    treat it as read-only.
+
+    Parameters
+    ----------
+    conn : sqlite3.Connection
+        Open connection.
+    model : str
+        The embedding model key.
+
+    Returns
+    -------
+    VectorBuffer
+        The buffer of the current generation.
+    """
+    from alma.core.derived_cache import DERIVED, database_key
+
+    return DERIVED.get(
+        ("vector_buffer", database_key(conn), model),
+        fingerprint=lambda: vector_generation(conn, model),
+        build=lambda: _build_vector_buffer(conn, model),
+        ttl_s=math.inf,
+    )
+
+
+def top_k_desc(scores: np.ndarray, k: int, tie_keys: Sequence[str]) -> np.ndarray:
+    """Indices of the ``k`` highest scores, highest first, ties by key ascending.
+
+    Exact: ``np.argpartition`` finds the k-th highest value in linear time,
+    every index at or above it is kept (so a tie at the cut is never decided by
+    memory order), and only those are sorted. The result equals a full stable
+    sort by ``(-score, key)`` cut at ``k``.
+
+    Parameters
+    ----------
+    scores : numpy.ndarray
+        1-D scores, no NaN.
+    k : int
+        How many indices to return (at most ``len(scores)``).
+    tie_keys : sequence of str
+        One key per score; equal scores are ordered by it.
+
+    Returns
+    -------
+    numpy.ndarray
+        Integer indices into ``scores``.
+    """
+    n = len(scores)
+    k = min(int(k), n)
+    if k <= 0:
+        return np.zeros(0, dtype=np.int64)
+    # The k-th highest value; every score at or above it is a candidate.
+    kth = scores[np.argpartition(scores, n - k)[n - k]]
+    candidates = np.flatnonzero(scores >= kth)
+    # Sort only the candidates: score descending, then key ascending.
+    order = sorted(candidates.tolist(), key=lambda index: (-float(scores[index]), tie_keys[index]))
+    return np.asarray(order[:k], dtype=np.int64)
+
+
 def migrate_blob_column_to_float16(
     conn: sqlite3.Connection,
     table: str,
@@ -322,9 +639,16 @@ def migrate_blob_column_to_float16(
 __all__ = [
     "STORAGE_DTYPE",
     "RUNTIME_DTYPE",
+    "MODEL_DIMS",
+    "VectorRefusedError",
+    "validate_vector",
     "encode_vector",
     "decode_vector",
     "decode_vectors",
     "decode_vectors_uniform",
+    "VectorBuffer",
+    "vector_generation",
+    "corpus_vector_buffer",
+    "top_k_desc",
     "migrate_blob_column_to_float16",
 ]
