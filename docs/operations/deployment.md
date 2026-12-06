@@ -165,10 +165,13 @@ out of `COMPOSE_FILE` as well, or both Compose and the installer stop
 with an error. Watchtower keeps both networks when it recreates the
 container.
 
-The image is multi-stage: a builder layer compiles the frontend,
-the runtime layer carries only the Python app + the built
-frontend. The full image (with torch + CUDA) is large (~2 GB
-on-disk); the `lite` flavour, which drops the AI stack, is ~300 MB.
+The image is multi-stage: one stage compiles the frontend, one converts
+SPECTER2 to ONNX (torch runs there and nowhere else), and the runtime layer
+carries only the Python app, the built frontend and the converted model. The
+`-gpu` flavour is larger than the CPU one because it carries the CUDA and
+cuDNN libraries. A Raspberry Pi runs the CPU image; its memory and CPU limits
+are not yet measured with this image, so start from the defaults in
+`docker-compose.yml` and watch the container's memory.
 
 ## Secrets
 
@@ -220,8 +223,8 @@ docker compose up -d --wait  # replaces it and waits for health
 
 If the pull fails, nothing has stopped. With a checkout,
 `scripts/deploy-prod.sh` does the same for a named release: it pulls
-`ghcr.io/costantinoai/alma-library-manager:X.Y.Z[-gpu|-lite]` (flavor
-autodetected) through the installer, and exits non-zero unless the
+`ghcr.io/costantinoai/alma-library-manager:X.Y.Z[-gpu]` (flavor
+autodetected, or forced with `--gpu` / `--cpu`) through the installer, and exits non-zero unless the
 container is healthy and reports that version:
 
 ```bash
@@ -253,7 +256,7 @@ update, as described in [Backups](backups.md#restore).
 
 ```bash
 git pull
-pip install -e ".[ai]"           # if AI extras already installed
+pip install -e ".[ai]"           # or ".[gpu]", whichever you installed
 cd frontend && npm install && npm run build && cd ..
 # restart the service
 systemctl restart alma

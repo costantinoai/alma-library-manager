@@ -231,12 +231,12 @@ construction, not by bookkeeping.
 |---|---|
 | Author deep-refresh | Per-author manual (`POST /authors/{id}/deep-refresh`). In bulk it runs as Health tasks: **Backfill stale author corpora** (`corpus_backfill_stale`) runs the same deep refresh, one author at a time, for followed authors whose corpus is stale, failed, unverified or thin; **Expand author works** (`author_works`) and **Recompute author centroids** (`author_centroids`) cover the works and centroid steps. (There is no nightly author refresh: new works from followed authors arrive through the Feed's author monitors.) |
 | Feed refresh | Manual + scheduler (every few hours). |
-| Lens refresh | Manual per-lens. Default `LENS_REFRESH_LIMIT = 50` (post-filter target — the backend oversamples internally so 50 actually land); runs four retrieval lanes (lexical, vector, graph, external) in every compute profile, each emitted as a **child Activity row** under the parent `lens_refresh_<id>` so per-lane status / duration / failure is visible in the Activity panel. The parent's log carries `lane.{name}.start` and `lane.{name}.completed` markers linking to the subtask via `subtask_job_id`. After retrieval the parent merges by candidate identity (so cross-lane hits accumulate `consensus_count`), measures every candidate then ranks with the one family prior (`ranker.apply_repaired_prior`), applies the diversity pass (per-author cap = 2, per-source-key cap ≈ 25 %), then stages survivors. Branches are rebuilt on every refresh and go through the auto-lifecycle pass (rotate when `auto_weight ≤ 0.65`, auto-mute when `≤ 0.55`) before the external lane fans out. |
+| Lens refresh | Manual per-lens. Default `LENS_REFRESH_LIMIT = 50` (post-filter target — the backend oversamples internally so 50 actually land); runs four retrieval lanes (lexical, vector, graph, external) on every machine, each emitted as a **child Activity row** under the parent `lens_refresh_<id>` so per-lane status / duration / failure is visible in the Activity panel. The parent's log carries `lane.{name}.start` and `lane.{name}.completed` markers linking to the subtask via `subtask_job_id`. After retrieval the parent merges by candidate identity (so cross-lane hits accumulate `consensus_count`), measures every candidate then ranks with the one family prior (`ranker.apply_repaired_prior`), applies the diversity pass (per-author cap = 2, per-source-key cap ≈ 25 %), then stages survivors. Branches are rebuilt on every refresh and go through the auto-lifecycle pass (rotate when `auto_weight ≤ 0.65`, auto-mute when `≤ 0.55`) before the external lane fans out. |
 | Discovery refresh (legacy global) | Manual. |
-| Inbox capture sweep | Scheduler every `INBOX_SWEEP_INTERVAL_MINUTES` (default 5, light 15; `0` disables), plus manual via `POST /api/v1/inbox/sweep` or Settings → Plugins → "Check capture now" (its own Activity job, `inbox.capture_sweep_manual`, run in the background like the scheduled one). Polls every active, configured receive integration, resolves each new message and parks the paper at `status='inbox'`. **Self-gating**: returns immediately when no adapter is available, so a token-less install does no work and logs nothing. **Idempotent**: messages are keyed `(channel, external_id)` in `inbox_messages`, so at-least-once delivery — a re-poll, or a crash mid-batch — cannot capture the same paper twice. Network I/O happens strictly outside the write window; the paper row and its ledger row commit together in one `write_section`. Job policy namespace `inbox` (NOTIFICATION, `max_concurrency=1`, `fanout_budget=1`) — overlapping sweeps would re-fetch the same window. |
+| Inbox capture sweep | Scheduler every `INBOX_SWEEP_INTERVAL_MINUTES` (default 5; `0` disables), plus manual via `POST /api/v1/inbox/sweep` or Settings → Plugins → "Check capture now" (its own Activity job, `inbox.capture_sweep_manual`, run in the background like the scheduled one). Polls every active, configured receive integration, resolves each new message and parks the paper at `status='inbox'`. **Self-gating**: returns immediately when no adapter is available, so a token-less install does no work and logs nothing. **Idempotent**: messages are keyed `(channel, external_id)` in `inbox_messages`, so at-least-once delivery — a re-poll, or a crash mid-batch — cannot capture the same paper twice. Network I/O happens strictly outside the write window; the paper row and its ledger row commit together in one `write_section`. Job policy namespace `inbox` (NOTIFICATION, `max_concurrency=1`, `fanout_budget=1`) — overlapping sweeps would re-fetch the same window. |
 | Fetch missing S2 vectors | Health → repair cards. |
 | Resolve missing identity (title resolution) | Health → repair cards. Title-only papers with no usable identifier are resolved via OpenAlex `/works?search` first, then an S2 `/paper/search` fallback (≤50/run). Runs through the **decoupled multi-source pipeline** (`run_staged_fetch_pipeline`): OpenAlex and the S2 fallback are **two independent stages**, each on its own rate-limited pool, with OpenAlex misses flowing into the S2 stage's queue — so the sources fetch concurrently and an OpenAlex 429 never stalls the S2 stage or the single batched writer. **Time-boxed per outer run** and self-rescheduling, so one click drains an arbitrary backlog in short chunks that survive a `--reload`. Every attempt is ledger-stamped (resolved / sticky `terminal_no_match` / TTL'd retryable) so dead-end titles leave the pool. |
-| Compute embeddings (local SPECTER2) | Health → repair cards. |
+| Compute embeddings (local SPECTER2) | Health → repair cards, and the local fill check above. When the fill has nothing left, the same check starts `embeddings.local_specter2_reencode` once per install: every local vector without the current encoder mark is computed again, in slices like the fill, each slice the child of the one before in Activity. |
 | Cluster Library | Insights → Graph → Re-cluster. |
 | Generate cluster labels | After clustering. |
 | Bulk tag suggestions | Library → Tags, with the Auto tagger add-on on. |
@@ -279,15 +279,15 @@ Some jobs run on a schedule, not just on demand:
 |---|---|---|
 | Alert evaluation | every hour (default) | `ALERT_CHECK_INTERVAL_HOURS` |
 | Feed refresh (per-monitor) | per-monitor interval | UI |
-| Inbox capture sweep | every 5 min (light: 15 min) | `INBOX_SWEEP_INTERVAL_MINUTES` |
-| Health snapshots, forced rebuild | every 30 min (light: 2 h) | `ALMA_HEALTH_SNAPSHOT_INTERVAL_MINUTES` |
-| Pending hydration drain | every 15 min (light: 6 h) | `ALMA_HYDRATION_DRAIN_INTERVAL_MINUTES` |
-| Local vector fill check | every 15 min (light: 15 min) | `ALMA_LOCAL_FILL_CHECK_INTERVAL_MINUTES` |
-| Author suggestion refresh check | every 6 h (light: 24 h) | `ALMA_AUTHOR_SUGGESTION_REFRESH_INTERVAL_HOURS` |
-| Idle maintenance healer | every hour (light: 6 h) | `ALMA_IDLE_MAINTENANCE_INTERVAL_HOURS` |
-| Scoring calibration | every 12 h (light: 7 days) | Settings `schedule.scoring_calibration_interval_hours` |
-| Citation graph maintenance | every 24 h (light: 3 days) | Settings `schedule.graph_maintenance_interval_hours` |
-| Taste caches warm-up (author and feedback signals, author suggestions, PPR walks, any value a read was served stale) | 90 s after start, then every 10 min (light: 15 min), and at once when a read found one older than the corpus | none |
+| Inbox capture sweep | every 5 min | `INBOX_SWEEP_INTERVAL_MINUTES` |
+| Health snapshots, forced rebuild | every 30 min | `ALMA_HEALTH_SNAPSHOT_INTERVAL_MINUTES` |
+| Pending hydration drain | every 15 min | `ALMA_HYDRATION_DRAIN_INTERVAL_MINUTES` |
+| Local vector fill check (then the one-time re-embedding of vectors an older encoder made) | every 15 min | `ALMA_LOCAL_FILL_CHECK_INTERVAL_MINUTES` |
+| Author suggestion refresh check | every 6 h | `ALMA_AUTHOR_SUGGESTION_REFRESH_INTERVAL_HOURS` |
+| Idle maintenance healer | every hour | `ALMA_IDLE_MAINTENANCE_INTERVAL_HOURS` |
+| Scoring calibration | every 12 h | Settings `schedule.scoring_calibration_interval_hours` |
+| Citation graph maintenance | every 24 h | Settings `schedule.graph_maintenance_interval_hours` |
+| Taste caches warm-up (author and feedback signals, author suggestions, PPR walks, any value a read was served stale) | 90 s after start, then every 10 min, and at once when a read found one older than the corpus | none |
 
 Once the calibration is settled, the scoring calibration check also asks for
 what reads the ranker through it: the outcome evaluation, and one rescore of the
@@ -296,9 +296,9 @@ Feed items in view whose score came from another ranker or calibration version
 [Feed](../concepts/feed.md#scores-follow-the-ranker)). Both are pure reads when
 nothing moved.
 
-The intervals come from one table, `services/background_cadence.py`, applied
-when a job registers and again when the [compute profile](../concepts/light-mode.md)
-changes (that change is an Activity row listing the intervals it applied).
+The intervals come from one table, `services/background_cadence.py`, with one
+default per job. They are applied when a job registers, and again when a setting
+that sets one of them changes.
 
 A restart does not restart a job's clock. Every interval job is due one interval
 after its last run that finished its check (`completed` or `noop` in
@@ -313,8 +313,7 @@ interval job). Three kinds of run do not count, so the job is owed its run again
   next start it catches up instead of waiting a full interval from the held run;
 - a run that started an operation which then ended `failed` or `cancelled` (its
   child row). The calibration tick ends `completed` as soon as it has queued the
-  refit; a refit that fails afterwards no longer keeps the light profile's
-  7-day clock.
+  refit; a refit that fails afterwards does not anchor the clock.
 
 A job that is overdue, or never ran, catches up once, in the **catch-up lane**
 (`scheduler._CatchUpLane`): the first catch-up starts `CATCH_UP_DELAY_S` (60 s)

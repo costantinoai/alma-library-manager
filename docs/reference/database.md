@@ -111,7 +111,7 @@ sqlite3 data/scholar.db .schema > docs/_internal/schema.sql
 
 | Table | Purpose |
 |---|---|
-| `publication_embeddings` | SPECTER2 vectors per paper. `source` ∈ `{'s2', 'local'}` for provenance. |
+| `publication_embeddings` | SPECTER2 vectors per paper. `source` ∈ `{'s2', 'local'}` for provenance; `encoder` names the encoder of a local vector (`specter2-onnx-fp32`), empty for Semantic Scholar's rows. |
 | `publication_embedding_fetch_status` | Per-paper S2 fetch state (`unmatched`, `missing_vector`, `lookup_error`, etc.). |
 | `publication_clusters` | **The one durable semantic layout** (`scope='corpus'`): each paper's 2-D coordinate, HDBSCAN cluster id (`-1` = Unclustered), and c-TF-IDF label. The Map wrote these rows and left this line under D24 (see `docs/concepts/maps.md`): nothing here writes them any more, and the Insights cluster filter and cluster topics still read them. `placement` records how the coordinate was obtained — `layout` (the UMAP fit) or `interpolated` (approximated between rebuilds from the paper's nearest already-placed neighbours), `NULL` on rows written before migration 35 tracked it. |
 | `graph_cache` | Legacy graph cache. Nothing reads or writes it; rows stay until a migrator drops the table. |
@@ -168,6 +168,11 @@ These are pinned by code:
 * **`publication_embeddings.source`** distinguishes S2-fetched from
   locally-computed vectors. Same vector dimension (768) and same
   model (`allenai/specter2_base`) regardless of source.
+* **`publication_embeddings.encoder`** (migration 68) records which encoder
+  made a local vector; today every new one is `specter2-onnx-fp32`. A local
+  vector with no mark or another one was made by an older encoder (torch, or
+  the 8-bit model of the retired lite image) and is computed again once by
+  `embeddings.local_specter2_reencode`.
 * **Author merge keeps one canonical row.** Merging reassigns
   `publication_authors` rows from the alt OpenAlex ID to the primary
   OpenAlex ID, records the alt in `author_alt_identifiers`, soft-removes

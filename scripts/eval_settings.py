@@ -56,7 +56,7 @@ from typing import Any
 import tomllib
 
 REPO = Path(__file__).resolve().parents[1]
-HEAVY_MODULES = ("onnxruntime", "umap", "hdbscan", "numba")
+HEAVY_MODULES = ("onnxruntime", "umap", "numba")
 # The tool owns these: they point a run at its own copy and keep it offline.
 RESERVED_ENV = frozenset(
     {
@@ -66,8 +66,6 @@ RESERVED_ENV = frozenset(
         "ALMA_CONFIG_DIR",
         "ALMA_ENV",
         "ALMA_DISABLE_NETWORK",
-        "HF_HUB_OFFLINE",
-        "TRANSFORMERS_OFFLINE",
     }
 )
 VARIANT_KEYS = frozenset({"name", "description", "env", "settings", "transforms"})
@@ -915,9 +913,6 @@ def _run_one(variant: Variant, fold: int, plan: dict[str, Any], args, work: Path
         "DATA_DIR": str(run_dir),
         "ALMA_SETTINGS_PATH": str(run_dir / "settings.json"),
         "ALMA_DISABLE_NETWORK": "1",
-        # ALMA_DISABLE_NETWORK covers ALMa's own clients; the model hub needs its own switch.
-        "HF_HUB_OFFLINE": "1",
-        "TRANSFORMERS_OFFLINE": "1",
         "PYTHONPATH": os.pathsep.join(
             filter(None, [str(REPO / "src"), os.environ.get("PYTHONPATH")])
         ),

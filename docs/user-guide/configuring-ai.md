@@ -29,7 +29,7 @@ That card controls three things:
 | Provider | What it does | When to choose it |
 |---|---|---|
 | `none` | Disables live embedding generation. | You want the lightest possible install. |
-| `local` | Uses local SPECTER2 compute. | Best quality without a cloud dependency. |
+| `local` | Computes SPECTER2 vectors on this machine with ONNX Runtime. | Best quality without a cloud dependency. |
 
 Separately from that selector, ALMa can also fetch
 **Semantic Scholar's pre-computed `specter_v2` vectors** in bulk. That
@@ -37,21 +37,28 @@ is usually the fastest way to seed a library.
 
 ## Local SPECTER2
 
-If you want the `local` provider, install the AI extras first:
+The `local` provider runs one encoder: SPECTER2 converted to ONNX at full
+precision, run by ONNX Runtime. Its vectors match the torch encoder it
+replaced, so they sit in the same space as Semantic Scholar's. Every Docker
+image ships the model and its runtime, so on Docker there is nothing to
+install.
+
+On a bare-metal install, add the runtime and build the model once:
 
 ```bash
-pip install -e ".[ai]"
+pip install -e ".[ai]"     # ONNX Runtime for the CPU
+# or
+pip install -e ".[gpu]"    # ONNX Runtime with CUDA (x86_64, NVIDIA GPU)
 ```
 
-That pulls in the heavy stack:
+The model conversion needs torch, in a separate environment; see
+[Installation](../getting-started/installation.md#what-ai-adds). Point
+`ALMA_ONNX_MODEL_DIR` at the folder it writes.
 
-* `torch`
-* `transformers`
-* `adapters`
-* `numpy`
-* `scikit-learn`
-* `hdbscan`
-* `umap-learn`
+The provider card shows where the encoder runs: "GPU (CUDA)" or "CPU",
+once the model has been loaded in the running process, and a "Full
+precision" badge. Without a visible GPU, ONNX Runtime runs on the CPU and
+everything else works the same.
 
 Then set the dependency environment in the Settings card so ALMa knows
 which Python installation should be probed and used.

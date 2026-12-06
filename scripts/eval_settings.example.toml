@@ -1,33 +1,26 @@
 # Variants for scripts/eval_settings.py. The first variant is the baseline.
 #
 # Each variant may set:
-#   env        environment variables for its process (ALMA_COMPUTE_PROFILE, ...);
-#              DB_PATH, DATA_DIR, ALMA_SETTINGS_PATH, ALMA_CONFIG_DIR, ALMA_ENV and
+#   env        environment variables for its process; DB_PATH, DATA_DIR,
+#              ALMA_SETTINGS_PATH, ALMA_CONFIG_DIR, ALMA_ENV and
 #              ALMA_DISABLE_NETWORK belong to the tool
 #   settings   Discovery settings (discovery_settings keys, e.g. "weights.recency_boost");
 #              an unknown key is an error
 #   transforms named reshapes of the copy, listed in TRANSFORMS in eval_settings.py
 # [common] applies to every variant first; a variant's own values win.
 #
-# This file is the light-vs-full comparison of v0.25.2 (task 102.2c).
+# This file compares Discovery with today's vectors against Discovery once only
+# Semantic Scholar supplies them (the locally computed ones removed).
 
 [common]
-# Local SPECTER2 from this interpreter, so the full variant can compute. A light
-# variant ignores both: light never loads a model.
+# Local SPECTER2 from this interpreter (the ONNX model at ALMA_ONNX_MODEL_DIR).
 settings = { "ai.provider" = "local", "ai.python_env_type" = "system" }
 
 [[variant]]
-name = "full"
-description = "Full profile: local SPECTER2, vector clustering, every lane"
-env = { ALMA_COMPUTE_PROFILE = "full" }
+name = "local_vectors"
+description = "Today's vectors: Semantic Scholar's and the locally computed ones"
 
 [[variant]]
-name = "light"
-description = "Light profile on today's vectors (includes vectors full mode computed earlier)"
-env = { ALMA_COMPUTE_PROFILE = "light" }
-
-[[variant]]
-name = "light_s2_only"
-description = "Light profile once only Semantic Scholar supplies vectors (local ones removed)"
-env = { ALMA_COMPUTE_PROFILE = "light" }
+name = "s2_only"
+description = "Only Semantic Scholar supplies vectors (local ones removed)"
 transforms = ["drop_local_vectors"]

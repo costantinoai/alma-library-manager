@@ -203,6 +203,8 @@ collapse them if you want to reclaim space.
 
 The backend itself uses ~150–300 MB resident.
 
-If you've enabled local SPECTER2, expect another ~1–2 GB while the
-model is loaded for an embedding job. The model is unloaded when
-the job completes; idle backend stays at the lower band.
+If you've enabled local SPECTER2, expect about another 1 GB once the
+model has been loaded for an embedding job (`docker-compose.yml` sizes its
+default limit with that headroom). The model is loaded at the first vector
+the process computes, not at startup, and stays loaded for the life of the
+process (`onnx_embedder.OnnxSpecterEmbedder` keeps one instance).

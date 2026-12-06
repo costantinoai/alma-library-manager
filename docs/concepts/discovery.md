@@ -57,6 +57,20 @@ Several lifecycle filters run before staging, on top of scoring:
   plus legacy `status='dismissed'`) — explicit dismissals hide the
   suggestion without changing preference.
 
+* **Book chapters** (OpenAlex type `book-chapter`) — never proposed by
+  Discovery or the Feed (`openalex/work_types.py`, `NOT_PROPOSED_WORK_TYPES`);
+  Discovery drops them when it builds the deck.
+  A chapter still enters the corpus through an import, a save or a reference,
+  and still teaches once you save it.
+
+The rules on saved, reading-list, rated and rejected papers are one admission
+rule (`admissible_candidate_sql` in `core/sql_helpers.py`), and every retrieval
+lane applies it before its own limit, so no slot of a lane's budget goes to a paper the deck would drop. A
+rejected (dismissed or removed) paper is never shown. A collection lens keeps
+Library papers, so you can file them into its collection, and shows a paper
+outside the Library only while it is unjudged: not on the reading list and not
+rated 4–5. Every other lens shows only unjudged papers outside the Library.
+
 Discovery dismissal is scoped to the clicked lens. It uses a slow visibility
 cooldown; repeat dismissals keep the paper out of that lens longer, but never
 write a paper rating, feedback event or lens signal. Other
@@ -307,18 +321,19 @@ still depends on enough recommendations being persisted with `branch_id`.
 
 `_build_seed_branches` runs at a build, which is not every refresh:
 
-1. **Cluster the seeds.** When ≥ 4 of your library papers carry
-   embeddings, K-means clusters them in SPECTER2 space; otherwise a
-   lexical fallback assigns each seed to its most *distinctive*
-   token (TF-IDF against the rest of the library — not the most
-   *common* token, which would collapse every paper containing
-   "neural" into one bucket).
-2. **Right-size K.** After K-means the system checks pairwise
-   centroid similarity and merges any pair above 0.85. So a
-   coherent library that forced K=6 doesn't end up with five
-   near-duplicate clusters wasting external API budget on
-   overlapping searches; you get fewer-but-distinct branches when
-   the data supports it.
+1. **Cluster the seeds.** When ≥ 4 of the lens's seed papers carry a
+   SPECTER2 vector, they are reduced with UMAP and clustered with
+   scikit-learn's HDBSCAN (`ai/clustering.py`), on every machine. The
+   number of clusters comes from the data and the lens's resolution
+   knob, not from a fixed K. With fewer vectors a lexical fallback
+   assigns each seed to its most *distinctive* token (TF-IDF against
+   the rest of the library — not the most *common* token, which would
+   collapse every paper containing "neural" into one bucket).
+2. **Cap and absorb.** Clusters are ranked by size and capped at the
+   display ceiling. Members of the clusters past the cap, and seeds
+   HDBSCAN left as density noise, join the nearest retained centroid
+   (cosine); a seed with no vector joins the branch that shares the
+   most terms with it. No seed is dropped from the branch view.
 3. **Per-cluster topics with TF-IDF.** Each branch's `core_topics`
    are extracted with the cluster's tokens scored against *all
    other clusters' tokens*. So a token that appears in every
@@ -458,7 +473,13 @@ that one bad day kills a branch."
 Paper feedback is graph-shaped, not just paper-shaped. A 5-star paper
 raises nearby authors, topics, venues, keywords, tags, close semantic
 neighbours, and local citation neighbours; a disliked or removed paper lowers
-those connected signals. Following an author adds a
+those connected signals. Only judged, first-class papers teach. An Inbox
+capture you have not rated teaches nothing (a 4–5 rating counts as judging
+it). A removed paper stops counting as a positive example, even when an older
+recommendation row still records a save. A child row (a preprint twin merged
+into its journal version, a figure or supplement) adds no reference,
+coupling or co-citation evidence of its own, so one citing work is counted
+once. Following an author adds a
 positive author signal to Discovery, and rejecting an author adds a
 negative ranking signal through that author's profile. Except for
 explicit Save / Reading-list actions, this changes ranking only. It

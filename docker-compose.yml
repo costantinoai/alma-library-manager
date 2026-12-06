@@ -78,7 +78,7 @@ services:
           # Default sized with headroom: the SPECTER2 model (ONNX, full
           # precision) takes about 1 GB while it computes vectors, beside
           # the app. Override on constrained hosts (a Raspberry Pi: size it
-          # from the Pi benchmark, docs/operations/deployment.md). CPU stays uncapped by
+          # from a measurement on that host). CPU stays uncapped by
           # default: Docker refuses to start a container whose limit is above
           # the host's core count, and 0 means no limit.
           cpus: ${ALMA_CPUS:-0}

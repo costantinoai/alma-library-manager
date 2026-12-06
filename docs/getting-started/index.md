@@ -12,9 +12,10 @@ native dependency already pinned and tested. You provide a port, a place
 to store your library, and a (free, required) OpenAlex API key.
 
 Bare-metal Python is **not recommended** unless you're actively
-developing on ALMa itself — the AI stack (torch, transformers, hdbscan,
-umap-learn) has heavy native dependencies that are easy to mismatch in
-unmanaged Python environments. Almost every "ALMa won't start" report
+developing on ALMa itself. Native packages (ONNX Runtime, umap-learn,
+scikit-learn) are easy to mismatch in unmanaged Python environments, and the
+local SPECTER2 model has to be converted once with torch in a separate
+environment. Almost every "ALMa won't start" report
 on the bare-metal path is a dependency build mismatch.
 
 <div class="grid cards" markdown>

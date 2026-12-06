@@ -87,7 +87,6 @@ _DEPENDENCY_PACKAGES: dict[str, str] = {
     "numpy": "numpy",
     "scikit-learn": "sklearn",
     "umap-learn": "umap",
-    "hdbscan": "hdbscan",
     "onnxruntime": "onnxruntime",
     "tokenizers": "tokenizers",
 }

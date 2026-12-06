@@ -7,9 +7,8 @@ description: Run ALMa as a container — the suggested install path, with named 
 
 **Docker is the recommended way to run ALMa.** The published image
 pulls from GitHub Container Registry and includes the FastAPI
-backend, the built React frontend, the SPECTER2 encoder (in the
-`normal` variant), and every native dependency already pinned and
-tested. You provide an [OpenAlex API key](https://openalex.org/settings/api)
+backend, the built React frontend, the SPECTER2 encoder, and every
+native dependency already pinned and tested. You provide an [OpenAlex API key](https://openalex.org/settings/api)
 (**required** — see [Set your OpenAlex key](#set-your-openalex-key-required)
 below).
 
@@ -20,17 +19,17 @@ the `alma-data` / `alma-config` named volumes. The one-line installer is
 a thin front end to it. You can also
 [run the same file yourself](#without-the-installer).
 
-Three image flavors are published: CPU (the default), `-gpu` (CUDA
-torch for NVIDIA hosts) and `-lite` (no torch, for Pis). `:stable`,
-`:stable-gpu` and `:stable-lite` move only on a release, and are what a
-new install follows. `:latest`, `:latest-gpu` and `:latest-lite` move
-with every push to `main`, so they can carry unreleased work.
+Two image flavors are published: CPU (the default, also for a Raspberry
+Pi) and `-gpu` (ONNX Runtime with CUDA, for NVIDIA hosts). `:stable` and
+`:stable-gpu` move only on a release, and are what a new install follows.
+`:latest` and `:latest-gpu` move with every push to `main`, so they can carry
+unreleased work.
 
 ## Install
 
 The fastest install is the cross-platform `setup.sh` / `setup.ps1`
-script. It checks Docker, auto-detects your hardware (NVIDIA GPU vs
-Raspberry Pi vs generic CPU host), picks the right image tag, and starts
+script. It checks Docker, auto-detects your hardware (an NVIDIA GPU with
+the NVIDIA Container Toolkit, or any other host), picks the right image tag, and starts
 ALMa through Compose. After it boots, add your OpenAlex key
 in **Settings → Connections** (see [Set your OpenAlex key](#set-your-openalex-key-required)).
 
@@ -74,7 +73,7 @@ The installer reads these from the environment and saves them in
 | `BIND_ADDR` | `127.0.0.1` | Host address for port 8000. See [Exposing on your network](#exposing-on-your-network). |
 | `ALMA_IMAGE_TAG` | `stable`, plus the flavor suffix | The exact image tag. `0.25.0`, for example. |
 | `ALMA_VERSION` | `stable` | The version or channel. The flavor suffix is added for you. |
-| `ALMA_FLAVOR` | the saved flavor, else autodetected | `cpu`, `gpu` or `lite`. |
+| `ALMA_FLAVOR` | the saved flavor, else autodetected | `cpu` or `gpu`. A saved `-lite` tag from an older install moves to the CPU image. |
 | `OPENALEX_EMAIL` | empty | Optional contact email (sets a courteous User-Agent). |
 
 For example:
@@ -110,7 +109,7 @@ ALMA_IMAGE_TAG=stable-gpu
 COMPOSE_FILE=docker-compose.yml:docker-compose.gpu.yml
 ```
 
-Use `ALMA_IMAGE_TAG=stable-lite` on a Raspberry Pi. Pin a release with
+A Raspberry Pi uses the default CPU image. Pin a release with
 `ALMA_IMAGE_TAG=0.25.0`.
 
 Pass `docker-compose.override.yml` on `COMPOSE_FILE` too if you have
@@ -224,13 +223,12 @@ cp .env.example .env
 docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 
 # GPU build with passthrough
-ALMA_TORCH_VARIANT=cuda docker compose -f docker-compose.yml \
+ALMA_GPU=1 docker compose -f docker-compose.yml \
   -f docker-compose.build.yml -f docker-compose.gpu.yml up -d --build
-
-# Lite build
-ALMA_VARIANT=lite docker compose -f docker-compose.yml \
-  -f docker-compose.build.yml up -d --build
 ```
+
+The build converts SPECTER2 to ONNX once, in a stage that runs torch on the
+build machine's own platform; nothing of torch reaches the image.
 
 Update with `git pull`, then the same `up -d --build`.
 
@@ -240,9 +238,13 @@ Update with `git pull`, then the same `up -d --build`.
 uncapped. Override per host in `.env`:
 
 ```bash
-ALMA_MEMORY=1G      # Raspberry Pi
+ALMA_MEMORY=2G      # a smaller cap
 ALMA_CPUS=2.0       # any core count your host has
 ```
+
+Leave room for the SPECTER2 model, which takes about 1 GB beside the app
+while it computes vectors. A tested value for a Raspberry Pi is not yet
+measured with this image.
 
 Then run `docker compose up -d --wait`.
 
@@ -286,36 +288,29 @@ be writable by the container's `appuser` (UID `10001`). If you see
 config` (rootless Docker remaps this to your subuid range) or run a
 one-off `docker run --rm -u 0 -v "$PWD/data":/d alpine chown -R 10001:10001 /d`.
 
-## Three image flavors
+## Two image flavors
 
-ALMa publishes three flavors. The two `normal` flavors run everything; `lite`
-always runs in [light mode](../concepts/light-mode.md): no AI and no heavy
-computation, with the core (Feed, Library, imports, search, Discovery,
-Authors, alerts, Health) intact.
+ALMa publishes one image in two flavors, built from one Dockerfile with the
+`GPU` build argument. Both run the same code and ship the same SPECTER2 model,
+converted to ONNX at full precision, at `/opt/alma/models/specter2-onnx`
+(`ALMA_ONNX_MODEL_DIR` points elsewhere). They differ only in the ONNX Runtime
+they install.
 
-| | `normal` CPU (default) | `normal` GPU | `lite` |
-|---|---|---|---|
-| Tag | `:stable`, `:0.25.2` | `:stable-gpu`, `:0.25.2-gpu` | `:stable-lite`, `:0.25.2-lite` |
-| Compute profile | full (light mode is a Settings switch) | full (same) | always light |
-| Local SPECTER2 encoder | yes (CPU) | yes (CUDA when the host GPU is exposed; CPU otherwise) | no |
-| Semantic Scholar pre-computed vectors | yes | yes | yes |
-| Discovery branch clustering (HDBSCAN/UMAP) | yes | yes | no: branches from words |
-| Discovery vector lane | yes | yes | no |
-| BibTeX / Zotero import | yes | yes | yes |
-| Architectures | amd64 + arm64 | amd64 only | amd64 + arm64 |
+| | CPU (default, `GPU=0`) | GPU (`GPU=1`) |
+|---|---|---|
+| Tag | `:stable`, `:latest`, `:X.Y.Z` | `:stable-gpu`, `:latest-gpu`, `:X.Y.Z-gpu` |
+| ONNX Runtime | `onnxruntime` (CPU) | `onnxruntime-gpu` with the CUDA and cuDNN libraries |
+| Local SPECTER2 encoder | yes, on the CPU | yes, on CUDA when the host GPU is exposed; on the CPU otherwise |
+| Semantic Scholar pre-computed vectors | yes | yes |
+| Discovery vector lane and vector branches (UMAP + HDBSCAN) | yes | yes |
+| BibTeX / Zotero import | yes | yes |
+| Architectures | amd64 + arm64 | amd64 only |
 
-The CPU flavor is the default so users without a GPU only download the small
-image. GPU users opt in with the `-gpu` suffix (or let `setup.sh` autodetect,
-see below). Pick `lite` on a Raspberry Pi or any small host: it ships no
-`torch`, `transformers`, `hdbscan` or `umap` and keeps the CPU quiet.
-
-### Light mode on any image
-
-Light mode is one switch: **Settings → Light mode**, or `ALMA_COMPUTE_PROFILE`
-in the container environment (`light` or `full`; the environment wins and the
-Settings switch then says the server decides). The lite image needs neither:
-it is light by construction. What light turns off and what keeps working:
-[Light mode](../concepts/light-mode.md).
+The CPU flavor is the default so users without a GPU only download the
+smaller image; it is also the image for a Raspberry Pi (64-bit OS, arm64).
+GPU users opt in with the `-gpu` suffix (or let `setup.sh` autodetect, see
+below). There is no lite image and no light mode any more: an install that
+followed a `-lite` tag moves to the CPU image when the installer runs again.
 
 ### Serving under a sub-path
 
@@ -350,40 +345,32 @@ Two pieces are required to reach a host GPU from inside the container:
 
 1. **Host-side**: an NVIDIA GPU plus the
    [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/)
-   registered as a Docker runtime.
-2. **Image-side**: the `-gpu` tag (it ships the CUDA torch wheel; the
+   registered as a Docker runtime. The pinned `onnxruntime-gpu` needs CUDA 13,
+   so an NVIDIA driver 580 or newer on the host.
+2. **Image-side**: the `-gpu` tag (it ships ONNX Runtime's GPU build; the
    default CPU tag doesn't, so passthrough won't help).
 
 The installer sets both up when it finds a GPU. By hand, see
 [Without the installer](#without-the-installer).
 
-Verify the container saw the GPU:
+ONNX Runtime chooses the device when the model loads: CUDA first when the GPU
+build offers it, the CPU always behind it. **Settings → AI & Embeddings** shows
+"GPU (CUDA)" or "CPU" on the local provider once the model has been loaded in
+the running process (after the first vector it computed). If it says "CPU" on
+the `-gpu` image, the GPU was not passed through: check that the NVIDIA
+Container Toolkit is installed and that `docker-compose.gpu.yml` is in
+`COMPOSE_FILE`. The rest of the app works the same either way; GPU passthrough
+is purely an acceleration.
+
+To build the GPU flavor from this checkout, set `ALMA_GPU=1` with the
+[build overlay](#build-the-image-yourself):
 
 ```bash
-docker exec alma python -c "import torch; print(torch.cuda.is_available())"
-# Expect: True
-```
-
-If `False`, the runtime device-resolver in
-`discovery.similarity.SpecterEmbedder` silently falls back to CPU and
-the rest of the app still works — GPU passthrough is purely an
-acceleration. Common reasons for `False`: you pulled the CPU tag
-instead of `:stable-gpu` (no CUDA wheel in the image), or the
-NVIDIA Container Toolkit isn't installed on the host.
-
-### Building locally with a chosen torch wheel
-
-The [build overlay](#build-the-image-yourself) defaults to the CPU
-torch wheel (matching the published CPU tag). To build the CUDA flavor
-from this checkout:
-
-```bash
-ALMA_TORCH_VARIANT=cuda docker compose -f docker-compose.yml \
+ALMA_GPU=1 docker compose -f docker-compose.yml \
   -f docker-compose.build.yml build alma
 ```
 
-`TORCH_VARIANT` accepts `cpu` or `cuda` and is ignored when
-`ALMA_VARIANT=lite` (lite installs no torch at all).
+`GPU` accepts `0` or `1`; `GPU=1` builds only for amd64.
 
 ## Where everything lives on disk
 
@@ -442,7 +429,8 @@ container                  where it lives
 
 What's **never** on the host (lives only inside the image, replaced on every pull):
 
-* Python dependencies — `/opt/venv/` (~1 GB on `normal`)
+* Python dependencies — `/opt/venv/`
+* The SPECTER2 model — `/opt/alma/models/specter2-onnx/`
 * The frontend bundle — `/app/frontend/dist/`
 * The `alma` Python package source — `/app/src/`
 
@@ -483,8 +471,8 @@ curl -sSL https://raw.githubusercontent.com/costantinoai/alma-library-manager/ma
 ```
 
 Then reach it from your laptop at `http://<pi-lan-ip>:8000`
-(`hostname -I` on the Pi prints its address). `:stable-lite` is the
-right image for a Pi.
+(`hostname -I` on the Pi prints its address). The default `:stable`
+image is the one for a Pi.
 
 !!! warning "No login — private networks only"
     Anyone who can reach the port can read and change your library, so

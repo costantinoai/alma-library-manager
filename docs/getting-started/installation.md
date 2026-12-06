@@ -8,8 +8,9 @@ description: Install ALMa from source, build the frontend, and run the backend o
 !!! warning "Not the recommended install path"
     This page covers the **bare-metal** install (no Docker). It is
     **not recommended** unless you're actively developing on ALMa or
-    are comfortable managing a heavy native Python AI stack
-    (`torch`, `transformers`, `hdbscan`, `umap-learn`) by hand. For
+    are comfortable managing native Python packages (`onnxruntime`,
+    `umap-learn`, `scikit-learn`) and converting the SPECTER2 model
+    yourself. For
     everyday use, follow [Docker](docker.md) instead — one command,
     every dependency pinned and tested, no host-side Python or Node.
 
@@ -28,16 +29,21 @@ cd alma-library-manager
 
 ALMa is one Python package (`alma`) installable in editable mode.
 Pick `[import]` (BibTeX/Zotero support) for everyday installs;
-add `[ai]` if you want the local SPECTER2 encoder for embeddings.
+add `[ai]` (ONNX Runtime for the CPU) or `[gpu]` (ONNX Runtime with the CUDA
+libraries, x86_64 with an NVIDIA GPU) if you want the local SPECTER2 encoder
+for embeddings. Install one of the two, never both: each provides the
+`onnxruntime` module.
 
 === "venv"
 
     ```bash
     python -m venv .venv
     source .venv/bin/activate
-    pip install -e ".[import]"          # lite-equivalent
+    pip install -e ".[import]"          # Semantic Scholar vectors only
     # or
-    pip install -e ".[ai,import]"       # normal-equivalent
+    pip install -e ".[ai,import]"       # plus local SPECTER2 on the CPU
+    # or
+    pip install -e ".[gpu,import]"      # plus local SPECTER2 on an NVIDIA GPU
     ```
 
 === "conda / mamba"
@@ -56,17 +62,41 @@ add `[ai]` if you want the local SPECTER2 encoder for embeddings.
     uv pip install -e ".[import]"
     ```
 
+The same split exists as requirement files: `requirements.txt` is
+`requirements-core.txt` plus `requirements-onnx.txt` (CPU); use
+`requirements-onnx-gpu.txt` instead of `requirements-onnx.txt` for an NVIDIA
+GPU.
+
 ### What `[ai]` adds
 
-`[ai]` pulls `transformers`, `adapters`, `torch`, `scikit-learn`,
-`umap-learn`, and `hdbscan` (~1.5 GB on disk). On Apple Silicon and
-Linux x86_64 the wheels install cleanly; on Windows expect to wait
-longer for `torch`. Without `[ai]`, embeddings still work — ALMa
-fetches Semantic Scholar's pre-computed SPECTER2 vectors. What you lose is the *local* encoder for papers Semantic
-Scholar doesn't have a vector for.
+`[ai]` adds ONNX Runtime and `tokenizers`, the runtime of the local SPECTER2
+encoder; `[gpu]` adds ONNX Runtime's GPU build with the CUDA and cuDNN
+libraries as wheels, which also runs on the CPU when no GPU is visible.
+`scikit-learn` and `umap-learn` (Discovery's vector branches) are core and
+always installed. Without `[ai]` or `[gpu]`, embeddings still work: ALMa
+fetches Semantic Scholar's pre-computed SPECTER2 vectors. What you lose is the
+*local* encoder for papers Semantic Scholar doesn't have a vector for.
 
-You can install AI extras later — ALMa will detect them and light up
-the matching settings.
+The runtime needs the model itself, which the Docker images ship and a
+bare-metal install builds once. The conversion needs torch, so run it in a
+separate environment, not in the one ALMa runs from:
+
+```bash
+python -m venv .venv-onnx-build
+.venv-onnx-build/bin/pip install \
+    --index-url https://download.pytorch.org/whl/cpu \
+    --extra-index-url https://pypi.org/simple \
+    -r requirements-onnx-build.txt
+.venv-onnx-build/bin/python scripts/build_specter2_onnx.py ~/alma-models/specter2-onnx
+```
+
+Then point ALMa at the folder with `ALMA_ONNX_MODEL_DIR=~/alma-models/specter2-onnx`
+(the default is `/opt/alma/models/specter2-onnx`, where the images put it).
+The folder holds the model at full precision, its tokenizer, a self-test
+vector and their checksums; ALMa checks them when it loads the model.
+
+You can install the extras and build the model later; ALMa will detect them
+and light up the matching settings.
 
 For source installs, Settings → Intelligence → AI provider defaults the
 selected Python environment to this repo-local `.venv`. Docker builds
@@ -85,7 +115,7 @@ cd ..
 ```
 
 For active development, the one-command dev runner starts both servers
-**from the repo `.venv`** (so the local SPECTER2 / GPU stack is available
+**from the repo `.venv`** (so the local SPECTER2 runtime is available
 in-process) against an isolated `dev` profile that never touches your prod
 data — backend on `:8001`, Vite on `:5173`:
 

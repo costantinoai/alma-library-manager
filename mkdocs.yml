@@ -134,7 +134,6 @@ nav:
       - Alerts: concepts/alerts.md
       - External integrations: concepts/channels.md
       - AI capabilities: concepts/ai.md
-      - Light mode: concepts/light-mode.md
   - User guide:
       - user-guide/index.md
       - Saving papers: user-guide/saving-papers.md

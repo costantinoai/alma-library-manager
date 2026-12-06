@@ -41,26 +41,21 @@ Two provider modes exist in the Settings UI:
 | Provider | What it means | Best use |
 |---|---|---|
 | `none` | Disable live embedding generation. | Small installs or pure metadata workflows. |
-| `local` | Compute SPECTER2 locally in a selected Python environment. | Best quality without a cloud dependency. |
+| `local` | Compute SPECTER2 on this machine with ONNX Runtime. | Best quality without a cloud dependency. |
 
 Independently of that selection, ALMa also knows how to fetch
 **Semantic Scholar's pre-computed `specter_v2` vectors** in bulk. Those
 fetched vectors are still the cheapest way to seed a large library.
 
 **The default follows your environment.** `ai.provider` resolves to `local`
-when the SPECTER2 stack (torch / transformers / adapters / numpy) is importable
-in the backend interpreter, and `none` otherwise — so a torch-capable install
-computes the residual automatically and a lean install stays S2-only. Fetching
-S2 pre-computed vectors is always on regardless. Set `ALMA_DEFAULT_AI_PROVIDER`
-(`none` or `local`) to pin the choice explicitly (e.g. force `none`
-on a torch box). S2 alone tops out around the mid-50%s on a broad tracked
+when the converted SPECTER2 model and its runtime (ONNX Runtime and
+`tokenizers`) are in place, and `none` otherwise. Every Docker image ships the
+model, so a Docker install computes the residual automatically; a bare-metal
+install without the model stays S2-only. Fetching S2 pre-computed vectors is
+always on regardless. Set `ALMA_DEFAULT_AI_PROVIDER` (`none` or `local`) to pin
+the choice explicitly. S2 alone tops out around the mid-50%s on a broad tracked
 corpus; adding the local fill lifts it into the low-80%s within the same
 768-dim SPECTER2 space (measured 55% → 82% on a 4,174-paper corpus).
-
-**Light mode overrides all of this.** In [light mode](light-mode.md) (and always
-on the `-lite` image) there is no active local provider whatever `ai.provider`
-says: `torch` is never imported, no vector is computed, and the AI settings card
-is hidden. Semantic Scholar's vectors are still fetched and used.
 
 ### 1. Semantic Scholar pre-computed vectors
 
@@ -76,9 +71,18 @@ Library.
 
 ### 2. Local SPECTER2 compute
 
-Papers S2 doesn't have can be embedded locally. ALMa loads the
-SPECTER2 model in-process (with the `adapters` library) and computes
-vectors on demand.
+Papers S2 doesn't have can be embedded locally. ALMa has one local
+encoder: SPECTER2 (the base model with its proximity adapter) converted once
+to ONNX at full precision and run in-process by ONNX Runtime, with no torch in
+the app. Measured against the torch encoder it replaced, the cosine between
+the two vectors of a paper was at least 0.9999998 and the ten nearest
+neighbours were the same for 400 of 400 papers, so its vectors sit in the same
+`specter_v2` space as the ones Semantic Scholar serves.
+
+ONNX Runtime picks the device when the model loads: CUDA when the GPU build
+(`onnxruntime-gpu`) is installed and a GPU is visible, the CPU otherwise.
+**Settings → AI & Embeddings** shows "GPU (CUDA)" or "CPU" once the model has been loaded
+in the running process, and a "Full precision" badge.
 
 This fills the residual S2 can't. The **AI compute missing** action
 runs SPECTER2 locally over papers that have no S2 vector. Slower
@@ -87,7 +91,19 @@ it covers the long tail. When the local provider is active it also runs
 **automatically in the background** — see convergence below.
 
 Both paths write to the same column (`publication_embeddings.vector`)
-with `source ∈ {'s2', 'local'}` so the provenance is preserved.
+with `source ∈ {'s2', 'local'}` so the provenance is preserved. Every local
+vector also records the encoder that made it (`publication_embeddings.encoder`,
+today `specter2-onnx-fp32`); Semantic Scholar's rows carry none.
+
+### Vectors from an older encoder are computed again once
+
+Local vectors stored before the encoder was recorded were made by torch or by
+the 8-bit ONNX model of the retired lite image. One background operation,
+`embeddings.local_specter2_reencode`, computes each of them again with the
+current encoder, once per install. It runs in slices like the local fill, each
+slice the child of the one before in Activity, and gives way when you use the
+app. The 15-minute local fill check starts it when the fill has nothing left
+to do.
 
 ### Coverage converges on its own
 
@@ -113,9 +129,8 @@ The card persists:
 * `ai.local_model`
 * `ai.python_env_path`
 
-and probes the selected environment for `numpy`, `torch`,
-`transformers`, `adapters`, `hdbscan`, `umap-learn`, and related
-packages.
+and probes the selected environment for `numpy`, `scikit-learn`,
+`umap-learn`, `onnxruntime`, `tokenizers`, and related packages.
 
 ## Heavy work runs in the background
 

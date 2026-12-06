@@ -17,6 +17,16 @@ The revised [design and method decisions](discovery-component-architecture.md)
 adds the proposed paths below. They are unimplemented and unmeasured; no
 runtime or accuracy result follows from their inclusion in the inventory.
 
+**Update, 2026-12-06:** the tables below describe the code of 2026-09-24 and
+were not rewritten. Since then the torch encoder and the lite image are gone.
+The one local encoder is SPECTER2 converted to ONNX at full precision and run
+by ONNX Runtime (`discovery/onnx_embedder.py`), on CUDA when the GPU build
+offers it and on the CPU otherwise; every image ships the model, and the
+Raspberry Pi runs the same CPU image (arm64). The vector lane and vector
+branches run on every machine, with UMAP and scikit-learn's HDBSCAN
+(`ai/clustering.py`; `ai/accel.py` and the `hdbscan` package are gone). How
+fast that image is on a Pi has not been measured yet.
+
 ## Proposed paths added by the ground-up design review
 
 | Operation | Compute and cache contract | Quality/cost comparison required |

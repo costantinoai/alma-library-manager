@@ -2,25 +2,24 @@
 
 `scripts/eval_settings.py` answers one question with numbers: does a change of
 settings make ranking and Discovery better or worse on your own data? Use it
-before changing a default, a weight or a compute profile.
+before changing a default or a weight.
 
 ## What it measures
 
 Each **variant** runs in its own process on its own fresh copy of a database
-backup, offline (`ALMA_DISABLE_NETWORK=1`, and `HF_HUB_OFFLINE=1` so a full
-variant loads its model from the local cache only). Nothing is written to the
+backup, offline (`ALMA_DISABLE_NETWORK=1`). Nothing is written to the
 backup.
 
 | Question | How | Read it as |
 |---|---|---|
 | Ranking quality (Feed and Discovery share one scorer) | The outcome evaluation replays your verdicts on a temporal holdout: do papers you kept outrank a random corpus sample, and the papers you rejected? Reported for the weights the variant has stored and for the built-in defaults. | AUC with a 95% bootstrap interval. 0.5 is a coin flip. Two variants differ only where their intervals do not overlap. **Conditional on what ALMa showed**: kept, rejected and the corpus all come from ALMa's own selection, so these numbers never decide a setting alone. |
-| Discovery quality | Library papers you found **without** ALMa (imports, the browser extension, manual and phone adds; not the ones Discovery or Feed showed you first) are hidden in folds, most recent first: status, rating, feedback events, earlier recommendations, impressions, collections and tags are removed from the copy. The Library lens is refreshed for real and the tool counts how many hidden papers return in its top K. With `--ground-truth references` the papers to find are instead the works your own papers cite (see [Running it](#running-it)). | Recall with a Wilson interval, mean reciprocal rank, the lane that found each paper, and a paired difference against the baseline with a bootstrap interval. A difference counts only when its interval excludes 0. This is the exposure-independent measure. `--holdout-origin any` hides any Library paper instead (then conditional too). |
+| Discovery quality | Library papers you found **without** ALMa (imports, onboarding, the browser extension, manual and phone adds) are hidden in folds, most recent first. Every trace of your verdict on them is removed from the copy: Library status, rating, reading state, feedback events, earlier recommendations, impressions, collections and tags. Each fold is replayed as of its earliest save, so Library papers saved later and feedback from then on are hidden too. The Library lens is refreshed for real and the tool counts how many hidden works return in its top K, and how far each got (returned by a lane, staged, in the deck, through an exploration slot). With `--ground-truth references` the papers to find are instead the works your own papers cite (see [Running it](#running-it)). | Recall with a Wilson interval, mean reciprocal rank, the lane that found each paper, and a paired difference against the baseline with a bootstrap interval that resamples whole groups: import batches (one origin on one day) for Library folds, the manuscripts that cite a work for `--ground-truth references`. A difference counts only when its interval excludes 0. This is the exposure-independent measure. `--holdout-origin any` hides any Library paper instead (then conditional too). |
 | Cost | Wall time of the outcome evaluation and the lens refresh, CPU and peak memory per run, heavy libraries loaded, vector coverage after transforms. | Compare variants with each other on the same machine. |
 
 ## Variants file
 
 A TOML file; the first variant is the baseline. `scripts/eval_settings.example.toml`
-holds the light-vs-full comparison of v0.25.2.
+is an example file.
 
 ```toml
 [common]                       # applies to every variant first
@@ -35,18 +34,17 @@ name = "recency_010"
 settings = { "weights.recency_boost" = "0.10" }
 
 [[variant]]
-name = "light_s2_only"
-env = { ALMA_COMPUTE_PROFILE = "light" }
+name = "s2_only"
 transforms = ["drop_local_vectors"]
 ```
 
 - `env`: environment variables for the variant's process. `DB_PATH`, `DATA_DIR`,
-  `ALMA_SETTINGS_PATH`, `ALMA_CONFIG_DIR`, `ALMA_ENV`, `ALMA_DISABLE_NETWORK`,
-  `HF_HUB_OFFLINE` and `TRANSFORMERS_OFFLINE` belong to the tool.
+  `ALMA_SETTINGS_PATH`, `ALMA_CONFIG_DIR`, `ALMA_ENV` and `ALMA_DISABLE_NETWORK`
+  belong to the tool.
 - `settings`: Discovery settings (`discovery_settings` keys). An unknown key is an
   error, so a typo cannot silently measure the baseline twice.
 - `transforms`: named reshapes of the copy, to simulate a state the database is
-  not in yet. Today: `drop_local_vectors` (light mode once only Semantic Scholar
+  not in yet. Today: `drop_local_vectors` (ranking when only Semantic Scholar
   supplies vectors). Add one to `TRANSFORMS` in the script.
 
 A change that is code, not a setting, is compared by running the tool once per
@@ -99,11 +97,13 @@ first real run found a refresh failure this way, fixed in v0.25.2.)
 Outcomes on papers ALMa showed you (saves, likes, rejections) exist only for what
 ALMa already chose to show. A setting picked because it scores well on them is fit
 to ALMa's own selection and narrows it further. So the tool decides on papers you
-found elsewhere and reports the shown-item outcomes as conditional. "Shown by
-ALMa" means `added_from` is `discovery`, `discovery_save`, `discovery_manual` or
-`feed` (`SHOWN_BY_ALMA_ORIGINS` in the script, the one definition). A paper added
-through Find & add (`online_search`) counts as found outside: you chose the search,
-although ALMa ranked its results. The works your own papers cite are the second
+found elsewhere and reports the shown-item outcomes as conditional. "Found
+outside ALMa" is an explicit list of `added_from` values: `import`, `onboarding`,
+`browser_extension`, `library_manual` and `slack` (`FOUND_OUTSIDE_ALMA_ORIGINS` in
+the script, the one definition). Every other origin stays out: papers ALMa showed
+before you saved them (Discovery, Feed, a followed author's works), papers ALMa
+ranked (Find & add, `online_search`) and papers of unknown or empty origin. A new
+origin stays out until it is added to the list. The works your own papers cite are the second
 exposure-free ground truth (`--ground-truth references`); a set of papers you rate
 blind is the next.
 
@@ -113,15 +113,17 @@ blind is the next.
   `application/discovery/outcome_eval.py`): offline papers carry no retrieval
   evidence, feedback and preference read all-time events, and earlier positions
   were chosen by an earlier ranker.
-- Hidden papers are hidden one fold at a time. Papers saved later than a fold stay
-  in the Library while that fold runs.
+- Hidden papers are hidden one fold at a time. Papers saved later than a fold's
+  earliest save are hidden while that fold runs, but only its targets are looked
+  for.
 - Held-out recall is small-number statistics: with 150 hidden papers and a hit rate
   near 5%, the paired interval spans several points, so only large differences
   show. An interval that includes 0 means "not shown", never "equal". Before a
   result decides anything, widen the test: more `--folds`, a larger `--k`, or more
   ground truth (`--ground-truth references`). In ledger 109, 150 hidden Library
   papers and 202 cited works, paired by held-out paper, resolved differences of
-  about 0.02 to 0.03.
+  about 0.02 to 0.03. That run paired single papers; the tool now resamples
+  whole groups, so those widths are not comparable with today's.
 - A time setting (the Recency weight, its window) cannot show its value on this
   ground truth, only its cost: both sets are old (in ledger 109 the hidden Library
   papers had a median age of 7 years and the cited works 11), so recall always

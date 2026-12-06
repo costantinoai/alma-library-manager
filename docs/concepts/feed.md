@@ -24,6 +24,12 @@ paper that's new to ALMa. The monitor types:
 | **Query monitor** | A free-text query against OpenAlex search returns a new work. |
 | **Journal monitor** | A new work is published in a followed journal — matched by exact OpenAlex **source id** (see below), not a name search. |
 
+A book chapter (OpenAlex type `book-chapter`) never becomes a Feed item: the
+Feed refuses a new one and hides any already stored. The rule lives with the
+list of ingested work types in `openalex/work_types.py`, shared with
+Discovery. A chapter still enters the corpus through an import, a save or a
+reference.
+
 Journal monitors are noisy by nature (a busy venue publishes constantly),
 so they live on their **own Feed surface** — the **Journals** tab — instead
 of mixing into the author/topic/keyword **Inbox**. See

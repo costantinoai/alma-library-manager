@@ -114,7 +114,7 @@ guide: [browser connector](docs/user-guide/browser-connector.md).
 ## Quick start
 
 **One line, any OS.** The installer checks Docker, auto-detects your
-hardware (NVIDIA GPU / Raspberry Pi / generic CPU) to pick the right
+hardware (NVIDIA GPU or CPU, including a Raspberry Pi) to pick the right
 image, and starts ALMa with named Docker volumes so your library
 survives upgrades. **Prerequisite:**
 [Docker](https://docs.docker.com/get-docker/) installed and running.
@@ -137,8 +137,8 @@ command. The installer pulls the new image first and keeps your settings in
 Upgrades migrate the database forward only, so
 [take a backup](docs/operations/backups.md) first.
 
-> **More options:** running the same `docker-compose.yml` by hand, the three
-> image flavors (`:stable` / `:stable-gpu` / `:stable-lite`), Watchtower,
+> **More options:** running the same `docker-compose.yml` by hand, the two
+> image flavors (`:stable` / `:stable-gpu`), Watchtower,
 > and exposing ALMa on your LAN are all covered in the
 > [Docker guide](docs/getting-started/docker.md). ALMa has no login: keep
 > it on loopback or a private network, and

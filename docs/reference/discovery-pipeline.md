@@ -43,6 +43,16 @@ first is what stops sixteen topic queries from outvoting one vector run.
 They are deliberately **not** merged into one score before fusion. Each is a
 different view of "relevant", and their disagreement is information.
 
+All four lanes run on every machine; the semantic lane reads the stored
+SPECTER2 vectors, whether Semantic Scholar served them or ALMa computed them.
+Every lane applies the one admission rule (`admissible_candidate_sql` in
+`core/sql_helpers.py`) before its own limit or slice: graph direct references,
+coupling, co-citation, PageRank and the vector pool alike. A budget slot never
+goes to a paper the deck would drop (a rejected paper, a judged paper outside
+the Library, a Library paper on a lens that is not a collection lens). Book
+chapters are dropped when the deck is built: Discovery never proposes one
+(`openalex/work_types.py`).
+
 ### Why lanes query the way they do
 
 Three corrections that changed what the lanes actually retrieve:
