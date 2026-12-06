@@ -329,9 +329,8 @@ def build_scoring_calibration(conn: sqlite3.Connection) -> dict[str, Any]:
 GROWTH_STEP = 1.05
 
 #: A fit is refit at the first check after each boundary of this period, even
-#: when nothing it keys on moved: at most this old plus one check interval. Two
-#: light-mode timer ticks (168 h), so a Pi pays an age-only refit at most every
-#: other tick. Owner-confirmed 2026-11-08.
+#: when nothing it keys on moved: at most this old plus one check interval.
+#: Owner-confirmed 2026-11-08.
 MAX_AGE_DAYS = 14
 
 _FINGERPRINT_SQL = with_version("SELECT 'fit inputs: see _fit_inputs_fingerprint'", CALIBRATION_VERSION)
@@ -406,24 +405,7 @@ def ensure_calibration(conn: sqlite3.Connection) -> ScoringCalibration:
     """For background jobs: the fresh calibration, built now if it has never
     been, refreshed in the background if its inputs moved (the previous one is
     served meanwhile).
-
-    Light mode serves the stored calibration only: building one scores a
-    corpus sample and fits a model, which runs on its own (slow) timer there,
-    never inline in a feed or lens refresh. When none is stored yet (a new or
-    rebuilt database) it asks for one background build at once instead of
-    waiting for the timer: a timer run that found an empty Library sets its
-    clock a full interval ahead, and every deck until then would rank
-    uncalibrated. The request is deduplicated and is a no-op while the stored
-    inputs are unchanged, so asking on every refresh costs one fingerprint read.
     """
-    from alma.core.compute_profile import is_light
-
-    if is_light(conn):
-        calibration = load_calibration(conn)
-        # Nothing usable stored: queue the first build in the background, serve uncalibrated now.
-        if calibration is UNCALIBRATED:
-            mv.request_refresh_after_write(conn, CALIBRATION_VIEW_KEY, label="calibration_missing_in_light")
-        return calibration
     try:
         return _from_envelope(mv.get(conn, CALIBRATION_VIEW_KEY))
     except Exception as exc:  # noqa: BLE001 — scoring must not die on a calibration hiccup

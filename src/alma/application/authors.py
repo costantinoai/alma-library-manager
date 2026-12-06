@@ -2345,7 +2345,6 @@ def list_author_suggestions(
         lambda conn, rail_limit: _compute_author_suggestions(conn, limit=rail_limit),
         key=(int(limit),),
         inputs_stamp=_suggestion_inputs_stamp,
-        heavy=True,
     )
     return copy.deepcopy(cached)
 

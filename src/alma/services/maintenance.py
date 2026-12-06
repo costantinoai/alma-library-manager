@@ -2082,7 +2082,7 @@ def plan_task(
         # pending count stays as the "is there dirty work" signal on the card.
         selected = 1
     dependencies: list[PlanDependency] = []
-    for dependency in profile_prerequisites(conn, task):
+    for dependency in prerequisite_tasks(task):
         required = not (dependency.optional or dependency.manual_gate)
         dep_error = None
         try:
@@ -2323,35 +2323,9 @@ def _last_success_at(conn: sqlite3.Connection, operation_key: str) -> str | None
     return str(row["at"] or "") or None
 
 
-def task_in_profile(conn: sqlite3.Connection, task: MaintenanceTask) -> bool:
-    """Whether ``task`` exists on this compute profile.
-
-    Light mode has no heavy local AI: a task that needs an embedding provider is
-    not listed, planned, counted or run there (task 101), unless the machine has
-    light mode's own embedder (the ONNX model of the lite image, ledger 121).
-    Everything that fetches or repairs data, including Semantic Scholar vectors,
-    stays.
-    """
-    if "embedding_provider" in task.requirements:
-        from alma.ai.providers import light_can_embed
-        from alma.core.compute_profile import is_light
-
-        return not is_light(conn) or light_can_embed()
-    return True
-
-
-def profile_prerequisites(conn: sqlite3.Connection, task: MaintenanceTask) -> list[MaintenanceTask]:
-    """``task``'s prerequisites that exist on this compute profile.
-
-    A prerequisite light mode removes (local embeddings) cannot run there, so
-    waiting for it would block its dependants forever; it is simply absent.
-    """
-    return [REGISTRY[key] for key in task.prerequisites if task_in_profile(conn, REGISTRY[key])]
-
-
-def active_tasks(conn: sqlite3.Connection) -> list[MaintenanceTask]:
-    """The registry as this compute profile sees it, in dependency order."""
-    return [task for task in REGISTRY.values() if task_in_profile(conn, task)]
+def prerequisite_tasks(task: MaintenanceTask) -> list[MaintenanceTask]:
+    """``task``'s prerequisites, as registry entries."""
+    return [REGISTRY[key] for key in task.prerequisites]
 
 
 def _task_availability_blocker(
@@ -2360,17 +2334,8 @@ def _task_availability_blocker(
     """Return a truthful, actionable blocker for an unavailable dependency."""
 
     if "embedding_provider" in task.requirements:
-        from alma.ai.providers import get_active_provider, light_mode_reason
+        from alma.ai.providers import get_active_provider
 
-        light = light_mode_reason(conn)
-        if light:
-            return {
-                "code": "light_mode",
-                "message": light,
-                "owner": "Settings",
-                "href": "#/settings?anchor=light-mode",
-                "action": "Open Settings",
-            }
         if get_active_provider(conn) is None:
             return {
                 "code": "embedding_provider_unavailable",
@@ -2397,7 +2362,7 @@ def describe_task(
         allow_unknown=True,
     )
     dependencies = []
-    for dependency in profile_prerequisites(conn, task):
+    for dependency in prerequisite_tasks(task):
         try:
             dep_pending = task_pending_count(conn, dependency, health_payload)
             dep_error = None
@@ -2479,7 +2444,7 @@ def describe_task(
         "unit": task.unit.value,
         "target_kind": task.target_kind.value,
         "supports_targets": task.supports_targets,
-        "prerequisites": [dep.key for dep in profile_prerequisites(conn, task)],
+        "prerequisites": [dep.key for dep in prerequisite_tasks(task)],
         "dependencies": dependencies,
         "unlocks": list(task.unlocks),
         "optional": task.optional,
@@ -2696,7 +2661,7 @@ def list_operations(
     payload = health_payload
     if payload is None:
         payload = planning_health_payload(conn)
-    tasks = active_tasks(conn)
+    tasks = list(REGISTRY.values())
     operations = [describe_task(conn, task, payload) for task in tasks]
     recommended = finalize_operation_plan(operations)
 
@@ -3074,7 +3039,7 @@ def _blocking_prerequisites(
     same tick, as for a task whose own count fails (release audit 7d, n4).
     """
     blocking: list[str] = []
-    for dependency in profile_prerequisites(conn, task):
+    for dependency in prerequisite_tasks(task):
         # Manual-gate deps can never self-resolve — advisory, not blocking
         # (they would deadlock the auto ordering gate forever).
         if dependency.optional or dependency.manual_gate:
@@ -3144,7 +3109,7 @@ def maintenance_repair_periodic() -> None:
         # Build the candidate set: enabled tasks with pending work, remaining
         # daily budget, and no run already in flight.
         candidates: list[tuple[int, int, MaintenanceTask]] = []
-        for task in active_tasks(conn):
+        for task in REGISTRY.values():
             if task.destructive:
                 # Structural belt: legacy/manual DB state can never make an
                 # apply/merge/delete operation eligible for automation.
@@ -3675,7 +3640,7 @@ def resume_orphaned_sweeps() -> int:
             return resumed
 
         payload = planning_health_payload(conn)
-        by_opkey = {t.operation_key: t for t in active_tasks(conn)}
+        by_opkey = {t.operation_key: t for t in REGISTRY.values()}
         for opkey, orphan_trigger in orphaned.items():
             task = by_opkey.get(opkey)
             if task is None or task.destructive:

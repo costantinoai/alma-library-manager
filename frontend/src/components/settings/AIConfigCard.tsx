@@ -656,11 +656,20 @@ export function AIConfigCard() {
                               size="sm"
                               title={
                                 p.device === 'cuda'
-                                  ? 'Local SPECTER2 will run on the host GPU (torch.cuda.is_available() == True).'
-                                  : 'Local SPECTER2 will run on CPU. Pull the -gpu image and pass --gpus all to enable CUDA.'
+                                  ? 'Local SPECTER2 runs on the GPU (ONNX Runtime, CUDA).'
+                                  : 'Local SPECTER2 runs on the CPU. For the GPU: the -gpu image with --gpus all.'
                               }
                             >
                               {p.device === 'cuda' ? 'GPU (CUDA)' : 'CPU'}
+                            </StatusBadge>
+                          )}
+                          {p.name === 'local' && p.available && p.encoder && (
+                            <StatusBadge
+                              tone="neutral"
+                              size="sm"
+                              title="SPECTER2 on ONNX Runtime at full precision: the same vectors as Semantic Scholar's."
+                            >
+                              Full precision
                             </StatusBadge>
                           )}
                         </>
@@ -670,6 +679,7 @@ export function AIConfigCard() {
                       {p.model_display_name && (
                         <span className="mt-1 block text-xs text-slate-400">
                           Model: {p.model_display_name}
+                          {p.name === 'local' && p.available && !p.device && ' · device shown once the first vector is computed'}
                         </span>
                       )}
                       {!p.available && p.reason && (

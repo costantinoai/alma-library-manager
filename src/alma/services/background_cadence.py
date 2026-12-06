@@ -28,10 +28,8 @@ class Cadence:
     """The interval policy of one periodic job."""
 
     unit: Literal["minutes", "hours"]
-    #: Default interval on the full compute profile.
-    full: int
-    #: Default interval on the light compute profile (fewer background runs).
-    light: int
+    #: Default interval.
+    default: int
     #: Ops override, read from the environment; wins over everything.
     env: str | None = None
     #: User override, a ``discovery_settings`` key.
@@ -47,49 +45,48 @@ CADENCES: dict[str, Cadence] = {
     # 16 s of full-library counts on a laptop, minutes on a Pi, every 5 minutes.
     "health_snapshot_periodic": Cadence(
         unit="minutes",
-        full=30,
-        light=120,
+        default=30,
         env="ALMA_HEALTH_SNAPSHOT_INTERVAL_MINUTES",
         setting="schedule.health_snapshot_interval_minutes",
         minimum=5,
     ),
-    # Re-arms pending hydration sweeps (network + DB). Light: four times a day.
+    # Re-arms pending hydration sweeps (network + DB).
     "hydration_drain": Cadence(
-        unit="minutes", full=15, light=360, env="ALMA_HYDRATION_DRAIN_INTERVAL_MINUTES",
+        unit="minutes", default=15, env="ALMA_HYDRATION_DRAIN_INTERVAL_MINUTES",
     ),
-    # Starts the local vector fill when papers can be embedded here (a local count;
-    # the fill itself gives way to the owner). Not the drain's slow light cadence:
-    # every restart cancels a running fill, and on the Pi it then waited up to six
-    # hours (ledger 123).
+    # Starts the local vector fill, then the re-embedding of vectors from an older
+    # encoder, when papers can be embedded here (a local count; the work itself
+    # gives way to the owner). Every restart cancels a running fill, so the check
+    # comes back soon (ledger 123).
     "local_fill_check": Cadence(
-        unit="minutes", full=15, light=15, env="ALMA_LOCAL_FILL_CHECK_INTERVAL_MINUTES",
+        unit="minutes", default=15, env="ALMA_LOCAL_FILL_CHECK_INTERVAL_MINUTES",
     ),
     # TTL probe for the author-suggestion network caches (idle-gated).
     "refresh_author_suggestions": Cadence(
-        unit="hours", full=6, light=24, env="ALMA_AUTHOR_SUGGESTION_REFRESH_INTERVAL_HOURS",
+        unit="hours", default=6, env="ALMA_AUTHOR_SUGGESTION_REFRESH_INTERVAL_HOURS",
     ),
     # The idle healer: one opted-in Health task per tick.
     "maintenance_repair": Cadence(
-        unit="hours", full=1, light=6, env="ALMA_IDLE_MAINTENANCE_INTERVAL_HOURS",
+        unit="hours", default=1, env="ALMA_IDLE_MAINTENANCE_INTERVAL_HOURS",
     ),
     # Phone → Inbox capture poll (Slack). 0 turns it off.
     "inbox_capture_sweep": Cadence(
-        unit="minutes", full=5, light=15, env="INBOX_SWEEP_INTERVAL_MINUTES",
+        unit="minutes", default=5, env="INBOX_SWEEP_INTERVAL_MINUTES",
     ),
     # Ranking calibration and outcome fit: numpy sampling + scipy fit over the corpus.
     "scoring_calibration_refresh": Cadence(
-        unit="hours", full=12, light=168, setting="schedule.scoring_calibration_interval_hours",
+        unit="hours", default=12, setting="schedule.scoring_calibration_interval_hours",
     ),
     # Reference backfill, frontier coupling and S2 vectors (network + DB).
     "maintain_citation_graph": Cadence(
-        unit="hours", full=24, light=72, setting="schedule.graph_maintenance_interval_hours",
+        unit="hours", default=24, setting="schedule.graph_maintenance_interval_hours",
     ),
     # Rebuilds the cached author and feedback signals after your library, ratings or the corpus changed, so a lens
     # refresh does not build them cold (78.6 s on a Pi). A read-only check when nothing changed.
-    "warm_taste_caches": Cadence(unit="minutes", full=10, light=15),
+    "warm_taste_caches": Cadence(unit="minutes", default=10),
     # Library signal score: a cheap fingerprint read each tick, a rescore only when
     # the taste moved (or the corpus grew, at most every 15 min). Local only.
-    "library_signal_refresh": Cadence(unit="minutes", full=1, light=2),
+    "library_signal_refresh": Cadence(unit="minutes", default=1),
 }
 
 
@@ -121,16 +118,9 @@ def interval_for(job_id: str, conn: sqlite3.Connection | None = None) -> int:
     """The interval of ``job_id`` in its :class:`Cadence` unit (0 = off).
 
     Order: the env var (ops, taken as given), then the setting (user), then
-    the default of the compute profile in force. In light mode a setting can
-    slow a job further or turn it off, but never make it run more often than
-    its light default: several settings are seeded with their full default,
-    so "stored" does not mean "chosen". An unusable override is logged and
-    ignored, never fatal.
+    the default. An unusable override is logged and ignored, never fatal.
     """
-    from alma.core.compute_profile import is_light
-
     cadence = CADENCES[job_id]
-    light = is_light(conn)
     if cadence.env:
         raw_env = os.getenv(cadence.env)
         if raw_env not in (None, ""):
@@ -147,6 +137,6 @@ def interval_for(job_id: str, conn: sqlite3.Connection | None = None) -> int:
         if raw_setting not in (None, ""):
             parsed = _parse(raw_setting, minimum=cadence.minimum)
             if parsed is not None:
-                return max(parsed, cadence.light) if light and parsed > 0 else parsed
+                return parsed
             logger.warning("Ignoring setting %s=%r: not an integer interval", cadence.setting, raw_setting)
-    return cadence.light if light else cadence.full
+    return cadence.default

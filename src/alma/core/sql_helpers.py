@@ -399,14 +399,8 @@ def cached_taste_value(
     function holding the stale read's request connection would reuse a
     connection that is closed by then or owned by another thread.
 
-    ``heavy=True`` (the author context, Discovery affinity, suggestion rails,
-    full projection, PPR walks): in light mode a taste change rebuilds such a
-    value at most every :data:`HEAVY_TASTE_REBUILD_BUDGET_S`; until then the
-    last value is served and the warm job rebuilds it after the budget. On a
-    Raspberry Pi 4 each rebuild took 1-5 minutes of both cores and every rating
-    started one (117 Pi runs 4-5; owner 2026-11-28). The cheap feedback profile
-    (``projected_feedback_profile``) is not heavy: a rating still counts in the
-    next Feed and Discovery scoring at once.
+    ``heavy`` is accepted and unused; it goes when its last callers
+    (`author_signal`) stop passing it.
     """
     from alma.core.derived_cache import DERIVED, Revalidation, database_key
 
@@ -424,30 +418,17 @@ def cached_taste_value(
         if requester is None
         else Revalidation(
             database=database,
-            rebuild=functools.partial(_reread_taste_value, name, build, key, inputs_stamp, taste_stamp, heavy),
+            rebuild=functools.partial(_reread_taste_value, name, build, key, inputs_stamp, taste_stamp),
             request=requester,
         ),
         build=lambda: build(conn, *key),
         ttl_s=TASTE_CACHE_TTL_S,
-        rebuild_budget_s=_heavy_rebuild_budget(conn) if heavy else None,
     )
 
 
-#: Light mode: a heavy taste value is rebuilt at most this often after a taste change.
-HEAVY_TASTE_REBUILD_BUDGET_S = 15 * 60
-
-
-def _heavy_rebuild_budget(conn: sqlite3.Connection) -> float | None:
-    from alma.core.compute_profile import is_light
-
-    return float(HEAVY_TASTE_REBUILD_BUDGET_S) if is_light(conn) else None
-
-
-def _reread_taste_value(name: str, build, key: tuple, inputs_stamp, taste_stamp, heavy, conn: sqlite3.Connection):
+def _reread_taste_value(name: str, build, key: tuple, inputs_stamp, taste_stamp, conn: sqlite3.Connection):
     """Read one taste value again on ``conn`` (the warm job's): its rebuild when it is stale."""
-    return cached_taste_value(
-        conn, name, build, key=key, inputs_stamp=inputs_stamp, taste_stamp=taste_stamp, heavy=heavy
-    )
+    return cached_taste_value(conn, name, build, key=key, inputs_stamp=inputs_stamp, taste_stamp=taste_stamp)
 
 
 def _require_connection_free(func, name: str, role: str) -> None:

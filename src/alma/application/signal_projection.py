@@ -387,7 +387,7 @@ def cached_projected_paper_signals(db: sqlite3.Connection) -> ProjectedPaperSign
     rebuilt on the next read; corpus growth: rebuilt in the background).
     Callers must treat the result as read-only.
     """
-    return cached_taste_value(db, "projected_paper_signals", _build_full_projection, heavy=True)
+    return cached_taste_value(db, "projected_paper_signals", _build_full_projection)
 
 
 def cached_projected_feedback_profile(db: sqlite3.Connection) -> ProjectedPaperSignals:

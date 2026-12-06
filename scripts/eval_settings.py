@@ -56,7 +56,7 @@ from typing import Any
 import tomllib
 
 REPO = Path(__file__).resolve().parents[1]
-HEAVY_MODULES = ("torch", "transformers", "umap", "hdbscan", "numba")
+HEAVY_MODULES = ("onnxruntime", "umap", "hdbscan", "numba")
 # The tool owns these: they point a run at its own copy and keep it offline.
 RESERVED_ENV = frozenset(
     {
@@ -94,7 +94,7 @@ FOUND_OUTSIDE_ALMA_ORIGINS = (
 
 
 def _drop_local_vectors(conn: sqlite3.Connection) -> dict[str, int]:
-    """Delete locally computed vectors: what light mode looks like once only Semantic Scholar supplies them."""
+    """Delete locally computed vectors: what ranking looks like when only Semantic Scholar supplies them."""
     return {
         "vectors_removed": conn.execute(
             "DELETE FROM publication_embeddings WHERE source = 'local'"
@@ -634,7 +634,6 @@ def run_child(spec: dict[str, Any]) -> None:
     from alma.application.discovery import refresh_lens_recommendations
     from alma.application.discovery.lens_crud import upsert_setting
     from alma.application.discovery.outcome_eval import evaluate_ranker_outcomes
-    from alma.core.compute_profile import compute_profile
     from alma.core.db_write import run_write_unit
     from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
     from alma.discovery.similarity import get_active_embedding_model
@@ -665,7 +664,6 @@ def run_child(spec: dict[str, Any]) -> None:
     transforms = run_write_unit(conn, _prepare, label="eval_settings.prepare")
     model = get_active_embedding_model(conn)
     result: dict[str, Any] = {
-        "profile": compute_profile(conn),
         "transforms": transforms,
         "vector_coverage": _vector_coverage(conn, model),
     }
@@ -1028,7 +1026,6 @@ def aggregate(
             "env": v.env,
             "settings": v.settings,
             "transforms": list(v.transforms),
-            "profile": all_folds[0]["profile"],
             "transform_counts": all_folds[0]["transforms"],
             "vector_coverage": all_folds[0]["vector_coverage"],
             "outcome_eval": all_folds[0].get("outcome_eval"),
@@ -1120,14 +1117,14 @@ def render_report(meta: dict[str, Any], agg: dict[str, Any]) -> str:
         "",
         "## Variants",
         "",
-        "| variant | profile | env | settings | transforms |",
-        "|---|---|---|---|---|",
+        "| variant | env | settings | transforms |",
+        "|---|---|---|---|",
     ]
     for name, s in rows.items():
         env = ", ".join(f"{k_}={v}" for k_, v in s["env"].items()) or "–"
         settings = ", ".join(f"{k_}={v}" for k_, v in s["settings"].items()) or "–"
         out.append(
-            f"| **{name}**{' (baseline)' if name == base else ''} | {s['profile']} | {env} | {settings} | {', '.join(s['transforms']) or '–'} |"
+            f"| **{name}**{' (baseline)' if name == base else ''} | {env} | {settings} | {', '.join(s['transforms']) or '–'} |"
         )
     out += [
         "",
@@ -1275,7 +1272,7 @@ def render_report(meta: dict[str, Any], agg: dict[str, Any]) -> str:
         "- 'Found by a lane' matches a target by its candidate key (DOI, else OpenAlex id, else title and year); a",
         "  lane that returned the work under another identity is not counted.",
         "- Timings come from this machine, one run at a time; compare them with each other, not with another host.",
-        "- A transform simulates a state (for example light mode after months without local vectors); derived tables built",
+        "- A transform simulates a state (for example months without local vectors); derived tables built",
         "  from the removed data (author centroids, calibration) are not rebuilt.",
         "",
     ]

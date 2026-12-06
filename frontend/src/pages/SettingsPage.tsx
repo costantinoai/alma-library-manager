@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlertCircle, CheckCircle, Cable, Database, HeartPulse, PlugZap, Puzzle, Save, SlidersHorizontal, Sparkles, UserRound } from 'lucide-react'
 import { PageIntro } from '@/components/ui/page-intro'
@@ -21,8 +21,6 @@ import { PluginsSection } from '@/components/settings/PluginsSection'
 import { UserProfileCard } from '@/components/settings/UserProfileCard'
 import { DiscoveryWeightsCard } from '@/components/settings/DiscoveryWeightsCard'
 import { AIConfigCard } from '@/components/settings/AIConfigCard'
-import { LightModeCard } from '@/components/settings/LightModeCard'
-import { useLightMode } from '@/hooks/useLightMode'
 import { DataManagementCard } from '@/components/settings/DataManagementCard'
 import { LibraryManagementCard } from '@/components/settings/LibraryManagementCard'
 import { CorpusExplorerCard } from '@/components/settings/CorpusExplorerCard'
@@ -68,7 +66,6 @@ type AnchorId =
   | 'feed-monitors'
   | 'feed-auto-refresh'
   | 'ai-config'
-  | 'light-mode'
   | 'background-ops'
   | 'data-management'
   | 'library-management'
@@ -101,13 +98,17 @@ const TOC: TocEntry[] = [
   { id: 'feed-monitors', label: 'Feed monitor terms', section: 'intelligence' },
   { id: 'feed-auto-refresh', label: 'Feed auto-refresh', section: 'intelligence' },
   { id: 'ai-config', label: 'AI provider', section: 'intelligence' },
-  { id: 'light-mode', label: 'Light mode', section: 'intelligence' },
   { id: 'background-ops', label: 'Background operations', section: 'system' },
   { id: 'data-management', label: 'Data management', section: 'system' },
   { id: 'library-management', label: 'Library maintenance', section: 'system' },
   { id: 'corpus-explorer', label: 'Corpus explorer', section: 'system' },
   { id: 'about', label: 'About', section: 'system' },
 ]
+
+const TOC_BY_SECTION = new Map<SectionId, TocEntry[]>()
+for (const entry of TOC) {
+  TOC_BY_SECTION.set(entry.section, [...(TOC_BY_SECTION.get(entry.section) ?? []), entry])
+}
 
 export function SettingsPage() {
   const queryClient = useQueryClient()
@@ -171,18 +172,6 @@ export function SettingsPage() {
     return () => observer.disconnect()
   }, [settingsQuery.data])
 
-  // Light mode: no AI runs, so the AI provider card is not offered at all.
-  const lightMode = useLightMode()
-  const tocBySection = useMemo(() => {
-    const map = new Map<SectionId, TocEntry[]>()
-    for (const entry of TOC) {
-      if (lightMode && entry.id === 'ai-config') continue
-      const list = map.get(entry.section) ?? []
-      list.push(entry)
-      map.set(entry.section, list)
-    }
-    return map
-  }, [lightMode])
 
   function handleSave(): void {
     saveMutation.mutate(formData)
@@ -247,7 +236,7 @@ export function SettingsPage() {
         <aside className="hidden lg:block">
           <nav className="sticky top-6 space-y-5" aria-label="Settings sections">
             {SECTIONS.map((section) => {
-              const entries = tocBySection.get(section.id) ?? []
+              const entries = TOC_BY_SECTION.get(section.id) ?? []
               return (
                 <div key={section.id}>
                   <EyebrowLabel tone="muted" className="mb-2 flex items-center gap-1.5">
@@ -357,12 +346,11 @@ export function SettingsPage() {
           </SettingsSection>
 
           {/* -- Intelligence -- */}
-          <SettingsSection id="intelligence" title="Intelligence" caption="Discovery weights, monitor terms, AI provider and light mode. Each card has its own Save.">
+          <SettingsSection id="intelligence" title="Intelligence" caption="Discovery weights, monitor terms and AI provider. Each card has its own Save.">
             <Anchor id="discovery-weights"><DiscoveryWeightsCard /></Anchor>
             <Anchor id="feed-monitors"><Button variant="outline" className="h-auto whitespace-normal py-2" onClick={() => navigateTo('feed', { tune: 'monitors' })}>Tune Feed monitors — add, edit, or remove sources</Button></Anchor>
             <Anchor id="feed-auto-refresh"><Button variant="outline" onClick={() => navigateTo('feed', { tune: 'monitors' })}>Set the Feed refresh schedule</Button></Anchor>
-            {!lightMode && <Anchor id="ai-config"><AIConfigCard /></Anchor>}
-            <Anchor id="light-mode"><LightModeCard /></Anchor>
+            <Anchor id="ai-config"><AIConfigCard /></Anchor>
           </SettingsSection>
 
           {/* -- Data & system -- */}

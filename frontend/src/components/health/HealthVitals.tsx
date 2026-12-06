@@ -16,7 +16,6 @@
  * System status strip in ONE panel so the ribbon and the component glance read
  * as a single band.
  */
-import { useLightMode } from '@/hooks/useLightMode'
 import { motion, useReducedMotion } from 'framer-motion'
 
 import { JargonHint } from '@/components/shared/JargonHint'
@@ -38,8 +37,6 @@ export function HealthVitals({ snapshot }: { snapshot: HealthSnapshot }) {
   const bySeverity = totals.dimensions_by_severity ?? {}
   const totalDims = RIBBON_SEGMENTS.reduce((sum, s) => sum + (bySeverity[s.key] ?? 0), 0)
   const coverage = Math.round(totals.embedding_coverage_pct ?? 0)
-  // Light mode checks no embedding coverage (no local AI): no gauge for it.
-  const lightMode = useLightMode()
 
   return (
     <div>
@@ -81,8 +78,6 @@ export function HealthVitals({ snapshot }: { snapshot: HealthSnapshot }) {
       <div className="mt-3 flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-divider pt-3 text-xs text-slate-500">
         <span className="tabular-nums text-alma-700">{totals.papers_total.toLocaleString()}</span>
         <span>papers assessed</span>
-        {!lightMode && (
-          <>
         <span className="text-alma-200">·</span>
         <span className="tabular-nums text-alma-700">{coverage}%</span>
         <span className="inline-flex items-center gap-1">
@@ -95,8 +90,6 @@ export function HealthVitals({ snapshot }: { snapshot: HealthSnapshot }) {
         <StatusBadge tone={totals.embeddings_ready ? 'positive' : 'warning'} size="sm">
           {totals.embeddings_ready ? 'ready' : 'ready at ≥80%'}
         </StatusBadge>
-          </>
-        )}
       </div>
     </div>
   )

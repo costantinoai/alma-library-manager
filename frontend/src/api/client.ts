@@ -2673,7 +2673,10 @@ export interface AIProviderInfo {
   reason?: string
   local_models?: LocalModelInfo[]
   selected_model?: string
+  /** Where the loaded model runs; null until the first vector is computed in this process. */
   device?: 'cuda' | 'cpu' | null
+  /** The encoder local vectors are computed with (e.g. `specter2-onnx-fp32`); null when it cannot run here. */
+  encoder?: string | null
 }
 
 export function getInsightsDiagnostics(): Promise<InsightsDiagnostics | null> {
@@ -3384,8 +3387,6 @@ export interface AIFeatureGroup {
 }
 
 export interface AIStatus {
-  /** Light mode turns AI off whatever provider is selected. */
-  compute_profile?: ComputeProfileStatus
   providers: AIProviderInfo[]
   /** The chosen provider's name while its add-on is off or gone. */
   embeddings: {
@@ -4126,31 +4127,6 @@ export interface GovernanceSettings {
   reserved_api_calls: number
 }
 
-/** Compute profile (task 101): `light` = no AI, no heavy compute, slower jobs. */
-export interface ComputeProfileStatus {
-  profile: 'full' | 'light'
-  stored: 'full' | 'light'
-  /** True when the server's ALMA_COMPUTE_PROFILE decides (the lite image). */
-  forced_by_env: boolean
-  /** This machine has light mode's own embedder (the small ONNX model of the lite image). */
-  light_embedder?: boolean
-  /** That embedder is switched on (`ai.provider = local`). */
-  light_embedder_on?: boolean
-}
-
-export function getComputeProfile(): Promise<ComputeProfileStatus> {
-  return api.get<ComputeProfileStatus>('/settings/compute-profile')
-}
-
-export function updateComputeProfile(profile: 'full' | 'light'): Promise<ComputeProfileStatus> {
-  return api.put<ComputeProfileStatus>('/settings/compute-profile', { profile })
-}
-
-/** Light mode's own embedder on or off: the provider setting, through its one writer. */
-export function setLightEmbedder(on: boolean): Promise<unknown> {
-  return api.post('/ai/configure', { provider: on ? 'local' : 'none' })
-}
-
 export function getGovernanceSettings(): Promise<GovernanceSettings> {
   return api.get<GovernanceSettings>('/health/governance')
 }
@@ -4601,8 +4577,6 @@ export interface BootstrapData {
   addons: AddonState[]
   app: { version: string }
   onboarding: { has_owner: boolean }
-  /** Compute profile: in `light` every AI / heavy-compute surface is hidden. */
-  compute?: ComputeProfileStatus
 }
 
 export function getBootstrap(opts?: { background?: boolean }): Promise<BootstrapData> {

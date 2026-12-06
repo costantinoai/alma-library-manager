@@ -387,11 +387,7 @@ def suggest_tags(
         List of tag suggestion dicts, sorted by confidence descending.
     """
     # Try embedding-based suggestions first
-    # Light mode skips the embedding half (a cosine sweep over every tagged
-    # paper per suggestion); the TF-IDF and topic halves still answer.
-    from alma.core.compute_profile import is_light
-
-    suggestions = [] if is_light(conn) else _embedding_based_suggestions(paper_id, conn, max_tags)
+    suggestions = _embedding_based_suggestions(paper_id, conn, max_tags)
 
     if len(suggestions) < max_tags:
         # Supplement with TF-IDF / topic-based suggestions

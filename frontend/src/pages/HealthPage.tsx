@@ -20,7 +20,6 @@
  * carries its run / auto-repair / cap / scope / batch controls once. Every
  * number reads the canonical endpoints (/insights/health + /health/operations).
  */
-import { useLightMode } from '@/hooks/useLightMode'
 import { useEffect, useRef, useState } from 'react'
 import { AlertTriangle, RefreshCw, Stethoscope } from 'lucide-react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -65,7 +64,6 @@ const SNAPSHOT_KEY = ['health', 'snapshot']
 const OPERATIONS_KEY = ['health', 'operations']
 
 export function HealthPage() {
-  const lightMode = useLightMode()
   const queryClient = useQueryClient()
   const { toast } = useToast()
   const [openDim, setOpenDim] = useState<HealthDimension | null>(null)
@@ -389,11 +387,7 @@ export function HealthPage() {
       <PageIntro
         icon={Stethoscope}
         lede="What's incomplete, and the button that fixes it."
-        detail={
-          lightMode
-            ? 'ALMa watches your corpus for gaps it can repair — missing abstracts, unresolved identities — and tells you what each repair will cost.'
-            : 'ALMa watches your corpus for gaps it can repair — missing abstracts, unresolved identities, embedding coverage — and tells you what each repair will cost.'
-        }
+        detail="ALMa watches your corpus for gaps it can repair — missing abstracts, unresolved identities, embedding coverage — and tells you what each repair will cost."
         meta={
           snapshot ? (
             <MetaLine
@@ -430,25 +424,18 @@ export function HealthPage() {
             <>
               <p>
                 Each card is one <strong>repair operation</strong>. It shows the gaps it fixes — missing
-                abstracts,{' '}
-                {!lightMode && (
-                  <>
-                    embedding{' '}
-                    <JargonHint
-                      title="Coverage"
-                      description="The share of papers that have an embedding vector for the active model. Discovery's semantic ranking depends on it."
-                      className="inline-flex"
-                    />{' '}
-                    coverage,{' '}
-                  </>
-                )}
-                unresolved identities — each with a severity and the affected papers, and the
+                abstracts, embedding{' '}
+                <JargonHint
+                  title="Coverage"
+                  description="The share of papers that have an embedding vector for the active model. Discovery's semantic ranking depends on it."
+                  className="inline-flex"
+                />{' '}
+                coverage, unresolved identities — each with a severity and the affected papers, and the
                 controls to act: <strong>Run now</strong> processes a batch, <strong>Auto-repair</strong>{' '}
                 is opt-in within a daily cap. Network tasks show an <strong>ETA</strong> for how long they
                 take at the source API's rate limit. Cost tags: <em>local</em> (your database)
-                {lightMode ? ' or ' : ', '}
-                <em>network</em> (OpenAlex / Crossref / Semantic Scholar)
-                {lightMode ? '.' : <>, or <em>compute</em> (local SPECTER2).</>}
+                , <em>network</em> (OpenAlex / Crossref / Semantic Scholar), or <em>compute</em> (local
+                SPECTER2).
               </p>
               <p>
                 <strong>System status</strong> below is what's degraded or failing right now —

@@ -18,7 +18,6 @@ from typing import Any
 
 from alma.api.scheduler import BOOKKEEPING_OPERATION_PREFIXES, owns_job_thread
 from alma.application import materialized_views as mv
-from alma.core.compute_profile import profile_fingerprint
 from alma.core.time import utcnow
 from alma.services import health as health_service
 
@@ -104,13 +103,12 @@ _NOT_BOOKKEEPING = " AND ".join(
 def _operations_fingerprint_extra(conn: sqlite3.Connection) -> str:
     """Inputs of the operations plan that no SQL aggregate can see.
 
-    The compute profile (light/full, task 113) and the maintenance registry's
-    contract (ledger 104): a profile change, or a reclassified, relabelled or
-    re-ordered task, rebuilds the stored plan on the next read.
+    The maintenance registry's contract (ledger 104): a reclassified, relabelled
+    or re-ordered task rebuilds the stored plan on the next read.
     """
     from alma.services import maintenance
 
-    return f"{profile_fingerprint(conn)}|{maintenance.registry_contract_digest()}"
+    return maintenance.registry_contract_digest()
 
 
 mv.register(
@@ -138,7 +136,6 @@ mv.register(
                 )
               ), '')
         """,
-        # The plan lists only the tasks of the profile in force (maintenance.task_in_profile).
         fingerprint_extra=_operations_fingerprint_extra,
         build_fn=_build_operations,
         operation_key="materialize.health.operations",

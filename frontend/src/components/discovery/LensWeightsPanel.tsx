@@ -1,4 +1,3 @@
-import { useLightMode } from '@/hooks/useLightMode'
 import { useEffect, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { AlertCircle, HelpCircle } from 'lucide-react'
@@ -38,8 +37,6 @@ export function LensWeightsPanel({ lens, onSave, enabled = true }: LensWeightsPa
     staleTime: 30_000,
   })
 
-  // Light mode runs no vector lane at all (task 101): its weight is not shown.
-  const lightMode = useLightMode()
   const vectorEnabled = aiStatus?.capability_tiers?.tier1_embeddings?.ready ?? false
   const activeModel = aiStatus?.capability_tiers?.tier1_embeddings?.active_model ?? aiStatus?.embeddings?.model
 
@@ -83,7 +80,7 @@ export function LensWeightsPanel({ lens, onSave, enabled = true }: LensWeightsPa
         </div>
       )}
       <div className="space-y-4">
-        {CHANNELS.filter((channel) => !(lightMode && channel === 'vector')).map((channel) => {
+        {CHANNELS.map((channel) => {
           const isVectorChannel = channel === 'vector'
           const disabled = isVectorChannel && !vectorEnabled
           const value = weights[channel]
