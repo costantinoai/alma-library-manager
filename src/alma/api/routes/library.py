@@ -13,7 +13,6 @@ from alma.api.helpers import (
     raise_internal,
     row_to_paper_response,
     safe_div,
-    table_exists,
 )
 from alma.api.models import (
     CollectionCreate,
@@ -34,7 +33,7 @@ from alma.application.followed_authors import (
 )
 from alma.core.db_write import run_write_unit
 from alma.core.paper_groups import resolve_action_paper_id
-from alma.core.sql_helpers import paper_date_sort_expr, standalone_paper_sql
+from alma.core.sql_helpers import paper_date_sort_expr, standalone_paper_sql, table_exists
 from alma.core.time import utcnow
 from alma.services import health as health_service
 

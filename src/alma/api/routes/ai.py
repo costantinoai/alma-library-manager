@@ -18,10 +18,9 @@ from alma.ai.environment import (
     resolve_dependency_environment,
 )
 from alma.api.deps import get_current_user, get_db
-from alma.api.helpers import table_exists
 from alma.core.db_write import run_write_unit
 from alma.core.settings_helpers import upsert_discovery_setting
-from alma.core.sql_helpers import standalone_paper_sql
+from alma.core.sql_helpers import standalone_paper_sql, table_exists
 from alma.core.time import utcnow
 from alma.services.health import embedding_coverage
 

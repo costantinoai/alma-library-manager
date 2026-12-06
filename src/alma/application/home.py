@@ -22,7 +22,7 @@ from alma.application import library as library_app
 from alma.application import materialized_views as mv
 from alma.application.discovery import lens_crud
 from alma.core import addons
-from alma.core.sql_helpers import standalone_paper_sql
+from alma.core.sql_helpers import standalone_paper_sql, table_exists
 from alma.services import author_attention
 from alma.services import health as health_service
 
@@ -34,16 +34,6 @@ READING_PREVIEW_LIMIT = 10
 #: Same over-fetch rationale as reading: Home shows a couple of rows and
 #: expands in place, so one bounded page avoids a second request.
 INBOX_PREVIEW_LIMIT = 10
-
-
-def _table_exists(db: sqlite3.Connection, table: str) -> bool:
-    return (
-        db.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-            (table,),
-        ).fetchone()
-        is not None
-    )
 
 
 def _utc_sql(dt: datetime) -> str:
@@ -216,7 +206,7 @@ def _critical_health_count(db: sqlite3.Connection) -> int | None:
     A genuinely absent cache table stays 0: that is a fresh install with no
     assessment yet, and Health is meant to be quiet there.
     """
-    if not _table_exists(db, "materialized_views"):
+    if not table_exists(db, "materialized_views"):
         return 0
     count = 0
     for key in (
@@ -257,7 +247,7 @@ def _attention(db: sqlite3.Connection) -> dict[str, int | None]:
     # failures"), so this is where they ask for a human. Counted only when the
     # ledger exists, so a pre-migration DB reports 0 instead of raising.
     inbox_unresolved = 0
-    if _table_exists(db, "inbox_messages"):
+    if table_exists(db, "inbox_messages"):
         inbox_unresolved = int(
             db.execute(
                 """SELECT COUNT(*) AS c FROM inbox_messages

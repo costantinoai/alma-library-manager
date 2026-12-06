@@ -36,7 +36,7 @@ from alma.core.settings_helpers import (
     setting_int as _setting_int,
 )
 from alma.core.settings_helpers import upsert_discovery_setting
-from alma.core.sql_helpers import standalone_paper_sql
+from alma.core.sql_helpers import standalone_paper_sql, table_exists
 from alma.core.time import utcnow
 from alma.openalex.work_types import proposed_work_type_sql
 
@@ -113,21 +113,13 @@ def _in_view_sql(paper_alias: str = "p", item_alias: str = "fi") -> str:
     return f"COALESCE(NULLIF({paper_alias}.publication_date, ''), {item_alias}.fetched_at) >= ?"
 
 
-def _table_exists(db: sqlite3.Connection, table: str) -> bool:
-    row = db.execute(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
-        (table,),
-    ).fetchone()
-    return row is not None
-
-
 def clear_feed_items_for_monitor(db: sqlite3.Connection, monitor_id: str) -> int:
     """Delete the unjudged feed rows owned by one monitor definition.
 
     A row the user judged is their record, not the monitor's: it stays when the
     monitor, or the author behind it, goes away.
     """
-    if not _table_exists(db, "feed_items"):
+    if not table_exists(db, "feed_items"):
         return 0
     cursor = db.execute(
         "DELETE FROM feed_items WHERE COALESCE(monitor_id, '') = ? AND status = 'new'",
@@ -138,7 +130,7 @@ def clear_feed_items_for_monitor(db: sqlite3.Connection, monitor_id: str) -> int
 
 def prune_feed_items_for_missing_monitors(db: sqlite3.Connection) -> int:
     """Remove unjudged feed rows whose monitor definition no longer exists."""
-    if not _table_exists(db, "feed_items") or not _table_exists(db, "feed_monitors"):
+    if not table_exists(db, "feed_items") or not table_exists(db, "feed_monitors"):
         return 0
     cursor = db.execute(
         """
@@ -153,8 +145,6 @@ def prune_feed_items_for_missing_monitors(db: sqlite3.Connection) -> int:
         """
     )
     return int(cursor.rowcount or 0)
-
-
 
 
 def _parse_json_dict(raw: object) -> dict:

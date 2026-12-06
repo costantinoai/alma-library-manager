@@ -43,6 +43,7 @@ from typing import Any
 
 from alma.application.feed_monitors import author_monitor_can_fetch
 from alma.application.followed_authors import get_followed_author_backfill_status
+from alma.core.sql_helpers import table_exists
 from alma.services import health as health_service
 
 # Corpus states a Backfill action genuinely fixes vs. states that only inform.
@@ -50,19 +51,12 @@ CORPUS_ACTIONABLE_STATES = {"stale", "thin", "failed", "unverified"}
 CORPUS_INFORMATIONAL_STATES = {"pending", "running"}
 
 
-def _table_exists(db: sqlite3.Connection, table: str) -> bool:
-    row = db.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name=?", (table,)
-    ).fetchone()
-    return row is not None
-
-
 # ── identity ────────────────────────────────────────────────────────────────
 
 
 def identity_attention_count(db: sqlite3.Connection) -> int:
     """Uncapped count of authors matching the canonical attention predicate."""
-    if not _table_exists(db, "authors"):
+    if not table_exists(db, "authors"):
         return 0
     where = health_service.author_attention_where_sql()
     row = db.execute(f"SELECT COUNT(*) AS c FROM authors a WHERE {where}").fetchone()
@@ -78,7 +72,7 @@ def identity_attention_rows(db: sqlite3.Connection, limit: int = 50) -> list[dic
     :mod:`alma.services.health` (hardcoded SQL constants — safe to
     interpolate), the same fragments ``assess_authors`` counts with.
     """
-    if not _table_exists(db, "authors"):
+    if not table_exists(db, "authors"):
         return []
     severity_case = health_service.author_attention_severity_case_sql()
     where = health_service.author_attention_where_sql()
@@ -336,7 +330,7 @@ _CONFLICT_FIELD_LABELS = {
 
 def _people_rows(db: sqlite3.Connection, *, limit: int) -> list[dict[str, Any]]:
     """Merge conflicts, affiliation conflicts, split profiles, then identity rows."""
-    if not _table_exists(db, "authors"):
+    if not table_exists(db, "authors"):
         return []
     # Identity rows come from the canonical attention builders in
     # alma.services.author_attention — the SAME module the Health popup's
@@ -657,7 +651,7 @@ def author_decision_count(db: sqlite3.Connection) -> int:
     Home reads this on every load. Each term counts one group of `_people_rows`
     from the same source, and the monitor and corpus rows are never decisions.
     """
-    if not _table_exists(db, "authors"):
+    if not table_exists(db, "authors"):
         return 0
     from alma.application.author_affiliation import list_affiliation_conflicts
     from alma.application.author_merge import list_unresolved_conflicts

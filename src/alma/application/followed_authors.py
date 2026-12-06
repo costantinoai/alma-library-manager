@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from alma.core.author_identity import author_operation_key
-
 import logging
 import math
 import sqlite3
@@ -11,8 +9,8 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Any
 
-from alma.core.author_identity import canonical_author_oid
-from alma.core.sql_helpers import standalone_paper_sql
+from alma.core.author_identity import author_operation_key, canonical_author_oid
+from alma.core.sql_helpers import standalone_paper_sql, table_exists
 from alma.core.time import utcnow
 
 logger = logging.getLogger(__name__)
@@ -38,14 +36,6 @@ def normalize_openalex_author_id(value: str | None) -> str:
             raw = raw.rstrip("/").split("/")[-1]
             break
     return raw.strip()
-
-
-def _table_exists(db: sqlite3.Connection, table: str) -> bool:
-    row = db.execute(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
-        (table,),
-    ).fetchone()
-    return row is not None
 
 
 def _parse_iso_datetime(value: object) -> datetime | None:
@@ -93,7 +83,7 @@ def resolve_canonical_author_id(
     fallback_name: str | None = None,
 ) -> str | None:
     """Resolve any author reference to the canonical ``authors.id`` contract."""
-    if not _table_exists(db, "authors"):
+    if not table_exists(db, "authors"):
         return str(author_ref or "").strip() or None
 
     raw = str(author_ref or "").strip()
@@ -149,7 +139,7 @@ def resolve_canonical_author_id(
 
 def ensure_followed_author_contract(db: sqlite3.Connection) -> int:
     """Backfill ``followed_authors`` so every row references a real, active author."""
-    if not _table_exists(db, "followed_authors"):
+    if not table_exists(db, "followed_authors"):
         return 0
 
     rows = db.execute(
@@ -461,7 +451,7 @@ def get_followed_author_backfill_status(
         "detail": "Author is not currently followed.",
         "recent_runs": [],
     }
-    if not author_key or not _table_exists(db, "followed_authors"):
+    if not author_key or not table_exists(db, "followed_authors"):
         return base
 
     followed_row = db.execute(
@@ -472,7 +462,7 @@ def get_followed_author_backfill_status(
         return base
 
     background_count = int(background_publications or 0)
-    if background_publications is None and _table_exists(db, "publication_authors"):
+    if background_publications is None and table_exists(db, "publication_authors"):
         try:
             row = db.execute(
                 f"""
@@ -491,7 +481,7 @@ def get_followed_author_backfill_status(
             background_count = int(background_publications or 0)
 
     library_count = int(library_publications or 0)
-    if library_publications is None and _table_exists(db, "publication_authors"):
+    if library_publications is None and table_exists(db, "publication_authors"):
         try:
             row = db.execute(
                 f"""
@@ -510,7 +500,7 @@ def get_followed_author_backfill_status(
             library_count = 0
 
     total_works = int(works_count or 0)
-    if works_count is None and _table_exists(db, "authors"):
+    if works_count is None and table_exists(db, "authors"):
         try:
             row = db.execute(
                 "SELECT COALESCE(works_count, 0) AS works_count FROM authors WHERE id = ?",
@@ -521,7 +511,7 @@ def get_followed_author_backfill_status(
             total_works = int(works_count or 0)
 
     rows: list[sqlite3.Row] = []
-    if _table_exists(db, "operation_status"):
+    if table_exists(db, "operation_status"):
         try:
             rows = db.execute(
                 """
@@ -559,7 +549,7 @@ def get_followed_author_backfill_status(
 
 def _monitor_last_pull_at(db: sqlite3.Connection, author_id: str) -> str | None:
     """Newest successful feed-monitor pull for this author, or None."""
-    if not _table_exists(db, "feed_monitors"):
+    if not table_exists(db, "feed_monitors"):
         return None
     try:
         row = db.execute(
@@ -751,7 +741,7 @@ def get_followed_author_backfill_status_map(
         return {}
 
     followed_ids: set[str] = set()
-    if _table_exists(db, "followed_authors"):
+    if table_exists(db, "followed_authors"):
         placeholders = ",".join("?" for _ in author_ids)
         followed_ids = {
             str(row["author_id"] or "").strip()
@@ -763,7 +753,11 @@ def get_followed_author_backfill_status_map(
 
     background_counts: dict[str, int] = {author_id: 0 for author_id in author_ids}
     library_counts: dict[str, int] = {author_id: 0 for author_id in author_ids}
-    if _table_exists(db, "publication_authors") and _table_exists(db, "papers") and _table_exists(db, "authors"):
+    if (
+        table_exists(db, "publication_authors")
+        and table_exists(db, "papers")
+        and table_exists(db, "authors")
+    ):
         placeholders = ",".join("?" for _ in author_ids)
         for row in db.execute(
             f"""
@@ -780,7 +774,7 @@ def get_followed_author_backfill_status_map(
             target[str(row["author_id"] or "").strip()] = int(row["c"] or 0)
 
     operation_rows_by_author: dict[str, list[sqlite3.Row]] = {author_id: [] for author_id in author_ids}
-    if _table_exists(db, "operation_status"):
+    if table_exists(db, "operation_status"):
         deep_keys = [author_operation_key("deep_refresh", author_id) for author_id in author_ids]
         history_placeholders = ",".join("?" for _ in author_ids)
         deep_placeholders = ",".join("?" for _ in deep_keys)
@@ -819,7 +813,7 @@ def get_followed_author_backfill_status_map(
     # Newest successful monitor pull per author, one grouped query — same
     # signal the single-author path reads via _monitor_last_pull_at.
     monitor_pulls: dict[str, str] = {}
-    if _table_exists(db, "feed_monitors") and author_ids:
+    if table_exists(db, "feed_monitors") and author_ids:
         placeholders = ",".join("?" for _ in author_ids)
         try:
             for row in db.execute(

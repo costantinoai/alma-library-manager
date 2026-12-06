@@ -29,7 +29,7 @@ from alma.core.db_write import commit_unless_gated, run_write_unit
 from alma.core.paper_groups import resolve_action_paper_id
 from alma.core.scoring_math import age_decay, clamp
 from alma.core.settings_helpers import upsert_discovery_setting
-from alma.core.sql_helpers import not_rejected_sql, standalone_paper_sql
+from alma.core.sql_helpers import not_rejected_sql, standalone_paper_sql, table_exists
 from alma.core.time import utcnow
 from alma.discovery.defaults import (
     DISCOVERY_SETTINGS_DEFAULTS,
@@ -239,14 +239,6 @@ DEFAULT_BRANCH_CONTROLS: dict[str, Any] = {
 
 # Valid adoption modes for a custom direction.
 _DIRECTION_MODES = ("boost", "pin")
-
-
-def _table_exists(db: sqlite3.Connection, table: str) -> bool:
-    row = db.execute(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
-        (table,),
-    ).fetchone()
-    return row is not None
 
 
 def read_settings(db: sqlite3.Connection) -> dict[str, str]:
@@ -926,7 +918,7 @@ def _aggregate_branch_outcomes(
     actions that do not stamp `recommendations.user_action`. Legacy rows
     without a linked event retain their explicit action as a fallback.
     """
-    if not _table_exists(db, "recommendations"):
+    if not table_exists(db, "recommendations"):
         return {}
     since = (utcnow() - timedelta(days=max(7, int(days or 60)))).date().isoformat()
     feedback_by_rec: dict[str, tuple[str, str, dict[str, Any]]] = {}
@@ -935,7 +927,7 @@ def _aggregate_branch_outcomes(
     # paper: a later deck's verdict supersedes the earlier deck's row.
     latest_rec_by_branch_paper: dict[tuple[str, str], str] = {}
     superseded_recs: set[str] = set()
-    if _table_exists(db, "feedback_events"):
+    if table_exists(db, "feedback_events"):
         # The event's recommendation_id is the durable branch attribution.
         # Query once, then attach by ID instead of an unindexed JSON join for
         # each recommendation row.

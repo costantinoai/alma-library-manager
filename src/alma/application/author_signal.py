@@ -53,6 +53,7 @@ from alma.core.sql_helpers import (
     cached_taste_value,
     paper_taste_fingerprint,
     standalone_paper_sql,
+    table_exists,
     taste_paper_sql,
     taste_papers_cte,
 )
@@ -458,14 +459,6 @@ def _soft_saturate_count(count: int, *, scale: float) -> float:
 # ---------------------------------------------------------------------------
 
 
-def _table_exists(db: sqlite3.Connection, table: str) -> bool:
-    row = db.execute(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
-        (table,),
-    ).fetchone()
-    return row is not None
-
-
 def library_centroid(
     db: sqlite3.Connection, model: str
 ) -> tuple[object, int]:
@@ -477,7 +470,7 @@ def library_centroid(
     ``(centroid, dim)`` or ``(None, 0)`` when there's nothing to average
     (cold start, no embeddings, or numpy unavailable).
     """
-    if not model or not _table_exists(db, "publication_embeddings"):
+    if not model or not table_exists(db, "publication_embeddings"):
         return None, 0
     try:
         import numpy as np
@@ -523,7 +516,7 @@ def _load_paper_stats(
     stats_by_oid: dict[str, _PaperStats] = {}
     stats_by_name: dict[str, _PaperStats] = {}
     names_by_oid: dict[str, set[str]] = {}
-    if not (_table_exists(db, "papers") and _table_exists(db, "publication_authors")):
+    if not (table_exists(db, "papers") and table_exists(db, "publication_authors")):
         return stats_by_oid, stats_by_name, names_by_oid
 
     def _aggregate(group_expr: str, where_expr: str, sink: dict[str, _PaperStats]) -> None:
@@ -621,7 +614,7 @@ def _load_neighborhood(db: sqlite3.Connection) -> dict[str, float]:
     no `publication_references`) simply drops that relation. Returns an
     ``oid -> [0, 1]`` map (only authors with some adjacency appear).
     """
-    if not _table_exists(db, "publication_authors"):
+    if not table_exists(db, "publication_authors"):
         return {}
 
     coauthor: dict[str, int] = {}

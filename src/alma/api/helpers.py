@@ -71,15 +71,6 @@ def safe_div(numerator: float, denominator: float) -> float:
     return numerator / denominator
 
 
-def table_exists(db: sqlite3.Connection, name: str) -> bool:
-    """Check whether a table exists in the database."""
-    row = db.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-        (name,),
-    ).fetchone()
-    return row is not None
-
-
 def json_loads(value: Any) -> Any:
     """Safely parse a JSON string, returning the value unchanged on failure."""
     if value is None:

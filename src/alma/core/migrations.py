@@ -49,6 +49,7 @@ import sqlite3
 from collections.abc import Callable
 from pathlib import Path
 
+from alma.core.sql_helpers import table_exists
 from alma.core.time import utcnow
 
 logger = logging.getLogger("alma.core.migrations")
@@ -58,14 +59,6 @@ logger = logging.getLogger("alma.core.migrations")
 # Guarded helpers — ONLY for use inside migrations. General code must never
 # need these: after startup the schema is guaranteed to be current.
 # ============================================================================
-
-
-def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
-    row = conn.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
-        (table,),
-    ).fetchone()
-    return row is not None
 
 
 def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
@@ -83,7 +76,7 @@ def _add_columns(
 ) -> None:
     """Add each missing column. Skips silently when the table is absent
     (bootstrap DDL will create it in its current shape)."""
-    if not _table_exists(conn, table):
+    if not table_exists(conn, table):
         return
     existing = _table_columns(conn, table)
     for name, ddl in columns.items():
@@ -123,7 +116,7 @@ def _m_0001_papers_columns(conn: sqlite3.Connection) -> None:
 def _m_0002_papers_status_relabels(conn: sqlite3.Connection) -> None:
     """One-shot lifecycle relabels (D2): candidate→tracked, legacy import
     promotion, disliked→tracked, queued→reading."""
-    if not _table_exists(conn, "papers"):
+    if not table_exists(conn, "papers"):
         return
     conn.execute("UPDATE papers SET status = 'tracked' WHERE status = 'candidate'")
     conn.execute(
@@ -153,7 +146,7 @@ def _m_0003_papers_identifier_heals(conn: sqlite3.Connection) -> None:
     (2) Coerce blank ('' / whitespace) identifiers to NULL so the partial
     UNIQUE indexes can't collide on the empty string.
     """
-    if not _table_exists(conn, "papers"):
+    if not table_exists(conn, "papers"):
         return
     cols = _table_columns(conn, "papers")
     nulled_twin = conn.execute(
@@ -243,7 +236,7 @@ def _m_0004_authors_columns(conn: sqlite3.Connection) -> None:
             "author_uid": "TEXT",
         },
     )
-    if _table_exists(conn, "authors"):
+    if table_exists(conn, "authors"):
         conn.execute("UPDATE authors SET status = 'active' WHERE status IS NULL")
 
 
@@ -260,7 +253,7 @@ def _m_0005_authors_openalex_id_normalization(conn: sqlite3.Connection) -> None:
     twin row holding the canonical form — in that case the corrupt value
     is nulled so the row stays eligible for re-resolution.
     """
-    if not _table_exists(conn, "authors"):
+    if not table_exists(conn, "authors"):
         return
     if "openalex_id" not in _table_columns(conn, "authors"):
         return
@@ -358,7 +351,7 @@ def _m_0009_feed_items(conn: sqlite3.Connection) -> None:
             "monitor_label": "TEXT",
         },
     )
-    if _table_exists(conn, "feed_items"):
+    if table_exists(conn, "feed_items"):
         conn.execute(
             """
             UPDATE feed_items
@@ -406,7 +399,7 @@ def _m_0012_recommendations_hygiene(conn: sqlite3.Connection) -> None:
     (lens_id, paper_id, suggestion_set_id) duplicates. The UNIQUE index
     that blocks the duplicate path forward is asserted by the bootstrap
     DDL right after migrations run."""
-    if not _table_exists(conn, "recommendations") or not _table_exists(conn, "papers"):
+    if not table_exists(conn, "recommendations") or not table_exists(conn, "papers"):
         return
     orphans = conn.execute(
         "DELETE FROM recommendations WHERE paper_id NOT IN (SELECT id FROM papers)"
@@ -455,7 +448,7 @@ def _m_0014_publication_embeddings_pk(conn: sqlite3.Connection) -> None:
     PRIMARY KEY (paper_id) → (paper_id, model) so multiple embedding
     models can coexist per paper. Preserves each legacy row under the
     model name already recorded against it."""
-    if not _table_exists(conn, "publication_embeddings"):
+    if not table_exists(conn, "publication_embeddings"):
         return
     from alma.ai.embedding_sources import EMBEDDING_SOURCE_UNKNOWN
 
@@ -505,7 +498,7 @@ def _m_0015_vector_blobs_float16(conn: sqlite3.Connection) -> None:
     phantom double-length float16 vector and crashes np.dot/np.stack."""
     from alma.core.vector_blob import migrate_blob_column_to_float16
 
-    if _table_exists(conn, "publication_embeddings"):
+    if table_exists(conn, "publication_embeddings"):
         try:
             migrate_blob_column_to_float16(
                 conn,
@@ -516,7 +509,7 @@ def _m_0015_vector_blobs_float16(conn: sqlite3.Connection) -> None:
             )
         except Exception:
             logger.warning("publication_embeddings dtype migration skipped", exc_info=True)
-    if _table_exists(conn, "author_centroids"):
+    if table_exists(conn, "author_centroids"):
         try:
             migrate_blob_column_to_float16(
                 conn,
@@ -534,7 +527,7 @@ def _m_0016_feedback_events_mode_heal(conn: sqlite3.Connection) -> None:
     ``context.mode`` from event_type and rename retired mode values onto
     the consolidated surface (swipe / authors / topics / tier_sort /
     feed / library)."""
-    if not _table_exists(conn, "feedback_events"):
+    if not table_exists(conn, "feedback_events"):
         return
     heals = 0
     missing_mode_map = {
@@ -590,7 +583,7 @@ def _m_0017_settings_legacy_cleanup(conn: sqlite3.Connection) -> None:
     """Drop retired LLM/Ollama settings keys and normalize removed
     embedding-provider options onto the canonical local/SPECTER2 path
     (LLM production exit, 2026-04)."""
-    if not _table_exists(conn, "discovery_settings"):
+    if not table_exists(conn, "discovery_settings"):
         return
     from alma.discovery.semantic_scholar import S2_SPECTER2_MODEL
 
@@ -655,7 +648,7 @@ def _m_0019_follow_state_heal(conn: sqlite3.Connection) -> None:
     import pipelines stamped 'followed' without inserting the follow row,
     leaving phantom-followed authors with no Feed monitor. Demote them,
     then mirror feed_monitors one last time."""
-    if not _table_exists(conn, "authors") or not _table_exists(conn, "followed_authors"):
+    if not table_exists(conn, "authors") or not table_exists(conn, "followed_authors"):
         return
     demoted = conn.execute(
         """
@@ -680,7 +673,7 @@ def _m_0020_topic_aliases_legacy_shape(conn: sqlite3.Connection) -> None:
     canonical_term) into the current topic_id-keyed shape, preserving the
     alias mappings. Ported from the old lazy
     ``topic_deduplication._migrate_legacy_aliases``."""
-    if not _table_exists(conn, "topic_aliases"):
+    if not table_exists(conn, "topic_aliases"):
         return
     cols = _table_columns(conn, "topic_aliases")
     if "alias_term" not in cols or "topic_id" in cols:
@@ -740,7 +733,7 @@ def _m_0021_publication_clusters_scope(conn: sqlite3.Connection) -> None:
     GET then served corpus-space positions/clusters. Existing rows ARE the
     Library layout, so they migrate under scope='library'.
     """
-    if not _table_exists(conn, "publication_clusters"):
+    if not table_exists(conn, "publication_clusters"):
         return
     if "scope" in _table_columns(conn, "publication_clusters"):
         return  # already current shape (fresh DB or re-run)
@@ -793,7 +786,7 @@ def _m_0023_influential_citation_count_heal(conn: sqlite3.Connection) -> None:
     non-null int, but a handful of legacy rows (papers never touched by the S2
     enrichment path) hold NULL — which 500s ``GET /papers/{id}/details`` (the
     popup). Forward-only: bring old data to the current contract once."""
-    if not _table_exists(conn, "papers"):
+    if not table_exists(conn, "papers"):
         return
     conn.execute(
         "UPDATE papers SET influential_citation_count = 0 WHERE influential_citation_count IS NULL"
@@ -905,7 +898,7 @@ def _m_0028_alerted_publications_channel(conn: sqlite3.Connection) -> None:
     are the channels the historical send could have reached. Alerts with no
     channels (or deleted alerts) fall back to 'slack', the only sender that
     existed before email support, so their history can't re-fire."""
-    if not _table_exists(conn, "alerted_publications"):
+    if not table_exists(conn, "alerted_publications"):
         return
     cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(alerted_publications)")}
     if "channel" in cols:
@@ -970,7 +963,7 @@ def _m_0029_venue_monitor_source_id(conn: sqlite3.Connection) -> None:
     """
     import json as _json
 
-    if not _table_exists(conn, "feed_monitors"):
+    if not table_exists(conn, "feed_monitors"):
         return
     rows = conn.execute(
         "SELECT id, config_json FROM feed_monitors WHERE monitor_type = 'venue'"
@@ -1000,7 +993,7 @@ def _m_0030_reorder_position(conn: sqlite3.Connection) -> None:
     """
     for table in ("feed_monitors", "discovery_lenses"):
         _add_columns(conn, table, {"position": "INTEGER NOT NULL DEFAULT 0"})
-        if not _table_exists(conn, table):
+        if not table_exists(conn, table):
             continue
         rows = conn.execute(f"SELECT id FROM {table} ORDER BY created_at DESC, id ASC").fetchall()
         for idx, row in enumerate(rows):
@@ -1023,7 +1016,7 @@ def _m_0031_ai_provider_local_when_available(conn: sqlite3.Connection) -> None:
 
     from alma.ai.import_state import module_available
 
-    if not _table_exists(conn, "discovery_settings"):
+    if not table_exists(conn, "discovery_settings"):
         return
     # Respect the explicit ops/test override (matches deps._default_ai_provider).
     override = os.environ.get("ALMA_DEFAULT_AI_PROVIDER", "").strip().lower()
@@ -1050,7 +1043,7 @@ def _m_0032_single_corpus_substrate(conn: sqlite3.Connection) -> None:
     anything rendered). Forward-only: delete them; the corpus rows are
     untouched (rebuilt on their own cadence by graph-layout maintenance).
     """
-    if not _table_exists(conn, "publication_clusters"):
+    if not table_exists(conn, "publication_clusters"):
         return
     if "scope" not in _table_columns(conn, "publication_clusters"):
         return  # pre-#21 shape; #21 runs first and creates the scoped table
@@ -1160,7 +1153,7 @@ def _m_0035_cluster_placement_provenance(conn: sqlite3.Connection) -> None:
     ``tasks/lessons.md`` → "Don't fabricate missing timestamps". The next full
     layout rebuild stamps every row it writes for real.
     """
-    if not _table_exists(conn, "publication_clusters"):
+    if not table_exists(conn, "publication_clusters"):
         return
     _add_columns(conn, "publication_clusters", {"placement": "TEXT"})
 
@@ -1190,7 +1183,7 @@ def _finalize_discovery_observation_schema(conn: sqlite3.Connection) -> None:
         )
 
     legacy_table = "discovery_frontier_legacy_0037"
-    if _table_exists(conn, legacy_table):
+    if table_exists(conn, legacy_table):
         raise RuntimeError(f"Cannot finalize discovery_frontier: {legacy_table} already exists")
 
     # Index names are database-global. Drop the draft indexes before creating
@@ -1591,7 +1584,7 @@ def _m_0045_discovery_lane_deadline(conn: sqlite3.Connection) -> None:
     Preserve deliberate user tuning: only exact old default moves. Fresh
     databases receive 60 seconds from ``DISCOVERY_SETTINGS_DEFAULTS``.
     """
-    if not _table_exists(conn, "discovery_settings"):
+    if not table_exists(conn, "discovery_settings"):
         return
     conn.execute(
         "UPDATE discovery_settings SET value = '60' "
@@ -1607,7 +1600,7 @@ def _m_0062_discovery_lane_deadline_180(conn: sqlite3.Connection) -> None:
     dropped, the limit is longer. Only the exact old default moves; a value the
     user chose stays. Fresh databases get 180 from ``DISCOVERY_SETTINGS_DEFAULTS``.
     """
-    if not _table_exists(conn, "discovery_settings"):
+    if not table_exists(conn, "discovery_settings"):
         return
     conn.execute(
         "UPDATE discovery_settings SET value = '180' "
@@ -1660,7 +1653,7 @@ def _review_legacy_dismiss_ratings(conn: sqlite3.Connection) -> dict[str, str | 
             return None
         return value if isinstance(value, dict) else None
 
-    if not _table_exists(conn, "feedback_events"):
+    if not table_exists(conn, "feedback_events"):
         return {}
     events: dict[str, list[tuple[str, object]]] = {}
     for entity_id, event_type, raw in conn.execute(
@@ -1685,7 +1678,7 @@ def _review_legacy_dismiss_ratings(conn: sqlite3.Connection) -> dict[str, str | 
         return None
 
     def first_other(table: str, query: str, paper_id: str) -> object | None:
-        if not _table_exists(conn, table):
+        if not table_exists(conn, table):
             return None
         row = conn.execute(query, (paper_id,)).fetchone()
         return row[0] if row else None
@@ -1752,7 +1745,7 @@ def _m_0047_clear_legacy_dismiss_ratings(conn: sqlite3.Connection) -> None:
 
 def _m_0048_drop_lens_max_seeds(conn: sqlite3.Connection) -> None:
     """Remove the seed cap's setting: a lens now seeds every member, so it means nothing."""
-    if _table_exists(conn, "discovery_settings"):
+    if table_exists(conn, "discovery_settings"):
         conn.execute("DELETE FROM discovery_settings WHERE key = 'lens.max_seeds'")
 
 
@@ -1764,7 +1757,7 @@ def _m_0049_discovery_branch_structure(conn: sqlite3.Connection) -> None:
     The lens records the structure itself, so existing rows count as one built
     structure and an ordinary refresh after this migration does not recluster.
     """
-    if not _table_exists(conn, "discovery_lenses"):
+    if not table_exists(conn, "discovery_lenses"):
         return
     for table, columns in (
         ("discovery_lenses", {"branch_structure": "TEXT"}),
@@ -1827,10 +1820,10 @@ def _m_0050_legacy_branch_controls(conn: sqlite3.Connection) -> None:
     control no record can place keeps a row with no members, so that rebuild
     reports it as dropped and Branch Studio shows it, instead of it vanishing.
     """
-    if not _table_exists(conn, "discovery_lenses"):
+    if not table_exists(conn, "discovery_lenses"):
         return
     previewed: dict[tuple[str, str], dict] = {}
-    if _table_exists(conn, "materialized_views"):
+    if table_exists(conn, "materialized_views"):
         rows = conn.execute(
             "SELECT payload FROM materialized_views WHERE view_key LIKE 'discovery:branches:%'"
         ).fetchall()
@@ -1904,7 +1897,7 @@ def _m_0051_periodic_feed_refresh_window(conn: sqlite3.Connection) -> None:
     would put all of them into Feed's New list. Its real start is gone; the
     finish is the one known fact, and it keeps the row's "last refresh" true.
     """
-    if not _table_exists(conn, "operation_status"):
+    if not table_exists(conn, "operation_status"):
         return
     conn.execute(
         "UPDATE operation_status SET started_at = finished_at "
@@ -1920,7 +1913,7 @@ def _m_0052_drop_noop_discovery_settings(conn: sqlite3.Connection) -> None:
     and the cluster-label task that left this line. The stored
     ``discovery:channel_yield`` view goes with its module.
     """
-    if _table_exists(conn, "discovery_settings"):
+    if table_exists(conn, "discovery_settings"):
         keys = (
             "citation_fabric.coupling_bonus_max",
             "citation_fabric.cocitation_bonus_max",
@@ -1955,7 +1948,7 @@ def _m_0052_drop_noop_discovery_settings(conn: sqlite3.Connection) -> None:
                OR key LIKE 'maintenance.cluster_labels.%'
             """
         )
-    if _table_exists(conn, "materialized_views"):
+    if table_exists(conn, "materialized_views"):
         conn.execute("DELETE FROM materialized_views WHERE view_key = 'discovery:channel_yield'")
 
 
@@ -1966,7 +1959,7 @@ def _m_0053_followed_authors_are_active(conn: sqlite3.Connection) -> None:
     the follow, so an author could be both. Such a row was still refreshed by
     its Feed monitor while it dropped out of the active author views.
     """
-    if _table_exists(conn, "authors") and _table_exists(conn, "followed_authors"):
+    if table_exists(conn, "authors") and table_exists(conn, "followed_authors"):
         conn.execute(
             "UPDATE authors SET status = 'active' WHERE status = 'removed' "
             "AND id IN (SELECT author_id FROM followed_authors)"
@@ -1982,7 +1975,7 @@ def _m_0054_retire_hosted_embedding_provider(conn: sqlite3.Connection) -> None:
     no reader selects; Settings' Delete inactive removes them. SPECTER2 rows are
     not touched.
     """
-    if _table_exists(conn, "discovery_settings"):
+    if table_exists(conn, "discovery_settings"):
         conn.execute("DELETE FROM discovery_settings WHERE key = 'ai.openai_api_key'")
         row = conn.execute(
             "SELECT value FROM discovery_settings WHERE key = 'ai.provider'"
@@ -2013,7 +2006,7 @@ def _m_0055_phantom_followed_authors(conn: sqlite3.Connection) -> None:
     keep the old default, because SQLite cannot change one in place; every writer
     now names the type (`tests/test_author_type_writers.py`).
     """
-    if _table_exists(conn, "authors") and _table_exists(conn, "followed_authors"):
+    if table_exists(conn, "authors") and table_exists(conn, "followed_authors"):
         demoted = conn.execute(
             """
             UPDATE authors
@@ -2068,7 +2061,7 @@ def _m_0059_recency_default_005(conn: sqlite3.Connection) -> None:
         "author_affinity": 0.0, "journal_affinity": 0.05, "recency_boost": 0.0,
         "citation_quality": 0.12, "feedback_adj": 0.09, "preference_affinity": 0.09,
     }  # fmt: skip
-    if not _table_exists(conn, "discovery_settings"):
+    if not table_exists(conn, "discovery_settings"):
         return
     stored = {
         str(r[0])[len("weights."):]: r[1]
@@ -2089,7 +2082,7 @@ def _m_0058_hold_reconcile_for_the_repair(conn: sqlite3.Connection) -> None:
     run once, by hand, from `alma.services.merge_repairs`, after a backup. The
     Health page can opt back in afterwards.
     """
-    if _table_exists(conn, "discovery_settings"):
+    if table_exists(conn, "discovery_settings"):
         conn.execute(
             "UPDATE discovery_settings SET value = 'false' "
             "WHERE key = 'maintenance.paper_group_reconcile.auto_enabled'"
@@ -2121,7 +2114,7 @@ def _m_0061_papers_title_key(conn: sqlite3.Connection) -> None:
     """
     from alma.core.paper_updates import TITLE_KEY_DDL, refresh_title_keys
 
-    if not _table_exists(conn, "papers"):
+    if not table_exists(conn, "papers"):
         return
     _add_columns(conn, "papers", {"title_key": "TEXT"})
     if not {"title", "year"} <= _table_columns(conn, "papers"):
@@ -2130,7 +2123,6 @@ def _m_0061_papers_title_key(conn: sqlite3.Connection) -> None:
     for statement in TITLE_KEY_DDL:
         conn.execute(statement)
     logger.info("papers.title_key: keyed %d existing papers", keyed)
-
 
 
 def _m_0063_papers_ingest_tier(conn: sqlite3.Connection) -> None:
@@ -2143,7 +2135,7 @@ def _m_0063_papers_ingest_tier(conn: sqlite3.Connection) -> None:
     """
     from alma.core.paper_tiers import INGEST_TIER_COLUMN_DDL, TIER_DDL
 
-    if not _table_exists(conn, "papers"):
+    if not table_exists(conn, "papers"):
         return
     _add_columns(conn, "papers", {"ingest_tier": INGEST_TIER_COLUMN_DDL})
     if not {"id", "status"} <= _table_columns(conn, "papers"):
@@ -2161,7 +2153,7 @@ def _m_0064_papers_external_ids(conn: sqlite3.Connection) -> None:
     fills them (fill-only, `ingest._merge_updates`). Number 64: 63 is the
     ingest tier.
     """
-    if not _table_exists(conn, "papers"):
+    if not table_exists(conn, "papers"):
         return
     _add_columns(conn, "papers", {"pmid": "TEXT", "pmcid": "TEXT", "mag_id": "TEXT"})
 
@@ -2185,7 +2177,7 @@ def _m_0065_drop_osf_components(conn: sqlite3.Connection) -> None:
         "papers", "collection_items", "publication_tags", "paper_pdfs", "lens_signals",
         "inbox_messages", "recommendations", "feed_items", "feedback_events",
     )
-    missing = [t for t in needed if not _table_exists(conn, t)]
+    missing = [t for t in needed if not table_exists(conn, t)]
     if missing:
         logger.info("drop_osf_components: skipped, tables missing: %s", ", ".join(missing))
         return
@@ -2226,7 +2218,7 @@ def _m_0066_ai_provider_local_on_lite_with_onnx(conn: sqlite3.Connection) -> Non
     from alma.ai.import_state import module_available
     from alma.discovery import onnx_embedder
 
-    if not _table_exists(conn, "discovery_settings"):
+    if not table_exists(conn, "discovery_settings"):
         return
     override = os.environ.get("ALMA_DEFAULT_AI_PROVIDER", "").strip().lower()
     if override in ("none", "local"):
@@ -2262,14 +2254,14 @@ def _m_0067_s2_no_match_asked_again_once(conn: sqlite3.Connection) -> None:
     ``unmatched`` rows stay: it always matched by the asked id. Runs once
     (versioned). No schema change.
     """
-    if not _table_exists(conn, "paper_enrichment_status"):
+    if not table_exists(conn, "paper_enrichment_status"):
         return
     suspects = """
         SELECT paper_id FROM paper_enrichment_status
         WHERE source = 'semantic_scholar' AND purpose = 'metadata'
           AND status = 'terminal_no_match'
     """
-    if _table_exists(conn, "publication_embedding_fetch_status"):
+    if table_exists(conn, "publication_embedding_fetch_status"):
         conn.execute(
             f"""
             DELETE FROM publication_embedding_fetch_status
@@ -2300,7 +2292,7 @@ def _m_0068_local_vector_encoder(conn: sqlite3.Connection) -> None:
 
 def _m_0069_drop_compute_profile_setting(conn: sqlite3.Connection) -> None:
     """Delete the stored compute profile (``compute.profile``): there is one profile now (ledger 129)."""
-    if _table_exists(conn, "discovery_settings"):
+    if table_exists(conn, "discovery_settings"):
         conn.execute("DELETE FROM discovery_settings WHERE key = 'compute.profile'")
 
 
@@ -2478,7 +2470,7 @@ def apply_pending_migrations(conn: sqlite3.Connection) -> None:
         # A first start cut short: still a fresh database. Bootstrap DDL finishes it.
         logger.warning("Database bootstrap was interrupted earlier; completing it now")
         return
-    if not _table_exists(conn, "papers"):
+    if not table_exists(conn, "papers"):
         # Fresh database: nothing to migrate FROM. Bootstrap DDL owns it.
         # Marked before the first table exists, so a cut-short bootstrap is
         # recognised on the next start. No transaction is open here (nothing

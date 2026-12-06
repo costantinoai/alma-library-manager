@@ -10,6 +10,7 @@ from typing import Any
 from alma.application.feed_query_language import normalize_keyword_expression
 from alma.core.db_write import commit_unless_gated, run_write_unit
 from alma.core.redaction import redact_sensitive_data, redact_sensitive_text
+from alma.core.sql_helpers import table_exists
 from alma.core.time import utcnow
 
 NON_AUTHOR_MONITOR_TYPES = {"query", "topic", "venue", "preprint", "branch"}
@@ -20,14 +21,6 @@ ZERO_YIELD_WARNING_RUNS = 3
 #: in the corpus as a part of another paper. Every other key is a drop.
 KNOWN_CANDIDATE_OUTCOMES = frozenset({"created", "non_standalone"})
 EXISTING_FEED_OUTCOME_PREFIX = "existing_feed_"
-
-
-def _table_exists(db: sqlite3.Connection, table: str) -> bool:
-    row = db.execute(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
-        (table,),
-    ).fetchone()
-    return row is not None
 
 
 def _json_loads(raw: str | None) -> dict[str, Any]:
@@ -164,7 +157,7 @@ def _serialize_monitor_row(row: sqlite3.Row) -> dict[str, Any]:
 
 def sync_author_monitors(db: sqlite3.Connection) -> None:
     """Mirror followed authors into the unified feed_monitors table."""
-    if not _table_exists(db, "feed_monitors"):
+    if not table_exists(db, "feed_monitors"):
         return
 
     # Contract canonicalization already ran on the mutation entry point
@@ -263,7 +256,7 @@ def list_feed_monitors(db: sqlite3.Connection) -> list[dict[str, Any]]:
     # every follow/unfollow mutation and every refresh already syncs the mirror
     # table, and running a write inside a frequently-polled GET was the source
     # of 500s under SQLite lock contention and of slow Feed-page loads.
-    if not _table_exists(db, "feed_monitors"):
+    if not table_exists(db, "feed_monitors"):
         return []
 
     rows = db.execute(

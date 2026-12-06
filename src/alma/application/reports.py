@@ -20,9 +20,8 @@ from collections import defaultdict
 from datetime import timedelta
 from typing import Any
 
-from alma.api.helpers import table_exists
 from alma.application import diagnostics_stats as stats
-from alma.core.sql_helpers import standalone_paper_sql
+from alma.core.sql_helpers import standalone_paper_sql, table_exists
 from alma.core.time import utcnow
 
 logger = logging.getLogger(__name__)

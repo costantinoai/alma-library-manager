@@ -85,7 +85,6 @@ from .lens_crud import (
     _parse_action_datetime,
     _resolve_lens_branch_controls,
     _safe_div,
-    _table_exists,
     apply_branch_control_action,
     count_new_discovery_recommendations,
     create_lens,

@@ -21,6 +21,19 @@ from alma.core.components import not_component_sql
 IN_ID_LIST = "IN (SELECT value FROM json_each(?))"
 
 
+def table_exists(db: sqlite3.Connection, table: str) -> bool:
+    """Whether a table of this name exists in the connected database.
+
+    The one owner of the check: optional tables (add-ons, late migrations,
+    partial test schemas) are probed through it before they are read.
+    """
+    row = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (table,),
+    ).fetchone()
+    return row is not None
+
+
 def id_list(ids: Iterable[str | int]) -> str:
     """One bound parameter holding a whole list, for `IN_ID_LIST`.
 

@@ -10,7 +10,7 @@ from typing import Any
 
 from alma.core.db_write import write_section
 from alma.core.redaction import redact_sensitive_text
-from alma.core.sql_helpers import standalone_paper_sql
+from alma.core.sql_helpers import standalone_paper_sql, table_exists
 from alma.core.time import utcnow
 
 VALID_RULE_TYPES = {
@@ -26,14 +26,6 @@ VALID_RULE_TYPES = {
 }
 
 
-def _table_exists(db: sqlite3.Connection, table: str) -> bool:
-    row = db.execute(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
-        (table,),
-    ).fetchone()
-    return row is not None
-
-
 def count_delivered_since(db: sqlite3.Connection, since: str) -> int:
     """Count successful digest deliveries in a window.
 
@@ -41,7 +33,7 @@ def count_delivered_since(db: sqlite3.Connection, since: str) -> int:
     failed, and skipped evaluations are operational history, not delivered
     alerts, and therefore do not contribute to the daily brief.
     """
-    if not _table_exists(db, "alert_history"):
+    if not table_exists(db, "alert_history"):
         return 0
     row = db.execute(
         """

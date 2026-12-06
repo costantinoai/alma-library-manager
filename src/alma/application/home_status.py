@@ -31,7 +31,7 @@ from typing import Any, Literal
 
 from alma.application import connection_status
 from alma.core import addons
-from alma.core.sql_helpers import standalone_paper_sql
+from alma.core.sql_helpers import standalone_paper_sql, table_exists
 
 logger = logging.getLogger(__name__)
 
@@ -565,7 +565,6 @@ def assess(db: sqlite3.Connection, *, now: datetime | None = None) -> list[dict[
     then the subsystems that produce the figures, the two core communication
     capabilities, then whatever is broken.
     """
-    from alma.api.helpers import table_exists
 
     if not table_exists(db, "operation_status"):
         return []

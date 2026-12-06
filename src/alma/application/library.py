@@ -20,7 +20,7 @@ from alma.core.paper_groups import (
     resolve_paper_root_id,
 )
 from alma.core.paper_tiers import promote_to_full, schedule_hydration_after_promotion
-from alma.core.sql_helpers import standalone_paper_sql
+from alma.core.sql_helpers import standalone_paper_sql, table_exists
 from alma.core.time import utcnow
 from alma.core.utils import (
     normalize_doi,
@@ -212,14 +212,6 @@ def _schedule_paper_enrichment(paper_id: str, *, parent_job_id: str | None = Non
         schedule_immediate(job_id, _runner)
     except Exception as exc:
         logger.error("Library enrichment for %s not queued: schedule_immediate failed (%s)", paper_id, exc)
-
-
-def _table_exists(db: sqlite3.Connection, table: str) -> bool:
-    row = db.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
-        (table,),
-    ).fetchone()
-    return row is not None
 
 
 # ============================================================================
@@ -747,7 +739,6 @@ def inbox_preview(db: sqlite3.Connection, *, limit: int = 10) -> dict:
     predating the ledger) keeps `None` on both fields and falls back to
     added-order — never a fabricated channel or timestamp.
     """
-    from alma.api.helpers import table_exists
 
     has_ledger = table_exists(db, "inbox_messages")
     where = f"p.status = '{INBOX_STATUS}' AND {standalone_paper_sql('p')}"
@@ -1081,7 +1072,7 @@ def record_paper_feedback(
     restore it.
     """
     paper_id = _action_root(db, paper_id) or ""
-    if not paper_id or not _table_exists(db, "feedback_events"):
+    if not paper_id or not table_exists(db, "feedback_events"):
         return None
     # Lazy import: a module-level ``application → services`` import would be a
     # cycle. Feed records through the same engine the same way.
@@ -1147,7 +1138,7 @@ def sync_surface_resolution(
     # Feed button stays lit, and a stored `user_action='dislike'` keeps counting
     # in `_add_recommendation_signals` after the verdict has ended.
     replaces_dislike = action in {"add", "save", "like", "love"}
-    if feed_status and _table_exists(db, "feed_items"):
+    if feed_status and table_exists(db, "feed_items"):
         db.execute(
             f"""
             UPDATE feed_items
@@ -1158,7 +1149,7 @@ def sync_surface_resolution(
             (feed_status, paper_id),
         )
 
-    if recommendation_action and _table_exists(db, "recommendations"):
+    if recommendation_action and table_exists(db, "recommendations"):
         rec_rows = db.execute(
             """
             SELECT id, lens_id
@@ -1178,7 +1169,7 @@ def sync_surface_resolution(
                 """,
                 (recommendation_action, now, paper_id),
             )
-    if replaces_dislike and _table_exists(db, "recommendations"):
+    if replaces_dislike and table_exists(db, "recommendations"):
         # A Like leaves the card unresolved, a Save stamps it.
         db.execute(
             "UPDATE recommendations SET user_action = ?, action_at = ? "
@@ -1201,7 +1192,7 @@ def _delete_feedback_actions(
     db: sqlite3.Connection, paper_id: str, actions: tuple[str, ...]
 ) -> None:
     """Delete the paper's feedback events whose recorded action is in *actions*."""
-    if not _table_exists(db, "feedback_events"):
+    if not table_exists(db, "feedback_events"):
         return
     placeholders = ", ".join("?" for _ in actions)
     db.execute(
@@ -1225,7 +1216,7 @@ def _rating_before_save(db: sqlite3.Connection, paper_id: str) -> int | None:
     is older than ``previous_rating``, so the old rating is lost; or the rating
     no longer is the one Save left, because the user rated the paper since.
     """
-    if not _table_exists(db, "feedback_events"):
+    if not table_exists(db, "feedback_events"):
         return None
     actions = (*_MEMBERSHIP_ACTIONS, *_RATING_ACTIONS)
     placeholders = ", ".join("?" for _ in actions)
@@ -1264,7 +1255,7 @@ def _added_at_before_save(db: sqlite3.Connection, paper_id: str) -> str | None:
     and the first Save after it holds the date from before saving. ``""`` means
     the row had no date. Read before the events are deleted.
     """
-    if not _table_exists(db, "feedback_events"):
+    if not table_exists(db, "feedback_events"):
         return None
     actions = (*_SAVE_ACTIONS, *_LEAVE_ACTIONS)
     placeholders = ", ".join("?" for _ in actions)
@@ -1299,12 +1290,12 @@ def _withdraw_surface_verdicts(db: sqlite3.Connection, paper_id: str) -> None:
     status_row = db.execute("SELECT status FROM papers WHERE id = ?", (paper_id,)).fetchone()
     in_library = bool(status_row) and status_row["status"] == LIBRARY_STATUS
     placeholders = ",".join("?" for _ in _RATING_VERDICTS)
-    if _table_exists(db, "feed_items"):
+    if table_exists(db, "feed_items"):
         db.execute(
             f"UPDATE feed_items SET status = ? WHERE paper_id = ? AND status IN ({placeholders})",
             ("add" if in_library else "new", paper_id, *_RATING_VERDICTS),
         )
-    if _table_exists(db, "recommendations"):
+    if table_exists(db, "recommendations"):
         db.execute(
             "UPDATE recommendations SET user_action = ?, action_at = CASE WHEN ? THEN action_at END "
             f"WHERE paper_id = ? AND user_action IN ({placeholders})",
@@ -1371,7 +1362,7 @@ def _undo_last_action(db: sqlite3.Connection, paper_id: str) -> None:
 
     _withdraw_surface_verdicts(db, paper_id)
     in_library = status == LIBRARY_STATUS
-    if _table_exists(db, "feed_items"):
+    if table_exists(db, "feed_items"):
         resting = {5: "love", 4: "like", 2: "dislike", 1: "dislike"}.get(
             rating, "add" if in_library else "new"
         )
@@ -1380,7 +1371,7 @@ def _undo_last_action(db: sqlite3.Connection, paper_id: str) -> None:
             "AND COALESCE(status, 'new') IN ('new', 'add', 'like', 'love', 'dislike')",
             (resting, paper_id),
         )
-    if _table_exists(db, "recommendations") and not in_library:
+    if table_exists(db, "recommendations") and not in_library:
         db.execute(
             "UPDATE recommendations SET user_action = NULL, action_at = NULL "
             "WHERE paper_id = ? AND user_action = 'save'",
@@ -1459,11 +1450,11 @@ def undo_paper_feedback(
         _delete_feedback_actions(db, paper_id, _MEMBERSHIP_ACTIONS)
         # The save/global-hide resolved feed + recommendation rows; make them
         # actionable again now that the paper is no longer a member.
-        if _table_exists(db, "feed_items"):
+        if table_exists(db, "feed_items"):
             # The Dislike the Save replaced is back, so its button lights again.
             resting = "dislike" if rating_before_save == DISLIKE_RATING else "new"
             db.execute("UPDATE feed_items SET status = ? WHERE paper_id = ?", (resting, paper_id))
-        if _table_exists(db, "recommendations"):
+        if table_exists(db, "recommendations"):
             # Only what this membership set. A lens-local Dismiss belongs to
             # that lens (D6) and survives leaving the Library; a global hide
             # stamped its rows, so undoing the hide does clear them.
@@ -1487,7 +1478,7 @@ def undo_paper_feedback(
 
     if aspect == "all":
         # Full clear: nuke any remaining events.
-        if _table_exists(db, "feedback_events"):
+        if table_exists(db, "feedback_events"):
             db.execute(
                 "DELETE FROM feedback_events WHERE entity_type IN ('publication', 'paper') AND entity_id = ?",
                 (paper_id,),

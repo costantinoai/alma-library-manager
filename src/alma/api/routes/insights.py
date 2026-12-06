@@ -16,7 +16,6 @@ from alma.api.helpers import (
     raise_internal,
     row_to_paper_response,
     safe_div,
-    table_exists,
 )
 from alma.application import connection_status
 from alma.application import materialized_views as mv
@@ -26,7 +25,7 @@ from alma.application.recommendation_outcomes import (
     recommendation_engagement,
 )
 from alma.core import addons
-from alma.core.sql_helpers import standalone_paper_sql
+from alma.core.sql_helpers import standalone_paper_sql, table_exists
 from alma.core.time import utcnow
 from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
 from alma.services import health as health_service  # noqa: F401 — registers the health:corpus MV
@@ -637,7 +636,6 @@ def _build_authors_snapshot(
 
     try:
         from alma.application import authors as authors_app
-
         from alma.core.derived_cache import DERIVED
 
         with DERIVED.page_read():  # a page read: a taste change rebuilds in the background

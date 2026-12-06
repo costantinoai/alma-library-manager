@@ -40,6 +40,7 @@ from alma.core.sql_helpers import (
     id_list,
     paper_date_sort_expr,
     standalone_paper_sql,
+    table_exists,
     taste_paper_sql,
     taste_papers_cte,
 )
@@ -93,15 +94,12 @@ _schema_tables: ContextVar[tuple[int, frozenset[str]] | None] = ContextVar(
 )
 
 
-def _table_exists(db: sqlite3.Connection, table: str) -> bool:
+def _cached_table_exists(db: sqlite3.Connection, table: str) -> bool:
+    """`table_exists`, answered from the request's schema snapshot when one is set."""
     cached = _schema_tables.get()
     if cached is not None and cached[0] == id(db):
         return table in cached[1]
-    row = db.execute(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
-        (table,),
-    ).fetchone()
-    return row is not None
+    return table_exists(db, table)
 
 
 def _with_schema_table_cache(func: Callable) -> Callable:
@@ -142,7 +140,7 @@ def _followed_author_ids(db: sqlite3.Connection) -> set[str]:
     # read-path concern — it lives on the follow/unfollow mutation
     # (apply_follow_state) and the author-maintenance sweep. Doing it here
     # made every `GET /authors` write on an ungated connection (43.1).
-    if not _table_exists(db, "followed_authors"):
+    if not _cached_table_exists(db, "followed_authors"):
         return set()
     try:
         rows = db.execute("SELECT author_id FROM followed_authors").fetchall()
@@ -270,7 +268,7 @@ def _count_publications_via_publication_authors(
     openalex_id: str,
     author_name: str,
 ) -> int:
-    if not _table_exists(db, "publication_authors"):
+    if not _cached_table_exists(db, "publication_authors"):
         return 0
 
     # An authorship row survives on a version or a component (the merge keeps
@@ -311,7 +309,7 @@ def _legacy_papers_where_clause(
     author_id: str,
     author_name: str,
 ) -> tuple[str, list[object]]:
-    if not _table_exists(db, "papers"):
+    if not _cached_table_exists(db, "papers"):
         return "", []
     where: list[str] = []
     params: list[object] = []
@@ -390,7 +388,7 @@ def _publication_counts_for_author_rows(
 
     oa_counts: dict[str, int] = {}
     name_counts: dict[str, int] = {}
-    if _table_exists(db, "publication_authors"):
+    if _cached_table_exists(db, "publication_authors"):
         if openalex_ids:
             for chunk in _sql_chunks(openalex_ids):
                 placeholders = ",".join("?" for _ in chunk)
@@ -443,7 +441,7 @@ def _publication_counts_for_author_rows(
         else:
             unresolved.append(data)
 
-    if not unresolved or not _table_exists(db, "papers"):
+    if not unresolved or not _cached_table_exists(db, "papers"):
         return counts
 
     paper_sets: dict[str, set[str]] = {
@@ -517,7 +515,7 @@ def _author_paper_clause(
 ) -> tuple[str, list[object]]:
     clauses: list[str] = []
     params: list[object] = []
-    if _table_exists(db, "publication_authors"):
+    if _cached_table_exists(db, "publication_authors"):
         if openalex_id:
             clauses.append(
                 """
@@ -620,7 +618,7 @@ def resolve_author_identity(
         )
 
     openalex_id = str(author_id or "").strip()
-    if not openalex_id or not _table_exists(db, "publication_authors"):
+    if not openalex_id or not _cached_table_exists(db, "publication_authors"):
         return None
     # The most-used spelling of the name across their papers — an author can
     # appear under several, and the popular one is the one to show.
@@ -877,7 +875,7 @@ def get_author_detail(db: sqlite3.Connection, author_id: str) -> dict | None:
     )
 
     top_topics: list[dict] = []
-    if _table_exists(db, "publication_topics"):
+    if _cached_table_exists(db, "publication_topics"):
         clause, params = _author_paper_clause(
             db,
             author_id=author_id,
@@ -973,7 +971,7 @@ def _existing_author_lookup(db: sqlite3.Connection) -> dict[str, dict]:
     it is already in followed_authors via a different alias" without
     a second query per candidate.
     """
-    if not _table_exists(db, "authors"):
+    if not _cached_table_exists(db, "authors"):
         return {}
     rows = db.execute(
         """
@@ -1034,7 +1032,7 @@ def annotate_external_authors_with_local_identity(
     # whose ORCID matches an existing row resolves to that row. Keyed by the
     # canonical ORCID form; mirrors the openalex lookup's value shape.
     orcid_lookup: dict[str, dict] = {}
-    if _table_exists(db, "authors"):
+    if _cached_table_exists(db, "authors"):
         try:
             orcid_rows = db.execute(
                 """
@@ -1062,7 +1060,7 @@ def annotate_external_authors_with_local_identity(
     # profile still reads as followed (mirrors `list_author_suggestions`).
     followed_ids: set[str] = set()
     followed_orcids: set[str] = set()
-    if _table_exists(db, "followed_authors") and _table_exists(db, "authors"):
+    if _cached_table_exists(db, "followed_authors") and _cached_table_exists(db, "authors"):
         rows = db.execute(
             """
             SELECT a.openalex_id, a.orcid
@@ -1126,7 +1124,7 @@ def _sample_titles_for_openalex_author(
     topic_whitelist: set[str] | None = None,
     venue_whitelist: set[str] | None = None,
 ) -> list[str]:
-    if not _table_exists(db, "publication_authors"):
+    if not _cached_table_exists(db, "publication_authors"):
         return []
     normalized = _normalize_openalex_id(openalex_id)
     if not normalized:
@@ -1147,7 +1145,7 @@ def _sample_titles_for_openalex_author(
         return []
 
     allowed_paper_ids: set[str] | None = None
-    if topic_whitelist and _table_exists(db, "publication_topics"):
+    if topic_whitelist and _cached_table_exists(db, "publication_topics"):
         topic_rows = db.execute(
             """
             SELECT DISTINCT pt.paper_id, pt.term
@@ -1206,7 +1204,11 @@ def _shared_topics_for_candidate(
     *,
     limit: int = 3,
 ) -> list[str]:
-    if not followed_topics or not _table_exists(db, "publication_topics") or not _table_exists(db, "publication_authors"):
+    if (
+        not followed_topics
+        or not _cached_table_exists(db, "publication_topics")
+        or not _cached_table_exists(db, "publication_authors")
+    ):
         return []
     rows = db.execute(
         """
@@ -1237,7 +1239,7 @@ def _shared_venues_for_candidate(
     *,
     limit: int = 3,
 ) -> list[str]:
-    if not followed_venues or not _table_exists(db, "publication_authors"):
+    if not followed_venues or not _cached_table_exists(db, "publication_authors"):
         return []
     rows = db.execute(
         """
@@ -1262,7 +1264,9 @@ def _shared_venues_for_candidate(
 
 
 def _top_topics_for_library(db: sqlite3.Connection, *, limit: int = 12) -> dict[str, float]:
-    if not _table_exists(db, "publication_topics") or not _table_exists(db, "publication_authors"):
+    if not _cached_table_exists(db, "publication_topics") or not _cached_table_exists(
+        db, "publication_authors"
+    ):
         return {}
     try:
         rows = db.execute(
@@ -1292,7 +1296,7 @@ def _top_topics_for_library(db: sqlite3.Connection, *, limit: int = 12) -> dict[
 
 
 def _top_venues_for_library(db: sqlite3.Connection, *, limit: int = 8) -> dict[str, float]:
-    if not _table_exists(db, "publication_authors"):
+    if not _cached_table_exists(db, "publication_authors"):
         return {}
     try:
         rows = db.execute(
@@ -1357,8 +1361,8 @@ def _load_dismissal_signature(
     caller must tolerate empties without computing a penalty.
     """
     if not (
-        _table_exists(db, "missing_author_feedback")
-        and _table_exists(db, "publication_authors")
+        _cached_table_exists(db, "missing_author_feedback")
+        and _cached_table_exists(db, "publication_authors")
     ):
         return {}, {}, {}, {}
     cutoff = (utcnow() - timedelta(days=lookback_days)).isoformat()
@@ -1507,7 +1511,7 @@ def _candidate_top_institutions(
     db: sqlite3.Connection, openalex_id: str, *, limit: int = 5
 ) -> list[str]:
     """Return the candidate's top-N most-frequent institutions (lower-cased)."""
-    if not _table_exists(db, "publication_authors"):
+    if not _cached_table_exists(db, "publication_authors"):
         return []
     normalized = _normalize_openalex_id(openalex_id)
     if not normalized:
@@ -1708,7 +1712,9 @@ def _projected_author_signal_adjustment(
 
 
 def _candidate_projection_topics(db: sqlite3.Connection, openalex_id: str, *, limit: int = 12) -> list[str]:
-    if not _table_exists(db, "publication_topics") or not _table_exists(db, "publication_authors"):
+    if not _cached_table_exists(db, "publication_topics") or not _cached_table_exists(
+        db, "publication_authors"
+    ):
         return []
     try:
         rows = db.execute(
@@ -1730,7 +1736,9 @@ def _candidate_projection_topics(db: sqlite3.Connection, openalex_id: str, *, li
 
 
 def _candidate_projection_venues(db: sqlite3.Connection, openalex_id: str, *, limit: int = 8) -> list[str]:
-    if not _table_exists(db, "papers") or not _table_exists(db, "publication_authors"):
+    if not _cached_table_exists(db, "papers") or not _cached_table_exists(
+        db, "publication_authors"
+    ):
         return []
     try:
         rows = db.execute(
@@ -1752,7 +1760,9 @@ def _candidate_projection_venues(db: sqlite3.Connection, openalex_id: str, *, li
 
 
 def _candidate_projection_keywords(db: sqlite3.Connection, openalex_id: str, *, limit: int = 12) -> list[str]:
-    if not _table_exists(db, "papers") or not _table_exists(db, "publication_authors"):
+    if not _cached_table_exists(db, "papers") or not _cached_table_exists(
+        db, "publication_authors"
+    ):
         return []
     try:
         rows = db.execute(
@@ -1784,9 +1794,9 @@ def _candidate_projection_keywords(db: sqlite3.Connection, openalex_id: str, *, 
 
 def _candidate_projection_tags(db: sqlite3.Connection, openalex_id: str, *, limit: int = 12) -> list[str]:
     if (
-        not _table_exists(db, "tags")
-        or not _table_exists(db, "publication_tags")
-        or not _table_exists(db, "publication_authors")
+        not _cached_table_exists(db, "tags")
+        or not _cached_table_exists(db, "publication_tags")
+        or not _cached_table_exists(db, "publication_authors")
     ):
         return []
     try:
@@ -1813,7 +1823,7 @@ def _shared_library_authors_for_candidates(
     db: sqlite3.Connection, openalex_ids: list[str],
 ) -> dict[str, list[str]]:
     """Top three coauthors per displayed candidate, in one Library pass."""
-    if not openalex_ids or not _table_exists(db, "publication_authors"):
+    if not openalex_ids or not _cached_table_exists(db, "publication_authors"):
         return {}
     try:
         rows = db.execute(
@@ -1876,9 +1886,9 @@ def _semantic_similar_candidates(
     """
     if limit <= 0:
         return []
-    if not _table_exists(db, "publication_embeddings"):
+    if not _cached_table_exists(db, "publication_embeddings"):
         return []
-    if not _table_exists(db, "publication_authors"):
+    if not _cached_table_exists(db, "publication_authors"):
         return []
     try:
         import numpy as np  # imported lazily to keep the authors module
@@ -2023,8 +2033,10 @@ def _cited_by_high_signal_candidates(
     """
     if limit <= 0:
         return []
-    if not (_table_exists(db, "publication_references")
-            and _table_exists(db, "publication_authors")):
+    if not (
+        _cached_table_exists(db, "publication_references")
+        and _cached_table_exists(db, "publication_authors")
+    ):
         return []
     try:
         rows = db.execute(
@@ -2355,13 +2367,13 @@ def _compute_author_suggestions(
     *,
     limit: int = 8,
 ) -> list[dict]:
-    if not _table_exists(db, "publication_authors"):
+    if not _cached_table_exists(db, "publication_authors"):
         return []
 
     from alma.application.gap_radar import get_missing_author_feedback_state
 
     followed_ids: set[str] = set()
-    if _table_exists(db, "followed_authors") and _table_exists(db, "authors"):
+    if _cached_table_exists(db, "followed_authors") and _cached_table_exists(db, "authors"):
         followed_rows = db.execute(
             """
             SELECT a.openalex_id
@@ -2402,7 +2414,7 @@ def _compute_author_suggestions(
     # set catches those bleeders. Both sides normalize through
     # `normalize_orcid` so URI/bare/uppercase variants compare equal.
     followed_orcids: set[str] = set()
-    if _table_exists(db, "followed_authors") and _table_exists(db, "authors"):
+    if _cached_table_exists(db, "followed_authors") and _cached_table_exists(db, "authors"):
         orcid_rows = db.execute(
             """
             SELECT a.orcid
@@ -2680,7 +2692,7 @@ def _compute_author_suggestions(
     adjacent_rows: list[dict] = []
     if len(suggestions) < limit:
         try:
-            if _table_exists(db, "publication_references"):
+            if _cached_table_exists(db, "publication_references"):
                 # Match bare openalex_id on both sides (healed by the
                 # one-shot migration in `init_db_schema`). The old
                 # `lower(trim(...))` on both sides killed the planner —
