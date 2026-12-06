@@ -1,53 +1,24 @@
-"""Algorithm/logic version stamps for semantic, learning & Insights materialized views.
+"""Logic version stamps for materialized views whose payload depends on code, not only on data.
 
-DRY primitive #2 for the Insights surface (task 04, finding I-4).
+A materialized view rebuilds when its fingerprint changes, and the fingerprint hashes the
+input data (row counts, latest timestamps). A change to how a payload is computed leaves
+those inputs identical, so the stale payload would keep being served. A version literal
+stamped into the fingerprint fixes that: bump it whenever the build logic of its views
+changes, and every dependent view rebuilds in the background on its next read.
 
-Why this exists: a materialized view only rebuilds when its *fingerprint*
-changes, and the fingerprint hashes INPUT DATA (row counts, max timestamps).
-A pure CODE fix — a corrected formula, a relabelled cluster, a fixed embedding
-dimension — leaves the inputs identical, so the stale cached payload keeps
-serving and the bug looks unfixed. Caught live 2026-06-22: the I-24 embedding-
-dimension fix sat behind a cached diagnostics MV and kept reporting 384.
+Usage, when a view is registered::
 
-The fix: stamp a version literal into each view's fingerprint. Bump the
-constant for a logic family whenever that family's BUILD logic changes, and
-every dependent view's fingerprint shifts → background rebuild on next read.
-One version per family so a clustering change doesn't needlessly rebuild the
-reports, and vice-versa.
-
-Usage — wrap a view's existing fingerprint SQL at registration time::
-
-    from alma.ai.graph_versions import with_version, LABELLING_VERSION
+    from alma.ai.graph_versions import INSIGHTS_LOGIC_VERSION, with_version
     mv.register(mv.View(
-        key="graph:cluster_labels",
-        fingerprint_sql=with_version(cluster_fingerprint_sql(), LABELLING_VERSION),
+        key="insights:overview",
+        fingerprint_sql=with_version(overview_fingerprint_sql, INSIGHTS_LOGIC_VERSION),
         ...
     ))
 """
 
 from __future__ import annotations
 
-# ── Version constants — bump the relevant one when its family's logic changes ──
-
-# Cluster-label generation (ai/clustering.py score_cluster_terms): c-TF-IDF
-# term selection + word clouds, and the label-signature content hash.
-# 2026.07-2: prevalence-weighted c-TF-IDF — terms must recur across the
-#            cluster's papers, not just be frequent in one (fixes non-co-
-#            occurring words in labels + word clouds).
-# 2026.07-6: noisy OpenAlex/S2 topics removed from the machines — BOTH graphs now
-#            label clusters from real title text via the shared embedding_graph
-#            pipeline (the author network previously labelled from publication_topics).
-# 2026.07-7: I-13 — cluster representatives (label context + the cluster-detail
-#            sample papers) are now centroid-nearest + MMR-diverse via
-#            clustering.select_representatives, NOT citation/recency rank (which
-#            biased labels toward famous members). The cluster-detail payload also
-#            gains a cohesion metric + a representative_selection marker; re-key so
-#            the cached label + the default graph payload rebuild with the new picks.
-# 2026.07-8: task 10 scale — score_cluster_terms can use corpus-background
-#            document frequencies for IDF while keeping per-cluster TF/prevalence
-#            local; paper-map payloads also carry corpus-navigation metadata.
-LABELLING_VERSION = "2026.07-8"
-
+# The Insights overview and diagnostics payloads.
 INSIGHTS_LOGIC_VERSION = "2026.07-8"
 
 

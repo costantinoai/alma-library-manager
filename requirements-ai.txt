@@ -39,10 +39,9 @@
 #     device and `TORCH_VARIANT=cuda` (the default).
 #
 # What you LOSE in `lite`:
-#   - Local embeddings only. The lite variant can still import vectors
-#     fetched from Semantic Scholar — and clustering / projections / TF-IDF
-#     similarity all run as long as some vectors exist (they live in
-#     `requirements-core.txt`).
+#   - The torch encoder only. The lite variant computes SPECTER2 vectors
+#     with the ONNX model, fetches Semantic Scholar's, and clusters them:
+#     clustering and TF-IDF live in `requirements-core.txt`.
 #
 # Every import in src/alma that touches transformers/adapters is
 # lazy-loaded inside the function that needs it, so the `lite` image
@@ -51,6 +50,3 @@
 torch>=2.2,<3.0
 transformers~=4.51.3
 adapters>=1.0.0
-# Heavy compute light mode never runs: HDBSCAN/UMAP branch clustering (task 101).
-hdbscan>=0.8.33
-umap-learn>=0.5.5

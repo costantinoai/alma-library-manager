@@ -1,21 +1,20 @@
 """The compute profile, ``full`` or ``light``, and the one place that decides it.
 
 ``light`` is for small machines (a Raspberry Pi) and for anyone who wants the
-CPU quiet: no AI computation at all (no local SPECTER2, no torch import), no
-heavy optional computation (UMAP/HDBSCAN branch clustering, the vector
-retrieval lane, inline model fits), and background jobs on a slower cadence
-(``services.background_cadence``). The core keeps working: Feed, Library,
-imports, Find & add (ranked by query relevance, personal fit from metadata,
-lexical, author, topic, citation and STORED vectors), Discovery through its
-lexical, topic, author, citation and external lanes, Authors, alerts,
-Activity, Health. Semantic Scholar's pre-computed vectors are still fetched
-and used: that is network, not compute.
+CPU quiet: no torch (local SPECTER2 runs only as the small ONNX model of the
+-lite image, behind its own switch), no inline model fits (the scoring
+calibration is rebuilt on its timer only), and background jobs on a slower
+cadence (``services.background_cadence``). Everything that reads stored
+vectors keeps working, because it costs seconds even on a Raspberry Pi:
+Discovery's four lanes, vector lane included, and its branches clustered on
+vectors (UMAP + HDBSCAN). Semantic Scholar's pre-computed vectors are still
+fetched and used: that is network, not compute.
 
 Who decides, in order:
 
 1. ``ALMA_COMPUTE_PROFILE`` (ops). Wins both ways. Unset in the ``-lite``
    Docker image (``ALMA_VARIANT=lite``), the image itself decides ``light``:
-   it ships no torch and no clustering stack, so nothing else could run.
+   it ships no torch, so nothing else could run.
 2. The stored choice, ``discovery_settings`` key ``compute.profile``, set by
    the Settings toggle.
 3. ``full``.
@@ -50,7 +49,7 @@ class LightModeError(RuntimeError):
 def _env_profile() -> Profile | None:
     """The server's decision, if it made one: the lite image, else the env var.
 
-    The -lite image ships no AI or clustering libraries, so it is light whatever
+    The -lite image ships no torch, so it is light whatever
     ``ALMA_COMPUTE_PROFILE`` says: "full" there would show AI controls and Health
     gaps the image can never fill.
     """

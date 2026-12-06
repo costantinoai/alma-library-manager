@@ -13,8 +13,8 @@
 #     local SPECTER2 encoder so embeddings can be computed without a
 #     cloud API. Use this on a desktop / server with ≥4 GB RAM.
 #   - VARIANT=lite             — core only. No torch / transformers /
-#     adapters. Discovery branches (HDBSCAN/KMeans), the Insights
-#     Graph (UMAP/t-SNE), and TF-IDF similarity all still work — those
+#     adapters. Discovery branches (UMAP + HDBSCAN), the Insights
+#     Graph (UMAP), and TF-IDF similarity all still work — those
 #     deps live in core. The embedding encoder is SPECTER2 converted to
 #     ONNX with 8-bit weights (stage 1b, about 110 MB, ONNX Runtime): it
 #     covers the papers Semantic Scholar has no vector for, without
@@ -116,7 +116,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 
-# Build deps for native wheels (numpy/scikit-learn/hdbscan/umap-learn).
+# Build deps for native wheels (numpy/scikit-learn/umap-learn).
 # Most ship manylinux wheels, but g++ keeps fallbacks safe. Even the
 # lite variant builds numpy from source on some ARM hosts, so keep
 # the toolchain in the builder stage regardless of variant.

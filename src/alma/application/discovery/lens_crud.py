@@ -224,7 +224,7 @@ _PAPER_DISMISS_SUPPRESSION_THRESHOLD = -0.18
 
 DEFAULT_BRANCH_CONTROLS: dict[str, Any] = {
     "temperature": None,
-    # Cluster-granularity knob (mirrors the Insights graph "Cluster detail").
+    # Cluster-granularity knob ("Cluster detail").
     # None → engine default 1.0. >1 finer (more branches); <1 coarser.
     "resolution": None,
     "pinned": [],

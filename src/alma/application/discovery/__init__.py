@@ -582,16 +582,6 @@ def _refresh_lens_recommendations(
              positive_pubs=positive_pubs,
              resolved_branches=resolved_branches)),
     )
-    # Light mode: the vector lane (a kNN over every stored vector, plus k-means
-    # per branch) is heavy optional compute and does not run. Stored vectors
-    # still count in scoring; only this retrieval lane is off.
-    from alma.core.compute_profile import is_light
-
-    lanes_off: dict[str, str] = {}
-    if is_light(db):
-        lane_specs = tuple(spec for spec in lane_specs if spec[0] != "vector")
-        lanes_off["vector"] = "light mode"
-        logger.info("Lens %s refresh: vector lane off (light mode)", lens.get("id"))
     # A running Future cannot be cancelled. Once the parent has abandoned a
     # lane, keep that terminal decision explicit so the late worker cannot
     # overwrite its failed Activity row as "completed".
@@ -739,8 +729,6 @@ def _refresh_lens_recommendations(
             },
             "graph_cache": graph_summary,
             "external_lanes": external_summary.get("external_lanes") or {},
-            # Lanes that did not run on purpose, and why (the refresh's Activity log).
-            "lanes_off": lanes_off,
             # Which papers the lexical lane scored: the title index's matches,
             # or every paper ("scan: <why>"); both give the same answer.
             "lexical_source": lexical_summary.get("source"),

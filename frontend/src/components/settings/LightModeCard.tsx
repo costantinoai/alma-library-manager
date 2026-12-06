@@ -77,8 +77,8 @@ export function LightModeCard() {
             ? `Set by the server (${light ? 'light' : 'full'}): this installation decides, not this switch.`
             : light
               ? hasEmbedder
-                ? 'On: no heavy AI (no torch, no clustering or vector search), background jobs less often. Feed, Library, search and Discovery keep working with metadata, words, authors, citations and stored vectors.'
-                : 'On: no local AI, no clustering or vector search, background jobs less often. Feed, Library, search and Discovery keep working with metadata, words, authors, citations and stored vectors.'
+                ? 'On: no torch, background jobs less often. Feed, Library, search and Discovery keep working, vector search and topic clustering included.'
+                : 'On: no local AI, background jobs less often. Feed, Library, search and Discovery keep working on stored vectors, vector search and topic clustering included.'
               : 'Off: AI and heavy computation run as configured.'
         }
         control={

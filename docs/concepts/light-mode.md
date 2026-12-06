@@ -8,15 +8,15 @@ description: One switch for a quiet CPU on a small machine: no AI and no heavy c
 ALMa runs in one of two compute profiles. **Full** is the default on the
 normal images. **Light** is for a small machine such as a Raspberry Pi, or for
 anyone who wants the CPU quiet: no AI runs, nothing heavy runs, and background
-jobs run less often. The `-lite` image is light mode with the AI and clustering
-libraries left out of the install.
+jobs run less often. The `-lite` image is light mode without torch: it computes
+vectors with a small ONNX model instead.
 
 ## How to turn it on
 
 - **Settings → Light mode** on the normal images.
 - `ALMA_COMPUTE_PROFILE=light` (or `full`) in the server's environment. It
   wins over the Settings switch, which then says the server decides.
-- The `-lite` image is always light: it ships no AI or clustering libraries.
+- The `-lite` image is always light: it ships no torch.
 
 Switching is safe in both directions. Every change of profile appears in
 Activity with the background intervals it applied, and Health's stored
@@ -36,12 +36,13 @@ profile.
 | Backups and exports | yes | yes | yes |
 | Semantic Scholar's pre-computed vectors: fetched, and used in ranking | yes | yes | yes |
 | Vectors computed on this machine (local SPECTER2) | yes | no: those already stored are kept and used | no |
-| Discovery retrieval lanes | 4: words, vectors, citations, external | 3: no vector lane | 3 |
-| Discovery branches | clustered (HDBSCAN/UMAP) | built from words | built from words |
+| Discovery retrieval lanes | 4: words, vectors, citations, external | 4 | 4 |
+| Discovery branches | clustered on vectors (UMAP + HDBSCAN) | clustered on vectors | clustered on vectors |
 | Scoring calibration | rebuilt on its timer and when a refresh finds it stale | its timer only (weekly) | same as light mode |
 | Auto-tagger | words and embeddings | words only | words only |
 | Shown in the app: AI settings card, vector weight, embedding coverage on Health and Home, the local-embedding repair, Insights vector statistics | yes | hidden | hidden |
-| `torch`, `transformers`, `hdbscan`, `umap` | installed and used | installed, never imported | not installed |
+| `torch`, `transformers` | installed and used | installed, never imported | not installed |
+| `umap` (HDBSCAN comes with scikit-learn) | installed and used | installed and used | installed and used |
 
 Light mode never reports the absence of local vectors as a problem: Health
 neither checks nor repairs local embeddings, and no task waits on them.

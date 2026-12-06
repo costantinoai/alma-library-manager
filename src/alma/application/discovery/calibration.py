@@ -409,12 +409,21 @@ def ensure_calibration(conn: sqlite3.Connection) -> ScoringCalibration:
 
     Light mode serves the stored calibration only: building one scores a
     corpus sample and fits a model, which runs on its own (slow) timer there,
-    never inline in a feed or lens refresh.
+    never inline in a feed or lens refresh. When none is stored yet (a new or
+    rebuilt database) it asks for one background build at once instead of
+    waiting for the timer: a timer run that found an empty Library sets its
+    clock a full interval ahead, and every deck until then would rank
+    uncalibrated. The request is deduplicated and is a no-op while the stored
+    inputs are unchanged, so asking on every refresh costs one fingerprint read.
     """
     from alma.core.compute_profile import is_light
 
     if is_light(conn):
-        return load_calibration(conn)
+        calibration = load_calibration(conn)
+        # Nothing usable stored: queue the first build in the background, serve uncalibrated now.
+        if calibration is UNCALIBRATED:
+            mv.request_refresh_after_write(conn, CALIBRATION_VIEW_KEY, label="calibration_missing_in_light")
+        return calibration
     try:
         return _from_envelope(mv.get(conn, CALIBRATION_VIEW_KEY))
     except Exception as exc:  # noqa: BLE001 — scoring must not die on a calibration hiccup

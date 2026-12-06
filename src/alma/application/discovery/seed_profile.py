@@ -821,8 +821,8 @@ def _resolve_branch_temperature(
         return fallback
 
 
-# Branch-clustering granularity: mirrors the Insights graph "Cluster detail"
-# knob and drives the SAME shared engine (`ai.clustering.cluster_publications`).
+# Branch-clustering granularity: the lens's "Cluster detail" knob, passed to the
+# clustering engine (`ai.clustering.cluster_publications`). >1 finer, <1 coarser.
 BRANCH_RESOLUTION_DEFAULT = 1.0
 BRANCH_RESOLUTION_MIN = 0.5
 BRANCH_RESOLUTION_MAX = 3.0
@@ -958,14 +958,10 @@ def _cluster_seed_papers_vector(
     max_clusters: int,
     resolution: float = BRANCH_RESOLUTION_DEFAULT,
 ) -> list[dict[str, Any]]:
-    """Cluster lens seeds into branches via the SHARED clustering engine.
+    """Cluster lens seeds into branches with the clustering engine.
 
-    Delegates to ``ai.clustering.cluster_publications`` — the SAME
-    BERTopic / HDBSCAN recipe the Insights graph uses — so one ``resolution``
-    knob (>1 finer, <1 coarser) governs branch granularity on both surfaces.
-    This replaces the old bespoke spherical k-means + 0.85 centroid-merge,
-    whose merge loop collapsed every coherent single-user library to its hard
-    floor of 2 branches regardless of size (the reported bug).
+    Delegates to ``ai.clustering.cluster_publications`` (UMAP + HDBSCAN); the
+    lens's ``resolution`` knob (>1 finer, <1 coarser) sets the granularity.
 
     Cluster COUNT is inferred by the engine from ``resolution``; ``max_clusters``
     is only a display ceiling. Overflow clusters + density-noise outliers are
@@ -1203,12 +1199,12 @@ def _cluster_seeds(
 ) -> list[dict[str, Any]]:
     """The one partition step a build runs: vectors when four exist, else terms.
 
-    Light mode always uses terms: the vector path runs UMAP + HDBSCAN (numba
-    JIT, minutes on a Pi) and is heavy optional compute.
+    Every profile clusters vectors: a few hundred seeds take seconds, also on a
+    Raspberry Pi. Below four seeds with a vector there is no structure to find,
+    so the seeds are grouped by their shared terms instead.
     """
-    from alma.core.compute_profile import is_light
-
-    if len(vectors) >= 4 and not is_light():
+    # Four vectors is the smallest set the clustering engine can split.
+    if len(vectors) >= 4:
         return _cluster_seed_papers_vector(seeds, vectors, max_clusters, resolution=resolution)
     return _cluster_seed_papers_lexical(seeds, max_clusters)
 

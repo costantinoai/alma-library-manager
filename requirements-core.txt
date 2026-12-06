@@ -4,9 +4,9 @@
 #
 # The split between core and AI exists so the `lite` Docker variant
 # (suitable for low-memory hosts like Raspberry Pi) can ship without
-# the ~1.5 GB torch/transformers stack and the heavy clustering stack
-# (hdbscan, umap-learn + numba): the lite image runs in light mode and
-# never uses them. TF-IDF (scikit-learn) stays: lexical scoring needs it.
+# the ~1.5 GB torch/transformers stack. Clustering (scikit-learn's
+# HDBSCAN, umap-learn) is core: Discovery groups the Library into
+# branches on stored vectors in every compute profile.
 # Keep this file in sync with pyproject.toml.
 
 # --- Web framework ---
@@ -49,7 +49,9 @@ curl_cffi>=0.7; platform_machine == "x86_64" or platform_machine == "aarch64"
 bibtexparser>=1.4.0
 pyzotero>=1.5.0
 
-# --- TF-IDF text similarity (lexical scoring + lexical branches): every
-#     compute profile needs it. HDBSCAN/UMAP clustering is heavy compute
-#     and lives in requirements-ai.txt (not in the lite image, task 101). ---
+# --- Text similarity and clustering, needed in every compute profile:
+#     TF-IDF (lexical scoring, term branches) and UMAP + HDBSCAN (vector
+#     branches of the Library; HDBSCAN is scikit-learn's, umap-learn
+#     brings numba). ---
 scikit-learn>=1.3.0
+umap-learn>=0.5.5
