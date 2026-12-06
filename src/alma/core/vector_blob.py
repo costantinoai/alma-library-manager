@@ -66,8 +66,8 @@ def cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
 
 #: Dimension of the vectors of each embedding model the database stores. The one
 #: owner of this table: a writer names its model and the dimension is read here.
-#: SPECTER2 (Semantic Scholar's ``embedding.specter_v2`` and the local torch and
-#: ONNX encoders, all stored under this key) gives 768 values.
+#: SPECTER2 (Semantic Scholar's ``embedding.specter_v2`` and the local ONNX
+#: encoder, both stored under this key) gives 768 values.
 MODEL_DIMS: dict[str, int] = {"allenai/specter2_base": 768}
 
 

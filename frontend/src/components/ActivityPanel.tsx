@@ -72,6 +72,7 @@ const CHAIN_STEP_ORDER: Record<string, number> = {
   hydrate: 1,
   s2_fetch: 2,
   local_specter2_fill: 3,
+  local_specter2_reencode: 4,
 }
 const chainStepRank = (step?: string): number =>
   step && step in CHAIN_STEP_ORDER ? CHAIN_STEP_ORDER[step] : Number.MAX_SAFE_INTEGER
@@ -85,6 +86,8 @@ function formatChainStepLabel(step?: string): string {
       return 'S2 vector fetch'
     case 'local_specter2_fill':
       return 'Local SPECTER2 fill'
+    case 'local_specter2_reencode':
+      return 'Re-embed older local vectors'
     default:
       return step.replace(/_/g, ' ')
   }

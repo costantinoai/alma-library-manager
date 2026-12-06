@@ -76,8 +76,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # rate limits, no scraping, no auth wall. The legacy "scholar"
     # backend (Google Scholar via the `scholarly` package) is kept as
     # an option for users who explicitly opt in, but it must never be
-    # the first-run default — it ships disabled in the lite image and
-    # is the wrong shape for a public testing release.
+    # the first-run default — it is the wrong shape for a public
+    # testing release.
     "backend": "openalex",
     "openalex_email": None,
     "fetch_full_history": False,
