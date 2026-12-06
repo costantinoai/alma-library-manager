@@ -104,7 +104,7 @@ def _drop_local_vectors(conn: sqlite3.Connection) -> dict[str, int]:
 
 
 def _drop_frontier(conn: sqlite3.Connection) -> dict[str, int]:
-    """Empty the external frontier: a corpus-only replay (ledger 130, Codex round 03).
+    """Empty the external frontier: a corpus-only replay (ledger 130).
 
     Frontier rows keep no per-lead provenance, and their coupling counts can come
     from the owner's reference lists (the answer). The vector and lexical lanes
@@ -623,15 +623,27 @@ def _hide_held_out(
 
 
 def _restore_as_of_verdicts(conn: sqlite3.Connection, hidden: set[str], cut: str) -> int:
-    """Put back the verdict each paper outside the hide had at the cut (ledger 130, Codex round 03).
+    """Undo the verdicts given after the cut on papers outside the hide (ledger 130).
 
     Deleting the events after the cut leaves the state they wrote: a paper liked
     later keeps its stars and seeds taste the fold could not have known. Every
-    ``paper_action`` event records the state it replaced (``previous_rating``,
-    ``previous_status``, ``previous_added_at``), so the earliest event at or after
-    the cut holds the paper's state as of the cut. Events are ordered by their
-    second (``created_at``, the cut's resolution) and, within one second, by
-    ``context_json.acted_at``.
+    ``paper_action`` event records the state it replaced, so:
+
+    - a rating verdict (like, love, dislike) after the cut: the rating goes back
+      to the ``previous_rating`` of the earliest one;
+    - a removal after the cut: the paper is back in the Library when the
+      removal's ``previous_added_at`` is before the cut, else an unsaved corpus
+      work; its rating follows the rule above, so an earlier
+      verdict is not overwritten by the removal;
+    - an add or a save is membership, which the hide decides by ``added_at``: a
+      paper saved after the cut is hidden already, and an add on a paper saved
+      before the cut is a re-import (the Pi's rebuild wrote one for every Library
+      paper on 2026-11-30, with the previous state "tracked, 0 stars"), not a
+      verdict; its default rating is not a verdict either.
+
+    Events are ordered by their second (``created_at``, the cut's resolution)
+    and, within one second, by ``context_json.acted_at``. The log only reaches
+    back to its first event: a verdict older than that left nothing to undo.
 
     Parameters
     ----------
@@ -650,9 +662,8 @@ def _restore_as_of_verdicts(conn: sqlite3.Connection, hidden: set[str], cut: str
     Raises
     ------
     SystemExit
-        When a paper's earliest later event has no previous state, or ties with
-        another event in its second whose order is lost and whose previous
-        state differs.
+        When a later verdict has no previous state, or ties with another in its
+        second whose order is lost and whose previous rating differs.
     """
     rows = conn.execute(
         "SELECT entity_id, value, context_json, datetime(created_at) AS second FROM feedback_events "
@@ -660,39 +671,48 @@ def _restore_as_of_verdicts(conn: sqlite3.Connection, hidden: set[str], cut: str
         "AND datetime(created_at) >= datetime(?)",
         (cut,),
     ).fetchall()
+    keys = ("previous_rating", "previous_status", "previous_added_at")
     by_paper: dict[str, list[tuple[str, str | None, dict]]] = {}
+    unresolved: set[str] = set()
     for paper_id, value, context, second in rows:
-        if paper_id in hidden:
+        event = json.loads(value or "{}") or {}
+        if paper_id in hidden or event.get("action") in ("add", "save"):
+            continue
+        if not all(k in event for k in keys):
+            unresolved.add(paper_id)
             continue
         acted_at = (json.loads(context or "{}") or {}).get("acted_at")
-        by_paper.setdefault(paper_id, []).append(
-            (second, acted_at, json.loads(value or "{}") or {})
-        )
-    keys = ("previous_rating", "previous_status", "previous_added_at")
-    unresolved: list[str] = []
+        by_paper.setdefault(paper_id, []).append((second, acted_at, event))
     restored = 0
     for paper_id, events in by_paper.items():
         first_second = min(e[0] for e in events)
         tied = [e for e in events if e[0] == first_second]
-        if len(tied) > 1 and any(e[1] is None for e in tied):
-            # Order inside the second is lost; only an agreement on the earlier state settles it.
-            states = {tuple(e[2].get(k) for k in keys) for e in tied}
-            if len(states) > 1:
-                unresolved.append(paper_id)
-                continue
-        earliest = min(tied, key=lambda e: e[1] or "")[2]
-        if not all(k in earliest for k in keys):
-            unresolved.append(paper_id)
+        # Order inside the second is lost; only an agreement on the earlier rating settles it.
+        if any(e[1] is None for e in tied) and len({e[2]["previous_rating"] for e in tied}) > 1:
+            unresolved.add(paper_id)
             continue
+        earliest = min(tied, key=lambda e: e[1] or "")[2]
         conn.execute(
-            "UPDATE papers SET rating = ?, status = ?, added_at = ? WHERE id = ?",
-            (
-                int(earliest["previous_rating"] or 0),
-                earliest["previous_status"],
-                earliest["previous_added_at"] or None,
-                paper_id,
-            ),
+            "UPDATE papers SET rating = ? WHERE id = ?",
+            (int(earliest["previous_rating"] or 0), paper_id),
         )
+        removals = sorted(
+            (e for e in events if e[2].get("action") == "remove"), key=lambda e: (e[0], e[1] or "")
+        )
+        if removals:
+            removal = removals[0][2]
+            saved_at = removal["previous_added_at"] or None
+            # In the Library at the cut only when saved before it (the fold's own masking rule);
+            # saved after it, the paper is an unsaved corpus work as of the cut.
+            in_library = (
+                removal["previous_status"] == "library"
+                and saved_at
+                and conn.execute("SELECT datetime(?) < datetime(?)", (saved_at, cut)).fetchone()[0]
+            )
+            conn.execute(
+                "UPDATE papers SET status = ?, added_at = ? WHERE id = ?",
+                ("library", saved_at, paper_id) if in_library else ("tracked", None, paper_id),
+            )
         restored += 1
     if unresolved:
         raise SystemExit(
@@ -703,7 +723,7 @@ def _restore_as_of_verdicts(conn: sqlite3.Connection, hidden: set[str], cut: str
 
 
 def screen_prior_exposure(source: Path, plan: dict[str, Any]) -> dict[str, Any]:
-    """Leave out of the scored set the Library targets ALMa showed before their save (Codex round 02).
+    """Leave out of the scored set the Library targets ALMa showed before their save.
 
     A paper added from outside ALMa can still have been shown first. Read on the
     immutable source, before anything is hidden, per target WORK (every paper row
@@ -799,7 +819,7 @@ def capture_slate_input(path: Path) -> Iterator[None]:
 
 
 def check_consumed_state(conn: sqlite3.Connection, started: datetime) -> dict[str, Any]:
-    """Fail when the refresh read state that may carry held-out evidence (Codex round 02).
+    """Fail when the refresh read state that may carry held-out evidence.
 
     The preference accumulator stores weights per author, topic and source with
     no record of which paper moved them, so a non-empty one may hold a hidden
@@ -843,6 +863,48 @@ def check_consumed_state(conn: sqlite3.Connection, started: datetime) -> dict[st
             f"the scoring calibration ({computed}) predates the run ({started}): it was fitted on the unmasked Library"
         )
     return {"preference_profiles": rows, "calibration_computed_at": computed}
+
+
+def refreshed_deck(conn: sqlite3.Connection, lens_id: str, refreshed: dict | None) -> sqlite3.Row:
+    """The suggestion set this refresh wrote, never an older one.
+
+    The refresh returns the id of the set it persisted; without seeds it returns
+    early with no id, and the newest set in the copy is then a deck from before
+    the hide.
+
+    Parameters
+    ----------
+    conn : sqlite3.Connection
+        The run's copy (``sqlite3.Row`` rows).
+    lens_id : str
+        The Library lens the run refreshed.
+    refreshed : dict or None
+        What ``refresh_lens_recommendations`` returned.
+
+    Returns
+    -------
+    sqlite3.Row
+        The set's row (``id``).
+
+    Raises
+    ------
+    LookupError
+        When the refresh named no set, or a set of another lens.
+    """
+    set_id = (refreshed or {}).get("suggestion_set_id")
+    row = (
+        conn.execute(
+            "SELECT id FROM suggestion_sets WHERE id = ? AND lens_id = ?", (set_id, lens_id)
+        ).fetchone()
+        if set_id
+        else None
+    )
+    if row is None:
+        raise LookupError(
+            "the refresh wrote no suggestion set of this lens: "
+            + str((refreshed or {}).get("message") or set_id or "no set id returned")
+        )
+    return row
 
 
 def _vector_coverage(conn: sqlite3.Connection, model: str) -> dict[str, dict[str, int]]:
@@ -958,10 +1020,11 @@ def run_child(spec: dict[str, Any]) -> None:
     conn.backup(frozen)
     frozen.close()
     refresh_started = utcnow()
+    refreshed: dict | None = None
     started = time.perf_counter()
     try:
         with capture_slate_input(run_dir / "slate_input.pkl"):
-            refresh_lens_recommendations(
+            refreshed = refresh_lens_recommendations(
                 conn,
                 lens["id"],
                 trigger_source="script",
@@ -978,14 +1041,12 @@ def run_child(spec: dict[str, Any]) -> None:
         traceback.print_exc()
     timings["lens_refresh_s"] = round(time.perf_counter() - started, 1)
     result["consumed_state"] = check_consumed_state(conn, refresh_started)
-    latest = (
-        None
-        if "lens_error" in result
-        else conn.execute(
-            "SELECT id FROM suggestion_sets WHERE lens_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
-            (lens["id"],),
-        ).fetchone()
-    )
+    latest = None
+    if "lens_error" not in result:
+        try:
+            latest = refreshed_deck(conn, lens["id"], refreshed)
+        except LookupError as exc:  # recorded like a failed refresh: the fold is left out
+            result["lens_error"] = str(exc)
     rows = (
         conn.execute(
             "SELECT r.paper_id, r.source_type, p.openalex_id, p.doi, p.title, p.year FROM recommendations r "

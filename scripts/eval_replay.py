@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Replay the Discovery pools an ``eval_settings.py`` run stored, offline: parity, funnel, policies, baselines.
 
-Ledger 130 (agreed with Codex, rounds 01-04). ``eval_settings.py`` keeps, per run,
+Ledger 130. ``eval_settings.py`` keeps, per run,
 the database after the refresh (``scholar.db``, with ``--keep-copies``), the masked
 inputs before it (``pre_refresh.db``) and the exact input of the slate call
 (``slate_input.pkl``). This tool reads them and refreshes nothing:
@@ -58,7 +58,7 @@ from eval_settings import work_key
 
 REPO = Path(__file__).resolve().parents[1]
 FIRST_SCREEN = 20
-# Native baselines, frozen before any outcome was read (Codex round 02).
+# Native baselines, frozen before any outcome was read.
 BM25_TITLE_WEIGHT = 2.0
 BM25_ABSTRACT_WEIGHT = 1.0
 BM25_PER_QUERY = 25
