@@ -285,72 +285,11 @@ class AuthorSignalContext:
         path — excluding it here keeps the two from double-counting the same
         feedback while still sharing this one definition.
         """
-        exclude = exclude or frozenset()
-        oid = str(openalex_id or "").strip().lower()
-        name = str(author_name or "").strip().lower()
-        stats = self.stats_by_oid.get(oid) or self.stats_by_name.get(name)
-
-        components: list[AuthorSignalComponent] = []
-
-        # library — normalized prevalence: how many of their papers you've saved
-        # to Library, relative to the author with the most (→ 1.0). Present only
-        # when you've actually saved ≥1 of their papers: a zero here is absence
-        # of evidence (you've merely seen their work), not a negative, and would
-        # otherwise dilute the renormalized blend for a cold but graph-adjacent
-        # author. The "X lib / Y total" detail keeps the raw counts visible.
-        if "library" not in exclude and stats and stats.library_count > 0:
-            lib_value = _clamp(stats.library_count / self.max_library_count, 0.0, 1.0)
-            components.append(
-                _make_component(
-                    "library",
-                    lib_value,
-                    detail=f"{stats.library_count} lib / {stats.total} total",
-                )
-            )
-
-        # rating — signed: poorly-rated work is a negative preference.
-        avg_rating: float | None = None
-        if stats and stats.rating_n > 0:
-            avg_rating = stats.rating_sum / stats.rating_n
-            if "rating" not in exclude:
-                rat_value = _clamp((avg_rating - 3.0) / 2.0, -1.0, 1.0)
-                components.append(
-                    _make_component("rating", rat_value, detail=f"★{avg_rating:.1f}")
-                )
-
-        # interaction — the same projected paper-feedback signal discovery uses.
-        if "interaction" not in exclude:
-            inter = self.projected_author.get(oid)
-            if inter is None and name:
-                inter = self.projected_author_name.get(name)
-            if inter is not None and abs(inter) > 1e-6:
-                components.append(
-                    _make_component("interaction", _clamp(inter, -1.0, 1.0))
-                )
-
-        # similarity — author centroid vs Library centroid (embedding signal).
-        if "similarity" not in exclude:
-            sim_value = self._similarity_value(oid)
-            if sim_value is not None:
-                components.append(_make_component("similarity", sim_value))
-
-        # neighborhood — populated by the suggestion engine where available.
-        if "neighborhood" not in exclude:
-            nb = self.neighborhood_by_oid.get(oid)
-            if nb is not None and nb > 0:
-                components.append(_make_component("neighborhood", _clamp(nb, 0.0, 1.0)))
-
-        if not components:
+        stats, avg_rating, parts = self._component_values(openalex_id, author_name, exclude)
+        if not parts:
             return None
-
-        # Renormalize weights over the present components, then blend.
-        weight_sum = sum(c.weight for c in components)
-        affinity = (
-            sum(c.weight * c.value for c in components) / weight_sum
-            if weight_sum > 0
-            else 0.0
-        )
-        affinity = _clamp(affinity, -1.0, 1.0)
+        components = [_make_component(key, value, detail=detail) for key, value, detail in parts]
+        affinity = _blend_affinity([(c.weight, c.value) for c in components])
 
         return AuthorSignal(
             score=round(max(0.0, affinity) * 100.0, 1),
@@ -360,6 +299,82 @@ class AuthorSignalContext:
             avg_rating=round(avg_rating, 2) if avg_rating else None,
             components=components,
         )
+
+    def affinity_for(
+        self,
+        *,
+        openalex_id: str = "",
+        author_name: str = "",
+        exclude: frozenset[str] | None = None,
+    ) -> float | None:
+        """The ``affinity`` of :meth:`signal_for`, without building its display parts.
+
+        Same components, same rounding, same blend: equal to
+        ``signal_for(...).affinity`` (``None`` where that returns ``None``). The
+        Discovery affinity map scores every author in the corpus and reads only
+        this number, so it skips the per-component display objects.
+        """
+        _, _, parts = self._component_values(openalex_id, author_name, exclude)
+        if not parts:
+            return None
+        # ``_make_component`` stores the value rounded to 4 places; blend the same numbers.
+        return round(
+            _blend_affinity([(_WEIGHTS[key], round(value, 4)) for key, value, _ in parts]), 4
+        )
+
+    def _component_values(
+        self, openalex_id: str, author_name: str, exclude: frozenset[str] | None
+    ) -> tuple[_PaperStats | None, float | None, list[tuple[str, float, str | None]]]:
+        """The present components of one author, before display rounding.
+
+        Returns ``(stats, avg_rating, parts)``: the author's Library footprint,
+        the mean rating of their rated Library papers, and one
+        ``(key, value, detail)`` per component with data, in blend order.
+        """
+        exclude = exclude or frozenset()
+        oid = str(openalex_id or "").strip().lower()
+        name = str(author_name or "").strip().lower()
+        stats = self.stats_by_oid.get(oid) or self.stats_by_name.get(name)
+        parts: list[tuple[str, float, str | None]] = []
+
+        # library — normalized prevalence: how many of their papers you've saved
+        # to Library, relative to the author with the most (→ 1.0). Present only
+        # when you've actually saved ≥1 of their papers: a zero here is absence
+        # of evidence (you've merely seen their work), not a negative, and would
+        # otherwise dilute the renormalized blend for a cold but graph-adjacent
+        # author. The "X lib / Y total" detail keeps the raw counts visible.
+        if "library" not in exclude and stats and stats.library_count > 0:
+            lib_value = _clamp(stats.library_count / self.max_library_count, 0.0, 1.0)
+            parts.append(("library", lib_value, f"{stats.library_count} lib / {stats.total} total"))
+
+        # rating — signed: poorly-rated work is a negative preference.
+        avg_rating: float | None = None
+        if stats and stats.rating_n > 0:
+            avg_rating = stats.rating_sum / stats.rating_n
+            if "rating" not in exclude:
+                rat_value = _clamp((avg_rating - 3.0) / 2.0, -1.0, 1.0)
+                parts.append(("rating", rat_value, f"★{avg_rating:.1f}"))
+
+        # interaction — the same projected paper-feedback signal discovery uses.
+        if "interaction" not in exclude:
+            inter = self.projected_author.get(oid)
+            if inter is None and name:
+                inter = self.projected_author_name.get(name)
+            if inter is not None and abs(inter) > 1e-6:
+                parts.append(("interaction", _clamp(inter, -1.0, 1.0), None))
+
+        # similarity — author centroid vs Library centroid (embedding signal).
+        if "similarity" not in exclude:
+            sim_value = self._similarity_value(oid)
+            if sim_value is not None:
+                parts.append(("similarity", sim_value, None))
+
+        # neighborhood — populated by the suggestion engine where available.
+        if "neighborhood" not in exclude:
+            nb = self.neighborhood_by_oid.get(oid)
+            if nb is not None and nb > 0:
+                parts.append(("neighborhood", _clamp(nb, 0.0, 1.0), None))
+        return stats, avg_rating, parts
 
     def _similarity_value(self, oid: str) -> float | None:
         if self.library_centroid is None:
@@ -392,6 +407,19 @@ def _make_component(
         tone=tone,
         detail=detail,
     )
+
+
+def _blend_affinity(weighted: list[tuple[float, float]]) -> float:
+    """Blend ``(weight, value)`` pairs into one affinity in ``[-1, 1]``.
+
+    The weights are renormalized over the components present (see
+    ``_WEIGHTS``), so an author with only some sources is scored on those.
+    """
+    weight_sum = sum(weight for weight, _ in weighted)
+    affinity = (
+        sum(weight * value for weight, value in weighted) / weight_sum if weight_sum > 0 else 0.0
+    )
+    return _clamp(affinity, -1.0, 1.0)
 
 
 def _scale_author_similarity(raw_score: float) -> float | None:
@@ -920,13 +948,11 @@ def _affinity_from_context(ctx: AuthorSignalContext) -> dict[str, float]:
 
     # Authors with a resolved OpenAlex ID (can carry similarity).
     for oid, names in ctx.names_by_oid.items():
-        signal = ctx.signal_for(
-            openalex_id=oid, author_name=next(iter(names), ""), exclude=stable
-        )
-        if signal is None:
+        value = ctx.affinity_for(openalex_id=oid, author_name=next(iter(names), ""), exclude=stable)
+        if value is None:
             continue
         for name in names:
-            _register(name, signal.affinity)
+            _register(name, value)
 
     # Name-only authors (no resolved OpenAlex ID).
     #
@@ -941,8 +967,8 @@ def _affinity_from_context(ctx: AuthorSignalContext) -> dict[str, float]:
     for name in ctx.stats_by_name:
         if name in resolved_names:
             continue
-        signal = ctx.signal_for(author_name=name, exclude=stable)
-        if signal is not None:
-            _register(name, signal.affinity)
+        value = ctx.affinity_for(author_name=name, exclude=stable)
+        if value is not None:
+            _register(name, value)
 
     return affinity
