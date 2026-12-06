@@ -3,9 +3,10 @@
 
 SPECTER2 (encoder `allenai/specter2_base` plus the proximity adapter
 `allenai/specter2`) is loaded the way ALMa's torch embedder loads it, exported to
-ONNX with the `[CLS]` vector as its one output, and quantised to 8-bit. The
-result runs on a small machine without torch (ONNX Runtime, about 330 MB of
-memory on a Raspberry Pi 4).
+ONNX with the `[CLS]` vector as its one output, and, by default, quantised to
+8-bit. The 8-bit file runs on a small machine without torch (ONNX Runtime,
+about 330 MB of memory on a Raspberry Pi 4); `--fp32` keeps the full-precision
+weights, for machines with the memory to spare or a GPU.
 
 The output folder gets `model.onnx`, `tokenizer.json`, `selftest.json` (one
 text and the vector this model gives for it on the build machine: the app
@@ -17,8 +18,9 @@ Needs torch, transformers, adapters, onnx and onnxruntime. It runs at build
 time only (a Docker build stage, or a developer's machine); nothing of it is
 imported by the app.
 
-Usage: build_specter2_onnx.py <out_dir> [--offline]
+Usage: build_specter2_onnx.py <out_dir> [--offline] [--fp32]
   --offline   use the Hugging Face cache only (no download)
+  --fp32      keep the full-precision weights (no 8-bit quantisation)
 """
 
 from __future__ import annotations
@@ -59,6 +61,7 @@ def main(argv: list[str]) -> int:
         return 2
     out = Path(args[0])
     offline = "--offline" in argv
+    full_precision = "--fp32" in argv
     if offline:
         os.environ["HF_HUB_OFFLINE"] = "1"
         os.environ["TRANSFORMERS_OFFLINE"] = "1"
@@ -111,7 +114,11 @@ def main(argv: list[str]) -> int:
             opset_version=OPSET,
             do_constant_folding=True,
         )
-        quantize_dynamic(str(full), str(out / "model.onnx"), weight_type=QuantType.QInt8)
+        # The 8-bit file is the default; --fp32 ships the exported weights as they are.
+        if full_precision:
+            shutil.copyfile(full, out / "model.onnx")
+        else:
+            quantize_dynamic(str(full), str(out / "model.onnx"), weight_type=QuantType.QInt8)
 
     shutil.copyfile(Path(base_dir) / "tokenizer.json", out / "tokenizer.json")
     for name in ("LICENSE", "README.md"):
