@@ -652,14 +652,36 @@ def _project_semantic_neighbors(
     min_similarity: float = 0.68,
     top_k: int = 24,
 ) -> None:
-    """Project paper feedback to close embedding neighbours only."""
+    """Project paper feedback to close embedding neighbours only.
+
+    Each seed (a paper with a non-zero feedback strength) passes a share of
+    its strength to its ``top_k`` most similar standalone corpus papers whose
+    cosine is at least ``min_similarity``. The corpus side reads the shared
+    float16 buffer of the model's vectors (one per vector generation) instead
+    of decoding every stored row on each build; the values are identical.
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        Open connection.
+    paper_ids : list of str
+        Papers with feedback (the seed candidates).
+    paper_strength : dict of str to float
+        Signed feedback strength per paper.
+    out : ProjectedPaperSignals
+        Receives the ``semantic_neighbor`` contributions.
+    min_similarity : float
+        Smallest cosine that passes signal.
+    top_k : int
+        Neighbours per seed.
+    """
 
     try:
         import numpy as np
     except ImportError:
         return
     try:
-        from alma.core.vector_blob import decode_vector
+        from alma.core.vector_blob import corpus_vector_buffer, decode_vector
         from alma.discovery.similarity import get_active_embedding_model
 
         model = get_active_embedding_model(db)
@@ -674,43 +696,52 @@ def _project_semantic_neighbors(
         ).fetchall()
         if not seed_rows:
             return
-        all_rows = db.execute(
-            f"""
-            SELECT pe.paper_id, pe.embedding
-            FROM publication_embeddings pe
-            JOIN papers p ON p.id = pe.paper_id
-            WHERE pe.model = ? AND {standalone_paper_sql_for_db(db, 'p')}
-            """,
-            (model,),
-        ).fetchall()
+        # Standalone papers with a vector, by id only: the blobs come from the buffer.
+        standalone = {
+            str(row[0])
+            for row in db.execute(
+                f"""
+                SELECT pe.paper_id
+                FROM publication_embeddings pe
+                JOIN papers p ON p.id = pe.paper_id
+                WHERE pe.model = ? AND {standalone_paper_sql_for_db(db, 'p')}
+                """,
+                (model,),
+            ).fetchall()
+        }
     except (sqlite3.OperationalError, ValueError):
         return
+    # Mixed vector lengths raise here, as the stacking reader did before.
+    buffer = corpus_vector_buffer(db, model)
 
-    def unit_vectors(rows: list[Any], keep: Any) -> tuple[list[str], Any]:
-        ids: list[str] = []
-        matrix = None
-        for row in rows:
-            paper_id = str(row["paper_id"] or "")
-            if not keep(paper_id):
-                continue
-            vec = decode_vector(row["embedding"])
-            norm = float(np.linalg.norm(vec))
-            if norm > 0.0:
-                if matrix is None:
-                    matrix = np.empty((len(rows), vec.size), dtype=vec.dtype)
-                if vec.size != matrix.shape[1]:
-                    raise ValueError("Semantic projection embeddings have mixed dimensions")
-                np.divide(vec, norm, out=matrix[len(ids)])
-                ids.append(paper_id)
-        return ids, matrix[:len(ids)] if matrix is not None else None
-
-    seed_ids, seed_matrix = unit_vectors(seed_rows, lambda pid: paper_strength.get(pid, 0.0) != 0.0)
-    candidate_ids, candidate_matrix = unit_vectors(
-        all_rows, lambda pid: bool(pid) and pid not in paper_strength
+    # Seeds: each non-zero-strength paper's unit vector, decoded row by row (few).
+    seed_ids: list[str] = []
+    seed_vectors: list[Any] = []
+    for row in seed_rows:
+        paper_id = str(row["paper_id"] or "")
+        if paper_strength.get(paper_id, 0.0) == 0.0:
+            continue
+        vec = decode_vector(row["embedding"])
+        norm = float(np.linalg.norm(vec))
+        if norm > 0.0:
+            seed_ids.append(paper_id)
+            seed_vectors.append(vec / norm)
+    # Candidates: standalone buffer rows without feedback of their own.
+    candidate_rows = np.asarray(
+        [
+            index
+            for index, paper_id in enumerate(buffer.keys)
+            if paper_id in standalone and paper_id not in paper_strength
+        ],
+        dtype=np.int64,
     )
-    del seed_rows, all_rows
-    if seed_matrix is None or candidate_matrix is None:
+    if not seed_vectors or not len(candidate_rows):
         return
+    if len(seed_vectors[0]) != buffer.matrix.shape[1]:
+        raise ValueError("Semantic projection embeddings have mixed dimensions")
+    seed_matrix = np.vstack(seed_vectors)
+    candidate_ids = [buffer.keys[index] for index in candidate_rows]
+    candidate_matrix = buffer.unit_rows(candidate_rows)
 
     # Every eligible candidate is still scored for each seed. Size the block
     # to avoid allocating a large temporary score matrix on the Pi.
@@ -1133,7 +1164,6 @@ def _float_or_none(value: Any) -> float | None:
         return float(value)
     except (TypeError, ValueError):
         return None
-
 
 
 def _parse_keywords(raw: Any) -> list[str]:

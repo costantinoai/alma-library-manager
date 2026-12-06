@@ -93,7 +93,8 @@ def measure_corpus_papers(
         local_paper_candidate,
     )
     from alma.core.vector_blob import decode_vector
-    from alma.discovery.scoring import measure_candidate
+    from alma.discovery import similarity as sim_module
+    from alma.discovery.scoring import measure_candidate, resolve_candidate_topics
 
     ids = list(paper_ids)
     for start in range(0, len(ids), 200):
@@ -110,8 +111,26 @@ def measure_corpus_papers(
                 (inputs.model, *chunk),
             )
         }
-        for row in rows:
-            candidate = local_paper_candidate(row)
+        # The text each paper is scored on, built exactly as measure_candidate
+        # builds it (topics resolved from the corpus), then the lexical
+        # similarity of the whole chunk in one matrix pass instead of one
+        # transform and one cosine per paper (2026-12-06 profile: 32 of the
+        # calibration build's 45 s were per-paper lexical calls).
+        candidates = [local_paper_candidate(row) for row in rows]
+        texts = {
+            candidate["paper_id"]: sim_module.build_similarity_text(
+                candidate, conn=conn, paper_topics=resolve_candidate_topics(candidate, conn)
+            )
+            for candidate in candidates
+        }
+        lexical = (
+            sim_module.batch_compute_lexical_similarity(
+                {pid: text for pid, text in texts.items() if text.strip()}, inputs.lexical_profile
+            )
+            if inputs.lexical_profile is not None and inputs.positive_texts
+            else {}
+        )
+        for candidate in candidates:
             breakdown = measure_candidate(
                 candidate,
                 inputs.profile,
@@ -122,6 +141,8 @@ def measure_corpus_papers(
                 conn,
                 inputs.settings,
                 candidate_embedding=vectors.get(candidate["paper_id"]),
+                candidate_text=texts[candidate["paper_id"]],
+                precomputed_lexical_details=lexical.get(candidate["paper_id"]),
                 lexical_profile=inputs.lexical_profile,
                 positive_example_embeddings=inputs.exemplars,
                 calibration=calibration,

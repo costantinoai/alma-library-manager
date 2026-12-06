@@ -15,17 +15,61 @@ UMAP's neighbourhood estimate is noise, and HDBSCAN runs on the normalised raw r
 HDBSCAN is scikit-learn's implementation. The number of clusters is inferred from the
 data, and points in no dense region stay outliers instead of being forced into the
 nearest cluster.
+
+UMAP's kernels are numba functions compiled on first use. umap-learn declares them
+without numba's on-disk cache, so every new process compiled them again: 6 s of a
+559-seed fit on the laptop, against 0.8 s once compiled. Importing this module turns
+the cache on (``_cache_umap_kernels``); a later process loads the compiled kernels
+from ``NUMBA_CACHE_DIR`` (or numba's default place) instead (task 128 step 6,
+``tasks/128/clustering_choice.log``).
 """
 
 import logging
 import math
+import sys
 from dataclasses import dataclass, field
 
 import numpy as np
 import umap
+from numba.core.registry import CPUDispatcher
 from sklearn.cluster import HDBSCAN
 
 logger = logging.getLogger(__name__)
+
+
+def _cache_umap_kernels() -> int:
+    """Turn numba's on-disk cache on for every kernel umap and pynndescent compile.
+
+    A kernel declared without ``cache=True`` is compiled again in each process;
+    with the cache on, numba stores the machine code on the first compile and a
+    later process loads it (checked against the kernel's source file, so a new
+    umap version compiles once again). Turning it on can fail only where numba
+    finds no writable cache directory; the kernels then compile per process as
+    before, and the warning says so.
+
+    Returns
+    -------
+    int
+        How many kernels now cache to disk.
+    """
+    kernels = [
+        value
+        for name, module in list(sys.modules.items())
+        if module is not None and name.split(".")[0] in ("umap", "pynndescent")
+        for value in vars(module).values()
+        if isinstance(value, CPUDispatcher)
+    ]
+    try:
+        for kernel in kernels:
+            kernel.enable_caching()
+    except RuntimeError as exc:
+        logger.warning("UMAP kernels compile in every process: numba cannot cache them: %s", exc)
+        return 0
+    return len(kernels)
+
+
+# Before the first fit, so the first compile is the one stored.
+_cache_umap_kernels()
 
 # UMAP reduces the vectors to this many dimensions before HDBSCAN (BERTopic's value).
 _CLUSTER_REDUCED_DIM = 5
