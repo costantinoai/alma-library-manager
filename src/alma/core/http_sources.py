@@ -1944,32 +1944,3 @@ def log_httpx_client_calls(client: Any, source: str) -> Any:
     }
     setattr(client, _SDK_LOGGED_ATTR, source)
     return client
-
-
-def log_requests_session_calls(session: requests.Session, source: str) -> requests.Session:
-    """Record every response ``session`` (a ``requests.Session`` an SDK uses) receives.
-
-    Adds a response hook (public requests API); idempotent per session. A
-    streamed success is never read, so a large download is not buffered.
-    """
-    if getattr(session, _SDK_LOGGED_ATTR, None) == source:
-        return session
-
-    def _on_response(response: Any, *args: Any, **kwargs: Any) -> Any:
-        elapsed = getattr(response, "elapsed", None)
-        seconds = elapsed.total_seconds() if elapsed is not None else 0.0
-        request = response.request
-        record_sdk_call(
-            source,
-            method=str(getattr(request, "method", "GET") or "GET"),
-            url=str(getattr(request, "url", "") or response.url),
-            headers=getattr(request, "headers", None),
-            started=time.monotonic() - seconds,
-            response=response,
-            read_failure_body=lambda: response.content,
-        )
-        return response
-
-    session.hooks.setdefault("response", []).append(_on_response)
-    setattr(session, _SDK_LOGGED_ATTR, source)
-    return session

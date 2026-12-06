@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Build the SPECTER2 ONNX model ALMa's lite image ships.
+"""Build the SPECTER2 ONNX model every ALMa image ships (ledger 129).
 
 SPECTER2 (encoder `allenai/specter2_base` plus the proximity adapter
-`allenai/specter2`) is loaded the way ALMa's torch embedder loads it, exported to
-ONNX with the `[CLS]` vector as its one output, and, by default, quantised to
-8-bit. The 8-bit file runs on a small machine without torch (ONNX Runtime,
-about 330 MB of memory on a Raspberry Pi 4); `--fp32` keeps the full-precision
-weights, for machines with the memory to spare or a GPU.
+`allenai/specter2`) is loaded with its adapter active and exported to ONNX at
+full precision, with the `[CLS]` vector as its one output. The app runs it with
+ONNX Runtime, on the GPU or the CPU, without torch
+(`alma.discovery.onnx_embedder`); its vectors equal the torch encoder's to a
+cosine of 0.9999998 (`tasks/129/parity.md`).
 
 The output folder gets `model.onnx`, `tokenizer.json`, `selftest.json` (one
 text and the vector this model gives for it on the build machine: the app
@@ -18,9 +18,8 @@ Needs torch, transformers, adapters, onnx and onnxruntime. It runs at build
 time only (a Docker build stage, or a developer's machine); nothing of it is
 imported by the app.
 
-Usage: build_specter2_onnx.py <out_dir> [--offline] [--fp32]
+Usage: build_specter2_onnx.py <out_dir> [--offline]
   --offline   use the Hugging Face cache only (no download)
-  --fp32      keep the full-precision weights (no 8-bit quantisation)
 """
 
 from __future__ import annotations
@@ -30,7 +29,6 @@ import json
 import os
 import shutil
 import sys
-import tempfile
 from pathlib import Path
 
 # The revisions the statement of changes names (third_party/specter2-onnx/README.md).
@@ -61,7 +59,6 @@ def main(argv: list[str]) -> int:
         return 2
     out = Path(args[0])
     offline = "--offline" in argv
-    full_precision = "--fp32" in argv
     if offline:
         os.environ["HF_HUB_OFFLINE"] = "1"
         os.environ["TRANSFORMERS_OFFLINE"] = "1"
@@ -69,7 +66,6 @@ def main(argv: list[str]) -> int:
     import torch
     from adapters import AutoAdapterModel
     from huggingface_hub import snapshot_download
-    from onnxruntime.quantization import QuantType, quantize_dynamic
     from transformers import AutoTokenizer
 
     base_dir = snapshot_download(BASE_REPO, revision=BASE_REVISION, local_files_only=offline)
@@ -99,26 +95,19 @@ def main(argv: list[str]) -> int:
         padding=True, truncation=True, max_length=MAX_TOKENS, return_tensors="pt",
     )
     out.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory() as work:
-        full = Path(work) / "specter2_fp32.onnx"
-        dynamic = {0: "batch", 1: "seq"}
-        torch.onnx.export(
-            ClsVector(model),
-            (example["input_ids"], example["attention_mask"], example["token_type_ids"]),
-            str(full),
-            input_names=["input_ids", "attention_mask", "token_type_ids"],
-            output_names=["cls"],
-            dynamic_axes={
-                "input_ids": dynamic, "attention_mask": dynamic, "token_type_ids": dynamic, "cls": {0: "batch"},
-            },
-            opset_version=OPSET,
-            do_constant_folding=True,
-        )
-        # The 8-bit file is the default; --fp32 ships the exported weights as they are.
-        if full_precision:
-            shutil.copyfile(full, out / "model.onnx")
-        else:
-            quantize_dynamic(str(full), str(out / "model.onnx"), weight_type=QuantType.QInt8)
+    dynamic = {0: "batch", 1: "seq"}
+    torch.onnx.export(
+        ClsVector(model),
+        (example["input_ids"], example["attention_mask"], example["token_type_ids"]),
+        str(out / "model.onnx"),
+        input_names=["input_ids", "attention_mask", "token_type_ids"],
+        output_names=["cls"],
+        dynamic_axes={
+            "input_ids": dynamic, "attention_mask": dynamic, "token_type_ids": dynamic, "cls": {0: "batch"},
+        },
+        opset_version=OPSET,
+        do_constant_folding=True,
+    )
 
     shutil.copyfile(Path(base_dir) / "tokenizer.json", out / "tokenizer.json")
     for name in ("LICENSE", "README.md"):

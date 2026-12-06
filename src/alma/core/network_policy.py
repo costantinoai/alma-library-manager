@@ -31,19 +31,6 @@ class NetworkAccessDisabledError(ExternalAccessError):
     """Raised before outbound call when global switch is off."""
 
 
-class UnattendedNetworkRefusedError(ExternalAccessError):
-    """Raised before a download an unattended operation may not start.
-
-    ``code`` is the scheduler's refusal code (``unattended_network_off``,
-    ``network_off``, ...), the message says why in words
-    (``api.scheduler.admit_operation_download``).
-    """
-
-    def __init__(self, message: str, *, code: str) -> None:
-        super().__init__(message)
-        self.code = code
-
-
 def _env_disables_network() -> bool:
     value = str(os.getenv(NETWORK_DISABLE_ENV, "")).strip().lower()
     return value in _TRUTHY

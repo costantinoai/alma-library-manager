@@ -740,20 +740,15 @@ def _check_owner(reading: Reading) -> dict[str, Any]:
 
 
 def _read_ai(db: sqlite3.Connection) -> Reading:
-    from alma.ai.import_state import module_available
-    from alma.ai.providers import configured_provider_name
+    from alma.ai.providers import LocalEmbeddingProvider, configured_provider_name
 
     provider = configured_provider_name(db)
     is_set = provider not in ("", "none")
-    missing = [m for m in ("torch", "transformers", "adapters", "numpy") if not module_available(m)]
+    cannot_run = LocalEmbeddingProvider().unavailable_reason() if is_set else None
     return Reading(
         is_set=is_set,
         stamp_parts=(provider,),
-        broken=(
-            f"This environment cannot compute embeddings: missing {', '.join(missing)}."
-            if is_set and missing
-            else None
-        ),
+        broken=f"This environment cannot compute embeddings. {cannot_run}." if cannot_run else None,
         missing_detail=(
             "Downloaded vectors and lexical ranking still work. A provider adds vectors "
             "for papers Semantic Scholar does not cover."

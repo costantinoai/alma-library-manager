@@ -96,7 +96,7 @@ def _detect_default_python_env() -> tuple[str, str]:
     UI shows a green-light environment out of the box. Bare-metal
     source installs default to the repo-local ``.venv`` documented in
     the install guide, so Settings points at the same environment users
-    create for torch / transformers / adapters.
+    create for onnxruntime and tokenizers.
     """
     docker_venv = "/opt/venv"
     if os.path.isfile(os.path.join(docker_venv, "bin", "python")):
@@ -111,32 +111,23 @@ _default_env_type, _default_env_path = _detect_default_python_env()
 def default_ai_provider() -> str:
     """Environment-aware default for ``ai.provider``.
 
-    Returns ``"local"`` when the local SPECTER2 stack (torch / transformers /
-    adapters / numpy) is importable in this interpreter, else ``"none"``. Uses
-    ``find_spec`` only — no heavy import. This makes local vector compute follow
-    the environment so corpus coverage converges to the local ceiling on a
-    torch-capable box, while torch-less deployments stay S2-only. See
+    Returns ``"local"`` when the SPECTER2 ONNX model and its runtime are in place
+    (`onnx_embedder.model_present`: files and packages, no checksum, no import),
+    else ``"none"``. Local vector compute follows the environment so corpus
+    coverage converges to the local ceiling wherever the model ships (every
+    image), while an install without it stays S2-only. See
     tasks/PRODUCT_DECISIONS.md D19 (task 47 Phase 9).
 
     ``ALMA_DEFAULT_AI_PROVIDER`` (``none`` or ``local``) forces the default
-    regardless of the environment — an ops escape hatch (e.g. pin ``none`` on a
-    torch-capable host) and what the test suite sets for deterministic,
-    host-independent runs. Any other value is ignored.
+    regardless of the environment: an ops escape hatch, and what the test suite
+    sets for deterministic, host-independent runs. Any other value is ignored.
     """
     override = os.environ.get("ALMA_DEFAULT_AI_PROVIDER", "").strip().lower()
     if override in ("none", "local"):
         return override
-    from alma.ai.import_state import module_available
-
-    if all(module_available(m) for m in ("adapters", "transformers", "torch", "numpy")):
-        return "local"
-    # No torch, but the converted SPECTER2 model of the lite image is there
-    # (ledger 121): the small ONNX embedder is the local provider.
     from alma.discovery import onnx_embedder
 
-    if onnx_embedder.model_present():
-        return "local"
-    return "none"
+    return "local" if onnx_embedder.model_present() else "none"
 
 
 _DEFAULT_DISCOVERY_SETTINGS = dict(DISCOVERY_SETTINGS_DEFAULTS)
@@ -147,10 +138,9 @@ _DEFAULT_DISCOVERY_SETTINGS.update(
         # DOI/s2_id via the separate fetch_source layer (~55% corpus ceiling);
         # "local" additionally computes the residual locally within the same
         # SPECTER2 space (→ ~82%+). The default now FOLLOWS THE ENVIRONMENT:
-        # "local" when the AI extras (torch/transformers/adapters) are
-        # importable, else "none" (see default_ai_provider). This overrides the
-        # historical opt-in "none" so corpus vector coverage converges without a
-        # manual click on a torch-capable box — task 47 Phase 9,
+        # "local" when the SPECTER2 ONNX model is in place, else "none" (see
+        # default_ai_provider). This overrides the historical opt-in "none" so
+        # corpus vector coverage converges without a manual click — task 47 Phase 9,
         # tasks/PRODUCT_DECISIONS.md D19. Users can still set "none" in
         # Settings → AI & embeddings (a one-time migration won't re-flip it).
         "ai.provider": default_ai_provider(),
@@ -1178,6 +1168,7 @@ def init_db_schema() -> None:
                     model TEXT NOT NULL,
                     source TEXT NOT NULL DEFAULT 'unknown',
                     created_at TEXT NOT NULL,
+                    encoder TEXT,
                     PRIMARY KEY (paper_id, model)
                 )"""
             )

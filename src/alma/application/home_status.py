@@ -35,10 +35,6 @@ from alma.core.sql_helpers import standalone_paper_sql
 
 logger = logging.getLogger(__name__)
 
-#: Modules the local SPECTER2 encoder needs. Checked with `find_spec`, never
-#: imported — importing torch on a page load would cost seconds.
-LOCAL_AI_MODULES = ("torch", "transformers", "adapters", "numpy")
-
 #: A Feed that has not refreshed in this long is stale enough to explain a zero.
 #: Two days rather than one: a Feed refreshed once a day, by hand or on its
 #: schedule, lands a little more than 24 h apart, and crying wolf on that would
@@ -353,14 +349,15 @@ def _embeddings(db: sqlite3.Connection) -> dict[str, Any]:
 
     Named for the stack that would really run — Discovery's similarity, the maps
     and every "papers like this" all read the same vectors, so partial coverage
-    is a quality ceiling rather than a cosmetic gap. Capability is a `find_spec`
-    check and coverage is two counts; neither imports torch or touches the
-    network.
+    is a quality ceiling rather than a cosmetic gap. Capability is the model
+    check of the local provider (packages by `find_spec`, model files by their
+    checksums, once per process) and coverage is two counts; neither loads the
+    model or touches the network.
     """
-    from alma.ai.import_state import module_available
+    from alma.ai.providers import LocalEmbeddingProvider
 
-    missing = [name for name in LOCAL_AI_MODULES if not module_available(name)]
-    local_ready = not missing
+    cannot_run = LocalEmbeddingProvider().unavailable_reason()
+    local_ready = cannot_run is None
 
     label = "SPECTER2" if local_ready else "Embeddings"
 
@@ -388,9 +385,7 @@ def _embeddings(db: sqlite3.Connection) -> dict[str, Any]:
             state="warning",
             metric=f"{coverage:g}% · cannot compute here",
             detail=(
-                "This environment cannot compute embeddings — missing "
-                + ", ".join(missing)
-                + ". Papers still get vectors from Semantic Scholar, so coverage "
+                f"{cannot_run}. Papers still get vectors from Semantic Scholar, so coverage "
                 "grows but never catches up."
             ),
             tier="always",
@@ -579,15 +574,11 @@ def assess(db: sqlite3.Connection, *, now: datetime | None = None) -> list[dict[
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=timezone.utc)
 
-    from alma.ai.providers import get_active_provider
-    from alma.core.compute_profile import is_light
-
     pills: list[dict[str, Any]] = [
         _automation(db),
         _feed(db, now=moment),
         _discovery(db, now=moment),
-        # Light mode without its own embedder computes no vectors: no vector pill.
-        *([] if is_light(db) and get_active_provider(db) is None else [_embeddings(db)]),
+        _embeddings(db),
         _inbox_pill(db, now=moment),
         *addons.home_pills(db, moment),
         *_supplier_pills(db, now=moment),

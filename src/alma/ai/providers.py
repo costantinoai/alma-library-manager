@@ -11,7 +11,6 @@ import sqlite3
 from dataclasses import dataclass
 
 from alma.ai.environment import activate_dependency_environment
-from alma.ai.import_state import module_available
 from alma.core.settings_helpers import upsert_discovery_setting
 from alma.core.vector_blob import MODEL_DIMS
 
@@ -47,12 +46,6 @@ LOCAL_MODELS: dict[str, LocalModelConfig] = {
 
 DEFAULT_LOCAL_MODEL = "specter2-base"
 
-#: The runtimes that can compute a local SPECTER2 vector. Both write under the
-#: same model key; the ONNX one is 8-bit (cosine to torch about 0.99).
-TORCH_BACKEND = "specter2"
-ONNX_BACKEND = "specter2-onnx"
-_TORCH_MODULES = ("adapters", "transformers", "torch", "numpy")
-
 #: Every value `ai.provider` can hold.
 PROVIDERS: tuple[str, ...] = ("none", "local")
 
@@ -84,67 +77,32 @@ class LocalEmbeddingProvider:
     def model_name(self) -> str:
         return self._config.hf_id
 
-    @property
-    def backend(self) -> str | None:
-        """The runtime that computes vectors on this machine, or ``None``.
-
-        The torch stack where it is installed (full precision, GPU when there
-        is one); else the converted ONNX model of the lite image
-        (`discovery.onnx_embedder`), which needs no torch. Imports nothing heavy
-        and loads no model.
-        """
-        if all(module_available(module) for module in _TORCH_MODULES):
-            return TORCH_BACKEND
+    def is_available(self) -> bool:
+        """Whether the SPECTER2 ONNX model can run here. Imports nothing heavy, loads no model."""
         from alma.discovery import onnx_embedder
 
-        return ONNX_BACKEND if onnx_embedder.is_available() else None
-
-    def is_available(self) -> bool:
-        """Whether a local SPECTER2 runtime can run here (torch, or the ONNX model)."""
-        return self.backend is not None
+        return onnx_embedder.is_available()
 
     def unavailable_reason(self) -> str | None:
-        """Why no local runtime can run here, for Settings and Activity; ``None`` when one can."""
-        if self.backend is not None:
-            return None
+        """Why the model cannot run here, for Settings and Activity; ``None`` when it can."""
         from alma.discovery import onnx_embedder
 
-        return (
-            "Local SPECTER2 needs torch, transformers and adapters, or the converted ONNX model "
-            f"(ONNX: {onnx_embedder.backend_status()[1]})"
-        )
+        usable, reason = onnx_embedder.backend_status()
+        return None if usable else f"Local SPECTER2 cannot run here: {reason}"
 
     def preflight(self) -> dict[str, str]:
-        """Load the model and say what runs: backend, device, threads. For the job log."""
-        if self.backend == ONNX_BACKEND:
-            from alma.discovery.onnx_embedder import OnnxSpecterEmbedder
+        """Load the model and say what runs: encoder, device, threads. For the job log."""
+        from alma.discovery.onnx_embedder import ENCODER, OnnxSpecterEmbedder
 
-            embedder = OnnxSpecterEmbedder.get_instance(max_length=self._config.max_tokens)
-            embedder.encode(["preflight"])
-            return {"backend": ONNX_BACKEND, "device": "cpu", "threads": str(embedder.threads)}
-        from alma.discovery.similarity import SpecterEmbedder
-
-        embedder = SpecterEmbedder.get_instance(
-            model_name=self._config.hf_id,
-            max_length=self._config.max_tokens,
-        )
-        return {"backend": TORCH_BACKEND, "device": str(embedder.device)}
+        embedder = OnnxSpecterEmbedder.get_instance(max_length=self._config.max_tokens)
+        embedder.encode(["preflight"])
+        return {"encoder": ENCODER, "device": embedder.device, "threads": str(embedder.threads)}
 
     def embed(self, texts: list[str]) -> list[list[float]]:
-        """Embed texts using the configured local model."""
-        if self.backend == ONNX_BACKEND:
-            from alma.discovery.onnx_embedder import OnnxSpecterEmbedder
+        """Embed texts with the SPECTER2 ONNX model."""
+        from alma.discovery.onnx_embedder import OnnxSpecterEmbedder
 
-            embeddings = OnnxSpecterEmbedder.get_instance(max_length=self._config.max_tokens).encode(texts)
-            return [row.tolist() for row in embeddings]
-        from alma.discovery.similarity import SpecterEmbedder
-
-        embedder = SpecterEmbedder.get_instance(
-            model_name=self._config.hf_id,
-            embedding_dim=self._config.dimension,
-            max_length=self._config.max_tokens,
-        )
-        embeddings = embedder.encode(texts)
+        embeddings = OnnxSpecterEmbedder.get_instance(max_length=self._config.max_tokens).encode(texts)
         return [row.tolist() for row in embeddings]
 
 
@@ -194,17 +152,6 @@ def get_active_provider(conn: sqlite3.Connection) -> LocalEmbeddingProvider | No
     """
     if configured_provider_name(conn) != "local":
         return None
-    from alma.core.compute_profile import is_light
-
-    if is_light(conn):
-        # Light profile: no torch and no heavy computation, whatever is
-        # selected. The one local computation it runs is the small ONNX
-        # embedder of the lite image (ledger 121): a paper Semantic Scholar has
-        # no vector for still gets one. `ai.provider = none` switches it off.
-        provider = LocalEmbeddingProvider(
-            model_key=_read_setting(conn, "ai.local_model", DEFAULT_LOCAL_MODEL)
-        )
-        return provider if provider.backend == ONNX_BACKEND else None
     # Keep optional imports aligned with the dependency env selected in Settings.
     activate_dependency_environment(conn)
 
@@ -215,33 +162,6 @@ def get_active_provider(conn: sqlite3.Connection) -> LocalEmbeddingProvider | No
         logger.warning("Embedding provider 'local' is configured but not available")
         return None
     return provider
-
-
-def light_can_embed() -> bool:
-    """Light mode has a local embedder on this machine: the ONNX model, and no torch needed.
-
-    The capability, whatever `ai.provider` says: the embedding task exists and
-    Settings shows the switch. Whether it RUNS is `get_active_provider`.
-    """
-    return LocalEmbeddingProvider().backend == ONNX_BACKEND
-
-
-def light_mode_reason(conn: sqlite3.Connection) -> str | None:
-    """In words for the user, why no vector can be computed: light mode, or None.
-
-    The ONE message every refused AI action shows (compute vectors, semantic
-    search, the Health task), so the reason reads the same everywhere. Not
-    given where light mode has its own embedder (`light_can_embed`): there the
-    reason, if any, is that the provider is switched off.
-    """
-    from alma.core.compute_profile import compute_profile_status
-
-    status = compute_profile_status(conn)
-    if status.profile != "light" or light_can_embed():
-        return None
-    if status.forced_by_env:
-        return "AI is off: this server runs in light mode (set by its operator)."
-    return "AI is off: light mode is on. Turn it off in Settings to compute vectors locally."
 
 
 def list_available_providers(
@@ -270,26 +190,13 @@ def list_available_providers(
         local_reason = None
     else:
         local_reason = local_provider.unavailable_reason()
-    # Probe torch for the device the local SPECTER2 encoder will use.
-    # Match SpecterEmbedder._resolve_device() exactly: prefer CUDA when
-    # torch sees an available GPU, otherwise CPU. Done with a small
-    # try/except so missing torch (lite variant) just reports None.
-    # Only when local AI is the active provider: importing torch maps ~1 GB
-    # of libraries into the server, which a status read with AI off must not
-    # do (task 100: libtorch stayed mapped on a Pi with ai.provider = none).
-    local_device: str | None = None
-    if (
-        local_available
-        and conn is not None
-        and configured_provider_name(conn) == "local"
-        and get_active_provider(conn) is not None
-    ):
-        try:
-            import torch  # type: ignore
+    # The device the encoder runs on, once a computation has loaded it
+    # (`onnx_embedder.session_device`); never loaded for a status read, which
+    # would hold the model's memory with no vector to compute.
+    from alma.discovery.onnx_embedder import ENCODER, OnnxSpecterEmbedder
 
-            local_device = "cuda" if torch.cuda.is_available() else "cpu"
-        except Exception:
-            local_device = None
+    local_device = OnnxSpecterEmbedder.loaded_device() if local_available else None
+    local_encoder = ENCODER if local_available else None
 
     providers_info.append({
         "name": "local",
@@ -303,6 +210,7 @@ def list_available_providers(
         "available": local_available,
         "reason": local_reason,
         "device": local_device,
+        "encoder": local_encoder,
         "local_models": [
             {
                 "key": m.key,

@@ -88,9 +88,8 @@ _DEPENDENCY_PACKAGES: dict[str, str] = {
     "scikit-learn": "sklearn",
     "umap-learn": "umap",
     "hdbscan": "hdbscan",
-    "transformers": "transformers",
-    "torch": "torch",
-    "adapters": "adapters",
+    "onnxruntime": "onnxruntime",
+    "tokenizers": "tokenizers",
 }
 
 _DIST_NAME_MAP = {
@@ -134,13 +133,10 @@ def _build_dependency_setup_suggestions(
     provider = (provider_name or "none").strip().lower()
     # Provider-specific install guidance (more reliable than piecemeal installs).
     if provider == "local":
-        provider_install_line = (
-            "pip install \"numpy==1.26.4\" \"scipy==1.11.4\" \"scikit-learn==1.4.2\" "
-            "\"transformers~=4.51.3\" \"adapters>=1.0.0\" "
-            "\"torch==2.4.1\" \"umap-learn\" \"hdbscan\" requests"
-        )
+        provider_install_line = "pip install -r requirements-onnx.txt"
         suggestions.append(
-            "Selected provider is 'local': install the full SPECTER2 stack in ONE command to avoid binary mismatches."
+            "Selected provider is 'local': install the SPECTER2 runtime (ONNX Runtime and tokenizers) in ONE "
+            "command, and put the converted model where ALMA_ONNX_MODEL_DIR points (docs: AI and embeddings)."
         )
     else:
         missing_pkg_list = " ".join(sorted(missing))
@@ -598,7 +594,7 @@ def _ai_status_fingerprint(db: sqlite3.Connection) -> tuple:
     for sql in (
         "SELECT GROUP_CONCAT(key || '=' || value, '|') FROM "
         "(SELECT key, value FROM discovery_settings "
-        " WHERE key LIKE 'ai.%' OR key IN ('embedding_model', 'compute.profile') ORDER BY key)",
+        " WHERE key LIKE 'ai.%' OR key = 'embedding_model' ORDER BY key)",
         "SELECT MAX(rowid) FROM publication_embeddings",
         "SELECT COUNT(*), MAX(rowid) FROM papers",
         "SELECT MAX(rowid) FROM publication_embedding_fetch_status",
@@ -910,12 +906,7 @@ def _compute_ai_status(db: sqlite3.Connection) -> dict:
         active_provider_available=active_provider is not None,
     )
 
-    from alma.core.compute_profile import compute_profile_status
-
     return {
-        # Light mode turns AI off whatever provider is selected; the AI card
-        # says so instead of offering actions that will not run.
-        "compute_profile": compute_profile_status(db).to_wire(),
         "providers": providers_info,
         "embeddings": embeddings_info,
         "capability_tiers": {
@@ -1072,18 +1063,12 @@ def compute_embeddings(
     if normalized_scope not in {"missing", "stale", "missing_stale", "all"}:
         raise HTTPException(status_code=400, detail="Invalid embedding scope")
     if active_provider is None:
-        from alma.ai.providers import light_mode_reason
+        from alma.ai.providers import LocalEmbeddingProvider, configured_provider_name
 
-        configured_provider = _read_setting(db, "ai.provider", "none").strip().lower()
-        local_model = _read_setting(db, "ai.local_model", "").strip().lower()
         message = "No embedding provider is active. Configure one via POST /configure first."
-        if light_mode_reason(db):
-            message = light_mode_reason(db)
-        elif configured_provider == "local" and local_model == "specter2-base":
-            message = (
-                "Local SPECTER2 is selected but unavailable. Install `adapters`, "
-                "`transformers`, `torch`, and `numpy` in the selected AI environment."
-            )
+        if configured_provider_name(db) == "local":
+            # Selected but it cannot run here: say why (no model, damaged file, refused self-test).
+            message = LocalEmbeddingProvider().unavailable_reason() or message
         return ComputeEmbeddingsResponse(
             job_id="",
             operation_id=None,

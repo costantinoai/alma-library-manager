@@ -1,6 +1,6 @@
-# SPECTER2 as ONNX (8-bit), as shipped in ALMa's lite image
+# SPECTER2 as ONNX, as shipped in ALMa's images
 
-This folder documents a model file that ALMa's `lite` image contains under
+This folder documents a model file that every ALMa image contains under
 `/opt/alma/models/specter2-onnx/`. The file is built by
 `scripts/build_specter2_onnx.py`; it is not stored in this repository.
 
@@ -23,9 +23,8 @@ The model file in the image is a modified copy. The changes are:
 1. the proximity adapter is loaded into the encoder and made the active adapter, as ALMa's
    own embedder does (`allenai/specter2` loaded as `specter2`);
 2. the model is exported to ONNX (opset 14) with one output, the `[CLS]` vector (768 values)
-   of the last hidden layer, which is the paper embedding;
-3. the weights are quantised to 8-bit integers (ONNX Runtime dynamic quantisation), which
-   makes the file about four times smaller and changes the vectors slightly.
+   of the last hidden layer, which is the paper embedding. The weights keep their full
+   (32-bit) precision.
 
 The tokenizer file (`tokenizer.json`) is copied unchanged from `allenai/specter2_base`.
 

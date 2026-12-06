@@ -1,16 +1,20 @@
-"""SPECTER2 without torch: the 8-bit ONNX model of the lite image (ledger 121 step 1).
+"""SPECTER2 on ONNX Runtime: the one local encoder of ALMa (ledger 129).
 
-A small machine (a Raspberry Pi) cannot hold torch, so the lite image carries
-SPECTER2 converted to ONNX (`scripts/build_specter2_onnx.py`; license and
-statement of changes in `third_party/specter2-onnx/`). This module runs it with
-ONNX Runtime and the `tokenizers` library: same input text
-(`similarity.prepare_text_specter2`), same truncation at 512 tokens, same
-`[CLS]` vector of 768 values as the torch embedder, so both write under one
-model key. The weights are 8-bit: vectors agree with torch's to about 0.99
-cosine, not exactly.
+SPECTER2 (encoder plus proximity adapter) is converted once to ONNX at full
+precision (`scripts/build_specter2_onnx.py`; license and statement of changes in
+`third_party/specter2-onnx/`) and shipped in every image. This module runs it
+with ONNX Runtime and the `tokenizers` library: input text
+`similarity.prepare_text_specter2`, truncation at 512 tokens, the `[CLS]` vector
+of 768 values. Measured against the torch encoder it replaced: cosine at least
+0.9999998 and the same ten nearest neighbours for 400 of 400 papers
+(`tasks/129/parity.md`), so its vectors sit in Semantic Scholar's `specter_v2`
+space like the ones S2 serves.
 
-Nothing here is imported at startup: the first embedding loads the model
-(about 330 MB of memory on a Pi 4).
+The execution provider is chosen at run time from what the installed runtime
+offers: CUDA when the GPU build (`onnxruntime-gpu`) is installed, the CPU
+otherwise and always behind it (:func:`execution_providers`).
+
+Nothing here is imported at startup: the first embedding loads the model.
 """
 
 from __future__ import annotations
@@ -37,11 +41,18 @@ TOKENIZER_FILE = "tokenizer.json"
 SUMS_FILE = "SHA256SUMS"
 SELFTEST_FILE = "selftest.json"
 #: Lowest cosine between the reference vector of the model folder and what this
-#: machine computes for the same text. The same file on another CPU differs in
-#: the last digits only; a runtime that mishandles the 8-bit kernels gives
+#: machine computes for the same text. The same file on another CPU or a GPU
+#: differs in the last digits only; a runtime that mishandles the model gives
 #: unrelated vectors (measured under ARM emulation: cosine about -0.07).
 SELFTEST_MIN_COSINE = 0.98
 EMBEDDING_DIM = MODEL_DIMS["allenai/specter2_base"]
+#: The encoder a local vector was computed with, stored on its row
+#: (`publication_embeddings.encoder`, `embeddings.store_local_vectors`). A local
+#: vector without it was made by an older encoder (torch, or the 8-bit ONNX model
+#: of the retired lite image) and is computed again once.
+ENCODER = "specter2-onnx-fp32"
+CUDA_PROVIDER = "CUDAExecutionProvider"
+CPU_PROVIDER = "CPUExecutionProvider"
 _REQUIRED_MODULES = ("onnxruntime", "tokenizers", "numpy")
 
 _checked: dict[str, tuple[bool, str]] = {}
@@ -106,6 +117,28 @@ def is_available() -> bool:
     return backend_status()[0]
 
 
+def execution_providers() -> list[str]:
+    """The providers a session is made with: CUDA first when the runtime has it, the CPU always.
+
+    The GPU build of ONNX Runtime lists CUDA whether or not this machine has a
+    GPU; ONNX Runtime then runs on the next provider, the CPU, and
+    :func:`session_device` reports what the session really uses. With CUDA on
+    offer, the CUDA and cuDNN libraries of the pip wheels are loaded first
+    (`onnxruntime.preload_dlls`), as ONNX Runtime's CUDA documentation asks.
+    """
+    import onnxruntime
+
+    if CUDA_PROVIDER in onnxruntime.get_available_providers():
+        onnxruntime.preload_dlls()
+        return [CUDA_PROVIDER, CPU_PROVIDER]
+    return [CPU_PROVIDER]
+
+
+def session_device(session) -> str:
+    """``cuda`` or ``cpu``: the provider the session runs on, for Settings and Activity."""
+    return "cuda" if session.get_providers()[0] == CUDA_PROVIDER else "cpu"
+
+
 def model_present() -> bool:
     """The runtime packages and the model files are there. No checksum: for defaults read at import."""
     folder = model_dir()
@@ -125,6 +158,7 @@ class OnnxSpecterEmbedder:
         self._threads = max(1, int(threads))
         self._session = None
         self._tokenizer = None
+        self._device: str | None = None
         self._load_lock = threading.Lock()
 
     @classmethod
@@ -139,6 +173,18 @@ class OnnxSpecterEmbedder:
     @property
     def threads(self) -> int:
         return self._threads
+
+    @classmethod
+    def loaded_device(cls) -> str | None:
+        """The device of the process's loaded model, or ``None`` before the first computation."""
+        current = cls._instance
+        return None if current is None or current._session is None else current._device
+
+    @property
+    def device(self) -> str:
+        """``cuda`` or ``cpu``, the device the loaded session runs on. Loads the model."""
+        self._load()
+        return str(self._device)
 
     def _load(self):
         with self._load_lock:
@@ -156,7 +202,7 @@ class OnnxSpecterEmbedder:
             options.intra_op_num_threads = self._threads
             options.inter_op_num_threads = 1
             session = onnxruntime.InferenceSession(
-                str(folder / MODEL_FILE), options, providers=["CPUExecutionProvider"]
+                str(folder / MODEL_FILE), options, providers=execution_providers()
             )
             tokenizer = Tokenizer.from_file(str(folder / TOKENIZER_FILE))
             tokenizer.enable_truncation(max_length=self._max_length)
@@ -170,18 +216,20 @@ class OnnxSpecterEmbedder:
                 logger.error("SPECTER2 ONNX model refused: %s", problem)
                 raise RuntimeError(f"SPECTER2 ONNX model cannot be used: {problem}")
             self._session, self._tokenizer = session, tokenizer
-            logger.info("SPECTER2 ONNX model loaded from %s (%d thread(s))", folder, self._threads)
+            self._device = session_device(session)
+            logger.info(
+                "SPECTER2 ONNX model loaded from %s on %s (%d thread(s))", folder, self._device, self._threads
+            )
             return session, tokenizer
 
     def encode(self, texts: list[str]) -> numpy.ndarray:
-        """Encode texts to SPECTER2 vectors ([CLS] pooling), as the torch embedder does."""
+        """Encode texts to SPECTER2 vectors ([CLS] pooling)."""
         import numpy as np
 
         session, tokenizer = self._load()
-        # One text per run, never a padded batch: with 8-bit weights a padded
-        # batch gives slightly different vectors than the same texts alone
-        # (measured: cosine down to 0.995), and one CPU thread gains nothing
-        # from batching. A paper's vector must not depend on its neighbours.
+        # One text per run, never a padded batch: padding changes the last
+        # digits of a vector, and a paper's vector must not depend on the
+        # papers it was computed with. One CPU thread gains nothing from batching.
         vectors = [_run_one(session, tokenizer, str(text or "").strip() or "empty") for text in texts]
         if not vectors:
             return np.zeros((0, EMBEDDING_DIM), dtype=np.float32)
