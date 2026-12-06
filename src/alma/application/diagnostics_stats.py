@@ -25,8 +25,16 @@ fact (a 3-paper branch labelled "boost", a single empty alert window scored
    association when the interval excludes zero on an adequately-powered cohort
    (I-31), never on an arbitrary ±0.01 cutoff.
 
-Deliberately dependency-free (pure ``math``) so it runs anywhere in the read
-path without pulling numpy/scipy into a request.
+4. **A paired difference grouped by cluster** — :func:`paired_cluster_bootstrap`
+   compares two variants on the same units (held-out works) when units come in
+   groups that share their fate (the papers one manuscript cites, the papers
+   one import saved): it resamples groups, not units, so ten hits from one
+   group count as one piece of evidence (offline Discovery evaluation, ledger
+   126 step 4).
+
+Public packages first: the Wilson interval and the bootstrap are scipy's,
+imported inside the function so a request that never asks for them does not
+load scipy (it is a core dependency through scikit-learn).
 """
 
 from __future__ import annotations
@@ -62,26 +70,36 @@ def is_sufficient(total: int, *, minimum: int = MIN_RATE_SAMPLE) -> bool:
     return int(total or 0) >= minimum
 
 
-def wilson_interval(
-    successes: int, total: int, *, z: float = _Z_95
-) -> tuple[float, float]:
+def wilson_interval(successes: int, total: int) -> tuple[float, float]:
     """95% Wilson score interval ``(lo, hi)`` for a binomial proportion.
 
     Unlike the Wald interval ``p ± z·sqrt(p(1-p)/n)`` (which underflows below 0
     / overflows above 1 and degenerates to zero width at the extremes), the
     Wilson interval stays inside ``[0, 1]`` and keeps a sensible width at small
-    ``n`` — exactly the regime a personal library lives in. Returns ``(0, 0)``
-    for an empty sample so callers treat it as "no information".
+    ``n``, exactly the regime a personal library lives in.
+
+    Parameters
+    ----------
+    successes : int
+        Number of successes.
+    total : int
+        Number of trials.
+
+    Returns
+    -------
+    tuple[float, float]
+        ``scipy.stats.binomtest(successes, total).proportion_ci(method="wilson")``
+        as ``(low, high)``; ``(0, 0)`` for an empty sample so callers treat it
+        as "no information".
     """
+    from scipy.stats import binomtest
+
     n = int(total or 0)
+    # An empty sample carries no information; binomtest refuses n = 0.
     if n <= 0:
         return (0.0, 0.0)
-    p = successes / n
-    z2 = z * z
-    denom = 1.0 + z2 / n
-    center = (p + z2 / (2 * n)) / denom
-    margin = (z * math.sqrt((p * (1 - p) + z2 / (4 * n)) / n)) / denom
-    return (max(0.0, center - margin), min(1.0, center + margin))
+    ci = binomtest(int(successes), n).proportion_ci(method="wilson")
+    return (float(ci.low), float(ci.high))
 
 
 @dataclass(frozen=True)
@@ -218,3 +236,95 @@ def shannon_evenness(counts: list[int]) -> float:
     entropy = -sum((c / total) * math.log(c / total) for c in positive)
     # Divide by the maximum possible entropy (log k) to normalize to [0, 1].
     return round(entropy / math.log(k), 4)
+
+
+BOOTSTRAP_RESAMPLES = 2000
+BOOTSTRAP_SEED = 7
+
+
+def paired_cluster_bootstrap(
+    a: list[int] | list[float],
+    b: list[int] | list[float],
+    groups: list[list[str]],
+    *,
+    n_resamples: int = BOOTSTRAP_RESAMPLES,
+    seed: int = BOOTSTRAP_SEED,
+) -> dict[str, object]:
+    """Mean difference a − b over the SAME units, with a 95% interval that resamples groups.
+
+    Each unit (a held-out work) belongs to one or more groups (the manuscripts
+    that cite it, the import that saved it). A unit in ``m`` groups adds weight
+    ``1/m`` to each, so every unit weighs 1 in all and the point estimate stays
+    the plain mean difference. Per group, the weighted difference sum and the
+    weight sum are formed; the bootstrap draws groups with replacement, keeping
+    both variants of a group together (paired), and the statistic is the ratio
+    of the drawn sums. The interval is scipy's percentile bootstrap with a fixed
+    seed, so a rerun gives the same interval.
+
+    Parameters
+    ----------
+    a, b : list of int or float
+        Outcomes of the two variants on the same units, in the same order
+        (1 = found, 0 = not).
+    groups : list of list of str
+        Per unit, the labels of the groups it belongs to (at least one).
+    n_resamples : int
+        Bootstrap resamples.
+    seed : int
+        Seed of the bootstrap's random generator.
+
+    Returns
+    -------
+    dict[str, object]
+        ``diff`` (a − b, rounded to 4 places), ``ci95`` (``[low, high]``) and
+        ``groups`` (the number of groups resampled).
+
+    Raises
+    ------
+    ValueError
+        When the two variants were not measured on the same units, or a unit
+        has no group.
+    """
+    import numpy as np
+    from scipy.stats import bootstrap
+
+    if not (len(a) == len(b) == len(groups)) or not a:
+        raise ValueError(
+            f"a paired difference needs the same units on both sides: {len(a)}, {len(b)}, {len(groups)} groups"
+        )
+    if any(not labels for labels in groups):
+        raise ValueError("every unit needs at least one group")
+    # Spread each unit's weight evenly over its groups, and sum per group.
+    labels = sorted({g for unit in groups for g in unit})
+    index = {g: i for i, g in enumerate(labels)}
+    diff_sum = np.zeros(len(labels))
+    weight_sum = np.zeros(len(labels))
+    for x, y, unit in zip(a, b, groups, strict=True):
+        share = 1.0 / len(set(unit))
+        for g in set(unit):
+            diff_sum[index[g]] += share * (x - y)
+            weight_sum[index[g]] += share
+
+    # The statistic: the weighted mean difference over the drawn groups.
+    def ratio(d: np.ndarray, w: np.ndarray, axis: int = -1) -> np.ndarray:
+        return d.sum(axis=axis) / w.sum(axis=axis)
+
+    estimate = float(ratio(diff_sum, weight_sum))
+    # One group cannot be resampled into anything but itself.
+    if len(labels) == 1:
+        return {"diff": round(estimate, 4), "ci95": [round(estimate, 4)] * 2, "groups": 1}
+    result = bootstrap(
+        (diff_sum, weight_sum),
+        ratio,
+        paired=True,
+        vectorized=True,
+        method="percentile",
+        n_resamples=n_resamples,
+        random_state=np.random.default_rng(seed),
+    )
+    ci = result.confidence_interval
+    return {
+        "diff": round(estimate, 4),
+        "ci95": [round(float(ci.low), 4), round(float(ci.high), 4)],
+        "groups": len(labels),
+    }
