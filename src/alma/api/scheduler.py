@@ -938,8 +938,7 @@ def _cadence_jobs() -> dict[str, tuple]:
     """Periodic jobs whose interval comes from ``background_cadence``.
 
     ``job_id -> (runner, name, description)``; the description takes the
-    interval and its unit. One table, so a compute-profile change can re-apply
-    every cadence at once (:func:`apply_cadences`).
+    interval and its unit.
     """
     from alma.services.health_snapshots import rebuild_all_forced
     from alma.services.maintenance import maintenance_repair_periodic
@@ -959,7 +958,8 @@ def _cadence_jobs() -> dict[str, tuple]:
         "local_fill_check": (
             local_fill_check_periodic,
             "Local vector fill check",
-            "Starts the local SPECTER2 fill every {interval} {unit} when papers can be embedded here",
+            "Starts the local SPECTER2 fill every {interval} {unit} when papers can be embedded here, "
+            "then re-embeds vectors an older encoder made",
         ),
         "refresh_author_suggestions": (
             refresh_author_suggestions_periodic,
@@ -1026,24 +1026,6 @@ def register_cadence_job(sched, job_id: str, *, conn=None, next_run_time: dateti
         **({"interval_minutes": interval} if cadence.unit == "minutes" else {"interval_hours": interval}),
     )
     return interval
-
-
-def apply_cadences(conn=None) -> dict[str, str]:
-    """Re-register every cadence job, e.g. after the compute profile changed.
-
-    Returns ``job_id -> "<interval> <unit>"`` (or "off") for the caller's
-    Activity entry, so the change is visible where it was made.
-    """
-    from alma.services.background_cadence import CADENCES
-
-    sched = get_running_scheduler()
-    if sched is None:
-        return {}
-    applied: dict[str, str] = {}
-    for job_id in _cadence_jobs():
-        interval = register_cadence_job(sched, job_id, conn=conn)
-        applied[job_id] = f"{interval} {CADENCES[job_id].unit}" if interval > 0 else "off"
-    return applied
 
 
 # ---------------------------------------------------------------------------
@@ -1431,8 +1413,8 @@ def anchored_next_run(
     :func:`register_interval_job` runs through the catch-up lane.
 
     APScheduler starts an interval at registration, so a process that restarts
-    more often than the interval would postpone the job forever (a light-mode
-    Pi restarted by every image update never reached its 7-day calibration
+    more often than the interval would postpone the job forever (a Pi
+    restarted by every image update never reached its 7-day calibration
     tick). The clock is anchored to Activity instead: the newest row of
     ``anchor_keys`` (default: the job's own periodic runs,
     ``scheduler.periodic.<job_id>``) that finished its check. That is a row
@@ -1640,7 +1622,7 @@ ONBOARDING_KICK_TRIGGER = f"auto:{ONBOARDING_KICK_REASON}"
 # the user's own activity. Spelled ``user:<reason>``: user-facing, but not the
 # literal "user" (the chain hooks suppress on == "user" exactly, so the follow-on
 # still chains metadata -> S2 vectors -> local fill), and not ``auto:`` (that
-# prefix is the clock's own work, `_is_unattended_trigger`).
+# prefix is the clock's own work).
 USER_FOLLOW_ON_PREFIX = "user:"
 
 #: How far `lineage_trigger_source` walks up `parent_job_id` (a cycle guard).
@@ -1824,62 +1806,6 @@ def scheduled_network_refusal(
     if budget_source:
         return _budget_refusal(conn, budget_source)
     return None
-
-
-def _is_unattended_trigger(trigger_source: str | None) -> bool:
-    """Work nobody asked for at that moment: the clock (``scheduler``,
-    ``system``) and the chains it starts (``auto``, ``auto:...``)."""
-    trigger = str(trigger_source or "")
-    return trigger in ("scheduler", "system", "auto") or trigger.startswith("auto:")
-
-
-def _current_thread_job_id() -> str | None:
-    """The Activity operation this thread is running, if any (the newest one it registered)."""
-    ident = threading.get_ident()
-    with _job_lock:
-        owned = [job_id for job_id, owner in _job_threads.items() if owner == ident]
-    return owned[-1] if owned else None
-
-
-def admit_operation_download(source: str) -> None:
-    """Admit a download the operation on this thread is about to start, and log it there.
-
-    A loader asks this right before it downloads what is not cached (the local
-    SPECTER2 model from the Hugging Face hub), after the global network switch
-    (``require_network_access``). A download is outbound network work, so in an
-    operation nobody asked for at that moment (:func:`_is_unattended_trigger`:
-    the clock and the chains it starts, such as the hydration drain's local
-    fill) it needs :func:`scheduled_network_refusal`, like every run the clock
-    starts (release audit 7d, n10). The operation logs the download, or the
-    refusal, as an Activity step. A request thread (no operation) and a user's
-    operation are the user's own action: nothing more is asked.
-
-    Raises ``UnattendedNetworkRefusedError`` with the reason when refused.
-    """
-    job_id = _current_thread_job_id()
-    if job_id is None:
-        return
-    trigger = get_job_trigger_source(job_id)
-    if _is_unattended_trigger(trigger):
-        from alma.api.deps import open_db_connection
-        from alma.core.network_policy import UnattendedNetworkRefusedError
-
-        conn = open_db_connection()
-        try:
-            refusal = scheduled_network_refusal(conn, budget_source=None)
-        finally:
-            conn.close()
-        if refusal is not None:
-            code, reason = refusal
-            message = f"{source} not downloaded: {reason}"
-            add_job_log(
-                job_id, message, level="WARNING", step="download_refused",
-                data={"source": source, "reason": code, "trigger_source": trigger},
-            )
-            raise UnattendedNetworkRefusedError(message, code=code)
-    add_job_log(
-        job_id, f"Downloading {source}", step="download", data={"source": source, "trigger_source": trigger}
-    )
 
 
 def log_scheduled_refusal(label: str, refusal: tuple[str, str]) -> None:
@@ -3454,7 +3380,9 @@ def local_fill_check_periodic() -> dict | None:
     missing an active-model vector, whatever the S2 stage did with them.
     `schedule_post_s2_chain` is the canonical local-fill scheduler: it skips when
     the provider is not local SPECTER2 or there are no candidates, and joins a
-    running fill (one operation key). Waits while the background gate refuses.
+    running fill (one operation key). When the fill has no candidate left, the
+    re-embedding of vectors an older encoder made starts
+    (`schedule_local_reencode`, ledger 129). Waits while the background gate refuses.
     """
     from alma.api.deps import open_db_connection
     from alma.services import embedding_chain
@@ -3465,7 +3393,10 @@ def local_fill_check_periodic() -> dict | None:
         if not ok:
             note_periodic_skip(f"local fill check deferred: {reason}")
             return None
-        embedding_chain.schedule_post_s2_chain(conn, trigger_reason="coverage_sweep")
+        fill = embedding_chain.schedule_post_s2_chain(conn, trigger_reason="coverage_sweep")
+        # Missing vectors first; once none is left, the vectors an older encoder made.
+        if fill.get("skipped") == "no_candidates":
+            embedding_chain.schedule_local_reencode(conn, trigger_reason="coverage_sweep")
     except Exception as exc:
         logger.exception("local fill check failed")
         return {"status": "failed", "message": f"Local fill check failed: {type(exc).__name__}: {exc}"}

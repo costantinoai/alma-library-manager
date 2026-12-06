@@ -2286,6 +2286,24 @@ def _m_0067_s2_no_match_asked_again_once(conn: sqlite3.Connection) -> None:
     )
 
 
+def _m_0068_local_vector_encoder(conn: sqlite3.Connection) -> None:
+    """``publication_embeddings.encoder``: the encoder a local vector was computed with (ledger 129).
+
+    The local writer (`embeddings.store_local_vectors`) stores it from now on;
+    Semantic Scholar's rows carry none. Existing local rows stay NULL: they were
+    made by an older encoder (torch, or the 8-bit ONNX model of the retired lite
+    image), and the re-embedding operation (`embedding_chain.schedule_local_reencode`)
+    computes each of them again once.
+    """
+    _add_columns(conn, "publication_embeddings", {"encoder": "TEXT"})
+
+
+def _m_0069_drop_compute_profile_setting(conn: sqlite3.Connection) -> None:
+    """Delete the stored compute profile (``compute.profile``): there is one profile now (ledger 129)."""
+    if _table_exists(conn, "discovery_settings"):
+        conn.execute("DELETE FROM discovery_settings WHERE key = 'compute.profile'")
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "papers_columns", _m_0001_papers_columns),
     (2, "papers_status_relabels", _m_0002_papers_status_relabels),
@@ -2354,6 +2372,8 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (65, "drop_osf_components", _m_0065_drop_osf_components),
     (66, "ai_provider_local_on_lite_with_onnx", _m_0066_ai_provider_local_on_lite_with_onnx),
     (67, "s2_no_match_asked_again_once", _m_0067_s2_no_match_asked_again_once),
+    (68, "local_vector_encoder", _m_0068_local_vector_encoder),
+    (69, "drop_compute_profile_setting", _m_0069_drop_compute_profile_setting),
 ]
 
 #: The schema version a fully-migrated (or freshly-bootstrapped) DB carries.

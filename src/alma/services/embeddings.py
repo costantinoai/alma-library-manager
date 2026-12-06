@@ -8,11 +8,11 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 
 from alma.ai.embedding_sources import (
+    EMBEDDING_SOURCE_LOCAL,
     EMBEDDING_SOURCE_SEMANTIC_SCHOLAR,
     source_for_provider_name,
 )
 from alma.core.db_write import write_section
-from alma.core.network_policy import UnattendedNetworkRefusedError
 from alma.core.operations.batch_outcome import batch_outcome
 from alma.core.paper_tiers import maintained_paper_sql
 from alma.core.time import utcnow
@@ -34,16 +34,34 @@ def prepare_publication_embedding_text(title: str, abstract: str) -> str:
     return prepare_text_specter2(title or "", abstract or "")
 
 
-#: A small machine (the ONNX embedder of the lite image: 0.12 s per paper on one
-#: thread of the Raspberry Pi 4, measured 2026-12-01) fills in slices: one job
-#: embeds this many papers or runs this long, ends, and the next slice starts
-#: after a short breath. Whatever waits for quiet gets it every few minutes, and
-#: nothing is one job of hours; the fill also stops at once when the owner uses
-#: the app. The torch backend is not sliced: a GPU fills thousands in seconds.
-SMALL_BACKEND_SLICE_PAPERS = 2000
-SMALL_BACKEND_SLICE_SECONDS = 300.0
-SMALL_BACKEND_SLICE_PAUSE_S = 5.0
+#: The fill works in slices (ledger 121 step 4): one job embeds this many papers
+#: or runs this long, ends, and the next slice starts after a short breath.
+#: Whatever waits for quiet gets it every few minutes, and nothing is one job of
+#: hours; the fill also stops at once when the owner uses the app.
+FILL_SLICE_PAPERS = 2000
+FILL_SLICE_SECONDS = 300.0
+FILL_SLICE_PAUSE_S = 5.0
 _FILL_OPERATION_KEY = "embeddings.local_specter2_fill"
+#: The operation that computes again every local vector an older encoder made.
+REENCODE_OPERATION_KEY = "embeddings.local_specter2_reencode"
+
+
+def local_reencode_due_sql(alias: str = "p") -> tuple[str, list[str]]:
+    """``(sql, params)``: the paper has a local vector its encoder did not make with the current encoder.
+
+    The one definition of "computed again once" (`store_local_vectors` marks
+    every vector it writes with `onnx_embedder.ENCODER`; a row with no mark or
+    another one is due). Semantic Scholar's rows are never due.
+    """
+    from alma.discovery.onnx_embedder import ENCODER
+    from alma.discovery.semantic_scholar import S2_SPECTER2_MODEL
+
+    sql = (
+        "EXISTS (SELECT 1 FROM publication_embeddings due_pe "
+        f"WHERE due_pe.paper_id = {alias}.id AND due_pe.model = ? AND due_pe.source = ? "
+        "AND (due_pe.encoder IS NULL OR due_pe.encoder != ?))"
+    )
+    return sql, [S2_SPECTER2_MODEL, EMBEDDING_SOURCE_LOCAL, ENCODER]
 
 
 @dataclass
@@ -83,11 +101,15 @@ def store_local_vectors(
       a non-finite value, zero norm) is not stored: it is listed in
       ``refused`` with the reason and logged.
 
-    A local vector replaces an older local one. The co-author centroid refresh
-    is asked for the papers actually written, never for a skipped one.
+    A local vector replaces an older local one, and names the encoder that
+    made it (``encoder``, `onnx_embedder.ENCODER`): a vector of an older
+    encoder is computed again once (`embedding_chain.schedule_local_reencode`).
+    The co-author centroid refresh is asked for the papers actually written,
+    never for a skipped one.
     """
     from alma.application import author_backfill
     from alma.core.vector_blob import VectorRefusedError, encode_vector
+    from alma.discovery.onnx_embedder import ENCODER
 
     outcome = LocalStoreOutcome()
     for paper_id, vector, text in items:
@@ -106,15 +128,16 @@ def store_local_vectors(
             continue
         cursor = conn.execute(
             """
-            INSERT INTO publication_embeddings (paper_id, embedding, model, source, created_at)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO publication_embeddings (paper_id, embedding, model, source, created_at, encoder)
+            VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(paper_id, model) DO UPDATE SET
                 embedding  = excluded.embedding,
                 source     = excluded.source,
-                created_at = excluded.created_at
+                created_at = excluded.created_at,
+                encoder    = excluded.encoder
             WHERE publication_embeddings.source != ?
             """,
-            (pid, blob, model, source, utcnow().isoformat(), EMBEDDING_SOURCE_SEMANTIC_SCHOLAR),
+            (pid, blob, model, source, utcnow().isoformat(), ENCODER, EMBEDDING_SOURCE_SEMANTIC_SCHOLAR),
         )
         if cursor.rowcount > 0:
             outcome.written.append(pid)
@@ -171,32 +194,17 @@ def run_embedding_computation(
 
         provider_runtime = {"provider": provider.name, "model": provider.model_name}
         try:
-            if provider.name == "local":
-                # Loads the model once, on whichever runtime this machine has
-                # (torch, or the ONNX model of the lite image).
-                provider_runtime.update(provider.preflight())
+            # Loads the model once and says where it runs (encoder, device, threads).
+            provider_runtime.update(provider.preflight())
             add_job_log(
                 job_id,
-                f"Embedding provider ready: {provider.name}"
-                + (f" (device={provider_runtime.get('device')})" if provider_runtime.get("device") else ""),
+                f"Embedding provider ready: {provider.name} (device={provider_runtime['device']})",
                 step="preflight",
                 data=provider_runtime,
             )
-        except UnattendedNetworkRefusedError as held:
-            # The model is not cached and this run may not download it (the
-            # loader logged the refusal as a step). Held like a background
-            # yield: retryable, nothing failed (release audit 7d, n10).
-            set_job_status(
-                job_id,
-                status="completed",
-                message=f"Embedding computation held: {held}",
-                finished_at=utcnow().isoformat(),
-                result={"success": True, "yielded": True, "abort_reason": held.code, "processed": 0},
-            )
-            return
         except Exception as exc:
-            # Diagnostics only: the preflight below loads the provider again
-            # and fails the job loudly if it really cannot.
+            # Diagnostics only: the preflight below embeds once more and fails
+            # the job loudly if the model really cannot run.
             add_job_log(
                 job_id, f"Embedding device not resolved: {type(exc).__name__}: {exc}", level="WARNING", step="preflight"
             )
@@ -211,11 +219,9 @@ def run_embedding_computation(
             if "numpy.dtype size changed" in raw_msg:
                 user_msg = (
                     "Embedding provider preflight failed due to binary dependency mismatch "
-                    "(numpy/scipy/sklearn/torch were built against incompatible versions). "
+                    "(numpy/scipy/sklearn/onnxruntime were built against incompatible versions). "
                     "Reinstall these packages in the SAME selected dependency environment and retry."
                 )
-            elif "Local SPECTER2 requires" in raw_msg:
-                user_msg = raw_msg
             add_job_log(
                 job_id,
                 user_msg,
@@ -315,6 +321,22 @@ def run_embedding_computation(
                 """,
                 [storage_model, storage_model, *target_ids, *order_params, *limit_params],
             ).fetchall()
+        elif scope == "reencode":
+            # A local vector an older encoder made: computed again once, in place.
+            due_sql, due_params = local_reencode_due_sql("p")
+            rows = conn.execute(
+                f"""
+                SELECT p.id, p.title, p.abstract
+                FROM papers p
+                WHERE {due_sql}
+                {standalone_filter}
+                {local_specter2_text_filter}
+                {target_clause}
+                {order_clause}
+                {limit_clause}
+                """,
+                [*due_params, *target_ids, *order_params, *limit_params],
+            ).fetchall()
         elif scope == "all":
             rows = conn.execute(
                 f"""
@@ -375,8 +397,10 @@ def run_embedding_computation(
             local_fill_counts = {}
         add_job_log(
             job_id,
-            "Local SPECTER2 will compute cached vectors for papers still missing after S2 fetch",
-            step="local_specter2_fill",
+            "Local SPECTER2 will compute again the vectors an older encoder made"
+            if scope == "reencode"
+            else "Local SPECTER2 will compute cached vectors for papers still missing after S2 fetch",
+            step="local_specter2_reencode" if scope == "reencode" else "local_specter2_fill",
             data={
                 "candidate_papers": total,
                 "s2_terminal_misses": local_fill_counts,
@@ -392,33 +416,25 @@ def run_embedding_computation(
         skipped_empty = 0
         error_types: dict[str, int] = {}
         error_details_logged = 0
-        batch_size = 16
+        # One paper at a time, in slices, giving way to the user between papers
+        # (ledger 121 step 4). A user-started run never yields; it is still sliced.
+        from time import monotonic
 
-        # A small machine: one paper at a time, in slices, giving way to the
-        # user between papers (ledger 121 step 4). A user-started run never
-        # yields; it is still sliced.
-        from alma.ai.providers import ONNX_BACKEND
+        from alma.api.scheduler import get_job_trigger_source, make_background_cancel_check
 
-        small = getattr(provider, "backend", None) == ONNX_BACKEND
+        batch_size = 1
+        slice_started = monotonic()
         yield_sink: dict[str, str] = {}
-        should_stop = None
-        if small:
-            from time import monotonic
-
-            from alma.api.scheduler import get_job_trigger_source, make_background_cancel_check
-
-            batch_size = 1
-            slice_started = monotonic()
-            should_stop = make_background_cancel_check(
-                conn,
-                job_id,
-                _FILL_OPERATION_KEY,
-                lambda _job: False,  # the user-cancel branch below keeps its own ending
-                trigger_source=get_job_trigger_source(job_id),
-                sink=yield_sink,
-                budget_source=None,  # local work spends no provider quota
-                min_interval_s=0.0,
-            )
+        should_stop = make_background_cancel_check(
+            conn,
+            job_id,
+            REENCODE_OPERATION_KEY if scope == "reencode" else _FILL_OPERATION_KEY,
+            lambda _job: False,  # the user-cancel branch below keeps its own ending
+            trigger_source=get_job_trigger_source(job_id),
+            sink=yield_sink,
+            budget_source=None,  # local work spends no provider quota
+            min_interval_s=0.0,
+        )
         sliced = False
         yielded = False
         # Computed but not stored, each with its reason (`store_local_vectors`).
@@ -480,13 +496,12 @@ def run_embedding_computation(
                     },
                 )
                 return
-            if small:
-                if should_stop is not None and should_stop():
-                    yielded = True
-                    break
-                if processed >= SMALL_BACKEND_SLICE_PAPERS or monotonic() - slice_started >= SMALL_BACKEND_SLICE_SECONDS:
-                    sliced = True
-                    break
+            if should_stop():
+                yielded = True
+                break
+            if processed >= FILL_SLICE_PAPERS or monotonic() - slice_started >= FILL_SLICE_SECONDS:
+                sliced = True
+                break
 
             chunk = rows[i:i + batch_size]
             payload: list[tuple[sqlite3.Row, str]] = []
@@ -618,7 +633,7 @@ def run_embedding_computation(
             )
         elif sliced:
             result["slice"] = {"embedded": processed, "left": left}
-            stopped_early = f"; {left} left, next slice in {int(SMALL_BACKEND_SLICE_PAUSE_S)} s"
+            stopped_early = f"; {left} left, next slice in {int(FILL_SLICE_PAUSE_S)} s"
         set_job_status(
             job_id,
             status="completed",
@@ -634,19 +649,24 @@ def run_embedding_computation(
         )
         if sliced and left > 0:
             # Booked after this job's own ending, so the launcher starts a new
-            # job instead of joining this one. After a yield nothing is booked:
-            # the idle tick starts the fill again when the app is idle.
+            # job instead of joining this one, named as this one's child. After a
+            # yield nothing is booked: the idle tick starts the work again.
             from datetime import timedelta
 
             from alma.services import embedding_chain
 
-            embedding_chain.schedule_post_s2_chain(
+            next_slice = (
+                embedding_chain.schedule_local_reencode
+                if scope == "reencode"
+                else embedding_chain.schedule_post_s2_chain
+            )
+            next_slice(
                 conn,
                 trigger_reason="local_fill_slice",
                 parent_job_id=job_id,
                 limit=limit,
                 target_paper_ids=target_ids or None,
-                start_after=timedelta(seconds=SMALL_BACKEND_SLICE_PAUSE_S),
+                start_after=timedelta(seconds=FILL_SLICE_PAUSE_S),
             )
     except Exception as exc:
         logger.exception("Embedding computation failed: %s", exc)

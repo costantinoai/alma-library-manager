@@ -536,7 +536,9 @@ def upsert_specter2_vector(
         ON CONFLICT(paper_id, model) DO UPDATE SET
             embedding  = excluded.embedding,
             source     = excluded.source,
-            created_at = excluded.created_at
+            created_at = excluded.created_at,
+            -- An S2 vector is no local encoder's: a replaced local row loses its mark.
+            encoder    = NULL
         WHERE publication_embeddings.source != ?
         """,
         (

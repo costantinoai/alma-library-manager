@@ -439,24 +439,131 @@ def schedule_post_s2_chain(
     user already opted in by configuring the local provider AND a paper
     was inserted, so there's clear intent.
     """
+    target_ids = normalize_id_list(target_paper_ids)
+    return _schedule_local_run(
+        conn,
+        scope="missing",
+        operation_key=_LOCAL_FILL_OPERATION_KEY,
+        job_id_prefix="auto_local_specter2",
+        chain_step="local_specter2_fill",
+        what="Local SPECTER2 fill",
+        count=lambda: _count_local_specter2_candidates(conn, target_paper_ids=target_ids or None),
+        chain_id=chain_id,
+        trigger_reason=trigger_reason,
+        parent_trigger_source=parent_trigger_source,
+        parent_job_id=parent_job_id,
+        limit=limit,
+        target_ids=target_ids,
+        start_after=start_after,
+    )
+
+
+def count_local_reencode_candidates(
+    conn: sqlite3.Connection,
+    *,
+    target_paper_ids: list[str] | tuple[str, ...] | None = None,
+) -> int:
+    """Papers whose local vector an older encoder made (`embeddings.local_reencode_due_sql`)."""
+    from alma.services.embeddings import local_reencode_due_sql
+
+    due_sql, params = local_reencode_due_sql("p")
+    target_ids = normalize_id_list(target_paper_ids)
+    target_clause = ""
+    if target_ids:
+        target_clause = f"AND p.id IN ({','.join('?' for _ in target_ids)})"
+        params = [*params, *target_ids]
+    row = conn.execute(
+        f"""
+        SELECT COUNT(*)
+        FROM papers p
+        WHERE {due_sql}
+        AND {maintained_paper_sql("p")}
+        {target_clause}
+        AND COALESCE(NULLIF(TRIM(p.title), ''), '') != ''
+        AND COALESCE(NULLIF(TRIM(p.abstract), ''), '') != ''
+        """,
+        params,
+    ).fetchone()
+    return int(row[0] or 0)
+
+
+def schedule_local_reencode(
+    conn: sqlite3.Connection,
+    *,
+    chain_id: str | None = None,
+    trigger_reason: str = "coverage_sweep",
+    parent_trigger_source: str | None = None,
+    parent_job_id: str | None = None,
+    limit: int | None = None,
+    target_paper_ids: list[str] | tuple[str, ...] | None = None,
+    start_after: timedelta | None = None,
+) -> dict[str, Any]:
+    """Queue the operation that computes again every local vector an older encoder made.
+
+    Every install runs it once, with no guess about which machine wrote what:
+    a local vector stored before the encoder was recorded (torch, or the 8-bit
+    ONNX model of the retired lite image) is replaced through
+    `embeddings.store_local_vectors`, which marks it. Same rules as the fill:
+    only with local SPECTER2 active, in slices that each name the one before as
+    parent, giving way to the owner. The local fill check starts it when the
+    fill has nothing left (`scheduler.local_fill_check_periodic`).
+    """
+    from alma.services.embeddings import REENCODE_OPERATION_KEY
+
+    target_ids = normalize_id_list(target_paper_ids)
+    return _schedule_local_run(
+        conn,
+        scope="reencode",
+        operation_key=REENCODE_OPERATION_KEY,
+        job_id_prefix="auto_local_reencode",
+        chain_step="local_specter2_reencode",
+        what="Re-embedding of vectors from an older encoder",
+        count=lambda: count_local_reencode_candidates(conn, target_paper_ids=target_ids or None),
+        chain_id=chain_id,
+        trigger_reason=trigger_reason,
+        parent_trigger_source=parent_trigger_source,
+        parent_job_id=parent_job_id,
+        limit=limit,
+        target_ids=target_ids,
+        start_after=start_after,
+    )
+
+
+def _schedule_local_run(
+    conn: sqlite3.Connection,
+    *,
+    scope: str,
+    operation_key: str,
+    job_id_prefix: str,
+    chain_step: str,
+    what: str,
+    count: Callable[[], int],
+    chain_id: str | None,
+    trigger_reason: str,
+    parent_trigger_source: str | None,
+    parent_job_id: str | None,
+    limit: int | None,
+    target_ids: list[str],
+    start_after: timedelta | None,
+) -> dict[str, Any]:
+    """Queue one local SPECTER2 run (`embeddings.run_embedding_computation` with ``scope``).
+
+    Skips without local SPECTER2 or without candidates; joins a run already in
+    flight under the same operation key.
+    """
     chain_id = chain_id or _new_chain_id()
     scheduled: list[str] = []
-    target_ids = normalize_id_list(target_paper_ids)
     local_limit = None if limit is None else max(1, int(limit))
 
     if not _has_local_specter2_provider(conn):
-        from alma.core.compute_profile import is_light
-
         return {
             "chain_id": chain_id,
             "scheduled_jobs": scheduled,
-            "skipped": "light_mode" if is_light(conn) else "no_local_specter2",
+            "skipped": "no_local_specter2",
             "target_paper_ids": target_ids,
         }
 
-    candidates = _count_local_specter2_candidates(
-        conn, target_paper_ids=target_ids or None
-    )
+    candidates = count()
     if candidates == 0:
         return {
             "chain_id": chain_id,
@@ -476,7 +583,7 @@ def schedule_post_s2_chain(
         def _run() -> Any:
             return run_embedding_computation(
                 job_id,
-                scope="missing",
+                scope=scope,
                 limit=local_limit,
                 target_paper_ids=target_ids,
                 set_job_status=set_job_status,
@@ -487,18 +594,15 @@ def schedule_post_s2_chain(
         return _run
 
     job_id = _schedule_with_envelope(
-        operation_key=target_scoped_operation_key(_LOCAL_FILL_OPERATION_KEY, target_ids),
-        job_id_prefix="auto_local_specter2",
+        operation_key=target_scoped_operation_key(operation_key, target_ids),
+        job_id_prefix=job_id_prefix,
         chain_id=chain_id,
-        chain_step="local_specter2_fill",
+        chain_step=chain_step,
         trigger_source=_hop_trigger(trigger_reason, parent_trigger_source),
         parent_job_id=parent_job_id,
-        queued_message=(
-            f"Local SPECTER2 fill auto-queued for "
-            f"{min(candidates, local_limit or candidates)} candidate(s)"
-        ),
-        # A small machine works in slices: the next one starts after a short
-        # breath, so a waiting job gets its turn (`embeddings.SMALL_BACKEND_SLICE_PAUSE_S`).
+        queued_message=f"{what} auto-queued for {min(candidates, local_limit or candidates)} candidate(s)",
+        # The work goes in slices: the next one starts after a short breath,
+        # so a waiting job gets its turn (`embeddings.FILL_SLICE_PAUSE_S`).
         start_after=start_after,
         runner_factory=_runner_factory,
         log_data={
