@@ -13,9 +13,8 @@ reads); never on the retrieval layer, which depends on this one.
 from __future__ import annotations
 
 import logging
-import math
 import sqlite3
-from collections import Counter, defaultdict
+from collections import defaultdict
 from typing import Any, NamedTuple
 
 from alma.core.scoring_math import clamp
@@ -297,6 +296,11 @@ def _tokenize_for_keywords(text: str) -> list[str]:
     return out
 
 
+def _seed_text(seed: dict) -> str:
+    """The title and abstract of a seed, as one text for the keyword tokenizer."""
+    return f"{seed.get('title', '')} {seed.get('abstract', '')}"
+
+
 def _seed_token_set(seed: dict) -> set[str]:
     """Distinct kept tokens for a seed's title + abstract (memoised per call)."""
     return set(_tokenize_for_keywords(f"{seed.get('title', '')} {seed.get('abstract', '')}"))
@@ -334,23 +338,29 @@ def _extract_keywords(
         return list(explicit or [])[:max_keywords]
 
     if background:
-        # Document frequency across the broader corpus (background may
-        # itself include `seeds` — that's fine; the score is monotonic
-        # in the ratio).
-        bg_doc_freq: dict[str, int] = {}
-        bg_total_docs = max(1, len(background))
-        for bg_seed in background:
-            for t in _seed_token_set(bg_seed):
-                bg_doc_freq[t] = bg_doc_freq.get(t, 0) + 1
+        # scikit-learn's TF-IDF with the seeds' own tokens as the vocabulary:
+        # document frequency comes from the background corpus (which may
+        # itself include `seeds`), and a token the background never uses
+        # gets the smoothed idf ln((n + 1) / 1) + 1, the rarest possible.
+        # The seeds are one document, so a token's weight is its count over
+        # all seeds times its idf; dividing by the seeds' token total makes
+        # that count a frequency.
+        from sklearn.feature_extraction.text import TfidfVectorizer
 
-        scored: list[tuple[float, str]] = []
+        vectorizer = TfidfVectorizer(
+            tokenizer=_tokenize_for_keywords,
+            lowercase=False,
+            token_pattern=None,
+            vocabulary=sorted(counts),
+            smooth_idf=True,
+            norm=None,
+        ).fit(_seed_text(bg_seed) for bg_seed in background)
+        weights = vectorizer.transform([" ".join(_seed_text(seed) for seed in seeds)]).toarray()[0]
         seed_total = sum(counts.values()) or 1
-        for token, freq in counts.items():
-            df = bg_doc_freq.get(token, 0)
-            # IDF with +1 smoothing in both numerator and denominator.
-            idf = math.log((bg_total_docs + 1) / (df + 1)) + 1.0
-            tf = freq / seed_total
-            scored.append((tf * idf, token))
+        scored = [
+            (float(weight) / seed_total, token)
+            for token, weight in zip(vectorizer.get_feature_names_out(), weights)
+        ]
         scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
         words = [token for _, token in scored]
     else:
@@ -1229,46 +1239,35 @@ def _cluster_seed_papers_lexical(
     if len(seeds) == 1:
         return [{"seeds": list(seeds), "centroid": None}]
 
-    seed_token_sets = [(seed, _seed_token_set(seed)) for seed in seeds]
-    seed_total = max(1, len(seeds))
+    # scikit-learn's TF-IDF over the seeds (smoothed idf, raw counts, no
+    # normalisation). Each seed is anchored by its most distinctive token,
+    # the highest count x idf in its own row; dividing by the seed's token
+    # total would not change which token wins. A token in every seed has
+    # idf exactly 1 (ln 1 + 1) and is skipped: those are the "neural /
+    # cortex" universal words the clusterer has to look past. The
+    # vocabulary is sorted, so argmax breaks a tie by the alphabetically
+    # first token, which keeps clusters stable between refreshes. A seed
+    # with no eligible token goes to "__misc__".
+    from sklearn.feature_extraction.text import TfidfVectorizer
 
-    # Document frequency across the whole seed set.
-    doc_freq: dict[str, int] = {}
-    for _, tokens in seed_token_sets:
-        for tok in tokens:
-            doc_freq[tok] = doc_freq.get(tok, 0) + 1
-
-    # Pick each seed's most distinctive token: highest tf*idf within
-    # the seed itself, with a floor on idf so a token that appears in
-    # every seed (idf≈0) cannot be an anchor — those tokens get pushed
-    # below any halfway-distinctive runner-up.
     groups: dict[str, list[dict]] = defaultdict(list)
-    for seed, tokens in seed_token_sets:
-        token_counts = Counter(
-            _tokenize_for_keywords(f"{seed.get('title', '')} {seed.get('abstract', '')}")
+    texts = [_seed_text(seed) for seed in seeds]
+    if not any(_tokenize_for_keywords(text) for text in texts):
+        groups["__misc__"].extend(seeds)
+    else:
+        vectorizer = TfidfVectorizer(
+            tokenizer=_tokenize_for_keywords,
+            lowercase=False,
+            token_pattern=None,
+            smooth_idf=True,
+            norm=None,
         )
-        if not token_counts:
-            groups["__misc__"].append(seed)
-            continue
-        seed_total_tokens = max(1, sum(token_counts.values()))
-        best_token = "__misc__"
-        best_score = -1.0
-        for token, freq in token_counts.items():
-            df = doc_freq.get(token, 0)
-            # Skip tokens that appear in every seed (common to everyone) —
-            # those are exactly the "neural / cortex" universal words
-            # the user wants the clusterer to look past.
-            if df >= seed_total:
-                continue
-            idf = math.log((seed_total + 1) / (df + 1)) + 1.0
-            tf = freq / seed_total_tokens
-            score = tf * idf
-            # Stable tiebreak by alphabetical order — keeps clusters
-            # from re-shuffling between refreshes when scores tie.
-            if score > best_score or (score == best_score and token < best_token):
-                best_token = token
-                best_score = score
-        groups[best_token].append(seed)
+        scores = vectorizer.fit_transform(texts).toarray()
+        tokens = vectorizer.get_feature_names_out()
+        scores[:, vectorizer.idf_ == 1.0] = 0.0
+        for seed, row in zip(seeds, scores):
+            best = int(np.argmax(row))
+            groups[str(tokens[best]) if row[best] > 0.0 else "__misc__"].append(seed)
 
     clusters: list[dict[str, Any]] = []
     for anchor, group in groups.items():

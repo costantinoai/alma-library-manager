@@ -32,9 +32,9 @@ fact (a 3-paper branch labelled "boost", a single empty alert window scored
    group count as one piece of evidence (offline Discovery evaluation, ledger
    126 step 4).
 
-Public packages first: the Wilson interval and the bootstrap are scipy's,
-imported inside the function so a request that never asks for them does not
-load scipy (it is a core dependency through scikit-learn).
+Public packages first: the Wilson interval, the bootstrap and the evenness
+entropy are scipy's, imported inside the function so a request that never asks
+for them does not load scipy (it is a core dependency through scikit-learn).
 """
 
 from __future__ import annotations
@@ -228,14 +228,15 @@ def shannon_evenness(counts: list[int]) -> float:
     entirely. 0 = one topic dominates; 1 = topics are perfectly even. Returns 0
     for fewer than two distinct topics (no diversity to speak of).
     """
+    from scipy.stats import entropy
+
     positive = [c for c in counts if c > 0]
     k = len(positive)
     if k < 2:
         return 0.0
-    total = sum(positive)
-    entropy = -sum((c / total) * math.log(c / total) for c in positive)
-    # Divide by the maximum possible entropy (log k) to normalize to [0, 1].
-    return round(entropy / math.log(k), 4)
+    # scipy normalises the counts to proportions; dividing by the maximum
+    # possible entropy (log k) puts the result in [0, 1].
+    return round(float(entropy(positive)) / math.log(k), 4)
 
 
 BOOTSTRAP_RESAMPLES = 2000

@@ -55,12 +55,20 @@ OFFLINE_UNAVAILABLE = ("retrieval",)
 
 
 def auc(positives: list[float], negatives: list[float]) -> float | None:
-    """P(a positive outranks a negative); ties count half. ``None`` if a side is empty."""
+    """P(a positive outranks a negative); ties count half. ``None`` if a side is empty.
+
+    ``sklearn.metrics.roc_auc_score`` on positives labelled 1 and negatives 0
+    (its trapezoid rule counts a tie as half), imported here so a request that
+    never evaluates does not load scikit-learn.
+    """
+
+    from sklearn.metrics import roc_auc_score
+
     if not positives or not negatives:
         return None
-    pos = np.asarray(positives, dtype=np.float64)[:, None]
-    neg = np.asarray(negatives, dtype=np.float64)[None, :]
-    return float(((pos > neg).sum() + 0.5 * (pos == neg).sum()) / (pos.size * neg.size))
+    labels = np.r_[np.ones(len(positives)), np.zeros(len(negatives))]
+    scores = np.r_[np.asarray(positives, dtype=np.float64), np.asarray(negatives, dtype=np.float64)]
+    return float(roc_auc_score(labels, scores))
 
 
 def auc_with_interval(
