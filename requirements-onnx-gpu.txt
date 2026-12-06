@@ -1,0 +1,12 @@
+# Runtime of local SPECTER2 on an NVIDIA GPU: ONNX Runtime's GPU build with the
+# CUDA and cuDNN runtime libraries as pip wheels (the `cuda` and `cudnn` extras;
+# onnxruntime.ai, CUDA Execution Provider). Installed only in an image built with
+# GPU=1 (amd64, the `-gpu` tag) or a bare-metal install that wants the GPU,
+# INSTEAD of requirements-onnx.txt: both packages provide the `onnxruntime`
+# module. It carries the CPU provider too, so a machine without a GPU runs on
+# the CPU. Mirrors `pyproject.toml` `[project.optional-dependencies].gpu`.
+#
+# 1.32.0 needs CUDA 13 (NVIDIA driver 580 or newer on the host). x86_64 only
+# here: on arm64 the plain package (requirements-onnx.txt) is the one measured.
+onnxruntime-gpu[cuda,cudnn]==1.32.0
+tokenizers==0.21.4

@@ -16,7 +16,7 @@
 # saved in .env, so a later run keeps them:
 #   ALMA_ALLOWED_ORIGINS  addresses you open ALMa at, beyond localhost and IPs
 #   BIND_ADDR             host address for the port (default 127.0.0.1)
-#   ALMA_IMAGE_TAG        exact image tag; or ALMA_VERSION + ALMA_FLAVOR (cpu|gpu|lite)
+#   ALMA_IMAGE_TAG        exact image tag; or ALMA_VERSION + ALMA_FLAVOR (cpu|gpu)
 #   OPENALEX_EMAIL        optional contact email
 # =============================================================================
 set -euo pipefail
@@ -187,9 +187,6 @@ detect_flavor() {
     fi
     warn "NVIDIA GPU detected but the NVIDIA Container Toolkit isn't registered with Docker." >&2
     warn "Install it to enable GPU acceleration: https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/" >&2
-  elif [ "$(uname -m)" = "armv7l" ] || [ "$(uname -m)" = "armv6l" ]; then
-    echo lite
-    return
   fi
   echo cpu
 }
@@ -197,7 +194,6 @@ detect_flavor() {
 flavor_of_tag() {  # TAG: the flavor it names, ignoring any pinned digest
   case "${1%%@*}" in
     *gpu*) echo gpu ;;
-    *lite*) echo lite ;;
     *) echo cpu ;;
   esac
 }
@@ -206,7 +202,8 @@ SAVED_TAG="$(env_get ALMA_IMAGE_TAG)"
 [ -n "$SAVED_TAG" ] || SAVED_TAG="$(carried_value ALMA_IMAGE_TAG)"
 TAG="${ALMA_IMAGE_TAG:-}"
 if [ -z "$TAG" ] && [ -z "${ALMA_VERSION:-}" ]; then
-  TAG="$SAVED_TAG"
+  # The lite image is retired: a saved `-lite` tag moves to the one CPU image.
+  TAG="${SAVED_TAG/-lite/}"
 fi
 if [ -z "$TAG" ]; then
   # A version pin moves the version only: the saved tag still names the flavor.
@@ -216,7 +213,6 @@ if [ -z "$TAG" ]; then
   TAG="${ALMA_VERSION:-stable}"
   case "$flavor" in
     gpu)  TAG="$TAG-gpu" ;;
-    lite) TAG="$TAG-lite" ;;
   esac
 fi
 

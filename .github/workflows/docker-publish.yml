@@ -1,26 +1,25 @@
 # Build and publish ALMa Docker images to GitHub Container Registry.
 #
 # Triggers:
-#   - push to main           publishes :latest, :latest-gpu, :latest-lite
-#   - push of a v* git tag   publishes :X.Y.Z and friends for every flavor
+#   - push to main           publishes :latest and :latest-gpu
+#   - push of a v* git tag   publishes :X.Y.Z and friends for both flavors
 #   - manual dispatch        ad-hoc rebuild of latest from current main
 #
-# Three image flavors are produced from a single Dockerfile:
-#   - normal (CPU torch, default)  no suffix; this is what `:latest` pulls.
-#   - normal (CUDA torch)          `-gpu` suffix; ~1.8 GB larger but
-#                                  accelerates SPECTER2 inference when
-#                                  the host has an NVIDIA GPU + the
-#                                  NVIDIA Container Toolkit.
-#   - lite                         `-lite` suffix; no torch / transformers
-#                                  / adapters; use on Raspberry Pi or
-#                                  other low-memory hosts.
+# One Dockerfile, one build argument (`GPU`), two flavors:
+#   - GPU=0 (default)  no suffix; plain ONNX Runtime (CPU). What `:latest`
+#                      and `:stable` pull; runs on a Raspberry Pi too.
+#   - GPU=1            `-gpu` suffix; ONNX Runtime's GPU build with the CUDA
+#                      and cuDNN libraries. Accelerates SPECTER2 when the
+#                      host has an NVIDIA GPU + the NVIDIA Container
+#                      Toolkit; runs on the CPU otherwise.
+# Both carry the same SPECTER2 model (ONNX, full precision) and the same
+# code: the app picks CUDA or the CPU at run time.
 #
-# The CPU+normal default keeps `:latest` small for the common case
-# (no host GPU). GPU users explicitly opt in via `:latest-gpu` /
-# `:X.Y.Z-gpu`, or via `setup.sh` which autodetects.
+# GPU users opt in via `:latest-gpu` / `:X.Y.Z-gpu`, or via `setup.sh`
+# which autodetects.
 #
-# Multi-arch: amd64+arm64 for the CPU/lite flavors; the GPU flavor is
-# amd64-only (Jetson-style ARM CUDA is out of scope for this repo).
+# Multi-arch: amd64+arm64 for the CPU flavor; the GPU flavor is amd64-only
+# (Jetson-style ARM CUDA is out of scope for this repo).
 #
 # Auth uses the built-in GITHUB_TOKEN with packages:write. After the
 # first successful publish, flip the GHCR package to public in the
@@ -49,18 +48,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - variant: normal
-            torch: cpu
+          - gpu: "0"
             suffix: ""
             platforms: linux/amd64,linux/arm64
-          - variant: normal
-            torch: cuda
+          - gpu: "1"
             suffix: "-gpu"
             platforms: linux/amd64
-          - variant: lite
-            torch: cpu
-            suffix: "-lite"
-            platforms: linux/amd64,linux/arm64
 
     steps:
       - name: Checkout
@@ -80,8 +73,8 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       # Compute Docker tags from the git ref. The `flavor.suffix` adds
-      # `-lite` to every tag for the lite variant; `onlatest: true` makes
-      # sure `:latest-lite` exists alongside `:latest`.
+      # `-gpu` to every tag of the GPU flavor; `onlatest: true` makes
+      # sure `:latest-gpu` exists alongside `:latest`.
       - name: Compute image tags
         id: meta
         uses: docker/metadata-action@v5
@@ -108,9 +101,8 @@ jobs:
           platforms: ${{ matrix.platforms }}
           push: true
           build-args: |
-            VARIANT=${{ matrix.variant }}
-            TORCH_VARIANT=${{ matrix.torch }}
+            GPU=${{ matrix.gpu }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=${{ matrix.variant }}-${{ matrix.torch }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.variant }}-${{ matrix.torch }}
+          cache-from: type=gha,scope=gpu-${{ matrix.gpu }}
+          cache-to: type=gha,mode=max,scope=gpu-${{ matrix.gpu }}

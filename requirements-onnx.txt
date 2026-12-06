@@ -1,12 +1,15 @@
-# Runtime of the converted SPECTER2 model (ONNX, 8-bit) in the `-lite` image.
-# Installed in lite only: the normal image runs SPECTER2 on torch.
+# Runtime of local SPECTER2 (the converted ONNX model, full precision): the CPU
+# build of ONNX Runtime. Installed in every image built with GPU=0 (the default,
+# amd64 and arm64) and in a bare-metal install. Mirrors `pyproject.toml`
+# `[project.optional-dependencies].ai`.
 # Both ship wheels for linux x86_64 and aarch64 (the Pi) on Python 3.11.
 #
-# onnxruntime is pinned to the version MEASURED on ARM. With 1.32.0 the same
-# model file gave wrong vectors in the arm64 image (cosine to Semantic
-# Scholar's vectors about -0.07 instead of 0.99; ledger 121, 2026-12-01), while
-# 1.32.0 on x86_64 and 1.19.2 on arm64 are right. Do not raise it without
-# embedding a paper inside the arm64 image: the model's self-test at first load
-# refuses a runtime that computes wrong vectors, it does not make it right.
+# onnxruntime is pinned to the version MEASURED on ARM. With 1.32.0 the 8-bit
+# model of the retired lite image gave wrong vectors in the arm64 image (cosine
+# to Semantic Scholar's vectors about -0.07 instead of 0.99; ledger 121,
+# 2026-12-01), while 1.32.0 on x86_64 and 1.19.2 on arm64 were right. Do not
+# raise it without embedding a paper inside the arm64 image: the model's
+# self-test at first load refuses a runtime that computes wrong vectors, it does
+# not make it right.
 onnxruntime==1.19.2
 tokenizers==0.21.4

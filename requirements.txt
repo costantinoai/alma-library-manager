@@ -1,7 +1,7 @@
-# Backwards-compatible umbrella file — installs everything the
-# `normal` Docker variant uses. Prefer `requirements-core.txt` +
-# `requirements-ai.txt` directly when you want the split (e.g. inside
-# the Dockerfile). Keep in sync with pyproject.toml.
+# Umbrella file: everything a CPU install of ALMa uses. Prefer
+# `requirements-core.txt` + `requirements-onnx.txt` (or `requirements-onnx-gpu.txt`
+# for an NVIDIA GPU) directly when you want the split (e.g. inside the
+# Dockerfile). Keep in sync with pyproject.toml.
 
 -r requirements-core.txt
--r requirements-ai.txt
+-r requirements-onnx.txt

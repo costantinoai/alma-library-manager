@@ -1,12 +1,10 @@
-# Core ALMa runtime dependencies — installed in BOTH the `normal` and
-# `lite` Docker variants. This list mirrors `pyproject.toml`
-# `[project.dependencies]` + the `[import]` extra.
+# Core ALMa runtime dependencies, installed in every image. This list
+# mirrors `pyproject.toml` `[project.dependencies]` + the `[import]` extra.
 #
-# The split between core and AI exists so the `lite` Docker variant
-# (suitable for low-memory hosts like Raspberry Pi) can ship without
-# the ~1.5 GB torch/transformers stack. Clustering (scikit-learn's
-# HDBSCAN, umap-learn) is core: Discovery groups the Library into
-# branches on stored vectors in every compute profile.
+# The SPECTER2 runtime is separate (requirements-onnx.txt for the CPU,
+# requirements-onnx-gpu.txt for an NVIDIA GPU): the GPU build flag picks one.
+# Clustering (scikit-learn's HDBSCAN, umap-learn) is core: Discovery groups
+# the Library into branches on stored vectors.
 # Keep this file in sync with pyproject.toml.
 
 # --- Web framework ---
@@ -49,7 +47,7 @@ curl_cffi>=0.7; platform_machine == "x86_64" or platform_machine == "aarch64"
 bibtexparser>=1.4.0
 pyzotero>=1.5.0
 
-# --- Text similarity and clustering, needed in every compute profile:
+# --- Text similarity and clustering:
 #     TF-IDF (lexical scoring, term branches) and UMAP + HDBSCAN (vector
 #     branches of the Library; HDBSCAN is scikit-learn's, umap-learn
 #     brings numba). ---

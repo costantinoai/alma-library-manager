@@ -13,11 +13,11 @@
 # Usage: the installer sets this up when it finds a GPU. By hand, in .env:
 #   COMPOSE_FILE=docker-compose.yml:docker-compose.gpu.yml
 #
-# Verify the container saw the GPU:
-#   docker exec alma python -c "import torch; print(torch.cuda.is_available())"
-# Should print `True`. If False, the runtime device-resolver in
-# `discovery.similarity.SpecterEmbedder` falls back to CPU and the rest
-# of the app still works — GPU passthrough is purely an acceleration.
+# Verify the container saw the GPU: Settings → AI shows "GPU (CUDA)" once
+# the first vector is computed, and the fill's Activity log names the
+# device. Without a GPU the SPECTER2 model runs on the CPU
+# (`alma.discovery.onnx_embedder.execution_providers`) and the rest of the
+# app works the same — GPU passthrough is purely an acceleration.
 # =============================================================================
 services:
   alma:

@@ -6,23 +6,16 @@
 #
 #   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 #
-# Variants — choose with the ALMA_VARIANT env var:
-#   ALMA_VARIANT=normal (default)  full AI stack (~2 GB image after build)
-#   ALMA_VARIANT=lite              no torch / transformers / hdbscan / umap,
-#                                  always in light mode (no AI, no heavy
-#                                  compute); for Raspberry Pi and small hosts.
+# One image; the GPU build flag picks the ONNX Runtime it installs:
+#   ALMA_GPU=0 (default)  plain onnxruntime (CPU), amd64 and arm64.
+#   ALMA_GPU=1            onnxruntime-gpu with the CUDA libraries (amd64 only);
+#                         add docker-compose.gpu.yml to pass the GPU through.
 # =============================================================================
 services:
   alma:
-    image: alma:${ALMA_VARIANT:-normal}
+    image: alma:local
     build:
       context: .
       dockerfile: Dockerfile
       args:
-        VARIANT: ${ALMA_VARIANT:-normal}
-        # `cpu` (default) installs PyTorch's CPU-only wheel — small, works
-        # everywhere, matches the published CPU tag. Set
-        # ALMA_TORCH_VARIANT=cuda to install the CUDA-capable wheel (~1.8 GB
-        # larger) so SPECTER2 can use a host GPU passed through with
-        # docker-compose.gpu.yml.
-        TORCH_VARIANT: ${ALMA_TORCH_VARIANT:-cpu}
+        GPU: ${ALMA_GPU:-0}

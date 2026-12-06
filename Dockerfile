@@ -1,5 +1,5 @@
 # =============================================================================
-# ALMa — Production Dockerfile (multi-variant: `normal` / `lite`)
+# ALMa — Production Dockerfile (one image, `GPU` build flag)
 # =============================================================================
 # Layout principle: keep the package source at /app in both builder and
 # runtime. This lets us install the package editable (`pip install -e .`)
@@ -7,29 +7,29 @@
 # at the project root) continue to resolve to /app, the same location the
 # Settings UI writes to via python-dotenv's set_key.
 #
-# Two variants, controlled by the `VARIANT` build arg:
-#   - VARIANT=normal (default) — adds transformers + adapters on top of
-#     core. This pulls torch transitively (~1.5 GB) and unlocks the
-#     local SPECTER2 encoder so embeddings can be computed without a
-#     cloud API. Use this on a desktop / server with ≥4 GB RAM.
-#   - VARIANT=lite             — core only. No torch / transformers /
-#     adapters. Discovery branches (UMAP + HDBSCAN), the Insights
-#     Graph (UMAP), and TF-IDF similarity all still work — those
-#     deps live in core. The embedding encoder is SPECTER2 converted to
-#     ONNX with 8-bit weights (stage 1b, about 110 MB, ONNX Runtime): it
-#     covers the papers Semantic Scholar has no vector for, without
-#     torch. Suitable for Raspberry Pi or other low-memory hosts.
+# One image, one code path. Local SPECTER2 is the model converted to ONNX at
+# full precision (stage 1b, about 440 MB), run by ONNX Runtime; no torch. The
+# app picks the execution provider at run time from what ONNX Runtime offers
+# (`alma.discovery.onnx_embedder.execution_providers`): CUDA when present, the
+# CPU otherwise. The `GPU` build argument only chooses which ONNX Runtime is
+# installed:
+#   - GPU=0 (default) — plain `onnxruntime` (CPU). Small; amd64 and arm64
+#     (the Raspberry Pi). What `:latest` and `:stable` pull.
+#   - GPU=1           — `onnxruntime-gpu[cuda,cudnn]` (amd64 only), with the
+#     CUDA and cuDNN runtime libraries as pip wheels. Runs on the CPU too
+#     when the host has no GPU. Published with the `-gpu` tag suffix.
 #
 # Build:
-#   docker build --build-arg VARIANT=normal -t alma:normal .
-#   docker build --build-arg VARIANT=lite   -t alma:lite   .
-# Or via compose: see docker-compose.build.yml + the ALMA_VARIANT env var.
+#   docker build -t alma .
+#   docker build --build-arg GPU=1 -t alma:gpu .
+# Or via compose: see docker-compose.build.yml + the ALMA_GPU env var.
 #
 # Image contents (read-only):
 #   /app/src/                 Python source (editable-installed into venv)
 #   /app/pyproject.toml       Needed for the editable install to remain valid
 #   /app/frontend/dist/       Built React SPA, served by FastAPI
-#   /opt/venv                 Pinned dependencies (variant-dependent)
+#   /opt/venv                 Pinned dependencies
+#   /opt/alma/models/         SPECTER2 as ONNX, with its license and checksums
 #
 # NEVER baked into the image:
 #   .env                      Secrets — bind-mounted from host at runtime
@@ -41,9 +41,6 @@
 # -----------------------------------------------------------------------------
 # Stage 1: Frontend — Build the React SPA
 # -----------------------------------------------------------------------------
-# The image variant (see above). Declared before the first FROM so the last stage can be chosen by it.
-ARG VARIANT=normal
-
 FROM node:20-slim AS frontend
 
 WORKDIR /frontend
@@ -56,19 +53,15 @@ COPY frontend/ ./
 RUN npm run build:docker
 
 # -----------------------------------------------------------------------------
-# Stage 1b: SPECTER2 as ONNX, for the lite variant
+# Stage 1b: SPECTER2 as ONNX
 # -----------------------------------------------------------------------------
-# The lite image has no torch, so it carries SPECTER2 converted to ONNX with
-# 8-bit weights (`scripts/build_specter2_onnx.py`): a Raspberry Pi computes the
-# embedding of a paper Semantic Scholar has no vector for. The conversion needs
-# torch once, here, on the BUILD machine's own platform: the resulting file is
-# the same for every target, and running torch under emulation would take
-# hours. The folder it writes holds the model, its tokenizer, their checksums,
+# Every image carries SPECTER2 converted to ONNX at full precision
+# (`scripts/build_specter2_onnx.py`). The conversion needs torch once, here, on
+# the BUILD machine's own platform: the resulting file is the same for every
+# target, and running torch under emulation would take hours. The folder it
+# writes holds the model, its tokenizer, a self-test vector, their checksums,
 # the Apache 2.0 text and the statement of changes (third_party/specter2-onnx).
-# For the normal variant the stage leaves an empty folder.
 FROM --platform=$BUILDPLATFORM python:3.11-slim AS onnx-model
-
-ARG VARIANT=normal
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -77,39 +70,22 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /build
 COPY requirements-onnx-build.txt ./
-RUN if [ "$VARIANT" = "lite" ]; then \
-        pip install --no-cache-dir \
-            --index-url https://download.pytorch.org/whl/cpu \
-            --extra-index-url https://pypi.org/simple \
-            -r requirements-onnx-build.txt ; \
-    fi
+RUN pip install --no-cache-dir \
+        --index-url https://download.pytorch.org/whl/cpu \
+        --extra-index-url https://pypi.org/simple \
+        -r requirements-onnx-build.txt
 COPY scripts/build_specter2_onnx.py ./scripts/
 COPY third_party/specter2-onnx/ ./third_party/specter2-onnx/
-RUN mkdir -p /opt/alma/models && \
-    if [ "$VARIANT" = "lite" ]; then \
-        python scripts/build_specter2_onnx.py /opt/alma/models/specter2-onnx ; \
-    fi
+RUN python scripts/build_specter2_onnx.py /opt/alma/models/specter2-onnx
 
 # -----------------------------------------------------------------------------
 # Stage 2: Builder — Install Python dependencies into a venv
 # -----------------------------------------------------------------------------
 FROM python:3.11-slim AS builder
 
-# Variant selector. `normal` includes the AI stack; `lite` skips it.
-ARG VARIANT=normal
-
-# Torch wheelhouse selector for the `normal` variant.
-#   cpu (default) → PyTorch's CPU-only wheelhouse; ~1.8 GB smaller
-#                   image, no GPU acceleration even with passthrough.
-#                   This is the default so `:latest` on GHCR is small
-#                   for the common host (no NVIDIA GPU).
-#   cuda          → PyPI default; ships a CUDA-built torch that works
-#                   on CPU when no GPU is present and accelerates
-#                   SPECTER2 inference automatically when the host
-#                   exposes an NVIDIA device. Published as the
-#                   `-gpu` tag flavor.
-# Ignored when VARIANT=lite (no torch installed in lite).
-ARG TORCH_VARIANT=cpu
+# 0 = plain onnxruntime (CPU), 1 = onnxruntime-gpu with the CUDA libraries (amd64 only).
+ARG GPU=0
+ARG TARGETARCH
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -117,9 +93,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 
 # Build deps for native wheels (numpy/scikit-learn/umap-learn).
-# Most ship manylinux wheels, but g++ keeps fallbacks safe. Even the
-# lite variant builds numpy from source on some ARM hosts, so keep
-# the toolchain in the builder stage regardless of variant.
+# Most ship manylinux wheels, but g++ keeps fallbacks safe: some ARM
+# hosts build numpy from source.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         gcc \
         g++ \
@@ -129,33 +104,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 
-# Install third-party deps in two layers so the cache stays warm even
-# when toggling variants. Core deps come first (always installed); the
-# AI layer is conditional.
+# Install third-party deps in two layers so the cache stays warm when
+# toggling GPU: core deps first, then the ONNX Runtime the flag picks.
 WORKDIR /app
 COPY requirements-core.txt ./
 RUN pip install --no-cache-dir -r requirements-core.txt
 
-COPY requirements-ai.txt requirements-onnx.txt ./
-RUN if [ "$VARIANT" = "normal" ]; then \
-        if [ "$TORCH_VARIANT" = "cpu" ]; then \
-            echo "[alma:normal] Installing torch from PyTorch CPU-only wheelhouse" ; \
-            pip install --no-cache-dir \
-                --index-url https://download.pytorch.org/whl/cpu \
-                --extra-index-url https://pypi.org/simple \
-                -r requirements-ai.txt ; \
-        elif [ "$TORCH_VARIANT" = "cuda" ]; then \
-            echo "[alma:normal] Installing torch from PyPI default (CUDA-capable; runs on CPU when no GPU)" ; \
-            pip install --no-cache-dir -r requirements-ai.txt ; \
-        else \
-            echo "ERROR: Unknown TORCH_VARIANT='$TORCH_VARIANT'. Expected 'cuda' or 'cpu'." >&2 ; \
-            exit 1 ; \
-        fi ; \
-    elif [ "$VARIANT" = "lite" ]; then \
-        echo "[alma:lite] No torch: SPECTER2 runs on ONNX Runtime (requirements-onnx.txt)" ; \
+COPY requirements-onnx.txt requirements-onnx-gpu.txt ./
+RUN if [ "$GPU" = "0" ]; then \
         pip install --no-cache-dir -r requirements-onnx.txt ; \
+    elif [ "$GPU" = "1" ] && [ "$TARGETARCH" = "amd64" ]; then \
+        pip install --no-cache-dir -r requirements-onnx-gpu.txt ; \
     else \
-        echo "ERROR: Unknown VARIANT='$VARIANT'. Expected 'normal' or 'lite'." >&2 ; \
+        echo "ERROR: GPU='$GPU' on '$TARGETARCH'. Expected GPU=0, or GPU=1 on amd64." >&2 ; \
         exit 1 ; \
     fi
 
@@ -170,22 +131,21 @@ RUN pip install --no-cache-dir --no-deps -e .
 # -----------------------------------------------------------------------------
 FROM python:3.11-slim AS runtime
 
-# Re-declare in this stage so the runtime LABEL + ENV pick it up. Without
+# Re-declare in this stage so the runtime LABEL picks it up. Without
 # this, the ARG from the builder stage is invisible here.
-ARG VARIANT=normal
+ARG GPU=0
 
 LABEL org.opencontainers.image.title="ALMa" \
       org.opencontainers.image.description="ALMa — personal academic library with AI-powered discovery" \
       org.opencontainers.image.licenses="CC-BY-NC-4.0" \
       org.opencontainers.image.source="https://github.com/costantinoai/alma" \
-      alma.variant="${VARIANT}"
+      alma.gpu="${GPU}"
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PYTHONHASHSEED=random \
     PYTHONPYCACHEPREFIX=/tmp/pycache \
     ENVIRONMENT=production \
-    ALMA_VARIANT="${VARIANT}" \
     PATH="/opt/venv/bin:$PATH"
 
 # curl for the healthcheck; ca-certificates for TLS to upstream APIs.
@@ -201,8 +161,7 @@ WORKDIR /app
 # install in /opt/venv references /app/src — both paths exist here, so
 # imports resolve cleanly.
 COPY --from=builder /opt/venv /opt/venv
-# The converted SPECTER2 model with its license and statement of changes (lite);
-# an empty folder in the normal image.
+# The converted SPECTER2 model with its license and statement of changes.
 COPY --from=onnx-model /opt/alma/models /opt/alma/models
 COPY --from=builder /app/pyproject.toml ./pyproject.toml
 COPY --from=builder /app/src ./src
@@ -241,22 +200,9 @@ ENV DATA_DIR=/app/data \
 # requiring a host bind-mount.
 ENV ALMA_SETTINGS_PATH=/app/data/settings.json
 
-# HuggingFace cache. Local SPECTER2 (transformers + adapters) downloads
-# config + tokenizer + model weights from HF on first use. The default
-# `~/.cache/huggingface` lives under root's home (`/root/.cache`) which
-# is part of the read-only image layer — `transformers.AutoConfig.
-# from_pretrained` blows up with "Read-only file system" before it can
-# parse the config, surfacing as a misleading "Unrecognized model in
-# allenai/specter2_base" error. Routing the cache to the writable data
-# volume lets the model download once and persist across restarts.
-ENV HF_HOME=/app/data/.hf-cache \
-    TRANSFORMERS_CACHE=/app/data/.hf-cache \
-    HF_HUB_CACHE=/app/data/.hf-cache
-
 # numba cache. The graph endpoints import `umap`, whose layout kernels are
 # decorated `@numba.njit(cache=True)`. numba builds the on-disk cache locator
-# at IMPORT/decoration time (so NUMBA_DISABLE_JITCACHE, which only affects
-# call time, does NOT help). With appuser created `--no-create-home`,
+# at IMPORT/decoration time. With appuser created `--no-create-home`,
 # `$HOME` (/home/appuser) doesn't exist and NUMBA_CACHE_DIR is unset, so the
 # user-wide locator can't initialise and import fails with
 # `RuntimeError: cannot cache function 'rdist': no locator available` —
@@ -264,6 +210,14 @@ ENV HF_HOME=/app/data/.hf-cache \
 # cache at the writable data volume: import succeeds and the compiled kernels
 # persist across restarts, so the first partition build after a deploy is fast.
 ENV NUMBA_CACHE_DIR=/app/data/.numba-cache
+
+# glibc's malloc arenas are capped: by default every thread may get its own
+# arena, and freed memory stays in them. Measured in a Pi-shaped container (2
+# CPUs, 2 GiB, 69k papers; lens refresh, search, Feed and Health): the app held
+# 921 MiB after 5 minutes idle by default and 560 MiB with the cap, peaking at
+# 936 vs 606 MiB, with the same timings (Pi run 3 follow-up, 2026-11-08). One
+# image runs everywhere now, so the cap is in it.
+ENV MALLOC_ARENA_MAX=2
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
     CMD curl -fsS http://localhost:8000/api/v1/health || exit 1
@@ -280,20 +234,3 @@ CMD ["python", "-m", "uvicorn", "alma.api.app:app", \
      "--workers", "1", \
      "--proxy-headers", \
      "--forwarded-allow-ips", "*"]
-
-# -----------------------------------------------------------------------------
-# Per-variant tail. The last stage is what a plain `docker build` ships, so the
-# variant picks it. `-lite` (small hosts such as a Raspberry Pi) caps glibc's
-# malloc arenas: by default every thread may get its own arena, and freed memory
-# stays in them. Measured in a Pi-shaped container (2 CPUs, 2 GiB, 69k papers;
-# lens refresh, search, Feed and Health): the app held 921 MiB after 5 minutes
-# idle by default and 560 MiB with the cap, peaking at 936 vs 606 MiB, with the
-# same timings (Pi run 3 follow-up, 2026-11-08). The normal image is not capped
-# until a run shows the cap does not slow its multi-threaded AI work.
-# -----------------------------------------------------------------------------
-FROM runtime AS runtime-normal
-
-FROM runtime AS runtime-lite
-ENV MALLOC_ARENA_MAX=2
-
-FROM runtime-${VARIANT}

@@ -3,7 +3,7 @@
 # Deploy a released ALMa version to the local prod container.
 #
 #   scripts/deploy-prod.sh 0.22.0          # pull + replace + verify
-#   scripts/deploy-prod.sh 0.22.0 --lite   # force the lite flavor
+#   scripts/deploy-prod.sh 0.22.0 --gpu    # force the GPU flavor
 #   scripts/deploy-prod.sh stable          # release channel (Watchtower
 #                                          # then keeps it current)
 #
@@ -24,14 +24,13 @@ FLAVOR=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --gpu) FLAVOR="gpu" ;;
-    --lite) FLAVOR="lite" ;;
     --cpu) FLAVOR="cpu" ;;
     -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
     *) echo "Unknown option: $1"; exit 2 ;;
   esac
   shift
 done
-[[ "$VERSION" =~ ^([0-9]+\.[0-9]+\.[0-9]+|stable)$ ]] || { echo "Usage: scripts/deploy-prod.sh X.Y.Z|stable [--gpu|--lite|--cpu]"; exit 2; }
+[[ "$VERSION" =~ ^([0-9]+\.[0-9]+\.[0-9]+|stable)$ ]] || { echo "Usage: scripts/deploy-prod.sh X.Y.Z|stable [--gpu|--cpu]"; exit 2; }
 
 # ALMA_FLAVOR empty keeps the saved flavor; setup.sh autodetects only without one.
 ALMA_VERSION="$VERSION" ALMA_FLAVOR="$FLAVOR" bash "$(dirname "$0")/../setup.sh"

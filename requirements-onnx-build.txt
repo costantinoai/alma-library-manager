@@ -1,13 +1,14 @@
 # Build-time only: what `scripts/build_specter2_onnx.py` needs to convert SPECTER2
-# to ONNX for the `-lite` image (the `onnx-model` stage of the Dockerfile).
-# Nothing here reaches the final image. torch comes from the CPU wheelhouse.
+# to ONNX for every image (the `onnx-model` stage of the Dockerfile) or a
+# bare-metal install. Nothing here reaches the final image. torch comes from
+# the CPU wheelhouse.
 torch==2.4.1
 transformers==4.51.3
 adapters==1.2.0
 tokenizers==0.21.4
-# The converter and the quantiser are the pair the shipped model was measured with
-# (cosine to Semantic Scholar's vectors, ledger 121). The image RUNS the model on a
-# newer ONNX Runtime (requirements-onnx.txt); the file format is the same.
+# The converter and the runtime are the pair the shipped model was measured with
+# (cosine to torch and to Semantic Scholar's vectors, ledger 129 parity). The
+# self-test vector is computed with this onnxruntime.
 onnx==1.16.2
 onnxruntime==1.19.2
 # torch 2.4 is built against numpy 1.x.
