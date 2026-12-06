@@ -30,6 +30,7 @@ from alma.discovery.scoring import (
     load_settings as load_scoring_settings,
 )
 from alma.discovery.semantic_scholar import S2_SPECTER2_MODEL
+from alma.openalex.work_types import is_proposed_work_type
 from alma.services.s2_vectors import store_candidate_s2_vector
 
 from .. import library as library_app
@@ -1445,6 +1446,8 @@ def _refresh_lens_recommendations(
     rating_by_paper: dict[str, int] = {}
     actioned_paper_ids: set[str] = set()
     component_paper_ids: set[str] = set()
+    # Corpus papers of a work type Discovery never proposes (book chapters).
+    not_proposed_paper_ids: set[str] = set()
     # For a collection lens: which candidates are already IN the linked
     # collection (the only Library papers that stay hidden for this lens).
     in_linked_collection: set[str] = set()
@@ -1468,6 +1471,8 @@ def _refresh_lens_recommendations(
             rating_by_paper[str(row["id"])] = int(row["rating"] or 0)
             if is_component_row(row):
                 component_paper_ids.add(str(row["id"]))
+            if not is_proposed_work_type(row["work_type"]):
+                not_proposed_paper_ids.add(str(row["id"]))
         if lens_collection_id:
             member_rows = db.execute(
                 f"""SELECT paper_id FROM collection_items
@@ -1509,6 +1514,7 @@ def _refresh_lens_recommendations(
     skipped_duplicate_paper = 0
     skipped_low_score = 0
     skipped_component = 0
+    skipped_work_type = 0
     for candidate in ranked:
         # Every frozen candidate gets an exact policy probability. Lifecycle,
         # score-floor, and identity exclusions are deterministically
@@ -1530,11 +1536,19 @@ def _refresh_lens_recommendations(
         # A figure, SI file or peer review is hidden on every read, so a slot
         # given to one is a card the deck never shows. A candidate not yet in
         # the corpus is judged by its own DOI and type, the rule ingest applies.
+        # A merged candidate carries its OpenAlex type as ``type`` (merge.py).
         if paper_id in component_paper_ids or (
             not paper_id
-            and classify_component(candidate.get("doi"), candidate.get("work_type"))[0]
+            and classify_component(candidate.get("doi"), candidate.get("type"))[0]
         ):
             skipped_component += 1
+            continue
+        # A book chapter is never proposed; a lead not yet in the corpus is
+        # judged by the type its source reported.
+        if paper_id in not_proposed_paper_ids or (
+            not paper_id and not is_proposed_work_type(candidate.get("type"))
+        ):
+            skipped_work_type += 1
             continue
         paper_status = status_by_paper.get(paper_id, "tracked")
         if lens_collection_id:
@@ -1657,6 +1671,7 @@ def _refresh_lens_recommendations(
         "skipped_duplicate_at_save": skipped_duplicate_at_save,
         "skipped_low_score": skipped_low_score,
         "skipped_component": skipped_component,
+        "skipped_work_type": skipped_work_type,
         "min_score": min_score,
         "insertable": len(rec_rows),
     }

@@ -38,6 +38,7 @@ from alma.core.settings_helpers import (
 from alma.core.settings_helpers import upsert_discovery_setting
 from alma.core.sql_helpers import standalone_paper_sql
 from alma.core.time import utcnow
+from alma.openalex.work_types import proposed_work_type_sql
 
 from . import feed_monitors as monitor_app
 from . import library as library_app
@@ -577,14 +578,22 @@ def _insert_feed_item(
     # paper's popup. ONE gate here keeps every monitor loop DRY and also
     # protects retroactively (a paper re-classified as a component by the
     # backfill stops producing new feed items).
+    # A work type the Feed never proposes (a book chapter) is stored in the
+    # corpus but gets no feed item either.
     row = db.execute(
-        f"SELECT {standalone_paper_sql('p')} AS standalone FROM papers p WHERE p.id = ?",
+        f"SELECT {standalone_paper_sql('p')} AS standalone, "
+        f"{proposed_work_type_sql('p')} AS proposed FROM papers p WHERE p.id = ?",
         (paper_id,),
     ).fetchone()
-    if row is None or not row["standalone"]:
+    if row is None or not row["standalone"] or not row["proposed"]:
         if candidate_outcomes is not None:
-            # A missing row is a lost candidate; a subordinate one is stored.
-            reason = "paper_not_stored" if row is None else "non_standalone"
+            # A missing row is a lost candidate; a subordinate or unproposed one is stored.
+            if row is None:
+                reason = "paper_not_stored"
+            elif not row["standalone"]:
+                reason = "non_standalone"
+            else:
+                reason = "not_proposed_work_type"
             candidate_outcomes[reason] = candidate_outcomes.get(reason, 0) + 1
         return False
 
@@ -977,6 +986,8 @@ def list_feed_items(
     # alongside the `_insert_feed_item` gate: this also hides any historical
     # component row the backfill re-classified, with no feed_items deletion.
     where.append(standalone_paper_sql("p"))
+    # Book chapters are never proposed: this hides feed items written before the rule.
+    where.append(proposed_work_type_sql("p"))
     # Journal (venue) monitors are high-volume; they live on a dedicated Feed
     # surface so they never drown the author/topic/keyword inbox. Filter on the
     # row's effective monitor type BEFORE aggregation.

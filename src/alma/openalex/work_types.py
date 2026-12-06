@@ -72,6 +72,49 @@ EXCLUDED_WORK_TYPES: dict[str, str] = {
 }
 
 
+#: Ingested work types that the Feed and Discovery never propose, each with the
+#: reason. A work of such a type still enters the corpus (an import, a saved
+#: chapter, a reference) and still teaches taste once you save it; it is only
+#: never offered to you as a new suggestion.
+NOT_PROPOSED_WORK_TYPES: dict[str, str] = {
+    "book-chapter": "a chapter of a book, not a paper to follow (Andrea 2026-12-06)",
+}
+
+
+def is_proposed_work_type(work_type: str | None) -> bool:
+    """Whether the Feed and Discovery may offer a work of this OpenAlex type.
+
+    Parameters
+    ----------
+    work_type : str or None
+        The work's OpenAlex ``type``; None or empty when not known yet.
+
+    Returns
+    -------
+    bool
+        False only for a type in ``NOT_PROPOSED_WORK_TYPES``; an unknown type is
+        proposed (it is judged again once hydration fills it).
+    """
+    return str(work_type or "").strip().lower() not in NOT_PROPOSED_WORK_TYPES
+
+
+def proposed_work_type_sql(alias: str = "p") -> str:
+    """SQL predicate twin of :func:`is_proposed_work_type` for a ``papers`` alias.
+
+    Parameters
+    ----------
+    alias : str
+        The ``papers`` table alias.
+
+    Returns
+    -------
+    str
+        The predicate, without a leading ``AND``.
+    """
+    names = ", ".join(f"'{name}'" for name in NOT_PROPOSED_WORK_TYPES)
+    return f"LOWER(COALESCE({alias}.work_type, '')) NOT IN ({names})"
+
+
 def ingested_work_type_filter() -> str:
     """The OpenAlex filter clause that keeps only `INGESTED_WORK_TYPES`."""
     return "type:" + "|".join(INGESTED_WORK_TYPES)
