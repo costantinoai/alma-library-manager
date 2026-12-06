@@ -125,7 +125,7 @@ docs/
 *.txt
 !requirements.txt
 !requirements-core.txt
-!requirements-ai.txt
+!requirements-onnx-gpu.txt
 !requirements-onnx.txt
 !requirements-onnx-build.txt
 
@@ -190,7 +190,7 @@ node_modules/
 !frontend/package-lock.json
 !requirements.txt
 !requirements-core.txt
-!requirements-ai.txt
+!requirements-onnx-gpu.txt
 !requirements-onnx.txt
 !requirements-onnx-build.txt
 docker-compose*.yml
