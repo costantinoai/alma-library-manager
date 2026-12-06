@@ -472,31 +472,6 @@ def _resolve_raw_work_for_query(query: str) -> tuple[dict | None, str]:
     return None, "not_found"
 
 
-def _find_existing_paper(
-    db: sqlite3.Connection,
-    *,
-    openalex_id: str,
-    doi: str,
-    title: str,
-    year: int | None = None,
-) -> sqlite3.Row | None:
-    """Locate an existing paper row for search-result decoration.
-
-    The save path's own answer (`library.find_existing_paper_ids`), so a result
-    called new is never saved onto an existing paper (owner's release rule: one
-    owner per concept).
-    """
-    [paper_id] = library_app.find_existing_paper_ids(
-        db, [{"openalex_id": openalex_id, "doi": doi, "title": title, "year": year}]
-    )
-    if paper_id is None:
-        return None
-    return db.execute(
-        "SELECT id, status FROM papers WHERE id = ?",
-        (paper_id,),
-    ).fetchone()
-
-
 def _build_personal_scorer(db: sqlite3.Connection):
     settings = load_settings(db)
     positive, negative = get_rated_publications(db)

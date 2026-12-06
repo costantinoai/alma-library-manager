@@ -147,13 +147,6 @@ class FamilySpec:
     #:   [0, 1] and monotone, so it still cannot exceed the group's weight.
     combine: dict[str, str] = field(default_factory=dict)
 
-    @property
-    def default_weight(self) -> float:
-        """This family's share of its slider at the shipped defaults."""
-
-        return self.weight_default * self.weight_share
-
-
 # The ten families, in default-weight order. Every number that reaches a score
 # is declared here — there is no second place to look.
 #

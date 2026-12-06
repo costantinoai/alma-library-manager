@@ -938,24 +938,6 @@ def _count_uncoverable(conn: sqlite3.Connection, model: str | None = None) -> in
     return int((row["c"] if row else 0) or 0)
 
 
-def _count_canonical_orphans(conn: sqlite3.Connection) -> int:
-    """Papers whose ``canonical_paper_id`` points at a non-existent row.
-
-    No internal swallow — the caller runs this through ``_safe_assess`` (H-2), so
-    a failure is logged loudly and surfaced as an ``error`` state, not a silent 0.
-    """
-    row = conn.execute(
-        """
-        SELECT COUNT(*) AS c FROM papers p
-        WHERE COALESCE(NULLIF(TRIM(p.canonical_paper_id), ''), '') != ''
-          AND NOT EXISTS (
-              SELECT 1 FROM papers c WHERE c.id = p.canonical_paper_id
-          )
-        """
-    ).fetchone()
-    return int((row["c"] if row else 0) or 0)
-
-
 # --------------------------------------------------------------------------
 # The canonical assessor
 # --------------------------------------------------------------------------

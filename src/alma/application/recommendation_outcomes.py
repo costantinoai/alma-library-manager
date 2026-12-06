@@ -157,17 +157,6 @@ class RecommendationOutcome:
     def is_seen(self) -> bool:
         return self.impression_at is not None
 
-    @property
-    def has_known_propensity(self) -> bool:
-        return bool(
-            self.exploration
-            and self.inclusion_probability is not None
-            and self.position_probability is not None
-            and self.inclusion_probability > 0
-            and self.position_probability > 0
-        )
-
-
 def build_recommendation_outcomes(
     db: sqlite3.Connection, *, since: str | None = None
 ) -> list[RecommendationOutcome]:

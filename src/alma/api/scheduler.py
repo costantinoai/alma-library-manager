@@ -1069,12 +1069,6 @@ def periodic_run_job_id(base: str) -> str:
     return f"{base}_{uuid.uuid4().hex[:10]}"
 
 
-def current_periodic_run_id() -> str | None:
-    """The Activity id of the periodic run this thread is inside, if any."""
-    run = _PERIODIC_RUN.get()
-    return str(run["op_id"]) if run else None
-
-
 def note_periodic_skip(reason: str, *, level: int = logging.INFO) -> None:
     """Say why this periodic run, or one part of it, did not do its work.
 

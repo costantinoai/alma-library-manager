@@ -224,24 +224,6 @@ def get_paper(db: sqlite3.Connection, paper_id: str) -> dict | None:
     return dict(row) if row else None
 
 
-def get_paper_by_semantic_scholar_id(db: sqlite3.Connection, semantic_scholar_id: str) -> dict | None:
-    """Get a paper by Semantic Scholar paperId."""
-    try:
-        row = db.execute(
-            "SELECT * FROM papers WHERE semantic_scholar_id = ?",
-            (semantic_scholar_id,),
-        ).fetchone()
-    except sqlite3.OperationalError:
-        return None
-    return dict(row) if row else None
-
-
-def find_paper_by_title(db: sqlite3.Connection, title: str) -> dict | None:
-    """Find a paper by exact title match."""
-    row = db.execute("SELECT * FROM papers WHERE title = ?", (title,)).fetchone()
-    return dict(row) if row else None
-
-
 def find_existing_paper_ids(db: sqlite3.Connection, items: list[dict]) -> list[str | None]:
     """Which of these are already a paper here? THE dedup resolver, batched, read-only.
 

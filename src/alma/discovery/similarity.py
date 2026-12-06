@@ -667,21 +667,6 @@ def prepare_text(
     return f"{prefix}{text}" if prefix else text
 
 
-def prepare_query_text(
-    query: str,
-    *,
-    max_tokens: int = 256,
-    query_prefix: str = "",
-) -> str:
-    """Prepare a search query for embedding with optional instruction prefix."""
-    query = (query or "").strip()
-    prefix = query_prefix
-    char_budget = max_tokens * 4 - 20 - len(prefix)
-    if len(query) > char_budget:
-        query = query[:char_budget].rsplit(" ", 1)[0]
-    return f"{prefix}{query}" if prefix else query
-
-
 def _split_author_names(authors_raw: object, *, limit: int = 4) -> list[str]:
     return parse_author_names(str(authors_raw or ""))[: max(1, int(limit or 4))]
 

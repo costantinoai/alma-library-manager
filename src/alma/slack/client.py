@@ -397,46 +397,6 @@ class SlackNotifier:
             "scopes": None if header is None else {s.strip() for s in header.split(",")},
         }
 
-    def post_text(self, channel: str | None, text: str) -> bool:
-        """Post a plain-text message. The generic outbound send.
-
-        Block Kit renders ALMa's own digests (:meth:`send_paper_alert`,
-        :meth:`send_recommendation`); this is the escape hatch for a caller that
-        already has a finished string — today, the messaging-plugin interface.
-        Same resolution, same client, same cache as every other send, so there
-        is exactly ONE object in the process that talks to the workspace.
-        """
-        if not self.is_configured:
-            logger.warning("Slack not configured; skipping text message")
-            return False
-
-        try:
-            target = self.resolve_channel(channel)
-            resolved = self._resolve_target(target)
-        except (ValueError, SlackResolveError) as exc:
-            # ValueError = nothing to send TO; SlackResolveError = that name is
-            # not in this workspace. Both are "not delivered", reported the same
-            # way as every other send failure rather than raised at the caller.
-            logger.error("Failed to resolve Slack target %r: %s", channel, exc)
-            return False
-
-        try:
-            response = self._get_client().chat_postMessage(channel=resolved, text=text)
-        except RuntimeError:
-            raise
-        except Exception as exc:  # pragma: no cover - network failures
-            logger.error("Failed to send Slack text to %s: %s", resolved, exc)
-            return False
-
-        if not response.get("ok"):
-            logger.error(
-                "Slack API returned ok=False for %s: %s",
-                resolved,
-                response.get("error", "unknown"),
-            )
-            return False
-        return True
-
     def resolve_channel(self, channel: str | None = None) -> str:
         """Return the effective channel string, falling back to *default_channel*.
 
@@ -633,73 +593,7 @@ class SlackNotifier:
 
     # ---- Recommendations ---------------------------------------------
 
-    async def send_recommendation(
-        self,
-        channel: str | None,
-        recommendations: list[dict],
-    ) -> bool:
-        """Send a recommendation digest to Slack.
-
-        Args:
-            channel: Target channel (name or ID). Falls back to default.
-            recommendations: List of recommendation dicts. Expected keys:
-                title, authors, score, source_type, url.
-
-        Returns:
-            ``True`` on success, ``False`` on failure.
-        """
-        if not self.is_configured:
-            logger.warning("Slack not configured; skipping recommendations")
-            return False
-
-        if not recommendations:
-            return True
-
-        target = self.resolve_channel(channel)
-        blocks = self._build_recommendation_blocks(recommendations)
-        fallback_text = (
-            f"New Recommendations -- {len(recommendations)} paper(s) you might like"
-        )
-        return await self._post_message(target, blocks, fallback_text)
-
     # ---- Test message -------------------------------------------------
-
-    async def send_test_message(self, channel: str | None = None) -> bool:
-        """Send a brief test message to verify connectivity.
-
-        Returns:
-            ``True`` on success, ``False`` on failure.
-        """
-        if not self.is_configured:
-            logger.warning("Slack not configured; cannot send test message")
-            return False
-
-        target = self.resolve_channel(channel)
-        now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-        blocks = [
-            {
-                "type": "header",
-                "text": {
-                    "type": "plain_text",
-                    "text": "ALMa -- Connection Test",
-                    "emoji": True,
-                },
-            },
-            {"type": "divider"},
-            {
-                "type": "section",
-                "text": {
-                    "type": "mrkdwn",
-                    "text": (
-                        "If you can see this message, the ALMa Slack "
-                        "integration is working correctly.\n\n"
-                        f"*Timestamp:* {now}\n"
-                        f"*Target:* {target}"
-                    ),
-                },
-            },
-        ]
-        return await self._post_message(target, blocks, "ALMa connectivity test")
 
     # ------------------------------------------------------------------
     # Block Kit builders
@@ -817,58 +711,6 @@ class SlackNotifier:
 
         return _mrkdwn_section(lines)
 
-    def _build_recommendation_blocks(
-        self, recommendations: list[dict]
-    ) -> list[dict]:
-        """Build Block Kit blocks for a recommendation digest."""
-        count = len(recommendations)
-        blocks: list[dict] = [
-            {
-                "type": "header",
-                "text": {
-                    "type": "plain_text",
-                    "text": f"New Recommendations -- {count} paper(s) you might like",
-                    "emoji": True,
-                },
-            },
-            {"type": "divider"},
-        ]
-
-        for rec in recommendations[:_MAX_PAPERS_PER_MESSAGE]:
-            blocks.append(self._format_recommendation_block(rec))
-            blocks.append({"type": "divider"})
-
-        if count > _MAX_PAPERS_PER_MESSAGE:
-            blocks.append(
-                {
-                    "type": "context",
-                    "elements": [
-                        {
-                            "type": "mrkdwn",
-                            "text": (
-                                f"_...and {count - _MAX_PAPERS_PER_MESSAGE} "
-                                f"more recommendation(s) not shown._"
-                            ),
-                        }
-                    ],
-                }
-            )
-
-        now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-        blocks.append(
-            {
-                "type": "context",
-                "elements": [
-                    {
-                        "type": "mrkdwn",
-                        "text": f"Sent by ALMa | {now}",
-                    }
-                ],
-            }
-        )
-
-        return blocks
-
     def _format_recommendation_block(self, rec: dict) -> dict:
         """Create a Block Kit section for one recommendation."""
         title = rec.get("recommended_title") or rec.get("title", "Untitled")
@@ -960,8 +802,7 @@ def get_slack_notifier() -> SlackNotifier:
     There is no third source. The token used to be readable from
     ``config/slack.json`` as well, which meant the credential lived in two
     places at once and every Settings save mirrored it back out in plaintext.
-    The secret store is now the single owner; a legacy file is imported ONCE by
-    ``core.secrets.bootstrap_secret_store`` and never read again.
+    The secret store is now the single owner; a legacy file is not read.
 
     Returns:
         A configured :class:`SlackNotifier`. If no token is found the

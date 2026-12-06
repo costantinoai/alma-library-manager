@@ -124,6 +124,3 @@ WORKS_FIELD_MAP: dict[str, tuple[Landing, ...]] = {
 }
 
 
-def landings(field: str, kind: LandingKind) -> list[str]:
-    """The targets of one kind that ``field`` lands in (empty when none)."""
-    return [target for k, target in WORKS_FIELD_MAP.get(field, ()) if k == kind]

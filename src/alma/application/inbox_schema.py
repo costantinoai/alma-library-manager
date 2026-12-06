@@ -56,10 +56,6 @@ CAPTURE_OUTCOMES: tuple[CaptureOutcome, ...] = (
     "error",
 )
 
-#: Outcomes worth attempting again on a later sweep. `unresolved` is NOT here:
-#: a New York Times link will never resolve, and retrying it forever is noise.
-RETRYABLE_OUTCOMES: frozenset[str] = frozenset({"error"})
-
 
 @dataclass(frozen=True, slots=True)
 class ExtractedIdentifiers:
@@ -181,10 +177,6 @@ class CaptureResult:
     #: Why it failed, for `unresolved` / `error`. Shown to the user, so write it
     #: for a human.
     error: str | None = None
-
-    @property
-    def is_retryable(self) -> bool:
-        return self.outcome in RETRYABLE_OUTCOMES
 
     @property
     def captured(self) -> bool:

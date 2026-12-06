@@ -706,19 +706,6 @@ def get_fetch_year() -> int | None:
     return year if year is not None else datetime.now().year
 
 
-def get_api_call_delay() -> float:
-    """Get the API call delay in seconds.
-
-    Returns:
-        float: Delay between API calls
-    """
-    delay = get_setting("api_call_delay", "1.0")
-    try:
-        return float(delay)
-    except (ValueError, TypeError):
-        return 1.0
-
-
 def get_openalex_email() -> str | None:
     """Get the OpenAlex API email for polite pool access.
 

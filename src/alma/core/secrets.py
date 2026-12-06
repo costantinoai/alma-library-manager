@@ -8,7 +8,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import sqlite3
 import threading
 from pathlib import Path
 
@@ -183,43 +182,3 @@ def mask_secret(value: str | None, prefix: int = 0, suffix: int = 4) -> str | No
     return "****"
 
 
-def bootstrap_secret_store(conn: sqlite3.Connection) -> None:
-    """One-time migration from legacy plaintext secret locations."""
-    try:
-        from alma.config import delete_settings_keys, get_all_settings
-    except Exception:
-        return
-
-    settings = get_all_settings()
-    moved_settings_keys: list[str] = []
-
-    slack_token = str(settings.get("slack_token") or "").strip()
-    if slack_token and not get_secret(SECRET_SLACK_BOT_TOKEN):
-        set_secret(SECRET_SLACK_BOT_TOKEN, slack_token)
-        moved_settings_keys.append("slack_token")
-
-    # `slack_config_path` pointed at the legacy plugin config file. The setting
-    # is retired, so a stale value is stripped along with the plaintext keys.
-    if settings.get("slack_config_path"):
-        moved_settings_keys.append("slack_config_path")
-
-    if not get_secret(SECRET_SLACK_BOT_TOKEN):
-        from alma.core.storage_migration import slack_token_from_legacy_plugin_config
-
-        legacy_token = slack_token_from_legacy_plugin_config()
-        if legacy_token:
-            set_secret(SECRET_SLACK_BOT_TOKEN, legacy_token)
-            logger.info(
-                "Imported the Slack bot token from a legacy plugin config file "
-                "into the secret store; that file is no longer read."
-            )
-
-    # OpenAlex key migration path removed 2026-04-24. If a legacy
-    # `openalex_api_key` still sits in settings.json, just strip it —
-    # the user reimports through the Settings UI (env-backed) or sets
-    # `OPENALEX_API_KEY` in `.env` directly.
-    if settings.get("openalex_api_key"):
-        moved_settings_keys.append("openalex_api_key")
-
-    if moved_settings_keys:
-        delete_settings_keys(moved_settings_keys)
