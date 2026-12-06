@@ -62,13 +62,6 @@ def _norm_orcid(value: str | None) -> str:
     return normalize_orcid(value) or ""
 
 
-def _norm_openalex_author(value: str | None) -> str:
-    # Delegate to the canonical normalizer (43.4). The old local copy uppercased
-    # the whole string and never repaired `%3A` residue, so it diverged from the
-    # OpenAlex client on exactly the malformed ids dedup needs to match.
-    return normalize_openalex_id(value)
-
-
 def _norm_doi(value: str | None) -> str:
     """Dedup-friendly DOI form. Returns ``""`` for invalid input.
 
@@ -85,7 +78,7 @@ def _stable_hash(prefix: str, payload: str) -> str:
 
 
 def _author_uid(row: sqlite3.Row) -> str:
-    oa = _norm_openalex_author(row["openalex_id"] if "openalex_id" in row.keys() else None)
+    oa = normalize_openalex_id(row["openalex_id"] if "openalex_id" in row.keys() else None)
     if oa:
         return f"author_oa_{oa}"
     oc = _norm_orcid(row["orcid"] if "orcid" in row.keys() else None)

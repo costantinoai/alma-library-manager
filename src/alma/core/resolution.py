@@ -21,10 +21,9 @@ from typing import Any, TypeVar
 from alma.core.author_names import first_last_name
 from alma.core.fetch_outcome import SourceRequestError
 from alma.core.identifier_resolution import normalize_orcid
-from alma.core.utils import normalize_doi
+from alma.core.utils import normalize_doi, normalize_openalex_id
 from alma.core.utils import normalize_text as _normalize_text
 from alma.openalex.client import (
-    _normalize_openalex_author_id,
     fetch_authors_outcome,
 )
 
@@ -68,7 +67,7 @@ def get_author_sample_titles(
         return []
 
     resolved_name = (author_name or "").strip()
-    resolved_openalex = _normalize_openalex_author_id(str(openalex_id or "").strip())
+    resolved_openalex = normalize_openalex_id(str(openalex_id or "").strip())
     if author_key and (not resolved_name or not resolved_openalex):
         row = db.execute(
             "SELECT name, openalex_id FROM authors WHERE id = ?",
@@ -78,7 +77,7 @@ def get_author_sample_titles(
             if not resolved_name:
                 resolved_name = str(row["name"] or "").strip()
             if not resolved_openalex:
-                resolved_openalex = _normalize_openalex_author_id(str(row["openalex_id"] or "").strip())
+                resolved_openalex = normalize_openalex_id(str(row["openalex_id"] or "").strip())
 
     rows: list[sqlite3.Row | tuple] = []
     if resolved_openalex:
@@ -293,7 +292,7 @@ def score_authorship_candidates(author_name: str, authorship_rows: list[Any]) ->
         score = round(name_score + min(3.0, float(pub_count)), 2)
         candidates.append(
             {
-                "openalex_id": _normalize_openalex_author_id(openalex_id),
+                "openalex_id": normalize_openalex_id(openalex_id),
                 "display_name": cand_name,
                 "orcid": normalize_orcid(orcid) or orcid,
                 "institution": institution,
@@ -311,7 +310,9 @@ def _merge_openalex_candidates(*groups: list[dict[str, Any]]) -> list[dict[str, 
     merged: dict[str, dict[str, Any]] = {}
     for group in groups:
         for candidate in group or []:
-            openalex_id = _normalize_openalex_author_id(str(candidate.get("openalex_id") or candidate.get("id") or ""))
+            openalex_id = normalize_openalex_id(
+                str(candidate.get("openalex_id") or candidate.get("id") or "")
+            )
             if not openalex_id:
                 continue
 
@@ -348,7 +349,7 @@ def _local_authorship_candidates(
 ) -> list[dict[str, Any]]:
     """Find candidate OpenAlex identities from local authorship evidence."""
     rows: list[Any] = []
-    normalized_openalex = _normalize_openalex_author_id(str(known_openalex_id or ""))
+    normalized_openalex = normalize_openalex_id(str(known_openalex_id or ""))
 
     if normalized_openalex:
         try:
@@ -423,7 +424,7 @@ def _hydrate_openalex_author_candidates(
     scoring every candidate as if OpenAlex had no profile for it.
     """
     candidate_ids = [
-        _normalize_openalex_author_id(str(candidate.get("openalex_id") or ""))
+        normalize_openalex_id(str(candidate.get("openalex_id") or ""))
         for candidate in candidates[:8]
     ]
     outcome = fetch_authors_outcome(candidate_ids)
@@ -433,10 +434,10 @@ def _hydrate_openalex_author_candidates(
                 f"OpenAlex author details failed for {len(outcome.retryable_ids)} candidate(s)", source="openalex"
             )
         )
-    records = {_normalize_openalex_author_id(k): r for k, r in outcome.rows_by_requested_id.items()}
+    records = {normalize_openalex_id(k): r for k, r in outcome.rows_by_requested_id.items()}
     out: list[dict[str, Any]] = []
     for candidate in candidates:
-        openalex_id = _normalize_openalex_author_id(str(candidate.get("openalex_id") or ""))
+        openalex_id = normalize_openalex_id(str(candidate.get("openalex_id") or ""))
         record = records.get(openalex_id)
         enriched = dict(candidate)
         if record is not None:

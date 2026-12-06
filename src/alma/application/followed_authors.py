@@ -12,6 +12,7 @@ from typing import Any
 from alma.core.author_identity import author_operation_key, canonical_author_oid
 from alma.core.sql_helpers import standalone_paper_sql, table_exists
 from alma.core.time import utcnow
+from alma.core.utils import normalize_openalex_id
 
 logger = logging.getLogger(__name__)
 # An author goes STALE when nothing has pulled them in over ~4 months —
@@ -23,19 +24,6 @@ logger = logging.getLogger(__name__)
 _AUTHOR_BACKFILL_STALE_AFTER_DAYS = 120
 _AUTHOR_BACKFILL_MIN_EXPECTED = 5
 _AUTHOR_BACKFILL_EXPECTED_RATIO = 0.20
-
-
-def normalize_openalex_author_id(value: str | None) -> str:
-    """Return a normalized bare OpenAlex author ID when possible."""
-    raw = str(value or "").strip()
-    if not raw:
-        return ""
-    lower = raw.lower()
-    for prefix in ("https://openalex.org/", "http://openalex.org/"):
-        if lower.startswith(prefix):
-            raw = raw.rstrip("/").split("/")[-1]
-            break
-    return raw.strip()
 
 
 def _parse_iso_datetime(value: object) -> datetime | None:
@@ -110,7 +98,7 @@ def resolve_canonical_author_id(
     except sqlite3.OperationalError:
         return raw
 
-    normalized_oa = normalize_openalex_author_id(raw)
+    normalized_oa = normalize_openalex_id(raw)
     if normalized_oa:
         row = db.execute(
             "SELECT id FROM authors WHERE lower(openalex_id) = lower(?) LIMIT 1",
@@ -155,7 +143,7 @@ def ensure_followed_author_contract(db: sqlite3.Connection) -> int:
             db,
             raw_author_id,
             create_if_missing=True,
-            fallback_name=normalize_openalex_author_id(raw_author_id) or raw_author_id,
+            fallback_name=normalize_openalex_id(raw_author_id) or raw_author_id,
         )
         if not canonical_id:
             continue

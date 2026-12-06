@@ -49,7 +49,13 @@ from alma.core.records import (  # noqa: F401  (re-exported: the record vocabula
     _top_level,
 )
 from alma.core.time import PartialDate, partial_date_from_text
-from alma.core.utils import normalize_doi, normalize_mag_id, normalize_pmcid, normalize_pmid
+from alma.core.utils import (
+    normalize_doi,
+    normalize_mag_id,
+    normalize_openalex_id,
+    normalize_pmcid,
+    normalize_pmid,
+)
 from alma.core.vector_blob import VectorRefusedError, validate_vector
 
 T = TypeVar("T")
@@ -191,7 +197,6 @@ def paper_from_openalex(
     from alma.openalex.client import (
         AUTHORSHIPS_CAPPED_KEY,
         _decode_abstract,
-        _normalize_openalex_author_id,
         normalize_openalex_work_id,
         openalex_external_ids,
     )
@@ -231,7 +236,7 @@ def paper_from_openalex(
         for i, a in enumerate(rows):
             author = a.get("author") or {}
             ids = {}
-            if oa := _normalize_openalex_author_id(str(author.get("id") or "")):
+            if oa := normalize_openalex_id(str(author.get("id") or "")):
                 ids["openalex"] = oa
             if orcid := str(author.get("orcid") or "").rsplit("/", 1)[-1]:
                 ids["orcid"] = orcid
@@ -1797,7 +1802,7 @@ def _unchanged_sidecars(conn, paper_id: str, payload: dict[str, Any]) -> None:
     paper's list is marked cut (it may complete it).
     """
     from alma.core.paper_field_state import authorships_incomplete
-    from alma.openalex.client import _normalize_openalex_author_id, _work_id_to_int
+    from alma.openalex.client import _work_id_to_int
 
     def stored(sql: str) -> set:
         return {row[0] for row in conn.execute(sql, (paper_id,)).fetchall()}
@@ -1821,11 +1826,14 @@ def _unchanged_sidecars(conn, paper_id: str, payload: dict[str, Any]) -> None:
         and payload.get("authorships_incomplete") is not True
         and not authorships_incomplete(conn, paper_id)
         and {
-            _normalize_openalex_author_id(str(a.get("openalex_id") or "")).lower()
+            normalize_openalex_id(str(a.get("openalex_id") or "")).lower()
             for a in people
             if isinstance(a, dict)
         }
-        == {str(v).lower() for v in stored("SELECT openalex_id FROM publication_authors WHERE paper_id = ?")}
+        == {
+            str(v).lower()
+            for v in stored("SELECT openalex_id FROM publication_authors WHERE paper_id = ?")
+        }
     ):
         payload["authorships"] = None
     refs = payload.get("referenced_works")

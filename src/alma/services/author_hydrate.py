@@ -28,6 +28,7 @@ from alma.core.db_write import write_section
 from alma.core.fetch_outcome import SourceRequestError, request_json
 from alma.core.utils import (
     normalize_id_list,
+    normalize_openalex_id,
     normalize_orcid,
 )
 from alma.core.utils import (
@@ -39,7 +40,6 @@ from alma.core.utils import (
 from alma.discovery.orcid import fetch_record_by_orcid
 from alma.discovery.semantic_scholar import IdentifierFetchOutcome
 from alma.openalex.client import (
-    _normalize_openalex_author_id,
     fetch_author_record,
 )
 from alma.services.retry_policy import (
@@ -250,7 +250,7 @@ def _fields_key(source: str) -> str:
 
 def _lookup_key(source: str, row: sqlite3.Row) -> str:
     if source == OPENALEX_SOURCE:
-        oid = _normalize_openalex_author_id(str(_row_value(row, "openalex_id") or ""))
+        oid = normalize_openalex_id(str(_row_value(row, "openalex_id") or ""))
         return f"openalex:{oid.lower()}" if oid else ""
     if source in {ORCID_SOURCE, CROSSREF_SOURCE}:
         orcid = normalize_orcid(str(_row_value(row, "orcid") or ""))
@@ -569,7 +569,7 @@ def _hydrate_openalex(conn: sqlite3.Connection, row: sqlite3.Row, purposes: tupl
     author_id = str(row["id"])
     lookup_key = _lookup_key(OPENALEX_SOURCE, row)
     fields_key = _fields_key(OPENALEX_SOURCE)
-    oid = _normalize_openalex_author_id(str(row["openalex_id"] or ""))
+    oid = normalize_openalex_id(str(row["openalex_id"] or ""))
     if not oid:
         # Terminal-status write, no network on this branch — still gated so the
         # commit is BEGIN IMMEDIATE + writer-serialized, never a raw DEFERRED

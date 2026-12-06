@@ -57,7 +57,7 @@ from alma.core.author_names import (
 from alma.core.db_write import run_after_gate_release, write_section
 from alma.core.operations.batch_outcome import batch_outcome
 from alma.core.time import utcnow
-from alma.core.utils import normalize_orcid
+from alma.core.utils import normalize_openalex_id, normalize_orcid
 
 logger = logging.getLogger(__name__)
 
@@ -560,12 +560,11 @@ def merge_author_profiles(
     # row are promoted into the normal row path (so soft-remove / follow
     # cleanup / field union still happen); the rest are absorbed below as
     # pure aliases.
-    from alma.openalex.client import _normalize_openalex_author_id as _norm_oaid
 
     rowless_oids: list[str] = []
     seen_oids: set[str] = set()
     for raw in alt_openalex_ids or []:
-        oid = _norm_oaid((raw or "").strip()) or (raw or "").strip()
+        oid = normalize_openalex_id((raw or "").strip()) or (raw or "").strip()
         if not oid or oid.lower() == primary_oid.lower() or oid.lower() in seen_oids:
             continue
         seen_oids.add(oid.lower())
@@ -970,13 +969,12 @@ def discover_aliases_via_orcid(
       - The ORCID is uniquely held by the primary.
     """
     from alma.core.fetch_outcome import SourceRequestError
-    from alma.openalex.client import _normalize_openalex_author_id as _norm_oaid
     from alma.openalex.client import fetch_author_record, search_authors
 
     primary_oid = (primary_openalex_id or "").strip()
     if not primary_oid:
         return {"primary_openalex_id": "", "orcid": None, "aliases": []}
-    primary_oid_norm = _norm_oaid(primary_oid) or primary_oid
+    primary_oid_norm = normalize_openalex_id(primary_oid) or primary_oid
 
     try:
         # Both requests go through the one author route (ledger 106 step 6b):

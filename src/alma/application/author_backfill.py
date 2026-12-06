@@ -61,6 +61,7 @@ from alma.core.paper_groups import is_standalone_paper
 from alma.core.sql_helpers import standalone_paper_sql
 from alma.core.utils import (
     canonical_lookup_doi,
+    normalize_openalex_id,
 )
 from alma.discovery import semantic_scholar
 from alma.openalex import client as openalex_client
@@ -981,7 +982,7 @@ def refresh_author_works_and_vectors(
     conn = open_db_connection()
     # Bound before the try so the failure path below can always name the
     # identity it is recording an outcome for.
-    oid_norm = openalex_client._normalize_openalex_author_id(author_openalex_id)
+    oid_norm = normalize_openalex_id(author_openalex_id)
     try:
 
         # Phase 1: fetch declared works_count and compare. Pre-batched
@@ -1340,7 +1341,7 @@ def seed_papers_for_author(
             except Exception:
                 logger.debug("seed log failed on %s", step, exc_info=True)
 
-    oid_norm = openalex_client._normalize_openalex_author_id(author_openalex_id)
+    oid_norm = normalize_openalex_id(author_openalex_id)
     summary: dict[str, Any] = {
         "author_openalex_id": oid_norm,
         "existing_local": 0,
@@ -1611,8 +1612,7 @@ def backfill_all_resolved_authors(
         try:
             prefetched = openalex_client.fetch_authors_outcome(candidates, batch_size=50, max_workers=4)
             profile_cache = {
-                openalex_client._normalize_openalex_author_id(k): rec
-                for k, rec in prefetched.rows_by_requested_id.items()
+                normalize_openalex_id(k): rec for k, rec in prefetched.rows_by_requested_id.items()
             }
         except Exception as exc:
             logger.warning(

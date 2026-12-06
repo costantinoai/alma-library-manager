@@ -41,8 +41,8 @@ from alma.application.followed_authors import (
 from alma.core.db_write import run_write_unit
 from alma.core.settings_helpers import delete_discovery_settings, upsert_discovery_setting
 from alma.core.sql_helpers import standalone_paper_sql
-from alma.core.utils import normalize_orcid
-from alma.openalex.client import _normalize_openalex_author_id, fetch_author_record
+from alma.core.utils import normalize_openalex_id, normalize_orcid
+from alma.openalex.client import fetch_author_record
 
 logger = logging.getLogger(__name__)
 
@@ -415,7 +415,7 @@ def resolve_owner_identity(
     # (which answers with the whole profile, so no second call). A failed
     # request raises and the app answers 502 naming OpenAlex.
     if raw_openalex:
-        openalex_id = _normalize_openalex_author_id(raw_openalex)
+        openalex_id = normalize_openalex_id(raw_openalex)
         if not openalex_id:
             raise HTTPException(status_code=404, detail="Could not resolve an author.")
         record = fetch_author_record(openalex_id)
@@ -455,7 +455,7 @@ def ingest_owner(
     marks the row as the single owner. The owner's papers are promoted to the
     Library by ``/promote-owner-papers`` once the backfill has landed them.
     """
-    openalex_id = _normalize_openalex_author_id(payload.openalex_id.strip())
+    openalex_id = normalize_openalex_id(payload.openalex_id.strip())
     if not openalex_id:
         raise HTTPException(status_code=400, detail="Invalid OpenAlex id.")
 
@@ -557,5 +557,3 @@ def promote_owner_papers(
 # --------------------------------------------------------------------------- #
 # Paper triage (react to the papers we just fetched)
 # --------------------------------------------------------------------------- #
-
-

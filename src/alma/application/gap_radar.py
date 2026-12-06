@@ -9,8 +9,8 @@ from datetime import datetime
 from typing import Any
 
 from alma.core.scoring_math import age_decay
+from alma.core.utils import normalize_openalex_id
 from alma.core.utils import utcnow as _utcnow
-from alma.openalex.client import _normalize_openalex_author_id as _norm_oaid
 
 logger = logging.getLogger(__name__)
 
@@ -30,14 +30,6 @@ def _parse_dt(raw: Any) -> datetime | None:
         return datetime.fromisoformat(text.replace("Z", "+00:00")).replace(tzinfo=None)
     except ValueError:
         return None
-
-
-def _normalize_openalex_author_id(value: str) -> str:
-    text = str(value or "").strip()
-    if not text:
-        return ""
-    normalized = _norm_oaid(text)
-    return (normalized or text).strip()
 
 
 def _decayed_signal(signal_value: float, age_days: float, half_life_days: float) -> float:
@@ -94,7 +86,7 @@ def get_missing_author_feedback_state(
     conn: sqlite3.Connection,
     openalex_id: str,
 ) -> dict[str, Any]:
-    normalized = _normalize_openalex_author_id(openalex_id)
+    normalized = normalize_openalex_id(openalex_id)
     empty_state = {
         "openalex_id": normalized,
         "score": 0.0,
@@ -182,7 +174,7 @@ def record_missing_author_remove(
     reject came from a non-rail surface (unfollow page, etc.).
     """
     ensure_gap_feedback_tables(conn)
-    normalized = _normalize_openalex_author_id(openalex_id)
+    normalized = normalize_openalex_id(openalex_id)
     if not normalized:
         raise ValueError("Invalid OpenAlex author ID")
 
@@ -219,7 +211,7 @@ def record_followed_from_suggestion(
     refollow after an unfollow); calibration aggregates with time decay.
     """
     ensure_gap_feedback_tables(conn)
-    normalized = _normalize_openalex_author_id(openalex_id)
+    normalized = normalize_openalex_id(openalex_id)
     if not normalized:
         raise ValueError("Invalid OpenAlex author ID")
     bucket = (suggestion_bucket or "").strip().lower() or None
@@ -238,7 +230,7 @@ def clear_missing_author_feedback(
     openalex_id: str,
 ) -> None:
     ensure_gap_feedback_tables(conn)
-    normalized = _normalize_openalex_author_id(openalex_id)
+    normalized = normalize_openalex_id(openalex_id)
     if not normalized:
         return
     conn.execute("DELETE FROM missing_author_feedback WHERE openalex_id = ?", (normalized,))

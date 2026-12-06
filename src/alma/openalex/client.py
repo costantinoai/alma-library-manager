@@ -42,16 +42,6 @@ logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
 
 
-def _normalize_openalex_author_id(author_id: str) -> str:
-    """Thin wrapper over :func:`alma.core.utils.normalize_openalex_id` (43.4).
-
-    Kept as a module-local name because many callers in this file reference it;
-    the canonical implementation now lives once in ``core/utils`` next to
-    ``normalize_doi`` / ``normalize_orcid``.
-    """
-    return normalize_openalex_id(author_id)
-
-
 def normalize_openalex_work_id(work_id: str) -> str:
     """Normalize an OpenAlex work ID by stripping URL prefixes."""
     if not work_id:
@@ -160,7 +150,7 @@ def fetch_works_page_for_author(
     still points at more. Only a ``None`` cursor ends a walk.
     """
     client = get_client()
-    oaid = _normalize_openalex_author_id(author_openalex_id)
+    oaid = normalize_openalex_id(author_openalex_id)
     filt = f"author.id:{oaid}"
     if from_year:
         # OpenAlex wants a date, not a year, as the lower bound.
@@ -814,7 +804,7 @@ def batch_fetch_recent_works_for_authors(
     clean_ids: list[str] = []
     seen: set[str] = set()
     for aid in author_openalex_ids:
-        bare = _normalize_openalex_author_id((aid or "").strip())
+        bare = normalize_openalex_id((aid or "").strip())
         if not bare:
             continue
         key = bare.lower()
@@ -894,7 +884,7 @@ def batch_fetch_recent_works_for_authors(
                     work_aid_raw = (author_obj.get("id") or "").strip()
                     if not work_aid_raw:
                         continue
-                    work_aid = _normalize_openalex_author_id(work_aid_raw)
+                    work_aid = normalize_openalex_id(work_aid_raw)
                     canonical = chunk_by_lower.get(work_aid.lower())
                     if canonical:
                         matched_aids.add(canonical)
@@ -1495,7 +1485,7 @@ def resolve_openalex_candidates_from_scholar(
     # candidates once, through the one author lookup (ledger 106 step 6b).
     out: list[dict[str, object]] = []
     for aid, cand in candidates.items():
-        cand["openalex_url"] = f"https://openalex.org/{_normalize_openalex_author_id(aid)}"
+        cand["openalex_url"] = f"https://openalex.org/{normalize_openalex_id(aid)}"
         out.append(cand)
     out.sort(key=lambda x: float(x.get("score") or 0), reverse=True)
     return out[:3]
@@ -1781,25 +1771,27 @@ def _normalize_work(w: dict) -> dict:
         raw_aid = (author_obj.get("id") or "").strip()
         if not raw_aid:
             continue
-        structured_authorships.append({
-            "openalex_id": _normalize_openalex_author_id(raw_aid),
-            "display_name": (author_obj.get("display_name") or "").strip(),
-            "orcid": (author_obj.get("orcid") or "").strip(),
-            "position": (a.get("author_position") or "").strip(),
-            "is_corresponding": bool(a.get("is_corresponding")),
-            "institutions": [
-                {
-                    "id": (si.get("id") or "").strip(),
-                    "name": (si.get("display_name") or "").strip(),
-                    "ror": (si.get("ror") or "").strip(),
-                    "country_code": (si.get("country_code") or "").strip().upper(),
-                    "type": (si.get("type") or "").strip(),
-                }
-                for si in (a.get("institutions") or [])
-                if (si.get("id") or si.get("display_name"))
-            ],
-            **({CUT_LIST_ENTRY_KEY: True} if cut_list else {}),
-        })
+        structured_authorships.append(
+            {
+                "openalex_id": normalize_openalex_id(raw_aid),
+                "display_name": (author_obj.get("display_name") or "").strip(),
+                "orcid": (author_obj.get("orcid") or "").strip(),
+                "position": (a.get("author_position") or "").strip(),
+                "is_corresponding": bool(a.get("is_corresponding")),
+                "institutions": [
+                    {
+                        "id": (si.get("id") or "").strip(),
+                        "name": (si.get("display_name") or "").strip(),
+                        "ror": (si.get("ror") or "").strip(),
+                        "country_code": (si.get("country_code") or "").strip().upper(),
+                        "type": (si.get("type") or "").strip(),
+                    }
+                    for si in (a.get("institutions") or [])
+                    if (si.get("id") or si.get("display_name"))
+                ],
+                **({CUT_LIST_ENTRY_KEY: True} if cut_list else {}),
+            }
+        )
 
     # Open access info. Absent stays absent ({}): an unrequested or missing
     # block is "unknown", never "closed" (writers skip an empty dict).

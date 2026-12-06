@@ -6,7 +6,6 @@ import re
 import sqlite3
 import threading
 import uuid
-from alma.core.author_identity import author_operation_key
 from datetime import datetime
 from types import SimpleNamespace
 from typing import Any
@@ -42,6 +41,7 @@ from alma.application.followed_authors import (
     schedule_followed_author_historical_backfill,
 )
 from alma.config import get_all_settings, get_fetch_year
+from alma.core.author_identity import author_operation_key
 from alma.core.author_record import AuthorRecord
 from alma.core.backend import fetch_publications_by_id
 from alma.core.db_write import run_write_unit, write_section
@@ -62,7 +62,6 @@ from alma.core.utils import (
     normalize_orcid,
     repair_display_text,
 )
-from alma.openalex.client import _normalize_openalex_author_id as _norm_oaid
 from alma.openalex.client import fetch_author_record
 from alma.openalex.client import resolve_openalex_candidates_from_scholar as _resolve_oa
 from alma.services.retry_policy import source_error_retry
@@ -136,7 +135,6 @@ _RESOLUTION_STATUSES = {
     # flagging it." Excluded from needs-attention + author-health counts.
     "dismissed",
 }
-
 
 
 def _immediate_job_response(
@@ -241,7 +239,7 @@ def _resolve_and_persist_author_identity(
     """
     from alma.api.scheduler import add_job_log
 
-    before_openalex = _norm_oaid(str(row["openalex_id"] or "").strip()) or None
+    before_openalex = normalize_openalex_id(str(row["openalex_id"] or "").strip()) or None
     before_scholar = str(row["scholar_id"] or "").strip() or None
     before_orcid = normalize_orcid(str(row["orcid"] or "")) or None
 
@@ -284,7 +282,9 @@ def _resolve_and_persist_author_identity(
     # What the row now holds, not what the resolver named: persistence keeps a stored
     # id, so a different one here would send the refresh to an identity no author
     # row owns, and the works outcome, which keys on the row, would match nothing.
-    after_openalex = before_openalex or _norm_oaid(str(identity.openalex_id or "").strip()) or None
+    after_openalex = (
+        before_openalex or normalize_openalex_id(str(identity.openalex_id or "").strip()) or None
+    )
     after_scholar = str(identity.scholar_id or before_scholar or "").strip() or None
     after_orcid = normalize_orcid(str(identity.orcid or before_orcid or "")) or None
     identity_changed = (
@@ -488,7 +488,12 @@ def _find_existing_author_row(
     if author_id:
         candidates.append(("SELECT * FROM authors WHERE id = ? LIMIT 1", author_id))
     if openalex_id:
-        candidates.append(("SELECT * FROM authors WHERE lower(openalex_id) = lower(?) LIMIT 1", _norm_oaid(openalex_id)))
+        candidates.append(
+            (
+                "SELECT * FROM authors WHERE lower(openalex_id) = lower(?) LIMIT 1",
+                normalize_openalex_id(openalex_id),
+            )
+        )
     if scholar_id:
         candidates.append(("SELECT * FROM authors WHERE scholar_id = ? LIMIT 1", scholar_id))
     if orcid:
@@ -612,7 +617,7 @@ def _refresh_author_cache_impl(
 
     if identity_checked:
         identity_result = {
-            "openalex_id": _norm_oaid(str(row["openalex_id"] or "").strip()) or None,
+            "openalex_id": normalize_openalex_id(str(row["openalex_id"] or "").strip()) or None,
             "profile": {"updated": [], "skipped_reason": "identity_job"},
         }
         if job_id:
@@ -915,7 +920,7 @@ def _refresh_author_identity_profile_impl(
         )
 
     has_stable_identity = bool(
-        _norm_oaid(str(row["openalex_id"] or "").strip())
+        normalize_openalex_id(str(row["openalex_id"] or "").strip())
         and normalize_orcid(str(row["orcid"] or ""))
     )
     identity_result = _resolve_and_persist_author_identity(
@@ -1436,7 +1441,7 @@ def _persist_paper_author_follow(
     """
     matched_name = str((authorship["display_name"] if authorship else "") or requested_name).strip()
     if resolution is None:
-        openalex_id = _norm_oaid(str(authorship["openalex_id"]))
+        openalex_id = normalize_openalex_id(str(authorship["openalex_id"]))
         orcid = normalize_orcid(str(authorship["orcid"] or "")) if authorship["orcid"] else None
         scholar_id = None
     else:
@@ -1489,7 +1494,7 @@ def _persist_paper_author_follow(
         needs_sweep = _sync_follow_state(db, author_id, followed=True)
         # Clear any "missing author" negative signal (same connection and unit).
         try:
-            feedback_author_id = _norm_oaid(openalex_id) if openalex_id else author_id
+            feedback_author_id = normalize_openalex_id(openalex_id) if openalex_id else author_id
             if feedback_author_id:
                 from alma.application.gap_radar import clear_missing_author_feedback
 
@@ -2516,9 +2521,6 @@ def remove_author(
         raise_internal(f"Failed to remove author {author_id}", e)
 
 
-
-
-
 def _resolve_identifiers_bulk_optimized(
     db: sqlite3.Connection,
     authors: list[tuple[str, str]],
@@ -2833,10 +2835,7 @@ def list_author_openalex_works(
     db: sqlite3.Connection = Depends(get_db),
     user: dict = Depends(get_current_user),
 ):
-    from alma.openalex.client import (
-        _normalize_openalex_author_id,
-        fetch_works_page_for_author,
-    )
+    from alma.openalex.client import fetch_works_page_for_author
 
     openalex_id = ""
     # Try the local authors table first; fall back to treating the raw
@@ -2846,7 +2845,7 @@ def list_author_openalex_works(
     if author is not None:
         openalex_id = str(author.get("openalex_id") or "").strip()
     if not openalex_id:
-        candidate = _normalize_openalex_author_id(author_id or "").strip()
+        candidate = normalize_openalex_id(author_id or "").strip()
         if candidate.upper().startswith("A"):
             openalex_id = candidate
 
@@ -2871,7 +2870,7 @@ def list_author_openalex_works(
     already: dict[str, dict] = {}
     results = page.get("results") or []
     work_ids = [
-        _normalize_openalex_author_id(str((r or {}).get("openalex_id") or (r or {}).get("id") or ""))
+        normalize_openalex_id(str((r or {}).get("openalex_id") or (r or {}).get("id") or ""))
         for r in results
     ]
     # `canonical_lookup_doi` lowercases, URL-decodes and strips publisher
@@ -3016,7 +3015,7 @@ def repair_author(
         if not row:
             raise HTTPException(status_code=404, detail="Author not found")
 
-        current_openalex = _norm_oaid(str(row["openalex_id"] or ""))
+        current_openalex = normalize_openalex_id(str(row["openalex_id"] or ""))
         current_scholar = str(row["scholar_id"] or "").strip() or None
         current_orcid = str(row["orcid"] or "").strip() or None
         current_name = str(row["name"] or "").strip() or None
@@ -3065,7 +3064,7 @@ def repair_author(
             }
         stored = db.execute("SELECT openalex_id, scholar_id, orcid, name FROM authors WHERE id = ?", (author_id,)).fetchone()
         after_state = {
-            "openalex_id": _norm_oaid(str(stored["openalex_id"] or "")) or None,
+            "openalex_id": normalize_openalex_id(str(stored["openalex_id"] or "")) or None,
             "scholar_id": str(stored["scholar_id"] or "").strip() or None,
             "orcid": str(stored["orcid"] or "").strip() or None,
             "name": str(stored["name"] or "").strip() or None,
@@ -3568,4 +3567,3 @@ def deep_refresh_author(
         operation_key=operation_key,
         queued_message=f"Queued deep refresh for {author_name}",
     )
-

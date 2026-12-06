@@ -45,8 +45,7 @@ from alma.core.sql_helpers import (
     taste_papers_cte,
 )
 from alma.core.time import utcnow
-from alma.core.utils import normalize_orcid
-from alma.openalex.client import _normalize_openalex_author_id as _normalize_oaid
+from alma.core.utils import normalize_openalex_id, normalize_orcid
 
 from . import feed_monitors as monitor_app
 
@@ -955,14 +954,6 @@ def _normalize_author_display_name(name: str) -> str:
     return " ".join(cleaned.split())
 
 
-def _normalize_openalex_id(value: str) -> str:
-    text = str(value or "").strip()
-    if not text:
-        return ""
-    normalized = _normalize_oaid(text)
-    return str(normalized or text).strip()
-
-
 def _existing_author_lookup(db: sqlite3.Connection) -> dict[str, dict]:
     """Map lowercased OpenAlex ID → {id, name, author_type, orcid}.
 
@@ -982,7 +973,7 @@ def _existing_author_lookup(db: sqlite3.Connection) -> dict[str, dict]:
     ).fetchall()
     out: dict[str, dict] = {}
     for row in rows:
-        openalex_id = _normalize_openalex_id(
+        openalex_id = normalize_openalex_id(
             row["openalex_id"] if isinstance(row, sqlite3.Row) else row[2]
         )
         if not openalex_id:
@@ -1069,7 +1060,7 @@ def annotate_external_authors_with_local_identity(
             """
         ).fetchall()
         for row in rows:
-            oid = _normalize_openalex_id(
+            oid = normalize_openalex_id(
                 row["openalex_id"] if isinstance(row, sqlite3.Row) else row[0]
             )
             if oid:
@@ -1086,7 +1077,7 @@ def annotate_external_authors_with_local_identity(
         pass
 
     for cand in candidates:
-        oid = _normalize_openalex_id(str(cand.get("openalex_id") or ""))
+        oid = normalize_openalex_id(str(cand.get("openalex_id") or ""))
         if not oid:
             continue
         key = oid.lower()
@@ -1126,7 +1117,7 @@ def _sample_titles_for_openalex_author(
 ) -> list[str]:
     if not _cached_table_exists(db, "publication_authors"):
         return []
-    normalized = _normalize_openalex_id(openalex_id)
+    normalized = normalize_openalex_id(openalex_id)
     if not normalized:
         return []
     rows = db.execute(
@@ -1220,7 +1211,7 @@ def _shared_topics_for_candidate(
         GROUP BY pt.term
         ORDER BY paper_count DESC, pt.term ASC
         """,
-        (_normalize_openalex_id(openalex_id),),
+        (normalize_openalex_id(openalex_id),),
     ).fetchall()
     out: list[str] = []
     for row in rows:
@@ -1251,7 +1242,7 @@ def _shared_venues_for_candidate(
         GROUP BY lower(trim(p.journal)), p.journal
         ORDER BY paper_count DESC, p.journal ASC
         """,
-        (_normalize_openalex_id(openalex_id),),
+        (normalize_openalex_id(openalex_id),),
     ).fetchall()
     out: list[str] = []
     for row in rows:
@@ -1513,7 +1504,7 @@ def _candidate_top_institutions(
     """Return the candidate's top-N most-frequent institutions (lower-cased)."""
     if not _cached_table_exists(db, "publication_authors"):
         return []
-    normalized = _normalize_openalex_id(openalex_id)
+    normalized = normalize_openalex_id(openalex_id)
     if not normalized:
         return []
     try:
@@ -1663,7 +1654,7 @@ def _projected_author_signal_adjustment(
 ) -> tuple[float, dict[str, float]]:
     """Score bump/penalty from paper feedback projected onto this author."""
 
-    oid = _normalize_openalex_id(openalex_id).lower()
+    oid = normalize_openalex_id(openalex_id).lower()
     if not oid:
         return 0.0, {}
 
@@ -1728,7 +1719,7 @@ def _candidate_projection_topics(db: sqlite3.Connection, openalex_id: str, *, li
             ORDER BY papers DESC, term ASC
             LIMIT ?
             """,
-            (_normalize_openalex_id(openalex_id), limit),
+            (normalize_openalex_id(openalex_id), limit),
         ).fetchall()
     except sqlite3.OperationalError:
         return []
@@ -1752,7 +1743,7 @@ def _candidate_projection_venues(db: sqlite3.Connection, openalex_id: str, *, li
             ORDER BY papers DESC, venue ASC
             LIMIT ?
             """,
-            (_normalize_openalex_id(openalex_id), limit),
+            (normalize_openalex_id(openalex_id), limit),
         ).fetchall()
     except sqlite3.OperationalError:
         return []
@@ -1774,7 +1765,7 @@ def _candidate_projection_keywords(db: sqlite3.Connection, openalex_id: str, *, 
               AND COALESCE(TRIM(p.keywords), '') <> ''
             LIMIT 50
             """,
-            (_normalize_openalex_id(openalex_id),),
+            (normalize_openalex_id(openalex_id),),
         ).fetchall()
     except sqlite3.OperationalError:
         return []
@@ -1812,7 +1803,7 @@ def _candidate_projection_tags(db: sqlite3.Connection, openalex_id: str, *, limi
             ORDER BY papers DESC, tag_name ASC
             LIMIT ?
             """,
-            (_normalize_openalex_id(openalex_id), limit),
+            (normalize_openalex_id(openalex_id), limit),
         ).fetchall()
     except sqlite3.OperationalError:
         return []
@@ -2383,9 +2374,11 @@ def _compute_author_suggestions(
             """
         ).fetchall()
         followed_ids = {
-            _normalize_openalex_id(row["openalex_id"] if isinstance(row, sqlite3.Row) else row[0]).lower()
+            normalize_openalex_id(
+                row["openalex_id"] if isinstance(row, sqlite3.Row) else row[0]
+            ).lower()
             for row in followed_rows
-            if _normalize_openalex_id(row["openalex_id"] if isinstance(row, sqlite3.Row) else row[0])
+            if normalize_openalex_id(row["openalex_id"] if isinstance(row, sqlite3.Row) else row[0])
         }
 
     # Extend `followed_ids` with every alt OpenAlex ID that's been
@@ -2551,7 +2544,7 @@ def _compute_author_suggestions(
         library_rows = []
 
     for row in library_rows:
-        openalex_id = _normalize_openalex_id(
+        openalex_id = normalize_openalex_id(
             row["candidate_openalex_id"] if isinstance(row, sqlite3.Row) else row[0]
         ).lower()
         if not openalex_id or openalex_id in followed_ids or _is_followed_via_orcid(openalex_id):
@@ -2639,7 +2632,7 @@ def _compute_author_suggestions(
     )
     cited_added = 0
     for row in cited_rows:
-        openalex_id = _normalize_openalex_id(str(row.get("candidate_openalex_id") or "")).lower()
+        openalex_id = normalize_openalex_id(str(row.get("candidate_openalex_id") or "")).lower()
         if not openalex_id or openalex_id in followed_ids or _is_followed_via_orcid(openalex_id):
             continue
         if openalex_id in seen_candidates:
@@ -2787,12 +2780,15 @@ def _compute_author_suggestions(
 
     adjacent_coauthors = _shared_library_authors_for_candidates(
         db,
-        [_normalize_openalex_id(str(row.get("candidate_openalex_id") or "")).lower() for row in adjacent_rows],
+        [
+            normalize_openalex_id(str(row.get("candidate_openalex_id") or "")).lower()
+            for row in adjacent_rows
+        ],
     )
     adjacent_added = 0
     adjacent_cap = max(2, limit // 2)
     for row in adjacent_rows:
-        openalex_id = _normalize_openalex_id(str(row.get("candidate_openalex_id") or "")).lower()
+        openalex_id = normalize_openalex_id(str(row.get("candidate_openalex_id") or "")).lower()
         if not openalex_id or openalex_id in followed_ids or _is_followed_via_orcid(openalex_id):
             continue
         if openalex_id in seen_candidates:
@@ -2862,7 +2858,7 @@ def _compute_author_suggestions(
     )
     semantic_added = 0
     for row in semantic_rows:
-        openalex_id = _normalize_openalex_id(str(row.get("candidate_openalex_id") or "")).lower()
+        openalex_id = normalize_openalex_id(str(row.get("candidate_openalex_id") or "")).lower()
         if not openalex_id or openalex_id in followed_ids or _is_followed_via_orcid(openalex_id):
             continue
         if openalex_id in seen_candidates:
@@ -2951,9 +2947,7 @@ def _compute_author_suggestions(
             rows = []
         network_added = 0
         for row in rows:
-            oid = _normalize_openalex_id(
-                str(row.get("candidate_openalex_id") or "")
-            ).lower()
+            oid = normalize_openalex_id(str(row.get("candidate_openalex_id") or "")).lower()
             if not oid or oid in followed_ids:
                 continue
             if oid in seen_candidates:

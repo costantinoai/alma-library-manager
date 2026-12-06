@@ -24,9 +24,9 @@ from alma.core.db_write import write_section
 from alma.core.operations.batch_outcome import batch_outcome
 from alma.core.resolution import pick_same_person, same_person_name
 from alma.core.time import utcnow_iso
+from alma.core.utils import normalize_openalex_id
 from alma.openalex.client import (
     _ensure_schema,
-    _normalize_openalex_author_id,
     backfill_missing_publication_references,
 )
 from alma.openalex.http import get_client
@@ -513,7 +513,7 @@ def resolve_imported_authors(
         tname = tracked["name"] if isinstance(tracked, sqlite3.Row) else tracked[1]
         toaid = tracked["openalex_id"] if isinstance(tracked, sqlite3.Row) else tracked[2]
         tracked_name_pairs.append((tid, tname or ""))
-        n_oa = _normalize_openalex_author_id(toaid)
+        n_oa = normalize_openalex_id(toaid)
         if n_oa:
             tracked_by_openalex.setdefault(n_oa, []).append(tid)
 
@@ -540,7 +540,7 @@ def resolve_imported_authors(
             authorship_rows = []
 
         for arow in authorship_rows:
-            oaid = _normalize_openalex_author_id(arow["openalex_id"])
+            oaid = normalize_openalex_id(arow["openalex_id"])
             if oaid:
                 for tid in tracked_by_openalex.get(oaid, []):
                     score_by_author[tid] = score_by_author.get(tid, 0.0) + 12.0
