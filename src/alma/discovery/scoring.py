@@ -48,7 +48,13 @@ from alma.core.scoring_math import (
     log_prevalence_weights,
     paper_age_years,
 )
-from alma.core.sql_helpers import IN_ID_LIST, POSITIVE_RATING, id_list, standalone_paper_sql
+from alma.core.sql_helpers import (
+    IN_ID_LIST,
+    id_list,
+    preference_evidence_sql,
+    standalone_paper_sql,
+    taste_paper_sql,
+)
 from alma.core.time import utcnow
 from alma.core.utils import candidate_paper_id
 from alma.discovery import similarity as sim_module
@@ -345,7 +351,8 @@ def compute_preference_profile(
                 JOIN authors a ON lower(a.openalex_id) = lower(pa.openalex_id)
                 JOIN followed_authors fa ON fa.author_id = a.id
                 LEFT JOIN topics t ON t.topic_id = pt.topic_id
-                WHERE p.status NOT IN ('library', 'dismissed', 'removed')
+                WHERE p.status <> 'library'
+                  AND {preference_evidence_sql('p')}
                   AND {standalone_paper_sql('p')}
                   AND COALESCE(TRIM(pt.term), '') <> ''
                 GROUP BY COALESCE(t.canonical_name, pt.term, '')
@@ -370,7 +377,8 @@ def compute_preference_profile(
             JOIN publication_authors pa ON pa.paper_id = p.id
             JOIN authors a ON lower(a.openalex_id) = lower(pa.openalex_id)
             JOIN followed_authors fa ON fa.author_id = a.id
-            WHERE p.status NOT IN ('library', 'dismissed', 'removed')
+            WHERE p.status <> 'library'
+              AND {preference_evidence_sql('p')}
               AND {standalone_paper_sql('p')}
               AND COALESCE(TRIM(p.journal), '') <> ''
             GROUP BY lower(trim(p.journal)), p.journal
@@ -468,8 +476,11 @@ def _incorporate_feedback(
 ) -> tuple[Any, Any]:
     """Build the positive semantic centroid from recommendation feedback.
 
-    The centroid averages cached active-model embeddings of papers the user
-    saved or liked. Explicit negative preference flows through the canonical
+    The centroid averages cached active-model embeddings of the recommended
+    papers that teach ALMa today (`taste_paper_sql`: saved, or rated up and
+    not rejected), so a paper saved from Discovery and later removed stops
+    counting (D3) although its recommendation row keeps `user_action='save'`.
+    Explicit negative preference flows through the canonical
     structured projection (ratings + feedback events); a visibility-only
     dismiss must never become a global negative centroid. The positive
     centroid feeds `measure_candidate`'s `feedback_adj` via cosine similarity.
@@ -488,8 +499,7 @@ def _incorporate_feedback(
             f"""SELECT r.paper_id, r.user_action
                FROM recommendations r
                JOIN papers p ON p.id = r.paper_id
-               WHERE (r.user_action IN ('save', 'like', 'liked')
-                      OR COALESCE(p.rating, 0) >= {POSITIVE_RATING})
+               WHERE {taste_paper_sql('p')}
                  AND {standalone_paper_sql('p')}"""
         ).fetchall()
     except sqlite3.OperationalError:

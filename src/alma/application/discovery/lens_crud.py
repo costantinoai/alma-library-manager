@@ -29,7 +29,7 @@ from alma.core.db_write import commit_unless_gated, run_write_unit
 from alma.core.paper_groups import resolve_action_paper_id
 from alma.core.scoring_math import age_decay, clamp
 from alma.core.settings_helpers import upsert_discovery_setting
-from alma.core.sql_helpers import standalone_paper_sql
+from alma.core.sql_helpers import not_rejected_sql, standalone_paper_sql
 from alma.core.time import utcnow
 from alma.discovery.defaults import (
     DISCOVERY_SETTINGS_DEFAULTS,
@@ -103,7 +103,7 @@ def count_new_discovery_recommendations(db: sqlite3.Connection) -> int:
             WHERE r.user_action IS NULL
               AND r.created_at >= ?
               AND r.created_at <= ?
-              AND p.status NOT IN ('dismissed', 'removed')
+              AND {not_rejected_sql('p')}
               AND {standalone_paper_sql('p')}
             """,
             (start, finish),
@@ -177,7 +177,7 @@ def home_discovery_snapshot(
             WHERE r.created_at > MAX(COALESCE(ds.value, ''), ?)
               AND r.created_at < ?
               AND r.user_action IS NULL
-              AND COALESCE(p.status, '') NOT IN ('dismissed', 'removed')
+              AND {not_rejected_sql('p')}
               AND {standalone_paper_sql('p')}
         )
         SELECT
@@ -1179,7 +1179,7 @@ def list_lens_recommendations(
     # collections, so they can be pulled in. With the flag on, "already in the
     # Library" wins — the toggle must mean the same thing on every lens type.
     collection_unactioned = (
-        "p.status NOT IN ('library', 'dismissed', 'removed') "
+        f"p.status <> 'library' AND {not_rejected_sql('p')} "
         "AND COALESCE(TRIM(p.reading_status), '') = ''"
         if hide_library
         else "(p.status = 'library' OR COALESCE(TRIM(p.reading_status), '') = '')"
@@ -1213,7 +1213,7 @@ def list_lens_recommendations(
               ON ci.paper_id = p.id AND ci.collection_id = ?
             WHERE r.lens_id = ?
               AND COALESCE(r.user_action, '') NOT IN ('dismiss', 'dismissed', 'remove', 'removed')
-              AND p.status NOT IN ('dismissed', 'removed')
+              AND {not_rejected_sql('p')}
               AND {standalone_paper_sql('p')}
               AND (
                     (r.user_action IS NULL
@@ -1234,11 +1234,11 @@ def list_lens_recommendations(
             LEFT JOIN papers p ON p.id = r.paper_id
             WHERE r.lens_id = ?
               AND COALESCE(r.user_action, '') NOT IN ('dismiss', 'dismissed', 'remove', 'removed')
-              AND p.status NOT IN ('dismissed', 'removed')
+              AND {not_rejected_sql('p')}
               AND {standalone_paper_sql('p')}
               AND (
                     (r.user_action IS NULL
-                       AND p.status NOT IN ('library', 'dismissed', 'removed')
+                       AND p.status <> 'library' AND {not_rejected_sql('p')}
                        AND COALESCE(TRIM(p.reading_status), '') = '')
                     {kept_arm}
                   )

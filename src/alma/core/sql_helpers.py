@@ -112,8 +112,76 @@ def standalone_paper_sql(alias: str = "p", *, leading_and: bool = False) -> str:
     return f" AND {clause}" if leading_and else clause
 
 
+def standalone_citer_sql(column: str) -> str:
+    """SQL predicate keeping only citation rows written by a first-class paper.
+
+    A subordinate row (a preprint twin merged into its journal version, a
+    figure or supplement) repeats its parent's reference list, so counting it
+    would count the same citing work twice in direct-reference support,
+    co-citation and coupling (D15). The subquery names the few subordinate
+    rows, not the many first-class ones: SQLite then keeps its index plan on
+    the references (measured on the owner's corpus, 481k references: 0.2 s
+    with this form, 52 s with ``IN (first-class papers)``).
+
+    Parameters
+    ----------
+    column : str
+        The column holding the citing paper id, e.g. ``"pr.paper_id"``.
+
+    Returns
+    -------
+    str
+        The predicate, without a leading ``AND``.
+    """
+    return f"{column} NOT IN (SELECT sp.id FROM papers sp WHERE NOT ({standalone_paper_sql('sp')}))"
+
+
 #: The stars from which a rating is praise (`paper_actions.ACTION_RATINGS`: like, love).
 POSITIVE_RATING = 4
+
+
+def not_rejected_sql(alias: str = "p") -> str:
+    """SQL predicate for papers you have not hidden or removed.
+
+    A dismissed or removed paper is an explicit rejection (D3): it teaches
+    nothing positive and is never proposed again, whatever its rating says.
+
+    Parameters
+    ----------
+    alias : str
+        The ``papers`` table alias; empty for an unaliased table.
+
+    Returns
+    -------
+    str
+        The predicate, without a leading ``AND``.
+    """
+    p = f"{alias}." if alias else ""
+    return f"COALESCE({p}status, '') NOT IN ('dismissed', 'removed')"
+
+
+def preference_evidence_sql(alias: str = "p") -> str:
+    """SQL predicate for papers whose content may shape your preferences.
+
+    Not rejected, and not an untriaged capture: an Inbox paper is scoped out of
+    every preference query (D28) until you judge it. A 4-5 rating is such a
+    judgement (D6, Andrea 2026-12-06), so a rated-up Inbox paper counts.
+
+    Parameters
+    ----------
+    alias : str
+        The ``papers`` table alias; empty for an unaliased table.
+
+    Returns
+    -------
+    str
+        The predicate, without a leading ``AND``.
+    """
+    p = f"{alias}." if alias else ""
+    return (
+        f"({not_rejected_sql(alias)} AND NOT (COALESCE({p}status, '') = 'inbox' "
+        f"AND COALESCE({p}rating, 0) < {POSITIVE_RATING}))"
+    )
 
 
 def taste_paper_sql(alias: str = "p") -> str:
@@ -128,7 +196,7 @@ def taste_paper_sql(alias: str = "p") -> str:
     p = f"{alias}." if alias else ""
     return (
         f"({p}status = 'library' OR (COALESCE({p}rating, 0) >= {POSITIVE_RATING} "
-        f"AND COALESCE({p}status, '') NOT IN ('dismissed', 'removed')))"
+        f"AND {not_rejected_sql(alias)}))"
     )
 
 
@@ -412,7 +480,7 @@ def unjudged_candidate_sql(alias: str = "p") -> str:
     """
     p = f"{alias}." if alias else ""
     return (
-        f"COALESCE({p}status, '') NOT IN ('library', 'dismissed', 'removed') "
+        f"COALESCE({p}status, '') <> 'library' AND {not_rejected_sql(alias)} "
         f"AND COALESCE({p}rating, 0) < {POSITIVE_RATING}"
     )
 

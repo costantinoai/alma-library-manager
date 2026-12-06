@@ -6,7 +6,13 @@ import json
 import sqlite3
 from typing import Any
 
-from alma.core.sql_helpers import IN_ID_LIST, id_list, standalone_paper_sql, unjudged_candidate_sql
+from alma.core.sql_helpers import (
+    IN_ID_LIST,
+    id_list,
+    standalone_citer_sql,
+    standalone_paper_sql,
+    unjudged_candidate_sql,
+)
 
 from ..ppr import SEED_LIBRARY, SEED_LOVED, compute_ppr_variants
 from ._common import (
@@ -166,6 +172,7 @@ def _direct_reference_candidates(
             FROM publication_references
             WHERE paper_id {IN_ID_LIST}
         )
+          AND {standalone_citer_sql("pr.paper_id")}
         GROUP BY pr.referenced_work_id
         ORDER BY corpus_overlap DESC, seed_overlap DESC, pr.referenced_work_id
         LIMIT ?
@@ -220,6 +227,7 @@ def _bibliographic_coupling_candidates(
         JOIN seed_references sr
           ON sr.referenced_work_id = pr.referenced_work_id
         WHERE pr.paper_id NOT {IN_ID_LIST}
+          AND {standalone_citer_sql("pr.paper_id")}
         GROUP BY pr.paper_id
         ORDER BY overlap DESC, pr.paper_id
         LIMIT ?
@@ -281,6 +289,7 @@ def _cocitation_candidates(
             SELECT DISTINCT paper_id
             FROM publication_references
             WHERE referenced_work_id {IN_ID_LIST}
+              AND {standalone_citer_sql("paper_id")}
         )
         SELECT CAST(pr.referenced_work_id AS TEXT) AS rid,
                COUNT(DISTINCT pr.paper_id) AS cocitation_count

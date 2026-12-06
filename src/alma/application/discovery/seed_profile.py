@@ -23,6 +23,7 @@ from alma.core.sql_helpers import (
     IN_ID_LIST,
     POSITIVE_RATING,
     id_list,
+    preference_evidence_sql,
     standalone_paper_sql,
     taste_paper_sql,
 )
@@ -214,7 +215,7 @@ def _load_seed_papers_for_lens(db: sqlite3.Connection, lens: dict) -> list[dict]
             SELECT id, title, abstract, doi, openalex_id, authors, journal, year, cited_by_count, rating
             FROM papers
             WHERE (title LIKE ? OR abstract LIKE ?)
-              AND status NOT IN ('dismissed', 'removed')
+              AND {preference_evidence_sql("papers")}
               AND {standalone_paper_sql("papers")}
             ORDER BY COALESCE(cited_by_count, 0) DESC
             """,

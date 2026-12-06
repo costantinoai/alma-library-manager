@@ -28,6 +28,8 @@ import sqlite3
 from collections import Counter, defaultdict
 from typing import Any
 
+from alma.core.sql_helpers import standalone_citer_sql
+
 
 def _chunk(seq: list[str], size: int = 500) -> list[list[str]]:
     return [seq[i : i + size] for i in range(0, len(seq), size)]
@@ -77,7 +79,11 @@ def _work_ids(db: sqlite3.Connection, paper_ids: list[str]) -> dict[str, str]:
 def _citers_of(
     db: sqlite3.Connection, work_ids: list[str]
 ) -> dict[str, set[str]]:
-    """referenced_work_id → set of citing paper_ids. Index-friendly (ref_id IN)."""
+    """referenced_work_id → set of first-class citing paper_ids. Index-friendly (ref_id IN).
+
+    A child row (preprint twin, component) repeats its parent's references and
+    is not a citer of its own (D15).
+    """
     out: dict[str, set[str]] = defaultdict(set)
     for chunk in _chunk(work_ids):
         placeholders = ",".join("?" for _ in chunk)
@@ -86,6 +92,7 @@ def _citers_of(
             SELECT referenced_work_id, paper_id
             FROM publication_references
             WHERE referenced_work_id IN ({placeholders})
+              AND {standalone_citer_sql("paper_id")}
             """,
             [int(w) for w in chunk],
         ).fetchall()

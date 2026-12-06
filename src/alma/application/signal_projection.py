@@ -25,6 +25,7 @@ from alma.core.scoring_math import days_since as _days_since
 from alma.core.sql_helpers import (
     author_feedback_fingerprint,
     cached_taste_value,
+    not_rejected_sql,
     standalone_paper_sql_for_db,
 )
 from alma.core.topics import DEFAULT_TOPIC_SCORE, topic_relevance
@@ -472,7 +473,9 @@ def _add_recommendation_signals(
     and an `action_at` timestamp, so we apply the same decay window
     used by `feedback_events`. Weight is the lowest of the three
     sources because some rows here have already been replayed into
-    `feedback_events` by newer write paths.
+    `feedback_events` by newer write paths. A paper you have since hidden or
+    removed is skipped: its own rating carries the rejection (D3), and an old
+    save must not soften it.
     """
     try:
         rows = db.execute(
@@ -481,6 +484,7 @@ def _add_recommendation_signals(
             FROM recommendations r
             JOIN papers p ON p.id = r.paper_id
             WHERE r.user_action IS NOT NULL AND TRIM(r.user_action) <> ''
+              AND {not_rejected_sql('p')}
               AND {standalone_paper_sql_for_db(db, 'p')}
             """
         ).fetchall()
