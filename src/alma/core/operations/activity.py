@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import sqlite3
 import uuid
@@ -12,17 +11,11 @@ from typing import Any
 from alma.core.db_retry import commit_with_retry
 from alma.core.redaction import redact_sensitive_data, redact_sensitive_text
 from alma.core.time import utcnow
+from alma.core.utils import json_dumps_safe
 
 from .models import OperationContext
 
 logger = logging.getLogger(__name__)
-
-
-def _json_dumps(value: Any) -> str:
-    try:
-        return json.dumps(value, ensure_ascii=False, default=str)
-    except Exception:
-        return json.dumps(str(value), ensure_ascii=False)
 
 
 def write_lifecycle(
@@ -66,10 +59,12 @@ def persist_operation_status(
     # Every foreground Activity row crosses here, and rows travel in backups.
     error_value: str | None = None
     if ctx.error is not None:
-        error_value = _json_dumps(redact_sensitive_data(ctx.error))
+        error_value = json_dumps_safe(redact_sensitive_data(ctx.error))
 
-    result_json = _json_dumps(redact_sensitive_data(ctx.result)) if ctx.result is not None else None
-    metadata_json = _json_dumps(redact_sensitive_data(metadata)) if metadata else None
+    result_json = (
+        json_dumps_safe(redact_sensitive_data(ctx.result)) if ctx.result is not None else None
+    )
+    metadata_json = json_dumps_safe(redact_sensitive_data(metadata)) if metadata else None
 
     db.execute(
         """
@@ -231,6 +226,6 @@ def persist_operation_log(
             level,
             step,
             redact_sensitive_text(message),
-            _json_dumps(redact_sensitive_data(data or {})),
+            json_dumps_safe(redact_sensitive_data(data or {})),
         ),
     )

@@ -18,7 +18,8 @@ from alma.core.settings_helpers import (
     setting_bool as _setting_bool,
 )
 from alma.core.utils import (
-    candidate_dedup_key as _candidate_key,
+    candidate_dedup_key,
+    is_blank,
 )
 from alma.discovery import (
     arxiv,
@@ -67,16 +68,6 @@ DEFAULT_SOURCE_ENABLED: dict[str, bool] = {
     "biorxiv": True,
     "europe_pmc": True,
 }
-def _is_blank(value: object) -> bool:
-    if value is None:
-        return True
-    if isinstance(value, str):
-        return not value.strip()
-    if isinstance(value, (list, tuple, set, dict)):
-        return len(value) == 0
-    return False
-
-
 def _merge_unique_list(existing: object, incoming: object) -> list:
     merged: list = []
     seen: set[str] = set()
@@ -111,7 +102,7 @@ def _merge_candidate_metadata(best: dict, other: dict) -> dict:
         "year",
     )
     for field in fill_fields:
-        if _is_blank(merged.get(field)) and not _is_blank(other.get(field)):
+        if is_blank(merged.get(field)) and not is_blank(other.get(field)):
             merged[field] = other.get(field)
 
     list_fields = (
@@ -146,8 +137,6 @@ def _merge_candidate_metadata(best: dict, other: dict) -> dict:
     if source_names:
         merged["source_apis"] = source_names
     return merged
-
-
 
 
 def _split_csv_setting(settings: dict[str, str] | None, key: str) -> list[str]:
@@ -330,7 +319,7 @@ def _merge_candidates_from_sources(
         total = max(len(items), 1)
         for idx, item in enumerate(items):
             candidate = dict(item)
-            key = _candidate_key(candidate)
+            key = candidate_dedup_key(candidate)
             if key in ("url:", "title:"):
                 continue
 
@@ -402,7 +391,7 @@ def rank_by_query_relevance(items_by_source, query, *, limit, enabled=None):
             continue
         for idx, item in enumerate(items or []):
             candidate = dict(item)
-            key = _candidate_key(candidate)
+            key = candidate_dedup_key(candidate)
             if key in ("url:", "title:"):
                 continue
             rrf_by_key[key] = rrf_by_key.get(key, 0.0) + rrf_weight(idx + 1)

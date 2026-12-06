@@ -32,7 +32,7 @@ from ..seed_profile import (
     lens_branch_cap,
     resolve_lens_branches,
 )
-from ._common import FAMILY_TASTE, _candidate_key, attach_hits
+from ._common import FAMILY_TASTE, attach_hits, candidate_dedup_key
 from .vector import _PROBE_SHARE_DIVISOR
 
 #: The queue of hits no branch asked for: taste topics, recent wins, authors, venues.
@@ -94,13 +94,13 @@ def _share_the_cut(
     while len(picked) < limit and queues:
         for name in list(queues):
             queue = queues[name]
-            while queue and _candidate_key(queue[0]) in picked:
+            while queue and candidate_dedup_key(queue[0]) in picked:
                 queue.popleft()
             if not queue or (name in probing_ids and taken[name] >= probe_cap):
                 del queues[name]
                 continue
             candidate = queue.popleft()
-            picked[_candidate_key(candidate)] = candidate
+            picked[candidate_dedup_key(candidate)] = candidate
             taken[name] += 1
             if len(picked) >= limit:
                 break
@@ -336,7 +336,7 @@ def _retrieve_external_channel(
                 0.0,
                 float(candidate.get("score") or 0.0) * (1.0 - penalty),
             )
-            key = _candidate_key(candidate)
+            key = candidate_dedup_key(candidate)
             existing = merged.get(key)
             if existing is None:
                 merged[key] = candidate

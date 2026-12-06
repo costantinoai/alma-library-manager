@@ -13,28 +13,11 @@ import sys
 from datetime import datetime
 
 from alma.config import (
-    get_all_settings,
     get_backend,
     get_fetch_year,
 )
 from alma.core.database import _init_authors_db
 from alma.openalex.client import fetch_works_for_author
-
-
-def _backend() -> str:
-    """Get configured backend.
-
-    DEPRECATED: Use alma.config.get_backend() directly.
-    """
-    return get_backend()
-
-
-def _settings() -> dict:
-    """Get all settings.
-
-    DEPRECATED: Use alma.config.get_all_settings() directly.
-    """
-    return get_all_settings()
 
 
 def fetch_publications_by_id(
@@ -48,7 +31,7 @@ def fetch_publications_by_id(
     if output_folder is None:
         from alma.config import get_data_dir
         output_folder = str(get_data_dir())
-    if _backend() == "scholar":
+    if get_backend() == "scholar":
         # Prefer an existing test stub if present; otherwise import normally
         mod = sys.modules.get("alma.core.fetcher") or importlib.import_module("alma.core.fetcher")
         try:
@@ -66,7 +49,7 @@ def fetch_publications_by_id(
 
     # OpenAlex path
     # For scholar backend, default to current year if from_year is None
-    if _backend() == "scholar" and from_year is None:
+    if get_backend() == "scholar" and from_year is None:
         from_year = datetime.now().year
     authors_db_path = f"{output_folder}/scholar.db"
     conn = _init_authors_db(authors_db_path)

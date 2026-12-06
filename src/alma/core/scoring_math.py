@@ -26,6 +26,39 @@ QUERY_STOPWORDS = frozenset(
 )
 
 
+def safe_div(numerator: float, denominator: float) -> float:
+    """``numerator / denominator``, or 0.0 when the denominator is not positive."""
+    if denominator <= 0:
+        return 0.0
+    return numerator / denominator
+
+
+def redistributed_composite(
+    components: Mapping[str, float],
+    present: Mapping[str, bool],
+    weights: Mapping[str, float],
+    names: tuple[str, ...],
+) -> float:
+    """Weighted sum of the present components, clamped to [0, 1].
+
+    A missing component's weight is shared out over the present ones in
+    proportion to their weights, so a paper or author with no vector (say)
+    still reaches the full scale through the signals it has. Returns 0.0 when
+    no named component is present.
+    """
+    present_weight = sum(weights[n] for n in names if present.get(n))
+    missing_weight = sum(weights[n] for n in names if not present.get(n))
+    if present_weight <= 0.0:
+        return 0.0
+    bonus_factor = 1.0 + (missing_weight / present_weight)
+    score = 0.0
+    for name in names:
+        if not present.get(name):
+            continue
+        score += components[name] * weights[name] * bonus_factor
+    return max(0.0, min(1.0, score))
+
+
 def clamp(value: float, lo: float, hi: float) -> float:
     """Constrain ``value`` to ``[lo, hi]``."""
     return max(lo, min(hi, value))
@@ -420,4 +453,3 @@ def calibrate_similarity_score(
     if not points:
         return score
     return float(max(0.0, min(1.0, interpolate_calibration(score, points))))
-

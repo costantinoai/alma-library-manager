@@ -84,7 +84,6 @@ from .lens_crud import (
     _paper_dismissal_scores,
     _parse_action_datetime,
     _resolve_lens_branch_controls,
-    _safe_div,
     apply_branch_control_action,
     count_new_discovery_recommendations,
     create_lens,
@@ -115,7 +114,6 @@ from .ranker import RANKER_VERSION, apply_repaired_prior
 # --- D-9: re-exported from .retrieval (moved out of this god-module) ---
 from .retrieval import (
     _candidate_author_keys,
-    _candidate_key,
     _candidate_source_bucket,
     _candidate_topic_keys,
     _candidate_venue_key,
@@ -125,6 +123,7 @@ from .retrieval import (
     _retrieve_graph_channel,
     _retrieve_lexical_channel,
     _retrieve_vector_channel,
+    candidate_dedup_key,
 )
 from .retrieval._common import hydrate_local_candidates
 from .scoring_loop import SIGNAL_NAMES, ScoringContext, score_candidates
@@ -1885,11 +1884,13 @@ def _materialize_slate(
             # fires ONE target-scoped sweep after this loop (sweep=False).
             [stored] = persist(
                 db,
-                [IngestItem(
-                    work=candidate,
-                    key=_candidate_key(candidate),
-                    source=str(candidate.get("source_api") or "").strip(),
-                )],
+                [
+                    IngestItem(
+                        work=candidate,
+                        key=candidate_dedup_key(candidate),
+                        source=str(candidate.get("source_api") or "").strip(),
+                    )
+                ],
                 tier="full",
                 origin="discovery",
                 path="discovery_slate",
@@ -1898,16 +1899,18 @@ def _materialize_slate(
             if stored.root_id is None:
                 # A candidate without a title cannot be a paper: counted, not shown.
                 skipped_at_save += 1
-                logger.warning("lens slate: candidate %r not stored (%s)", _candidate_key(candidate), stored.reason)
+                logger.warning(
+                    "lens slate: candidate %r not stored (%s)",
+                    candidate_dedup_key(candidate),
+                    stored.reason,
+                )
                 continue
             paper_id = stored.root_id
         paper_id = resolve_paper_root_id(db, paper_id, strict=False)
         # Name both sides, so an occurrence carries its own diagnosis: was the
         # second a new candidate the upsert matched to a staged paper (no
         # incoming id), or a group member whose root was already staged?
-        described = (
-            f"key={_candidate_key(candidate)!r} incoming_id={incoming_id or None!r} root={paper_id!r}"
-        )
+        described = f"key={candidate_dedup_key(candidate)!r} incoming_id={incoming_id or None!r} root={paper_id!r}"
         if paper_id in staged_paper_ids and not incoming_id:
             skipped_at_save += 1
             logger.info("lens slate: skipped a new candidate saved onto a kept paper (%s; kept: %s)",

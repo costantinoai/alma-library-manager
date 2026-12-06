@@ -33,13 +33,13 @@ Signals blended:
 from __future__ import annotations
 
 import logging
-import threading
 import sqlite3
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from alma.application.signal_projection import load_paper_verdicts
-from alma.core.scoring_math import age_decay
+from alma.core.scoring_math import age_decay, redistributed_composite
 from alma.core.sql_helpers import IN_ID_LIST, id_list, standalone_paper_sql, taste_paper_sql
 
 logger = logging.getLogger(__name__)
@@ -267,33 +267,6 @@ def _resolve_weights(db: sqlite3.Connection) -> dict[str, float]:
     return out
 
 
-def _redistribute(
-    component_scores: dict[str, float],
-    present: dict[str, bool],
-    weights: dict[str, float],
-) -> float:
-    """Sum component_score × weight, redistributing missing weight.
-
-    If a component is missing (`present[name]` is False), its weight
-    is reallocated proportionally across the present components. This
-    preserves a meaningful score when (e.g.) a paper has no vector:
-    the other signals still contribute up to their full fraction of
-    the final number.
-    """
-
-    present_weight = sum(weights[n] for n in _COMPONENT_NAMES if present.get(n))
-    missing_weight = sum(weights[n] for n in _COMPONENT_NAMES if not present.get(n))
-    if present_weight <= 0.0:
-        return 0.0
-    bonus_factor = 1.0 + (missing_weight / present_weight)
-    score = 0.0
-    for name in _COMPONENT_NAMES:
-        if not present.get(name):
-            continue
-        score += component_scores[name] * weights[name] * bonus_factor
-    return max(0.0, min(1.0, score))
-
-
 def score_papers_batch(
     db: sqlite3.Connection,
     paper_ids: list[str],
@@ -483,7 +456,7 @@ def score_papers_batch(
         if not any(present.values()):
             results[pid] = 0.0
             continue
-        results[pid] = _redistribute(components, present, weights)
+        results[pid] = redistributed_composite(components, present, weights, _COMPONENT_NAMES)
 
     return results
 

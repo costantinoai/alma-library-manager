@@ -22,8 +22,8 @@ from ..seed_profile import _extract_keywords
 from ._common import (
     FAMILY_LEXICAL,
     LOCAL_PAPER_SELECT,
-    _candidate_key,
     attach_hits,
+    candidate_dedup_key,
     local_paper_candidate,
 )
 
@@ -124,7 +124,7 @@ def _lexical_query_terms(lens: dict, seeds: list[dict]) -> list[str]:
 class _ScoredPool:
     """Every scored candidate's score per topic, without holding the rows themselves.
 
-    A candidate is one identity (`_candidate_key`). Its ``order`` is where the
+    A candidate is one identity (`candidate_dedup_key`). Its ``order`` is where the
     scan meets it first: searchable non-Library papers in rowid order, then live
     frontier leads that no such paper already holds. A paper key met twice keeps
     its first order and its LAST row; a frontier lead never replaces a paper.
@@ -199,7 +199,7 @@ def _scanned_pool(db: sqlite3.Connection, queries: list[tuple[str, list[str]]]) 
     rows = db.execute(f"SELECT {LOCAL_PAPER_SELECT} FROM papers p WHERE {_usable_sql()} ORDER BY p.rowid")
     for row in rows:
         candidate = local_paper_candidate(row)
-        key = _candidate_key(candidate)
+        key = candidate_dedup_key(candidate)
         position = position_by_key.get(key)
         if position is None:
             position_by_key[key] = pool.add(str(row["id"]), None, score(candidate), float(pool.size))
@@ -217,7 +217,7 @@ def _add_frontier_leads(db, pool: _ScoredPool, score, *, held_keys, first_order:
     """
     seen: set[str] = set()
     for lead in iter_frontier_candidates(db, live_frontier_keys(db)):
-        key = _candidate_key(lead)
+        key = candidate_dedup_key(lead)
         if key in held_keys or key in seen:
             continue
         seen.add(key)
@@ -243,8 +243,14 @@ def _usable_identities(db: sqlite3.Connection) -> _UsableIdentities:
     )
     for paper_id, doi, openalex_id, title, year, url in rows:
         # The fields `candidate_dedup_key` reads, as `local_paper_candidate` sets them.
-        key = _candidate_key(
-            {"doi": doi or "", "openalex_id": openalex_id or "", "title": title or "", "year": year, "url": url or ""}
+        key = candidate_dedup_key(
+            {
+                "doi": doi or "",
+                "openalex_id": openalex_id or "",
+                "title": title or "",
+                "year": year,
+                "url": url or "",
+            }
         )
         first_order.setdefault(key, len(first_order))
         last_id[key] = str(paper_id)
@@ -376,7 +382,7 @@ def _fuse_runs(
     rrf: dict[str, float] = {}
     for query_key, results in runs:
         for rank, item in enumerate(results, start=1):
-            key = _candidate_key(item)
+            key = candidate_dedup_key(item)
             rrf[key] = rrf.get(key, 0.0) + rrf_weight(rank)
             existing = fused.get(key)
             if existing is None:

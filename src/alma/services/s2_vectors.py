@@ -115,7 +115,7 @@ def _lookup_ids_for_values(semantic_scholar_id: str, doi: str) -> list[str]:
     the density — so task 11 deliberately did NOT trim the DOI here (B4).
     """
     # Spelling and validation: THE owner, `semantic_scholar.s2_lookup_ids`.
-    # This job's ledger (`_lookup_key_for_values`) keys on these two ids only.
+    # This job's ledger (`lookup_key_for_values`) keys on these two ids only.
     return semantic_scholar.s2_lookup_ids(
         {"s2": semantic_scholar_id, "doi": doi}, namespaces=("s2", "doi")
     )
@@ -146,7 +146,7 @@ def _lookup_ids_for_row(row: sqlite3.Row) -> list[str]:
     return ids
 
 
-def _lookup_key_for_values(semantic_scholar_id: str, doi: str) -> str:
+def lookup_key_for_values(semantic_scholar_id: str, doi: str) -> str:
     """Stable per-paper lookup key for `publication_embedding_fetch_status`.
 
     Uses raw `lower(trim(...))` to match the SQL JOIN expression in the
@@ -162,7 +162,7 @@ def _lookup_key_for_values(semantic_scholar_id: str, doi: str) -> str:
 
 
 def _lookup_key_for_row(row: sqlite3.Row) -> str:
-    return _lookup_key_for_values(
+    return lookup_key_for_values(
         str(row["semantic_scholar_id"] or ""),
         str(row["doi"] or ""),
     )
@@ -173,7 +173,7 @@ def _lookup_status_for_s2_paper(row: sqlite3.Row, paper: dict, lookup_ids: list[
     s2_id = str(row["semantic_scholar_id"] or "").strip() or str(paper.get("paperId") or "").strip()
     doi = str(row["doi"] or "").strip() or _doi_from_s2(paper)
     effective_lookup_ids = list(dict.fromkeys(lookup_ids + _lookup_ids_for_values(s2_id, doi)))
-    return _lookup_key_for_values(s2_id, doi), effective_lookup_ids
+    return lookup_key_for_values(s2_id, doi), effective_lookup_ids
 
 
 def _ensure_fetch_status_table(conn: sqlite3.Connection) -> None:

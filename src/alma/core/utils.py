@@ -5,6 +5,7 @@ the codebase, particularly for text normalization and data transformations.
 """
 
 import html
+import json
 import re
 import sqlite3
 import unicodedata
@@ -145,6 +146,38 @@ def candidate_paper_id(item: dict) -> str:
     """
 
     return str(item.get("paper_id") or item.get("id") or "").strip()
+
+
+def json_dumps_safe(value: object) -> str:
+    """JSON text of *value* (non-JSON types as ``str``); the ``str`` of it as JSON if that fails."""
+    try:
+        return json.dumps(value, ensure_ascii=False, default=str)
+    except Exception:
+        return json.dumps(str(value), ensure_ascii=False)
+
+
+def json_dumps_sorted(value: object) -> str:
+    """JSON text with sorted keys, so equal payloads compare equal as text."""
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+
+
+def float_or_none(value: object) -> float | None:
+    """``float(value)``, or None when it cannot be read as a number."""
+    try:
+        return float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+
+
+def is_blank(value: object) -> bool:
+    """True for None, a whitespace-only string, or an empty list/tuple/set/dict."""
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return not value.strip()
+    if isinstance(value, (list, tuple, set, dict)):
+        return len(value) == 0
+    return False
 
 
 def candidate_dedup_key(item: dict) -> str:

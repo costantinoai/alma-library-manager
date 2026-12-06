@@ -6,7 +6,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from alma.core.time import utcnow
+from alma.core.time import utcnow_iso
 
 OperationStatus = Literal[
     "queued",
@@ -21,11 +21,6 @@ TerminalOperationStatus = Literal["completed", "failed", "cancelled", "noop"]
 TriggerSource = Literal["user", "scheduler", "system"]
 
 
-def utc_now_iso() -> str:
-    """Return current UTC timestamp in ISO-8601 format."""
-    return utcnow().isoformat()
-
-
 @dataclass(slots=True)
 class OperationContext:
     """Canonical operation context shared across layers."""
@@ -35,7 +30,7 @@ class OperationContext:
     actor: str
     correlation_id: str
     operation_id: str = field(default_factory=lambda: uuid.uuid4().hex)
-    requested_at: str = field(default_factory=utc_now_iso)
+    requested_at: str = field(default_factory=utcnow_iso)
     started_at: str | None = None
     finished_at: str | None = None
     status: OperationStatus = "queued"

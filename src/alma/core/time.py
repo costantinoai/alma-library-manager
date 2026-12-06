@@ -118,6 +118,22 @@ def utcnow() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
+def parse_utc(stamp: object) -> datetime | None:
+    """Parse one of ALMa's stored timestamps as aware UTC, or None.
+
+    Stored values are UTC-naive ISO text (the project's SQLite convention) but
+    a few carry an offset; both are accepted rather than one being trusted.
+    """
+    text = str(stamp or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
 def utcnow_iso() -> str:
     """Return the current naive-UTC time in ISO-8601 form."""
     return utcnow().isoformat()

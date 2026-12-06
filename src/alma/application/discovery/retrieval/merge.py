@@ -12,13 +12,14 @@ from collections import Counter
 from typing import Any
 
 from alma.core.scoring_math import rrf_score_normalized, rrf_weight
+from alma.core.utils import is_blank
 
 from ._common import (
     CHANNEL_BY_FAMILY,
     _candidate_author_keys,
-    _candidate_key,
     _candidate_topic_keys,
     _candidate_venue_key,
+    candidate_dedup_key,
 )
 from .types import RetrievalHit
 
@@ -99,16 +100,6 @@ _UNION_FIELDS = {
 }
 
 
-def _blank(value: object) -> bool:
-    if value is None:
-        return True
-    if isinstance(value, str):
-        return not value.strip()
-    if isinstance(value, (list, tuple, dict, set)):
-        return len(value) == 0
-    return False
-
-
 def _hit_identity(hit: RetrievalHit) -> tuple:
     return (
         hit.family,
@@ -156,7 +147,7 @@ def _merge_collection_values(current: object, incoming: object) -> list:
         if isinstance(existing, dict) and isinstance(value, dict):
             merged = dict(existing)
             for field, incoming_value in value.items():
-                if _blank(merged.get(field)) and not _blank(incoming_value):
+                if is_blank(merged.get(field)) and not is_blank(incoming_value):
                     merged[field] = incoming_value
                 elif field == "score":
                     merged[field] = max(
@@ -248,7 +239,7 @@ def _merge_channel_candidates(
     observed_fields: dict[str, set[str]] = {}
     for items in channels.values():
         for item in items:
-            key = _candidate_key(item)
+            key = candidate_dedup_key(item)
             if key not in merged:
                 merged[key] = {"score": 0.0, "score_breakdown": {}}
                 hits_by_key[key] = []
@@ -257,16 +248,16 @@ def _merge_channel_candidates(
             target = merged[key]
             for field in _MERGED_FIELDS:
                 incoming = item.get(field)
-                if field == "field_provenance" and not _blank(incoming):
+                if field == "field_provenance" and not is_blank(incoming):
                     target[field] = _merge_field_provenance(
                         target.get(field),
                         incoming,
                     )
-                elif field in _UNION_FIELDS and not _blank(incoming):
+                elif field in _UNION_FIELDS and not is_blank(incoming):
                     target[field] = _merge_collection_values(
                         target.get(field), incoming
                     )
-                elif _blank(target.get(field)) and not _blank(incoming):
+                elif is_blank(target.get(field)) and not is_blank(incoming):
                     target[field] = incoming
                 if field in item and incoming is not None:
                     observed_fields[key].add(field)

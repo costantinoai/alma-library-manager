@@ -70,7 +70,7 @@ from alma.core.secrets import (
     get_secret,
     set_secret,
 )
-from alma.core.time import utcnow
+from alma.core.time import parse_utc, utcnow
 
 logger = logging.getLogger(__name__)
 
@@ -279,14 +279,6 @@ def _last_check(db: sqlite3.Connection, operation_key: str) -> dict[str, Any] | 
     return {"at": row["at"], "error": row["error"], "result": result}
 
 
-def _parse(stamp: object) -> datetime | None:
-    try:
-        parsed = datetime.fromisoformat(str(stamp or "").strip().replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
-
-
 def _check_running(db: sqlite3.Connection, operation_key: str, now: datetime) -> bool:
     row = db.execute(
         """
@@ -298,13 +290,13 @@ def _check_running(db: sqlite3.Connection, operation_key: str, now: datetime) ->
     ).fetchone()
     if row is None:
         return False
-    at = _parse(row["updated_at"])
+    at = parse_utc(row["updated_at"])
     return at is not None and now - at < CHECK_STALE_AFTER
 
 
 def _newer(a: object, b: object) -> bool:
     """`a` is strictly later than `b`; a missing `b` loses."""
-    parsed_a, parsed_b = _parse(a), _parse(b)
+    parsed_a, parsed_b = parse_utc(a), parse_utc(b)
     if parsed_a is None:
         return False
     return parsed_b is None or parsed_a > parsed_b

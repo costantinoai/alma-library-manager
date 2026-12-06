@@ -9,9 +9,10 @@ from typing import Any
 
 from alma.core.call_log import job_scope
 from alma.core.db_write import run_write_unit
+from alma.core.time import utcnow_iso
 
 from .activity import persist_operation_log, persist_operation_status, write_lifecycle
-from .models import OperationContext, OperationOutcome, utc_now_iso
+from .models import OperationContext, OperationOutcome
 
 OperationCallable = Callable[[OperationContext], dict[str, Any] | OperationOutcome | None]
 
@@ -56,7 +57,7 @@ class OperationRunner:
             self._persist(ctx, step="queued", message=queued_message)
 
         ctx.status = "running"
-        ctx.started_at = utc_now_iso()
+        ctx.started_at = utcnow_iso()
         ctx.message = running_message
         self._persist(ctx, step="running", message=running_message)
 
@@ -74,7 +75,7 @@ class OperationRunner:
             ctx.message = outcome.message or self._default_terminal_message(outcome.status)
             ctx.result = outcome.result
             ctx.error = outcome.error
-            ctx.finished_at = utc_now_iso()
+            ctx.finished_at = utcnow_iso()
 
             self._persist(
                 ctx,
@@ -86,7 +87,7 @@ class OperationRunner:
             return ctx.to_envelope()
         except Exception as exc:
             ctx.status = "failed"
-            ctx.finished_at = utc_now_iso()
+            ctx.finished_at = utcnow_iso()
             ctx.message = "Operation failed"
             ctx.error = {"type": exc.__class__.__name__, "message": str(exc)}
             # A failed handler's staged writes must not ride on its failure row.

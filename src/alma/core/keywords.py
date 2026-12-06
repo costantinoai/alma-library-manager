@@ -36,11 +36,11 @@ __all__ = [
 _TRAILING_DISAMBIGUATION_RE = re.compile(r"\s*\([^()]*\)\s*$")
 
 
-def _coerce(raw: Any) -> Any:
+def coerce_stored_value(raw: Any) -> Any:
     """JSON-decode / bytes-decode a stored keywords value; pass lists/dicts through.
 
-    Matches ``signal_projection._coerce_value`` so the consolidation is
-    behaviour-preserving for the producer/DB side (JSON-string or delimited text).
+    The one decoder of a stored keywords or JSON-ish column value (JSON string
+    or delimited text); `signal_projection` reads its columns through it too.
     """
     if isinstance(raw, (list, dict)):
         return raw
@@ -77,7 +77,7 @@ def parse_keywords(raw: Any) -> list[str]:
     a ``,``/``;``-delimited string, or a list (or bare instance) of OpenAlex keyword
     dicts.
     """
-    value = _coerce(raw)
+    value = coerce_stored_value(raw)
     if isinstance(value, list):
         items: list[Any] = value
     elif isinstance(value, str):
@@ -117,7 +117,7 @@ def format_keywords_for_display(raw: Any) -> list[str]:
     capitalization for rendering. Empty labels are dropped; duplicates are left to
     the caller because repetition can be useful when characterizing source payloads.
     """
-    value = _coerce(raw)
+    value = coerce_stored_value(raw)
     if isinstance(value, list):
         items: list[Any] = value
     elif isinstance(value, str):

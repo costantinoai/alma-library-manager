@@ -30,7 +30,6 @@ from fastapi import Depends, Header, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from alma.config import (
-    get_data_dir,
     get_db_path,
 )
 from alma.core.migrations import apply_pending_migrations, stamp_schema_version
@@ -50,15 +49,6 @@ security = HTTPBearer(auto_error=False)
 
 
 # Configuration helpers (now delegated to config module)
-def _data_dir() -> str:
-    """Get data directory path as string.
-
-    DEPRECATED: Use alma.config.get_data_dir() directly.
-    Kept for backward compatibility.
-    """
-    return str(get_data_dir())
-
-
 def _db_path() -> str:
     """Get the unified database path as string."""
     return str(get_db_path())

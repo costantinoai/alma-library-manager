@@ -43,6 +43,7 @@ from typing import Any
 from alma.application import paper_signal
 from alma.core.db_write import write_section
 from alma.core.rotation import RotationWindow, load_cursor, save_cursors, take_window
+from alma.core.scoring_math import redistributed_composite
 from alma.core.sql_helpers import standalone_paper_sql, taste_paper_sql
 from alma.core.utils import normalize_doi
 from alma.discovery.defaults import merge_discovery_defaults
@@ -411,24 +412,6 @@ def _resolve_candidate_weights(db: sqlite3.Connection) -> dict[str, float]:
     return out
 
 
-def _compute_composite(
-    components: dict[str, float],
-    present: dict[str, bool],
-    weights: dict[str, float],
-) -> float:
-    present_w = sum(weights[n] for n in _CANDIDATE_COMPONENTS if present.get(n))
-    missing_w = sum(weights[n] for n in _CANDIDATE_COMPONENTS if not present.get(n))
-    if present_w <= 0.0:
-        return 0.0
-    bonus = 1.0 + (missing_w / present_w)
-    total = 0.0
-    for name in _CANDIDATE_COMPONENTS:
-        if not present.get(name):
-            continue
-        total += components[name] * weights[name] * bonus
-    return max(0.0, min(1.0, total))
-
-
 def _corpus_author_oids(db: sqlite3.Connection) -> set[str]:
     try:
         rows = db.execute(
@@ -494,7 +477,7 @@ def _score_from_buckets(
             components["h_index_soft"] = min(1.0, float(h_index) / 40.0)
             present["h_index_soft"] = True
 
-        composite = _compute_composite(components, present, weights)
+        composite = redistributed_composite(components, present, weights, _CANDIDATE_COMPONENTS)
         if composite <= 0.0:
             continue
         scored.append(

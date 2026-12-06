@@ -32,6 +32,7 @@ from typing import Any, Literal
 from alma.application import connection_status
 from alma.core import addons
 from alma.core.sql_helpers import standalone_paper_sql, table_exists
+from alma.core.time import parse_utc
 
 logger = logging.getLogger(__name__)
 
@@ -100,24 +101,8 @@ def pill(
 # ---------------------------------------------------------------------------
 
 
-def _parse(stamp: object) -> datetime | None:
-    """Parse one of ALMa's stored timestamps as aware UTC, or None.
-
-    Stored values are UTC-naive ISO text (the project's SQLite convention) but
-    a few carry an offset; both are accepted rather than one being trusted.
-    """
-    text = str(stamp or "").strip()
-    if not text:
-        return None
-    try:
-        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
-
-
 def _age(stamp: object, *, now: datetime) -> timedelta | None:
-    parsed = _parse(stamp)
+    parsed = parse_utc(stamp)
     return None if parsed is None else now - parsed
 
 

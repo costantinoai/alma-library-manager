@@ -15,7 +15,7 @@ from fastapi import Depends, HTTPException, Query
 
 from alma.ai.graph_versions import INSIGHTS_LOGIC_VERSION, with_version
 from alma.api.deps import get_current_user, get_db
-from alma.api.helpers import raise_internal, safe_div
+from alma.api.helpers import raise_internal
 from alma.api.routes.insights import (
     _aggregate_http_source_diagnostics,
     _aggregate_openalex_usage,
@@ -42,6 +42,7 @@ from alma.application.recommendation_outcomes import (
     build_recommendation_outcomes,
     count_outcomes,
 )
+from alma.core.scoring_math import safe_div
 from alma.core.sql_helpers import standalone_paper_sql, table_exists
 from alma.core.time import utcnow
 

@@ -14,7 +14,6 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 
 from alma.api.deps import (  # internal helpers for path resolution
-    _data_dir,
     get_current_user,
     get_db,
     open_db_connection,
@@ -40,7 +39,7 @@ from alma.application.followed_authors import (
     apply_follow_state,
     schedule_followed_author_historical_backfill,
 )
-from alma.config import get_all_settings, get_fetch_year
+from alma.config import get_all_settings, get_data_dir, get_fetch_year
 from alma.core.author_identity import author_operation_key
 from alma.core.author_record import AuthorRecord
 from alma.core.backend import fetch_publications_by_id
@@ -753,7 +752,7 @@ def _refresh_author_cache_impl(
             try:
                 pubs = fetch_publications_by_id(
                     scholar_lookup_id,
-                    output_folder=_data_dir(),
+                    output_folder=str(get_data_dir()),
                     args=SimpleNamespace(update_cache=True, test_fetching=False),
                     from_year=from_year,
                 )

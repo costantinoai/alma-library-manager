@@ -64,13 +64,6 @@ def row_to_paper_response(row: sqlite3.Row) -> PaperResponse:
     return PaperResponse(**data)
 
 
-def safe_div(numerator: float, denominator: float) -> float:
-    """Safe division that returns 0.0 when denominator <= 0."""
-    if denominator <= 0:
-        return 0.0
-    return numerator / denominator
-
-
 def json_loads(value: Any) -> Any:
     """Safely parse a JSON string, returning the value unchanged on failure."""
     if value is None:

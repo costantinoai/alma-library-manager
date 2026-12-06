@@ -8,7 +8,6 @@ endpoints only inspect the ledger/evidence tables.
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
 import sqlite3
 import uuid
@@ -27,6 +26,7 @@ from alma.core.author_record import OPENALEX_AUTHOR_SELECT, AuthorInstitution, a
 from alma.core.db_write import write_section
 from alma.core.fetch_outcome import SourceRequestError, request_json
 from alma.core.utils import (
+    json_dumps_sorted,
     normalize_id_list,
     normalize_openalex_id,
     normalize_orcid,
@@ -191,10 +191,6 @@ def reconcile_author_ledger(conn: sqlite3.Connection) -> dict[str, int]:
     return {"retired_unserved": int(retired or 0), "rearmed_old_contract": int(rearmed or 0)}
 
 
-def _json(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
-
-
 def _row_value(row: sqlite3.Row, key: str) -> Any:
     try:
         return row[key]
@@ -324,8 +320,8 @@ def _upsert_enrichment_status(
             fields_key,
             status,
             reason[:1000],
-            _json(fields_requested or []),
-            _json(fields_filled or []),
+            json_dumps_sorted(fields_requested or []),
+            json_dumps_sorted(fields_filled or []),
             now,
             next_retry_at,
             now,

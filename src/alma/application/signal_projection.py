@@ -8,7 +8,6 @@ semantic neighbors, keywords, and tags through the same calibrated value.
 
 from __future__ import annotations
 
-import json
 import math
 import sqlite3
 from collections import defaultdict
@@ -18,7 +17,7 @@ from dataclasses import replace as replace_fields
 from datetime import datetime, timezone
 from typing import Any
 
-from alma.core.keywords import parse_keywords
+from alma.core.keywords import coerce_stored_value, parse_keywords
 from alma.core.scoring_math import age_decay
 from alma.core.scoring_math import clamp as _clamp
 from alma.core.scoring_math import days_since as _days_since
@@ -29,6 +28,7 @@ from alma.core.sql_helpers import (
     standalone_paper_sql_for_db,
 )
 from alma.core.topics import DEFAULT_TOPIC_SCORE, topic_relevance
+from alma.core.utils import float_or_none
 
 _POSITIVE_ACTIONS = {
     "add",
@@ -87,7 +87,7 @@ def normalize_feedback_event_value(event_type: str, raw_value: Any = None) -> fl
     """Return a signed preference value in [-1, 1] for one feedback event."""
 
     event = str(event_type or "").strip().lower()
-    value = _coerce_value(raw_value)
+    value = coerce_stored_value(raw_value)
 
     if isinstance(value, dict):
         action = str(value.get("action") or "").strip().lower()
@@ -97,14 +97,14 @@ def normalize_feedback_event_value(event_type: str, raw_value: Any = None) -> fl
         if action in _VISIBILITY_ACTIONS:
             return 0.0
 
-        signal_value = _float_or_none(value.get("signal_value"))
+        signal_value = float_or_none(value.get("signal_value"))
         if signal_value is not None and signal_value != 0:
             # `record_paper_feedback` stores -1, 0, +1, +2. Divide by 2
             # so a 5-star paper is the strongest positive and 4-star is
             # a moderate positive.
             return _clamp(signal_value / 2.0, -1.0, 1.0)
 
-        rating = _float_or_none(value.get("rating"))
+        rating = float_or_none(value.get("rating"))
         if rating is not None:
             return _rating_to_signal(rating)
 
@@ -123,12 +123,12 @@ def normalize_feedback_event_value(event_type: str, raw_value: Any = None) -> fl
 
 def _is_rating_event(raw_value: Any) -> bool:
     """True for a stars-only event, the one kind that can state "no opinion"."""
-    value = _coerce_value(raw_value)
+    value = coerce_stored_value(raw_value)
     return isinstance(value, dict) and str(value.get("action") or "").strip().lower() == "rate"
 
 
 def _is_save_event(raw_value: Any) -> bool:
-    value = _coerce_value(raw_value)
+    value = coerce_stored_value(raw_value)
     return isinstance(value, dict) and str(value.get("action") or "").strip().lower() in SAVE_ACTIONS
 
 
@@ -449,7 +449,7 @@ def _add_rating_signals(
         paper_id = str(row["id"] if isinstance(row, sqlite3.Row) else row[0] or "").strip()
         if not paper_id:
             continue
-        rating = _float_or_none(row["rating"] if isinstance(row, sqlite3.Row) else row[1])
+        rating = float_or_none(row["rating"] if isinstance(row, sqlite3.Row) else row[1])
         if rating is None:
             continue
         signal = _rating_to_signal(rating)
@@ -610,7 +610,7 @@ def _project_venues_keywords(
                 journal = str(row["journal"] or "").strip()
                 if journal:
                     _add(out.venue, journal, signal * 0.45)
-                for keyword in _parse_keywords(row["keywords"]):
+                for keyword in parse_keywords(row["keywords"]):
                     _add(out.keyword, keyword, signal * 0.45)
     except sqlite3.OperationalError:
         return
@@ -878,7 +878,7 @@ def _project_author_feedback(
         oid = str(row["openalex_id"] or "").strip()
         if not oid:
             continue
-        signal = _float_or_none(row["signal_value"])
+        signal = float_or_none(row["signal_value"])
         if signal is None or signal == 0.0:
             continue
         age_days = _days_since(row["created_at"], now)
@@ -955,7 +955,7 @@ def _project_author_profiles(
                 venue = str(row["venue"] or "").strip()
                 if venue:
                     _add(out.venue, venue, signal * 0.18)
-                for keyword in _parse_keywords(row["keywords"]):
+                for keyword in parse_keywords(row["keywords"]):
                     _add(out.keyword, keyword, signal * 0.16)
 
             tag_rows = db.execute(
@@ -1122,24 +1122,6 @@ def _project_author_institutions(
         return
 
 
-def _coerce_value(raw_value: Any) -> Any:
-    if isinstance(raw_value, (dict, list)):
-        return raw_value
-    if raw_value is None:
-        return None
-    if isinstance(raw_value, bytes):
-        raw_value = raw_value.decode("utf-8", errors="replace")
-    if isinstance(raw_value, str):
-        text = raw_value.strip()
-        if not text:
-            return None
-        try:
-            return json.loads(text)
-        except json.JSONDecodeError:
-            return text
-    return raw_value
-
-
 def _rating_to_signal(rating: float) -> float:
     if rating >= 5:
         return 1.0
@@ -1157,20 +1139,6 @@ def _action_to_signal(action: str) -> float:
     if normalized in _NEGATIVE_ACTIONS:
         return -0.7
     return 0.0
-
-
-def _float_or_none(value: Any) -> float | None:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def _parse_keywords(raw: Any) -> list[str]:
-    # Thin shim over the shared, single-source-of-truth parser
-    # (alma.core.keywords.parse_keywords). Kept as a local name so the two call
-    # sites read unchanged; the parsing logic itself is no longer duplicated here.
-    return parse_keywords(raw)
 
 
 def _add(target: dict[str, float], key: str, value: float) -> None:

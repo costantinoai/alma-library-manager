@@ -53,6 +53,7 @@ from alma.core.db_write import save_stray_write, write_section
 from alma.core.operations.batch_outcome import settle_batch_fields
 from alma.core.redaction import redact_sensitive_data, redact_sensitive_text
 from alma.core.time import utcnow
+from alma.core.utils import json_dumps_safe
 
 logger = logging.getLogger(__name__)
 
@@ -400,13 +401,6 @@ def _run_activity_write(unit: Callable[[sqlite3.Connection], None], *, label: st
     run_gated_or_deferred(_write, label=f"activity:{label}")
 
 
-def _json_dumps_safe(value: object) -> str:
-    try:
-        return json.dumps(value, ensure_ascii=False, default=str)
-    except Exception:
-        return json.dumps(str(value), ensure_ascii=False)
-
-
 def _parse_activity_time(value: object) -> datetime | None:
     """Parse an Activity timestamp to naive UTC.
 
@@ -484,9 +478,9 @@ def _persist_job_status(job_id: str, status: dict) -> None:
         "cancel_requested",
         "result",
     }
-    result_json = _json_dumps_safe(status.get("result")) if "result" in status else None
+    result_json = json_dumps_safe(status.get("result")) if "result" in status else None
     metadata = {k: v for k, v in status.items() if k not in known}
-    metadata_json = _json_dumps_safe(metadata) if metadata else None
+    metadata_json = json_dumps_safe(metadata) if metadata else None
     cancel_requested = 1 if status.get("cancel_requested") else 0
 
     def _write(conn: sqlite3.Connection) -> None:
@@ -559,7 +553,7 @@ def _persist_job_log(entry: dict) -> None:
                 entry.get("level") or "INFO",
                 entry.get("step"),
                 entry.get("message") or "",
-                _json_dumps_safe(entry.get("data") or {}),
+                json_dumps_safe(entry.get("data") or {}),
             ),
         )
         _touch_active_status(conn, job_id, stamp)
@@ -2080,7 +2074,7 @@ def _reap_orphan_jobs_now(stale_after_seconds: int = 300) -> int:
                             "ERROR",
                             "orphan_reaped",
                             _reap_closure(job)[1],
-                            _json_dumps_safe(
+                            json_dumps_safe(
                                 {
                                     "status": "cancelled",
                                     "reason": (
@@ -3424,7 +3418,6 @@ def list_jobs() -> list[dict]:
     return jobs
 
 
-
 def get_job_status(job_id: str) -> dict | None:
     """Get the latest in-memory OR durable status dict for a job.
 
@@ -4136,4 +4129,3 @@ def reschedule_citation_graph_maintenance(interval_hours: int) -> None:
     """
     del interval_hours  # the cadence table reads the stored value itself
     register_cadence_job(get_scheduler(), "maintain_citation_graph")
-

@@ -471,12 +471,11 @@ def _apply_resolution(
     from alma.services.corpus_rehydrate import (
         S2_FIELDS_KEY,
         S2_SOURCE,
-        _s2_lookup_key_for_values,
         _upsert_enrichment_status,
         openalex_lookup_key,
         write_ledger,
     )
-    from alma.services.s2_vectors import store_resolved_s2_vector
+    from alma.services.s2_vectors import lookup_key_for_values, store_resolved_s2_vector
 
     paper_id = str(row["id"])
     status = res.status
@@ -539,7 +538,7 @@ def _apply_resolution(
             conn,
             paper_id=paper_id,
             source=S2_SOURCE,
-            lookup_key=_s2_lookup_key_for_values(
+            lookup_key=lookup_key_for_values(
                 str(after["semantic_scholar_id"] or ""), str(after["doi"] or "")
             ),
             status="enriched",

@@ -9,7 +9,6 @@ from __future__ import annotations
 import functools
 import hashlib
 import html
-import json
 import logging
 import sqlite3
 from collections import Counter
@@ -25,6 +24,7 @@ from alma.core.paper_groups import is_standalone_paper
 from alma.core.paper_tiers import FULL as FULL_TIER
 from alma.core.paper_tiers import maintained_paper_sql
 from alma.core.utils import (
+    json_dumps_sorted,
     normalize_doi,
     normalize_id_list,
     normalize_title_key,
@@ -46,6 +46,7 @@ from alma.services.retry_policy import (
     TRANSIENT_RETRY_AFTER,
     UNCHANGED_RECHECK_AFTER,
 )
+from alma.services.s2_vectors import lookup_key_for_values
 
 logger = logging.getLogger(__name__)
 
@@ -87,10 +88,6 @@ _ABSTRACT_FETCH_WORKERS = 6
 _ABSTRACT_WRITE_BATCH = 25
 
 
-def _json(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
-
-
 def _openalex_work_id(raw: str) -> str:
     return normalize_openalex_work_id(str(raw or "").strip()).strip()
 
@@ -98,12 +95,6 @@ def _openalex_work_id(raw: str) -> str:
 def openalex_lookup_key(raw: str) -> str:
     work_id = _openalex_work_id(raw)
     return f"openalex:{work_id.lower()}" if work_id else ""
-
-
-def _s2_lookup_key_for_values(semantic_scholar_id: str, doi: str) -> str:
-    s2_id = str(semantic_scholar_id or "").strip().lower()
-    doi_value = str(doi or "").strip().lower()
-    return f"{s2_id}|{doi_value}"
 
 
 def _crossref_lookup_key(raw_doi: str) -> str:
@@ -628,8 +619,8 @@ def _upsert_enrichment_status(
             OPENALEX_WORKS_FIELDS_KEY,
             status,
             reason,
-            _json(OPENALEX_WORKS_FIELDS),
-            _json(fields_filled or []),
+            json_dumps_sorted(OPENALEX_WORKS_FIELDS),
+            json_dumps_sorted(fields_filled or []),
             now.isoformat(),
             next_retry_at,
             now.isoformat(),
@@ -1392,7 +1383,6 @@ def _link_datacite_components(
         step="datacite_done",
         data={"looked_up": len(wanted), "linked": linked},
     )
-
 
 
 def _clean_recovered_abstract(text: str) -> str:
@@ -2789,9 +2779,18 @@ def write_ledger(
             updated_at = excluded.updated_at
         """,
         (
-            paper_id, source, METADATA_PURPOSE, lookup_key, fields_key,
-            status, reason, _json([fields_key]), _json(fields_filled),
-            now.isoformat(), next_retry_at, now.isoformat(),
+            paper_id,
+            source,
+            METADATA_PURPOSE,
+            lookup_key,
+            fields_key,
+            status,
+            reason,
+            json_dumps_sorted([fields_key]),
+            json_dumps_sorted(fields_filled),
+            now.isoformat(),
+            next_retry_at,
+            now.isoformat(),
         ),
     )
 
@@ -3109,14 +3108,16 @@ def enqueue_pending_hydration(
             openalex_lookup_key(str(row["openalex_id"] or "")),
         ))
     if has_s2 or has_doi:
-        sources_to_queue.append((
-            S2_SOURCE,
-            S2_FIELDS_KEY,
-            _s2_lookup_key_for_values(
-                str(row["semantic_scholar_id"] or ""),
-                str(row["doi"] or ""),
-            ),
-        ))
+        sources_to_queue.append(
+            (
+                S2_SOURCE,
+                S2_FIELDS_KEY,
+                lookup_key_for_values(
+                    str(row["semantic_scholar_id"] or ""),
+                    str(row["doi"] or ""),
+                ),
+            )
+        )
     if has_doi and needs_abstract:
         sources_to_queue.append((
             CROSSREF_SOURCE,

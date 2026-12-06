@@ -15,7 +15,6 @@ from alma.api.helpers import (
     json_loads,
     raise_internal,
     row_to_paper_response,
-    safe_div,
 )
 from alma.application import connection_status
 from alma.application import materialized_views as mv
@@ -25,6 +24,7 @@ from alma.application.recommendation_outcomes import (
     recommendation_engagement,
 )
 from alma.core import addons
+from alma.core.scoring_math import safe_div
 from alma.core.sql_helpers import standalone_paper_sql, table_exists
 from alma.core.time import utcnow
 from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS

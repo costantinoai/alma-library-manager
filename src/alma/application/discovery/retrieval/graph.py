@@ -20,8 +20,8 @@ from ..ppr import PPR_CACHED_TOP_K, SEED_LIBRARY, SEED_LOVED, compute_ppr_varian
 from ._common import (
     FAMILY_CITATION,
     LOCAL_PAPER_SELECT,
-    _candidate_key,
     attach_hits,
+    candidate_dedup_key,
     local_paper_candidate,
 )
 
@@ -123,7 +123,7 @@ def _retrieve_graph_channel(
     merged: dict[str, dict] = {}
     for run in (direct, coupling, cocitation, ppr_library, ppr_loved):
         for candidate in run:
-            key = _candidate_key(candidate)
+            key = candidate_dedup_key(candidate)
             existing = merged.get(key)
             if existing is None:
                 merged[key] = candidate

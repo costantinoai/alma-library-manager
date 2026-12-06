@@ -13,7 +13,7 @@ from collections.abc import Iterable
 
 from alma.core.sql_helpers import IN_ID_LIST, id_list
 from alma.core.time import utcnow
-from alma.core.utils import candidate_dedup_key
+from alma.core.utils import candidate_dedup_key, float_or_none
 from alma.discovery.scoring import parse_author_names
 
 from .types import RetrievalHit
@@ -214,13 +214,13 @@ def attach_hits(
         if not hit_source_api:
             raise ValueError("Every retrieval hit requires source_api provenance")
         hit = RetrievalHit(
-            candidate_key=_candidate_key(item),
+            candidate_key=candidate_dedup_key(item),
             family=family,
             retriever_id=retriever_id,
             source_api=hit_source_api,
             rank=idx + 1,
             pool_size=pool_size,
-            raw_score=_coerce_score(item.get("score")),
+            raw_score=float_or_none(item.get("score")),
             query_key=query_key,
             seed_key=seed_key,
             relation=relation,
@@ -239,12 +239,6 @@ def attach_hits(
             item["source_key"] = query_key
     return items
 
-
-def _coerce_score(value: object) -> float | None:
-    try:
-        return float(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return None
 
 def _candidate_source_bucket(candidate: dict) -> str:
     source_type = str(candidate.get("source_type") or "").strip()
@@ -305,9 +299,3 @@ def _candidate_topic_keys(candidate: dict) -> list[str]:
 
 def _candidate_venue_key(candidate: dict) -> str:
     return " ".join(str(candidate.get("journal") or "").lower().split())
-
-
-def _candidate_key(item: dict) -> str:
-    """Use the one canonical candidate identity route."""
-
-    return candidate_dedup_key(item)

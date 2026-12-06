@@ -27,7 +27,7 @@ from alma.application import paper_actions
 from alma.application.signal_projection import load_last_save_rowids
 from alma.core.db_write import commit_unless_gated, run_write_unit
 from alma.core.paper_groups import resolve_action_paper_id
-from alma.core.scoring_math import age_decay, clamp
+from alma.core.scoring_math import age_decay, clamp, safe_div
 from alma.core.settings_helpers import upsert_discovery_setting
 from alma.core.sql_helpers import not_rejected_sql, standalone_paper_sql, table_exists
 from alma.core.time import utcnow
@@ -37,13 +37,6 @@ from alma.discovery.defaults import (
 )
 
 _clamp = clamp  # D-3: canonical clamp under the legacy local name
-
-
-def _safe_div(numerator: float, denominator: float) -> float:
-    """Safe division that returns 0.0 when denominator <= 0."""
-    if denominator <= 0:
-        return 0.0
-    return numerator / denominator
 
 
 VALID_CONTEXT_TYPES = {"library_global", "collection", "topic_keyword", "tag"}
@@ -1095,9 +1088,9 @@ def _load_branch_outcome_map(
         outcome = {
             "recommendation_count": total,
             "avg_score": round(float(bucket["score_sum"]) / total, 3),
-            "positive_rate": round(_safe_div(float(positive), float(total)), 3),
-            "dismiss_rate": round(_safe_div(float(dismissed), float(total)), 3),
-            "engagement_rate": round(_safe_div(float(positive + negative), float(total)), 3),
+            "positive_rate": round(safe_div(float(positive), float(total)), 3),
+            "dismiss_rate": round(safe_div(float(dismissed), float(total)), 3),
+            "engagement_rate": round(safe_div(float(positive + negative), float(total)), 3),
             "unseen": unseen,
             "unique_sources": len(bucket["source_types"]),
             "auto_weight": weight,

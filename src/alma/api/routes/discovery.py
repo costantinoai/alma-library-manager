@@ -38,6 +38,7 @@ from alma.config import get_db_path
 from alma.core.db_write import run_write_unit
 from alma.core.operations import OperationOutcome, OperationRunner
 from alma.core.redaction import redact_sensitive_text
+from alma.core.settings_helpers import upsert_discovery_setting
 from alma.core.sql_helpers import standalone_paper_sql
 from alma.core.time import utcnow
 from alma.discovery.defaults import DEFAULT_SIGNAL_WEIGHTS, DISCOVERY_SETTINGS_DEFAULTS
@@ -130,11 +131,6 @@ def _read_settings(db: sqlite3.Connection) -> DiscoverySettingsResponse:
     )
 
 
-def _upsert_setting(db: sqlite3.Connection, key: str, value: str) -> None:
-    """Insert or update a single discovery_settings row."""
-    discovery_app.upsert_setting(db, key, value)
-
-
 def _parse_breakdown(raw: str | None) -> dict | None:
     """Parse a JSON score_breakdown string into a dict, returning None on failure."""
     if not raw:
@@ -225,48 +221,98 @@ def update_discovery_settings(
         if body.weights is not None:
             w = body.weights
             for name in DEFAULT_SIGNAL_WEIGHTS:
-                _upsert_setting(db, f"weights.{name}", str(getattr(w, name)))
+                upsert_discovery_setting(db, f"weights.{name}", str(getattr(w, name)))
         if body.limits is not None:
             lim = body.limits
-            _upsert_setting(db, "limits.min_score", str(lim.min_score))
-            _upsert_setting(db, "limits.max_candidates_per_strategy", str(lim.max_candidates_per_strategy))
-            _upsert_setting(db, "limits.recency_window_years", str(lim.recency_window_years))
+            upsert_discovery_setting(db, "limits.min_score", str(lim.min_score))
+            upsert_discovery_setting(
+                db, "limits.max_candidates_per_strategy", str(lim.max_candidates_per_strategy)
+            )
+            upsert_discovery_setting(
+                db, "limits.recency_window_years", str(lim.recency_window_years)
+            )
         if body.schedule is not None:
-            _upsert_setting(db, "schedule.refresh_enabled", str(body.schedule.refresh_enabled).lower())
-            _upsert_setting(db, "schedule.refresh_interval_hours", str(body.schedule.refresh_interval_hours))
-            _upsert_setting(db, "schedule.graph_maintenance_interval_hours", str(body.schedule.graph_maintenance_interval_hours))
+            upsert_discovery_setting(
+                db, "schedule.refresh_enabled", str(body.schedule.refresh_enabled).lower()
+            )
+            upsert_discovery_setting(
+                db, "schedule.refresh_interval_hours", str(body.schedule.refresh_interval_hours)
+            )
+            upsert_discovery_setting(
+                db,
+                "schedule.graph_maintenance_interval_hours",
+                str(body.schedule.graph_maintenance_interval_hours),
+            )
         if body.cache is not None:
-            _upsert_setting(db, "cache.similarity_ttl_hours", str(body.cache.similarity_ttl_hours))
+            upsert_discovery_setting(
+                db, "cache.similarity_ttl_hours", str(body.cache.similarity_ttl_hours)
+            )
         if body.sources is not None:
             sources = body.sources
-            _upsert_setting(db, "sources.openalex.enabled", str(sources.openalex.enabled).lower())
-            _upsert_setting(db, "sources.semantic_scholar.enabled", str(sources.semantic_scholar.enabled).lower())
-            _upsert_setting(db, "sources.crossref.enabled", str(sources.crossref.enabled).lower())
-            _upsert_setting(db, "sources.arxiv.enabled", str(sources.arxiv.enabled).lower())
-            _upsert_setting(db, "sources.biorxiv.enabled", str(sources.biorxiv.enabled).lower())
-            _upsert_setting(db, "sources.europe_pmc.enabled", str(sources.europe_pmc.enabled).lower())
+            upsert_discovery_setting(
+                db, "sources.openalex.enabled", str(sources.openalex.enabled).lower()
+            )
+            upsert_discovery_setting(
+                db,
+                "sources.semantic_scholar.enabled",
+                str(sources.semantic_scholar.enabled).lower(),
+            )
+            upsert_discovery_setting(
+                db, "sources.crossref.enabled", str(sources.crossref.enabled).lower()
+            )
+            upsert_discovery_setting(
+                db, "sources.arxiv.enabled", str(sources.arxiv.enabled).lower()
+            )
+            upsert_discovery_setting(
+                db, "sources.biorxiv.enabled", str(sources.biorxiv.enabled).lower()
+            )
+            upsert_discovery_setting(
+                db, "sources.europe_pmc.enabled", str(sources.europe_pmc.enabled).lower()
+            )
         if body.branches is not None:
             branches = body.branches
-            _upsert_setting(db, "branches.temperature", str(branches.temperature))
-            _upsert_setting(db, "branches.max_clusters", str(branches.max_clusters))
-            _upsert_setting(db, "branches.max_active_for_retrieval", str(branches.max_active_for_retrieval))
-            _upsert_setting(db, "branches.query_core_variants", str(branches.query_core_variants))
-            _upsert_setting(db, "branches.query_explore_variants", str(branches.query_explore_variants))
+            upsert_discovery_setting(db, "branches.temperature", str(branches.temperature))
+            upsert_discovery_setting(db, "branches.max_clusters", str(branches.max_clusters))
+            upsert_discovery_setting(
+                db, "branches.max_active_for_retrieval", str(branches.max_active_for_retrieval)
+            )
+            upsert_discovery_setting(
+                db, "branches.query_core_variants", str(branches.query_core_variants)
+            )
+            upsert_discovery_setting(
+                db, "branches.query_explore_variants", str(branches.query_explore_variants)
+            )
         if body.monitor_defaults is not None:
             monitor_defaults = body.monitor_defaults
-            _upsert_setting(db, "monitor_defaults.author_per_refresh", str(monitor_defaults.author_per_refresh))
-            _upsert_setting(db, "monitor_defaults.search_limit", str(monitor_defaults.search_limit))
-            _upsert_setting(db, "monitor_defaults.search_temperature", str(monitor_defaults.search_temperature))
-            _upsert_setting(db, "monitor_defaults.recency_years", str(monitor_defaults.recency_years))
-            _upsert_setting(db, "monitor_defaults.include_preprints", str(monitor_defaults.include_preprints).lower())
-            _upsert_setting(db, "monitor_defaults.semantic_scholar_bulk", str(monitor_defaults.semantic_scholar_bulk).lower())
+            upsert_discovery_setting(
+                db, "monitor_defaults.author_per_refresh", str(monitor_defaults.author_per_refresh)
+            )
+            upsert_discovery_setting(
+                db, "monitor_defaults.search_limit", str(monitor_defaults.search_limit)
+            )
+            upsert_discovery_setting(
+                db, "monitor_defaults.search_temperature", str(monitor_defaults.search_temperature)
+            )
+            upsert_discovery_setting(
+                db, "monitor_defaults.recency_years", str(monitor_defaults.recency_years)
+            )
+            upsert_discovery_setting(
+                db,
+                "monitor_defaults.include_preprints",
+                str(monitor_defaults.include_preprints).lower(),
+            )
+            upsert_discovery_setting(
+                db,
+                "monitor_defaults.semantic_scholar_bulk",
+                str(monitor_defaults.semantic_scholar_bulk).lower(),
+            )
         if body.embedding_model is not None:
-            _upsert_setting(db, "embedding_model", body.embedding_model)
+            upsert_discovery_setting(db, "embedding_model", body.embedding_model)
         if body.recommendation_mode is not None:
             mode = str(body.recommendation_mode or "balanced").strip().lower()
             if mode not in {"explore", "balanced", "exploit"}:
                 mode = "balanced"
-            _upsert_setting(db, "recommendation_mode", mode)
+            upsert_discovery_setting(db, "recommendation_mode", mode)
 
     def _handler(_ctx):
         # Apply every setting upsert in one gated, atomic write unit.
