@@ -277,8 +277,9 @@ def paired_cluster_bootstrap(
     Returns
     -------
     dict[str, object]
-        ``diff`` (a − b, rounded to 4 places), ``ci95`` (``[low, high]``) and
-        ``groups`` (the number of groups resampled).
+        ``diff`` (a − b, rounded to 4 places), ``ci95`` (``[low, high]``),
+        ``ci95_raw`` (the same bounds unrounded, for a gate that compares a bound
+        with 0) and ``groups`` (the number of groups resampled).
 
     Raises
     ------
@@ -313,7 +314,12 @@ def paired_cluster_bootstrap(
     estimate = float(ratio(diff_sum, weight_sum))
     # One group cannot be resampled into anything but itself.
     if len(labels) == 1:
-        return {"diff": round(estimate, 4), "ci95": [round(estimate, 4)] * 2, "groups": 1}
+        return {
+            "diff": round(estimate, 4),
+            "ci95": [round(estimate, 4)] * 2,
+            "ci95_raw": [estimate, estimate],
+            "groups": 1,
+        }
     result = bootstrap(
         (diff_sum, weight_sum),
         ratio,
@@ -327,5 +333,6 @@ def paired_cluster_bootstrap(
     return {
         "diff": round(estimate, 4),
         "ci95": [round(float(ci.low), 4), round(float(ci.high), 4)],
+        "ci95_raw": [float(ci.low), float(ci.high)],
         "groups": len(labels),
     }

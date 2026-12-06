@@ -40,16 +40,19 @@ data does not show a difference.
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import os
+import pickle
 import sqlite3
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -100,8 +103,23 @@ def _drop_local_vectors(conn: sqlite3.Connection) -> dict[str, int]:
     }
 
 
+def _drop_frontier(conn: sqlite3.Connection) -> dict[str, int]:
+    """Empty the external frontier: a corpus-only replay (ledger 130, Codex round 03).
+
+    Frontier rows keep no per-lead provenance, and their coupling counts can come
+    from the owner's reference lists (the answer). The vector and lexical lanes
+    read them too, so the primary benchmark removes them before any lane runs.
+    The corpus (``papers``, vectors) is untouched: held-out works stay findable.
+    """
+    return {
+        "frontier_rows_removed": conn.execute("DELETE FROM discovery_frontier").rowcount,
+        "frontier_edges_removed": conn.execute("DELETE FROM discovery_frontier_edges").rowcount,
+    }
+
+
 TRANSFORMS: dict[str, Callable[[sqlite3.Connection], dict[str, int]]] = {
     "drop_local_vectors": _drop_local_vectors,
+    "drop_frontier": _drop_frontier,
 }
 
 
@@ -551,8 +569,17 @@ def _hide_held_out(
     Returns
     -------
     dict[str, int]
-        Rows changed or deleted per table, for the report.
+        Rows changed or deleted per table, for the report; ``restored_as_of``
+        counts the papers outside the hide whose verdict was put back as of the cut.
+
+    Raises
+    ------
+    SystemExit
+        When a later verdict on a paper outside the hide cannot be undone
+        (see :func:`_restore_as_of_verdicts`).
     """
+    # Before the later events are deleted: they are what records the earlier state.
+    restored = _restore_as_of_verdicts(conn, set(ids), cut) if cut else 0
     marks = ",".join("?" for _ in ids)
     # A reading status is a verdict too, and the deck drops non-Library papers
     # that carry one, so a paper left on the reading list could never be found.
@@ -583,6 +610,7 @@ def _hide_held_out(
         if cut
         else 0
     )
+    counts["restored_as_of"] = restored
     edge_marks = ",".join("?" for _ in edges_from)
     counts["publication_references"] = (
         conn.execute(
@@ -592,6 +620,229 @@ def _hide_held_out(
         else 0
     )
     return counts
+
+
+def _restore_as_of_verdicts(conn: sqlite3.Connection, hidden: set[str], cut: str) -> int:
+    """Put back the verdict each paper outside the hide had at the cut (ledger 130, Codex round 03).
+
+    Deleting the events after the cut leaves the state they wrote: a paper liked
+    later keeps its stars and seeds taste the fold could not have known. Every
+    ``paper_action`` event records the state it replaced (``previous_rating``,
+    ``previous_status``, ``previous_added_at``), so the earliest event at or after
+    the cut holds the paper's state as of the cut. Events are ordered by their
+    second (``created_at``, the cut's resolution) and, within one second, by
+    ``context_json.acted_at``.
+
+    Parameters
+    ----------
+    conn : sqlite3.Connection
+        The run's copy, inside its write unit.
+    hidden : set[str]
+        Papers the hide resets itself.
+    cut : str
+        The fold's as-of time.
+
+    Returns
+    -------
+    int
+        Papers restored.
+
+    Raises
+    ------
+    SystemExit
+        When a paper's earliest later event has no previous state, or ties with
+        another event in its second whose order is lost and whose previous
+        state differs.
+    """
+    rows = conn.execute(
+        "SELECT entity_id, value, context_json, datetime(created_at) AS second FROM feedback_events "
+        "WHERE event_type = 'paper_action' AND entity_type IN ('publication', 'paper') "
+        "AND datetime(created_at) >= datetime(?)",
+        (cut,),
+    ).fetchall()
+    by_paper: dict[str, list[tuple[str, str | None, dict]]] = {}
+    for paper_id, value, context, second in rows:
+        if paper_id in hidden:
+            continue
+        acted_at = (json.loads(context or "{}") or {}).get("acted_at")
+        by_paper.setdefault(paper_id, []).append(
+            (second, acted_at, json.loads(value or "{}") or {})
+        )
+    keys = ("previous_rating", "previous_status", "previous_added_at")
+    unresolved: list[str] = []
+    restored = 0
+    for paper_id, events in by_paper.items():
+        first_second = min(e[0] for e in events)
+        tied = [e for e in events if e[0] == first_second]
+        if len(tied) > 1 and any(e[1] is None for e in tied):
+            # Order inside the second is lost; only an agreement on the earlier state settles it.
+            states = {tuple(e[2].get(k) for k in keys) for e in tied}
+            if len(states) > 1:
+                unresolved.append(paper_id)
+                continue
+        earliest = min(tied, key=lambda e: e[1] or "")[2]
+        if not all(k in earliest for k in keys):
+            unresolved.append(paper_id)
+            continue
+        conn.execute(
+            "UPDATE papers SET rating = ?, status = ?, added_at = ? WHERE id = ?",
+            (
+                int(earliest["previous_rating"] or 0),
+                earliest["previous_status"],
+                earliest["previous_added_at"] or None,
+                paper_id,
+            ),
+        )
+        restored += 1
+    if unresolved:
+        raise SystemExit(
+            f"{len(unresolved)} later verdict(s) cannot be undone as of {cut} (no previous state, or tied "
+            f"events whose order is lost), e.g. {sorted(unresolved)[:5]}"
+        )
+    return restored
+
+
+def screen_prior_exposure(source: Path, plan: dict[str, Any]) -> dict[str, Any]:
+    """Leave out of the scored set the Library targets ALMa showed before their save (Codex round 02).
+
+    A paper added from outside ALMa can still have been shown first. Read on the
+    immutable source, before anything is hidden, per target WORK (every paper row
+    of it): (a) an impression (``discovery_impressions.seen_at``) before the
+    target's ``added_at``, (b) a deck row (``recommendations.created_at``) before
+    it, (c) a Feed row (``feed_items.fetched_at``) before it. (a) and (b) leave
+    the scored set; (c) is availability, not proof it was seen, so it stays and is
+    counted. A target lands in the first bucket that applies. The hide is
+    unchanged: an exposed target is still hidden, only not looked for.
+
+    Parameters
+    ----------
+    source : Path
+        The source database, opened immutable.
+    plan : dict[str, Any]
+        A Library fold from :func:`holdout_folds`.
+
+    Returns
+    -------
+    dict[str, Any]
+        The plan with ``targets`` narrowed and ``exposure`` (per bucket, the
+        targets in it, in target order).
+    """
+    conn = sqlite3.connect(f"file:{source}?immutable=1", uri=True)
+    try:
+        rows = conn.execute(
+            "SELECT id, openalex_id, doi, title, year, added_at FROM papers"
+        ).fetchall()
+        work_of = {r[0]: work_key(r[1], r[2], r[3], r[0], year=r[4]) for r in rows}
+        added = {r[0]: r[5] for r in rows}
+        wanted = {work_of[pid] for pid in plan["targets"]}
+        ids_of: dict[str, list[str]] = {}
+        for pid, work in work_of.items():
+            if work in wanted:
+                ids_of.setdefault(work, []).append(pid)
+        checks = (
+            ("impression", "discovery_impressions", "seen_at"),
+            ("recommendation", "recommendations", "created_at"),
+            ("feed", "feed_items", "fetched_at"),
+        )
+        exposure: dict[str, list[str]] = {name: [] for name, _, _ in checks}
+        for pid in plan["targets"]:
+            ids = ids_of[work_of[pid]]
+            marks = ",".join("?" * len(ids))
+            for name, table, column in checks:
+                if conn.execute(
+                    f"SELECT 1 FROM {table} WHERE paper_id IN ({marks}) "
+                    f"AND datetime({column}) < datetime(?) LIMIT 1",
+                    [*ids, added[pid]],
+                ).fetchone():
+                    exposure[name].append(pid)
+                    break
+    finally:
+        conn.close()
+    shown = set(exposure["impression"]) | set(exposure["recommendation"])
+    return {
+        **plan,
+        "targets": [pid for pid in plan["targets"] if pid not in shown],
+        "exposure": exposure,
+    }
+
+
+@contextmanager
+def capture_slate_input(path: Path) -> Iterator[None]:
+    """Save the exact input of the refresh's slate call to ``path`` (ledger 130 replay).
+
+    Wraps ``alma.application.discovery.build_slate`` (the name the refresh calls)
+    for the duration: the admitted pool in its serving order, deep-copied before
+    the slate writes its selection onto the dicts, and the keyword arguments
+    (limit, seed, floor branches). The real function runs unchanged.
+
+    Parameters
+    ----------
+    path : Path
+        Pickle written at the call.
+    """
+    import alma.application.discovery as discovery
+
+    real = discovery.build_slate
+
+    def capturing(candidates: list[dict], **kwargs: Any) -> Any:
+        pool = copy.deepcopy(list(candidates))
+        for candidate in pool:
+            candidate.pop("_selection", None)  # the slate's first step drops it too
+        path.write_bytes(pickle.dumps({"pool": pool, "kwargs": kwargs}))
+        return real(candidates, **kwargs)
+
+    discovery.build_slate = capturing
+    try:
+        yield
+    finally:
+        discovery.build_slate = real
+
+
+def check_consumed_state(conn: sqlite3.Connection, started: datetime) -> dict[str, Any]:
+    """Fail when the refresh read state that may carry held-out evidence (Codex round 02).
+
+    The preference accumulator stores weights per author, topic and source with
+    no record of which paper moved them, so a non-empty one may hold a hidden
+    verdict. A stored calibration computed before the run was fitted on the
+    unmasked Library. Both are checked after the refresh.
+
+    Parameters
+    ----------
+    conn : sqlite3.Connection
+        The run's copy.
+    started : datetime
+        When the refresh started (UTC; a naive value is read as UTC).
+
+    Returns
+    -------
+    dict[str, Any]
+        ``preference_profiles`` (rows) and ``calibration_computed_at`` (or None
+        when the run scored uncalibrated).
+
+    Raises
+    ------
+    SystemExit
+        On either condition.
+    """
+    from alma.application.discovery.calibration import CALIBRATION_VIEW_KEY
+
+    def as_utc(moment: datetime) -> datetime:
+        return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+    rows = conn.execute("SELECT COUNT(*) FROM preference_profiles").fetchone()[0]
+    if rows:
+        raise SystemExit(
+            f"preference_profiles has {rows} rows: they carry no provenance per paper, so a hidden verdict may be in them"
+        )
+    row = conn.execute(
+        "SELECT computed_at FROM materialized_views WHERE view_key = ?", (CALIBRATION_VIEW_KEY,)
+    ).fetchone()
+    computed = row[0] if row else None
+    if computed and as_utc(datetime.fromisoformat(computed)) < as_utc(started):
+        raise SystemExit(
+            f"the scoring calibration ({computed}) predates the run ({started}): it was fitted on the unmasked Library"
+        )
+    return {"preference_profiles": rows, "calibration_computed_at": computed}
 
 
 def _vector_coverage(conn: sqlite3.Connection, model: str) -> dict[str, dict[str, int]]:
@@ -633,6 +884,7 @@ def run_child(spec: dict[str, Any]) -> None:
     from alma.application.discovery.lens_crud import upsert_setting
     from alma.application.discovery.outcome_eval import evaluate_ranker_outcomes
     from alma.core.db_write import run_write_unit
+    from alma.core.time import utcnow
     from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
     from alma.discovery.similarity import get_active_embedding_model
 
@@ -700,16 +952,23 @@ def run_child(spec: dict[str, Any]) -> None:
     ).fetchone()
     if lens is None:
         raise SystemExit("no active Library lens (context_type 'library_global') in this database")
+    run_dir = Path(spec["result"]).parent
+    # The masked inputs as the refresh will find them, for native baselines and replays.
+    frozen = sqlite3.connect(run_dir / "pre_refresh.db")
+    conn.backup(frozen)
+    frozen.close()
+    refresh_started = utcnow()
     started = time.perf_counter()
     try:
-        refresh_lens_recommendations(
-            conn,
-            lens["id"],
-            trigger_source="script",
-            limit=spec["k"],
-            rebuild_branches=True,
-            exploration_seed=spec["exploration_seed"],
-        )
+        with capture_slate_input(run_dir / "slate_input.pkl"):
+            refresh_lens_recommendations(
+                conn,
+                lens["id"],
+                trigger_source="script",
+                limit=spec["k"],
+                rebuild_branches=True,
+                exploration_seed=spec["exploration_seed"],
+            )
     except (
         Exception
     ) as exc:  # recorded per fold; the report shows it and leaves the fold out of Discovery
@@ -718,6 +977,7 @@ def run_child(spec: dict[str, Any]) -> None:
         result["lens_error"] = f"{type(exc).__name__}: {exc}"
         traceback.print_exc()
     timings["lens_refresh_s"] = round(time.perf_counter() - started, 1)
+    result["consumed_state"] = check_consumed_state(conn, refresh_started)
     latest = (
         None
         if "lens_error" in result
@@ -900,6 +1160,7 @@ def _run_one(variant: Variant, fold: int, plan: dict[str, Any], args, work: Path
         "targets": plan["targets"],
         "cut": plan["cut"],
         "edges_from": plan["edges_from"],
+        "groups": plan["groups"],
         "k": args.k,
         # One exploration draw per fold, the same for every variant.
         "exploration_seed": fold_exploration_seed(fold),
@@ -943,6 +1204,7 @@ def _run_one(variant: Variant, fold: int, plan: dict[str, Any], args, work: Path
         )
     elif not args.keep_copies:
         copy_path.unlink()
+        (run_dir / "pre_refresh.db").unlink()
     return result
 
 
@@ -1167,6 +1429,16 @@ def render_report(meta: dict[str, Any], agg: dict[str, Any]) -> str:
             f"## Discovery quality (held-out Library papers found again in the Library lens top {k})",
             "",
             f"Folds used: {len(used)} of {agg.get('folds_total', len(used))} (a fold counts when its refresh worked for every variant).",
+            "Shown before their save and not looked for (hidden all the same), per fold: "
+            + (
+                "; ".join(
+                    f"{e['impression']} by impression, {e['recommendation']} by deck row "
+                    f"({e['feed']} scored targets were in the Feed first)"
+                    for e in meta.get("exposure") or []
+                )
+                or "not screened"
+            )
+            + ".",
             "Hidden papers: "
             + (
                 "Library papers added from outside ALMa (imports, onboarding, browser extension, manual and phone adds), "
@@ -1380,7 +1652,17 @@ def main() -> None:
             file=sys.stderr,
         )
     else:
-        folds = holdout_folds(args.db, args.folds, args.holdout, origin=args.holdout_origin)
+        folds = [
+            screen_prior_exposure(args.db, plan)
+            for plan in holdout_folds(args.db, args.folds, args.holdout, origin=args.holdout_origin)
+        ]
+        for f, plan in enumerate(folds):
+            print(
+                f"fold {f + 1}: {len(plan['targets'])} targets scored; shown before their save and left out: "
+                f"{len(plan['exposure']['impression'])} by impression, {len(plan['exposure']['recommendation'])} "
+                f"by deck row; {len(plan['exposure']['feed'])} were in the Feed first (kept)",
+                file=sys.stderr,
+            )
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     work = (args.work or Path.home() / ".cache" / "alma-eval-settings" / stamp).expanduser()
     args.out.mkdir(parents=True, exist_ok=True)
@@ -1416,6 +1698,11 @@ def main() -> None:
         "variants_file": str(args.variants),
         "work": str(work),
         "ground_truth": args.ground_truth,
+        "exposure": [
+            {name: len(ids) for name, ids in plan["exposure"].items()}
+            for plan in folds
+            if "exposure" in plan
+        ],
         **(
             {
                 "reference": {
