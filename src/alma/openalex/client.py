@@ -1403,7 +1403,7 @@ def resolve_openalex_candidates_from_scholar(
     `SourceRequestError` (``google_scholar``); a failed OpenAlex search raises
     its own. Network-off and quota refusals propagate. Top 3, best first.
     """
-    from alma.core.resolution import _author_name_alignment
+    from alma.core.author_names import _author_name_alignment
     from alma.services.title_resolution import _accept_match
 
     _sch = scholarly_client(intent)

@@ -41,6 +41,7 @@ from alma.application.followed_authors import (
 )
 from alma.config import get_all_settings, get_data_dir, get_fetch_year
 from alma.core.author_identity import author_operation_key
+from alma.core.author_names import _author_name_alignment
 from alma.core.author_record import AuthorRecord
 from alma.core.backend import fetch_publications_by_id
 from alma.core.db_write import run_write_unit, write_section
@@ -49,7 +50,6 @@ from alma.core.identifier_resolution import (
     scholar_url_for_id,
 )
 from alma.core.operations import OperationOutcome, OperationRunner
-from alma.core.resolution import _author_name_alignment
 from alma.core.resolution import (
     get_author_sample_titles as _shared_get_author_sample_titles,
 )

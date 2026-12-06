@@ -54,12 +54,12 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, TypeVar
 
+from alma.core.author_names import _author_name_alignment
 from alma.core.author_record import OPENALEX, AuthorRecord
 from alma.core.db_write import commit_unless_gated
 from alma.core.fetch_outcome import SourceRequestError
 from alma.core.resolution import (
     ResolutionEvidence,
-    _author_name_alignment,
     _hydrate_openalex_author_candidates,
     _local_authorship_candidates,
     _merge_openalex_candidates,

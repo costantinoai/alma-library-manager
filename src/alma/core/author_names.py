@@ -16,7 +16,10 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from difflib import SequenceMatcher
 from typing import NamedTuple
+
+from alma.core.utils import normalize_text
 
 # Surname particles (tussenvoegsels / nobiliary particles) that bind to the
 # surname rather than standing as a given name. Lower-cased, diacritics stripped.
@@ -144,16 +147,6 @@ def name_match_confidence(name_a: str, name_b: str) -> str | None:
     if a_initial and b_initial:
         return CONFIDENCE_LOW
     return CONFIDENCE_MEDIUM
-
-
-def same_person_name(name_a: str, name_b: str) -> bool:
-    """Two display names can be the same person: they parse to the same name
-    (format or diacritic variant, also a bare surname), or
-    :func:`name_match_confidence` pairs them ("Y. LeCun" ~ "Yann LeCun")."""
-    pa = parse_person_name(name_a)
-    if pa is None:
-        return False
-    return pa == parse_person_name(name_b) or name_match_confidence(name_a, name_b) is not None
 
 
 # Generic institution words that carry no discriminating power — two unrelated
@@ -328,3 +321,89 @@ def surname(name: str) -> str:
             continue
         break
     return " ".join(tokens[start:])
+
+
+#: The lowest alignment at which two spellings may name one person: a shared
+#: surname with the same first name, a first initial, or a first-name prefix of
+#: three letters or more ("Jon" / "Jonathan"), or a compound surname of which
+#: the other spelling keeps a part ("Maria Garcia" / "Maria Garcia Lopez").
+#: The same tokens in another order ("Doe Jane" / "Jane Doe") reach it too.
+#: Two full first names that only share an initial ("John" / "Jane",
+#: 0.62-0.72) are below it.
+_SAME_PERSON_ALIGNMENT = 0.74
+
+
+def _person_name_tokens(name: str) -> list[str]:
+    """Lower-case name tokens in "First Last" order ("Doe, Jane" reads as "Jane Doe")."""
+    return [token for token in normalize_text(first_last_name(name)).split() if token]
+
+
+def _compound_surname_match(a: list[str], b: list[str]) -> bool:
+    """True when one spelling keeps part of the other's compound surname.
+
+    "Maria Garcia" / "Maria Garcia Lopez", "M. Garcia" / "Maria Garcia Lopez":
+    the given names agree (equal, or an initial and a full name) and every
+    surname token of the shorter name appears, in order, in the longer name's
+    surname part. "John Doe" / "Jane Doe" never gets here (same last token).
+    """
+    shorter, longer = sorted((a, b), key=len)
+    if len(shorter) < 2:
+        return False
+    given_short, given_long = shorter[0], longer[0]
+    if not (
+        given_short == given_long
+        or (min(len(given_short), len(given_long)) == 1 and given_short[0] == given_long[0])
+    ):
+        return False
+    surname = iter(longer[1:])
+    return all(token in surname for token in shorter[1:])  # in order: `in` consumes the iterator
+
+
+def _author_name_alignment(author_name: str, candidate_name: str) -> float:
+    """Return a conservative 0..1 alignment score for person-name matching."""
+    source_tokens = _person_name_tokens(author_name)
+    candidate_tokens = _person_name_tokens(candidate_name)
+    if not source_tokens or not candidate_tokens:
+        return 0.0
+    if source_tokens == candidate_tokens:
+        return 1.0
+    if sorted(source_tokens) == sorted(candidate_tokens):
+        # The same tokens in another order ("Doe Jane" / "Jane Doe": surname
+        # first, no comma) name one person; never more than the bar.
+        return _SAME_PERSON_ALIGNMENT
+
+    source_first = source_tokens[0]
+    candidate_first = candidate_tokens[0]
+    source_last = source_tokens[-1]
+    candidate_last = candidate_tokens[-1]
+    if source_last != candidate_last:
+        # A compound surname one spelling shortened ("Garcia" in "Garcia Lopez").
+        return (
+            _SAME_PERSON_ALIGNMENT
+            if _compound_surname_match(source_tokens, candidate_tokens)
+            else 0.0
+        )
+
+    seq_ratio = SequenceMatcher(None, " ".join(source_tokens), " ".join(candidate_tokens)).ratio()
+    if source_first == candidate_first:
+        return max(0.9, seq_ratio)
+    if source_first[:1] and source_first[:1] == candidate_first[:1]:
+        if len(source_first) == 1 or len(candidate_first) == 1:
+            return max(0.84, min(0.92, seq_ratio))
+        shorter = min(len(source_first), len(candidate_first))
+        if shorter >= 3 and (
+            source_first.startswith(candidate_first) or candidate_first.startswith(source_first)
+        ):
+            return max(0.86, min(0.94, seq_ratio))
+        return max(0.62, min(0.72, seq_ratio))
+    return 0.0
+
+
+def same_person_name(author_name: str, candidate_name: str) -> bool:
+    """THE yes/no form of the person-name rule (`_author_name_alignment`).
+
+    The one "same person?" rule (ledger 125, G31: measured against the
+    parse-based rule on real author pairs, fewer errors, and it reads reversed
+    and compound-surname spellings).
+    """
+    return _author_name_alignment(author_name, candidate_name) >= _SAME_PERSON_ALIGNMENT

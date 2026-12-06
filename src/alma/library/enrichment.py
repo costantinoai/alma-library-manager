@@ -20,9 +20,10 @@ from alma.application.ingest import (
 )
 from alma.core.author_names import first_last_name as _canonical_author_name
 from alma.core.author_names import parse_author_names as _parse_author_names
+from alma.core.author_names import same_person_name
 from alma.core.db_write import write_section
 from alma.core.operations.batch_outcome import batch_outcome
-from alma.core.resolution import pick_same_person, same_person_name
+from alma.core.resolution import pick_same_person
 from alma.core.time import utcnow_iso
 from alma.core.utils import normalize_openalex_id
 from alma.openalex.client import (
