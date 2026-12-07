@@ -273,7 +273,11 @@ backup first if the release notes mention one:
 then run `scripts/release.sh X.Y.Z` — preflight, tests, bump, tag,
 locally-signed connector built from the tag, push, GitHub release.
 Fully local; no CI secrets. Details in `extension/README.md` →
-"How releases work".
+"How releases work". Images are published only from the release tag, so
+build them locally first and embed one paper in each: `docker build .`
+(and `--platform linux/arm64` for a Raspberry Pi), and `docker build
+--build-arg GPU=1 .` run with `--gpus all`, whose encoder must report
+`cuda`.
 
 ## Health
 

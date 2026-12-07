@@ -91,6 +91,11 @@ gh auth status >/dev/null 2>&1 || fail "gh not authenticated"
 command -v npx >/dev/null || fail "npx (Node) not installed"
 command -v docker >/dev/null || say "note: docker not found — fine, GHCR build runs on GitHub"
 
+# The frontend tests (jsdom) load ES modules through require(): an older Node
+# fails them only after the whole backend suite has run.
+node_major="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
+[ "$SKIP_TESTS" -eq 1 ] || git rev-parse -q --verify "refs/tags/$TAG" >/dev/null || [ "$node_major" -ge 22 ] || fail "Node $node_major found; the frontend tests need Node 22 or newer (e.g. nvm use 22)"
+
 say "preflight OK"
 [ "$CHECK_ONLY" -eq 1 ] && { say "--check: stopping before any writes"; exit 0; }
 
