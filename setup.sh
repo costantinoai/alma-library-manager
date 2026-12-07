@@ -164,7 +164,7 @@ if [ -n "$OLDER" ]; then
   if [ -n "$old_bind" ] && [ "$old_bind" != "127.0.0.1" ]; then
     CARRIED+=("BIND_ADDR=$old_bind")
   fi
-  # Stay on the channel: a `latest` database can be too new for `stable`.
+  # Keep the tag it ran: a pinned version or the GPU flavor stays.
   case "$old_image" in
     "$IMAGE_REPO":*) CARRIED+=("ALMA_IMAGE_TAG=${old_image##*:}") ;;
   esac
@@ -202,8 +202,7 @@ SAVED_TAG="$(env_get ALMA_IMAGE_TAG)"
 [ -n "$SAVED_TAG" ] || SAVED_TAG="$(carried_value ALMA_IMAGE_TAG)"
 TAG="${ALMA_IMAGE_TAG:-}"
 if [ -z "$TAG" ] && [ -z "${ALMA_VERSION:-}" ]; then
-  # The lite image is retired: a saved `-lite` tag moves to the one CPU image.
-  TAG="${SAVED_TAG/-lite/}"
+  TAG="$SAVED_TAG"
 fi
 if [ -z "$TAG" ]; then
   # A version pin moves the version only: the saved tag still names the flavor.

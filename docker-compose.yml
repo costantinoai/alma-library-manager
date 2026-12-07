@@ -18,7 +18,7 @@
 #
 # Settings go in `.env`, next to this file:
 #   ALMA_IMAGE_TAG        image tag. Default `stable`, which moves on a release.
-#                         Also stable-gpu, stable-lite, or a version: 0.25.0.
+#                         Also stable-gpu, or a release to stay on: 0.25.2.
 #   ALMA_ALLOWED_ORIGINS  the addresses you open ALMa at, beyond localhost/IPs.
 #   BIND_ADDR             host address for the port. Default 127.0.0.1.
 #   ALMA_CPUS, ALMA_MEMORY  resource ceilings. Default no CPU cap, 4 GB RAM.

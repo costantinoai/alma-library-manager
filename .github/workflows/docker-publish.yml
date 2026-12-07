@@ -1,13 +1,19 @@
 # Build and publish ALMa Docker images to GitHub Container Registry.
 #
 # Triggers:
-#   - push to main           publishes :latest and :latest-gpu
-#   - push of a v* git tag   publishes :X.Y.Z and friends for both flavors
-#   - manual dispatch        ad-hoc rebuild of latest from current main
+#   - push of a v* git tag   publishes :X.Y.Z and :stable for both flavors
+#   - manual dispatch        rebuild one release: run it on its v* tag
+# Pushes to main publish no image: a release is tested and built locally first
+# (full test gate, a local image build), so an untested `latest` would only
+# offer a way to run code that no release gate has passed.
+#
+# Tags per release (two builds, each under two names):
+#   :X.Y.Z / :X.Y.Z-gpu   that exact release, never moves: pin or roll back
+#   :stable / :stable-gpu the newest release: what installs and Watchtower follow
 #
 # One Dockerfile, one build argument (`GPU`), two flavors:
-#   - GPU=0 (default)  no suffix; plain ONNX Runtime (CPU). What `:latest`
-#                      and `:stable` pull; runs on a Raspberry Pi too.
+#   - GPU=0 (default)  no suffix; plain ONNX Runtime (CPU). What `:stable`
+#                      pulls; runs on a Raspberry Pi too.
 #   - GPU=1            `-gpu` suffix; ONNX Runtime's GPU build with the CUDA
 #                      and cuDNN libraries. Accelerates SPECTER2 when the
 #                      host has an NVIDIA GPU + the NVIDIA Container
@@ -15,7 +21,7 @@
 # Both carry the same SPECTER2 model (ONNX, full precision) and the same
 # code: the app picks CUDA or the CPU at run time.
 #
-# GPU users opt in via `:latest-gpu` / `:X.Y.Z-gpu`, or via `setup.sh`
+# GPU users opt in via `:stable-gpu` / `:X.Y.Z-gpu`, or via `setup.sh`
 # which autodetects.
 #
 # Multi-arch: amd64+arm64 for the CPU flavor; the GPU flavor is amd64-only
@@ -29,7 +35,6 @@ name: Publish Docker images to GHCR
 
 on:
   push:
-    branches: [main]
     tags: ['v*']
   workflow_dispatch:
 
@@ -72,25 +77,19 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Compute Docker tags from the git ref. The `flavor.suffix` adds
-      # `-gpu` to every tag of the GPU flavor; `onlatest: true` makes
-      # sure `:latest-gpu` exists alongside `:latest`.
+      # Compute Docker tags from the git tag. The `flavor.suffix` adds
+      # `-gpu` to every tag of the GPU flavor.
       - name: Compute image tags
         id: meta
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           flavor: |
-            suffix=${{ matrix.suffix }},onlatest=true
+            latest=false
+            suffix=${{ matrix.suffix }}
           tags: |
-            type=ref,event=branch
+            # The exact release (X.Y.Z), and `stable`, which moves to it.
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
-            type=raw,value=latest,enable={{is_default_branch}}
-            # `stable` moves ONLY on v* release tags (never on main pushes),
-            # so auto-updaters (watchtower) track released builds — the full
-            # test gate — instead of every dev push that refreshes :latest.
             type=raw,value=stable,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
 
       - name: Build and push

@@ -161,7 +161,7 @@ if ($older) {
     }
     $oldBind = (docker inspect -f '{{range (index .HostConfig.PortBindings "8000/tcp")}}{{.HostIp}}{{end}}' $older | Out-String).Trim()
     if ($oldBind -and $oldBind -ne "127.0.0.1") { $carried["BIND_ADDR"] = $oldBind }
-    # Stay on the channel: a `latest` database can be too new for `stable`.
+    # Keep the tag it ran: a pinned version or the GPU flavor stays.
     if ($oldImage -like "${imageRepo}:*") { $carried["ALMA_IMAGE_TAG"] = $oldImage.Split(":")[-1] }
 }
 Write-Ok "Deployment folder ready"
@@ -196,8 +196,7 @@ $savedTag = Get-Saved "ALMA_IMAGE_TAG"
 if (-not $savedTag) { $savedTag = $carried["ALMA_IMAGE_TAG"] }
 $tag = $env:ALMA_IMAGE_TAG
 if (-not $tag -and -not $env:ALMA_VERSION) {
-    # The lite image is retired: a saved `-lite` tag moves to the one CPU image.
-    $tag = if ($savedTag) { $savedTag.Replace("-lite", "") } else { $savedTag }
+    $tag = $savedTag
 }
 if (-not $tag) {
     # A version pin moves the version only: the saved tag still names the flavor.

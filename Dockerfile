@@ -14,7 +14,7 @@
 # CPU otherwise. The `GPU` build argument only chooses which ONNX Runtime is
 # installed:
 #   - GPU=0 (default) — plain `onnxruntime` (CPU). Small; amd64 and arm64
-#     (the Raspberry Pi). What `:latest` and `:stable` pull.
+#     (the Raspberry Pi). What `:stable` pulls.
 #   - GPU=1           — `onnxruntime-gpu[cuda,cudnn]` (amd64 only), with the
 #     CUDA and cuDNN runtime libraries as pip wheels. Runs on the CPU too
 #     when the host has no GPU. Published with the `-gpu` tag suffix.
@@ -31,11 +31,12 @@
 #   /opt/venv                 Pinned dependencies
 #   /opt/alma/models/         SPECTER2 as ONNX, with its license and checksums
 #
-# NEVER baked into the image:
-#   .env                      Secrets — bind-mounted from host at runtime
-#   data/                     SQLite + caches — bind-mounted from host
-#   config/                   Plugin configs — bind-mounted from host
-#   settings.json             User preferences — bind-mounted from host
+# NEVER baked into the image (docker-compose.yml mounts them at run time):
+#   /app/data                 SQLite, caches, secrets.json, settings.json: the
+#                             `alma-data` named volume
+#   /app/config               Plugin configs: the `alma-config` named volume
+#   .env                      Settings next to docker-compose.yml; Compose
+#                             passes them in as environment variables
 # =============================================================================
 
 # -----------------------------------------------------------------------------

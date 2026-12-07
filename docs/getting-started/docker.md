@@ -22,8 +22,9 @@ a thin front end to it. You can also
 Two image flavors are published: CPU (the default, also for a Raspberry
 Pi) and `-gpu` (ONNX Runtime with CUDA, for NVIDIA hosts). `:stable` and
 `:stable-gpu` move only on a release, and are what a new install follows.
-`:latest` and `:latest-gpu` move with every push to `main`, so they can carry
-unreleased work.
+`:X.Y.Z` and `:X.Y.Z-gpu` name one release and never move: pin one to stay on
+it or to go back to it. Images are published only for releases; `:latest` is
+no longer updated, so an install on it should move to `:stable`.
 
 ## Install
 
@@ -189,7 +190,8 @@ want to go back.
 other container. It pulls the tag the container runs and recreates the
 container with the same settings, so `ALMA_ALLOWED_ORIGINS` and
 everything else in the container's environment stay in place. Follow
-`:stable`, not `:latest`, if you want releases only.
+`:stable` (or `:stable-gpu`); a pinned `:X.Y.Z` never changes, so Watchtower
+has nothing to pull.
 
 Watchtower copies the running container, so it does not read `.env`. A
 setting you change there takes effect the next time you run
@@ -199,8 +201,8 @@ setting you change there takes effect the next time you run
 
 Earlier versions ran ALMa with `docker run`. Re-run the installer once.
 It finds the old `alma` container, keeps its settings (the environment
-you gave it, a LAN binding, and the image channel, so a `:latest`
-install stays on `:latest`), writes them to `.env`, pulls, and only then
+you gave it, a LAN binding, and the image tag it ran, so a pinned version
+or the GPU flavor stays), writes them to `.env`, pulls, and only then
 replaces the container. The volumes are the same ones, so your library
 carries over. The container moves to the hardening in
 `docker-compose.yml`, including a 4 GB memory limit. Set `ALMA_MEMORY`
@@ -298,7 +300,7 @@ they install.
 
 | | CPU (default, `GPU=0`) | GPU (`GPU=1`) |
 |---|---|---|
-| Tag | `:stable`, `:latest`, `:X.Y.Z` | `:stable-gpu`, `:latest-gpu`, `:X.Y.Z-gpu` |
+| Tag | `:stable`, `:X.Y.Z` | `:stable-gpu`, `:X.Y.Z-gpu` |
 | ONNX Runtime | `onnxruntime` (CPU) | `onnxruntime-gpu` with the CUDA and cuDNN libraries |
 | Local SPECTER2 encoder | yes, on the CPU | yes, on CUDA when the host GPU is exposed; on the CPU otherwise |
 | Semantic Scholar pre-computed vectors | yes | yes |
