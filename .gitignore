@@ -86,6 +86,7 @@ branding/source/
 # ── Claude Code / AI tooling ──
 CLAUDE.md
 .claude/
+.mcp.json
 tasks/
 
 # ── Internal working docs (not for distribution) ──
