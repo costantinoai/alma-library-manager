@@ -96,7 +96,7 @@ profile.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `ALMA_TRUSTED_EGRESS_PROXY` | unset | `http(s)://host:port` of an egress proxy that resolves names itself and blocks private addresses (Squid with an ACL). Set, fetches of untrusted URLs (PDFs, publisher pages) go through it without a local DNS lookup; literal private IPs are still refused. A malformed value stops the server at startup. [Docker: hosts whose only way out is a proxy](../getting-started/docker.md#hosts-whose-only-way-out-is-a-proxy). |
+| `ALMA_TRUSTED_EGRESS_PROXY` | unset | `http(s)://host:port` of an egress proxy that resolves names itself and blocks private addresses (Squid with an ACL). Set, every source goes through it; fetches of untrusted URLs (PDFs, publisher pages, mirrors) skip the local DNS lookup there, and literal private IPs are still refused. Unset, every source connects directly. Sources never read `HTTP(S)_PROXY`/`ALL_PROXY`; startup logs one warning when one is set without this variable. A malformed value stops the server at startup. [Docker: hosts whose only way out is a proxy](../getting-started/docker.md#hosts-whose-only-way-out-is-a-proxy). |
 
 Every scheduler interval above is taken as given when its variable is set.
 
