@@ -48,7 +48,7 @@ from .features import build_feature_snapshot
 # v7: lexical atoms read through the lexical calibration, the feedback family is
 # a bounded weighted mean of its two estimates instead of a clamped sum, and
 # every `prior_mean` was re-measured on a random corpus sample through the real
-# measurement path (`scripts/measure_ranking_priors.py`). Bumped so a score
+# measurement path (`calibration.build_scoring_calibration`). Bumped so a score
 # computed under the v6 arithmetic is never read as comparable with these.
 # v8: the Signal Lab heads left main with the feature (D25). The score is
 # families + the retraction adjustment, nothing else, so a v7 score carries two
@@ -150,10 +150,11 @@ class FamilySpec:
 # The ten families, in default-weight order. Every number that reaches a score
 # is declared here — there is no second place to look.
 #
-# `prior_mean` values were measured 2026-09-06 with
-# `scripts/measure_ranking_priors.py`: 800 RANDOM corpus papers scored through
-# the real measurement path with the real profile (never a Discovery deck, which
-# retrieval already selected for these very quantities). `retrieval` cannot be
+# `prior_mean` values were measured 2026-09-06 on 800 RANDOM corpus papers
+# scored through the real measurement path with the real profile (never a
+# Discovery deck, which retrieval already selected for these very quantities);
+# `calibration.build_scoring_calibration` runs that measurement on each install
+# and its `calibration.prior` replaces these values once built. `retrieval` cannot be
 # measured that way — a corpus paper has run through no retrieval — and keeps
 # its declared value. Re-measure after any change to how a family is read.
 FAMILY_SPECS: tuple[FamilySpec, ...] = (
