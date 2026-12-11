@@ -29,7 +29,13 @@ from alma.config import (
     get_crossref_mailto,
     get_semantic_scholar_api_key,
 )
-from alma.core.call_log import HeldAttempt, record_attempt, release_attempt, sent_credentials
+from alma.core.call_log import (
+    HeldAttempt,
+    connection_failure_cause,
+    record_attempt,
+    release_attempt,
+    sent_credentials,
+)
 from alma.core.http_deadline import (
     deadline_sleep,
     release_socket,
@@ -1063,14 +1069,14 @@ def is_connection_refusal(exc: BaseException) -> bool:
     A refusal is answered at once by a closed port (an egress proxy that is
     stopped, a host with nothing listening), so an attempt a second later meets
     the same closed port: unlike a 503, a reset or a timeout, it is not worth a
-    retry (with a stopped egress proxy every OpenAlex request used to try 6
-    times). ``ProxyError`` is any failure to go through the proxy;
-    the text match covers ``requests`` (``[Errno 111] Connection refused``) and
-    curl (``(7) Failed to connect ... Connection refused``).
+    retry. ``ProxyError`` is any failure to go through the proxy; otherwise the
+    error text is read by :func:`core.call_log.connection_failure_cause`, the
+    one reader of connection-failure texts (``requests``: ``[Errno 111]
+    Connection refused``; curl: ``(7) Failed to connect ... Connection refused``).
     """
     if isinstance(exc, requests.exceptions.ProxyError):
         return True
-    return "connection refused" in str(exc).lower()
+    return connection_failure_cause(str(exc)) in {"proxy refused", "connection refused"}
 
 
 class SourceHttpClient:

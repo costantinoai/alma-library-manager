@@ -889,7 +889,7 @@ class HealthResponse(BaseModel):
     scheduler: str  # running | disabled | failed
     # ok | down: down when the newest outgoing calls all failed to connect
     # (`core.call_log.egress_down`); the detail says since when and why.
-    egress: str = "ok"
+    egress: str
     egress_detail: str | None = None
 
 

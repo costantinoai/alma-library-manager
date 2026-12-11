@@ -404,9 +404,17 @@ def _job_failure(db: sqlite3.Connection, connection: Connection) -> dict[str, An
 
 
 def assess_connection(
-    db: sqlite3.Connection, connection: Connection, *, now: datetime | None = None
+    db: sqlite3.Connection,
+    connection: Connection,
+    *,
+    outage: dict[str, Any] | None,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
-    """One dependency's state, most decisive fact first. Pure local read."""
+    """One dependency's state, most decisive fact first. Pure local read.
+
+    ``outage`` is :func:`core.call_log.egress_down` read once by the caller,
+    since it is the same for every dependency.
+    """
     moment = now or datetime.now(timezone.utc)
     reading = connection.read(db)
 
@@ -443,7 +451,6 @@ def assess_connection(
     # No outgoing call connects at all: whatever the last check said, nothing
     # this dependency is asked can answer now. Only what ALMa sends out.
     if network_on and connection.external and connection.check is not None:
-        outage = egress_down(db)
         if outage is not None:
             return out(
                 "failing",
@@ -966,7 +973,10 @@ def get_connection(connection_id: str) -> Connection:
 def assess(db: sqlite3.Connection, *, now: datetime | None = None) -> list[dict[str, Any]]:
     """One record per dependency. Pure local read, safe on a hot path."""
     moment = now or datetime.now(timezone.utc)
-    return [assess_connection(db, connection, now=moment) for connection in connections()]
+    outage = egress_down(db)
+    return [
+        assess_connection(db, connection, outage=outage, now=moment) for connection in connections()
+    ]
 
 
 def state_of(
@@ -977,7 +987,7 @@ def state_of(
         connection = get_connection(connection_id)
     except KeyError:
         return None
-    return assess_connection(db, connection, now=now)
+    return assess_connection(db, connection, outage=egress_down(db), now=now)
 
 
 def _rank(record: dict[str, Any]) -> str:

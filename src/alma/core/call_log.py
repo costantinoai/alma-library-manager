@@ -741,13 +741,17 @@ def egress_down(conn: sqlite3.Connection) -> dict[str, Any] | None:
         return None
     # Stored times are naive-UTC ISO text (`utcnow().isoformat()`), so they compare as text.
     cutoff = (utcnow() - EGRESS_DOWN_WINDOW).isoformat()
+    causes = []
     for at, _source, status, error in rows:
-        if status is not None or connection_failure_cause(error) is None or str(at) < cutoff:
+        cause = connection_failure_cause(error)
+        if status is not None or cause is None or str(at) < cutoff:
             return None
+        causes.append(cause)
+    newest_at, oldest_at = rows[0][0], rows[-1][0]
     return {
         "calls": len(rows),
-        "since": rows[-1][0],
-        "last_at": rows[0][0],
-        "sources": sorted({str(row[1]) for row in rows}),
-        "cause": connection_failure_cause(rows[0][3]),
+        "since": oldest_at,
+        "last_at": newest_at,
+        "sources": sorted({str(source) for _at, source, _status, _error in rows}),
+        "cause": causes[0],
     }
