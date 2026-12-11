@@ -104,8 +104,8 @@ from .lens_crud import (
     upsert_setting,
 )
 from .observations import (
-    RANKING_ROW_SELECTED,
     insert_ranking_candidates,
+    is_selected,
     ranking_candidate_rows,
     record_impressions,
 )
@@ -1774,8 +1774,9 @@ def _refresh_lens_recommendations(
         candidates=ranked,
         created_at=now,
     )
-    shown_rows = [row for row in ranking_rows if row[RANKING_ROW_SELECTED]]
-    unshown_rows = [row for row in ranking_rows if not row[RANKING_ROW_SELECTED]]
+    # One row per candidate, in the same order as `ranked`.
+    shown_rows = [row for row, cand in zip(ranking_rows, ranked, strict=True) if is_selected(cand)]
+    unshown_rows = [row for row, cand in zip(ranking_rows, ranked, strict=True) if not is_selected(cand)]
     with write_section(db, label=f"lens refresh swap: {lens_id}"):
         _persist_refresh(
             db,

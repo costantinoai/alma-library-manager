@@ -36,9 +36,9 @@ class LTRObservation:
     outcome_timestamp: str
 
 
-# Position of the `selected` flag in a row of `ranking_candidate_rows`, which
-# follows the column order of `insert_ranking_candidates`.
-RANKING_ROW_SELECTED = 13
+def is_selected(candidate: dict) -> bool:
+    """Whether a ranked candidate made it onto the slate (it has a final position)."""
+    return (candidate.get("_selection") or {}).get("final_position") is not None
 
 
 def ranking_candidate_rows(
@@ -55,7 +55,7 @@ def ranking_candidate_rows(
         selection = candidate.get("_selection") or {}
         exposure = dict(candidate.get("exposure_features") or {})
         exposure["selection"] = {
-            "selected": selection.get("final_position") is not None,
+            "selected": is_selected(candidate),
             "exploration": bool(selection.get("exploration")),
             "branch_floor": bool(selection.get("branch_floor")),
             "first_screen_lift": bool(selection.get("first_screen_lift")),
@@ -82,7 +82,7 @@ def ranking_candidate_rows(
                     (candidate.get("exposure_features") or {}).get("feature_timestamp")
                     or created_at
                 ),
-                1 if selection.get("final_position") is not None else 0,
+                1 if is_selected(candidate) else 0,
                 1 if selection.get("exploration") else 0,
                 selection.get("inclusion_probability"),
                 selection.get("position_probability"),
