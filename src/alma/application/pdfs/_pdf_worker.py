@@ -259,14 +259,18 @@ def _drop_orphans(writer) -> bool:
     was just cut off, so the payload of a dropped file specification survives.
     Reachability from the catalog is transitive by construction, so this does.
 
-    The seeds are what the trailer keeps alive on its own: the catalog, the
-    document information dictionary and the file identifier.
+    The seeds are what the trailer keeps alive on its own: the catalog and the
+    document information dictionary. The file identifier needs no seed:
+    ``_clean`` makes it a direct array of strings before the writer copies it.
     """
     from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject
 
     reachable: set[int] = set()
-    stack = [getattr(holder, "indirect_reference", None) or holder
-             for holder in (writer.root_object, writer._info, writer._ID) if holder is not None]
+    stack = [
+        getattr(holder, "indirect_reference", None) or holder
+        for holder in (writer.root_object, writer._info)
+        if holder is not None
+    ]
     budget = WALK_BUDGET
     while stack:
         budget -= 1
@@ -295,7 +299,28 @@ def _drop_orphans(writer) -> bool:
 def _clean(reader, out_path: str) -> str:
     """Write ``reader`` to ``out_path`` without active content; '' or an error."""
     from pypdf import PdfReader, PdfWriter
+    from pypdf.generic import ArrayObject, ByteStringObject, NameObject, TextStringObject
 
+    # The file identifier is the one trailer entry the writer copies outside
+    # the catalog. The standard wants it as two direct strings; rebuilding
+    # them as fresh string objects keeps the writer's copy direct, so it holds
+    # no object the orphan sweep would have to keep alive. An identifier that
+    # is not an array of strings identifies nothing and is left out.
+    if "/ID" in reader.trailer:
+        identifiers = reader.trailer["/ID"]
+        strings = (
+            [item.get_object() for item in identifiers]
+            if isinstance(identifiers, ArrayObject)
+            else []
+        )
+        if strings and all(
+            isinstance(item, (ByteStringObject, TextStringObject)) for item in strings
+        ):
+            reader.trailer[NameObject("/ID")] = ArrayObject(
+                ByteStringObject(item.original_bytes) for item in strings
+            )
+        else:
+            del reader.trailer["/ID"]
     writer = PdfWriter(clone_from=reader)
     fixer = _Walker(fix=True)
     fixer.walk(writer.root_object)
