@@ -34,6 +34,12 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# ONNX Runtime's GPU build (1.32, OneDS telemetry, Linux too) sends usage events
+# to Microsoft as soon as it is imported, unless this variable is set before the
+# import. This module is the one place ALMa imports ONNX Runtime, so it switches
+# that off here; an operator who sets the variable keeps their value.
+os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")
+
 MODEL_DIR_ENV = "ALMA_ONNX_MODEL_DIR"
 DEFAULT_MODEL_DIR = "/opt/alma/models/specter2-onnx"
 MODEL_FILE = "model.onnx"
