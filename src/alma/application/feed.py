@@ -1366,6 +1366,31 @@ def stale_feed_scores(db: sqlite3.Connection) -> dict:
     }
 
 
+def _last_completed_rescore(db: sqlite3.Connection) -> dict | None:
+    """The result of the newest rescore operation that ran to its end. Pure read."""
+    row = db.execute(
+        """SELECT result_json FROM operation_status
+           WHERE operation_key = ? AND status = 'completed'
+           ORDER BY COALESCE(finished_at, updated_at) DESC
+           LIMIT 1""",
+        (FEED_RESCORE_OPERATION_KEY,),
+    ).fetchone()
+    if row is None or not row["result_json"]:
+        return None
+    return json.loads(row["result_json"])
+
+
+def _stale_set_key(versions: dict, origins: list[dict]) -> tuple:
+    """What identifies a stale set: the current versions and, per old version
+    pair, how many items carry it. Equal keys mean a rescore would meet the
+    same rows under the same tables."""
+    return (
+        versions.get("ranker_version"),
+        versions.get("calibration_version"),
+        sorted((o["ranker_version"] or "", o["calibration_version"] or "", int(o["items"])) for o in origins),
+    )
+
+
 def request_stale_feed_rescore(db: sqlite3.Connection, *, trigger_source: str) -> dict | None:
     """Queue ONE background rescore of the stale Feed scores in view, if any.
 
@@ -1376,10 +1401,26 @@ def request_stale_feed_rescore(db: sqlite3.Connection, *, trigger_source: str) -
     running is returned instead of a second one (`schedule_with_envelope`).
     Queued from inside the tick, the row is the tick's child in Activity.
 
+    Capped: when the last completed rescore left exactly this stale set (same
+    versions, same counts per old version), scoring those items failed under
+    the same tables, and a new pass would fail the same way on every call.
+    Nothing is queued until the set changes (a version moves, an item is
+    rescored or leaves the view).
+
     Returns the :func:`stale_feed_scores` summary plus ``job_id``.
     """
     stale = stale_feed_scores(db)
     if not stale["items"]:
+        return None
+    last = _last_completed_rescore(db)
+    if last is not None and _stale_set_key(last, last.get("still_from") or []) == _stale_set_key(
+        stale, stale["from"]
+    ):
+        logger.info(
+            "Feed rescore not queued: the last rescore left these %d items as they are (%s)",
+            stale["items"],
+            stale["reason"],
+        )
         return None
     from alma.core.job_envelope import schedule_with_envelope
 
@@ -1439,6 +1480,7 @@ def rescore_stale_feed_items(db: sqlite3.Connection, *, ctx=None) -> dict:
         "rescored": rescored,
         "scored": scored,
         "still_stale": after["items"],
+        "still_from": after["from"],
         "reason": before["reason"],
         "from": before["from"],
         "ranker_version": before["ranker_version"],
