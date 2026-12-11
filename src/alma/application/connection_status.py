@@ -31,6 +31,12 @@ server did not answer the question, so they read `cannot_check`, never
 runs at the other end, on no schedule of ours, so all ALMa knows is when it last
 delivered. Those rows are `passive` and read `last_used` or `not_seen`.
 
+**No way out is failing.** When the newest outgoing calls, to any provider,
+all failed to connect (`core.call_log.egress_down`: the egress proxy stopped,
+no route, no DNS), every provider ALMa asks reads `failing` with that cause:
+nothing it asks can answer, and an old `working` verdict must not stay green
+through it. One answer from any provider clears it.
+
 **No live probe on a read.** `assess` is a pure local read, safe on Home's hot
 path. Checks run through :func:`start_check`, on save or on an explicit press,
 as Activity jobs, so the verdict lives in `operation_status`. `cancelled` is not
@@ -61,6 +67,7 @@ from alma.config import (
     get_semantic_scholar_api_key,
     get_setting,
 )
+from alma.core.call_log import egress_down
 from alma.core.network_policy import NetworkAccessDisabledError, network_access_enabled
 from alma.core.redaction import redact_sensitive_text
 from alma.core.secrets import (
@@ -432,6 +439,19 @@ def assess_connection(
     verdict: bool | None = result.get("ok") if tested_this_value else None
     checked_at = last["at"] if tested_this_value else None
     worked_at = checked_at if verdict is True else None
+
+    # No outgoing call connects at all: whatever the last check said, nothing
+    # this dependency is asked can answer now. Only what ALMa sends out.
+    if network_on and connection.external and connection.check is not None:
+        outage = egress_down(db)
+        if outage is not None:
+            return out(
+                "failing",
+                f"No outgoing call has connected since {outage['since']} UTC: the last "
+                f"{outage['calls']} all failed ({outage['last_error']}).",
+                checked_at=outage["last_at"],
+                action="Check this machine's network or its egress proxy.",
+            )
 
     # A job that failed after the last check is newer evidence than the check.
     if network_on:

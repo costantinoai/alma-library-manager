@@ -887,6 +887,10 @@ class HealthResponse(BaseModel):
     uptime_seconds: float
     database_ok: bool
     scheduler: str  # running | disabled | failed
+    # ok | down: down when the newest outgoing calls all failed to connect
+    # (`core.call_log.egress_down`); the detail says since when and why.
+    egress: str = "ok"
+    egress_detail: str | None = None
 
 
 class VersionResponse(BaseModel):

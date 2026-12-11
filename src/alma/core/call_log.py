@@ -29,7 +29,8 @@ What this module owns, in the order a call meets it:
 4. **Retention** — :func:`prune_source_calls` deletes rows older than
    :data:`SOURCE_CALL_RETENTION_DAYS`, from the housekeeping pass.
 5. **Reads** — :func:`list_job_calls` and :func:`job_call_summary` back the
-   Activity API.
+   Activity API; :func:`egress_down` tells Health and Connections that no
+   outgoing call has connected lately.
 
 What a row never holds: a key, a token, a contact email. Credential-like query
 parameters are stripped from the endpoint, and every value that was sent as a
@@ -680,3 +681,70 @@ def job_call_summary(conn: sqlite3.Connection, job_id: str) -> list[dict[str, An
         (job_id,),
     ).fetchall()
     return [{key: (row[key] if key == "source" else int(row[key] or 0)) for key in row.keys()} for row in rows]
+
+
+#: When ALMa reads as unable to reach any provider, which turns the container
+#: health check and the connection status red. The evidence is the calls ALMa already made, never a
+#: probe of its own: down when the newest ``EGRESS_DOWN_CALLS`` outgoing calls,
+#: to any source, all failed to connect (no answer at all) and were all sent in
+#: the last ``EGRESS_DOWN_WINDOW``. Five calls keep one dropped connection from
+#: turning it red; fifteen minutes keep an outage that has ended from reading
+#: as current when ALMa makes no call for a while. One answer among them, even
+#: a 429 or a 503, means the network reaches out, and it is not down.
+EGRESS_DOWN_CALLS = 5
+EGRESS_DOWN_WINDOW = timedelta(minutes=15)
+
+# Error texts of an attempt that never reached a provider: the proxy or host
+# refused it, a name did not resolve, the connection could not be made in
+# time. Matched on the stored ``Class: message`` text, lower case. A read
+# timeout, a TLS failure or an HTTP status are answers or partial answers,
+# not a missing route out, so they are not here.
+_CONNECTION_FAILURE_MARKERS = (
+    "proxyerror",
+    "connection refused",
+    "failed to establish a new connection",
+    "failed to connect",
+    "name resolution",
+    "nameresolutionerror",
+    "could not resolve",
+    "getaddrinfo",
+    "network is unreachable",
+    "connecttimeout",
+    "connecterror",
+    "clientconnectorerror",
+)
+
+
+def is_connection_failure(error: str | None) -> bool:
+    """Whether a row's ``error`` says the attempt never connected to anyone."""
+    text = str(error or "").lower()
+    return any(marker in text for marker in _CONNECTION_FAILURE_MARKERS)
+
+
+def egress_down(conn: sqlite3.Connection) -> dict[str, Any] | None:
+    """The outage, when no outgoing call has connected lately; else None.
+
+    Reads the newest :data:`EGRESS_DOWN_CALLS` rows by id (the primary key, so
+    the cost stays the same however long the table is). Down needs all of them
+    without a status, with an error :func:`is_connection_failure` accepts, and
+    sent within :data:`EGRESS_DOWN_WINDOW`. Returns how many calls, the time of
+    the oldest and newest, the sources, and the newest error.
+    """
+    rows = conn.execute(
+        "SELECT at, source, status, error FROM source_calls ORDER BY id DESC LIMIT ?",
+        (EGRESS_DOWN_CALLS,),
+    ).fetchall()
+    if len(rows) < EGRESS_DOWN_CALLS:
+        return None
+    # Stored times are naive-UTC ISO text (`utcnow().isoformat()`), so they compare as text.
+    cutoff = (utcnow() - EGRESS_DOWN_WINDOW).isoformat()
+    for at, _source, status, error in rows:
+        if status is not None or not is_connection_failure(error) or str(at) < cutoff:
+            return None
+    return {
+        "calls": len(rows),
+        "since": rows[-1][0],
+        "last_at": rows[0][0],
+        "sources": sorted({str(row[1]) for row in rows}),
+        "last_error": rows[0][3],
+    }

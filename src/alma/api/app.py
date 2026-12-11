@@ -60,8 +60,9 @@ from alma.api.scheduler import (
 from alma.application.materialized_views import MaterializedViewReadError
 from alma.config import get_db_path
 from alma.core import addons
-from alma.core.logging import setup_logging
+from alma.core.call_log import egress_down
 from alma.core.fetch_outcome import SourceRequestError
+from alma.core.logging import setup_logging
 from alma.core.network_policy import ExternalAccessError
 from alma.core.sql_helpers import standalone_paper_sql
 from alma.version import get_app_version
@@ -574,17 +575,27 @@ async def api_root():
     summary="Health check",
     description=(
         "Readiness of this process. 503 means the database or the required "
-        "scheduler failed. Providers and the internet are not checked."
+        "scheduler failed, or the newest outgoing calls all failed to connect "
+        "(egress down). Nothing is sent to a provider to answer this."
     ),
-    responses={503: {"model": HealthResponse, "description": "Database or scheduler failed"}},
+    responses={
+        503: {
+            "model": HealthResponse,
+            "description": "Database or scheduler failed, or egress down",
+        }
+    },
     tags=["system"],
 )
 def health_check(response: Response):
     """Report whether this process can do its job.
 
-    Only local failures count. Docker and the deploy script act on the status
-    code, so anything outside the process (a provider, the internet, DNS) must
-    never change it: an outage out there would mark a working ALMa unhealthy.
+    Docker and the deploy script act on the status code. It is 503 for a
+    local failure (database, scheduler) and when ALMa cannot reach out at all:
+    the newest outgoing calls, to any provider, all failed to connect (an
+    egress proxy that is stopped, no route, no DNS). That comes from
+    the outgoing-call ledger (`core.call_log.egress_down`), never from a call
+    made here, and one answer from any provider, even a 429 or a 503, keeps it
+    200: a provider that is down or slow does not mark ALMa unhealthy.
 
     Runs as a sync handler so the SQLite probe goes through the anyio
     threadpool instead of the event loop. A blocked event loop would make
@@ -594,12 +605,16 @@ def health_check(response: Response):
     # database, and reading `papers` proves this is ALMa's database: `SELECT 1`
     # succeeds on an empty file and never touches the disk.
     database_ok = True
+    egress_outage = None
     try:
         if not get_db_path().is_file():
             raise FileNotFoundError(get_db_path())
         db = open_db_connection()
         try:
             db.execute("SELECT 1 FROM papers LIMIT 1").fetchone()
+            # Whether the newest outgoing calls all failed to connect: read
+            # from the call log, no request is sent.
+            egress_outage = egress_down(db)
         finally:
             db.close()
     except Exception as e:
@@ -607,7 +622,15 @@ def health_check(response: Response):
         database_ok = False
 
     scheduler = scheduler_readiness()
-    healthy = database_ok and scheduler != "failed"
+    # The body says since when and why, for `docker inspect` and the deploy script.
+    egress_detail = None
+    if egress_outage is not None:
+        egress_detail = (
+            f"The last {egress_outage['calls']} outgoing calls "
+            f"({', '.join(egress_outage['sources'])}, {egress_outage['since']} to "
+            f"{egress_outage['last_at']} UTC) all failed to connect: {egress_outage['last_error']}"
+        )
+    healthy = database_ok and scheduler != "failed" and egress_outage is None
     service_status = "healthy" if healthy else "unhealthy"
     if not healthy:
         response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
@@ -623,6 +646,8 @@ def health_check(response: Response):
         uptime_seconds=uptime,
         database_ok=database_ok,
         scheduler=scheduler,
+        egress="down" if egress_outage is not None else "ok",
+        egress_detail=egress_detail,
     )
 
 

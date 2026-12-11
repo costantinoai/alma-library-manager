@@ -1019,6 +1019,22 @@ def _retry_after_seconds(response: Any) -> float | None:
             return None
 
 
+def is_connection_refusal(exc: BaseException) -> bool:
+    """Whether ``exc`` says the connection was refused, by a proxy or the host.
+
+    A refusal is answered at once by a closed port (an egress proxy that is
+    stopped, a host with nothing listening), so an attempt a second later meets
+    the same closed port: unlike a 503, a reset or a timeout, it is not worth a
+    retry (with a stopped egress proxy every OpenAlex request used to try 6
+    times). ``ProxyError`` is any failure to go through the proxy;
+    the text match covers ``requests`` (``[Errno 111] Connection refused``) and
+    curl (``(7) Failed to connect ... Connection refused``).
+    """
+    if isinstance(exc, requests.exceptions.ProxyError):
+        return True
+    return "connection refused" in str(exc).lower()
+
+
 class SourceHttpClient:
     """Source-specific HTTP client with rate limiting and retries."""
 
@@ -1044,6 +1060,9 @@ class SourceHttpClient:
         # is added or removed from the Settings UI.
         self._concurrency_cond = threading.Condition()
         self._active_requests = 0
+        # A refused connection is reported at WARNING once, then at DEBUG
+        # until an attempt gets an answer again (`_note_refusal`).
+        self._refusal_reported = False
 
     @property
     def guards_addresses(self) -> bool:
@@ -1276,6 +1295,21 @@ class SourceHttpClient:
             return reset_at - now
         return seconds_to_next_utc_midnight(now)
 
+    def _note_refusal(self, exc: BaseException, path_label: str) -> None:
+        """Say once that this source's connections are refused, not on every request."""
+        with self._stats_lock:
+            first = not self._refusal_reported
+            self._refusal_reported = True
+        logger.log(
+            logging.WARNING if first else logging.DEBUG,
+            "%s refused the connection (%s): not retrying %s. Further refusals are "
+            "logged at DEBUG until a call to %s gets an answer.",
+            self._policy.name,
+            describe_transport_error(exc),
+            path_label,
+            self._policy.name,
+        )
+
     def usage(self) -> dict[str, int]:
         """This process's attempts to this source: responses, retries, rate-limited (429) answers."""
         with self._stats_lock:
@@ -1459,6 +1493,8 @@ class SourceHttpClient:
                         hold=held is not None and returned, response=response,
                     )
                     self._note_rate_headers(response)
+                    with self._stats_lock:
+                        self._refusal_reported = False
                     last_resp = response
                     if diagnostics is not None:
                         diagnostics.record(
@@ -1483,6 +1519,10 @@ class SourceHttpClient:
                             duration_ms=elapsed_ms,
                             error=redact_sensitive_text(str(exc)),
                         )
+                    if is_connection_refusal(exc):
+                        # The next attempt meets the same closed port.
+                        self._note_refusal(exc, path_label)
+                        raise
                     if attempt >= retry_budget:
                         raise
                     self._count("retries")
