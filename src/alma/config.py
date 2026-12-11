@@ -71,7 +71,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # get_data_dir()/scholar.db), so a fresh install resolves to the
     # OS-standard data dir rather than a CWD-relative ./data. An explicit
     # `database` value set by an existing install is still honoured.
-    #
+
     # OpenAlex is the primary source: open citation graph, polite-pool
     # rate limits, no scraping, no auth wall. The legacy "scholar"
     # backend (Google Scholar via the `scholarly` package) is kept as

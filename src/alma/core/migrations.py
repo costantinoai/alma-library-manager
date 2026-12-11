@@ -2297,7 +2297,7 @@ def _m_0069_drop_compute_profile_setting(conn: sqlite3.Connection) -> None:
 
 
 def _m_0070_max_branches_within_cap(conn: sqlite3.Connection) -> None:
-    """Bring a stored Max Branches above 6 down to 6 (sprint 97, "Bounds that do nothing").
+    """Bring a stored Max Branches above 6 down to 6, the cap every branch build keeps.
 
     The setting accepted 2 to 12 while every branch build kept at most 6, so 7 to
     12 behaved as 6. The settings model now accepts 2 to 6 and the build reads
@@ -2312,16 +2312,15 @@ def _m_0070_max_branches_within_cap(conn: sqlite3.Connection) -> None:
     )
 
 def _m_0071_drop_dead_tables(conn: sqlite3.Connection) -> None:
-    """Drop the tables and the column no code reads (sprint 97, planned for after 0.25.2).
+    """Drop the tables and the column no code reads.
 
     - ``graph_cache``, ``graph_cluster_labels``: caches of the paper map, which
-      left main (D24); ``materialized_views`` holds every cached view now.
+      is no longer built; ``materialized_views`` holds every cached view now.
     - ``lens_signals``: per-lens feedback rows; no scorer ever read them and
-      their writers were cut in sprint 97. ``feedback_events`` keeps the record.
-    - ``discovery_frontier_edges``: citation edges whose writer was stopped in
-      sprint 97; nothing read them.
-    - ``discovery_ranking_candidates.shadow_score``: the shadow ranker was cut in
-      sprint 97, so every new row stored NULL.
+      their writers are gone. ``feedback_events`` keeps the record.
+    - ``discovery_frontier_edges``: citation edges that nothing writes or reads.
+    - ``discovery_ranking_candidates.shadow_score``: no shadow ranker writes it,
+      so every new row stored NULL.
 
     Their indexes go with the tables. Each step is guarded, so a database that
     never had one of them skips it.

@@ -109,7 +109,9 @@ def _read_settings(db: sqlite3.Connection) -> DiscoverySettingsResponse:
         ),
         branches=DiscoveryBranchSettings(
             temperature=float(kv.get("branches.temperature", "0.28")),
-            max_clusters=int(kv.get("branches.max_clusters", "6")),
+            max_clusters=int(
+                kv.get("branches.max_clusters", DISCOVERY_SETTINGS_DEFAULTS["branches.max_clusters"])
+            ),
             max_active_for_retrieval=int(kv.get("branches.max_active_for_retrieval", "4")),
             query_core_variants=int(kv.get("branches.query_core_variants", "2")),
             query_explore_variants=int(kv.get("branches.query_explore_variants", "2")),
