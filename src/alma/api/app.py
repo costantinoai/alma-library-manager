@@ -124,10 +124,11 @@ async def lifespan(app: FastAPI):
     # subsystem can read activation/configuration.
     migrate_settings_schema()
     validate_settings_schema()
-    # A malformed egress proxy must stop startup, not route around the proxy.
-    from alma.core.http_sources import trusted_egress_proxy
+    # A malformed egress proxy must stop startup, not route around the proxy;
+    # an environment proxy that no source reads is named once in the log.
+    from alma.core.http_sources import check_egress_route
 
-    trusted_egress_proxy()
+    check_egress_route()
 
     # Initialise database schema ONCE (all DDL, seeds).
     # This keeps per-request get_db() lightweight and avoids lock contention.

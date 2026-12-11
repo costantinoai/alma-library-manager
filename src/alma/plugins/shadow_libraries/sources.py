@@ -47,20 +47,22 @@ def curl_available() -> bool:
 
 
 def _mirror_session():
-    """A browser-fingerprinted curl session that can only speak http(s), directly."""
+    """A browser-fingerprinted curl session that can only speak http(s).
+
+    Its egress route (direct, or the trusted proxy) is set by the source
+    client like every other source's (``http_sources._route_session``).
+    """
     from curl_cffi import CurlOpt
     from curl_cffi import requests as curl_requests
 
     return curl_requests.Session(
         impersonate="chrome",
-        trust_env=False,  # never an environment proxy: the address checks must hold
         # (No ALTSVC_CTRL: the impersonating libcurl rejects it. An alt-svc
         # move to another host would still be refused — the client checks
         # that every connection's peer is an address it vetted.)
         curl_options={
             CurlOpt.PROTOCOLS_STR: "http,https",
             CurlOpt.REDIR_PROTOCOLS_STR: "http,https",
-            CurlOpt.NOPROXY: "*",
         },
     )
 
