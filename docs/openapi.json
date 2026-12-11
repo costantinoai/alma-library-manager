@@ -24108,19 +24108,6 @@
             "title": "From Year",
             "description": "Fetch from this year onward; ignored if fetch_full_history is true"
           },
-          "api_call_delay": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Api Call Delay",
-            "description": "Legacy UI delay; kept for compatibility",
-            "default": "1.0"
-          },
           "database": {
             "anyOf": [
               {

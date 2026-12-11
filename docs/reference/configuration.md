@@ -176,7 +176,6 @@ Auto-created on first run. The committed example is
 
 ```json
 {
-  "api_call_delay": "1.0",
   "backend": "openalex",
   "openalex_email": null,
   "fetch_full_history": false,

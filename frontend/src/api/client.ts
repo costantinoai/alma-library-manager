@@ -1013,7 +1013,6 @@ export interface Settings {
   semantic_scholar_api_key?: string
   fetch_full_history?: boolean
   from_year?: number
-  api_call_delay?: string
   database?: string
   id_resolution_semantic_scholar_enabled?: boolean
   id_resolution_scholar_scrape_auto_enabled?: boolean

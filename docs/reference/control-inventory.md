@@ -277,13 +277,12 @@ Stored in `settings.json`, through `alma.config`. `PUT /api/v1/settings` writes 
 <!-- inventory: app -->
 | Control | Defined in | Default | Read by | Controls | Calibrate | Exposed | Status |
 |---|---|---|---|---|---|---|---|
-| `settings_schema_version` | `src/alma/config.py` | `4` | `migrate_settings_schema`, `validate_settings_schema` | Migration marker. Not for tuning. | no measure | nowhere | live |
+| `settings_schema_version` | `src/alma/config.py` | `5` | `migrate_settings_schema`, `validate_settings_schema` | Migration marker. Not for tuning. | no measure | nowhere | live |
 | `network_access_enabled` | `src/alma/config.py` | `True` | `core.network_policy.network_access_enabled`, `require_network_access` | Master switch for all outbound traffic. Off fails each call before it leaves. | Health network status. | Settings: External APIs; Health | live |
 | `backend` | `src/alma/config.py` | `openalex` | `get_backend`, `get_fetch_year`, `core.backend` | Where author fetches go. `scholar` is the legacy scraping backend and turns `fetch_full_history` off. | no measure | Settings: Backend | live |
 | `openalex_email` | `src/alma/config.py` | `None` | `get_openalex_email`, `get_contact_email` | Contact address sent to OpenAlex and used for User-Agent, Crossref and Unpaywall. | Crossref drops to 1 request a second with no contact address. | Settings: External APIs, OpenAlex | live |
 | `fetch_full_history` | `src/alma/config.py` | `False` | `get_fetch_full_history`, `get_fetch_year` | OpenAlex author fetches take all years. The Feed still applies `monitor_defaults.recency_years`. | Quota readout. | API only | live |
 | `from_year` | `src/alma/config.py` | `None` | `get_from_year`, `get_fetch_year` | First year of author fetches. Empty means the current year. | no measure | API only | live |
-| `api_call_delay` | `src/alma/config.py` | `1.0` | `SettingsModel` (Settings form only) | Nothing: a legacy field the Settings form still saves; no code reads it. | no measure | API only | live |
 | `database` | `src/alma/config.py` | computed | `get_db_path` | Relative path of the database, below `DB_PATH` in priority. | no measure | API only | live |
 | `id_resolution_semantic_scholar_enabled` | `src/alma/config.py` | `True` | `routes.authors` resolver options | The S2 rung of the author identity ladder: the S2 author id read from the author's own papers (one S2 paper batch of their DOIs). | Authors needing review on Health. | Settings: Identifier Resolution | live |
 | `id_resolution_scholar_scrape_auto_enabled` | `src/alma/config.py` | `False` | `routes.authors` resolver options | Google Scholar scraping inside pipelines. | Authors needing review on Health. | Settings: Identifier Resolution | live |
