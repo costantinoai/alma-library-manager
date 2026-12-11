@@ -1419,12 +1419,26 @@ def request_stale_feed_rescore(
     Nothing is queued until the set changes (a version moves, an item is
     rescored or leaves the view).
 
+    Cheap when nothing moved: when the last completed rescore left no stale
+    item and no version changed since, every score in view is current, so the
+    scan of every row's JSON breakdown (:func:`stale_feed_scores`) is skipped.
+
     Returns the :func:`stale_feed_scores` summary plus ``job_id``.
     """
+    # Nothing can be stale if the last rescore left the Feed current under the
+    # versions a score computed now would carry: skip the JSON scan.
+    last = _last_completed_rescore(db)
+    versions = feed_score_versions(db)
+    if (
+        last is not None
+        and not last.get("still_stale")
+        and all(last.get(key) == value for key, value in versions.items())
+    ):
+        return None
     stale = stale_feed_scores(db)
     if not stale["items"]:
         return None
-    last = _last_completed_rescore(db)
+    # Capped: the last rescore already met this exact set and could not score it.
     if last is not None and _stale_set_key(last, last.get("still_from") or []) == _stale_set_key(
         stale, stale["from"]
     ):
