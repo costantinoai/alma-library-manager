@@ -45,8 +45,9 @@ dependencies = [
     # Slack notifier plugin (lazy-imported, but bundled for default UX)
     "slack-sdk>=3.20.0",
     # Paper PDFs: open, count pages and read pages 1-2 to verify a file is the
-    # paper it claims to be (pure Python; 6.x carries the FlateDecode-bomb fix)
-    "pypdf>=6.21.4",
+    # paper it claims to be (pure Python; 6.x carries the FlateDecode-bomb fix).
+    # Below 7: with 7.3.x the active-content cleaner fails (tests/test_pdf_sandbox.py).
+    "pypdf>=6.21.4,<7",
     # AES-encrypted PDFs (owner-password publisher files): pypdf needs it to
     # read their text and to rewrite them without active content
     "cryptography>=42",

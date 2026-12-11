@@ -35,7 +35,8 @@ scholarly
 slack-sdk>=3.20.0
 
 # --- Paper PDFs (verify a stored file is the paper it claims to be) ---
-pypdf>=6.21.4
+# below 7: with 7.3.x the active-content cleaner fails (tests/test_pdf_sandbox.py)
+pypdf>=6.21.4,<7
 # AES-encrypted PDFs (common in publisher files): read and clean them
 cryptography>=42
 # Shadow-libraries PDF plugin only (opt-in): browser-TLS transport for mirrors
