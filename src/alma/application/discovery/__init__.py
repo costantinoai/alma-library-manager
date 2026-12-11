@@ -16,6 +16,7 @@ from typing import Any
 from alma.core.components import classify_component
 from alma.core.concurrency import bounded_thread_pool
 from alma.core.db_write import write_section
+from alma.core.derived_cache import DERIVED
 from alma.core.paper_groups import is_component_row, resolve_paper_root_id
 from alma.core.paper_tiers import promote_to_full
 from alma.core.settings_helpers import setting_float
@@ -311,6 +312,9 @@ def _derive_recommendation_provenance(candidate: dict, lens_id: str) -> dict[str
     }
 
 
+# A refresh stores its ranking: it reads the taste values fresh, so your own
+# last action counts in it (a page read is served the last value instead).
+@DERIVED.fresh()
 def refresh_lens_recommendations(
     db: sqlite3.Connection,
     lens_id: str,

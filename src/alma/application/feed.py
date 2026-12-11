@@ -19,6 +19,7 @@ from alma.application.feed_query_language import (
 from alma.application.ingest import job_id_of
 from alma.core.concurrency import bounded_thread_pool
 from alma.core.db_write import commit_unless_gated, write_in_timed_sections, write_section
+from alma.core.derived_cache import DERIVED
 from alma.core.http_sources import (
     openalex_usage_delta,
     openalex_usage_snapshot,
@@ -1446,6 +1447,9 @@ def rescore_stale_feed_items(db: sqlite3.Connection, *, ctx=None) -> dict:
     }
 
 
+# Feed scores are stored: they read the taste values fresh, so your own last
+# action counts in them (a page read is served the last value instead).
+@DERIVED.fresh()
 def score_feed_items(db: sqlite3.Connection, *, ctx=None) -> int:
     """Score Feed items through the one ranker: the unscored new ones, and the
     new ones in view whose score came from another ranker or calibration version.

@@ -383,8 +383,8 @@ def cached_projected_paper_signals(db: sqlite3.Connection) -> ProjectedPaperSign
 
     Every preference profile (search, feed scoring, lens refresh) and the
     author signal read the same projection; each used to rebuild it per call
-    (task 100). It follows ``core.sql_helpers.cached_taste_value`` (taste change:
-    rebuilt on the next read; corpus growth: rebuilt in the background).
+    (task 100). It follows ``core.sql_helpers.cached_taste_value`` (a value
+    built before is served at once and rebuilt in the background).
     Callers must treat the result as read-only.
     """
     return cached_taste_value(db, "projected_paper_signals", _build_full_projection)

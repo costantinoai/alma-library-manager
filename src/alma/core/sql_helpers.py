@@ -389,20 +389,21 @@ def cached_taste_value(
     the value is built from: ``build(conn, *key)``. The author-signal context,
     the discovery author affinity, the projected paper signals, the
     personalised PageRank walks and the author suggestion rails all go through
-    here, so they invalidate on the same events:
+    here, so they invalidate on the same events: a **taste change**
+    (:func:`taste_state_fingerprint`: ratings, Library, feedback, follows),
+    **corpus growth** (:func:`corpus_growth_fingerprint`), ``inputs_stamp(conn)``
+    (what the value reads beyond taste and growth) and ``TASTE_CACHE_TTL_S``.
 
-    - a **taste change** (:func:`taste_state_fingerprint`: ratings, Library,
-      feedback, follows) rebuilds at once: your own action shows in the next
-      refresh;
-    - **corpus growth** (:func:`corpus_growth_fingerprint`) and
-      ``inputs_stamp(conn)`` (what the value reads beyond taste and growth) are
-      served late: the read returns the current value without waiting, and the
-      cache records the value for the background job
-      (``author_signal.warm_taste_caches``), which rebuilds every value a read
-      was served stale, whoever read it. A single vector landing used to make
-      the next lens refresh rebuild cold (2.2 s on a laptop, tens of seconds on
-      a Pi; laptop run new109b, 2026-11-08);
-    - ``TASTE_CACHE_TTL_S`` bounds everything else.
+    Once a value was built, a read returns it at once even when one of these
+    moved (stale-while-revalidate): the cache records the value for the
+    background job (``author_signal.warm_taste_caches``), which rebuilds every
+    value a read was served stale, whoever read it, once per value. Only the
+    first read of a value never built builds it. A caller that must see your
+    own last action (a refresh that stores rankings) reads inside
+    ``DERIVED.fresh()``: a taste change or an ended TTL then rebuilds in that
+    read, and only corpus growth and ``inputs_stamp`` are served late. In a
+    process without the background job (no scheduler), every read rebuilds
+    what moved.
 
     ``build`` and ``inputs_stamp`` take the connection they run on and close
     over nothing (checked here, so misuse fails on the first read). A builder
