@@ -123,35 +123,6 @@ def _due_ids(
     return due if limit is None else due[: max(1, int(limit))]
 
 
-def _ensure_enrichment_status_table(conn: sqlite3.Connection) -> None:
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS paper_enrichment_status (
-            paper_id TEXT NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
-            source TEXT NOT NULL,
-            purpose TEXT NOT NULL,
-            lookup_key TEXT NOT NULL DEFAULT '',
-            fields_key TEXT NOT NULL DEFAULT '',
-            status TEXT NOT NULL,
-            reason TEXT,
-            fields_requested_json TEXT,
-            fields_filled_json TEXT,
-            attempts INTEGER NOT NULL DEFAULT 0,
-            last_attempt_at TEXT,
-            next_retry_at TEXT,
-            updated_at TEXT NOT NULL,
-            PRIMARY KEY (paper_id, source, purpose)
-        )"""
-    )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_paper_enrichment_status_lookup "
-        "ON paper_enrichment_status(source, purpose, lookup_key, fields_key, status)"
-    )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_paper_enrichment_status_retry "
-        "ON paper_enrichment_status(source, purpose, status, next_retry_at)"
-    )
-
-
 def _openalex_lookup_expr() -> str:
     return (
         "'openalex:' || lower(trim(CASE "
@@ -396,7 +367,6 @@ def _select_openalex_candidates(
     force: bool = False,
     target_paper_ids: list[str] | tuple[str, ...] | None = None,
 ) -> list[sqlite3.Row]:
-    _ensure_enrichment_status_table(conn)
     lookup_expr = _openalex_lookup_expr()
     params: list[Any] = [OPENALEX_SOURCE, METADATA_PURPOSE]
     status_clause = _eligible_status_clause(force)
@@ -461,7 +431,6 @@ def _select_s2_candidates(
     `influentialCitationCount` — that the Discovery ranker and
     PaperCard surfaces actively consume.
     """
-    _ensure_enrichment_status_table(conn)
     params: list[Any] = [S2_SOURCE, METADATA_PURPOSE]
     target_ids = normalize_id_list(target_paper_ids)
     target_clause = ""
@@ -1026,7 +995,6 @@ def _select_crossref_abstract_candidates(
     stranded just because there are zero OpenAlex candidates.
     """
 
-    _ensure_enrichment_status_table(conn)
     params: list[Any] = [_utcnow_iso(), CROSSREF_SOURCE, METADATA_PURPOSE]
     seed_clause = ""
     if seed_paper_ids:
@@ -1469,7 +1437,6 @@ def _select_abstract_recovery_candidates(
     limit: int | None,
     target_paper_ids: list[str] | tuple[str, ...] | None = None,
 ) -> list[str]:
-    _ensure_enrichment_status_table(conn)
     params: list[Any] = [_utcnow_iso(), ABSTRACT_RECOVERY_SOURCE, METADATA_PURPOSE]
     target_ids = normalize_id_list(target_paper_ids)
     target_clause = ""
@@ -1616,7 +1583,6 @@ def _run_abstract_recovery_phase(
 
 def build_enrichment_status(conn: sqlite3.Connection) -> dict[str, Any]:
     """Return pure-read corpus enrichment bookkeeping for Settings/API."""
-    _ensure_enrichment_status_table(conn)
     status_rows = conn.execute(
         """
         SELECT status, COUNT(*) AS count
@@ -1806,7 +1772,6 @@ def reconcile_satisfied_pending(conn: sqlite3.Connection) -> int:
     lookup (new DOI, new field list) re-queues them through
     `enqueue_pending_hydration`. Write via `write_section`; no network held.
     """
-    _ensure_enrichment_status_table(conn)
     retired = 0
     with write_section(conn, label="reconcile satisfied pending ledger"):
         now = _utcnow_iso()
@@ -1968,8 +1933,6 @@ def run_corpus_metadata_rehydration(
         return budget_total is not None and claimed_units >= budget_total
 
     try:
-        _ensure_enrichment_status_table(conn)
-
         # Background governance (task 37 A/C): wrap the injected cancel probe ONCE
         # with the shared, throttled background-yield tripwire, so every phase
         # guard + pipeline `is_cancelled` below honours "yield to the user" (pause)
@@ -3064,7 +3027,6 @@ def enqueue_pending_hydration(
     through the same Activity envelope as the user-facing trigger —
     async, observable, idempotent against an already-running sweep.
     """
-    _ensure_enrichment_status_table(conn)
     row = conn.execute(
         "SELECT id, openalex_id, doi, semantic_scholar_id, title, abstract, ingest_tier "
         "FROM papers WHERE id = ?",

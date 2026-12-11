@@ -128,9 +128,9 @@ def run_frontier_maintenance(
     stated once.
 
     Each phase gathers over HTTP with no transaction open, then writes its rows
-    in one ``write_section`` (the central writer: gate, ``BEGIN IMMEDIATE``,
-    commit), so no write transaction is ever open across network I/O or between
-    phases.
+    through the central writer in short sections (``write_in_timed_sections``),
+    so no write transaction is ever open across network I/O or between phases,
+    and no section holds the gate for long.
 
     Args:
         db: Open connection owned by the caller (a background runner's own
@@ -795,28 +795,13 @@ def fill_frontier_vectors(
     def _keys(identifiers: Iterable[str]) -> list[str]:
         return [key for identifier in identifiers for key in keys_by_identifier.get(identifier, [])]
 
-    # Write phase: the central writer, rows addressed by their primary key.
-    with write_section(db, label="discovery frontier vectors"):
-        db.executemany(
-            """
-            UPDATE discovery_frontier
-               SET vector = ?,
-                   vector_model = ?,
-                   s2_id = COALESCE(NULLIF(?, ''), s2_id),
-                   last_seen_at = ?,
-                   field_provenance = json_set(
-                       field_provenance,
-                       '$.vector', json_array('semantic_scholar'),
-                       '$.vector_model', json_array('semantic_scholar')
-                   ),
-                   terminal_at = NULL,
-                   last_error = NULL
-             WHERE frontier_key = ?
-            """,
-            vector_updates,
-        )
-        _mark_vector_failures(db, _keys(outcome.terminal_ids), terminal=True, observed_at=now)
-        _mark_vector_failures(db, _keys(outcome.retryable_ids), terminal=False, observed_at=now)
+    # Write phase: the central writer, rows addressed by their primary key, in
+    # short sections (one section for 1,051 rows held the gate 3.4 s on the Pi
+    # under load, 117 item 5e run 7).
+    writes = [(_FRONTIER_VECTOR_SQL, row) for row in vector_updates]
+    writes += _vector_failure_writes(_keys(outcome.terminal_ids), terminal=True, observed_at=now)
+    writes += _vector_failure_writes(_keys(outcome.retryable_ids), terminal=False, observed_at=now)
+    write_in_timed_sections(db, writes, lambda write: db.execute(*write), label="discovery frontier vectors")
     return FrontierBuildResult(
         candidates_considered=len(keys_by_identifier),
         rows_written=0,
@@ -1323,27 +1308,47 @@ def _canonical_openalex_work_id(value: object) -> str:
     return bare if bare.upper().startswith("W") else text
 
 
-def _mark_vector_failures(
-    db: sqlite3.Connection,
+#: One frontier lead gets its S2 vector (by primary key).
+_FRONTIER_VECTOR_SQL = """
+UPDATE discovery_frontier
+   SET vector = ?,
+       vector_model = ?,
+       s2_id = COALESCE(NULLIF(?, ''), s2_id),
+       last_seen_at = ?,
+       field_provenance = json_set(
+           field_provenance,
+           '$.vector', json_array('semantic_scholar'),
+           '$.vector_model', json_array('semantic_scholar')
+       ),
+       terminal_at = NULL,
+       last_error = NULL
+ WHERE frontier_key = ?
+"""
+
+#: One frontier lead whose vector lookup failed is stamped (by primary key).
+_FRONTIER_VECTOR_FAILURE_SQL = """
+UPDATE discovery_frontier
+   SET terminal_at = ?, last_error = ?, last_seen_at = ?
+ WHERE frontier_key = ?
+"""
+
+
+def _vector_failure_writes(
     frontier_keys: Iterable[str],
     *,
     terminal: bool,
     observed_at: str,
-) -> None:
-    """Stamp frontier rows whose vector lookup failed, by primary key.
+) -> list[tuple[str, tuple]]:
+    """The writes that stamp frontier rows whose vector lookup failed.
 
     A terminal failure (S2 does not know the paper) stops the row being asked
     again; a retryable one (rate limit, outage) only records the reason.
     """
     reason = "terminal_no_vector" if terminal else "retryable_vector_fetch"
-    db.executemany(
-        """
-        UPDATE discovery_frontier
-           SET terminal_at = ?, last_error = ?, last_seen_at = ?
-         WHERE frontier_key = ?
-        """,
-        [(observed_at if terminal else None, reason, observed_at, key) for key in frontier_keys],
-    )
+    return [
+        (_FRONTIER_VECTOR_FAILURE_SQL, (observed_at if terminal else None, reason, observed_at, key))
+        for key in frontier_keys
+    ]
 
 
 def _strip_lookup_prefix(identifier: str) -> str:

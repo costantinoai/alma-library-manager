@@ -15,7 +15,7 @@ from typing import Any
 
 from alma.core.components import classify_component
 from alma.core.concurrency import bounded_thread_pool
-from alma.core.db_write import write_section
+from alma.core.db_write import write_in_timed_sections, write_section
 from alma.core.paper_groups import is_component_row, resolve_paper_root_id
 from alma.core.paper_tiers import promote_to_full
 from alma.core.settings_helpers import setting_float
@@ -1657,11 +1657,11 @@ def _refresh_lens_recommendations(
         if candidate["_selection"].get("first_screen_lift"):
             candidate["score_breakdown"].setdefault("provenance", {})["first_screen_lift"] = True
     phase_started = perf_counter()
-    # Candidate promotion + transported-vector persistence is DML too. It used
-    # to rely on a bare helper-level commit after the loop, leaving this
-    # long-lived refresh connection outside the centralized writer gate.
-    with write_section(db, label=f"lens refresh materialize: {lens_id}"):
-        materialized_slate, staged_paper_ids, skipped_duplicate_at_save = _materialize_slate(db, slate)
+    # Candidate promotion + transported-vector persistence: through the central
+    # writer, one short section per few candidates (`_materialize_slate`).
+    materialized_slate, staged_paper_ids, skipped_duplicate_at_save = _materialize_slate(
+        db, slate, label=f"lens refresh materialize: {lens_id}"
+    )
     slate = materialized_slate
     timings_ms["paper_upsert"] = int(
         round((perf_counter() - phase_started) * 1000)
@@ -1780,6 +1780,20 @@ def _refresh_lens_recommendations(
             timings_ms=timings_ms,
             overall_start=overall_start,
         )
+    # The ranking log (one row per ranked candidate, with its features) is not
+    # part of the swap: written after it in short sections. Inside the swap it
+    # held the writer gate 4.4 s on the Pi under load (117 item 5e, run 7).
+    write_in_timed_sections(
+        db,
+        ranking_candidate_rows(
+            suggestion_set_id=suggestion_set_id,
+            lens_id=lens_id,
+            candidates=ranked,
+            created_at=now,
+        ),
+        lambda row: insert_ranking_candidates(db, [row]),
+        label=f"lens refresh ranking log: {lens_id}",
+    )
     inserted = len(rec_rows)
     # A refresh is when the ranker's inputs are known to be settled, so it is
     # also when "does this ranker predict what you keep?" is worth re-checking.
@@ -1863,8 +1877,17 @@ def _resolve_candidate_papers(
 def _materialize_slate(
     db: sqlite3.Connection,
     slate: list[dict],
+    *,
+    label: str = "lens refresh materialize",
 ) -> tuple[list[dict], list[str], int]:
-    """Persist selected candidates inside the caller's writer-gated section.
+    """Persist selected candidates through the central writer, in short sections.
+
+    Each candidate is saved (``ingest.persist``, sidecars included) and given
+    its S2 vector in ``write_in_timed_sections``; their promotion to FULL runs
+    in one more short section. The whole slate in one unit held the writer
+    gate 26.8 s on the Pi under load (117 item 5e, run 7). A refresh cut short
+    leaves the candidates saved so far, as tracked papers; the swap that shows
+    them runs only after this returns.
 
     Returns the kept candidates, their paper ids, and how many NEW candidates
     turned out, while being saved, to be a paper already kept (a twin the save
@@ -1875,7 +1898,10 @@ def _materialize_slate(
     staged_paper_ids: list[str] = []
     staged_from: dict[str, str] = {}
     skipped_at_save = 0
-    for candidate in slate:
+
+    def _save(candidate: dict) -> None:
+        """Save one candidate as a paper and store its S2 vector (inside a section)."""
+        nonlocal skipped_at_save
         incoming_id = str(candidate.get("paper_id") or "").strip()
         paper_id = incoming_id
         if not paper_id:
@@ -1904,7 +1930,7 @@ def _materialize_slate(
                     candidate_dedup_key(candidate),
                     stored.reason,
                 )
-                continue
+                return
             paper_id = stored.root_id
         paper_id = resolve_paper_root_id(db, paper_id, strict=False)
         # Name both sides, so an occurrence carries its own diagnosis: was the
@@ -1915,7 +1941,7 @@ def _materialize_slate(
             skipped_at_save += 1
             logger.info("lens slate: skipped a new candidate saved onto a kept paper (%s; kept: %s)",
                         described, staged_from[paper_id])
-            continue
+            return
         if paper_id in staged_paper_ids:
             raise RuntimeError(
                 "Two ranked candidate keys resolved to one canonical paper; "
@@ -1929,9 +1955,11 @@ def _materialize_slate(
         candidate["_s2_vector"] = store_candidate_s2_vector(db, paper_id=paper_id, candidate=candidate)
         staged_paper_ids.append(paper_id)
         materialized_slate.append(candidate)
+    write_in_timed_sections(db, slate, _save, label=label)
     # A slate is shown: its LIGHT papers turn FULL (ledger 106 step 1b). The
     # caller's ONE target-scoped sweep over `staged_paper_ids` hydrates them.
-    promote_to_full(db, staged_paper_ids, reason="discovery", auto_schedule=False)
+    with write_section(db, label=f"{label} (promote)"):
+        promote_to_full(db, staged_paper_ids, reason="discovery", auto_schedule=False)
     return materialized_slate, staged_paper_ids, skipped_at_save
 
 
@@ -1991,15 +2019,6 @@ def _persist_refresh(
             """,
             rec_rows,
         )
-    insert_ranking_candidates(
-        db,
-        ranking_candidate_rows(
-            suggestion_set_id=suggestion_set_id,
-            lens_id=lens_id,
-            candidates=ranked,
-            created_at=now,
-        ),
-    )
     timings_ms["recommendation_insert"] = int(round((perf_counter() - phase_started) * 1000))
 
     # 50-L NOTE (audited 2026-07-25): candidates already arrive enriched via

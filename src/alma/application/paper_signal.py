@@ -518,17 +518,18 @@ def recompute_library_signal_scores(
     writer gate is never held across it (write-discipline rule #2). Returns the
     number of rows written.
     """
-    from alma.core.db_write import run_write_unit
+    from alma.core.db_write import write_in_timed_sections
 
     where = f"status = 'library' AND {standalone_paper_sql('papers')}"
     if only_missing:
         where += " AND COALESCE(global_signal_score, 0) = 0"
     try:
-        pending_rows = db.execute(f"SELECT id FROM papers WHERE {where}").fetchall()
+        pending_rows = db.execute(f"SELECT id, global_signal_score FROM papers WHERE {where}").fetchall()
     except sqlite3.OperationalError as exc:
         logger.debug("signal recompute skipped (schema): %s", exc)
         return 0
     pending = [str(r["id"]) for r in pending_rows]
+    stored = {str(r["id"]): r["global_signal_score"] for r in pending_rows}
     if not pending:
         return 0
 
@@ -538,13 +539,18 @@ def recompute_library_signal_scores(
     if not scores:
         return 0
 
-    updates = [(float(scores.get(pid, 0.0)), pid) for pid in pending]
-    run_write_unit(
+    # Only rows whose score moved are written, in short gated sections: a whole
+    # Library in one unit held the writer gate 6-7 s on the Pi under load
+    # (117 item 5e, run 7), and every click waited behind it.
+    updates = [
+        (float(scores.get(pid, 0.0)), pid)
+        for pid in pending
+        if stored.get(pid) is None or float(stored[pid]) != float(scores.get(pid, 0.0))
+    ]
+    write_in_timed_sections(
         db,
-        lambda: db.executemany(
-            "UPDATE papers SET global_signal_score = ? WHERE id = ?",
-            updates,
-        ),
+        updates,
+        lambda row: db.execute("UPDATE papers SET global_signal_score = ? WHERE id = ?", row),
         label="library_signal_recompute",
     )
     return len(updates)
