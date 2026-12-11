@@ -35,7 +35,7 @@ scholarly
 slack-sdk>=3.20.0
 
 # --- Paper PDFs (verify a stored file is the paper it claims to be) ---
-pypdf>=6.21.4
+pypdf>=6.21.4,<8
 # AES-encrypted PDFs (common in publisher files): read and clean them
 cryptography>=42
 # Shadow-libraries PDF plugin only (opt-in): browser-TLS transport for mirrors
