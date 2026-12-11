@@ -204,6 +204,19 @@ def compute_author_centroid(
     return (oid, model, blob, int(matrix.shape[0]), read_at)
 
 
+def drop_author_centroid(conn: sqlite3.Connection, openalex_id: str) -> None:
+    """Drop every stored centroid of one author, whatever the model.
+
+    Used when the author's set of papers changes (a merge or its undo): the
+    next centroid recompute builds it again from the papers the author has now.
+    Runs inside the caller's write unit.
+    """
+    conn.execute(
+        "DELETE FROM author_centroids WHERE lower(author_openalex_id) = lower(?)",
+        (openalex_id,),
+    )
+
+
 def _write_author_centroid(
     conn: sqlite3.Connection, computed: tuple[str, str, bytes | None, int, str]
 ) -> bool:

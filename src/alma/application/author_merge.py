@@ -41,6 +41,7 @@ import sqlite3
 import uuid
 from collections.abc import Iterable, Mapping
 
+from alma.application.author_backfill import drop_author_centroid
 from alma.application.author_merge_ledger import (
     carry_follow,
     repoint_feed_rows,
@@ -830,10 +831,7 @@ def merge_author_profiles(
 
         # Drop the survivor's centroid so the next recompute builds it from the
         # papers the merge attached too (the alt's went in transfer_side_tables).
-        db.execute(
-            "DELETE FROM author_centroids WHERE lower(author_openalex_id) = lower(?)",
-            (primary_oid,),
-        )
+        drop_author_centroid(db, primary_oid)
         try:
             from alma.services.author_hydrate import enqueue_pending_author_hydration
 

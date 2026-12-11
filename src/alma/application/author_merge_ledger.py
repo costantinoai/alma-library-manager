@@ -17,6 +17,7 @@ import sqlite3
 import uuid
 from typing import Any
 
+from alma.application.author_backfill import drop_author_centroid
 from alma.core.paper_groups import strongest_feed_status
 from alma.core.time import utcnow
 
@@ -121,10 +122,7 @@ def transfer_side_tables(db: sqlite3.Connection, snapshot: dict[str, Any]) -> No
                 record_merge_rejection(db, primary_id, other, source="merge", reason="carried")
                 moved["rejections"].append(list(_pair(primary_id, other)))
     if snapshot["alt_oid"]:
-        db.execute(
-            "DELETE FROM author_centroids WHERE lower(author_openalex_id) = lower(?)",
-            (snapshot["alt_oid"],),
-        )
+        drop_author_centroid(db, snapshot["alt_oid"])
     snapshot["moved"] = moved
 
 
@@ -355,7 +353,7 @@ def undo_author_merge(db: sqlite3.Connection, merge_id: str) -> dict:
     other = alt_id or alt_oid.upper()
     lo, hi = _pair(primary_id, other)
     record_merge_rejection(db, lo, hi, source="merge_undo", reason="merge undone")
-    db.execute("DELETE FROM author_centroids WHERE lower(author_openalex_id) = lower(?)", (primary_oid,))
+    drop_author_centroid(db, primary_oid)
     db.execute(
         "UPDATE author_merges SET undone_at = ? WHERE id = ?", (utcnow().isoformat(), merge_id)
     )
