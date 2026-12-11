@@ -179,12 +179,19 @@ def stored_planning_payload(conn: sqlite3.Connection) -> dict[str, Any]:
 
 
 def stored_operations(conn: sqlite3.Connection) -> dict[str, Any]:
-    """Stored operation plan with cheap live budget/policy overlay."""
+    """Stored operation plan with cheap live budget/policy overlay.
+
+    ``stale`` is true when no plan is stored or when the stored plan's
+    fingerprint differs from the one today's inputs give (one fingerprint
+    SELECT, no rebuild, no write): an old plan served during a rebuild says so.
+    ``computed_at`` is when the stored plan was built, None without one.
+    """
 
     from alma.core.http_sources import provider_remaining_credits
     from alma.core.network_policy import network_policy_status
 
-    payload = stored_payload(conn, HEALTH_OPERATIONS_VIEW_KEY)
+    envelope = stored_envelope(conn, HEALTH_OPERATIONS_VIEW_KEY)
+    payload = dict(envelope.get("payload") or {})
     from alma.services.maintenance import finalize_operation_plan
 
     operations = [dict(row) for row in (payload.get("operations") or [])]
@@ -198,8 +205,9 @@ def stored_operations(conn: sqlite3.Connection) -> dict[str, Any]:
         "stages": payload.get("stages") or [],
         "operations": operations,
         "api_budget": budget,
-        "stale": not bool(payload),
-        "rebuilding": refresh_in_flight(),
+        "stale": not payload or not mv.is_current(conn, HEALTH_OPERATIONS_VIEW_KEY),
+        "rebuilding": bool(envelope.get("rebuilding")),
+        "computed_at": envelope.get("computed_at") or None,
     }
 
 
