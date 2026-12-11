@@ -29,7 +29,13 @@ from alma.config import (
     get_crossref_mailto,
     get_semantic_scholar_api_key,
 )
-from alma.core.call_log import HeldAttempt, record_attempt, release_attempt, sent_credentials
+from alma.core.call_log import (
+    HeldAttempt,
+    connection_failure_cause,
+    record_attempt,
+    release_attempt,
+    sent_credentials,
+)
 from alma.core.http_deadline import (
     deadline_sleep,
     release_socket,
@@ -160,23 +166,35 @@ _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _BODY_CHUNK = 64 * 1024
 
 
-#: An operator's egress proxy for GUARDED requests (url_safety-vetted fetches).
+#: The operator's egress proxy: the one way out for EVERY source when set.
 TRUSTED_EGRESS_PROXY_ENV = "ALMA_TRUSTED_EGRESS_PROXY"
+#: The environment proxy variables no source session reads (``requests`` and
+#: libcurl honour both spellings).
+IGNORED_PROXY_ENV = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+)
 
 
 def trusted_egress_proxy() -> str | None:
-    """The trusted egress proxy for guarded requests, or None when unset.
+    """The trusted egress proxy, or None when unset.
 
-    For hosts whose only way out is a proxy that resolves names itself and
-    enforces a private-address ACL (Squid on a Raspberry Pi, with no direct
-    egress and no upstream DNS for the app). With it set, guarded requests go
-    through the proxy; the local DNS resolve, the IP pin and the peer check are
-    skipped because the proxy, not this process, resolves and connects. URL
-    rules still apply and literal non-public IP addresses are still refused.
-    Every guarded session goes through the proxy, a curl session's own options
-    included (:func:`_route_through_proxy`), or its request is refused: none may
-    connect directly with those checks off.
-    Unset (the default), every guarded check runs exactly as before.
+    This one variable decides how every source leaves the process
+    (:func:`_route_session`). Set, every source, guarded or not, goes through
+    the proxy. It is for hosts whose only way out is a proxy that resolves
+    names itself and enforces a private-address ACL (Squid on a Raspberry Pi,
+    with no direct egress and no upstream DNS for the app). Guarded requests
+    then skip the local DNS resolve, the IP pin and the peer check, because the
+    proxy, not this process, resolves and connects; URL rules still apply and
+    literal non-public IP addresses are still refused. A guarded session that
+    no longer goes through the proxy has its request refused: none may connect
+    directly with those checks off. Unset (the default), every source connects
+    directly and every guarded check runs. The environment proxy variables
+    (:data:`IGNORED_PROXY_ENV`) are ignored either way.
 
     Raises ``RuntimeError`` for a malformed value; startup calls this so a typo
     fails loudly instead of sending traffic around the proxy.
@@ -195,6 +213,26 @@ def trusted_egress_proxy() -> str | None:
     return raw
 
 
+def check_egress_route() -> None:
+    """At startup: validate the trusted proxy and say once when an environment proxy is ignored.
+
+    Without :data:`TRUSTED_EGRESS_PROXY_ENV` every source connects directly,
+    so an operator who set ``HTTP(S)_PROXY`` or ``ALL_PROXY`` expecting ALMa
+    to use it gets one WARNING naming the variables and the one that does
+    route. Raises ``RuntimeError`` for a malformed trusted proxy.
+    """
+    if trusted_egress_proxy():
+        return
+    ignored = [name for name in IGNORED_PROXY_ENV if str(os.getenv(name, "")).strip()]
+    if ignored:
+        logger.warning(
+            "%s is set but ignored: every source connects directly. "
+            "Set %s to send them through a proxy.",
+            ", ".join(ignored),
+            TRUSTED_EGRESS_PROXY_ENV,
+        )
+
+
 def _refuse_literal_private_host(host: str) -> None:
     """Through a proxy, a literal non-public IP is still refused here."""
     from alma.core.url_safety import UnsafeUrlError
@@ -208,7 +246,7 @@ def _refuse_literal_private_host(host: str) -> None:
 
 
 def _proxy_route_error(session: Any) -> Exception:
-    """The loud refusal of a guarded request whose session would not use the proxy."""
+    """The loud refusal of a session whose egress route cannot be set or no longer holds."""
     from alma.core.url_safety import UnsafeUrlError
 
     logger.error(
@@ -219,27 +257,33 @@ def _proxy_route_error(session: Any) -> Exception:
     return UnsafeUrlError("Refused: this request would not go through the trusted egress proxy")
 
 
-def _route_through_proxy(session: Any, proxy: str) -> None:
-    """Point a guarded session at the trusted egress proxy, whatever its transport.
+def _route_session(session: Any, proxy: str | None) -> None:
+    """Set the one egress route on a new source session, whatever its transport.
 
-    In proxy mode the checks that need a direct connection (resolve, pin, peer
-    check) are off because the proxy resolves and connects, so a request that
-    leaves any other way leaves with no check at all. ``requests`` follows
-    ``proxies``. curl_cffi applies a session's ``curl_options`` AFTER its
-    ``proxies``, so an option there wins: ``NOPROXY "*"``, which the
-    shadow-library sessions set to keep environment proxies off their direct,
-    pinned connections, sent every request around the proxy. The proxy is
-    therefore also set as a curl option and ``NOPROXY`` cleared. A transport
-    that is neither cannot be pointed at the proxy from here: refused.
+    ``proxy`` (the trusted egress proxy) set: the session goes through it.
+    None: the session connects directly. Either way the environment proxy
+    variables are never read (``trust_env`` off), so every source leaves the
+    same way and a stale ``HTTPS_PROXY`` cannot block some sources while
+    others go straight out.
+
+    ``requests`` follows ``proxies``. libcurl reads the proxy variables itself
+    whatever curl_cffi's ``trust_env`` says, and curl_cffi applies a session's
+    ``curl_options`` AFTER its ``proxies``, so an option there wins. A curl
+    session therefore carries the route as options: the proxy with
+    ``NOPROXY`` cleared (a leftover ``NOPROXY "*"`` would send every request
+    around it, with the guarded checks off), or ``NOPROXY "*"`` for a direct
+    connection. A transport that is neither cannot be routed from here:
+    refused.
     """
     session.trust_env = False
-    session.proxies = {"http": proxy, "https": proxy}
+    session.proxies = {"http": proxy, "https": proxy} if proxy else {}
     if isinstance(session, requests.Session):
         return
     if hasattr(session, "curl_options"):
         from curl_cffi import CurlOpt
 
-        session.curl_options = {**(session.curl_options or {}), CurlOpt.PROXY: proxy, CurlOpt.NOPROXY: ""}
+        route = {CurlOpt.PROXY: proxy, CurlOpt.NOPROXY: ""} if proxy else {CurlOpt.NOPROXY: "*"}
+        session.curl_options = {**(session.curl_options or {}), **route}
         return
     raise _proxy_route_error(session)
 
@@ -247,7 +291,7 @@ def _route_through_proxy(session: Any, proxy: str) -> None:
 def _check_proxy_route(session: Any, proxy: str) -> None:
     """Before every proxied guarded request: refuse unless ``session`` still goes through ``proxy``.
 
-    The session is configured once (:func:`_route_through_proxy`); this catches
+    The session is configured once (:func:`_route_session`); this catches
     one changed afterwards, or built before the proxy was set.
     """
     routed = session.proxies == {"http": proxy, "https": proxy} and not session.trust_env
@@ -1019,6 +1063,22 @@ def _retry_after_seconds(response: Any) -> float | None:
             return None
 
 
+def is_connection_refusal(exc: BaseException) -> bool:
+    """Whether ``exc`` says the connection was refused, by a proxy or the host.
+
+    A refusal is answered at once by a closed port (an egress proxy that is
+    stopped, a host with nothing listening), so an attempt a second later meets
+    the same closed port: unlike a 503, a reset or a timeout, it is not worth a
+    retry. ``ProxyError`` is any failure to go through the proxy; otherwise the
+    error text is read by :func:`core.call_log.connection_failure_cause`, the
+    one reader of connection-failure texts (``requests``: ``[Errno 111]
+    Connection refused``; curl: ``(7) Failed to connect ... Connection refused``).
+    """
+    if isinstance(exc, requests.exceptions.ProxyError):
+        return True
+    return connection_failure_cause(str(exc)) in {"proxy refused", "connection refused"}
+
+
 class SourceHttpClient:
     """Source-specific HTTP client with rate limiting and retries."""
 
@@ -1044,6 +1104,9 @@ class SourceHttpClient:
         # is added or removed from the Settings UI.
         self._concurrency_cond = threading.Condition()
         self._active_requests = 0
+        # A refused connection is reported at WARNING once, then at DEBUG
+        # until an attempt gets an answer again (`_note_refusal`).
+        self._refusal_reported = False
 
     @property
     def guards_addresses(self) -> bool:
@@ -1055,18 +1118,14 @@ class SourceHttpClient:
         if session is None:
             factory = self._policy.session_factory
             session = factory() if factory is not None else requests.Session()
-            proxy = trusted_egress_proxy() if self._policy.guard_addresses else None
-            if proxy:
-                # The operator's proxy resolves and connects (see
-                # `trusted_egress_proxy`): no environment proxies, no pinning
-                # adapter, every guarded request goes through it, whatever the
-                # transport (a curl session's own options included), or the
-                # session is refused.
-                _route_through_proxy(session, proxy)
-            elif self._policy.guard_addresses and isinstance(session, requests.Session):
-                # No environment proxies, and every connection vetted (a curl
-                # session is pinned per request in `_pinned` instead).
-                session.trust_env = False
+            # One route for every source: through the trusted proxy when it is
+            # set, otherwise direct; never an environment proxy.
+            proxy = trusted_egress_proxy()
+            _route_session(session, proxy)
+            if not proxy and self._policy.guard_addresses and isinstance(session, requests.Session):
+                # A direct guarded connection is vetted at connect time (a curl
+                # session is pinned per request in `_pinned` instead). Through
+                # the proxy there is no local resolve to pin: the proxy connects.
                 adapter = GuardedAdapter()
                 session.mount("http://", adapter)
                 session.mount("https://", adapter)
@@ -1276,6 +1335,21 @@ class SourceHttpClient:
             return reset_at - now
         return seconds_to_next_utc_midnight(now)
 
+    def _note_refusal(self, exc: BaseException, path_label: str) -> None:
+        """Say once that this source's connections are refused, not on every request."""
+        with self._stats_lock:
+            first = not self._refusal_reported
+            self._refusal_reported = True
+        logger.log(
+            logging.WARNING if first else logging.DEBUG,
+            "%s refused the connection (%s): not retrying %s. Further refusals are "
+            "logged at DEBUG until a call to %s gets an answer.",
+            self._policy.name,
+            describe_transport_error(exc),
+            path_label,
+            self._policy.name,
+        )
+
     def usage(self) -> dict[str, int]:
         """This process's attempts to this source: responses, retries, rate-limited (429) answers."""
         with self._stats_lock:
@@ -1459,6 +1533,8 @@ class SourceHttpClient:
                         hold=held is not None and returned, response=response,
                     )
                     self._note_rate_headers(response)
+                    with self._stats_lock:
+                        self._refusal_reported = False
                     last_resp = response
                     if diagnostics is not None:
                         diagnostics.record(
@@ -1483,6 +1559,10 @@ class SourceHttpClient:
                             duration_ms=elapsed_ms,
                             error=redact_sensitive_text(str(exc)),
                         )
+                    if is_connection_refusal(exc):
+                        # The next attempt meets the same closed port.
+                        self._note_refusal(exc, path_label)
+                        raise
                     if attempt >= retry_budget:
                         raise
                     self._count("retries")

@@ -29,7 +29,8 @@ What this module owns, in the order a call meets it:
 4. **Retention** — :func:`prune_source_calls` deletes rows older than
    :data:`SOURCE_CALL_RETENTION_DAYS`, from the housekeeping pass.
 5. **Reads** — :func:`list_job_calls` and :func:`job_call_summary` back the
-   Activity API.
+   Activity API; :func:`egress_down` tells Health and Connections that no
+   outgoing call has connected lately.
 
 What a row never holds: a key, a token, a contact email. Credential-like query
 parameters are stripped from the endpoint, and every value that was sent as a
@@ -680,3 +681,77 @@ def job_call_summary(conn: sqlite3.Connection, job_id: str) -> list[dict[str, An
         (job_id,),
     ).fetchall()
     return [{key: (row[key] if key == "source" else int(row[key] or 0)) for key in row.keys()} for row in rows]
+
+
+#: When ALMa reads as unable to reach any provider, which turns the container
+#: health check and the connection status red. The evidence is the calls ALMa already made, never a
+#: probe of its own: down when the newest ``EGRESS_DOWN_CALLS`` outgoing calls,
+#: to any source, all failed to connect (no answer at all) and were all sent in
+#: the last ``EGRESS_DOWN_WINDOW``. Five calls keep one dropped connection from
+#: turning it red; fifteen minutes keep an outage that has ended from reading
+#: as current when ALMa makes no call for a while. One answer among them, even
+#: a 429 or a 503, means the network reaches out, and it is not down.
+EGRESS_DOWN_CALLS = 5
+EGRESS_DOWN_WINDOW = timedelta(minutes=15)
+
+# Error texts of an attempt that never reached a provider, each with the
+# fixed cause it reports: the proxy or host refused it, a name did not
+# resolve, the connection could not be made in time. Matched on the stored
+# ``Class: message`` text, lower case, first match wins (a ProxyError also
+# says "connection refused"). A read timeout, a TLS failure or an HTTP status
+# are answers or partial answers, not a missing route out, so they are not
+# here. Only the cause leaves this module: the raw text can carry a request
+# URL with its query, and Health answers without authentication.
+_CONNECTION_FAILURE_CAUSES = (
+    ("proxyerror", "proxy refused"),
+    ("name resolution", "DNS failure"),
+    ("nameresolutionerror", "DNS failure"),
+    ("could not resolve", "DNS failure"),
+    ("getaddrinfo", "DNS failure"),
+    ("network is unreachable", "network unreachable"),
+    ("connecttimeout", "connect timeout"),
+    ("connection refused", "connection refused"),
+    ("failed to establish a new connection", "connection refused"),
+    ("failed to connect", "connection refused"),
+    ("connecterror", "connection refused"),
+    ("clientconnectorerror", "connection refused"),
+)
+
+
+def connection_failure_cause(error: str | None) -> str | None:
+    """The fixed cause when a row's ``error`` says the attempt never connected, else None."""
+    text = str(error or "").lower()
+    return next((cause for marker, cause in _CONNECTION_FAILURE_CAUSES if marker in text), None)
+
+
+def egress_down(conn: sqlite3.Connection) -> dict[str, Any] | None:
+    """The outage, when no outgoing call has connected lately; else None.
+
+    Reads the newest :data:`EGRESS_DOWN_CALLS` rows by id (the primary key, so
+    the cost stays the same however long the table is). Down needs all of them
+    without a status, with an error :func:`connection_failure_cause` names, and
+    sent within :data:`EGRESS_DOWN_WINDOW`. Returns how many calls, the time of
+    the oldest and newest, the sources, and the cause of the newest failure.
+    """
+    rows = conn.execute(
+        "SELECT at, source, status, error FROM source_calls ORDER BY id DESC LIMIT ?",
+        (EGRESS_DOWN_CALLS,),
+    ).fetchall()
+    if len(rows) < EGRESS_DOWN_CALLS:
+        return None
+    # Stored times are naive-UTC ISO text (`utcnow().isoformat()`), so they compare as text.
+    cutoff = (utcnow() - EGRESS_DOWN_WINDOW).isoformat()
+    causes = []
+    for at, _source, status, error in rows:
+        cause = connection_failure_cause(error)
+        if status is not None or cause is None or str(at) < cutoff:
+            return None
+        causes.append(cause)
+    newest_at, oldest_at = rows[0][0], rows[-1][0]
+    return {
+        "calls": len(rows),
+        "since": oldest_at,
+        "last_at": newest_at,
+        "sources": sorted({str(source) for _at, source, _status, _error in rows}),
+        "cause": causes[0],
+    }

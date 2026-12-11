@@ -284,11 +284,12 @@ build them locally first and embed one paper in each: `docker build .`
 `GET /api/v1/health` answers one question: can this process do its job?
 The Docker healthcheck and `scripts/deploy-prod.sh` act on its status code.
 
-| Status | Means | `status` | `database_ok` | `scheduler` |
-|---|---|---|---|---|
-| `200` | Ready | `healthy` | `true` | `running` or `disabled` |
-| `503` | The database failed | `unhealthy` | `false` | any |
-| `503` | The scheduler never started | `unhealthy` | `true` | `failed` |
+| Status | Means | `status` | `database_ok` | `scheduler` | `egress` |
+|---|---|---|---|---|---|
+| `200` | Ready | `healthy` | `true` | `running` or `disabled` | `ok` |
+| `503` | The database failed | `unhealthy` | `false` | any | `ok` |
+| `503` | The scheduler never started | `unhealthy` | `true` | `failed` | any |
+| `503` | No outgoing call connects | `unhealthy` | `true` | any | `down` |
 
 The database check fails when the file is missing or unreadable, or holds
 no `papers` table. The scheduler is required because Feed refreshes,
@@ -300,9 +301,17 @@ A scheduler failure does not stop ALMa: the Library and the logs stay
 reachable, Docker marks the container `unhealthy`, and
 `docker logs alma` holds the cause. Restart it after fixing that.
 
-Providers, the internet and DNS are never checked here. An outage out
-there must not mark a working ALMa unhealthy. Those failures appear on
-Home's Connections rail and in Activity.
+No request is sent to a provider to answer this. `egress` reads `down`
+when the 5 newest outgoing calls, to any provider, all failed to connect
+(refused, proxy down, name not resolved, connect timeout) and were all
+sent in the last 15 minutes; `egress_detail` says since when, which sources
+and the cause (proxy refused, connection refused, DNS failure, network
+unreachable, connect timeout), never the raw error text. These are the calls ALMa already made, from its outgoing-call log.
+One answer from any provider, even a 429 or a 503, keeps it `ok`, so a
+provider that is down or slow does not mark ALMa unhealthy. It clears on
+the next call that connects, or 15 minutes after the last failed one.
+The same outage turns every provider on Home's Connections rail to
+"Not working".
 
 ## Backups
 
