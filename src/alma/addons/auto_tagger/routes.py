@@ -1,7 +1,8 @@
 """Tag suggestion routes: generate, read, accept, dismiss.
 
 Mounted at ``/api/v1/tags/suggestions`` behind the add-on gate. Merging tags stays
-in core; a merge reaches ``tag_suggestions`` through ``on_tag_merged``.
+in core; a merge or a delete reaches ``tag_suggestions`` through ``on_tag_merged``
+and ``on_tag_deleted``.
 """
 
 import logging

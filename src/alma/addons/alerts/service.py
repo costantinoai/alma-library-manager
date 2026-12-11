@@ -919,6 +919,104 @@ def _gather_digest_matches(
     return rule_rows, unique_papers, new_by_channel
 
 
+async def _deliver_channel(
+    registry: Any, channel_name: str, new_papers: list[tuple[str, dict]], alert_name: str
+) -> dict:
+    """Send one channel's new papers. Network only: no database read or write.
+
+    Returns the channel's result: ``status`` (sent, failed, skipped or empty),
+    ``error``, ``papers_new`` and ``papers_sent``.
+    """
+    from alma.plugins.manifest import SEND
+
+    def _result(status: str, error: str | None, sent: int = 0) -> dict:
+        return {
+            "status": status,
+            "error": error,
+            "papers_new": len(new_papers),
+            "papers_sent": sent,
+        }
+
+    try:
+        plugin = registry.get(channel_name)
+    except KeyError:
+        return _result("skipped", f"Unsupported channel type: {channel_name}")
+    # Each refusal keeps its own reason: "cannot", "switched off" and
+    # "not set up" are three different things to read in Activity, and the
+    # manifest's gate would flatten them into one exception.
+    if not plugin.can(SEND) or plugin.alert_sender is None:
+        return _result("skipped", f"Plugin cannot deliver alerts: {channel_name}")
+    if not plugin.is_enabled():
+        return _result("skipped", f"{plugin.display_name} plugin is disabled")
+    if not plugin.status().get("can_send"):
+        return _result("skipped", f"{plugin.display_name} is not configured to send")
+    if not new_papers:
+        return _result("empty", None)
+    payload = [paper for _, paper in new_papers]
+    try:
+        ok = await plugin.send_alert(payload, alert_name)
+    except Exception as exc:
+        return _result("failed", str(exc))
+    if ok:
+        return _result("sent", None, sent=len(new_papers))
+    return _result("failed", f"{plugin.display_name} delivery returned failure")
+
+
+def _record_channel(
+    db: sqlite3.Connection,
+    digest_id: str,
+    channel_name: str,
+    ch_result: dict,
+    new_papers: list[tuple[str, dict]],
+) -> None:
+    """Record one channel's outcome: its dedup rows and its history row.
+
+    Runs in its own gated write section, committed before the next channel is
+    sent. A failure while recording a later channel then cannot roll back the
+    dedup rows of a channel that already received its papers, so the next
+    slot does not send them again. The section holds no network I/O; nesting
+    it inside another write unit is refused loudly (NestedWriteUnitError)
+    instead of committing early.
+    """
+    with write_section(db, label=f"alerts.evaluate_digest record: {digest_id} {channel_name}"):
+        now = utcnow().isoformat()
+        # A delivered paper gets its per-channel dedup row; an undelivered one
+        # gets none and goes out again at the next slot.
+        if ch_result["status"] == "sent":
+            for key, _paper in new_papers:
+                db.execute(
+                    """
+                    INSERT OR IGNORE INTO alerted_publications (id, alert_id, paper_id, channel, alerted_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (uuid.uuid4().hex, digest_id, key, channel_name, now),
+                )
+        error_msg = redact_sensitive_text(ch_result.get("error") or "") or None
+        db.execute(
+            """
+            INSERT INTO alert_history (
+                id, alert_id, channel, sent_at, status, publications, publication_count, message_preview, error_message
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                uuid.uuid4().hex,
+                digest_id,
+                channel_name,
+                now,
+                ch_result["status"],
+                json.dumps([key for key, _ in new_papers]),
+                len(new_papers),
+                (
+                    f"Sent {len(new_papers)} papers via {channel_name}"
+                    if ch_result["status"] == "sent"
+                    else f"{ch_result['status']}: {error_msg or 'no new papers'}"
+                ),
+                error_msg,
+            ),
+        )
+
+
 async def evaluate_digest(
     db: sqlite3.Connection,
     digest_id: str,
@@ -927,11 +1025,13 @@ async def evaluate_digest(
 ) -> dict | None:
     """Evaluate one digest and send notifications.
 
-    Two phases, per the SQLite write discipline: phase 1 gathers matches and
-    performs every network send WITHOUT touching the DB; phase 2 records
-    dedup rows / history / last_evaluated_at in ONE gated write section and
-    commits it. The caller holds no transaction and commits nothing; it must
-    not call this from inside a write unit (the network phase would hold it).
+    Per the SQLite write discipline, the matches are gathered first, then each
+    channel is sent WITHOUT touching the DB and recorded right after in its
+    own gated write section (``_record_channel``), so a channel that received
+    its papers keeps its dedup rows whatever happens to the next one. A last
+    short section stamps ``last_evaluated_at``. The caller holds no
+    transaction and commits nothing; it must not call this from inside a
+    write unit (the network sends would hold it).
     """
     alert_row = db.execute("SELECT * FROM alerts WHERE id = ?", (digest_id,)).fetchone()
     if not alert_row:
@@ -941,132 +1041,23 @@ async def evaluate_digest(
     channels = _loads(alert["channels"]) or []
     rule_rows, unique_papers, new_by_channel = _gather_digest_matches(db, alert)
 
-    # ── Phase 1: deliver (network only, no writes) ─────────────────────────
-    from alma.plugins.manifest import SEND
     from alma.plugins.registry import get_plugin_registry
 
     registry = get_plugin_registry()
     channel_results: dict[str, dict] = {}
+    # Send one channel (network, no transaction open), then record it at once.
     for channel_name in channels:
         new_papers = new_by_channel.get(channel_name, [])
-        try:
-            plugin = registry.get(channel_name)
-        except KeyError:
-            channel_results[channel_name] = {
-                "status": "skipped",
-                "error": f"Unsupported channel type: {channel_name}",
-                "papers_new": len(new_papers),
-                "papers_sent": 0,
-            }
-            continue
-        # Each refusal keeps its own reason: "cannot", "switched off" and
-        # "not set up" are three different things to read in Activity, and the
-        # manifest's gate would flatten them into one exception.
-        if not plugin.can(SEND) or plugin.alert_sender is None:
-            channel_results[channel_name] = {
-                "status": "skipped",
-                "error": f"Plugin cannot deliver alerts: {channel_name}",
-                "papers_new": len(new_papers),
-                "papers_sent": 0,
-            }
-            continue
-        if not plugin.is_enabled():
-            channel_results[channel_name] = {
-                "status": "skipped",
-                "error": f"{plugin.display_name} plugin is disabled",
-                "papers_new": len(new_papers),
-                "papers_sent": 0,
-            }
-            continue
-        if not plugin.status().get("can_send"):
-            channel_results[channel_name] = {
-                "status": "skipped",
-                "error": f"{plugin.display_name} is not configured to send",
-                "papers_new": len(new_papers),
-                "papers_sent": 0,
-            }
-            continue
-        if not new_papers:
-            channel_results[channel_name] = {
-                "status": "empty",
-                "error": None,
-                "papers_new": 0,
-                "papers_sent": 0,
-            }
-            continue
-        payload = [paper for _, paper in new_papers]
-        try:
-            ok = await plugin.send_alert(payload, alert["name"])
-            if ok:
-                channel_results[channel_name] = {
-                    "status": "sent",
-                    "error": None,
-                    "papers_new": len(new_papers),
-                    "papers_sent": len(new_papers),
-                }
-            else:
-                channel_results[channel_name] = {
-                    "status": "failed",
-                    "error": f"{plugin.display_name} delivery returned failure",
-                    "papers_new": len(new_papers),
-                    "papers_sent": 0,
-                }
-        except Exception as exc:
-            channel_results[channel_name] = {
-                "status": "failed",
-                "error": str(exc),
-                "papers_new": len(new_papers),
-                "papers_sent": 0,
-            }
+        channel_results[channel_name] = await _deliver_channel(
+            registry, channel_name, new_papers, alert["name"]
+        )
+        _record_channel(db, digest_id, channel_name, channel_results[channel_name], new_papers)
 
-    # ── Phase 2: record (writes only, network done) ────────────────────────
-    # One gated write section (writer gate + BEGIN IMMEDIATE), committed here.
-    # The callers used to commit this on their own ungated connection with a
-    # raw or retried commit: a DEFERRED transaction outside the gate that could
-    # lose the read->write upgrade race and drop the dedup rows after the
-    # message had already gone out. Phase 1 did the network I/O, so the
-    # section holds no network, and nesting it inside another write unit is
-    # refused loudly (NestedWriteUnitError) instead of committing early.
-    with write_section(db, label=f"alerts.evaluate_digest record: {digest_id}"):
-        now = utcnow().isoformat()
-        for channel_name in channels:
-            ch_result = channel_results.get(channel_name, {"status": "unknown", "error": None})
-            new_papers = new_by_channel.get(channel_name, [])
-            if ch_result["status"] == "sent":
-                for key, _paper in new_papers:
-                    db.execute(
-                        """
-                        INSERT OR IGNORE INTO alerted_publications (id, alert_id, paper_id, channel, alerted_at)
-                        VALUES (?, ?, ?, ?, ?)
-                        """,
-                        (uuid.uuid4().hex, digest_id, key, channel_name, now),
-                    )
-            error_msg = redact_sensitive_text(ch_result.get("error") or "") or None
-            db.execute(
-                """
-                INSERT INTO alert_history (
-                    id, alert_id, channel, sent_at, status, publications, publication_count, message_preview, error_message
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    uuid.uuid4().hex,
-                    digest_id,
-                    channel_name,
-                    now,
-                    ch_result["status"],
-                    json.dumps([key for key, _ in new_papers]),
-                    len(new_papers),
-                    (
-                        f"Sent {len(new_papers)} papers via {channel_name}"
-                        if ch_result["status"] == "sent"
-                        else f"{ch_result['status']}: {error_msg or 'no new papers'}"
-                    ),
-                    error_msg,
-                ),
-            )
-
-        db.execute("UPDATE alerts SET last_evaluated_at = ? WHERE id = ?", (now, digest_id))
+    with write_section(db, label=f"alerts.evaluate_digest done: {digest_id}"):
+        db.execute(
+            "UPDATE alerts SET last_evaluated_at = ? WHERE id = ?",
+            (utcnow().isoformat(), digest_id),
+        )
 
     # Top-level counters are DISTINCT papers across channels; per-channel
     # detail lives in channel_results.

@@ -31,6 +31,7 @@ from alma.application.followed_authors import (
     schedule_followed_author_historical_backfill,
 )
 from alma.core.db_write import run_write_unit
+from alma.core.operations.activity import record_foreground_action
 from alma.core.paper_groups import resolve_action_paper_id
 from alma.core.scoring_math import safe_div
 from alma.core.sql_helpers import paper_date_sort_expr, standalone_paper_sql, table_exists
@@ -680,9 +681,19 @@ def delete_tag(
     tag_id: str,
     db: sqlite3.Connection = Depends(get_db),
 ):
-    """Delete a tag and cascade-remove its publication assignments."""
-    if not run_write_unit(db, lambda: library_app.delete_tag(db, tag_id), label="tag_delete"):
+    """Delete a tag and cascade-remove its publication assignments.
+
+    One Activity row records the delete, written after the delete's own unit.
+    """
+    tag = run_write_unit(db, lambda: library_app.delete_tag(db, tag_id), label="tag_delete")
+    if tag is None:
         raise HTTPException(status_code=404, detail="Tag not found")
+    record_foreground_action(
+        db,
+        operation_key="tags.delete",
+        message=f"Deleted the tag '{tag['name']}'",
+        result={"tag_id": tag_id, "tag": tag["name"]},
+    )
 
 
 class _AssignTagBody(BaseModel):

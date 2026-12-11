@@ -464,8 +464,11 @@ def upsert_work_sidecars(
 
     ``work_id`` (required; ``None`` only when the work has no OpenAlex id) names
     the work these rows come from. When the paper is a different work, nothing
-    is written and the refusal is logged as an error with both ids
-    (`work_belongs_to_paper`); the summary carries ``refused = 1``.
+    is written and the refusal is logged at debug with both ids
+    (`work_belongs_to_paper`); the summary carries ``refused = 1``. A refusal
+    is the guard working, mostly on an OpenAlex sibling record of another
+    version of the paper, so `application.ingest.persist` reports the count of
+    a batch in one INFO line instead of one error per paper.
 
     ``authorships_incomplete`` (`_normalize_work`'s flag) says whether
     ``authorships`` is the whole list. ``True``: a cut list (list answer capped
@@ -495,7 +498,7 @@ def upsert_work_sidecars(
     if not is_standalone_paper(conn, paper_id):
         return summary
     if not work_belongs_to_paper(conn, paper_id, work_id):
-        logger.error(
+        logger.debug(
             "Refused sidecars of OpenAlex work %s for paper %s: the paper is a different work",
             work_id,
             paper_id,
