@@ -25,6 +25,7 @@ from alma.core.http_sources import (
     openalex_usage_snapshot,
     source_diagnostics_scope,
 )
+from alma.core.operations.activity import last_completed_result
 from alma.core.paper_tiers import promote_to_full
 from alma.core.redaction import redact_sensitive_data, redact_sensitive_text
 from alma.core.settings_helpers import (
@@ -1371,20 +1372,6 @@ def stale_feed_scores(db: sqlite3.Connection) -> dict:
     }
 
 
-def _last_completed_rescore(db: sqlite3.Connection) -> dict | None:
-    """The result of the newest rescore operation that ran to its end. Pure read."""
-    row = db.execute(
-        """SELECT result_json FROM operation_status
-           WHERE operation_key = ? AND status = 'completed'
-           ORDER BY COALESCE(finished_at, updated_at) DESC
-           LIMIT 1""",
-        (FEED_RESCORE_OPERATION_KEY,),
-    ).fetchone()
-    if row is None or not row["result_json"]:
-        return None
-    return json.loads(row["result_json"])
-
-
 def _stale_set_key(versions: dict, origins: list[dict]) -> tuple:
     """What identifies a stale set: the current versions and, per old version
     pair, how many items carry it. Equal keys mean a rescore would meet the
@@ -1427,7 +1414,7 @@ def request_stale_feed_rescore(
     """
     # Nothing can be stale if the last rescore left the Feed current under the
     # versions a score computed now would carry: skip the JSON scan.
-    last = _last_completed_rescore(db)
+    last = last_completed_result(db, FEED_RESCORE_OPERATION_KEY)
     versions = feed_score_versions(db)
     if (
         last is not None
@@ -1530,54 +1517,59 @@ def score_refreshed_feed(db: sqlite3.Connection, *, ctx=None) -> int:
     items, then hand stale scores to the rescore operation, a background child
     of the refresh, so the refresh never waits on a whole-Feed rescore.
 
-    A failure of either step is logged and leaves the refresh's own result
-    alone: the new items stay unscored for the next pass and the stale ones for
-    the next request. Returns the number of new items scored.
+    A failure of either step is logged, also as a step of the refresh in
+    Activity, and leaves the refresh's own result alone: the new items stay
+    unscored for the next pass and the stale ones for the next request.
+    Returns the number of new items scored.
     """
+
+    def _failed(step: str, message: str, exc: Exception) -> None:
+        logger.warning("%s: %s", message, exc, exc_info=True)
+        if ctx is not None:
+            ctx.log_step(step, f"{message}: {type(exc).__name__}: {exc}", level="WARNING")
+
     # Score the items this refresh brought in (and any left unscored before).
     scored = 0
     try:
         scored = score_feed_items(db, ctx=ctx)
-    except Exception:
-        logger.warning("Feed scoring after refresh failed; new items stay unscored", exc_info=True)
+    except Exception as exc:
+        _failed("score_failed", "Feed scoring after refresh failed; new items stay unscored", exc)
     # Stale scores go to their one owner, queued in the background.
     try:
         request_stale_feed_rescore(db, trigger_source="auto:feed_refresh", parent_job_id=job_id_of(ctx))
-    except Exception:
-        logger.warning("Feed rescore request after refresh failed", exc_info=True)
+    except Exception as exc:
+        _failed("rescore_request_failed", "Feed rescore request after refresh failed", exc)
     return scored
+
+
+#: Source relevance and source type of a Feed item by the kind of monitor that
+#: found it (author monitors are set apart in `_feed_candidate`). A kind not
+#: listed reads as a query monitor.
+_MONITOR_SOURCE: dict[str, tuple[float, str]] = {
+    "topic": (0.7, "topic_monitor"),
+    "venue": (0.72, "venue_monitor"),
+    "preprint": (0.69, "preprint_monitor"),
+    "branch": (0.74, "branch_monitor"),
+    "query": (0.65, "query_monitor"),
+}
 
 
 def _feed_candidate(fr: dict, followed_ids: set[str]) -> dict:
     """A Feed row as a ranker candidate: its source relevance by monitor kind,
     and the cross-monitor agreement as retrieval evidence. Pure."""
     candidate = dict(fr)
-    # Set source_relevance based on followed-author status
     author_id = fr["author_id"] or ""
     monitor_type = str(fr["monitor_type"] or "").strip().lower()
     if monitor_type == "author":
+        # An author monitor counts more when you follow the author.
         candidate["source_relevance"] = 0.8 if author_id in followed_ids else 0.5
         candidate["source_type"] = "followed_author"
         candidate["source_key"] = author_id
-    elif monitor_type == "topic":
-        candidate["source_relevance"] = 0.7
-        candidate["source_type"] = "topic_monitor"
-        candidate["source_key"] = str(fr["monitor_label"] or fr["monitor_id"] or author_id)
-    elif monitor_type == "venue":
-        candidate["source_relevance"] = 0.72
-        candidate["source_type"] = "venue_monitor"
-        candidate["source_key"] = str(fr["monitor_label"] or fr["monitor_id"] or author_id)
-    elif monitor_type == "preprint":
-        candidate["source_relevance"] = 0.69
-        candidate["source_type"] = "preprint_monitor"
-        candidate["source_key"] = str(fr["monitor_label"] or fr["monitor_id"] or author_id)
-    elif monitor_type == "branch":
-        candidate["source_relevance"] = 0.74
-        candidate["source_type"] = "branch_monitor"
-        candidate["source_key"] = str(fr["monitor_label"] or fr["monitor_id"] or author_id)
     else:
-        candidate["source_relevance"] = 0.65
-        candidate["source_type"] = "query_monitor"
+        # Every other monitor: a fixed relevance by kind, keyed by its label.
+        relevance, source_type = _MONITOR_SOURCE.get(monitor_type, _MONITOR_SOURCE["query"])
+        candidate["source_relevance"] = relevance
+        candidate["source_type"] = source_type
         candidate["source_key"] = str(fr["monitor_label"] or fr["monitor_id"] or author_id)
 
     # Agreement across monitors is real evidence, so hand it to the

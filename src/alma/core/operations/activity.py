@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 import uuid
@@ -167,6 +168,26 @@ def record_foreground_action(
     except Exception:  # noqa: BLE001 — best-effort logging, never fail the action
         logger.debug("foreground activity row skipped (%s)", operation_key, exc_info=True)
     return jid
+
+
+def last_completed_result(db: sqlite3.Connection, operation_key: str) -> dict | None:
+    """The result of the newest completed row for an operation key, or None.
+
+    None also when that row stored no result. The newest is by finish time,
+    by last update for a row that has none.
+    """
+    row = db.execute(
+        """
+        SELECT result_json FROM operation_status
+        WHERE operation_key = ? AND status = 'completed'
+        ORDER BY COALESCE(finished_at, updated_at) DESC
+        LIMIT 1
+        """,
+        (operation_key,),
+    ).fetchone()
+    if row is None or not row[0]:
+        return None
+    return json.loads(row[0])
 
 
 def last_completed_finished_at(
