@@ -396,7 +396,8 @@ def refresh_feed_inbox(
         if not background_mode_requested(background):
             return _run_feed_refresh_sync(db=db, user=user)
 
-        monitor_app.sync_author_monitors(db)
+        # A helper whose caller owns the write unit: this route is that caller.
+        run_write_unit(db, lambda: monitor_app.sync_author_monitors(db), label="sync_author_monitors")
         active_monitors = [monitor for monitor in monitor_app.list_feed_monitors(db) if monitor.get("enabled", True)]
         if not active_monitors:
             return _run_feed_refresh_sync(db=db, user=user)
@@ -494,7 +495,8 @@ def refresh_feed_monitor(
         if not background_mode_requested(background):
             return _run_feed_monitor_refresh_sync(db=db, user=user, monitor_id=monitor_id)
 
-        monitor_app.sync_author_monitors(db)
+        # A helper whose caller owns the write unit: this route is that caller.
+        run_write_unit(db, lambda: monitor_app.sync_author_monitors(db), label="sync_author_monitors")
         monitors = monitor_app.list_feed_monitors(db)
         monitor = next((item for item in monitors if str(item.get("id") or "") == str(monitor_id or "")), None)
         if monitor is None:

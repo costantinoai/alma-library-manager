@@ -3070,14 +3070,15 @@ def run_db_housekeeping(conn: sqlite3.Connection, *, job_id: str | None = None) 
     ``job_id``, a step that deletes rows also writes its own Activity log line.
     """
     summary: dict[str, object] = {}
-    # Operation log retention — committed in its own transaction so the VACUUM
-    # below has clean ground.
+    # Operation log retention — one gated write unit of its own, so the VACUUM
+    # below has clean ground and no other write waits on an ungated lock.
     retention_days = _operation_log_retention_days()
     cutoff = (utcnow() - timedelta(days=retention_days)).isoformat()
     try:
-        cur = conn.execute("DELETE FROM operation_logs WHERE timestamp < ?", (cutoff,))
-        deleted = cur.rowcount
-        conn.commit()
+        from alma.core.db_write import write_section
+
+        with write_section(conn, label="operation_logs prune"):
+            deleted = conn.execute("DELETE FROM operation_logs WHERE timestamp < ?", (cutoff,)).rowcount
         summary["operation_logs_pruned"] = deleted
         summary["operation_logs_retention_days"] = retention_days
     except sqlite3.OperationalError as exc:
