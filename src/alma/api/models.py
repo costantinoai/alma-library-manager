@@ -7,7 +7,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from alma.discovery.defaults import DEFAULT_SIGNAL_WEIGHTS
+from alma.discovery.defaults import DEFAULT_SIGNAL_WEIGHTS, MAX_LENS_BRANCHES
 from alma.discovery.semantic_scholar import S2_SPECTER2_MODEL
 
 # ============================================================================
@@ -619,7 +619,7 @@ class DiscoveryBranchSettings(BaseModel):
     """Global branch-behavior defaults used by branch-aware retrieval."""
 
     temperature: float = Field(0.28, ge=0.0, le=1.0)
-    max_clusters: int = Field(6, ge=2, le=12)
+    max_clusters: int = Field(MAX_LENS_BRANCHES, ge=2, le=MAX_LENS_BRANCHES)
     max_active_for_retrieval: int = Field(4, ge=1, le=12)
     query_core_variants: int = Field(2, ge=1, le=4)
     query_explore_variants: int = Field(2, ge=1, le=4)

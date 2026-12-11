@@ -208,7 +208,7 @@ const discoverySchema = z.object({
   }),
   branches: z.object({
     temperature: z.number().min(0).max(1),
-    max_clusters: z.number().int().min(2).max(12),
+    max_clusters: z.number().int().min(2).max(6),
     max_active_for_retrieval: z.number().int().min(1).max(12),
     query_core_variants: z.number().int().min(1).max(4),
     query_explore_variants: z.number().int().min(1).max(4),
@@ -443,7 +443,7 @@ export function DiscoveryWeightsCard() {
                   description="How many clusters a rebuild keeps. Existing branches stay until the next rebuild."
                   value={values.branches.max_clusters}
                   min={2}
-                  max={12}
+                  max={6}
                   onChange={(v) => form.setValue('branches.max_clusters', v, { shouldDirty: true })}
                 />
                 <SettingsNumberField

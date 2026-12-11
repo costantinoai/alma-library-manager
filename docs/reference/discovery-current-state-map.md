@@ -274,7 +274,7 @@ refresh" means the key changes the active pipeline.
 | Lens channel weights | `frontend/src/components/discovery/LensWeightsPanel.tsx` | Yes |
 | Branch temperature, resolution, pinned, boosted, muted (lens JSON) | `frontend/src/components/discovery/BranchExplorerPanel.tsx` | Yes |
 | `branches.temperature` | `application/discovery/seed_profile.py:821` | Yes |
-| `branches.max_clusters` | `application/discovery/__init__.py:357` | Yes, capped at 6 in code |
+| `branches.max_clusters` | `application/discovery/seed_profile.py` `lens_branch_cap` | Yes, 2 to 6 |
 | `branches.max_active_for_retrieval`, `query_core_variants`, `query_explore_variants` | `application/discovery/retrieval/external.py:85` | Yes, external lane only |
 | `recommendation_mode` | `application/discovery/ranker.py:645`, `application/discovery/seed_profile.py:814` | Yes |
 | `weights.*` | `application/discovery/ranker.py:626` | Yes, global (D92-01) |

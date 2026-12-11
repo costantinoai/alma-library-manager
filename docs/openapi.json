@@ -20656,7 +20656,7 @@
           },
           "max_clusters": {
             "type": "integer",
-            "maximum": 12.0,
+            "maximum": 6.0,
             "minimum": 2.0,
             "title": "Max Clusters",
             "default": 6
