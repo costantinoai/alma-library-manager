@@ -1901,19 +1901,22 @@ def assign_tag(db: sqlite3.Connection, paper_id: str, tag_id: str) -> bool:
     return True
 
 
-def delete_tag(db: sqlite3.Connection, tag_id: str) -> bool:
-    """Delete a tag and every assignment of it. Returns False when there is no such tag.
+def delete_tag(db: sqlite3.Connection, tag_id: str) -> sqlite3.Row | None:
+    """Delete a tag and every assignment of it.
 
     Present add-ons drop their own rows for the tag (``addons.tag_deleted``)
     inside the same unit, before the tag row goes, as a merge does.
+
+    Returns the deleted tag's row (``id``, ``name``), or None when there is no
+    such tag.
     """
     tag = db.execute("SELECT id, name FROM tags WHERE id = ?", (tag_id,)).fetchone()
     if tag is None:
-        return False
+        return None
     db.execute("DELETE FROM publication_tags WHERE tag_id = ?", (tag_id,))
     addons.tag_deleted(db, tag)
     db.execute("DELETE FROM tags WHERE id = ?", (tag_id,))
-    return True
+    return tag
 
 
 def merge_tags(

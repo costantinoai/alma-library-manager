@@ -11,6 +11,7 @@ from alma.api.deps import get_current_user, get_db
 from alma.api.helpers import raise_internal
 from alma.application import library as library_app
 from alma.core.db_write import run_write_unit
+from alma.core.operations.activity import record_foreground_action
 
 logger = logging.getLogger(__name__)
 
@@ -183,6 +184,18 @@ def merge_tags(
     except LookupError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
+    # One Activity row records the merge, written after the merge's own unit.
+    record_foreground_action(
+        db,
+        operation_key="tags.merge",
+        message=f"Merged the tag '{source['name']}' into '{target['name']}'",
+        result={
+            "source_tag_id": source_tag_id,
+            "source_tag": source["name"],
+            "target_tag_id": target_tag_id,
+            "target_tag": target["name"],
+        },
+    )
     return {
         "success": True,
         "source_tag_id": source_tag_id,
