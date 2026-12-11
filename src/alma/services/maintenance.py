@@ -468,9 +468,14 @@ def _count_thin_suggested_authors(conn: sqlite3.Connection, params=None) -> int:
 
 
 def _run_corpus_backfill_stale(job_id: str, cap: int, target_paper_ids=None, params=None):
-    """Bulk historical-corpus backfill for followed authors whose corpus needs
-    maintenance (stale-first, then failed / unverified / thin) — the canonical
-    ``author_attention`` pool, capped at ``cap`` authors per run.
+    """Bulk historical-corpus backfill for followed authors and authors of
+    Library papers whose corpus needs maintenance (stale-first, then failed /
+    unverified / thin) — the canonical ``author_attention`` pool, capped at
+    ``cap`` authors per run.
+
+    The two kinds share the one cap: followed authors are taken first, and
+    Library authors fill what the cap leaves. Activity reports each kind's
+    candidates and outcomes apart.
 
     Each author's deep refresh runs INLINE and sequentially, stamped as a
     child operation row under the canonical ``authors.deep_refresh:{id}`` key —
@@ -488,20 +493,43 @@ def _run_corpus_backfill_stale(job_id: str, cap: int, target_paper_ids=None, par
         is_cancellation_requested,
         set_job_status,
     )
+    from alma.application.followed_authors import UPKEEP_FOLLOWED, UPKEEP_LIBRARY
     from alma.services import author_attention
 
     state_priority = {"stale": 0, "failed": 1, "unverified": 2, "thin": 3}
+    scope_priority = {UPKEEP_FOLLOWED: 0, UPKEEP_LIBRARY: 1}
     with _maintenance_conn() as conn:
-        _counts, rows = author_attention.corpus_backfill_rows(conn)
+        _counts, rows = author_attention.corpus_backfill_rows(conn, include_library=True)
+    # Followed authors first, then Library authors; within each, the state order.
     candidates = sorted(
         (r for r in rows if str(r.get("state") or "") in author_attention.CORPUS_ACTIONABLE_STATES),
-        key=lambda r: state_priority.get(str(r.get("state") or ""), 9),
+        key=lambda r: (scope_priority[str(r["scope"])], state_priority.get(str(r.get("state") or ""), 9)),
     )[: max(0, int(cap or 0))]
 
+    # One tally per scope, so Activity shows Library authors apart from followed ones.
+    tally = {
+        scope: {"total": sum(1 for c in candidates if c["scope"] == scope), "processed": 0, "failed": 0, "skipped": 0}
+        for scope in (UPKEEP_FOLLOWED, UPKEEP_LIBRARY)
+    }
     total = len(candidates)
-    set_job_status(job_id, total=total, processed=0, message=f"Backfilling {total} followed-author corpora")
+    set_job_status(
+        job_id,
+        total=total,
+        processed=0,
+        message=(
+            f"Backfilling {total} author corpora ({tally[UPKEEP_FOLLOWED]['total']} followed, "
+            f"{tally[UPKEEP_LIBRARY]['total']} Library)"
+        ),
+    )
+    add_job_log(
+        job_id,
+        f"Candidates: {tally[UPKEEP_FOLLOWED]['total']} followed, {tally[UPKEEP_LIBRARY]['total']} Library authors",
+        step="candidates",
+        data={scope: counts["total"] for scope, counts in tally.items()},
+    )
     done = failed = skipped = 0
     for idx, cand in enumerate(candidates):
+        scope_tally = tally[cand["scope"]]
         if is_cancellation_requested(job_id):
             add_job_log(job_id, "Cancellation requested — stopping between authors", step="cancelled")
             break
@@ -510,6 +538,7 @@ def _run_corpus_backfill_stale(job_id: str, cap: int, target_paper_ids=None, par
         op_key = author_operation_key("deep_refresh", author_id)
         if find_active_job(op_key):
             skipped += 1
+            scope_tally["skipped"] += 1
             add_job_log(job_id, f"{name}: refresh already in flight — skipped", step="author_skipped")
             set_job_status(job_id, processed=idx + 1)
             continue
@@ -525,7 +554,7 @@ def _run_corpus_backfill_stale(job_id: str, cap: int, target_paper_ids=None, par
             # Golden rule 3: Activity nests this author's refresh under the run.
             parent_job_id=job_id,
             current_author=author_id,
-            message=f"Historical backfill for {name} ({cand.get('state')})",
+            message=f"Historical backfill for {name} ({cand['scope']} author, {cand.get('state')})",
         )
         conn2 = open_db_connection()
         try:
@@ -539,17 +568,21 @@ def _run_corpus_backfill_stale(job_id: str, cap: int, target_paper_ids=None, par
             settle_stray_write(conn2, child_id, after="the author refresh")
             set_job_status(child_id, status="completed", finished_at=utcnow().isoformat())
             done += 1
+            scope_tally["processed"] += 1
             add_job_log(job_id, f"{name}: backfill completed", step="author_done")
         except Exception as exc:  # keep going — one flaky author must not sink the batch
             set_job_status(child_id, status="failed", error=str(exc), finished_at=utcnow().isoformat())
             failed += 1
+            scope_tally["failed"] += 1
             add_job_log(job_id, f"{name}: backfill failed — {exc}", step="author_failed")
         finally:
             conn2.close()
         set_job_status(job_id, processed=idx + 1)
 
     summary = (
-        f"Backfilled {done}/{total} corpora"
+        f"Backfilled {done}/{total} corpora "
+        f"({tally[UPKEEP_FOLLOWED]['processed']}/{tally[UPKEEP_FOLLOWED]['total']} followed, "
+        f"{tally[UPKEEP_LIBRARY]['processed']}/{tally[UPKEEP_LIBRARY]['total']} Library)"
         + (f", {failed} failed" if failed else "")
         + (f", {skipped} skipped (already running)" if skipped else "")
     )
@@ -559,6 +592,8 @@ def _run_corpus_backfill_stale(job_id: str, cap: int, target_paper_ids=None, par
         "failed": failed,
         "skipped": skipped,
         "total": total,
+        UPKEEP_FOLLOWED: tally[UPKEEP_FOLLOWED],
+        UPKEEP_LIBRARY: tally[UPKEEP_LIBRARY],
         "message": summary,
         # Skipped authors were never tried: another job holds them.
         "batch": batch_outcome(attempted=done + failed, failed=failed, noun="corpora"),
@@ -653,14 +688,15 @@ def _run_housekeeping(job_id: str, cap: int, target_paper_ids=None, params=None)
 
 
 def _count_corpus_backfill_stale(conn: sqlite3.Connection, params=None) -> int:
-    """Followed authors whose historical corpus needs maintenance (stale /
-    thin / failed / unverified) — the canonical ``author_attention`` pool, so
-    this card, the Health popup, and the Authors page count the SAME authors.
-    Walks each followed author's operation history (bounded by the followed
-    count — tens, not thousands)."""
+    """Followed authors and authors of Library papers whose historical corpus
+    needs maintenance (stale / thin / failed / unverified) — the canonical
+    ``author_attention`` pool the runner walks, so the card's count is the set
+    a run works through. Walks each member's operation history: tens of
+    followed authors plus one row per OpenAlex identity named on a Library
+    paper."""
     from alma.services import author_attention
 
-    _counts, rows = author_attention.corpus_backfill_rows(conn)
+    _counts, rows = author_attention.corpus_backfill_rows(conn, include_library=True)
     return sum(
         1
         for r in rows
@@ -1163,11 +1199,13 @@ REGISTRY: dict[str, MaintenanceTask] = {
             key="corpus_backfill_stale",
             label="Backfill stale author corpora",
             description=(
-                "Re-pull the historical corpus of followed authors nothing has "
-                "pulled in over 4 months (no monitor refresh, no backfill) — "
-                "plus corpora whose last backfill failed, was never verified, "
-                "or looks thin. Stale-first, one author at a time, via the same "
-                "deep refresh the per-author Backfill button runs. Opt in to "
+                "Re-pull the historical corpus of followed authors and of the "
+                "authors of Library papers that nothing has pulled in over 4 "
+                "months (no monitor refresh, no backfill) — plus corpora whose "
+                "last backfill failed, was never verified, or looks thin. "
+                "Followed authors first, then Library authors, under one cap; "
+                "stale-first, one author at a time, via the same deep refresh "
+                "the per-author Backfill button runs. Opt in to "
                 "auto-repair to let the idle healer keep the library's corpora "
                 "current in the background."
             ),

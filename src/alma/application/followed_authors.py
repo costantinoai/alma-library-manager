@@ -25,6 +25,14 @@ _AUTHOR_BACKFILL_STALE_AFTER_DAYS = 120
 _AUTHOR_BACKFILL_MIN_EXPECTED = 5
 _AUTHOR_BACKFILL_EXPECTED_RATIO = 0.20
 
+# Why an author's historical corpus is kept current. A followed author is kept
+# because the user follows them; a Library author because they wrote a paper
+# the user saved, without being followed. The scope changes one thing: the
+# follow action builds a followed author's first corpus, while nothing builds a
+# Library author's first corpus except the upkeep sweep.
+UPKEEP_FOLLOWED = "followed"
+UPKEEP_LIBRARY = "library"
+
 
 def _parse_iso_datetime(value: object) -> datetime | None:
     text = str(value or "").strip()
@@ -413,11 +421,32 @@ def get_followed_author_backfill_status(
     db: sqlite3.Connection,
     author_id: str,
     *,
+    scope: str = UPKEEP_FOLLOWED,
     background_publications: int | None = None,
     library_publications: int | None = None,
     works_count: int | None = None,
 ) -> dict[str, Any]:
-    """Return freshness and maintenance status for a followed-author corpus."""
+    """Return freshness and maintenance status for an author's historical corpus.
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        Open database connection.
+    author_id : str
+        The ``authors.id`` to classify.
+    scope : str
+        ``UPKEEP_FOLLOWED`` (default): the author must be followed, otherwise
+        the "not_followed" status is returned. ``UPKEEP_LIBRARY``: the caller
+        selected the author as an author of a Library paper, so no follow is
+        required.
+    background_publications, library_publications, works_count : int or None
+        Pre-computed counts; each is read from the database when None.
+
+    Returns
+    -------
+    dict
+        The status record built by ``_backfill_status_from_inputs``.
+    """
     author_key = str(author_id or "").strip()
     base = {
         "author_id": author_key,
@@ -439,15 +468,17 @@ def get_followed_author_backfill_status(
         "detail": "Author is not currently followed.",
         "recent_runs": [],
     }
-    if not author_key or not table_exists(db, "followed_authors"):
+    if not author_key:
         return base
-
-    followed_row = db.execute(
-        "SELECT 1 FROM followed_authors WHERE author_id = ? LIMIT 1",
-        (author_key,),
-    ).fetchone()
-    if not followed_row:
-        return base
+    if scope == UPKEEP_FOLLOWED:
+        if not table_exists(db, "followed_authors"):
+            return base
+        followed_row = db.execute(
+            "SELECT 1 FROM followed_authors WHERE author_id = ? LIMIT 1",
+            (author_key,),
+        ).fetchone()
+        if not followed_row:
+            return base
 
     background_count = int(background_publications or 0)
     if background_publications is None and table_exists(db, "publication_authors"):
@@ -526,7 +557,7 @@ def get_followed_author_backfill_status(
 
     return _backfill_status_from_inputs(
         author_key=author_key,
-        is_followed=True,
+        scope=scope,
         background_count=background_count,
         library_count=library_count,
         total_works=total_works,
@@ -557,7 +588,7 @@ def _monitor_last_pull_at(db: sqlite3.Connection, author_id: str) -> str | None:
 def _backfill_status_from_inputs(
     *,
     author_key: str,
-    is_followed: bool,
+    scope: str | None,
     background_count: int,
     library_count: int,
     total_works: int,
@@ -584,7 +615,8 @@ def _backfill_status_from_inputs(
         "detail": "Author is not currently followed.",
         "recent_runs": [],
     }
-    if not author_key or not is_followed:
+    # No scope: the author is neither followed nor selected as a Library author.
+    if not author_key or scope is None:
         return base
 
     # What ALMa holds of this author, wherever it sits: a paper in the Library is
@@ -658,12 +690,19 @@ def _backfill_status_from_inputs(
     if active_run is not None:
         state = "running"
         detail = "Historical corpus backfill is currently running."
-    elif latest_success is None and background_count <= 0:
+    elif latest_success is None and background_count <= 0 and scope == UPKEEP_FOLLOWED:
+        # The follow action builds this first corpus; until it runs there is
+        # nothing to repair.
         state = "pending"
         detail = "Historical corpus has not been built yet for this followed author."
     elif latest_success is None and background_count > 0:
         state = "unverified"
         detail = "Background corpus exists, but ALMa has no successful full-history backfill recorded yet."
+    elif latest_success is None:
+        # A Library author: no follow action builds the first corpus, so the
+        # upkeep sweep must.
+        state = "unverified"
+        detail = "ALMa has not pulled this Library author's history yet."
     elif stale:
         state = "stale"
         detail = (
@@ -693,7 +732,8 @@ def _backfill_status_from_inputs(
 
     return {
         "author_id": author_key,
-        "is_followed": True,
+        "is_followed": scope == UPKEEP_FOLLOWED,
+        "scope": scope,
         "state": state,
         "stale": stale,
         "thin": thin,
@@ -831,7 +871,7 @@ def get_followed_author_backfill_status_map(
             works_count = 0
         statuses[author_id] = _backfill_status_from_inputs(
             author_key=author_id,
-            is_followed=author_id in followed_ids,
+            scope=UPKEEP_FOLLOWED if author_id in followed_ids else None,
             background_count=background_counts.get(author_id, 0) if author_id in followed_ids else 0,
             library_count=library_counts.get(author_id, 0) if author_id in followed_ids else 0,
             total_works=works_count,
