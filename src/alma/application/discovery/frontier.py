@@ -17,6 +17,7 @@ from datetime import timedelta
 from typing import Any
 
 from alma.core.concurrency import bounded_thread_pool
+from alma.core.db_write import write_in_timed_sections, write_section
 from alma.core.fetch_outcome import SourceRequestError
 from alma.core.http_sources import source_diagnostics_scope
 from alma.core.rotation import RotationWindow, load_cursor, save_cursors, take_window
@@ -126,10 +127,10 @@ def run_frontier_maintenance(
     order of the three phases and the commit discipline between them are
     stated once.
 
-    Each phase gathers over HTTP with no transaction open and then performs one
-    bounded write. The commit BETWEEN phases is not cosmetic: it closes the
-    write txn before the next phase starts its network calls, which is
-    CLAUDE.md's "never hold a write txn across network I/O".
+    Each phase gathers over HTTP with no transaction open, then writes its rows
+    in one ``write_section`` (the central writer: gate, ``BEGIN IMMEDIATE``,
+    commit), so no write transaction is ever open across network I/O or between
+    phases.
 
     Args:
         db: Open connection owned by the caller (a background runner's own
@@ -141,8 +142,6 @@ def run_frontier_maintenance(
         ``discovery_frontier`` also carries its ``rotation`` record, the pool and
         cursors that reproduce which Library papers and topics this run used.
     """
-    from alma.core.db_write import commit_unless_gated
-
     def _log(message: str, step: str, data: dict[str, Any] | None = None) -> None:
         if not job_id:
             return
@@ -153,7 +152,6 @@ def run_frontier_maintenance(
     phases: dict[str, dict[str, int]] = {}
 
     coupling = build_frontier(db)
-    commit_unless_gated(db, label="discovery frontier build")
     phases["frontier"] = coupling.as_dict()
     _log(
         f"Bibliographic coupling: {coupling.rows_written} leads",
@@ -162,7 +160,6 @@ def run_frontier_maintenance(
     )
 
     discovery = build_discovery_frontier(db)
-    commit_unless_gated(db, label="discovery source frontier build")
     phases["discovery_frontier"] = discovery.as_dict()
     _log(
         f"Query + taste frontier: {discovery.rows_written} leads",
@@ -171,7 +168,6 @@ def run_frontier_maintenance(
     )
 
     vectors = fill_frontier_vectors(db)
-    commit_unless_gated(db, label="discovery frontier vector fill")
     phases["vectors"] = vectors.as_dict()
     _log(
         f"Vectors: {vectors.vectors_written} filled, "
@@ -304,9 +300,8 @@ def build_frontier(
                 }
             )
 
-    rows_written = upsert_frontier_candidates(db, gathered)
-    # Advances even when nothing resolved: that is the case rotation exists for.
-    save_cursors(db, [window])
+    # The cursor advances even when nothing resolved: that is the case rotation exists for.
+    rows_written = persist_frontier_leads(db, gathered, [window])
 
     return FrontierBuildResult(
         candidates_considered=len(window.picked),
@@ -494,10 +489,9 @@ def build_discovery_frontier(
     if citing.served_by(answered_works):
         served.append(citing)
 
-    rows_written = upsert_frontier_candidates(db, gathered)
     # Only a source that answered moves on: a failed call keeps its window, in
     # the same transaction as the leads it produced.
-    save_cursors(db, served)
+    rows_written = persist_frontier_leads(db, gathered, served)
     return FrontierBuildResult(
         candidates_considered=len(gathered),
         rows_written=rows_written,
@@ -511,11 +505,80 @@ def build_discovery_frontier(
     )
 
 
+#: One frontier row in, merged with the stored one: counts keep their maximum,
+#: a stored vector and S2 id survive a lead that has none.
+_FRONTIER_UPSERT_SQL = """
+INSERT INTO discovery_frontier (
+    frontier_key, title, authors, doi, openalex_id, s2_id, year,
+    venue, cited_by_count, coupling_count, metadata, vector,
+    vector_model, field_provenance, first_seen_at, last_seen_at,
+    expires_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(frontier_key) DO UPDATE SET
+    title = excluded.title,
+    authors = excluded.authors,
+    doi = excluded.doi,
+    openalex_id = excluded.openalex_id,
+    s2_id = COALESCE(NULLIF(excluded.s2_id, ''), discovery_frontier.s2_id),
+    year = excluded.year,
+    venue = excluded.venue,
+    cited_by_count = MAX(
+        discovery_frontier.cited_by_count,
+        excluded.cited_by_count
+    ),
+    coupling_count = MAX(
+        discovery_frontier.coupling_count,
+        excluded.coupling_count
+    ),
+    metadata = excluded.metadata,
+    vector = COALESCE(excluded.vector, discovery_frontier.vector),
+    vector_model = COALESCE(
+        excluded.vector_model,
+        discovery_frontier.vector_model
+    ),
+    field_provenance = excluded.field_provenance,
+    last_seen_at = excluded.last_seen_at,
+    expires_at = excluded.expires_at,
+    terminal_at = NULL,
+    last_error = NULL
+"""
+
+
+def persist_frontier_leads(
+    db: sqlite3.Connection,
+    candidates: Iterable[dict],
+    windows: Iterable[RotationWindow],
+) -> int:
+    """Write gathered leads, then advance their rotation cursors.
+
+    The one write path of the two lead-building phases, called after every
+    network call of the phase has returned. The leads are written first, in
+    short gated sections (:func:`upsert_frontier_candidates`); the cursors move
+    only after all of them are stored, so a run cut short leaves its window to
+    be asked again (the upsert is idempotent).
+
+    Returns:
+        The number of frontier rows written.
+    """
+    written = upsert_frontier_candidates(db, candidates)
+    with write_section(db, label="discovery frontier cursors"):
+        save_cursors(db, windows)
+    return written
+
+
 def upsert_frontier_candidates(
     db: sqlite3.Connection,
     candidates: Iterable[dict],
 ) -> int:
-    """Canonical persistence route for heterogeneous frontier candidates."""
+    """Canonical persistence route for heterogeneous frontier candidates.
+
+    Reads the stored rows and merges each candidate into its row WITHOUT the
+    writer gate (WAL reads take no lock), then writes the merged rows through
+    ``write_in_timed_sections``: each section holds the gate for about
+    ``WRITE_SECTION_BUDGET_S`` and commits. Only the frontier build writes
+    ``discovery_frontier`` rows, so nothing else changes a row between its read
+    and its write.
+    """
 
     prepared: dict[str, dict] = {}
     for raw in candidates:
@@ -653,57 +716,29 @@ def upsert_frontier_candidates(
                 expires_at,
             )
         )
-    db.executemany(
-        """
-        INSERT INTO discovery_frontier (
-            frontier_key, title, authors, doi, openalex_id, s2_id, year,
-            venue, cited_by_count, coupling_count, metadata, vector,
-            vector_model, field_provenance, first_seen_at, last_seen_at,
-            expires_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(frontier_key) DO UPDATE SET
-            title = excluded.title,
-            authors = excluded.authors,
-            doi = excluded.doi,
-            openalex_id = excluded.openalex_id,
-            s2_id = COALESCE(NULLIF(excluded.s2_id, ''), discovery_frontier.s2_id),
-            year = excluded.year,
-            venue = excluded.venue,
-            cited_by_count = MAX(
-                discovery_frontier.cited_by_count,
-                excluded.cited_by_count
-            ),
-            coupling_count = MAX(
-                discovery_frontier.coupling_count,
-                excluded.coupling_count
-            ),
-            metadata = excluded.metadata,
-            vector = COALESCE(excluded.vector, discovery_frontier.vector),
-            vector_model = COALESCE(
-                excluded.vector_model,
-                discovery_frontier.vector_model
-            ),
-            field_provenance = excluded.field_provenance,
-            last_seen_at = excluded.last_seen_at,
-            expires_at = excluded.expires_at,
-            terminal_at = NULL,
-            last_error = NULL
-        """,
+    return write_in_timed_sections(
+        db,
         frontier_rows,
+        lambda row: db.execute(_FRONTIER_UPSERT_SQL, row),
+        label="discovery frontier leads",
     )
-    return len(frontier_rows)
 
 
 def pending_vector_identifiers(
     db: sqlite3.Connection,
     *,
     limit: int = DEFAULT_BUILD_LIMIT,
-) -> list[str]:
-    """Return stable S2 lookup identifiers for vector-less frontier rows."""
+) -> dict[str, list[str]]:
+    """Map each S2 lookup identifier of vector-less frontier rows to their keys.
+
+    The identifier is the row's DOI (``DOI:<doi>``) or else its S2 id, in
+    priority order; the keys let the vector write address rows by their primary
+    key instead of matching DOIs, which no index serves.
+    """
 
     rows = db.execute(
         """
-        SELECT doi, s2_id
+        SELECT frontier_key, doi, s2_id
         FROM discovery_frontier
         WHERE vector IS NULL
           AND terminal_at IS NULL
@@ -712,13 +747,13 @@ def pending_vector_identifiers(
         """,
         (max(1, int(limit)),),
     ).fetchall()
-    return [
-        f"DOI:{str(row['doi']).strip()}"
-        if str(row["doi"] or "").strip()
-        else str(row["s2_id"] or "").strip()
-        for row in rows
-        if str(row["doi"] or "").strip() or str(row["s2_id"] or "").strip()
-    ]
+    keys_by_identifier: dict[str, list[str]] = {}
+    for row in rows:
+        doi = str(row["doi"] or "").strip()
+        identifier = f"DOI:{doi}" if doi else str(row["s2_id"] or "").strip()
+        if identifier:
+            keys_by_identifier.setdefault(identifier, []).append(str(row["frontier_key"]))
+    return keys_by_identifier
 
 
 def fill_frontier_vectors(
@@ -726,15 +761,15 @@ def fill_frontier_vectors(
     *,
     limit: int = DEFAULT_BUILD_LIMIT,
 ) -> FrontierBuildResult:
-    """Fetch one bounded S2 vector slice, then persist it without HTTP in txn."""
+    """Fetch one bounded S2 vector slice, then write it in one gated unit by row key."""
 
-    identifiers = pending_vector_identifiers(db, limit=limit)
-    if not identifiers:
+    keys_by_identifier = pending_vector_identifiers(db, limit=limit)
+    if not keys_by_identifier:
         return FrontierBuildResult(0, 0, 0, 0, 0, 0)
 
-    # Network phase.
+    # Network phase: no transaction open.
     outcome = semantic_scholar.fetch_vectors_for_identifiers(
-        identifiers,
+        list(keys_by_identifier),
         batch_size=_VECTOR_FETCH_BATCH,
     )
     now = utcnow().isoformat()
@@ -754,10 +789,14 @@ def fill_frontier_vectors(
         blob = _frontier_vector_blob(bare, vector, model)
         if blob is None:
             continue
-        vector_updates.append((blob, model, s2_id, now, bare))
+        for frontier_key in keys_by_identifier.get(requested_id, []):
+            vector_updates.append((blob, model, s2_id, now, frontier_key))
 
-    # Write phase.
-    if vector_updates:
+    def _keys(identifiers: Iterable[str]) -> list[str]:
+        return [key for identifier in identifiers for key in keys_by_identifier.get(identifier, [])]
+
+    # Write phase: the central writer, rows addressed by their primary key.
+    with write_section(db, label="discovery frontier vectors"):
         db.executemany(
             """
             UPDATE discovery_frontier
@@ -772,28 +811,14 @@ def fill_frontier_vectors(
                    ),
                    terminal_at = NULL,
                    last_error = NULL
-             WHERE LOWER(COALESCE(doi, '')) = LOWER(?)
-                OR COALESCE(s2_id, '') = ?
+             WHERE frontier_key = ?
             """,
-            [
-                (blob, model, s2_id, seen_at, bare, bare)
-                for blob, model, s2_id, seen_at, bare in vector_updates
-            ],
+            vector_updates,
         )
-    _mark_vector_failures(
-        db,
-        outcome.terminal_ids,
-        terminal=True,
-        observed_at=now,
-    )
-    _mark_vector_failures(
-        db,
-        outcome.retryable_ids,
-        terminal=False,
-        observed_at=now,
-    )
+        _mark_vector_failures(db, _keys(outcome.terminal_ids), terminal=True, observed_at=now)
+        _mark_vector_failures(db, _keys(outcome.retryable_ids), terminal=False, observed_at=now)
     return FrontierBuildResult(
-        candidates_considered=len(identifiers),
+        candidates_considered=len(keys_by_identifier),
         rows_written=0,
         vectors_written=len(vector_updates),
         terminal_ids=len(outcome.terminal_ids),
@@ -1300,33 +1325,24 @@ def _canonical_openalex_work_id(value: object) -> str:
 
 def _mark_vector_failures(
     db: sqlite3.Connection,
-    identifiers: Iterable[str],
+    frontier_keys: Iterable[str],
     *,
     terminal: bool,
     observed_at: str,
 ) -> None:
-    updates = []
-    for identifier in identifiers:
-        bare = _strip_lookup_prefix(identifier)
-        updates.append(
-            (
-                observed_at if terminal else None,
-                "terminal_no_vector" if terminal else "retryable_vector_fetch",
-                observed_at,
-                bare,
-                bare,
-            )
-        )
-    if not updates:
-        return
+    """Stamp frontier rows whose vector lookup failed, by primary key.
+
+    A terminal failure (S2 does not know the paper) stops the row being asked
+    again; a retryable one (rate limit, outage) only records the reason.
+    """
+    reason = "terminal_no_vector" if terminal else "retryable_vector_fetch"
     db.executemany(
         """
         UPDATE discovery_frontier
            SET terminal_at = ?, last_error = ?, last_seen_at = ?
-         WHERE LOWER(COALESCE(doi, '')) = LOWER(?)
-            OR COALESCE(s2_id, '') = ?
+         WHERE frontier_key = ?
         """,
-        updates,
+        [(observed_at if terminal else None, reason, observed_at, key) for key in frontier_keys],
     )
 
 
