@@ -1214,13 +1214,17 @@ class PersistOutcome:
     hydration_ids: list[str] = field(default_factory=list)
 
     def totals(self) -> dict[str, int]:
-        """``inserted`` / ``matched`` / ``skipped`` / ``fields_filled`` and ``skipped:<reason>`` counts."""
-        out = {"inserted": 0, "matched": 0, "skipped": 0, "fields_filled": 0}
+        """``inserted`` / ``matched`` / ``skipped`` / ``fields_filled`` / ``sidecars_refused``
+        and ``skipped:<reason>`` counts."""
+        out = {"inserted": 0, "matched": 0, "skipped": 0, "fields_filled": 0, "sidecars_refused": 0}
         for r in self.results:
             out[r.action] = out.get(r.action, 0) + 1
             out["fields_filled"] += len(r.fields_filled)
             if r.action == "skipped":
                 out[f"skipped:{r.reason}"] = out.get(f"skipped:{r.reason}", 0) + 1
+            # The sidecar writer refused this payload: it is another work than the paper.
+            if r.sidecars.get("refused"):
+                out["sidecars_refused"] += 1
         return out
 
 
@@ -1752,6 +1756,16 @@ def persist(
                 hydrate.append(root)
         outcome.results.append(result)
     outcome.hydration_ids = list(dict.fromkeys(hydrate))
+    # Sidecar refusals are the guard working (mostly OpenAlex sibling records
+    # of another version of the paper), so the batch reports them once, as a
+    # count; each pair of ids is at debug in the sidecar writer.
+    refused = outcome.totals()["sidecars_refused"]
+    if refused:
+        logger.info(
+            "Refused sidecars of %d OpenAlex work(s) that are not their paper's work (%s)",
+            refused,
+            path,
+        )
     if sweep and outcome.hydration_ids:
         _schedule_sweep(conn, outcome.hydration_ids, path=path, parent_job_id=parent_job_id)
     # A stored paper that already holds a vector: every co-author has a centroid
