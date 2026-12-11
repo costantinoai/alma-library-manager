@@ -659,8 +659,7 @@ Registered in `setup_scheduler`. Network jobs also pass `scheduled_network_refus
 | `TREND_DAYS` | `src/alma/application/home.py` | `7` | `_local_days` | Days of the inflow strip. | no measure | nowhere | live |
 | `FEED_STALE_AFTER` | `src/alma/application/home_status.py` | `timedelta(days=2)` | `_feed` | Age at which the Feed pill warns. | Home pill. | nowhere | live |
 | `LENS_STALE_AFTER` | `src/alma/application/home_status.py` | `timedelta(days=7)` | `_discovery` | Age at which the Discovery pill warns. | Home pill. | nowhere | live |
-| `EMBEDDING_READY_PCT` | `src/alma/application/home_status.py` | `80.0` | `_embeddings` | Coverage at which the pill is calm. Written twice, see the next row. | Health embedding coverage. | nowhere | live |
-| `EMBEDDINGS_READY_THRESHOLD` | `src/alma/services/health.py` | `80.0` | `assess_corpus`, `embedding_coverage` | Coverage at which Health calls embeddings ready. | Health embedding coverage. | nowhere | live |
+| `EMBEDDINGS_READY_THRESHOLD` | `src/alma/services/health.py` | `80.0` | `assess_corpus`, `embedding_coverage`, `home_status._embeddings` | Coverage at which Health calls embeddings ready and Home's pill is calm. | Health embedding coverage. | nowhere | live |
 | `MAP_GAP_TOLERANCE_PCT` | `src/alma/application/home_status.py` | `5.0` | Nothing | Leftover from the map. | no measure | nowhere | no-op |
 | `_QUEUED_STATE_THRESHOLD` | `src/alma/services/health.py` | `0.9` | `assess_corpus` | Share of a gap never attempted for it to read as queued instead of warning. | Health page. | nowhere | live |
 | `LOW_CONFIDENCE_IMPORT_TITLE_THRESHOLD` | `src/alma/library/importer.py` | `0.7` | `_should_stage_import` | Title confidence below which an import stays staged. | Imports staged for review. | nowhere | live |
