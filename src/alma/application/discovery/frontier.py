@@ -1256,9 +1256,9 @@ def _merge_frontier_metadata(
             seen = {json.dumps(item, sort_keys=True, default=str) for item in left}
             merged[key] = list(left)
             for item in right:
-                key = json.dumps(item, sort_keys=True, default=str)
-                if key not in seen:
-                    seen.add(key)
+                item_key = json.dumps(item, sort_keys=True, default=str)
+                if item_key not in seen:
+                    seen.add(item_key)
                     merged[key].append(item)
         elif key in max_fields:
             merged[key] = max(
