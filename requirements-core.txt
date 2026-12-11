@@ -35,6 +35,7 @@ scholarly
 slack-sdk>=3.20.0
 
 # --- Paper PDFs (verify a stored file is the paper it claims to be) ---
+# Below 8: the PDF cleaner reads pypdf private attributes, tested on 6.x and 7.x
 pypdf>=6.21.4,<8
 # AES-encrypted PDFs (common in publisher files): read and clean them
 cryptography>=42
