@@ -3,7 +3,9 @@
 `plan` writes nothing and returns the counts. `apply` runs the same steps, in
 order, then the ordinary reconcile pass, which owns every paper merge. Nothing
 calls this at startup. Run it on a database at the current schema, after reading
-the counts:
+the counts, with ALMa STOPPED: `--apply` writes the file from its own process,
+outside ALMa's writer gate, so a running ALMa would have to wait on (or fail
+against) its write lock. Take a backup first:
 
     python -m alma.services.merge_repairs --db /path/scholar.db            # counts only
     python -m alma.services.merge_repairs --db /path/scholar.db --list list.csv
@@ -415,7 +417,11 @@ def apply(conn: sqlite3.Connection) -> dict[str, Any]:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Preview or apply the one-time merge repairs.")
     parser.add_argument("--db", type=Path, required=True)
-    parser.add_argument("--apply", action="store_true")
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="write the repairs; stop ALMa first and take a backup (writes outside its writer gate)",
+    )
     parser.add_argument("--list", type=Path, help="write the whole repair to this CSV, nothing else")
     args = parser.parse_args()
     if not args.db.is_file():

@@ -226,4 +226,5 @@ remain available and a failed group does not undo successful repairs.
 **Existing rows wait for a hand-run repair.** Only a row that did not exist before
 merges at ingest. A re-delivered row merges nothing, and Reconcile stays off for
 automatic runs in this release. The merges an existing corpus is owed run from
-`python -m alma.services.merge_repairs`, after a backup and after reading `--list`.
+`python -m alma.services.merge_repairs`, after a backup, after reading `--list`, and with ALMa stopped:
+`--apply` writes the database from its own process, outside ALMa's writer gate.
