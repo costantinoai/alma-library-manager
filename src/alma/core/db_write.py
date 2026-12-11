@@ -206,8 +206,9 @@ def run_gated_or_deferred(fn: Callable[[], None], *, label: str) -> None:
     """
     if gate_held_by_current_thread():
         # Writing a second connection now would deadlock against the write
-        # lock this thread holds. The drain fires right after the commit.
-        _defer(fn)
+        # lock this thread holds. The drain fires right after the release and
+        # comes back through here, so the write takes the gate then.
+        _defer(lambda: run_gated_or_deferred(fn, label=label))
         return
     with _writer_gate(label):
         fn()
