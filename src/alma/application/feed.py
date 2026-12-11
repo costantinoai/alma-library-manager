@@ -8,6 +8,7 @@ import re
 import sqlite3
 import uuid
 from collections import Counter
+from collections.abc import Callable
 from concurrent.futures import as_completed
 from datetime import datetime, timedelta, timezone
 
@@ -24,6 +25,7 @@ from alma.core.http_sources import (
     openalex_usage_snapshot,
     source_diagnostics_scope,
 )
+from alma.core.operations.activity import last_completed_result
 from alma.core.paper_tiers import promote_to_full
 from alma.core.redaction import redact_sensitive_data, redact_sensitive_text
 from alma.core.settings_helpers import (
@@ -84,6 +86,10 @@ FEED_INBOX_DAYS = 60
 
 #: Activity operation key of the background rescore of stale Feed scores.
 FEED_RESCORE_OPERATION_KEY = "feed.rescore_stale"
+
+#: Feed items scored and written per batch; a stop asked in Activity takes
+#: effect between batches.
+FEED_SCORE_BATCH = 50
 
 # What a stored Feed score was computed with, read from its own breakdown
 # (`ranker.apply_repaired_prior` stamps both). NULL for an unscored row or one
@@ -1366,20 +1372,68 @@ def stale_feed_scores(db: sqlite3.Connection) -> dict:
     }
 
 
-def request_stale_feed_rescore(db: sqlite3.Connection, *, trigger_source: str) -> dict | None:
+def _stale_set_key(versions: dict, origins: list[dict]) -> tuple:
+    """What identifies a stale set: the current versions and, per old version
+    pair, how many items carry it. Equal keys mean a rescore would meet the
+    same rows under the same tables."""
+    return (
+        versions.get("ranker_version"),
+        versions.get("calibration_version"),
+        sorted((o["ranker_version"] or "", o["calibration_version"] or "", int(o["items"])) for o in origins),
+    )
+
+
+def request_stale_feed_rescore(
+    db: sqlite3.Connection, *, trigger_source: str, parent_job_id: str | None = None
+) -> dict | None:
     """Queue ONE background rescore of the stale Feed scores in view, if any.
 
-    Called by the calibration freshness tick once the calibration is settled
+    The one owner of stale Feed scores. Called by the calibration freshness
+    tick once the calibration is settled
     (`scheduler.scoring_calibration_refresh_periodic`), so a ranker or
-    calibration version change rescores the Feed once, with the final tables.
+    calibration version change rescores the Feed once, with the final tables,
+    and by both Feed refreshes after they scored their new items
+    (:func:`score_refreshed_feed`), so a version change reaches the Feed on the
+    next refresh without making the refresh wait for it.
     Idempotent: nothing stale queues nothing (``None``), and a rescore already
     running is returned instead of a second one (`schedule_with_envelope`).
-    Queued from inside the tick, the row is the tick's child in Activity.
+    Queued from inside the tick, the row is the tick's child in Activity; a
+    refresh names itself as ``parent_job_id``.
+
+    Capped: when the last completed rescore left exactly this stale set (same
+    versions, same counts per old version), scoring those items failed under
+    the same tables, and a new pass would fail the same way on every call.
+    Nothing is queued until the set changes (a version moves, an item is
+    rescored or leaves the view).
+
+    Cheap when nothing moved: when the last completed rescore left no stale
+    item and no version changed since, every score in view is current, so the
+    scan of every row's JSON breakdown (:func:`stale_feed_scores`) is skipped.
 
     Returns the :func:`stale_feed_scores` summary plus ``job_id``.
     """
+    # Nothing can be stale if the last rescore left the Feed current under the
+    # versions a score computed now would carry: skip the JSON scan.
+    last = last_completed_result(db, FEED_RESCORE_OPERATION_KEY)
+    versions = feed_score_versions(db)
+    if (
+        last is not None
+        and not last.get("still_stale")
+        and all(last.get(key) == value for key, value in versions.items())
+    ):
+        return None
     stale = stale_feed_scores(db)
     if not stale["items"]:
+        return None
+    # Capped: the last rescore already met this exact set and could not score it.
+    if last is not None and _stale_set_key(last, last.get("still_from") or []) == _stale_set_key(
+        stale, stale["from"]
+    ):
+        logger.info(
+            "Feed rescore not queued: the last rescore left these %d items as they are (%s)",
+            stale["items"],
+            stale["reason"],
+        )
         return None
     from alma.core.job_envelope import schedule_with_envelope
 
@@ -1387,10 +1441,15 @@ def request_stale_feed_rescore(db: sqlite3.Connection, *, trigger_source: str) -
         def _runner() -> dict:
             from alma.api.deps import open_db_connection
             from alma.api.helpers import ActivityJobContext
+            from alma.api.scheduler import is_cancellation_requested
 
             conn = open_db_connection()
             try:
-                return rescore_stale_feed_items(conn, ctx=ActivityJobContext(job_id))
+                return rescore_stale_feed_items(
+                    conn,
+                    ctx=ActivityJobContext(job_id),
+                    is_cancelled=lambda: is_cancellation_requested(job_id),
+                )
             finally:
                 conn.close()
 
@@ -1400,6 +1459,7 @@ def request_stale_feed_rescore(db: sqlite3.Connection, *, trigger_source: str) -
         operation_key=FEED_RESCORE_OPERATION_KEY,
         job_id_prefix="feed_rescore",
         trigger_source=trigger_source,
+        parent_job_id=parent_job_id,
         queued_message=f"Rescoring {stale['items']} Feed items: {stale['reason']}",
         runner_factory=_runner_factory,
         log_message=f"Queued: {stale['items']} Feed items in view carry an older score ({stale['reason']})",
@@ -1412,20 +1472,25 @@ def request_stale_feed_rescore(db: sqlite3.Connection, *, trigger_source: str) -
     return {**stale, "job_id": job_id}
 
 
-def rescore_stale_feed_items(db: sqlite3.Connection, *, ctx=None) -> dict:
+def rescore_stale_feed_items(
+    db: sqlite3.Connection, *, ctx=None, is_cancelled: Callable[[], bool] | None = None
+) -> dict:
     """The rescore operation's body: one Feed scoring pass, measured before and after.
 
-    The rescoring itself is :func:`score_feed_items`, the one Feed scoring path
-    (it takes stale rows as well as unscored ones). This only counts what the
+    The rescoring itself is :func:`score_feed_items` over the stale rows, the
+    one Feed scoring path. This only counts what the
     pass changed, so Activity says how many were rescored, why, and how many a
-    failed measurement left on their old version.
+    failed measurement, or a stop asked in Activity (``is_cancelled``), left on
+    their old version.
     """
     before = stale_feed_scores(db)
-    scored = score_feed_items(db, ctx=ctx)
+    scored = score_feed_items(db, ctx=ctx, stale=True, is_cancelled=is_cancelled)
     after = stale_feed_scores(db)
     rescored = max(0, before["items"] - after["items"])
     message = f"Rescored {rescored} Feed items: {before['reason']}" if before["items"] else "Feed scores are current"
-    if after["items"]:
+    if after["items"] and is_cancelled is not None and is_cancelled():
+        message += f"; stopped on request, {after['items']} keep their older score until the next rescore"
+    elif after["items"]:
         message += f"; {after['items']} still carry an older score (scoring failed, see the server log)"
         if ctx is not None:
             ctx.log_step(
@@ -1439,6 +1504,7 @@ def rescore_stale_feed_items(db: sqlite3.Connection, *, ctx=None) -> dict:
         "rescored": rescored,
         "scored": scored,
         "still_stale": after["items"],
+        "still_from": after["from"],
         "reason": before["reason"],
         "from": before["from"],
         "ranker_version": before["ranker_version"],
@@ -1446,9 +1512,84 @@ def rescore_stale_feed_items(db: sqlite3.Connection, *, ctx=None) -> dict:
     }
 
 
-def score_feed_items(db: sqlite3.Connection, *, ctx=None) -> int:
-    """Score Feed items through the one ranker: the unscored new ones, and the
-    new ones in view whose score came from another ranker or calibration version.
+def score_refreshed_feed(db: sqlite3.Connection, *, ctx=None) -> int:
+    """A Feed refresh's scoring step, shared by both refreshes: score the new
+    items, then hand stale scores to the rescore operation, a background child
+    of the refresh, so the refresh never waits on a whole-Feed rescore.
+
+    A failure of either step is logged, also as a step of the refresh in
+    Activity, and leaves the refresh's own result alone: the new items stay
+    unscored for the next pass and the stale ones for the next request.
+    Returns the number of new items scored.
+    """
+
+    def _failed(step: str, message: str, exc: Exception) -> None:
+        logger.warning("%s: %s", message, exc, exc_info=True)
+        if ctx is not None:
+            ctx.log_step(step, f"{message}: {type(exc).__name__}: {exc}", level="WARNING")
+
+    # Score the items this refresh brought in (and any left unscored before).
+    scored = 0
+    try:
+        scored = score_feed_items(db, ctx=ctx)
+    except Exception as exc:
+        _failed("score_failed", "Feed scoring after refresh failed; new items stay unscored", exc)
+    # Stale scores go to their one owner, queued in the background.
+    try:
+        request_stale_feed_rescore(db, trigger_source="auto:feed_refresh", parent_job_id=job_id_of(ctx))
+    except Exception as exc:
+        _failed("rescore_request_failed", "Feed rescore request after refresh failed", exc)
+    return scored
+
+
+#: Source relevance and source type of a Feed item by the kind of monitor that
+#: found it (author monitors are set apart in `_feed_candidate`). A kind not
+#: listed reads as a query monitor.
+_MONITOR_SOURCE: dict[str, tuple[float, str]] = {
+    "topic": (0.7, "topic_monitor"),
+    "venue": (0.72, "venue_monitor"),
+    "preprint": (0.69, "preprint_monitor"),
+    "branch": (0.74, "branch_monitor"),
+    "query": (0.65, "query_monitor"),
+}
+
+
+def _feed_candidate(fr: dict, followed_ids: set[str]) -> dict:
+    """A Feed row as a ranker candidate: its source relevance by monitor kind,
+    and the cross-monitor agreement as retrieval evidence. Pure."""
+    candidate = dict(fr)
+    author_id = fr["author_id"] or ""
+    monitor_type = str(fr["monitor_type"] or "").strip().lower()
+    if monitor_type == "author":
+        # An author monitor counts more when you follow the author.
+        candidate["source_relevance"] = 0.8 if author_id in followed_ids else 0.5
+        candidate["source_type"] = "followed_author"
+        candidate["source_key"] = author_id
+    else:
+        # Every other monitor: a fixed relevance by kind, keyed by its label.
+        relevance, source_type = _MONITOR_SOURCE.get(monitor_type, _MONITOR_SOURCE["query"])
+        candidate["source_relevance"] = relevance
+        candidate["source_type"] = source_type
+        candidate["source_key"] = str(fr["monitor_label"] or fr["monitor_id"] or author_id)
+
+    # Agreement across monitors is real evidence, so hand it to the
+    # ranker's retrieval family under the same key Discovery uses.
+    monitor_matches = int(fr["monitor_match_count"] or 1)
+    candidate["cross_family_evidence_count"] = monitor_matches
+    candidate["retrieval_hit_count"] = monitor_matches
+    return candidate
+
+
+def score_feed_items(
+    db: sqlite3.Connection,
+    *,
+    ctx=None,
+    stale: bool = False,
+    is_cancelled: Callable[[], bool] | None = None,
+) -> int:
+    """Score Feed items through the one ranker: the unscored new ones, or with
+    ``stale`` the scored new ones in view whose score came from another ranker
+    or calibration version.
 
     Measures with ``measure_candidate()`` and ranks with
     ``ranker.rank_candidate()`` — the same two steps Discovery runs, which is
@@ -1458,11 +1599,17 @@ def score_feed_items(db: sqlite3.Connection, *, ctx=None) -> int:
     The stale rows make a version change reach the Feed: without them an item
     kept the score of the ranker that first saw it until it aged out of view
     (ledger 109 live check: 95 v8 and 2 v4 scores beside one v9). A rescored
-    row carries the current versions, so the next pass leaves it alone.
+    row carries the current versions, so the next pass leaves it alone. Only
+    the rescore operation (:func:`rescore_stale_feed_items`) passes ``stale``:
+    a Feed refresh scores its new items and leaves the stale ones to it.
 
     When ``ctx`` is provided, emits periodic progress updates so the
     Activity row surfaces "Scoring N of M items" while the loop runs
     instead of appearing frozen on the "scoring" phase message.
+
+    ``is_cancelled`` is the running operation's stop check: it is asked after
+    each batch of :data:`FEED_SCORE_BATCH` items is written, and a True ends
+    the pass there.
 
     Returns the number of feed items scored.
     """
@@ -1490,9 +1637,10 @@ def score_feed_items(db: sqlite3.Connection, *, ctx=None) -> int:
         commit_unless_gated(db, label="feed scoring pre-read")
 
     # ── Fetch the items to score FIRST: no work, no preamble ──
-    # Unscored new rows, plus new rows in view scored under another ranker or
-    # calibration version (`_stale_score_sql`). The `scored_*` columns only
-    # name what a stale row carried, for the Activity line below.
+    # Unscored new rows, or with `stale` the scored new rows in view scored
+    # under another ranker or calibration version (`_stale_score_sql`). The
+    # `scored_*` columns only name what a stale row carried, for the Activity
+    # line below.
     try:
         versions = feed_score_versions(db)
         feed_rows = db.execute(
@@ -1512,8 +1660,8 @@ def score_feed_items(db: sqlite3.Connection, *, ctx=None) -> int:
                FROM feed_items fi
                LEFT JOIN papers p ON p.id = fi.paper_id
                WHERE {_SCORABLE_SQL}
-                 AND (fi.signal_value = 0 OR {_stale_score_sql()})""",
-            _stale_score_params(versions),
+                 AND {f"fi.signal_value <> 0 AND {_stale_score_sql()}" if stale else "fi.signal_value = 0"}""",
+            _stale_score_params(versions) if stale else (),
         ).fetchall()
     except Exception:
         logger.warning("Feed scoring could not read the items to score; nothing scored", exc_info=True)
@@ -1621,94 +1769,52 @@ def score_feed_items(db: sqlite3.Connection, *, ctx=None) -> int:
     except Exception as exc:
         logger.debug("Feed candidate-embedding preload failed: %s", exc)
 
-    # ── Phase 1: score (CPU-bound, NO writes, gate NOT held) ──
-    # measure_candidate uses the centroids/texts built above; there is no
-    # network or DB write per item, so the (potentially expensive) scoring of
-    # several hundred items must NOT hold the writer lock. Collect (signal,
-    # breakdown, feed_item_id) tuples, then persist them in Phase 2.
+    # ── Score and persist, one batch at a time ──
+    # Each batch is scored first (CPU-bound: measure_candidate uses the
+    # centroids/texts built above, no network and no DB write per item, gate
+    # NOT held), then its UPDATEs are written in short writer-gated sections
+    # (`write_in_timed_sections`). Between batches the run stops if Activity
+    # asked it to: what is written stays written, the rest keeps its old score.
     # One timestamp for the whole pass: the ranker stamps its feature snapshot
     # with it, and a batch scored together should carry one observation time.
     scored_at = utcnow().isoformat()
     total_rows = len(feed_rows)
-    scored_updates: list[tuple[int, str, str]] = []
-    for fr in feed_rows:
-        try:
-            candidate = dict(fr)
-            # Set source_relevance based on followed-author status
-            author_id = fr["author_id"] or ""
-            monitor_type = str(fr["monitor_type"] or "").strip().lower()
-            if monitor_type == "author":
-                candidate["source_relevance"] = 0.8 if author_id in followed_ids else 0.5
-                candidate["source_type"] = "followed_author"
-                candidate["source_key"] = author_id
-            elif monitor_type == "topic":
-                candidate["source_relevance"] = 0.7
-                candidate["source_type"] = "topic_monitor"
-                candidate["source_key"] = str(fr["monitor_label"] or fr["monitor_id"] or author_id)
-            elif monitor_type == "venue":
-                candidate["source_relevance"] = 0.72
-                candidate["source_type"] = "venue_monitor"
-                candidate["source_key"] = str(fr["monitor_label"] or fr["monitor_id"] or author_id)
-            elif monitor_type == "preprint":
-                candidate["source_relevance"] = 0.69
-                candidate["source_type"] = "preprint_monitor"
-                candidate["source_key"] = str(fr["monitor_label"] or fr["monitor_id"] or author_id)
-            elif monitor_type == "branch":
-                candidate["source_relevance"] = 0.74
-                candidate["source_type"] = "branch_monitor"
-                candidate["source_key"] = str(fr["monitor_label"] or fr["monitor_id"] or author_id)
-            else:
-                candidate["source_relevance"] = 0.65
-                candidate["source_type"] = "query_monitor"
-                candidate["source_key"] = str(fr["monitor_label"] or fr["monitor_id"] or author_id)
-
-            # Agreement across monitors is real evidence, so hand it to the
-            # ranker's retrieval family under the same key Discovery uses.
-            monitor_matches = int(fr["monitor_match_count"] or 1)
-            candidate["cross_family_evidence_count"] = monitor_matches
-            candidate["retrieval_hit_count"] = monitor_matches
-            candidate["score_breakdown"] = measure_candidate(
-                candidate,
-                preference_profile,
-                positive_centroid,
-                negative_centroid,
-                positive_texts,
-                negative_texts,
-                conn=db,
-                settings=settings,
-                candidate_embedding=candidate_embeddings.get(str(fr["id"])),
-                calibration=calibration,
-            )
-            score, breakdown = rank_candidate(
-                candidate,
-                timestamp=scored_at,
-                scoring_settings=settings,
-                calibration=calibration,
-            )
-
-            signal_value = max(0, min(100, int(round(score))))
-            breakdown_json = _json.dumps(breakdown, default=str)
-            scored_updates.append((signal_value, breakdown_json, fr["feed_item_id"]))
-        except Exception as exc:
-            logger.warning("Failed to score feed item %s: %s", fr["feed_item_id"], exc)
-            continue
-
-    # ── Phase 2: persist in writer-gated chunks ──
-    # Each chunk is one BEGIN IMMEDIATE + writer-gate window (write_section); a
-    # bounded chunk keeps the lock window short and mid-run visibility for other
-    # readers while cutting WAL fsyncs vs per-item commits. The scoring above is
-    # already done, so the gate is held only for the short batch of UPDATEs.
-    score_commit_batch = 50
     scored = 0
-    for start in range(0, len(scored_updates), score_commit_batch):
-        chunk = scored_updates[start:start + score_commit_batch]
-        with write_section(db, label="feed score batch"):
-            for signal_value, breakdown_json, feed_item_id in chunk:
-                db.execute(
-                    "UPDATE feed_items SET signal_value = ?, score_breakdown = ? WHERE id = ?",
-                    (signal_value, breakdown_json, feed_item_id),
+
+    def _write_score(update: tuple[int, str, str]) -> None:
+        """Store one item's score: ``(signal_value, breakdown_json, feed_item_id)``."""
+        db.execute("UPDATE feed_items SET signal_value = ?, score_breakdown = ? WHERE id = ?", update)
+
+    for start in range(0, total_rows, FEED_SCORE_BATCH):
+        batch_updates: list[tuple[int, str, str]] = []
+        for fr in feed_rows[start:start + FEED_SCORE_BATCH]:
+            try:
+                candidate = _feed_candidate(fr, followed_ids)
+                candidate["score_breakdown"] = measure_candidate(
+                    candidate,
+                    preference_profile,
+                    positive_centroid,
+                    negative_centroid,
+                    positive_texts,
+                    negative_texts,
+                    conn=db,
+                    settings=settings,
+                    candidate_embedding=candidate_embeddings.get(str(fr["id"])),
+                    calibration=calibration,
                 )
-        scored += len(chunk)
+                score, breakdown = rank_candidate(
+                    candidate,
+                    timestamp=scored_at,
+                    scoring_settings=settings,
+                    calibration=calibration,
+                )
+                signal_value = max(0, min(100, int(round(score))))
+                batch_updates.append((signal_value, _json.dumps(breakdown, default=str), fr["feed_item_id"]))
+            except Exception as exc:
+                logger.warning("Failed to score feed item %s: %s", fr["feed_item_id"], exc)
+                continue
+
+        scored += write_in_timed_sections(db, batch_updates, _write_score, label="feed score batch")
         if ctx is not None:
             # Item counts live in the message text (not processed/total) so the
             # caller's "monitors complete" progress bar stays on one scale.
@@ -1717,6 +1823,17 @@ def score_feed_items(db: sqlite3.Connection, *, ctx=None) -> int:
                 f"Feed scoring: scored {scored}/{total_rows} items",
                 data={"scored": scored, "total": total_rows},
             )
+        # Cancel checkpoint: a stop asked in Activity ends the run here, with
+        # this batch already written.
+        if is_cancelled is not None and is_cancelled() and start + FEED_SCORE_BATCH < total_rows:
+            logger.info("Feed scoring stopped on request after %d of %d items", scored, total_rows)
+            if ctx is not None:
+                ctx.log_step(
+                    "score_stopped",
+                    f"Feed scoring: stopped on request after {scored} of {total_rows} items",
+                    data={"scored": scored, "total": total_rows},
+                )
+            break
 
     logger.info("Scored %d feed items via the family ranker", scored)
     return scored
@@ -2294,11 +2411,7 @@ def refresh_feed_inbox(db: sqlite3.Connection, *, ctx=None) -> dict:
         total=monitors_total,
     )
 
-    scored = 0
-    try:
-        scored = score_feed_items(db, ctx=ctx)
-    except Exception as exc:
-        logger.debug("Feed scoring after refresh failed: %s", exc)
+    scored = score_refreshed_feed(db, ctx=ctx)
 
     usage_after = openalex_usage_snapshot()
     openalex_diag = openalex_usage_delta(usage_before, usage_after)
@@ -2660,10 +2773,7 @@ def refresh_feed_monitor(
         except Exception as exc:
             logger.debug("Feed monitor refresh hydration sweep skipped: %s", exc)
 
-    try:
-        scored = score_feed_items(db)
-    except Exception:
-        scored = 0
+    scored = score_refreshed_feed(db, ctx=ctx)
     openalex_diag = openalex_usage_delta(usage_before, openalex_usage_snapshot())
     diag["scored"] = int(scored or 0)
     diag["from_year"] = from_year
