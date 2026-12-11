@@ -1885,14 +1885,14 @@ def _materialize_slate(
     db: sqlite3.Connection,
     slate: list[dict],
     *,
-    label: str = "lens refresh materialize",
+    label: str,
 ) -> tuple[list[dict], list[str], int]:
     """Persist selected candidates through the central writer, in short sections.
 
     Each candidate is saved (``ingest.persist``, sidecars included) and given
     its S2 vector in ``write_in_timed_sections``; their promotion to FULL runs
-    in one more short section. The whole slate in one unit held the writer
-    gate 26.8 s on the Pi under load (117 item 5e, run 7). A refresh cut short
+    in one more short section, so the slate never holds the writer gate as
+    one unit while other writers wait. A refresh cut short
     leaves the candidates saved so far, as tracked papers; the swap that shows
     them runs only after this returns.
 

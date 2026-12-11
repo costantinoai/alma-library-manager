@@ -796,8 +796,7 @@ def fill_frontier_vectors(
         return [key for identifier in identifiers for key in keys_by_identifier.get(identifier, [])]
 
     # Write phase: the central writer, rows addressed by their primary key, in
-    # short sections (one section for 1,051 rows held the gate 3.4 s on the Pi
-    # under load, 117 item 5e run 7).
+    # short sections, so no single unit holds the writer gate for the whole set.
     writes = [(_FRONTIER_VECTOR_SQL, row) for row in vector_updates]
     writes += _vector_failure_writes(_keys(outcome.terminal_ids), terminal=True, observed_at=now)
     writes += _vector_failure_writes(_keys(outcome.retryable_ids), terminal=False, observed_at=now)

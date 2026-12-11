@@ -505,9 +505,8 @@ def recompute_library_signal_scores(
     It runs OFF the read path (43.2) and off every request: its one home is
     the local job ``library_signal_refresh`` (:func:`refresh_library_signal`),
     which converges it after saves, ratings, feedback and embedding/centroid
-    fills. A whole-Library rescore inside a rating request took up to 6.6 s
-    under load (117 item 5e); `tests/test_library_signal_rescore.py` keeps it
-    out of requests. A compute or write failure raises: the job ends failed
+    fills. A whole-Library rescore takes seconds, too long for a request;
+    `tests/test_library_signal_rescore.py` keeps it out of requests. A compute or write failure raises: the job ends failed
     with the reason instead of a debug line.
 
     ``only_missing=True`` scores just never-computed rows (cheap fill for a
@@ -528,25 +527,23 @@ def recompute_library_signal_scores(
     except sqlite3.OperationalError as exc:
         logger.debug("signal recompute skipped (schema): %s", exc)
         return 0
-    pending = [str(r["id"]) for r in pending_rows]
     stored = {str(r["id"]): r["global_signal_score"] for r in pending_rows}
-    if not pending:
+    if not stored:
         return 0
 
     # Gather + score outside any write window (no gate held across compute).
     state = load_library_state(db)
-    scores = score_papers_batch(db, pending, state)
+    scores = score_papers_batch(db, list(stored), state)
     if not scores:
         return 0
 
-    # Only rows whose score moved are written, in short gated sections: a whole
-    # Library in one unit held the writer gate 6-7 s on the Pi under load
-    # (117 item 5e, run 7), and every click waited behind it.
-    updates = [
-        (float(scores.get(pid, 0.0)), pid)
-        for pid in pending
-        if stored.get(pid) is None or float(stored[pid]) != float(scores.get(pid, 0.0))
-    ]
+    # Only rows whose score moved are written, in short gated sections, so a
+    # rescore of the whole Library never holds the writer gate as one unit.
+    updates = []
+    for pid, old in stored.items():
+        new = float(scores.get(pid, 0.0))
+        if old is None or float(old) != new:
+            updates.append((new, pid))
     write_in_timed_sections(
         db,
         updates,
