@@ -391,7 +391,7 @@ export function LibraryManagementCard() {
                 <SettingsActionRow
                   tone="danger"
                   title="Reset all feedback learning"
-                  description="Wipes feedback events, lens weights, author dismissals, author centroids, suggestion cache, and recommendation actions. Library, followed authors, lenses, and corpus stay."
+                  description="Wipes feedback events, author dismissals, author centroids, suggestion cache, and recommendation actions. Library, followed authors, lenses, and corpus stay."
                   action={
                   <><ConfirmAction
                     trigger={
@@ -405,7 +405,7 @@ export function LibraryManagementCard() {
                       </Button>
                     }
                     title="Reset all learned feedback?"
-                    description="Wipes feedback events, lens weights, author dismissals, author centroids, suggestion cache, and recommendation actions. Library, followed authors, lenses, and the corpus are preserved. The ranker starts from zero. This cannot be undone."
+                    description="Wipes feedback events, author dismissals, author centroids, suggestion cache, and recommendation actions. Library, followed authors, lenses, and the corpus are preserved. The ranker starts from zero. This cannot be undone."
                     confirmLabel="Reset feedback"
                     destructive
                     onConfirm={() => resetFeedbackLearningMutation.mutate()}
@@ -476,7 +476,7 @@ export function LibraryManagementCard() {
                         Also reset learned feedback
                       </Label>
                       <p className="text-caption leading-snug text-critical-700/80">
-                        Wipes feedback events, lens weights, author
+                        Wipes feedback events, author
                         dismissals, author centroids, suggestion cache,
                         and recommendation actions. The ranker starts
                         from zero. Followed authors and lenses are

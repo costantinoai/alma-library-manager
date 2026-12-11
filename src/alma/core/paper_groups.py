@@ -87,7 +87,6 @@ _PREPRINT_TO_PAPER_MIGRATE_TABLES = (
     "collection_items",
     "recommendations",
     "feed_items",
-    "lens_signals",
     # A preprint's kept PDF serves its published root until the root has its
     # own (repointing is UPDATE OR IGNORE, so the root's file wins); the
     # user's "wrong PDF" verdicts follow the paper too.
@@ -122,7 +121,6 @@ _DUPLICATE_USER_STATE_TABLES = (
     "publication_tags",
     "recommendations",
     "feed_items",
-    "lens_signals",
     # A kept PDF is a file the user has. On a collision the survivor's row wins
     # and `pdfs.store.prune_orphan_files` removes the loser's unreferenced file.
     "paper_pdfs",

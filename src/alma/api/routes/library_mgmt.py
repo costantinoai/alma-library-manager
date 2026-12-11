@@ -335,7 +335,6 @@ _RESET_TABLES = (
     "collections",
     "recommendations",
     "similarity_cache",
-    "graph_cache",
 )
 
 

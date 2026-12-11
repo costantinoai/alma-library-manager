@@ -2311,6 +2311,26 @@ def _m_0070_max_branches_within_cap(conn: sqlite3.Connection) -> None:
         "WHERE key = 'branches.max_clusters' AND CAST(value AS INTEGER) > 6"
     )
 
+def _m_0071_drop_dead_tables(conn: sqlite3.Connection) -> None:
+    """Drop the tables and the column no code reads (sprint 97, planned for after 0.25.2).
+
+    - ``graph_cache``, ``graph_cluster_labels``: caches of the paper map, which
+      left main (D24); ``materialized_views`` holds every cached view now.
+    - ``lens_signals``: per-lens feedback rows; no scorer ever read them and
+      their writers were cut in sprint 97. ``feedback_events`` keeps the record.
+    - ``discovery_frontier_edges``: citation edges whose writer was stopped in
+      sprint 97; nothing read them.
+    - ``discovery_ranking_candidates.shadow_score``: the shadow ranker was cut in
+      sprint 97, so every new row stored NULL.
+
+    Their indexes go with the tables. Each step is guarded, so a database that
+    never had one of them skips it.
+    """
+    for table in ("graph_cache", "graph_cluster_labels", "lens_signals", "discovery_frontier_edges"):
+        conn.execute(f"DROP TABLE IF EXISTS {table}")
+    if "shadow_score" in _table_columns(conn, "discovery_ranking_candidates"):
+        conn.execute("ALTER TABLE discovery_ranking_candidates DROP COLUMN shadow_score")
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "papers_columns", _m_0001_papers_columns),
     (2, "papers_status_relabels", _m_0002_papers_status_relabels),
@@ -2382,6 +2402,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (68, "local_vector_encoder", _m_0068_local_vector_encoder),
     (69, "drop_compute_profile_setting", _m_0069_drop_compute_profile_setting),
     (70, "max_branches_within_cap", _m_0070_max_branches_within_cap),
+    (71, "drop_dead_tables", _m_0071_drop_dead_tables),
 ]
 
 #: The schema version a fully-migrated (or freshly-bootstrapped) DB carries.
