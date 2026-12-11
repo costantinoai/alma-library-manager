@@ -304,8 +304,9 @@ reachable, Docker marks the container `unhealthy`, and
 No request is sent to a provider to answer this. `egress` reads `down`
 when the 5 newest outgoing calls, to any provider, all failed to connect
 (refused, proxy down, name not resolved, connect timeout) and were all
-sent in the last 15 minutes; `egress_detail` says since when and the last
-error. These are the calls ALMa already made, from its outgoing-call log.
+sent in the last 15 minutes; `egress_detail` says since when, which sources
+and the cause (proxy refused, connection refused, DNS failure, network
+unreachable, connect timeout), never the raw error text. These are the calls ALMa already made, from its outgoing-call log.
 One answer from any provider, even a 429 or a 503, keeps it `ok`, so a
 provider that is down or slow does not mark ALMa unhealthy. It clears on
 the next call that connects, or 15 minutes after the last failed one.

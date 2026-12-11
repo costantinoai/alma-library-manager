@@ -694,31 +694,34 @@ def job_call_summary(conn: sqlite3.Connection, job_id: str) -> list[dict[str, An
 EGRESS_DOWN_CALLS = 5
 EGRESS_DOWN_WINDOW = timedelta(minutes=15)
 
-# Error texts of an attempt that never reached a provider: the proxy or host
-# refused it, a name did not resolve, the connection could not be made in
-# time. Matched on the stored ``Class: message`` text, lower case. A read
-# timeout, a TLS failure or an HTTP status are answers or partial answers,
-# not a missing route out, so they are not here.
-_CONNECTION_FAILURE_MARKERS = (
-    "proxyerror",
-    "connection refused",
-    "failed to establish a new connection",
-    "failed to connect",
-    "name resolution",
-    "nameresolutionerror",
-    "could not resolve",
-    "getaddrinfo",
-    "network is unreachable",
-    "connecttimeout",
-    "connecterror",
-    "clientconnectorerror",
+# Error texts of an attempt that never reached a provider, each with the
+# fixed cause it reports: the proxy or host refused it, a name did not
+# resolve, the connection could not be made in time. Matched on the stored
+# ``Class: message`` text, lower case, first match wins (a ProxyError also
+# says "connection refused"). A read timeout, a TLS failure or an HTTP status
+# are answers or partial answers, not a missing route out, so they are not
+# here. Only the cause leaves this module: the raw text can carry a request
+# URL with its query, and Health answers without authentication.
+_CONNECTION_FAILURE_CAUSES = (
+    ("proxyerror", "proxy refused"),
+    ("name resolution", "DNS failure"),
+    ("nameresolutionerror", "DNS failure"),
+    ("could not resolve", "DNS failure"),
+    ("getaddrinfo", "DNS failure"),
+    ("network is unreachable", "network unreachable"),
+    ("connecttimeout", "connect timeout"),
+    ("connection refused", "connection refused"),
+    ("failed to establish a new connection", "connection refused"),
+    ("failed to connect", "connection refused"),
+    ("connecterror", "connection refused"),
+    ("clientconnectorerror", "connection refused"),
 )
 
 
-def is_connection_failure(error: str | None) -> bool:
-    """Whether a row's ``error`` says the attempt never connected to anyone."""
+def connection_failure_cause(error: str | None) -> str | None:
+    """The fixed cause when a row's ``error`` says the attempt never connected, else None."""
     text = str(error or "").lower()
-    return any(marker in text for marker in _CONNECTION_FAILURE_MARKERS)
+    return next((cause for marker, cause in _CONNECTION_FAILURE_CAUSES if marker in text), None)
 
 
 def egress_down(conn: sqlite3.Connection) -> dict[str, Any] | None:
@@ -726,9 +729,9 @@ def egress_down(conn: sqlite3.Connection) -> dict[str, Any] | None:
 
     Reads the newest :data:`EGRESS_DOWN_CALLS` rows by id (the primary key, so
     the cost stays the same however long the table is). Down needs all of them
-    without a status, with an error :func:`is_connection_failure` accepts, and
+    without a status, with an error :func:`connection_failure_cause` names, and
     sent within :data:`EGRESS_DOWN_WINDOW`. Returns how many calls, the time of
-    the oldest and newest, the sources, and the newest error.
+    the oldest and newest, the sources, and the cause of the newest failure.
     """
     rows = conn.execute(
         "SELECT at, source, status, error FROM source_calls ORDER BY id DESC LIMIT ?",
@@ -739,12 +742,12 @@ def egress_down(conn: sqlite3.Connection) -> dict[str, Any] | None:
     # Stored times are naive-UTC ISO text (`utcnow().isoformat()`), so they compare as text.
     cutoff = (utcnow() - EGRESS_DOWN_WINDOW).isoformat()
     for at, _source, status, error in rows:
-        if status is not None or not is_connection_failure(error) or str(at) < cutoff:
+        if status is not None or connection_failure_cause(error) is None or str(at) < cutoff:
             return None
     return {
         "calls": len(rows),
         "since": rows[-1][0],
         "last_at": rows[0][0],
         "sources": sorted({str(row[1]) for row in rows}),
-        "last_error": rows[0][3],
+        "cause": connection_failure_cause(rows[0][3]),
     }

@@ -448,7 +448,7 @@ def assess_connection(
             return out(
                 "failing",
                 f"No outgoing call has connected since {outage['since']} UTC: the last "
-                f"{outage['calls']} all failed ({outage['last_error']}).",
+                f"{outage['calls']} all failed ({outage['cause']}).",
                 checked_at=outage["last_at"],
                 action="Check this machine's network or its egress proxy.",
             )

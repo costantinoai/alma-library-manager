@@ -628,7 +628,7 @@ def health_check(response: Response):
         egress_detail = (
             f"The last {egress_outage['calls']} outgoing calls "
             f"({', '.join(egress_outage['sources'])}, {egress_outage['since']} to "
-            f"{egress_outage['last_at']} UTC) all failed to connect: {egress_outage['last_error']}"
+            f"{egress_outage['last_at']} UTC) all failed to connect: {egress_outage['cause']}"
         )
     healthy = database_ok and scheduler != "failed" and egress_outage is None
     service_status = "healthy" if healthy else "unhealthy"
