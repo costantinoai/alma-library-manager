@@ -104,6 +104,7 @@ from .lens_crud import (
     upsert_setting,
 )
 from .observations import (
+    RANKING_ROW_SELECTED,
     insert_ranking_candidates,
     ranking_candidate_rows,
     record_impressions,
@@ -1764,6 +1765,17 @@ def _refresh_lens_recommendations(
     # Everything slow already happened: retrieval, scoring and enrichment are
     # above this line, so this window is short, bounded, and holds no network
     # I/O — which is what makes it eligible for the gate at all.
+    # The ranking log has one row per ranked candidate. The rows of the cards
+    # shown are what impressions and feedback join on, so they go in with the
+    # swap; the far larger rest is written after it in short sections.
+    ranking_rows = ranking_candidate_rows(
+        suggestion_set_id=suggestion_set_id,
+        lens_id=lens_id,
+        candidates=ranked,
+        created_at=now,
+    )
+    shown_rows = [row for row in ranking_rows if row[RANKING_ROW_SELECTED]]
+    unshown_rows = [row for row in ranking_rows if not row[RANKING_ROW_SELECTED]]
     with write_section(db, label=f"lens refresh swap: {lens_id}"):
         _persist_refresh(
             db,
@@ -1780,17 +1792,11 @@ def _refresh_lens_recommendations(
             timings_ms=timings_ms,
             overall_start=overall_start,
         )
-    # The ranking log (one row per ranked candidate, with its features) is not
-    # part of the swap: written after it in short sections. Inside the swap it
-    # held the writer gate 4.4 s on the Pi under load (117 item 5e, run 7).
+        # After the swap's suggestion set exists: the rows reference it.
+        insert_ranking_candidates(db, shown_rows)
     write_in_timed_sections(
         db,
-        ranking_candidate_rows(
-            suggestion_set_id=suggestion_set_id,
-            lens_id=lens_id,
-            candidates=ranked,
-            created_at=now,
-        ),
+        unshown_rows,
         lambda row: insert_ranking_candidates(db, [row]),
         label=f"lens refresh ranking log: {lens_id}",
     )

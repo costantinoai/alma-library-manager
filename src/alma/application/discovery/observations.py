@@ -36,6 +36,11 @@ class LTRObservation:
     outcome_timestamp: str
 
 
+# Position of the `selected` flag in a row of `ranking_candidate_rows`, which
+# follows the column order of `insert_ranking_candidates`.
+RANKING_ROW_SELECTED = 13
+
+
 def ranking_candidate_rows(
     *,
     suggestion_set_id: str,
