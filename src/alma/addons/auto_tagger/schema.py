@@ -47,3 +47,12 @@ def move_to_merged_tag(conn: sqlite3.Connection, source: Any, target: Any) -> No
         (target["name"], target["id"], source["id"]),
     )
     conn.execute("DELETE FROM tag_suggestions WHERE tag_id = ?", (source["id"],))
+
+
+def drop_for_deleted_tag(conn: sqlite3.Connection, tag: Any) -> None:
+    """Drop the suggestions of a deleted tag. The caller owns the write unit.
+
+    A suggestion names an existing tag; once the user deletes that tag, keeping
+    it would only offer to recreate what was just deleted.
+    """
+    conn.execute("DELETE FROM tag_suggestions WHERE tag_id = ?", (tag["id"],))

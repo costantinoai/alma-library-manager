@@ -9,7 +9,13 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
-from alma.addons.auto_tagger.schema import DDL, TABLES, has_user_data, move_to_merged_tag
+from alma.addons.auto_tagger.schema import (
+    DDL,
+    TABLES,
+    drop_for_deleted_tag,
+    has_user_data,
+    move_to_merged_tag,
+)
 from alma.core.addons import AddOn
 from alma.core.job_policy import JobClass, JobPolicy, ResourceKind
 
@@ -43,4 +49,5 @@ ADDON = AddOn(
     paper_tables=(("tag_suggestions", True),),
     operation_prefixes=("tags",),
     on_tag_merged=move_to_merged_tag,
+    on_tag_deleted=drop_for_deleted_tag,
 )

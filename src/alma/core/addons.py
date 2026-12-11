@@ -157,6 +157,11 @@ class AddOn:
     #: inside the merge's write unit, on or off, so a kept row follows its tag. It
     #: must not open a unit, and a failure rolls the merge back.
     on_tag_merged: Callable[[sqlite3.Connection, Any, Any], None] | None = None
+    #: ``on_tag_deleted(conn, tag)``: the row (``id``, ``name``) of a tag being
+    #: deleted. Runs inside the delete's write unit, on or off, before the tag
+    #: row goes, so no kept row points at a tag that no longer exists. It must
+    #: not open a unit, and a failure rolls the delete back.
+    on_tag_deleted: Callable[[sqlite3.Connection, Any], None] | None = None
     #: Rows it owns in core tables. Remove deletes them with its own tables.
     core_rows: tuple[CoreRows, ...] = ()
     #: ``on_remove(conn)``: core state that must not outlive it. Runs inside
@@ -603,17 +608,29 @@ def _collect(
         return []
 
 
-def tag_merged(conn: sqlite3.Connection, source: Any, target: Any) -> None:
-    """Tell every present add-on holding its tables that one tag became another.
+def _run_tag_hook(conn: sqlite3.Connection, hook_name: str, *args: Any) -> None:
+    """Run one tag write hook on every present add-on whose tables all exist.
 
     The caller owns the write unit. Unlike the read hooks this one does not
-    swallow an error: half a merge is worse than none, so the unit rolls back.
+    swallow an error: half a tag change is worse than none, so the unit rolls
+    back. An add-on whose tables are gone has no rows to keep in step.
     """
     for addon in present():
-        if addon.on_tag_merged is None:
+        hook = getattr(addon, hook_name)
+        if hook is None:
             continue
         if len(_existing_tables(conn, addon.tables)) == len(addon.tables):
-            addon.on_tag_merged(conn, source, target)
+            hook(conn, *args)
+
+
+def tag_merged(conn: sqlite3.Connection, source: Any, target: Any) -> None:
+    """Tell every present add-on holding its tables that one tag became another."""
+    _run_tag_hook(conn, "on_tag_merged", source, target)
+
+
+def tag_deleted(conn: sqlite3.Connection, tag: Any) -> None:
+    """Tell every present add-on holding its tables that a tag is being deleted."""
+    _run_tag_hook(conn, "on_tag_deleted", tag)
 
 
 def plugins() -> tuple[Any, ...]:
