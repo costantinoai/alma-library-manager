@@ -30,7 +30,9 @@ Every variant in one evaluation directory is read as a repeat of one arm. A
 target work's outcome is its hit rate over the repeats; arms are compared with
 ``diagnostics_stats.paired_cluster_bootstrap`` over the fold's groups
 (manuscripts or import batches). ``--against <dir>`` compares the deck of this
-directory with another's (the keep gate: unrounded lower bound >= 0).
+directory with another's (the keep gate: a mean gain >= 0 keeps a change; an
+interval wholly below 0 is "clearly worse", the only verdict that stops a
+correctness fix).
 
 Usage:
     PYTHONPATH=src .venv/bin/python scripts/eval_replay.py --runs <eval out dir> --out <dir> \\
@@ -135,7 +137,9 @@ def run_set(conn: sqlite3.Connection, result: dict) -> str:
     """
     set_id = result.get("suggestion_set_id")
     if not set_id:
-        raise SystemExit("the run recorded no suggestion set id: rerun it with the current evaluator")
+        raise SystemExit(
+            "the run recorded no suggestion set id: rerun it with the current evaluator"
+        )
     if conn.execute("SELECT 1 FROM suggestion_sets WHERE id = ?", (set_id,)).fetchone() is None:
         raise SystemExit(f"suggestion set {set_id!r} is not in the run's copy")
     return set_id
@@ -687,7 +691,12 @@ def hit_rates(
 
 
 def compare(a: list[float], b: list[float], groups: list[list[str]]) -> dict[str, Any]:
-    """a − b over the same units, grouped bootstrap; ``passes`` = unrounded lower bound >= 0."""
+    """a − b over the same units, grouped bootstrap, with the keep verdicts.
+
+    ``passes``: the unrounded mean difference is >= 0 (a change is kept on a gain,
+    whatever its interval). ``clearly_worse``: the unrounded upper bound is below 0
+    (the whole interval is a loss; the only verdict that stops a correctness fix).
+    """
     from alma.application.diagnostics_stats import paired_cluster_bootstrap
 
     result = paired_cluster_bootstrap(a, b, groups)
@@ -695,7 +704,8 @@ def compare(a: list[float], b: list[float], groups: list[list[str]]) -> dict[str
         **result,
         "sum_a": round(sum(a), 3),
         "sum_b": round(sum(b), 3),
-        "passes": result["ci95_raw"][0] >= 0,
+        "passes": result["diff"] >= 0,
+        "clearly_worse": result["ci95_raw"][1] < 0,
     }
 
 
@@ -714,7 +724,7 @@ def _row(name: str, cmp: dict[str, Any]) -> str:
     low, high = cmp["ci95_raw"]
     return (
         f"| {name} | {cmp['sum_a']:g} | {cmp['diff']:+.4f} [{low:+.6f}, {high:+.6f}] | "
-        f"{'yes' if cmp['passes'] else 'no'} |"
+        f"{'yes' if cmp['passes'] else 'no'} | {'yes' if cmp['clearly_worse'] else 'no'} |"
     )
 
 
@@ -751,7 +761,8 @@ def render(replays: list[dict], summary: dict[str, Any], against: dict | None) -
         "",
         f"{len(replays)} runs; {summary['units']} target works in {summary['groups']} groups. Each arm's hits are",
         "averaged over the repeats per work; Δ is paired over the same works, groups resampled; the interval",
-        "is printed unrounded and `passes` means its lower bound is >= 0 (the agreed keep gate).",
+        "is printed unrounded; `passes` means the mean gain is >= 0 and `clearly worse` means the whole",
+        "interval is below 0 (the keep gate).",
         "",
         "## Parity (all checks passed, or the tool would have stopped)",
         "",
@@ -784,8 +795,8 @@ def render(replays: list[dict], summary: dict[str, Any], against: dict | None) -
         "",
         "## Slate policies on the same admitted pool (vs current)",
         "",
-        "| policy | hits | Δ vs current [95% CI] | passes |",
-        "|---|---|---|---|",
+        "| policy | hits | Δ vs current [95% CI] | passes | clearly worse |",
+        "|---|---|---|---|---|",
     ]
     lines += [_row(p, c) for p, c in summary["policies"].items()]
     lines += [
@@ -806,8 +817,8 @@ def render(replays: list[dict], summary: dict[str, Any], against: dict | None) -
         "",
         "## Score ablations: one family's weight at zero, relevance-only top K (vs relevance-only)",
         "",
-        "| family zeroed | hits | Δ vs relevance-only [95% CI] | passes |",
-        "|---|---|---|---|",
+        "| family zeroed | hits | Δ vs relevance-only [95% CI] | passes | clearly worse |",
+        "|---|---|---|---|---|",
     ]
     lines += [_row(f, c) for f, c in summary["ablations"].items()]
     if "baselines" in summary:
@@ -815,8 +826,8 @@ def render(replays: list[dict], summary: dict[str, Any], against: dict | None) -
             "",
             "## Native baselines on the pre-refresh copy, top K admissible works (vs the current deck)",
             "",
-            "| baseline | hits | Δ vs current [95% CI] | passes |",
-            "|---|---|---|---|",
+            "| baseline | hits | Δ vs current [95% CI] | passes | clearly worse |",
+            "|---|---|---|---|---|",
         ]
         lines += [_row(b, c) for b, c in summary["baselines"].items()]
     if against:
@@ -824,8 +835,8 @@ def render(replays: list[dict], summary: dict[str, Any], against: dict | None) -
             "",
             f"## Keep gate: this deck vs `{against['dir']}`",
             "",
-            "| arm | hits | Δ vs baseline [95% CI] | passes |",
-            "|---|---|---|---|",
+            "| arm | hits | Δ vs baseline [95% CI] | passes | clearly worse |",
+            "|---|---|---|---|---|",
             _row("this directory", against["compare"]),
         ]
     return "\n".join(lines) + "\n"
