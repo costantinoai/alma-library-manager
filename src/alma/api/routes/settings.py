@@ -36,11 +36,11 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from alma.api.deps import get_current_user, get_db
+from alma.api.helpers import raise_internal
 from alma.application import connection_status
 from alma.config import (
     DEFAULT_SETTINGS,
     get_all_settings,
-    get_db_path,
     get_openalex_api_key,
     get_semantic_scholar_api_key,
     reload_settings,
@@ -65,6 +65,7 @@ from alma.core.secrets import (
     mask_secret,
     set_secret,
 )
+from alma.core.sql_helpers import table_exists
 from alma.core.sqlite_config import SQLITE_CONNECT_TIMEOUT_S, apply_busy_timeout
 from alma.core.time import utcnow
 from alma.openalex.http import get_client as get_openalex_client
@@ -368,13 +369,17 @@ def update_network_policy(payload: NetworkPolicyUpdate) -> NetworkPolicyResponse
 
 
 @router.get("/export")
-def export_data_snapshot():
+def export_data_snapshot(db: sqlite3.Connection = Depends(get_db)):
     """Export a full JSON snapshot for backup/migration use.
 
     Includes sanitized settings and core DB tables. Activity history
     (`operation_status`, `operation_logs`) stays out: it is a log of this
     install, nothing reads it back, and it was a third of a 131 MB export. The
     database snapshot behind `/backup` still holds it.
+
+    Only a table this database does not have (an add-on never enabled) exports
+    as empty; any other read error fails the export, so a snapshot never shows a
+    table that could not be read as an empty one.
     """
     settings = _export_settings_sanitized(_read_settings())
 
@@ -394,27 +399,13 @@ def export_data_snapshot():
 
     dump: dict[str, list[dict]] = {}
     try:
-        conn = sqlite3.connect(
-            str(get_db_path()), check_same_thread=False, timeout=SQLITE_CONNECT_TIMEOUT_S
-        )
-        conn.row_factory = sqlite3.Row
-        apply_busy_timeout(conn)
-        try:
-            for table in data_tables:
-                try:
-                    rows = conn.execute(f"SELECT * FROM {table}").fetchall()
-                    dump[table] = [dict(r) for r in rows]
-                except sqlite3.OperationalError:
-                    # Table may be absent in older DBs.
-                    dump[table] = []
-        finally:
-            conn.close()
+        for table in data_tables:
+            if not table_exists(db, table):
+                dump[table] = []
+                continue
+            dump[table] = [dict(r) for r in db.execute(f"SELECT * FROM {table}").fetchall()]
     except Exception as exc:
-        logger.error("Export snapshot failed while reading DB: %s", exc)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to export snapshot",
-        )
+        raise_internal("Failed to export snapshot", exc)
 
     return {
         "exported_at": utcnow().isoformat() + "Z",
