@@ -434,21 +434,20 @@ def _corpus_neighbour_candidates(
     propose (not in the Library, not judged, one root per work), and the seeds
     themselves are left out. Returns candidates in the same merge shape the
     rest of the engine emits, each with its ``paper_id``.
+
+    Empty only when there is nothing to compare: no stored vectors, no seed
+    vector, or a zero centroid. A failed read raises, so the search fails
+    with its error instead of reporting "0 from the corpus" (the source-error
+    rule the network channels follow).
     """
+    import numpy as np
+    from numpy.linalg import norm
+
     if not sim_module.has_active_embeddings(conn):
         return []
-    centroid = None
-    try:
-        centroid = sim_module.compute_embedding_centroid(seed_papers, conn)
-    except Exception as exc:
-        logger.debug("corpus neighbours: centroid compute failed: %s", exc)
+    centroid = sim_module.compute_embedding_centroid(seed_papers, conn)
     if centroid is None:
         return []
-    try:
-        import numpy as np
-    except Exception:
-        return []
-    from numpy.linalg import norm
 
     centroid_norm = float(norm(centroid))
     if centroid_norm == 0.0:
@@ -456,22 +455,18 @@ def _corpus_neighbour_candidates(
 
     seed_ids = {str(p.get("id") or "") for p in seed_papers}
     model = sim_module.get_active_embedding_model(conn)
-    try:
-        rows = conn.execute(
-            f"""
-            SELECT p.id, p.title, p.authors, p.year, p.doi, p.url, p.abstract,
-                   p.journal, p.cited_by_count, pe.embedding
-            FROM publication_embeddings pe
-            JOIN papers p ON pe.paper_id = p.id
-            WHERE pe.model = ?
-              AND {unjudged_candidate_sql('p')}
-              AND {standalone_paper_sql('p')}
-            """,
-            (model,),
-        ).fetchall()
-    except sqlite3.OperationalError as exc:
-        logger.debug("corpus neighbours: embedding join failed: %s", exc)
-        return []
+    rows = conn.execute(
+        f"""
+        SELECT p.id, p.title, p.authors, p.year, p.doi, p.url, p.abstract,
+               p.journal, p.cited_by_count, pe.embedding
+        FROM publication_embeddings pe
+        JOIN papers p ON pe.paper_id = p.id
+        WHERE pe.model = ?
+          AND {unjudged_candidate_sql('p')}
+          AND {standalone_paper_sql('p')}
+        """,
+        (model,),
+    ).fetchall()
 
     ranked: list[tuple[float, dict]] = []
     for row in rows:
