@@ -114,6 +114,30 @@ def fetch_works_for_author(
     return works
 
 
+def author_works_filter(
+    author_ids: str | Iterable[str],
+    *,
+    from_year: int | None = None,
+    key: Literal["author.id", "authorships.author.id"] = "author.id",
+) -> str:
+    """THE ``/works`` filter for the works of one or more OpenAlex authors, ingested types only.
+
+    The ids are piped in the order and form given: each caller normalises its
+    own. ``from_year`` adds the lower date bound (OpenAlex wants a date, not a
+    year). ``key`` is ``author.id`` for every caller but the top-cited titles of
+    an author card, which ask ``authorships.author.id`` (kept apart until a
+    recorded comparison shows both give the same works). Only the work types
+    ALMa ingests (`alma.openalex.work_types`), so no page is spent on works the
+    client would drop.
+    """
+    ids = [author_ids] if isinstance(author_ids, str) else list(author_ids)
+    assert ids and all(ids), f"author_works_filter needs author ids, got {ids!r}"
+    parts = [f"{key}:" + "|".join(ids)]
+    if from_year:
+        parts.append(f"from_publication_date:{from_year}-01-01")
+    return with_ingested_work_types(",".join(parts))
+
+
 def fetch_works_page_for_author(
     author_openalex_id: str,
     *,
@@ -150,15 +174,12 @@ def fetch_works_page_for_author(
     still points at more. Only a ``None`` cursor ends a walk.
     """
     client = get_client()
-    oaid = normalize_openalex_id(author_openalex_id)
-    filt = f"author.id:{oaid}"
-    if from_year:
-        # OpenAlex wants a date, not a year, as the lower bound.
-        filt = f"{filt},from_publication_date:{from_year}-01-01"
     params = {
         # Only ingested types: a dataset-heavy author no longer costs a page per
         # 100 datasets that the client would drop.
-        "filter": with_ingested_work_types(filt),
+        "filter": author_works_filter(
+            normalize_openalex_id(author_openalex_id), from_year=from_year
+        ),
         "per-page": max(1, min(per_page, 100)),
         "cursor": cursor or "*",
         "sort": sort,
@@ -834,13 +855,8 @@ def batch_fetch_recent_works_for_authors(
 
     for chunk_ids in chunks:
         chunk_by_lower = {aid.lower(): aid for aid in chunk_ids}
-        # Build piped author filter
-        author_filter = "author.id:" + "|".join(chunk_ids)
-        filter_parts = [author_filter]
-        if from_year:
-            filter_parts.append(f"from_publication_date:{from_year}-01-01")
-        # Only the work types ALMa ingests (one owner, `openalex.work_types`).
-        filter_str = with_ingested_work_types(",".join(filter_parts))
+        # One piped author filter for the chunk, ingested work types only.
+        filter_str = author_works_filter(chunk_ids, from_year=from_year)
 
         # Use cursor pagination to fetch all matching works
         cursor: str | None = "*"
@@ -927,9 +943,6 @@ def batch_fetch_recent_works_for_authors(
             for aid in chunk_ids:
                 if len(author_works[aid]) >= per_author_limit:
                     continue
-                author_filter_parts = [f"author.id:{aid}"]
-                if from_year:
-                    author_filter_parts.append(f"from_publication_date:{from_year}-01-01")
                 recent: list[dict] = []
                 author_cursor: str | None = "*"
                 # At most ceil(limit / 100) pages per underfilled author.
@@ -939,7 +952,7 @@ def batch_fetch_recent_works_for_authors(
                     resp = client.get(
                         "/works",
                         params={
-                            "filter": with_ingested_work_types(",".join(author_filter_parts)),
+                            "filter": author_works_filter(aid, from_year=from_year),
                             "sort": "publication_date:desc",
                             "per-page": min(100, per_author_limit - len(recent)),
                             "cursor": author_cursor,

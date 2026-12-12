@@ -36,11 +36,12 @@ from alma.openalex.client import (
     _WORKS_SELECT_FIELDS,
     _ensure_schema,
     _normalize_work,
+    author_works_filter,
     normalize_openalex_work_id,
     search_authors,
 )
 from alma.openalex.http import get_client
-from alma.openalex.work_types import keep_ingested_works, with_ingested_work_types
+from alma.openalex.work_types import keep_ingested_works
 
 logger = logging.getLogger(__name__)
 
@@ -329,7 +330,7 @@ def fetch_top_cited_titles_by_author(
                 "/works",
                 params={
                     # Titles of papers, not of the author's datasets or reviews of others.
-                    "filter": with_ingested_work_types(f"authorships.author.id:{author_oid}"),
+                    "filter": author_works_filter(author_oid, key="authorships.author.id"),
                     "sort": "cited_by_count:desc",
                     "per-page": n,
                     "select": "title,cited_by_count",
@@ -382,7 +383,7 @@ def _search_works_raw(query: str, *, limit: int = 20) -> list[dict]:
             resp = client.get(
                 "/works",
                 params={
-                    "filter": with_ingested_work_types(f"author.id:{aid}"),
+                    "filter": author_works_filter(aid),
                     "per-page": each_limit,
                     "sort": "cited_by_count:desc",
                     "select": _WORKS_SELECT_FIELDS,
