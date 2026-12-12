@@ -421,11 +421,8 @@ def _run_reset(job_id: str) -> dict:
         with write_section(conn, label="library reset clear-tables"):
             for table in (*_RESET_TABLES, *addons.data_tables()):
                 if table in existing_tables:
-                    try:
-                        conn.execute(f"DELETE FROM {table}")  # noqa: S608 -- hardcoded allowlist
-                        tables_cleared.append(table)
-                    except sqlite3.OperationalError as exc:
-                        logger.warning("Could not clear table %s: %s", table, exc)
+                    conn.execute(f"DELETE FROM {table}")  # noqa: S608 -- hardcoded allowlist
+                    tables_cleared.append(table)
     finally:
         conn.close()
     _progress(
@@ -497,13 +494,10 @@ def reset_embeddings(
         for table in _EMBEDDINGS_RESET_TABLES:
             if table not in existing:
                 continue
-            try:
-                count_row = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
-                count = int(count_row[0] if count_row else 0)
-                conn.execute(f"DELETE FROM {table}")  # noqa: S608 — hardcoded allowlist
-                cleared[table] = count
-            except sqlite3.OperationalError as exc:
-                logger.warning("Could not clear embedding table %s: %s", table, exc)
+            count_row = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
+            count = int(count_row[0] if count_row else 0)
+            conn.execute(f"DELETE FROM {table}")  # noqa: S608 — hardcoded allowlist
+            cleared[table] = count
         return cleared
 
     cleared = run_write_unit(conn, _persist, label="reset_embeddings")

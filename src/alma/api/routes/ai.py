@@ -1129,17 +1129,12 @@ def delete_inactive_embeddings(
 
     active_model = get_active_embedding_model(db)
 
-    try:
-        def _delete_inactive() -> int:
-            cursor = db.execute(
-                "DELETE FROM publication_embeddings WHERE model <> ?", (active_model,)
-            )
-            return int(cursor.rowcount or 0)
+    def _delete_inactive() -> int:
+        cursor = db.execute("DELETE FROM publication_embeddings WHERE model <> ?", (active_model,))
+        return int(cursor.rowcount or 0)
 
-        # Foreground write → gate it (BEGIN IMMEDIATE + writer gate + retry).
-        deleted = run_write_unit(db, _delete_inactive, label="delete_inactive_embeddings")
-    except sqlite3.OperationalError:
-        deleted = 0
+    # Foreground write → gate it (BEGIN IMMEDIATE + writer gate + retry).
+    deleted = run_write_unit(db, _delete_inactive, label="delete_inactive_embeddings")
 
     return DeleteInactiveEmbeddingsResponse(
         status="ok",
