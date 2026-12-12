@@ -157,6 +157,8 @@ def _count_s2_fetch_candidates(
     ``due_only`` keeps what a fetch run asks now; the callers that decide
     whether to start or continue a run use it, so no run starts for papers that
     all wait on a clock.
+    A failed read raises: Health shows the count as unmeasured and the
+    s2_vector operation as an assessment error, never as 0.
     """
     from alma.services.s2_dispatch import (
         s2_vector_due_sql,
@@ -164,33 +166,30 @@ def _count_s2_fetch_candidates(
         s2_vector_waiting_sql,
     )
 
-    try:
-        target_ids = normalize_id_list(target_paper_ids)
-        target_clause = ""
-        params: list[Any] = []
-        if target_ids:
-            target_clause = f"AND p.id IN ({','.join('?' for _ in target_ids)})"
-            params.extend(target_ids)
-        queued_clause = ""
-        if queued_only:
-            from alma.services.corpus_rehydrate import queued_metadata_exists_sql
+    target_ids = normalize_id_list(target_paper_ids)
+    target_clause = ""
+    params: list[Any] = []
+    if target_ids:
+        target_clause = f"AND p.id IN ({','.join('?' for _ in target_ids)})"
+        params.extend(target_ids)
+    queued_clause = ""
+    if queued_only:
+        from alma.services.corpus_rehydrate import queued_metadata_exists_sql
 
-            queued_clause = f"AND ({queued_metadata_exists_sql('p')} OR {s2_vector_waiting_sql('p')})"
-        rule = s2_vector_due_sql("p") if due_only else s2_vector_gap_sql("p")
-        row = conn.execute(
-            f"""
-            SELECT COUNT(*) AS c
-            FROM papers p
-            WHERE {rule}
-            AND {maintained_paper_sql("p")}
-            {target_clause}
-            {queued_clause}
-            """,
-            params,
-        ).fetchone()
-        return int((row["c"] if row else 0) or 0)
-    except sqlite3.OperationalError:
-        return 0
+        queued_clause = f"AND ({queued_metadata_exists_sql('p')} OR {s2_vector_waiting_sql('p')})"
+    rule = s2_vector_due_sql("p") if due_only else s2_vector_gap_sql("p")
+    row = conn.execute(
+        f"""
+        SELECT COUNT(*) AS c
+        FROM papers p
+        WHERE {rule}
+        AND {maintained_paper_sql("p")}
+        {target_clause}
+        {queued_clause}
+        """,
+        params,
+    ).fetchone()
+    return int((row["c"] if row else 0) or 0)
 
 
 def _count_local_specter2_candidates(

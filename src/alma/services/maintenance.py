@@ -831,6 +831,18 @@ def _count_merge_candidates(conn: sqlite3.Connection, params=None) -> int:
     return count_merge_candidates(conn)
 
 
+def _count_s2_vector_due(conn: sqlite3.Connection, params=None) -> int:
+    """Papers Semantic Scholar is asked for a vector now: the dispatcher's due set.
+
+    Not the Health dimension: its count leaves out final answers and lists them
+    separately as ``exhausted``, so the dimension route subtracted them twice
+    and showed no pending work while papers were due (task 117 item 4, bug 2).
+    """
+    from alma.services.embedding_chain import _count_s2_fetch_candidates
+
+    return _count_s2_fetch_candidates(conn, due_only=True)
+
+
 def _count_preprint_twins(conn: sqlite3.Connection, params=None) -> int:
     from alma.application.preprint_dedup import count_preprint_twins
 
@@ -935,7 +947,8 @@ REGISTRY: dict[str, MaintenanceTask] = {
                 "papers that have a DOI / S2 id but no embedding."
             ),
             health_dimensions=("embeddings.s2_vector_missing",),
-            candidate_path="dim:embeddings.s2_vector_missing",
+            candidate_path="",
+            count_fn=_count_s2_vector_due,
             operation_key="ai.backfill_s2_vectors",
             job_id_prefix="maint_s2_vector",
             cost=COST_NETWORK,
@@ -1889,9 +1902,9 @@ def _candidate_count(health_payload: dict[str, Any], candidate_path: str) -> int
                 count = int(dim["count"])
                 # ACTIONABLE work only: the exhausted floor (every remaining
                 # row already tried; upstream can't supply) is not pending
-                # work. Counting it kept `s2_vector` "pending" forever on
-                # papers S2 has no vector for — which blocked the dependent
-                # local-embedding stage for the whole corpus (2026-07-04 e2e).
+                # work. ``exhausted`` is a subset of ``count`` here (the
+                # `_dimension` contract); a dimension that lists it apart from
+                # its count gives its task a ``count_fn`` instead.
                 exhausted = int(dim.get("exhausted") or 0)
                 return max(0, count - exhausted)
     raise ValueError(f"Health snapshot has no measurement for {candidate_path}")
