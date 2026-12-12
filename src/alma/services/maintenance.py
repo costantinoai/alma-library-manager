@@ -1916,21 +1916,52 @@ def default_params(task: MaintenanceTask) -> dict[str, Any]:
     return out
 
 
+#: One plan build's measured counts: ``(task key, params) -> count`` or the
+#: assessment failure, so each task is counted once however many cards read it.
+PendingCounts = dict[tuple[str, str], int | MaintenanceAssessmentError]
+
+
 def task_pending_count(
     conn: sqlite3.Connection,
     task: MaintenanceTask,
     health_payload: dict[str, Any],
     *,
     params: dict[str, Any] | None = None,
+    counts: PendingCounts | None = None,
 ) -> int:
     """Return measured pending work, or raise a typed assessment failure.
 
     Execution callers require a known count. Presentation callers may catch the
     typed failure to display an unknown count without hiding healthy siblings.
+    ``counts`` (one plan build's memo) returns a task already counted with the
+    same params, or re-raises its failure, instead of counting it again: a
+    task is read by its own card and by every card it is a prerequisite of.
     """
+    effective = params if params is not None else default_params(task)
+    if counts is None:
+        return _measure_pending_count(conn, task, health_payload, effective)
+    key = (task.key, repr(sorted(effective.items())))
+    if key not in counts:
+        try:
+            counts[key] = _measure_pending_count(conn, task, health_payload, effective)
+        except MaintenanceAssessmentError as exc:
+            counts[key] = exc
+    measured = counts[key]
+    if isinstance(measured, MaintenanceAssessmentError):
+        raise measured
+    return measured
+
+
+def _measure_pending_count(
+    conn: sqlite3.Connection,
+    task: MaintenanceTask,
+    health_payload: dict[str, Any],
+    params: dict[str, Any],
+) -> int:
+    """Count ``task``'s pending work once; a failure is a typed assessment error."""
     try:
         value = (
-            task.count_fn(conn, params if params is not None else default_params(task))
+            task.count_fn(conn, params)
             if task.count_fn is not None
             else _candidate_count(health_payload, task.candidate_path)
         )
@@ -2105,8 +2136,12 @@ def _task_budget(
     target_paper_ids: list[str] | None = None,
     limit: int | None = None,
     allow_unknown: bool = False,
+    counts: PendingCounts | None = None,
 ) -> dict[str, Any]:
-    """Canonical pending/ETA budget for maintenance UI and launches."""
+    """Canonical pending/ETA budget for maintenance UI and launches.
+
+    ``counts``: the plan build's memo (`task_pending_count`).
+    """
     from alma.services.eta import detect_auth, estimate_eta
 
     effective = {**default_params(task), **(params or {})}
@@ -2119,7 +2154,7 @@ def _task_budget(
         if payload is None:
             payload = planning_health_payload(conn)
         try:
-            pending = task_pending_count(conn, task, payload, params=effective)
+            pending = task_pending_count(conn, task, payload, params=effective, counts=counts)
         except MaintenanceAssessmentError as exc:
             if not allow_unknown:
                 raise
@@ -2276,20 +2311,29 @@ def _task_availability_blocker(
 
 
 def describe_task(
-    conn: sqlite3.Connection, task: MaintenanceTask, health_payload: dict[str, Any]
+    conn: sqlite3.Connection,
+    task: MaintenanceTask,
+    health_payload: dict[str, Any],
+    *,
+    counts: PendingCounts | None = None,
 ) -> dict[str, Any]:
-    """Full operations-status record for one task (the GET payload shape)."""
+    """Full operations-status record for one task (the GET payload shape).
+
+    ``counts``: the plan build's memo, shared by every card of one build so a
+    task is counted once (`task_pending_count`).
+    """
     budget = _task_budget(
         conn,
         task,
         health_payload=health_payload,
         limit=get_task_manual_limit(conn, task),
         allow_unknown=True,
+        counts=counts,
     )
     dependencies = []
     for dependency in prerequisite_tasks(task):
         try:
-            dep_pending = task_pending_count(conn, dependency, health_payload)
+            dep_pending = task_pending_count(conn, dependency, health_payload, counts=counts)
             dep_error = None
         except MaintenanceAssessmentError as exc:
             dep_pending = None
@@ -2579,7 +2623,10 @@ def list_operations(
     if payload is None:
         payload = planning_health_payload(conn)
     tasks = list(REGISTRY.values())
-    operations = [describe_task(conn, task, payload) for task in tasks]
+    # One memo for the build: each task is counted once, by its own card or
+    # by the first card that lists it as a prerequisite.
+    counts: PendingCounts = {}
+    operations = [describe_task(conn, task, payload, counts=counts) for task in tasks]
     recommended = finalize_operation_plan(operations)
 
     stages: list[dict[str, Any]] = []
