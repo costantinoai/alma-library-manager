@@ -83,21 +83,6 @@ def normalize_topic_term(term: str) -> str:
     return " ".join((term or "").strip().split())
 
 
-def background_mode_requested(background: bool | None) -> bool:
-    """Resolve whether a route should run work in the background.
-
-    When callers omit the query parameter, the app follows the scheduler's
-    effective availability. This keeps production UI flows non-blocking while
-    still letting tests or explicitly scheduler-less runs fall back to a
-    synchronous path.
-    """
-    if background is not None:
-        return background
-    from alma.api.scheduler import _scheduler_enabled
-
-    return _scheduler_enabled()
-
-
 async def stage_pdf_upload(request: Any):
     """Stream a raw ``application/pdf`` request body into the PDF store's staging.
 

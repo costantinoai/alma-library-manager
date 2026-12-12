@@ -55,7 +55,6 @@ import { useOfferUndo, usePaperUndo, useReadingListToggle } from '@/hooks/usePap
 import { describeJobLaunch } from '@/lib/activity'
 import { buildHashRoute, navigateTo, useHashRoute } from '@/lib/hashRoute'
 import {
-  invalidateAfterFeedRefresh,
   invalidateAfterPaperMutation,
   invalidateQueries,
 } from '@/lib/queryHelpers'
@@ -385,9 +384,8 @@ export function FeedPage() {
     staleTime: 30_000,
   })
   // Scope invalidation narrowly to avoid cascading refetches on unrelated pages.
-  // Feed *refresh* only touches feed state; triage *actions* also mutate library state.
+  // Triage *actions* also mutate library state.
   // Background-job completion handlers (useOperationToasts) own insights-diagnostics etc.
-  const invalidateFeedRefresh = () => invalidateAfterFeedRefresh(queryClient)
 
   const invalidateFeedAction = async () => {
     // ['bootstrap'] is intentionally NOT invalidated here — per-action
@@ -491,11 +489,18 @@ export function FeedPage() {
 
   const bulkMutation = useMutation({
     mutationFn: ({ action }: { action: FeedAction }) => feedBulkAction(Array.from(selectedIds), action),
-    onSuccess: async () => {
+    onSuccess: async (data) => {
       await invalidateFeedAction()
-      const appliedCount = selectedIds.size
       setSelectedIds(new Set())
-      toast({ title: 'Bulk action applied', description: `${appliedCount} feed items updated.` })
+      if (data.failed.length > 0) {
+        // Items that could not be applied are named, never counted as done.
+        errorToast(
+          `${data.failed.length} of ${data.affected + data.failed.length} feed items not updated`,
+          data.failed[0].error,
+        )
+        return
+      }
+      toast({ title: 'Bulk action applied', description: `${data.affected} feed items updated.` })
     },
     onError: (err) => {
       errorToast('Bulk action failed', getApiErrorMessage(err))
@@ -505,27 +510,11 @@ export function FeedPage() {
   const refreshMutation = useMutation({
     mutationFn: refreshFeedInbox,
     onSuccess: async (data) => {
-      const operation = (data.operation as Record<string, unknown> | undefined) ?? {}
-      const status = String(data.status ?? operation.status ?? '')
-      if (status === 'queued' || status === 'running' || status === 'already_running') {
-        await invalidateQueries(queryClient, ['activity-operations'])
-        toast(describeJobLaunch({ ...data, status }, 'Feed refresh', {
-          startedDetail: 'Feed will refresh automatically when the job completes.',
-        }))
-        return
-      }
-
-      await invalidateFeedRefresh()
-      const result = (data.result as Record<string, number> | undefined) ?? {}
-      const created = result.items_created ?? 0
-      const monitorsTotal = result.monitors_total ?? 0
-      const degraded = result.monitors_degraded ?? 0
-      toast({
-        title: created > 0 ? 'Feed refreshed' : 'No new papers',
-        description: created > 0
-          ? `Added ${created} new papers across ${monitorsTotal} monitors${degraded > 0 ? ` (${degraded} degraded)` : ''}.`
-          : `No new papers found across ${monitorsTotal} monitors${degraded > 0 ? ` (${degraded} degraded)` : ''}.`,
-      })
+      // The refresh always runs as an Activity job; the Feed reloads when it ends.
+      await invalidateQueries(queryClient, ['activity-operations'])
+      toast(describeJobLaunch(data, 'Feed refresh', {
+        startedDetail: 'Feed will refresh automatically when the job completes.',
+      }))
     },
     onError: (err) => errorToast('Refresh failed', getApiErrorMessage(err)),
   })

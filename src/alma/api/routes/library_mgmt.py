@@ -15,7 +15,6 @@ import os
 import shutil
 import sqlite3
 import tempfile
-import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -26,6 +25,7 @@ from alma.api.helpers import raise_internal
 from alma.config import get_db_path
 from alma.core import addons
 from alma.core.db_write import run_write_unit, write_section
+from alma.core.operations.activity import record_foreground_action
 from alma.core.sql_helpers import standalone_paper_sql
 from alma.core.sqlite_backup import online_sqlite_backup
 from alma.core.time import utcnow
@@ -279,22 +279,33 @@ def db_info(
 @router.post(
     "/backup",
     summary="Create database backup",
-    description="Create a timestamped backup of the unified database.",
+    description="Queue a timestamped backup of the unified database as an Activity job.",
 )
 def create_backup(
     user: dict = Depends(get_current_user),
 ):
-    """Copy the unified DB file into data/backups/ with a timestamp suffix."""
-    try:
-        result = _create_backup()
-        logger.info("Backup created: %s", result["backup_name"])
-        return {
-            "success": True,
-            "backup_name": result["backup_name"],
-            "db_size": result["db_size"],
-        }
-    except Exception as e:
-        raise_internal("Failed to create backup", e)
+    """Queue the backup (online copy, gzip, prune) as an Activity job.
+
+    Copying and compressing the whole database takes seconds to minutes, so it
+    never runs while the user waits (golden rule 3). A second click joins the
+    queued backup; the job's result holds ``backup_name`` and ``db_size``.
+    """
+
+    def _runner_factory(job_id: str):
+        def _run() -> dict:
+            result = _create_backup()
+            logger.info("Backup created: %s", result["backup_name"])
+            return {**result, "message": f"Backup created: scholar_{result['backup_name']}.db.gz"}
+
+        return _run
+
+    return _launch_library_job(
+        operation_key="library.backup",
+        job_id_prefix="library_backup",
+        queued_message="Queued database backup",
+        running_message="Backup already running",
+        runner_factory=_runner_factory,
+    )
 
 
 @router.delete(
@@ -304,19 +315,64 @@ def create_backup(
 )
 def delete_backup(
     backup_name: str,
+    db: sqlite3.Connection = Depends(get_db),
     user: dict = Depends(get_current_user),
 ):
-    """Delete a backup by timestamp or filename."""
+    """Delete a backup by timestamp or filename, and record it in Activity."""
     try:
         db_backup = _resolve_backup_file(backup_name)
         deleted_name = db_backup.name
         db_backup.unlink()
         logger.info("Deleted backup: %s", deleted_name)
-        return {"success": True, "deleted": deleted_name}
     except HTTPException:
         raise
     except Exception as e:
         raise_internal(f"Failed to delete backup '{backup_name}'", e)
+    # One Activity row through the request's own gated connection (golden rule 3).
+    record_foreground_action(
+        db,
+        operation_key="library.backup_delete",
+        message=f"Deleted backup {deleted_name}",
+        result={"deleted": deleted_name},
+    )
+    return {"success": True, "deleted": deleted_name}
+
+
+def _launch_library_job(
+    *,
+    operation_key: str,
+    job_id_prefix: str,
+    queued_message: str,
+    running_message: str,
+    runner_factory,
+    extra_status_fields: dict | None = None,
+) -> dict:
+    """Queue one library-management job, or join the one already running.
+
+    Finding a running job and publishing a new one is one step
+    (``job_envelope.start_or_join``), so two clicks at once start one job.
+    """
+    from alma.api.scheduler import activity_envelope
+    from alma.core.job_envelope import start_or_join
+
+    job_id, joined = start_or_join(
+        operation_key=operation_key,
+        job_id_prefix=job_id_prefix,
+        trigger_source="user",
+        queued_message=queued_message,
+        runner_factory=runner_factory,
+        extra_status_fields={"started_at": utcnow().isoformat(), **(extra_status_fields or {})},
+    )
+    if not job_id:
+        raise HTTPException(
+            status_code=500, detail=f"Could not queue {operation_key}: no scheduler"
+        )
+    return activity_envelope(
+        job_id,
+        status="already_running" if joined else "queued",
+        operation_key=operation_key,
+        message=running_message if joined else queued_message,
+    )
 
 
 _RESET_TABLES = (
@@ -388,11 +444,8 @@ def _run_reset(job_id: str) -> dict:
         with write_section(conn, label="library reset clear-tables"):
             for table in (*_RESET_TABLES, *addons.data_tables()):
                 if table in existing_tables:
-                    try:
-                        conn.execute(f"DELETE FROM {table}")  # noqa: S608 -- hardcoded allowlist
-                        tables_cleared.append(table)
-                    except sqlite3.OperationalError as exc:
-                        logger.warning("Could not clear table %s: %s", table, exc)
+                    conn.execute(f"DELETE FROM {table}")  # noqa: S608 -- hardcoded allowlist
+                    tables_cleared.append(table)
     finally:
         conn.close()
     _progress(
@@ -464,16 +517,19 @@ def reset_embeddings(
         for table in _EMBEDDINGS_RESET_TABLES:
             if table not in existing:
                 continue
-            try:
-                count_row = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
-                count = int(count_row[0] if count_row else 0)
-                conn.execute(f"DELETE FROM {table}")  # noqa: S608 — hardcoded allowlist
-                cleared[table] = count
-            except sqlite3.OperationalError as exc:
-                logger.warning("Could not clear embedding table %s: %s", table, exc)
+            count_row = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
+            count = int(count_row[0] if count_row else 0)
+            conn.execute(f"DELETE FROM {table}")  # noqa: S608 — hardcoded allowlist
+            cleared[table] = count
         return cleared
 
     cleared = run_write_unit(conn, _persist, label="reset_embeddings")
+    record_foreground_action(
+        conn,
+        operation_key="library.embeddings_reset",
+        message=f"Deleted {sum(cleared.values())} cached embedding rows",
+        result={"cleared": cleared},
+    )
 
     return {
         "success": True,
@@ -494,65 +550,35 @@ def reset_embeddings(
 def reset_publications(
     user: dict = Depends(get_current_user),
 ):
-    """Schedule the library reset as a background Activity job."""
-    from alma.api.scheduler import (
-        activity_envelope,
-        find_active_job,
-        schedule_immediate,
-        set_job_status,
-    )
+    """Schedule the library reset as a background Activity job (a second click joins it)."""
+    from alma.api.scheduler import set_job_status
 
-    operation_key = "library.reset"
-    existing = find_active_job(operation_key)
-    if existing:
-        return activity_envelope(
-            str(existing.get("job_id") or ""),
-            status="already_running",
-            operation_key=operation_key,
-            message="Library reset is already running",
-        )
+    def _runner_factory(job_id: str):
+        def _run() -> dict:
+            try:
+                summary = _run_reset(job_id)
+            except Exception as exc:
+                logger.error("Library reset failed: %s", exc)
+                set_job_status(
+                    job_id,
+                    status="failed",
+                    finished_at=utcnow().isoformat(),
+                    message="Library reset failed",
+                    error=str(exc),
+                )
+                return {"success": False}
+            set_job_status(job_id, processed=3, total=3)
+            return {**summary, "message": "Library reset completed"}
 
-    job_id = f"library_reset_{uuid.uuid4().hex[:10]}"
-    set_job_status(
-        job_id,
-        status="queued",
-        operation_key=operation_key,
-        trigger_source="user",
-        started_at=utcnow().isoformat(),
-        processed=0,
-        total=3,
-        message="Queued library reset",
-    )
+        return _run
 
-    def _runner():
-        try:
-            summary = _run_reset(job_id)
-            set_job_status(
-                job_id,
-                status="completed",
-                finished_at=utcnow().isoformat(),
-                processed=3,
-                total=3,
-                message="Library reset completed",
-                result=summary,
-            )
-        except Exception as exc:  # pragma: no cover - runner crash path
-            logger.error("Library reset failed: %s", exc)
-            set_job_status(
-                job_id,
-                status="failed",
-                finished_at=utcnow().isoformat(),
-                message="Library reset failed",
-                error=str(exc),
-            )
-
-    schedule_immediate(job_id, _runner)
-    return activity_envelope(
-        job_id,
-        status="queued",
-        operation_key=operation_key,
-        message="Queued library reset",
-        total=3,
+    return _launch_library_job(
+        operation_key="library.reset",
+        job_id_prefix="library_reset",
+        queued_message="Queued library reset",
+        running_message="Library reset is already running",
+        runner_factory=_runner_factory,
+        extra_status_fields={"processed": 0, "total": 3},
     )
 
 
@@ -564,65 +590,25 @@ def reset_publications(
 def deduplicate_database(
     user: dict = Depends(get_current_user),
 ):
-    """Schedule a background deduplication + stable ID pass."""
-    from alma.api.scheduler import (
-        activity_envelope,
-        find_active_job,
-        schedule_immediate,
-        set_job_status,
-    )
+    """Schedule a background deduplication + stable ID pass (a second click joins it)."""
 
-    operation_key = "library.deduplicate"
-    existing = find_active_job(operation_key)
-    if existing:
-        return activity_envelope(
-            str(existing.get("job_id") or ""),
-            status="already_running",
-            operation_key=operation_key,
-            message="Deduplication already running",
-        )
+    def _runner_factory(job_id: str):
+        def _run() -> dict:
+            from alma.library.deduplication import run_deduplication
 
-    job_id = f"dedup_{uuid.uuid4().hex[:10]}"
-    set_job_status(
-        job_id,
-        status="queued",
-        operation_key=operation_key,
-        trigger_source="user",
-        started_at=utcnow().isoformat(),
-        message="Running database deduplication",
-    )
-
-    def _runner():
-        from alma.api.scheduler import set_job_status
-        from alma.library.deduplication import run_deduplication
-
-        try:
             conn = open_db_connection()
             try:
                 summary = run_deduplication(conn, job_id=job_id)
             finally:
                 conn.close()
-            set_job_status(
-                job_id,
-                status="completed",
-                finished_at=utcnow().isoformat(),
-                message="Database deduplication completed",
-                result=summary,
-            )
-        except Exception as exc:
-            logger.exception("Deduplication job %s failed: %s", job_id, exc)
-            set_job_status(
-                job_id,
-                status="failed",
-                finished_at=utcnow().isoformat(),
-                message="Database deduplication failed",
-                error=str(exc),
-            )
+            return {**summary, "message": "Database deduplication completed"}
 
-    schedule_immediate(job_id, _runner)
-    return activity_envelope(
-        job_id,
-        status="queued",
-        operation_key=operation_key,
-        message="Deduplication queued",
+        return _run
+
+    return _launch_library_job(
+        operation_key="library.deduplicate",
+        job_id_prefix="dedup",
+        queued_message="Deduplication queued",
+        running_message="Deduplication already running",
+        runner_factory=_runner_factory,
     )

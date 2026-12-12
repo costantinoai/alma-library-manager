@@ -865,37 +865,33 @@ def _build_local_index(
 
     Indexes by bare W-id and (lowercased) DOI so
     ``_openalex_work_to_related_work`` can flag in-library hits in O(1).
+    A failed lookup raises: an empty index would mark saved papers as unsaved.
     """
+
     out: dict[str, sqlite3.Row] = {}
     if openalex_ids:
         placeholders = ",".join("?" for _ in openalex_ids)
-        try:
-            rows = db.execute(
-                f"SELECT * FROM papers WHERE openalex_id IN ({placeholders}) "
-                f"AND COALESCE(status, '') != 'removed' AND {standalone_paper_sql('papers')}",
-                openalex_ids,
-            ).fetchall()
-            for row in rows:
-                oa = str(row["openalex_id"] or "").strip()
-                if oa:
-                    out[oa] = row
-        except sqlite3.OperationalError as exc:
-            logger.debug("local_index W-id lookup failed: %s", exc)
+        rows = db.execute(
+            f"SELECT * FROM papers WHERE openalex_id IN ({placeholders}) "
+            f"AND COALESCE(status, '') != 'removed' AND {standalone_paper_sql('papers')}",
+            openalex_ids,
+        ).fetchall()
+        for row in rows:
+            oa = str(row["openalex_id"] or "").strip()
+            if oa:
+                out[oa] = row
     if dois:
         normalized = [d.lower() for d in dois if d]
         placeholders = ",".join("?" for _ in normalized)
-        try:
-            rows = db.execute(
-                f"SELECT * FROM papers WHERE LOWER(doi) IN ({placeholders}) "
-                f"AND COALESCE(status, '') != 'removed' AND {standalone_paper_sql('papers')}",
-                normalized,
-            ).fetchall()
-            for row in rows:
-                d = str(row["doi"] or "").strip().lower()
-                if d:
-                    out.setdefault(f"doi:{d}", row)
-        except sqlite3.OperationalError as exc:
-            logger.debug("local_index DOI lookup failed: %s", exc)
+        rows = db.execute(
+            f"SELECT * FROM papers WHERE LOWER(doi) IN ({placeholders}) "
+            f"AND COALESCE(status, '') != 'removed' AND {standalone_paper_sql('papers')}",
+            normalized,
+        ).fetchall()
+        for row in rows:
+            d = str(row["doi"] or "").strip().lower()
+            if d:
+                out.setdefault(f"doi:{d}", row)
     return out
 
 
@@ -1138,4 +1134,3 @@ def delete_publication(
 
 
 # -- Preprint ↔ journal dedup -------------------------------------------------
-

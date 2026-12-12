@@ -31,14 +31,16 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from alma.api.deps import get_current_user, get_db
+from alma.api.helpers import raise_internal
 from alma.application import library as library_app
 from alma.application import walkthroughs
 from alma.application.followed_authors import (
     apply_follow_state,
+    queue_follow_ons,
     resolve_canonical_author_id,
-    schedule_followed_author_historical_backfill,
 )
 from alma.core.db_write import run_write_unit
+from alma.core.operations.activity import record_foreground_action
 from alma.core.settings_helpers import delete_discovery_settings, upsert_discovery_setting
 from alma.core.sql_helpers import standalone_paper_sql
 from alma.core.utils import normalize_openalex_id, normalize_orcid
@@ -267,6 +269,11 @@ def clear_owner(
         lambda: db.execute("UPDATE followed_authors SET is_owner = 0 WHERE is_owner = 1"),
         label="onboarding_clear_owner",
     )
+    record_foreground_action(
+        db,
+        operation_key="onboarding.clear_owner",
+        message="Cleared the owner author (the follow is kept)",
+    )
 
 
 @router.post("/complete", status_code=204)
@@ -450,7 +457,7 @@ def ingest_owner(
     """Follow the user's own author profile + schedule the full backfill.
 
     Reuses the canonical follow path (``apply_follow_state`` +
-    ``schedule_followed_author_historical_backfill``) so all three follow
+    ``queue_follow_ons``) so all three follow
     tables and the deep-refresh job behave exactly as a normal follow — then
     marks the row as the single owner. The owner's papers are promoted to the
     Library by ``/promote-owner-papers`` once the backfill has landed them.
@@ -489,21 +496,11 @@ def ingest_owner(
 
     # Post-commit: scheduler-connection writes can't contend with us now
     # (see apply_follow_state on the in-transaction self-deadlock).
-    if needs_hydration_sweep:
-        try:
-            from alma.services.author_hydrate import (
-                schedule_pending_author_hydration_sweep,
-            )
-
-            schedule_pending_author_hydration_sweep(
-                reason="author_follow",
-                target_author_ids=[canonical_id],
-            )
-        except Exception:
-            pass
-
-    envelope = schedule_followed_author_historical_backfill(
-        canonical_id, trigger="onboarding_owner"
+    envelope = queue_follow_ons(
+        db,
+        canonical_id,
+        needs_hydration_sweep=needs_hydration_sweep,
+        trigger="onboarding_owner",
     )
     job_id = str((envelope or {}).get("job_id") or "") or None
     return IngestOwnerResponse(
@@ -521,19 +518,18 @@ def promote_owner_papers(
     Called by the frontend once the owner backfill job completes. Selects every
     paper attributed to the owner via ``publication_authors`` and routes it
     through ``add_to_library`` (monotonic rating, provenance preserved).
+
+    All or nothing: every paper is saved in ONE write unit, so a paper that
+    fails rolls the whole promotion back and the request fails; a failed read
+    of the owner's papers fails it too, never "promoted 0".
     """
-    try:
-        rows = db.execute(
-            """
-            SELECT DISTINCT pa.paper_id AS paper_id
-            FROM publication_authors pa
-            JOIN authors a ON lower(a.openalex_id) = lower(pa.openalex_id)
-            JOIN followed_authors fa ON fa.author_id = a.id
-            WHERE fa.is_owner = 1
-            """
-        ).fetchall()
-    except sqlite3.OperationalError:
-        rows = []
+    rows = db.execute("""
+        SELECT DISTINCT pa.paper_id AS paper_id
+        FROM publication_authors pa
+        JOIN authors a ON lower(a.openalex_id) = lower(pa.openalex_id)
+        JOIN followed_authors fa ON fa.author_id = a.id
+        WHERE fa.is_owner = 1
+        """).fetchall()
 
     def _persist() -> int:
         promoted = 0
@@ -541,16 +537,20 @@ def promote_owner_papers(
             paper_id = str(row["paper_id"] if isinstance(row, sqlite3.Row) else row[0])
             if not paper_id:
                 continue
-            try:
-                if library_app.add_to_library(
-                    db, paper_id, rating=3, added_from="onboarding"
-                ):
-                    promoted += 1
-            except Exception as exc:  # pragma: no cover - defensive
-                logger.debug("owner paper promote skipped for %s: %s", paper_id, exc)
+            if library_app.add_to_library(db, paper_id, rating=3, added_from="onboarding"):
+                promoted += 1
         return promoted
 
-    promoted = run_write_unit(db, _persist, label="onboarding_promote_owner_papers")
+    try:
+        promoted = run_write_unit(db, _persist, label="onboarding_promote_owner_papers")
+    except Exception as exc:
+        raise_internal("Failed to save the owner's papers", exc)
+    record_foreground_action(
+        db,
+        operation_key="onboarding.promote_owner_papers",
+        message=f"Saved {promoted} of the owner's papers to the Library",
+        result={"promoted": promoted, "candidates": len(rows)},
+    )
     return PromoteOwnerResponse(promoted=promoted)
 
 

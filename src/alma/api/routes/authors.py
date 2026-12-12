@@ -2871,7 +2871,8 @@ def list_author_openalex_works(
 
     # Annotate each result with whether we already have it locally. This
     # keeps the UI's Save button honest — papers already in the DB get a
-    # "saved" pill instead of a Save action.
+    # "saved" pill instead of a Save action. A failed lookup fails the request:
+    # "nothing saved" would offer Save on papers already in the Library.
     already: dict[str, dict] = {}
     results = page.get("results") or []
     work_ids = [
@@ -2883,37 +2884,36 @@ def list_author_openalex_works(
     dois = [d for d in (canonical_lookup_doi((r or {}).get("doi")) for r in results) if d]
 
     if work_ids or dois:
-        try:
-            params: list[object] = []
-            clauses: list[str] = []
-            if work_ids:
-                placeholders = ",".join("?" * len([w for w in work_ids if w]))
-                if placeholders:
-                    clauses.append(f"lower(trim(openalex_id)) IN ({placeholders})")
-                    params.extend([w.lower() for w in work_ids if w])
-            if dois:
-                placeholders = ",".join("?" * len(dois))
-                clauses.append(f"lower(trim(REPLACE(REPLACE(doi, 'https://doi.org/', ''), 'http://doi.org/', ''))) IN ({placeholders})")
-                params.extend(dois)
-            if clauses:
-                rows = db.execute(
-                    f"SELECT id, openalex_id, doi, status, rating FROM papers WHERE {' OR '.join(clauses)}",
-                    params,
-                ).fetchall()
-                for row in rows:
-                    row_oaid = str(row["openalex_id"] or "").strip().lower()
-                    row_doi = canonical_lookup_doi(row["doi"]) or ""
-                    payload = {
-                        "local_paper_id": row["id"],
-                        "local_status": row["status"],
-                        "local_rating": int(row["rating"] or 0),
-                    }
-                    if row_oaid:
-                        already[row_oaid] = payload
-                    if row_doi:
-                        already[f"doi:{row_doi}"] = payload
-        except Exception:
-            already = {}
+        params: list[object] = []
+        clauses: list[str] = []
+        if work_ids:
+            placeholders = ",".join("?" * len([w for w in work_ids if w]))
+            if placeholders:
+                clauses.append(f"lower(trim(openalex_id)) IN ({placeholders})")
+                params.extend([w.lower() for w in work_ids if w])
+        if dois:
+            placeholders = ",".join("?" * len(dois))
+            clauses.append(
+                f"lower(trim(REPLACE(REPLACE(doi, 'https://doi.org/', ''), 'http://doi.org/', ''))) IN ({placeholders})"
+            )
+            params.extend(dois)
+        if clauses:
+            rows = db.execute(
+                f"SELECT id, openalex_id, doi, status, rating FROM papers WHERE {' OR '.join(clauses)}",
+                params,
+            ).fetchall()
+            for row in rows:
+                row_oaid = str(row["openalex_id"] or "").strip().lower()
+                row_doi = canonical_lookup_doi(row["doi"]) or ""
+                payload = {
+                    "local_paper_id": row["id"],
+                    "local_status": row["status"],
+                    "local_rating": int(row["rating"] or 0),
+                }
+                if row_oaid:
+                    already[row_oaid] = payload
+                if row_doi:
+                    already[f"doi:{row_doi}"] = payload
 
     # Inline the already-in-db lookup onto each result row.
     annotated = []

@@ -109,33 +109,27 @@ def reset_feedback_learning(conn: sqlite3.Connection = Depends(get_db)):
 
     def _persist() -> dict[str, int]:
         # One gated unit clears every feedback-encoding table + the
-        # recommendation actions, so a reset is all-or-nothing. Per-table
-        # OperationalError stays best-effort (a missing/odd table is skipped).
+        # recommendation actions, so a reset is all-or-nothing: a missing table
+        # is skipped above, any other error rolls the whole reset back.
         cleared: dict[str, int] = {}
         for table in _FEEDBACK_RESET_TABLES:
             if table not in existing:
                 continue
-            try:
-                count_row = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
-                count = int(count_row[0] if count_row else 0)
-                conn.execute(f"DELETE FROM {table}")  # noqa: S608 — hardcoded allowlist
-                cleared[table] = count
-            except sqlite3.OperationalError as exc:
-                logger.warning("Could not clear feedback-learning table %s: %s", table, exc)
+            count_row = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
+            count = int(count_row[0] if count_row else 0)
+            conn.execute(f"DELETE FROM {table}")  # noqa: S608 — hardcoded allowlist
+            cleared[table] = count
 
         if "recommendations" in existing:
-            try:
-                row = conn.execute(
-                    "SELECT COUNT(*) FROM recommendations WHERE user_action IS NOT NULL"
-                ).fetchone()
-                count = int(row[0] if row else 0)
-                conn.execute(
-                    "UPDATE recommendations SET user_action = NULL, action_at = NULL "
-                    "WHERE user_action IS NOT NULL"
-                )
-                cleared["recommendations.user_action"] = count
-            except sqlite3.OperationalError as exc:
-                logger.warning("Could not clear recommendations.user_action: %s", exc)
+            row = conn.execute(
+                "SELECT COUNT(*) FROM recommendations WHERE user_action IS NOT NULL"
+            ).fetchone()
+            count = int(row[0] if row else 0)
+            conn.execute(
+                "UPDATE recommendations SET user_action = NULL, action_at = NULL "
+                "WHERE user_action IS NOT NULL"
+            )
+            cleared["recommendations.user_action"] = count
         return cleared
 
     cleared = run_write_unit(conn, _persist, label="feedback_reset")

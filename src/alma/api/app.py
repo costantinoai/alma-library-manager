@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from alma.api.compression import MediaAwareGZipMiddleware
-from alma.api.deps import get_plugin_registry, open_db_connection, require_addon
+from alma.api.deps import get_db, get_plugin_registry, open_db_connection, require_addon
 from alma.api.models import HealthResponse, StatisticsResponse, VersionResponse
 from alma.api.origin_guard import (
     OriginGuardMiddleware,
@@ -697,60 +697,43 @@ async def version_info():
     description="Get aggregate statistics about the system.",
     tags=["system"],
 )
-def get_statistics():
+def get_statistics(db: sqlite3.Connection = Depends(get_db)):
     """Get overall system statistics.
 
     Sync handler: the aggregate COUNTs go through the anyio threadpool so they
-    do not block the event loop under concurrent load.
+    do not block the event loop under concurrent load. A failed count fails
+    the request (500, or 503 for a lock), never an all-zero answer.
     """
-    try:
-        # Get all counts from the unified DB
-        db = open_db_connection()
-        try:
-            cursor = db.execute("SELECT COUNT(*) as count FROM authors")
-            total_authors = cursor.fetchone()["count"]
+    total_authors = db.execute("SELECT COUNT(*) as count FROM authors").fetchone()["count"]
 
-            # Works, not rows: a version absorbed into its published paper and a
-            # component of one are the same work, and counting them again makes
-            # the headline figure disagree with every list it summarises.
-            cursor = db.execute(
-                f"SELECT COUNT(*) as count FROM papers p WHERE {standalone_paper_sql('p')}"
-            )
-            total_publications = cursor.fetchone()["count"]
+    # Works, not rows: a version absorbed into its published paper and a
+    # component of one are the same work, and counting them again makes
+    # the headline figure disagree with every list it summarises.
+    total_publications = db.execute(
+        f"SELECT COUNT(*) as count FROM papers p WHERE {standalone_paper_sql('p')}"
+    ).fetchone()["count"]
 
-            cursor = db.execute(
-                "SELECT COALESCE(SUM(cited_by_count), 0) as total FROM papers p "
-                f"WHERE {standalone_paper_sql('p')}"
-            )
-            total_citations = cursor.fetchone()["total"] or 0
-        finally:
-            db.close()
+    total_citations = (
+        db.execute(
+            "SELECT COALESCE(SUM(cited_by_count), 0) as total FROM papers p "
+            f"WHERE {standalone_paper_sql('p')}"
+        ).fetchone()["total"]
+        or 0
+    )
 
-        # Delivery-channel stats: how many are actually CONFIGURED. The old
-        # count keyed on whether a plugin instance happened to be cached in the
-        # process, so it read 0 until something sent a message.
-        registry = get_plugin_registry()
-        configured_plugins = len(
-            [entry for entry in registry.describe_all() if entry["configured"]]
-        )
+    # Delivery-channel stats: how many are actually CONFIGURED. The old
+    # count keyed on whether a plugin instance happened to be cached in the
+    # process, so it read 0 until something sent a message.
+    registry = get_plugin_registry()
+    configured_plugins = len([entry for entry in registry.describe_all() if entry["configured"]])
 
-        return StatisticsResponse(
-            total_authors=total_authors,
-            total_publications=total_publications,
-            total_citations=int(total_citations),
-            active_jobs=0,  # TODO: Implement jobs
-            configured_plugins=configured_plugins,
-        )
-
-    except Exception as e:
-        logger.error(f"Error retrieving statistics: {e}")
-        return StatisticsResponse(
-            total_authors=0,
-            total_publications=0,
-            total_citations=0,
-            active_jobs=0,
-            configured_plugins=0,
-        )
+    return StatisticsResponse(
+        total_authors=total_authors,
+        total_publications=total_publications,
+        total_citations=int(total_citations),
+        active_jobs=0,  # TODO: Implement jobs
+        configured_plugins=configured_plugins,
+    )
 
 
 # ============================================================================

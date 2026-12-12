@@ -14,7 +14,9 @@ from dataclasses import dataclass
 from typing import Any
 
 from alma.application import library as library_app
+from alma.core.fetch_outcome import SourceRequestError
 from alma.core.network_policy import ExternalAccessError
+from alma.core.redaction import redact_sensitive_text
 from alma.library import importer
 from alma.services.eta import detect_auth, estimate_eta
 
@@ -71,7 +73,11 @@ def fetch_zotero_records(
     library_type: str = "user",
     collection_key: str | None = None,
 ) -> ParsedImportRecords:
-    """Fetch Zotero items and normalize them without writing Library rows."""
+    """Fetch Zotero items and normalize them without writing Library rows.
+
+    A library that did not answer raises ``SourceRequestError`` (a 502 naming
+    Zotero), never an empty preview: "0 records" would read as an empty library.
+    """
     try:
         zot = importer.zotero_client(library_id, library_type, api_key)
         if collection_key:
@@ -81,7 +87,11 @@ def fetch_zotero_records(
     except ExternalAccessError:
         raise
     except Exception as exc:
-        return ParsedImportRecords([], [f"Zotero fetch error: {exc}"])
+        # The message may quote the request; the key never leaves this function.
+        detail = redact_sensitive_text(str(exc))
+        if api_key:
+            detail = detail.replace(api_key, "***")
+        raise SourceRequestError(f"Zotero fetch failed: {detail}", source="zotero") from exc
 
     records: list[dict[str, Any]] = []
     errors: list[str] = []
