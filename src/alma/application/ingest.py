@@ -1688,6 +1688,7 @@ def persist(
                 outcome.results.append(PersistResult(item.key, "skipped", reason="paper_not_found"))
                 continue
             filled = _merge_row(conn, item.paper_id, values, authoritative=authoritative)
+            _record_alias_openalex_id(conn, item.paper_id, values.get("openalex_id"), path=path)
             result = PersistResult(item.key, "matched", item.paper_id, item.paper_id, fields_filled=filled)
             if "doi" in filled:
                 # A DOI the row did not have is a new identity: the row may be a second
@@ -1751,6 +1752,7 @@ def persist(
         result.root_id = root
         if item.alias_dois:
             _record_alias_dois(conn, root, item.alias_dois, path=path)
+        _record_alias_openalex_id(conn, root, values.get("openalex_id"), path=path)
         # A re-delivered preprint describes the preprint: its sidecars must not
         # replace those of the published root it resolved to.
         if root == paper_id:
@@ -1811,6 +1813,29 @@ def _record_alias_dois(conn, root_id: str, dois: Sequence[str], *, path: str) ->
     if not aliases:
         return 0
     return record_paper_relations(conn, root_id, aliases, source=f"asked:{path}")
+
+
+def _record_alias_openalex_id(conn, paper_id: str, openalex_id: str | None, *, path: str) -> int:
+    """Keep a delivered OpenAlex record that is not the paper's own as an alias of the paper.
+
+    OpenAlex holds several records of one work (the journal article and its
+    arXiv, OSF or eLife version, each with its own W id). A record that landed
+    on a paper naming another W id is a sibling of it: stored as a relation
+    (`core.paper_groups.OPENALEX_ALIAS_RELATION`), so the dedup ladder
+    (`core.utils.resolve_existing_paper_ids`) answers a later lookup by that W
+    id with this paper. A paper with no W id, or the same one, records nothing.
+    """
+    from alma.core.paper_groups import OPENALEX_ALIAS_RELATION, record_paper_relations
+    from alma.core.utils import bare_openalex_work_id
+
+    delivered = bare_openalex_work_id(openalex_id).upper()
+    row = conn.execute("SELECT openalex_id FROM papers WHERE id = ?", (paper_id,)).fetchone()
+    own = bare_openalex_work_id(row["openalex_id"] if row else None).upper()
+    if not delivered or not own or delivered == own:
+        return 0
+    return record_paper_relations(
+        conn, paper_id, [(OPENALEX_ALIAS_RELATION, delivered)], source=f"delivered:{path}"
+    )
 
 
 def _unchanged_sidecars(conn, paper_id: str, payload: dict[str, Any]) -> None:

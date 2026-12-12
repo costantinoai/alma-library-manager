@@ -11,6 +11,7 @@ import sqlite3
 import unicodedata
 import urllib.parse
 import uuid
+from collections.abc import Iterable
 
 from alma.core.time import utcnow as utcnow
 from alma.core.time import utcnow_iso as utcnow_iso
@@ -332,6 +333,32 @@ def _chunks(values: list, size: int = _RESOLVE_CHUNK):
         yield values[start : start + size]
 
 
+def _aliased_papers(
+    conn: sqlite3.Connection,
+    relation: str,
+    keys: Iterable[str | None],
+    filters: list[str],
+    filter_params: list[str],
+) -> dict[str, str]:
+    """``{key: paper id}`` of each key stored as ``relation`` in ``paper_relations``; the oldest wins."""
+    wanted = sorted({key for key in keys if key})
+    found: dict[str, str] = {}
+    alias_filter = "".join(f" AND p.{clause}" for clause in filters)
+    for chunk in _chunks(wanted):
+        try:
+            rows = conn.execute(
+                f"SELECT r.related_doi, p.id FROM paper_relations r JOIN papers p ON p.id = r.paper_id "
+                f"WHERE r.relation = ? AND r.related_doi IN ({','.join('?' * len(chunk))})"
+                f"{alias_filter} ORDER BY r.created_at, p.rowid",
+                (relation, *chunk, *filter_params),
+            ).fetchall()
+        except sqlite3.OperationalError:  # a database without the relations table
+            break
+        for row in rows:
+            found.setdefault(str(row[0]), str(row[1]))
+    return found
+
+
 def resolve_existing_paper_ids(
     conn: sqlite3.Connection,
     items: list[dict],
@@ -346,7 +373,9 @@ def resolve_existing_paper_ids(
     gives for it alone (see :func:`resolve_existing_paper_id`):
 
     1. OpenAlex id, bare or URL spelling (the bare spelling wins when a
-       database holds both);
+       database holds both); then an OpenAlex id kept as an alias of a paper
+       (``paper_relations.relation = 'openalex_alias'``: another OpenAlex
+       record of the same work that landed on it);
     2. DOI, case-insensitive, through the expression index
        ``idx_papers_doi_lower``; the oldest row wins; then a DOI kept as an
        alias of a paper (``paper_relations.relation = 'alias'``: a DOI the
@@ -407,6 +436,13 @@ def resolve_existing_paper_ids(
         if oa:
             found[index] = by_oa.get(oa) or by_oa_url.get(oa)
 
+    # Step 1b: an OpenAlex id kept as an alias of a paper: another OpenAlex
+    # record of the same work that landed on it (`ingest._record_alias_openalex_id`).
+    alias_ids = {i: oa.upper() for i, (oa, _, _, _) in enumerate(probes) if oa and found[i] is None}
+    by_alias_id = _aliased_papers(conn, "openalex_alias", alias_ids.values(), filters, filter_params)
+    for index, key in alias_ids.items():
+        found[index] = by_alias_id.get(key)
+
     # Step 2: DOIs, case-insensitive, through the lower(doi) expression index.
     wanted_doi = sorted({doi for i, (_, doi, _, _) in enumerate(probes) if doi and found[i] is None})
     by_doi: dict[str, str] = {}
@@ -429,21 +465,7 @@ def resolve_existing_paper_ids(
     alias_stems = {
         i: doi_work_stem(doi) for i, (_, doi, _, _) in enumerate(probes) if doi and found[i] is None
     }
-    wanted_alias = sorted({stem for stem in alias_stems.values() if stem})
-    by_alias: dict[str, str] = {}
-    alias_filter = "".join(f" AND p.{clause}" for clause in filters)
-    for chunk in _chunks(wanted_alias):
-        try:
-            rows = conn.execute(
-                f"SELECT r.related_doi, p.id FROM paper_relations r JOIN papers p ON p.id = r.paper_id "
-                f"WHERE r.relation = 'alias' AND r.related_doi IN ({','.join('?' * len(chunk))})"
-                f"{alias_filter} ORDER BY r.created_at, p.rowid",
-                (*chunk, *filter_params),
-            ).fetchall()
-        except sqlite3.OperationalError:  # a database without the relations table
-            break
-        for row in rows:
-            by_alias.setdefault(str(row[0]), str(row[1]))
+    by_alias = _aliased_papers(conn, "alias", alias_stems.values(), filters, filter_params)
     for index, stem in alias_stems.items():
         if stem and found[index] is None:
             found[index] = by_alias.get(stem)

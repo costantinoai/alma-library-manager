@@ -22,7 +22,7 @@ from alma.core import addons
 from alma.core.author_names import parse_author_names, same_person_name, surname
 from alma.core.paper_updates import hand_edited_columns
 from alma.core.time import utcnow
-from alma.core.utils import doi_version, doi_work_stem, normalize_title_key
+from alma.core.utils import bare_openalex_work_id, doi_version, doi_work_stem, normalize_title_key
 
 logger = logging.getLogger(__name__)
 
@@ -1060,6 +1060,10 @@ PAPER_RELATIONS_DDL = """
 PAPER_RELATIONS_INDEX_DDL = (
     "CREATE INDEX IF NOT EXISTS idx_paper_relations_doi ON paper_relations(related_doi)"
 )
+#: `paper_relations.relation` of another OpenAlex record of the paper (its arXiv,
+#: OSF or eLife version under its own W id). For this relation ``related_doi``
+#: holds the bare W id (``W123``), never a DOI, so no DOI reader matches it.
+OPENALEX_ALIAS_RELATION = "openalex_alias"
 
 
 def record_paper_relations(
@@ -1074,11 +1078,15 @@ def record_paper_relations(
     A link to a paper that arrives later merges then, through `_settle_same_work`.
     One between two rows already here waits for the repair the user runs, so a
     background lookup can never make a merge on its own. Inside a write unit.
+    The key is the DOI work stem, or the bare W id for `OPENALEX_ALIAS_RELATION`.
     """
     now = utcnow().isoformat()
     written = 0
     for relation, doi in relations or []:
-        stem = doi_work_stem(doi)
+        if relation == OPENALEX_ALIAS_RELATION:
+            stem = bare_openalex_work_id(doi).upper()
+        else:
+            stem = doi_work_stem(doi)
         if stem:
             written += conn.execute(
                 "INSERT OR IGNORE INTO paper_relations "
