@@ -1124,6 +1124,12 @@ def delete_publication(
             lambda: library_app.soft_remove_from_library(db, str(root_id)),
             label="paper_delete",
         )
+        _log_paper_action(
+            db,
+            "remove",
+            f"Removed “{paper['title']}” from the Library",
+            {"paper_id": root_id, "title": paper["title"]},
+        )
 
         logger.info("Soft-removed paper: %s (ID: %s)", paper["title"], root_id)
 

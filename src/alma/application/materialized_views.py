@@ -959,28 +959,13 @@ def _enqueue_rebuild_internal(
     """Schedule the rebuild via APScheduler with operation_key dedup.
 
     Returns the new job_id, or ``None`` if a rebuild is already running
-    for this view.
+    for this view. Finding and publishing are one step
+    (:func:`alma.core.job_envelope.start_or_join`): of two callers at once,
+    one starts the rebuild.
     """
-    from alma.api.scheduler import (
-        find_active_job,
-        schedule_immediate,
-        set_job_status,
-    )
 
-    if find_active_job(view.operation_key) is not None:
-        return None
-
-    job_id = f"materialize_{view.key.replace(':', '_')}_{uuid.uuid4().hex[:8]}"
-
-    set_job_status(
-        job_id,
-        status="queued",
-        operation_key=view.operation_key,
-        trigger_source="auto",
-        started_at=utcnow().isoformat(),
-        message=f"Rebuilding {view.key}",
-    )
-    _set_rebuild_job_id(conn, view.key, job_id)
+    from alma.api.scheduler import set_job_status
+    from alma.core.job_envelope import start_or_join
 
     def _runner() -> dict:
         from alma.api.deps import open_db_connection
@@ -1007,11 +992,32 @@ def _enqueue_rebuild_internal(
             except Exception:
                 pass
 
+    def _runner_for(job_id: str):
+        # Marked before the hand-off: the runner clears the marker when it ends.
+        _set_rebuild_job_id(conn, view.key, job_id)
+        return _runner
+
+    # The new id is kept as soon as it exists, so a failed hand-off to the
+    # scheduler can still close its row.
+    minted: list[str] = []
     try:
-        schedule_immediate(job_id, _runner)
+        job_id, joined = start_or_join(
+            operation_key=view.operation_key,
+            job_id_prefix=f"materialize_{view.key.replace(':', '_')}",
+            trigger_source="auto",
+            queued_message=f"Rebuilding {view.key}",
+            runner_factory=_runner_for,
+            extra_status_fields={"started_at": utcnow().isoformat()},
+            before_publish=minted.append,
+        )
     except Exception:
         logger.exception("materialized_views: failed to schedule rebuild for %s", view.key)
-        set_job_status(job_id, status="failed", message=f"Could not schedule {view.key} refresh")
+        if minted:
+            set_job_status(
+                minted[0], status="failed", message=f"Could not schedule {view.key} refresh"
+            )
         _set_rebuild_job_id(conn, view.key, None)
+        return None
+    if joined:
         return None
     return job_id

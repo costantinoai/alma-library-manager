@@ -52,7 +52,6 @@ import logging
 import os
 import secrets as secrets_module
 import sqlite3
-import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -1063,12 +1062,8 @@ def start_check(db: sqlite3.Connection, connection_id: str, *, actor: str = "api
     What is tested is read here, once, so a value changed while the job waits
     cannot earn a verdict for itself. Raises :class:`CheckRefusedError`.
     """
-    from alma.api.scheduler import (
-        activity_envelope,
-        find_active_job,
-        schedule_immediate,
-        set_job_status,
-    )
+    from alma.api.scheduler import activity_envelope, get_job_status
+    from alma.core.job_envelope import start_or_join
 
     try:
         connection = get_connection(connection_id)
@@ -1087,28 +1082,32 @@ def start_check(db: sqlite3.Connection, connection_id: str, *, actor: str = "api
         raise CheckRefusedError(409, "External network access is off, so nothing can be checked.")
 
     operation_key = connection.operation_key
-    existing = find_active_job(operation_key)
-    if existing:
+
+    def _runner_for(job_id: str) -> Callable[[], dict[str, Any]]:
+        # The stamp is made for a check that starts, never for one that joins.
+        stamp = config_stamp(reading.stamp_parts, create=True)
+        return lambda: _run_check(connection, reading, stamp)
+
+    # Find and publish are one step: of two checks at once, one starts the job
+    # and the other joins it.
+    job_id, joined = start_or_join(
+        operation_key=operation_key,
+        job_id_prefix=f"connection_{connection.id}_check",
+        trigger_source="user",
+        queued_message=f"Checking {connection.label}",
+        runner_factory=_runner_for,
+        extra_status_fields={"actor": actor, "started_at": utcnow().isoformat()},
+    )
+    if job_id is None:
+        raise CheckRefusedError(503, "Scheduler unavailable; the check was not queued.")
+    if joined:
         return activity_envelope(
-            existing["job_id"],
-            status=str(existing.get("status") or "running"),
+            job_id,
+            status=str((get_job_status(job_id) or {}).get("status") or "running"),
             operation_key=operation_key,
             message=f"{connection.label} check already running",
             already_running=True,
         )
-
-    stamp = config_stamp(reading.stamp_parts, create=True)
-    job_id = f"connection_{connection.id}_check_{uuid.uuid4().hex[:10]}"
-    set_job_status(
-        job_id,
-        status="queued",
-        operation_key=operation_key,
-        trigger_source="user",
-        actor=actor,
-        started_at=utcnow().isoformat(),
-        message=f"Checking {connection.label}",
-    )
-    schedule_immediate(job_id, _run_check, connection, reading, stamp)
     return activity_envelope(
         job_id,
         status="queued",

@@ -1,7 +1,7 @@
 """AI status and configuration endpoints."""
 
 import sqlite3
-import uuid
+from functools import partial
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -19,6 +19,7 @@ from alma.ai.environment import (
 )
 from alma.api.deps import get_current_user, get_db
 from alma.core.db_write import run_write_unit
+from alma.core.operations.activity import record_foreground_action
 from alma.core.settings_helpers import upsert_discovery_setting
 from alma.core.sql_helpers import standalone_paper_sql, table_exists
 from alma.core.time import utcnow
@@ -1011,7 +1012,8 @@ def compute_embeddings(
     the active provider.
     """
     from alma.ai.providers import get_active_provider
-    from alma.api.scheduler import activity_envelope, find_active_job
+    from alma.api.scheduler import activity_envelope
+    from alma.core.job_envelope import start_or_join
 
     active_provider = get_active_provider(db)
     normalized_scope = str(scope or "missing_stale").strip().lower()
@@ -1035,10 +1037,21 @@ def compute_embeddings(
         )
 
     operation_key = "ai.compute_embeddings" if normalized_scope == "missing_stale" else f"ai.compute_embeddings.{normalized_scope}"
-    existing = find_active_job(operation_key)
-    if existing:
+    # Find and publish are one step: of two asks at once, one starts the job
+    # and the other joins it.
+    job_id, joined = start_or_join(
+        operation_key=operation_key,
+        job_id_prefix=f"compute_embeddings_{normalized_scope}",
+        trigger_source="user",
+        queued_message=f"AI embedding compute queued ({normalized_scope}); may use local CPU/GPU",
+        runner_factory=lambda jid: partial(_run_embedding_computation, jid, normalized_scope),
+        extra_status_fields={"started_at": utcnow().isoformat()},
+    )
+    if job_id is None:
+        raise HTTPException(status_code=503, detail="Scheduler unavailable; nothing was queued.")
+    if joined:
         env = activity_envelope(
-            str(existing.get("job_id") or ""),
+            job_id,
             status="already_running",
             operation_key=operation_key,
             message=f"Embedding computation already running ({normalized_scope})",
@@ -1052,26 +1065,6 @@ def compute_embeddings(
             scope=normalized_scope,
             message=env.get("message") or "Embedding computation already running",
         )
-
-    job_id = f"compute_embeddings_{normalized_scope}_{uuid.uuid4().hex[:8]}"
-
-    from alma.api.scheduler import schedule_immediate, set_job_status
-
-    set_job_status(
-        job_id,
-        status="queued",
-        operation_key=operation_key,
-        trigger_source="user",
-        message=f"AI embedding compute queued ({normalized_scope}); may use local CPU/GPU",
-        started_at=utcnow().isoformat(),
-    )
-
-    schedule_immediate(
-        job_id,
-        _run_embedding_computation,
-        job_id,
-        normalized_scope,
-    )
 
     env = activity_envelope(
         job_id,
@@ -1107,11 +1100,19 @@ def delete_inactive_embeddings(
     # Foreground write → gate it (BEGIN IMMEDIATE + writer gate + retry).
     deleted = run_write_unit(db, _delete_inactive, label="delete_inactive_embeddings")
 
+    message = f"Deleted {deleted} inactive embedding vectors."
+    # One Activity row records the delete, written after its own unit.
+    record_foreground_action(
+        db,
+        operation_key="ai.embeddings.delete_inactive",
+        message=message,
+        result={"active_model": active_model, "deleted": deleted},
+    )
     return DeleteInactiveEmbeddingsResponse(
         status="ok",
         active_model=active_model,
         deleted=deleted,
-        message=f"Deleted {deleted} inactive embedding vectors.",
+        message=message,
     )
 
 

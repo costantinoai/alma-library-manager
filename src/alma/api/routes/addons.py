@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-import uuid
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -202,12 +201,8 @@ def remove_addon(
     db: sqlite3.Connection = Depends(get_db),
     user: dict = Depends(get_current_user),
 ) -> dict[str, Any]:
-    from alma.api.scheduler import (
-        activity_envelope,
-        find_active_job,
-        schedule_immediate,
-        set_job_status,
-    )
+    from alma.api.scheduler import activity_envelope, set_job_status
+    from alma.core.job_envelope import start_or_join
 
     addon = _addon_or_404(addon_id)
     if payload.confirm != addon_id:
@@ -228,51 +223,57 @@ def remove_addon(
         )
 
     operation_key = addons.remove_operation_key(addon_id)
-    existing = find_active_job(operation_key)
-    if existing:
+
+    def _runner_for(job_id: str):
+        def _runner() -> None:
+            try:
+                summary = _run_remove(job_id, addon_id)
+                set_job_status(
+                    job_id,
+                    status="completed",
+                    finished_at=utcnow().isoformat(),
+                    processed=_REMOVE_PHASES,
+                    total=_REMOVE_PHASES,
+                    message=f"Removed {addon.name}",
+                    result=summary,
+                )
+            except Exception as exc:  # pragma: no cover - runner crash path
+                logger.exception("Removing add-on %s failed", addon_id)
+                set_job_status(
+                    job_id,
+                    status="failed",
+                    finished_at=utcnow().isoformat(),
+                    message=f"Removing {addon.name} failed",
+                    error=str(exc),
+                )
+
+        return _runner
+
+    # Find and publish are one step: of two removals at once, one starts the
+    # job and the other joins it.
+    job_id, joined = start_or_join(
+        operation_key=operation_key,
+        job_id_prefix=f"addon_remove_{addon_id}",
+        trigger_source="user",
+        queued_message=f"Queued removal of {addon.name}",
+        runner_factory=_runner_for,
+        log_message=f"Queued removal of {addon.name}",
+        extra_status_fields={
+            "actor": str(user.get("username") or "api_user"),
+            "started_at": utcnow().isoformat(),
+            "processed": 0,
+            "total": _REMOVE_PHASES,
+        },
+    )
+    if job_id is None:
+        raise HTTPException(status_code=503, detail="Scheduler unavailable; nothing was queued.")
+    if joined:
         return activity_envelope(
-            str(existing.get("job_id") or ""),
+            job_id,
             status="already_running",
             operation_key=operation_key,
             message=f"Removing {addon.name} is already running",
         )
-
-    job_id = f"addon_remove_{addon_id}_{uuid.uuid4().hex[:10]}"
-    set_job_status(
-        job_id,
-        status="queued",
-        operation_key=operation_key,
-        trigger_source="user",
-        actor=str(user.get("username") or "api_user"),
-        started_at=utcnow().isoformat(),
-        processed=0,
-        total=_REMOVE_PHASES,
-        message=f"Queued removal of {addon.name}",
-    )
-
-    def _runner() -> None:
-        try:
-            summary = _run_remove(job_id, addon_id)
-            set_job_status(
-                job_id,
-                status="completed",
-                finished_at=utcnow().isoformat(),
-                processed=_REMOVE_PHASES,
-                total=_REMOVE_PHASES,
-                message=f"Removed {addon.name}",
-                result=summary,
-            )
-        except Exception as exc:  # pragma: no cover - runner crash path
-            logger.exception("Removing add-on %s failed", addon_id)
-            set_job_status(
-                job_id,
-                status="failed",
-                finished_at=utcnow().isoformat(),
-                message=f"Removing {addon.name} failed",
-                error=str(exc),
-            )
-
-    schedule_immediate(job_id, _runner)
     return activity_envelope(
         job_id,
         status="queued",

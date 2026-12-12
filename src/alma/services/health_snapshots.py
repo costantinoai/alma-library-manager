@@ -14,6 +14,7 @@ import sqlite3
 import threading
 import uuid
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from typing import Any
 
 from alma.api.scheduler import BOOKKEEPING_OPERATION_PREFIXES, owns_job_thread
@@ -412,33 +413,10 @@ def request_refresh(*, delay_seconds: int = 2) -> None:
 def schedule_manual_refresh() -> dict[str, Any]:
     """Queue user-visible refresh and return scheduler Activity envelope."""
 
-    from alma.api.scheduler import (
-        activity_envelope,
-        find_active_job,
-        schedule_immediate,
-        set_job_status,
-    )
+    from alma.api.scheduler import activity_envelope, set_job_status
+    from alma.core.job_envelope import start_or_join
 
-    existing = find_active_job(HEALTH_REFRESH_OPERATION_KEY)
-    if existing:
-        return activity_envelope(
-            str(existing.get("job_id") or ""),
-            status="already_running",
-            operation_key=HEALTH_REFRESH_OPERATION_KEY,
-            message="Health assessment already refreshing",
-        )
-
-    job_id = f"health_refresh_{uuid.uuid4().hex[:10]}"
-    set_job_status(
-        job_id,
-        status="queued",
-        operation_key=HEALTH_REFRESH_OPERATION_KEY,
-        trigger_source="user",
-        started_at=utcnow().isoformat(),
-        message="Refreshing Health snapshots",
-    )
-
-    def _runner() -> None:
+    def _runner(job_id: str) -> None:
         try:
             set_job_status(
                 job_id,
@@ -463,7 +441,25 @@ def schedule_manual_refresh() -> dict[str, Any]:
                 error=f"{type(exc).__name__}: {exc}",
             )
 
-    schedule_immediate(job_id, _runner)
+    # Find and publish are one step: of two refreshes at once, one starts the
+    # job and the other joins it.
+    job_id, joined = start_or_join(
+        operation_key=HEALTH_REFRESH_OPERATION_KEY,
+        job_id_prefix="health_refresh",
+        trigger_source="user",
+        queued_message="Refreshing Health snapshots",
+        runner_factory=lambda jid: partial(_runner, jid),
+        extra_status_fields={"started_at": utcnow().isoformat()},
+    )
+    if job_id is None:
+        raise RuntimeError("Scheduler unavailable; the Health refresh was not queued")
+    if joined:
+        return activity_envelope(
+            job_id,
+            status="already_running",
+            operation_key=HEALTH_REFRESH_OPERATION_KEY,
+            message="Health assessment already refreshing",
+        )
     return activity_envelope(
         job_id,
         status="queued",
