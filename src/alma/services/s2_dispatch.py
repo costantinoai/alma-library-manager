@@ -338,7 +338,7 @@ def select_due_papers(
         return conn.execute(
             f"""
             SELECT p.id, p.title, p.doi, p.semantic_scholar_id, p.pmid, p.pmcid, p.mag_id,
-                   p.abstract, es.status AS s2_status
+                   p.abstract, es.status AS s2_status, es.requested_by_job_id
             FROM papers p
             LEFT JOIN paper_enrichment_status es
               ON es.paper_id = p.id AND es.source = ? AND es.purpose = ?
@@ -523,6 +523,103 @@ def _apply_answer(
     return f"vector_{vector}"
 
 
+_ASKED_AGAIN_OUTCOMES = frozenset({"identity_changed", "deferred", "rate_limited", "apply_error"})
+"""Outcomes after which the paper is asked again: its requester stays recorded."""
+
+
+def _clear_requester(conn: sqlite3.Connection, paper_id: str) -> None:
+    """Forget who asked for the paper's S2 work. Caller holds the write unit."""
+    conn.execute(
+        "UPDATE paper_enrichment_status SET requested_by_job_id = NULL "
+        "WHERE paper_id = ? AND source = ? AND purpose = ?",
+        (paper_id, S2_SOURCE, METADATA_PURPOSE),
+    )
+
+
+def _record_parents(job_id: str, by_parent: dict[str, Counter[str]]) -> None:
+    """One completed Activity row under each operation whose papers went out in this request.
+
+    Activity nests a job under one parent; a request carries the papers of
+    several operations (two follows, an import), so each of them gets its own
+    child row with its own counts and the dispatch job's id (ledger 120 step 5).
+    Written after the request's write unit, through the scheduler's connection.
+    """
+    if not by_parent:
+        return
+    from alma.api.scheduler import set_job_status
+
+    now = utcnow().isoformat()
+    for parent, counts in by_parent.items():
+        result = {k: int(v) for k, v in counts.items()}
+        result["dispatch_job_id"] = job_id
+        set_job_status(
+            f"{DISPATCH_JOB_PREFIX}_part_{uuid.uuid4().hex[:10]}",
+            status="completed",
+            operation_key=DISPATCH_OPERATION_KEY,
+            trigger_source="auto:s2_dispatch",
+            parent_job_id=parent,
+            message=f"Semantic Scholar ({job_id}): " + _summary_text(counts),
+            result=result,
+            started_at=now,
+            finished_at=now,
+        )
+
+
+def note_requester(paper_ids: list[str], parent_job_id: str) -> None:
+    """Record that ``parent_job_id`` asked for these papers' S2 work, in its own write unit.
+
+    Stored on the paper's S2 metadata row (`requested_by_job_id`), so the
+    attribution survives a restart before the request. A paper without a row
+    gets its due ``pending`` row for its current ids. Runs after the producer's
+    commit (it opens its own connection).
+    """
+    from alma.api.deps import open_db_connection
+    from alma.core.db_write import run_write_unit
+
+    ids = normalize_id_list(paper_ids)
+    if not ids:
+        return
+    conn = open_db_connection()
+    try:
+
+        def _unit() -> None:
+            marks = ",".join("?" for _ in ids)
+            conn.execute(
+                f"UPDATE paper_enrichment_status SET requested_by_job_id = ? "
+                f"WHERE source = ? AND purpose = ? AND paper_id IN ({marks})",
+                (parent_job_id, S2_SOURCE, METADATA_PURPOSE, *ids),
+            )
+            conn.execute(
+                f"""
+                INSERT INTO paper_enrichment_status (
+                    paper_id, source, purpose, lookup_key, fields_key, status,
+                    attempts, updated_at, requested_by_job_id
+                )
+                SELECT p.id, ?, ?, {s2_lookup_key_sql('p')}, ?, 'pending', 0, ?, ?
+                FROM papers p
+                WHERE p.id IN ({marks}) AND {s2_channel_sql('p')}
+                  AND NOT EXISTS (
+                      SELECT 1 FROM paper_enrichment_status es
+                      WHERE es.paper_id = p.id AND es.source = ? AND es.purpose = ?
+                  )
+                """,
+                (
+                    S2_SOURCE,
+                    METADATA_PURPOSE,
+                    S2_FIELDS_KEY,
+                    utcnow().isoformat(),
+                    parent_job_id,
+                    *ids,
+                    S2_SOURCE,
+                    METADATA_PURPOSE,
+                ),
+            )
+
+        run_write_unit(conn, _unit, label="s2_dispatch requester")
+    finally:
+        conn.close()
+
+
 def run_slice(
     conn: sqlite3.Connection,
     rows: list[sqlite3.Row],
@@ -572,19 +669,26 @@ def run_slice(
         )
         summary["requests"] += 1 if ids else 0
         outcomes: Counter[str] = Counter()
+        by_parent: dict[str, Counter[str]] = {}
         take_centroid_refresh_counts()  # count only this unit's refresh
         with write_section(conn, label="s2_dispatch apply"):
             for row in part:
-                outcomes[
-                    _apply_answer(
-                        conn,
-                        row,
-                        lookup_ids=lookup_ids[str(row["id"])],
-                        fetched=fetched,
-                        terminal=terminal,
-                        retryable=retryable,
-                    )
-                ] += 1
+                outcome = _apply_answer(
+                    conn,
+                    row,
+                    lookup_ids=lookup_ids[str(row["id"])],
+                    fetched=fetched,
+                    terminal=terminal,
+                    retryable=retryable,
+                )
+                outcomes[outcome] += 1
+                parent = str(row["requested_by_job_id"] or "")
+                if parent:
+                    by_parent.setdefault(parent, Counter()).update({outcome: 1, "sent": 1})
+                    if outcome not in _ASKED_AGAIN_OUTCOMES:
+                        # A final answer ends the attribution; a deferred paper keeps
+                        # its parent for the request that answers it.
+                        _clear_requester(conn, str(row["id"]))
         outcomes["sent"] = len(part)
         summary.update(outcomes)
         summary.update(take_centroid_refresh_counts())
@@ -594,6 +698,7 @@ def run_slice(
             step="s2_request",
             data={"lookup_ids": len(ids), **dict(outcomes)},
         )
+        _record_parents(job_id, by_parent)
         if stopped:
             # S2 refused the request itself (the log says why, once): the next
             # request would be refused too, so the rest gets the clock unsent.
@@ -755,6 +860,7 @@ def request_s2_dispatch(
     *,
     reason: str,
     parent_job_id: str | None = None,
+    paper_ids: list[str] | None = None,
     delay_seconds: float | None = None,
 ) -> str | None:
     """Wake the dispatcher: the one call every producer of S2 work makes, after its commit.
@@ -763,10 +869,14 @@ def request_s2_dispatch(
     ends; otherwise a job starts `COALESCE_SECONDS` later (``delay_seconds``
     overrides), so arrivals of the same moment go out together. The live job is
     the one THIS process runs: an Activity row left ``running`` by a process
-    that died does not swallow the wake. Returns the job id, ``None`` when the
-    scheduler cannot be loaded (a CLI).
+    that died does not swallow the wake. ``paper_ids`` with ``parent_job_id``:
+    the papers are attributed to that operation (:func:`note_requester`), which
+    gets its own child row after each request that carries them. Returns the
+    job id, ``None`` when the scheduler cannot be loaded (a CLI).
     """
     global _woken_while_running
+    if paper_ids and parent_job_id:
+        note_requester(paper_ids, parent_job_id)
     with _lock:
         if _live_job_id is not None:
             _woken_while_running = True

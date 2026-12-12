@@ -2372,6 +2372,16 @@ def _m_0073_drop_settings_without_a_control(conn: sqlite3.Connection) -> None:
     )
 
 
+def _m_0074_s2_requested_by_job_id(conn: sqlite3.Connection) -> None:
+    """``paper_enrichment_status.requested_by_job_id``: the operation that asked for the row's work.
+
+    The S2 dispatcher packs the papers of several operations into one request
+    and writes one Activity child row under each of them (ledger 120 step 5).
+    Existing rows stay NULL: who asked for them before this column is not known.
+    """
+    _add_columns(conn, "paper_enrichment_status", {"requested_by_job_id": "TEXT"})
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "papers_columns", _m_0001_papers_columns),
     (2, "papers_status_relabels", _m_0002_papers_status_relabels),
@@ -2446,6 +2456,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (71, "drop_dead_tables", _m_0071_drop_dead_tables),
     (72, "papers_edited_fields", _m_0072_papers_edited_fields),
     (73, "drop_settings_without_a_control", _m_0073_drop_settings_without_a_control),
+    (74, "s2_requested_by_job_id", _m_0074_s2_requested_by_job_id),
 ]
 
 #: The schema version a fully-migrated (or freshly-bootstrapped) DB carries.

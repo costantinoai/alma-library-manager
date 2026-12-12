@@ -299,7 +299,11 @@ def schedule_post_hydration_chain(
     chain_id = chain_id or _new_chain_id()
     target_ids = normalize_id_list(target_paper_ids)
     if has_due_papers(conn, target_paper_ids=target_ids or None):
-        job_id = request_s2_dispatch(reason=trigger_reason, parent_job_id=parent_job_id)
+        # The run's own papers are attributed to it: Activity shows a child row
+        # under it for each S2 request that carries them (ledger 120 step 5).
+        job_id = request_s2_dispatch(
+            reason=trigger_reason, parent_job_id=parent_job_id, paper_ids=target_ids or None
+        )
         return {
             "chain_id": chain_id,
             "scheduled_jobs": [],
