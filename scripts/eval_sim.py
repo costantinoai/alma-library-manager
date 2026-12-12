@@ -21,6 +21,19 @@ frontier, the shipped weights; the corpus and its vectors stay), and has:
   one, and the truth is drawn again) and an optional **quiet** spell (no
   verdict in the middle third of the rounds).
 
+The taste may also be one the vectors do not carry (``taste=``): liked authors
+or venues drawn at random (``author``, ``venue``), a semantic taste mixed with
+liked authors (``mixed``; ``correlated`` when those authors come from the
+semantic region, so two families move together), bridge-positive (moderately
+close and citation-linked to the Library) or near-noise (close but unlinked
+papers disliked), ``branches`` (one centroid per branch, each with its own kind
+of taste, every truth work labelled with its branch), or ``known-<family>``
+(the truth is the first pool rescored with that family's weight planted up: a
+policy must move towards it, and one that always holds fails by construction).
+``reject=venue|author`` adds structured noise (one whole group always
+disliked), ``missing=citation`` removes the citation data from the copy, and a
+Library of size 0 is the cold start.
+
 A round is one real refresh of the Library lens (``refresh_lens_recommendations``,
 offline, with one exploration seed per round shared by every user and policy),
 scored with the family weights the **weight policy** returns for that round.
@@ -53,16 +66,21 @@ fixed exposure budget and does not collapse when an arm judged its truth
 away), first-screen relevance, the weight moves, holds and rollbacks, and
 the users that lose against the defaults.
 
-Two grids (``--grid``): ``baseline`` (the step-3 baseline, small) and ``gate``
-(the design's gate: wider, at least 8 users and 8 rounds). Two disjoint seed
-sets (``--seeds``): ``tuning`` to choose constants and ``fresh`` to read the pass.
+Three grids (``--grid``): ``baseline`` (the step-3 baseline, small), ``gate``
+(the design's gate: wider, at least 8 users and 8 rounds, with Codex's
+final-round scenarios) and ``smoke`` (every scenario the baseline lacks, one
+user, two rounds). An arm (``--policy``) is a weight policy and an optional
+Recommendation Mode, ``<policy>[@<mode>]``: ``defaults`` (shipped),
+``defaults@explore`` (fixed edge share, baseline weights), ``product@balanced``
+(the product's own weights, where a learned policy acts, composition fixed).
+Two disjoint seed sets (``--seeds``): ``tuning`` to choose constants and ``fresh`` to read the pass.
 
 Usage (offline guard, local ONNX model, torch blocked as on the Raspberry Pi image):
     PYTHONPATH=$HOME/.cache/alma-124/guard EVAL_BLOCK_TORCH=1 \\
     ALMA_ONNX_MODEL_DIR=$HOME/.cache/alma-onnx/specter2-onnx-fp32 \\
     .venv/bin/python scripts/eval_sim.py --db <backup>/scholar.db --out <dir> \\
-        [--work <dir>] [--grid baseline|gate] [--seeds tuning|fresh]
-        [--scenario 20:high:0.1[:drift][:quiet] ...] [--users N] [--rounds N] [--policy defaults]
+        [--work <dir>] [--grid baseline|gate|smoke] [--seeds tuning|fresh] [--scenario 150:high:0.1:taste=author ...]
+        [--users N] [--rounds N] [--policy defaults@explore ...]
 
 Point ``--db`` at a backup, never at a live database: it is opened immutable
 and copied once per user and policy. Results: ``<out>/report.md`` and
@@ -121,7 +139,21 @@ LAPTOP_SETTINGS = {"ai.python_env_type": "system"}
 DRAIN_TIMEOUT_S = 600  # a round's background work must end within this
 RANDOM_NOISE = 0.5  # the random control user: a verdict flipped with even odds ignores the taste
 RECOVERY_TOLERANCE = 0.05  # recall counts as recovered within this of its pre-drift mean
-SCENARIO_OPTIONS = ("drift", "quiet")  # in this order after the noise
+FLAGS = ("drift", "quiet")  # scenario switches, first after the noise, in this order
+# Valued scenario options after the switches, in this order (``taste=author`` and so on).
+VALUED_OPTIONS = ("taste", "reject", "missing")
+# What decides the user's truth and verdicts (section "the synthetic user" for each).
+TASTES = ("semantic", "author", "venue", "mixed", "correlated", "bridge", "near-noise", "branches")
+KNOWN_PREFIX = "known-"  # taste=known-<family>: truth from the ranker with one family planted up
+GROUP_KINDS = ("author", "venue")  # groups a user may like or reject as a whole
+MISSING_FAMILIES = ("citation",)  # families whose data a scenario may remove from the copy
+MIN_GROUP_PAPERS = 5  # an author or venue the user may like has at least this many papers
+JITTER = 0.5  # inside the same liked-group count, a paper's taste adds a draw below this
+BRIDGE_BAND = (0.80, 0.97)  # semantic percentiles of a bridge paper: moderately close, not close
+BRANCH_KINDS = ("semantic", "author", "venue")  # the taste of each centroid's branch, in order
+BRANCH_MIN_GROUP_PAPERS = 2  # inside one branch's region, a liked group has this many papers
+KNOWN_UP = ORACLE_UP  # the planted family's default weight is multiplied by this
+KNOWN_MIN_SHIFT = 0.1  # recovered: the planted family's share rose by this fraction at least
 IMPRESSION = {"surface": "discovery_card", "sort_mode": "relevance"}  # how the user saw a card
 DEFAULT_SCENARIOS = (
     "20:none:0.1",
@@ -141,9 +173,33 @@ GATE_SCENARIOS = (
     "20:low:0.1:drift",
     "150:high:0.1:quiet",
     "5:low:0.1",
+    *(
+        # Codex's final-round scenarios (tasks/132/codex/01_codex_plan.md section 5):
+        # tastes the vectors do not carry, predeclared bridge and near-noise truth,
+        # structured noise, correlated and missing families, a known answer, branches
+        # with their own tastes, and the empty Library.
+        "150:high:0.1:taste=author",
+        "150:high:0.1:taste=venue",
+        "150:high:0.1:taste=mixed",
+        "150:high:0.1:taste=correlated",
+        "150:high:0.1:taste=bridge",
+        "150:high:0.1:taste=near-noise",
+        "150:high:0.1:reject=venue",
+        "150:high:0.1:reject=author",
+        "150:high:0.1:missing=citation",
+        "150:high:0.1:taste=known-citation",
+        "150:high:0.1:taste=branches",
+        "0:low:0.1",
+    ),
 )
+# The smoke: every scenario the baseline lacks once, tiny (one user, two rounds).
+SMOKE_SCENARIOS = tuple(s for s in GATE_SCENARIOS if s not in DEFAULT_SCENARIOS)
 # Grid name: (scenarios, users, rounds); --users and --rounds override the last two.
-GRIDS = {"baseline": (DEFAULT_SCENARIOS, 2, 4), "gate": (GATE_SCENARIOS, 8, 8)}
+GRIDS = {
+    "baseline": (DEFAULT_SCENARIOS, 2, 4),
+    "gate": (GATE_SCENARIOS, 8, 8),
+    "smoke": (SMOKE_SCENARIOS, 1, 2),
+}
 # First user seed of each set. The sets never meet: tuning holds 0 .. FRESH-1, fresh the rest,
 # and the round's exploration draw is shifted the same way. Tuning keeps the baseline's seeds.
 SEED_SETS = {"tuning": 0, "fresh": 1_000_000}
@@ -154,11 +210,14 @@ SEED_SETS = {"tuning": 0, "fresh": 1_000_000}
 
 @dataclass(frozen=True)
 class Scenario:
-    """One user state: Library size, interaction rate, verdict noise, taste drift.
+    """One user state: Library size, interaction rate, verdict noise, then the options.
 
     ``random`` marks the control user whose verdicts ignore its taste (noise
     :data:`RANDOM_NOISE`); ``quiet`` a user who gives no verdict in the middle
-    third of the rounds (:func:`quiet_rounds`).
+    third of the rounds (:func:`quiet_rounds`); ``taste`` what decides its truth
+    (:data:`TASTES`, or ``known-<family>``); ``reject`` a group kind of which one
+    whole group is always disliked (structured noise); ``missing`` a ranker
+    family whose data the copy loses.
     """
 
     size: int
@@ -167,50 +226,122 @@ class Scenario:
     drift: bool
     random: bool = False
     quiet: bool = False
+    taste: str = "semantic"
+    reject: str | None = None
+    missing: str | None = None
 
     @property
-    def _options(self) -> list[str]:
-        """The options set, in :data:`SCENARIO_OPTIONS` order."""
-        return [o for o in SCENARIO_OPTIONS if getattr(self, o)]
+    def planted(self) -> str | None:
+        """The planted family of a known-answer taste, else None."""
+        return (
+            self.taste.removeprefix(KNOWN_PREFIX) if self.taste.startswith(KNOWN_PREFIX) else None
+        )
+
+    @property
+    def _options(self) -> list[tuple[str, str | None]]:
+        """The options set, in order: switches (no value), then valued ones (the default taste left out)."""
+        flags = [(o, None) for o in FLAGS if getattr(self, o)]
+        valued = [(o, getattr(self, o)) for o in VALUED_OPTIONS]
+        return flags + [(o, v) for o, v in valued if v not in (None, "semantic")]
 
     @property
     def name(self) -> str:
-        """A readable key, e.g. ``S150-high-n0.1-drift`` or ``S150-high-random``."""
+        """A readable key, e.g. ``S150-high-n0.1-drift`` or ``S150-high-n0.1-taste-author``."""
         noise = "random" if self.random else f"n{self.noise:g}"
-        return "-".join([f"S{self.size}", self.rate, noise, *self._options])
+        options = [o if v is None else f"{o}-{v}" for o, v in self._options]
+        return "-".join([f"S{self.size}", self.rate, noise, *options])
 
     @property
     def text(self) -> str:
         """The scenario as :func:`parse_scenario` reads it."""
         noise = "random" if self.random else f"{self.noise:g}"
-        return ":".join([str(self.size), self.rate, noise, *self._options])
+        options = [o if v is None else f"{o}={v}" for o, v in self._options]
+        return ":".join([str(self.size), self.rate, noise, *options])
+
+
+def _known_taste(taste: str) -> bool:
+    """Whether ``taste`` is ``known-<family>`` with a ranker family."""
+    from alma.application.discovery.ranker import FAMILY_SPECS
+
+    family = taste.removeprefix(KNOWN_PREFIX)
+    return taste.startswith(KNOWN_PREFIX) and family in {spec.key for spec in FAMILY_SPECS}
+
+
+def _scenario_conflict(s: Scenario) -> str | None:
+    """Why the options of ``s`` cannot go together, or None."""
+    linked = s.taste in ("bridge", "near-noise")
+    if s.drift and s.taste != "semantic":
+        return "drift moves the taste's centroids: semantic taste only"
+    if linked and s.missing == "citation":
+        return f"a {s.taste} truth needs the citations"
+    if (linked or s.planted) and s.size < 1:
+        return f"a {s.taste} truth needs a Library"
+    if s.taste == "branches" and s.size < len(BRANCH_KINDS):
+        return f"branches need at least {len(BRANCH_KINDS)} Library papers"
+    return None
 
 
 def parse_scenario(text: str) -> Scenario:
-    """Read ``size:rate:noise[:drift][:quiet]`` (rate one of :data:`RATES_PER_MONTH`).
+    """Read ``size:rate:noise[:drift][:quiet][:taste=T][:reject=K][:missing=F]``.
 
-    The noise is a probability, or ``random`` for the control user whose
-    verdicts are independent of its taste.
+    ``rate`` is one of :data:`RATES_PER_MONTH`; the noise is a probability, or
+    ``random`` for the control user whose verdicts are independent of its
+    taste. ``T`` is one of :data:`TASTES` or ``known-<ranker family>``, ``K``
+    one of :data:`GROUP_KINDS`, ``F`` one of :data:`MISSING_FAMILIES`. Options
+    come at most once each, in this order. A size of 0 is the empty Library.
 
     Raises
     ------
     SystemExit
-        On a malformed scenario.
+        On a malformed scenario or options that cannot go together.
     """
     parts = text.split(":")
-    options = parts[3:]
-    # Options come at most once each, in the documented order.
-    if len(parts) < 3 or options != [o for o in SCENARIO_OPTIONS if o in options]:
-        raise SystemExit(f"scenario {text!r}: expected size:rate:noise[:drift][:quiet]")
+    usage = "size:rate:noise[:drift][:quiet][:taste=T][:reject=K][:missing=F]"
+    if len(parts) < 3:
+        raise SystemExit(f"scenario {text!r}: expected {usage}")
+    keys, values = [], {}
+    for option in parts[3:]:
+        key, _, value = option.partition("=")
+        keys.append(key)
+        values[key] = value
+    order = [*FLAGS, *VALUED_OPTIONS]
+    # Each option once, in the documented order; switches without a value, the rest with one.
+    if keys != sorted(set(keys), key=lambda k: order.index(k) if k in order else -1) or any(
+        k not in order or (k in FLAGS) == bool(values[k]) for k in keys
+    ):
+        raise SystemExit(f"scenario {text!r}: expected {usage}")
     random_verdicts = parts[2] == "random"
     size, rate = int(parts[0]), parts[1]
     noise = RANDOM_NOISE if random_verdicts else float(parts[2])
-    if size < 1 or rate not in RATES_PER_MONTH or not 0.0 <= noise <= 1.0:
+    taste = values.get("taste", "semantic")
+    if (
+        size < 0
+        or rate not in RATES_PER_MONTH
+        or not 0.0 <= noise <= 1.0
+        or not (taste in TASTES or _known_taste(taste))
+        or values.get("reject", GROUP_KINDS[0]) not in GROUP_KINDS
+        or values.get("missing", MISSING_FAMILIES[0]) not in MISSING_FAMILIES
+    ):
         raise SystemExit(
-            f"scenario {text!r}: size >= 1, rate in {sorted(RATES_PER_MONTH)}, "
-            "0 <= noise <= 1 or random"
+            f"scenario {text!r}: size >= 0, rate in {sorted(RATES_PER_MONTH)}, 0 <= noise <= 1 "
+            f"or random, taste in {list(TASTES)} or known-<family>, reject in {list(GROUP_KINDS)}, "
+            f"missing in {list(MISSING_FAMILIES)}"
         )
-    return Scenario(size, rate, noise, "drift" in options, random_verdicts, "quiet" in options)
+    scenario = Scenario(
+        size,
+        rate,
+        noise,
+        "drift" in keys,
+        random_verdicts,
+        "quiet" in keys,
+        taste,
+        values.get("reject"),
+        values.get("missing"),
+    )
+    conflict = _scenario_conflict(scenario)
+    if conflict:
+        raise SystemExit(f"scenario {text!r}: {conflict}")
+    return scenario
 
 
 def user_seed(seed_set: str, user: int) -> int:
@@ -294,19 +425,242 @@ def draw_library(
 
 
 def hidden_truth(works: dict[str, float], size: int) -> tuple[set[str], float]:
-    """The ``size`` best works by taste (ties by work key) and the taste of the last one.
+    """The ``size`` best liked works by taste (ties by work key) and the taste of the last one.
+
+    A work the taste does not like at all (-inf) is never truth.
 
     Raises
     ------
     SystemExit
-        When fewer works are available.
+        When fewer liked works are available.
     """
-    if len(works) < size:
+    liked = {w: t for w, t in works.items() if np.isfinite(t)}
+    if len(liked) < size:
         raise SystemExit(
-            f"the truth needs {size} admissible works with a vector; {len(works)} found"
+            f"the truth needs {size} liked admissible works with a vector; {len(liked)} found"
         )
-    best = sorted(works.items(), key=lambda item: (-item[1], item[0]))[:size]
+    best = sorted(liked.items(), key=lambda item: (-item[1], item[0]))[:size]
     return {w for w, _ in best}, float(best[-1][1])
+
+
+# ── tastes the vectors do not carry ─────────────────────────────────────────
+
+
+def percentile(scores: np.ndarray) -> np.ndarray:
+    """Each value's percentile rank in (0, 1] (ties share their mean rank; -inf ranks lowest)."""
+    from scipy.stats import rankdata
+
+    return rankdata(scores, method="average") / len(scores)
+
+
+def mix(*scores: np.ndarray) -> np.ndarray:
+    """A taste made of several: the mean of their percentiles, so no part's scale dominates."""
+    return np.mean([percentile(s) for s in scores], axis=0)
+
+
+def paper_groups(conn: sqlite3.Connection, row_of: dict[str, int], kind: str) -> list[list[str]]:
+    """Per vector row, its authors (OpenAlex ids) or its venue (lower-cased), as group keys.
+
+    Parameters
+    ----------
+    conn : sqlite3.Connection
+        The copy.
+    row_of : dict[str, int]
+        Paper id to its row in the corpus vectors.
+    kind : str
+        ``author`` or ``venue`` (:data:`GROUP_KINDS`).
+
+    Returns
+    -------
+    list[list[str]]
+        One list per row, in row order; empty when the paper has none.
+    """
+    sql = {
+        "author": "SELECT paper_id, openalex_id FROM publication_authors "
+        "WHERE openalex_id IS NOT NULL AND openalex_id != ''",
+        "venue": "SELECT id, lower(trim(journal)) FROM papers "
+        "WHERE journal IS NOT NULL AND trim(journal) != ''",
+    }[kind]
+    groups: list[list[str]] = [[] for _ in range(len(row_of))]
+    for paper_id, key in conn.execute(sql):
+        if paper_id in row_of and key not in groups[row_of[paper_id]]:
+            groups[row_of[paper_id]].append(key)
+    return groups
+
+
+def draw_liked(
+    groups: list[list[str]],
+    need: int,
+    min_papers: int,
+    rng: np.random.Generator,
+    among: set[str] | None = None,
+) -> set[str]:
+    """Groups the user likes: drawn at random among those with ``min_papers`` papers (and in
+    ``among`` when given), until their papers cover ``need`` rows. The draw never reads the vectors.
+
+    Raises
+    ------
+    SystemExit
+        When every eligible group together covers fewer than ``need`` rows.
+    """
+    rows_of: dict[str, set[int]] = {}
+    for row, keys in enumerate(groups):
+        for key in keys:
+            rows_of.setdefault(key, set()).add(row)
+    eligible = sorted(
+        k
+        for k, rows in rows_of.items()
+        if len(rows) >= min_papers and (among is None or k in among)
+    )
+    liked: set[str] = set()
+    covered: set[int] = set()
+    # One eligible group after the other in a random order, until enough papers are liked.
+    for i in rng.permutation(len(eligible)):
+        if len(covered) >= need:
+            break
+        liked.add(eligible[i])
+        covered |= rows_of[eligible[i]]
+    if len(covered) < need:
+        raise SystemExit(
+            f"the liked groups cover {len(covered)} papers; the taste needs {need} "
+            f"(groups with at least {min_papers} papers)"
+        )
+    return liked
+
+
+def group_scores(groups: list[list[str]], liked: set[str], rng: np.random.Generator) -> np.ndarray:
+    """Per row: how many liked groups the paper has, plus a draw below :data:`JITTER`.
+
+    The draw orders the papers inside one count (the user likes some papers of a
+    venue more than others, not by topic) and never across counts. A paper with
+    no liked group is not liked at all (-inf).
+    """
+    counts = np.array([len(liked.intersection(keys)) for keys in groups], dtype=float)
+    scores = counts + rng.uniform(0.0, JITTER, size=len(groups))
+    scores[counts == 0] = -np.inf
+    return scores
+
+
+def citation_links(
+    conn: sqlite3.Connection, paper_ids: list[str], row_of: dict[str, int]
+) -> np.ndarray:
+    """Per vector row, its direct citations with the papers ``paper_ids``, both ways.
+
+    A paper citing a Library paper and one a Library paper cites both count
+    (once per citation); the Library papers themselves count 0.
+    """
+    links = np.zeros(len(row_of))
+    if not paper_ids:
+        return links
+    marks = ",".join("?" * len(paper_ids))
+    # Outgoing: the Library cites it. Incoming: it cites a Library paper (references
+    # store the cited work's number without its W).
+    rows = conn.execute(
+        "SELECT rp.id FROM publication_references pr "
+        "JOIN papers rp ON rp.openalex_id = 'W' || pr.referenced_work_id "
+        f"WHERE pr.paper_id IN ({marks}) "
+        "UNION ALL SELECT pr.paper_id FROM papers lp JOIN publication_references pr "
+        "ON pr.referenced_work_id = CAST(SUBSTR(lp.openalex_id, 2) AS INTEGER) "
+        f"WHERE lp.id IN ({marks}) AND lp.openalex_id LIKE 'W%'",
+        [*paper_ids, *paper_ids],
+    ).fetchall()
+    library = set(paper_ids)
+    for (paper_id,) in rows:
+        if paper_id in row_of and paper_id not in library:
+            links[row_of[paper_id]] += 1
+    return links
+
+
+def bridge_scores(semantic: np.ndarray, links: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    """Bridge-positive taste: liked when moderately close (:data:`BRIDGE_BAND` percentiles of
+    ``semantic``) and citation-linked to the Library; more links first, a draw inside."""
+    pct = percentile(semantic)
+    low, high = BRIDGE_BAND
+    scores = links + rng.uniform(0.0, JITTER, size=len(links))
+    scores[(links == 0) | (pct < low) | (pct >= high)] = -np.inf
+    return scores
+
+
+def near_noise_scores(semantic: np.ndarray, links: np.ndarray) -> np.ndarray:
+    """Near-noise taste: the semantic taste, but a paper with no citation link to the Library
+    is not liked however close it is."""
+    return np.where(links > 0, semantic, -np.inf)
+
+
+def rejected_group(groups: list[list[str]], truth_rows: list[int]) -> str:
+    """The group (venue or author) most frequent among the truth rows (ties by key)."""
+    counts: dict[str, int] = {}
+    for row in truth_rows:
+        for key in groups[row]:
+            counts[key] = counts.get(key, 0) + 1
+    if not counts:
+        raise SystemExit("no truth work has a group to reject")
+    return min(counts, key=lambda k: (-counts[k], k))
+
+
+def branch_taste(
+    unit: np.ndarray,
+    centroids: np.ndarray,
+    groups: dict[str, list[list[str]]],
+    size: int,
+    rng: np.random.Generator,
+) -> dict[str, Any]:
+    """A user whose branches like different things: one region and kind per centroid.
+
+    Region k holds the papers nearest centroid k; its kind is
+    ``BRANCH_KINDS[k]``: the cosine to the centroid, or liked authors, or liked
+    venues drawn among the region's own papers. A paper's taste is its
+    percentile inside its region's kind (the best over regions it is in), so the
+    kinds share one scale. The Library takes ``size`` papers split over the
+    regions, each part from the best of its own kind.
+
+    Parameters
+    ----------
+    unit : numpy.ndarray
+        Shape ``(n, d)``: the corpus vectors, unit length.
+    centroids : numpy.ndarray
+        Shape ``(len(BRANCH_KINDS), d)``.
+    groups : dict[str, list[list[str]]]
+        :func:`paper_groups` per kind of :data:`GROUP_KINDS`.
+    size : int
+        Library size.
+    rng : numpy.random.Generator
+        Draws the liked groups and the Library.
+
+    Returns
+    -------
+    dict[str, Any]
+        ``scores`` (per row, -inf when not liked), ``region`` (per row, the
+        liked paper's region, -1 otherwise) and ``library`` (rows).
+    """
+    shares = [
+        size // len(BRANCH_KINDS) + (k < size % len(BRANCH_KINDS)) for k in range(len(BRANCH_KINDS))
+    ]
+    scores = np.full(len(unit), -np.inf)
+    region = np.full(len(unit), -1)
+    library: list[int] = []
+    for k, (kind, share) in enumerate(zip(BRANCH_KINDS, shares, strict=True)):
+        # The region: twice what its Library part and a truth need, nearest the centroid first.
+        need = LIBRARY_REGION * share + TRUTH_SIZE
+        rows = np.argsort(-(unit @ centroids[k]), kind="stable")[: 2 * need]
+        if kind == "semantic":
+            part = unit[rows] @ centroids[k]
+        else:
+            local = [groups[kind][r] for r in rows]
+            part = group_scores(local, draw_liked(local, need, BRANCH_MIN_GROUP_PAPERS, rng), rng)
+        liked = np.isfinite(part)
+        # Percentile among the region's liked papers, so every kind reads on (0, 1].
+        pct = np.full(len(rows), -np.inf)
+        pct[liked] = percentile(part[liked])
+        better = pct > scores[rows]
+        scores[rows[better]] = pct[better]
+        region[rows[better]] = k
+        # The Library part: drawn from the best of this kind, never a paper another part took.
+        taken = set(library)
+        best = [r for r in rows[np.argsort(-part, kind="stable")] if r not in taken]
+        best = best[: LIBRARY_REGION * share]
+        library += [int(r) for r in rng.choice(best, size=share, replace=False)]
+    return {"scores": scores, "region": region, "library": sorted(library)}
 
 
 def examined_positions(n_cards: int, budget: int, rng: np.random.Generator) -> list[int]:
@@ -334,6 +688,23 @@ def verdict(relevant: bool, noise: float, rng: np.random.Generator) -> str:
     if rng.random() < noise:
         relevant = not relevant
     return "like" if relevant else "dislike"
+
+
+def judge(user: dict[str, Any], paper_id: str, noise: float, rng: np.random.Generator) -> str:
+    """The user's verdict on one card: its taste against the truth cutoff, then noise, then rejection.
+
+    A card without a vector cannot match the taste: the user finds it off-topic.
+    A card of the rejected group (``user["rejected"]``, structured noise) gets a
+    dislike whatever its taste; the noise draw is made anyway, so a rejection
+    never shifts the later draws.
+    """
+    taste = paper_taste(user, paper_id)
+    action = verdict(taste is not None and taste >= user["cutoff"], noise, rng)
+    if user.get("rejected"):
+        row = user["row_of"].get(paper_id)
+        if row is not None and user["rejected"][1] in user["reject_groups"][row]:
+            return "dislike"
+    return action
 
 
 def recall_at_k(slate: list[str], truth: set[str], judged: set[str], k: int) -> float | None:
@@ -372,12 +743,14 @@ def persisted_deck(conn: sqlite3.Connection, set_id: str) -> list[dict[str, Any]
     ]
 
 
-def card_log(deck: list[dict], truth: set[str]) -> list[dict[str, Any]]:
+def card_log(deck: list[dict], truth: set[str], selections: list[dict]) -> list[dict[str, Any]]:
     """One record per shown card of a persisted deck (:func:`persisted_deck`).
 
     ``exploration`` and ``inclusion_probability`` are what the slate logged (a
     random exploration slot, and the card's marginal chance to be in the deck).
-    ``band`` (core or edge) is None: the slate exposes no band yet.
+    ``band`` (core or edge) and ``mode`` come from the replayed slate's
+    ``_selection`` of the same position (``selections``, parity checked); a
+    code tree whose slate stamps no band logs None, never a guess.
     """
     return [
         {
@@ -388,10 +761,11 @@ def card_log(deck: list[dict], truth: set[str]) -> list[dict[str, Any]]:
             "branch_id": row["branch_id"] or None,
             "exploration": bool(row["exploration"]),
             "inclusion_probability": row["inclusion_probability"],
-            "band": None,
+            "band": selection.get("band"),
+            "mode": selection.get("mode"),
             "in_truth": candidate_work(row) in truth,
         }
-        for row in deck
+        for row, selection in zip(deck, selections, strict=True)
     ]
 
 
@@ -454,10 +828,15 @@ class WeightPolicy(Protocol):
 
     ``history`` holds one entry per earlier round: ``round``, ``weights``,
     ``suggestion_set_id`` and ``verdicts`` (``[recommendation id, paper id, action]``).
+    None leaves the weights to the product's own resolver: the slot of a learned
+    policy that lives inside ALMa (ledger 132 learner), registered in
+    :data:`POLICIES` by name.
     """
 
-    def __call__(self, conn: sqlite3.Connection | None, history: list[dict]) -> dict[str, float]:
-        """The family weights for the next refresh."""
+    def __call__(
+        self, conn: sqlite3.Connection | None, history: list[dict]
+    ) -> dict[str, float] | None:
+        """The family weights for the next refresh, or None for the product's own."""
         ...
 
 
@@ -471,7 +850,120 @@ class ShippedDefaults:
         return resolve_family_weights(None)
 
 
-POLICIES: dict[str, Callable[[], WeightPolicy]] = {"defaults": ShippedDefaults}
+class ProductWeights:
+    """The product's own weights: nothing is replaced, ALMa resolves them (a learner in ALMa acts here)."""
+
+    def __call__(self, conn: sqlite3.Connection | None, history: list[dict]) -> None:
+        """None: the refresh runs with the product's resolver."""
+        return None
+
+
+POLICIES: dict[str, Callable[[], WeightPolicy]] = {
+    "defaults": ShippedDefaults,
+    "product": ProductWeights,
+}
+ARM_MODE = "@"  # an arm is <weight policy>[@<recommendation mode>]
+
+
+def recommendation_modes() -> tuple[str, ...]:
+    """The modes of the code tree's edge-share owner (``mode_policy.RECOMMENDATION_MODES``).
+
+    Raises
+    ------
+    SystemExit
+        When the tree has no edge-share mode: on it a mode setting would only
+        reach the legacy mode reweighting, which is not the arm asked for.
+    """
+    try:
+        from alma.application.discovery.mode_policy import RECOMMENDATION_MODES
+    except ImportError as exc:
+        raise SystemExit(
+            "a mode arm needs the edge-share mode (alma.application.discovery.mode_policy, "
+            "branch feat/132-edge-share); this code tree has none"
+        ) from exc
+    return tuple(RECOMMENDATION_MODES)
+
+
+def parse_arm(text: str) -> tuple[str, str | None]:
+    """Read ``<policy>[@<mode>]``: a weight policy of :data:`POLICIES` and an optional mode.
+
+    ``defaults`` is the shipped arm (no mode stored, the product's default);
+    ``defaults@explore`` a fixed edge share with the baseline weights;
+    ``product@balanced`` the product's own (later learned) weights with the
+    composition fixed; ``product@explore`` both.
+
+    Raises
+    ------
+    SystemExit
+        On an unknown policy or mode, or a mode on a tree without the edge-share mode.
+    """
+    policy, sep, mode = text.partition(ARM_MODE)
+    if policy not in POLICIES:
+        raise SystemExit(f"arm {text!r}: unknown policy (known: {sorted(POLICIES)})")
+    if not sep:
+        return policy, None
+    if mode not in recommendation_modes():
+        raise SystemExit(f"arm {text!r}: unknown mode (known: {list(recommendation_modes())})")
+    return policy, mode
+
+
+def set_mode(conn: sqlite3.Connection, mode: str) -> None:
+    """Store the arm's Recommendation Mode as the product's setting. The caller owns the write unit."""
+    from alma.application.discovery.lens_crud import upsert_setting
+
+    upsert_setting(conn, "recommendation_mode", mode)
+
+
+def scored_weights(captured: dict) -> dict[str, Any]:
+    """The family weights the refresh scored its pool with: one set, or one per branch.
+
+    Read from what every candidate stored (``exposure_features.ranking_weights``),
+    so a policy that left the weights to the product is recorded too.
+    """
+    by_branch = {
+        str(c.get("branch_id") or ""): c["exposure_features"]["ranking_weights"]["families"]
+        for c in captured["pool"]
+    }
+    sets = {json.dumps(w, sort_keys=True) for w in by_branch.values()}
+    return next(iter(by_branch.values())) if len(sets) == 1 else {"by_branch": by_branch}
+
+
+def planted_scores(
+    captured: dict, family: str, defaults: dict[str, float], row_of: dict[str, int]
+) -> np.ndarray:
+    """A known-answer taste: the round-0 pool rescored with ``family`` planted up.
+
+    The target weights are the shipped ``defaults`` with ``family`` multiplied
+    by :data:`KNOWN_UP`, expressed against the weights the pool was scored with.
+    A paper outside the pool, or without a vector, is not liked (-inf).
+    """
+    stored = captured["pool"][0]["exposure_features"]["ranking_weights"]["families"]
+    target = {f: w * (KNOWN_UP if f == family else 1.0) for f, w in defaults.items()}
+    scores = np.full(len(row_of), -np.inf)
+    for candidate in rescored_pool(captured["pool"], relative_multipliers(stored, target)):
+        row = row_of.get(candidate["paper_id"])
+        if row is not None:
+            scores[row] = candidate["score"]
+    return scores
+
+
+def known_recovered(weights: list[dict], family: str, defaults: dict[str, float]) -> bool:
+    """Whether a policy found the planted direction: ``family``'s share of the last round's
+    weights is above its share of the ``defaults`` by :data:`KNOWN_MIN_SHIFT` (relative).
+
+    A policy that always holds keeps the default share and cannot pass.
+
+    Raises
+    ------
+    SystemExit
+        On per-branch weights (:func:`scored_weights`): the planted direction is global.
+    """
+    last = weights[-1]
+    if "by_branch" in last:
+        raise SystemExit("per-branch weights: a known answer is read on one global weight set")
+    share = last.get(family, 0.0) / sum(last.values())
+    base = defaults[family] / sum(defaults.values())
+    return share > base * (1.0 + KNOWN_MIN_SHIFT)
 
 
 def oracle_grid() -> dict[str, dict[str, float]]:
@@ -510,15 +1002,17 @@ def relative_multipliers(stored: dict[str, float], target: dict[str, float]) -> 
     return out
 
 
-def with_family_weights(weights: dict[str, float], refresh: Callable[[], Any]) -> Any:
+def with_family_weights(weights: dict[str, float] | None, refresh: Callable[[], Any]) -> Any:
     """Run ``refresh`` with the ranker's one weight resolver returning ``weights``.
 
     ALMa has no hook for a weight policy yet: the ranker resolves its family
     weights from the settings in one function, ``ranker.resolve_family_weights``,
-    and this replaces it for the call only.
+    and this replaces it for the call only. ``None`` replaces nothing.
     """
     from alma.application.discovery import ranker
 
+    if weights is None:
+        return refresh()
     with mock.patch.object(ranker, "resolve_family_weights", lambda settings=None: dict(weights)):
         return refresh()
 
@@ -563,6 +1057,29 @@ def reset_copy(conn: sqlite3.Connection) -> dict[str, int]:
     if left:
         raise SystemExit(f"{left} feedback events survived the reset")
     return counts
+
+
+def drop_family_data(conn: sqlite3.Connection, family: str) -> dict[str, int]:
+    """Remove every input of one ranker family from the copy. The caller owns the write unit.
+
+    ``citation``: the citation graph (``publication_references``) and every
+    citation count the papers carry, so the Citation family has nothing to read.
+
+    Returns
+    -------
+    dict[str, int]
+        Rows deleted or changed per table.
+    """
+    if family != "citation":
+        raise SystemExit(f"no data removal for family {family!r}")
+    return {
+        "publication_references": conn.execute("DELETE FROM publication_references").rowcount,
+        "papers_citation_counts": conn.execute(
+            "UPDATE papers SET cited_by_count = NULL, fwci = NULL, influential_citation_count = NULL, "
+            "cited_by_percentile_min = NULL, cited_by_percentile_max = NULL, counts_by_year = NULL, "
+            "referenced_works_count = NULL"
+        ).rowcount,
+    }
 
 
 def seed_library(conn: sqlite3.Connection, paper_ids: list[str]) -> int:
@@ -655,69 +1172,193 @@ def _streams(seed: int) -> dict[str, np.random.Generator]:
     }
 
 
-def build_user(conn: sqlite3.Connection, scenario: Scenario, seed: int) -> dict[str, Any]:
-    """Reset the copy, draw the taste, save the Library and draw the truth.
+def draw_taste(
+    conn: sqlite3.Connection,
+    scenario: Scenario,
+    unit: np.ndarray,
+    row_of: dict[str, int],
+    streams: dict[str, np.random.Generator],
+) -> dict[str, Any]:
+    """The user's taste per corpus row and the rows its Library is drawn by (see ``scenario.taste``).
+
+    ``semantic``: the best cosine to the centroids. ``author`` / ``venue``:
+    liked groups drawn at random (:func:`draw_liked`, :func:`group_scores`).
+    ``mixed``: semantic and author tastes averaged (:func:`mix`), the authors
+    drawn independently of the vectors; ``correlated``: the same, but the liked
+    authors are drawn among the semantic region's papers, so the semantic and
+    author families move together. ``bridge``, ``near-noise`` and ``known-*``
+    draw the Library semantically; their taste needs it (or a pool) and comes
+    later (:func:`linked_taste`, :func:`planted_scores`). ``branches``:
+    :func:`branch_taste`.
 
     Returns
     -------
     dict[str, Any]
-        ``unit`` and ``row_of`` (the corpus vectors), ``taste``, ``streams``,
-        ``operations_before`` (Activity rows already active), ``library``,
-        ``truth`` and ``cutoff``, ``reset`` (counts).
+        ``centroids``, ``semantic`` (per row), ``scores`` (per row, the taste
+        the Library is drawn by) and, for branches, ``region`` and ``library_rows``.
+    """
+    centroids = make_taste(unit, streams["taste"])
+    semantic = taste_scores(unit, centroids)
+    out: dict[str, Any] = {"centroids": centroids, "semantic": semantic, "scores": semantic}
+    kind = scenario.taste
+    if kind == "branches":
+        groups = {k: paper_groups(conn, row_of, k) for k in GROUP_KINDS}
+        branches = branch_taste(unit, centroids, groups, scenario.size, streams["library"])
+        out.update(
+            scores=branches["scores"],
+            region=branches["region"],
+            library_rows=branches["library"],
+        )
+    elif kind in ("author", "venue", "mixed", "correlated"):
+        # Enough liked papers for the Library's region and twice the truth.
+        need = LIBRARY_REGION * scenario.size + 2 * TRUTH_SIZE
+        groups = paper_groups(conn, row_of, "venue" if kind == "venue" else "author")
+        among = None
+        if kind == "correlated":
+            # Only authors of the semantic region's papers may be liked (all their papers count).
+            near = np.argsort(-semantic, kind="stable")[:need]
+            among = {key for row in near for key in groups[row]}
+        drawn = draw_liked(groups, need, MIN_GROUP_PAPERS, streams["taste"], among)
+        liked = group_scores(groups, drawn, streams["taste"])
+        out["scores"] = liked if kind in ("author", "venue") else mix(semantic, liked)
+    return out
+
+
+def linked_taste(
+    conn: sqlite3.Connection,
+    kind: str,
+    semantic: np.ndarray,
+    library: list[str],
+    row_of: dict[str, int],
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """The bridge-positive or near-noise taste, from the Library's direct citation links."""
+    links = citation_links(conn, library, row_of)
+    return (
+        bridge_scores(semantic, links, rng)
+        if kind == "bridge"
+        else near_noise_scores(semantic, links)
+    )
+
+
+def build_user(conn: sqlite3.Connection, scenario: Scenario, seed: int) -> dict[str, Any]:
+    """Reset the copy, draw the taste, save the Library and draw the truth.
+
+    A known-answer user gets its truth from the first refresh's pool
+    (``truth`` None until then, :func:`plant_truth`).
+
+    Returns
+    -------
+    dict[str, Any]
+        ``unit`` and ``row_of`` (the corpus vectors), ``taste`` (centroids),
+        ``scores`` (taste per row), ``streams``, ``operations_before``
+        (Activity rows already active), ``library``, ``truth``, ``cutoff``,
+        ``truth_groups`` (branches: work to region), ``rejected`` and
+        ``reject_groups`` (structured noise), ``reset`` (counts).
     """
     from alma.core.db_write import run_write_unit
     from alma.core.vector_blob import corpus_vector_buffer
     from alma.discovery.similarity import get_active_embedding_model
 
-    # A fresh user on the owner's corpus: every verdict and owner trace removed first.
-    reset = run_write_unit(conn, lambda: reset_copy(conn), label="eval_sim.reset")
+    # A fresh user on the owner's corpus: every verdict and owner trace removed first, and
+    # the scenario's missing family's data with them.
+    def reset() -> dict[str, int]:
+        counts = reset_copy(conn)
+        if scenario.missing:
+            counts.update(drop_family_data(conn, scenario.missing))
+        return counts
+
+    reset_counts = run_write_unit(conn, reset, label="eval_sim.reset")
     # The taste is drawn in the stored vector space, from the user's own random stream.
     buffer = corpus_vector_buffer(conn, get_active_embedding_model(conn))
     unit = buffer.unit_rows(np.arange(len(buffer.keys)))
+    keys = list(buffer.keys)
     streams = _streams(seed)
-    taste = make_taste(unit, streams["taste"])
-    library = draw_library(
-        list(buffer.keys), taste_scores(unit, taste), scenario.size, streams["library"]
-    )
-    run_write_unit(conn, lambda: seed_library(conn, library), label="eval_sim.library")
-    # The truth is drawn after the Library is saved, so no Library work can be in it.
+    drawn = draw_taste(conn, scenario, unit, buffer.rows, streams)
+    if "library_rows" in drawn:
+        library = [keys[r] for r in drawn["library_rows"]]
+    else:
+        library = draw_library(keys, drawn["scores"], scenario.size, streams["library"])
+    if library:
+        run_write_unit(conn, lambda: seed_library(conn, library), label="eval_sim.library")
     user = {
         "unit": unit,
         "row_of": buffer.rows,
-        "taste": taste,
+        "taste": drawn["centroids"],
+        "scores": drawn["scores"],
         "streams": streams,
         # Rows the source left active (a copy of a live install) have no worker here.
         "operations_before": active_operations(conn),
+        "truth": None,
+        "cutoff": None,
+        "truth_groups": None,
+        "rejected": None,
     }
-    user["truth"], user["cutoff"] = truth_of(conn, user)
-    return {**user, "library": library, "reset": reset}
+    if scenario.taste in ("bridge", "near-noise"):
+        user["scores"] = linked_taste(
+            conn, scenario.taste, drawn["semantic"], library, buffer.rows, streams["taste"]
+        )
+    # The truth is drawn after the Library is saved, so no Library work can be in it.
+    if not scenario.planted:
+        user["truth"], user["cutoff"], rows = truth_of(conn, user)
+        if "region" in drawn:
+            user["truth_groups"] = {w: int(drawn["region"][r]) for w, r in rows.items()}
+        if scenario.reject:
+            # Structured noise: the group most frequent in the truth is always disliked.
+            user["reject_groups"] = paper_groups(conn, buffer.rows, scenario.reject)
+            group = rejected_group(user["reject_groups"], sorted(rows.values()))
+            user["rejected"] = (scenario.reject, group)
+    return {**user, "library": library, "reset": reset_counts}
 
 
 def paper_taste(user: dict[str, Any], paper_id: str) -> float | None:
-    """The user's taste for one paper, or None without a vector."""
+    """The user's taste for one paper (-inf when not liked at all), or None without a vector."""
     row = user["row_of"].get(paper_id)
-    return None if row is None else float((user["unit"][row] @ user["taste"].T).max())
+    return None if row is None else float(user["scores"][row])
 
 
-def truth_of(conn: sqlite3.Connection, user: dict[str, Any]) -> tuple[set[str], float]:
-    """The hidden truth among the admissible works (the deck's own admission rule) with a vector."""
-    scores = taste_scores(user["unit"], user["taste"])
-    works = {
-        work: float(scores[user["row_of"][row["id"]]])
+def truth_of(
+    conn: sqlite3.Connection, user: dict[str, Any]
+) -> tuple[set[str], float, dict[str, int]]:
+    """The hidden truth among the admissible works (the deck's own admission rule) with a vector.
+
+    Returns the truth, its cutoff and each truth work's vector row.
+    """
+    rows = {
+        work: user["row_of"][row["id"]]
         for work, row in _admissible_works(conn).items()
         if row["id"] in user["row_of"]
     }
-    return hidden_truth(works, TRUTH_SIZE)
+    truth, cutoff = hidden_truth({w: float(user["scores"][r]) for w, r in rows.items()}, TRUTH_SIZE)
+    return truth, cutoff, {w: rows[w] for w in truth}
+
+
+def plant_truth(
+    conn: sqlite3.Connection, user: dict[str, Any], captured: dict, family: str
+) -> None:
+    """A known-answer user's taste and truth, from the first refresh's pool (:func:`planted_scores`)."""
+    from alma.application.discovery.ranker import resolve_family_weights
+
+    user["scores"] = planted_scores(captured, family, resolve_family_weights(None), user["row_of"])
+    user["truth"], user["cutoff"], _ = truth_of(conn, user)
 
 
 def refresh_round(
-    conn: sqlite3.Connection, lens_id: str, weights: dict, seed: int, rebuild: bool, pkl: Path
+    conn: sqlite3.Connection,
+    lens_id: str,
+    weights: dict | None,
+    seed: int,
+    rebuild: bool,
+    pkl: Path,
+    empty_library: bool,
 ) -> dict:
     """One real Library lens refresh under ``weights`` with exploration seed ``seed``.
 
     ``rebuild`` rebuilds the lens branches (the first round, on a new Library);
     otherwise they continue as in ALMa. Returns the set id, the slate input and
-    the refresh time.
+    the refresh time. With an empty Library the refresh has no seed and writes
+    no deck: ``set_id`` and ``captured`` are None and ``message`` says why; any
+    other refresh without a deck fails (:func:`refreshed_deck`).
     """
     from alma.application.discovery import refresh_lens_recommendations
 
@@ -736,11 +1377,15 @@ def refresh_round(
     # The refresh is timed alone: it is what a weight policy makes ALMa do each round.
     started = time.perf_counter()
     refreshed = with_family_weights(weights, refresh)
+    refresh_s = round(time.perf_counter() - started, 1)
+    if empty_library and not (refreshed or {}).get("suggestion_set_id"):
+        message = str((refreshed or {}).get("message") or "no deck")
+        return {"set_id": None, "captured": None, "message": message, "refresh_s": refresh_s}
     return {
         "set_id": refreshed_deck(conn, lens_id, refreshed)["id"],
         # Written by this process a moment ago (capture_slate_input), never by anyone else.
         "captured": pickle.loads(pkl.read_bytes()),
-        "refresh_s": round(time.perf_counter() - started, 1),
+        "refresh_s": refresh_s,
     }
 
 
@@ -770,6 +1415,24 @@ def grid_recalls(
     return out
 
 
+def served_round(conn, user, refreshed: dict) -> dict[str, Any]:
+    """The persisted deck of a refresh, its card log and the replayed slate (parity checked).
+
+    No deck (an empty Library) gives empty lists.
+    """
+    if refreshed["set_id"] is None:
+        return {"deck": [], "cards": [], "served": [], "modes": []}
+    deck = persisted_deck(conn, refreshed["set_id"])
+    slate = run_policy("current", refreshed["captured"])
+    check_parity([candidate_work(r) for r in deck], [candidate_work(c) for c in slate])
+    cards = card_log(deck, user["truth"], [c.get("_selection") or {} for c in slate])
+    # The arm's mode must be the one the slate applied.
+    modes = sorted({c["mode"] for c in cards if c["mode"]})
+    if user["mode"] and modes and modes != [user["mode"]]:
+        raise SystemExit(f"the arm set mode {user['mode']}; the slate applied {modes}")
+    return {"deck": deck, "cards": cards, "served": [c["work"] for c in cards], "modes": modes}
+
+
 def user_round(conn, user, scenario, lens_id, weights, rnd, seed, quiet, pkl, judged) -> dict:
     """Refresh, measure, then let the user react; ``judged`` gains the works it judged.
 
@@ -778,21 +1441,32 @@ def user_round(conn, user, scenario, lens_id, weights, rnd, seed, quiet, pkl, ju
     from alma.core.db_write import run_write_unit
 
     # Measure before the user reacts, on the persisted deck: recall, every shown card with
-    # its slot, propensity and branch, and the oracle grid on the replayed pool.
-    refreshed = refresh_round(conn, lens_id, weights, seed, rnd == 0, pkl)
-    deck = persisted_deck(conn, refreshed["set_id"])
-    cards = card_log(deck, user["truth"])
-    served = [c["work"] for c in cards]
-    check_parity(served, [candidate_work(c) for c in run_policy("current", refreshed["captured"])])
+    # its slot, propensity, branch and band, and the oracle grid on the replayed pool.
+    refreshed = refresh_round(conn, lens_id, weights, seed, rnd == 0, pkl, not user["library"])
+    if user["truth"] is None:
+        # A known-answer truth comes from the first pool the user is served.
+        plant_truth(conn, user, refreshed["captured"], scenario.planted)
+    shown = served_round(conn, user, refreshed)
+    deck, cards, served = shown["deck"], shown["cards"], shown["served"]
+    recall = recall_at_k(served, user["truth"], judged, K)
+    if weights is None and refreshed["captured"]:
+        # The policy left the weights to the product: record what the pool was scored with.
+        weights = scored_weights(refreshed["captured"])
     record = {
         "round": rnd,
         "weights": weights,
         "suggestion_set_id": refreshed["set_id"],
         "refresh_s": refreshed["refresh_s"],
-        "pool": len(refreshed["captured"]["pool"]),
-        "recall": recall_at_k(served, user["truth"], judged, K),
-        "grid": grid_recalls(refreshed["captured"], served, user["truth"], judged),
+        "no_deck": refreshed.get("message"),
+        "pool": len(refreshed["captured"]["pool"]) if refreshed["captured"] else 0,
+        "recall": recall,
+        "grid": (
+            grid_recalls(refreshed["captured"], served, user["truth"], judged)
+            if deck
+            else dict.fromkeys(oracle_grid(), recall)
+        ),
         "cards": cards,
+        "modes": shown["modes"],
         "diversity": deck_diversity(cards, user),
     }
     # The user reacts to the persisted deck, as the page shows it, in rank order.
@@ -801,9 +1475,7 @@ def user_round(conn, user, scenario, lens_id, weights, rnd, seed, quiet, pkl, ju
     budget = verdict_budget(scenario.rate, rng)
     decisions, verdicts = [], []
     for i in examined_positions(len(deck), 0 if quiet else budget, rng):
-        # A card without a vector cannot match the taste: the user finds it off-topic.
-        taste = paper_taste(user, deck[i]["paper_id"])
-        action = verdict(taste is not None and taste >= user["cutoff"], scenario.noise, rng)
+        action = judge(user, deck[i]["paper_id"], scenario.noise, rng)
         decisions.append((deck[i]["id"], deck[i]["rank"], action))
         verdicts.append([deck[i]["id"], deck[i]["paper_id"], action])
         judged.add(cards[i]["work"])
@@ -827,6 +1499,7 @@ def _progress(started: float, text: str) -> None:
 def run_child(spec: dict[str, Any]) -> None:
     """Runs inside the user's own process: env is set, the database is a fresh copy."""
     from alma.api.deps import init_db_schema, open_db_connection
+    from alma.core.db_write import run_write_unit
 
     # Open the run's own copy and refuse anything else.
     began = time.perf_counter()
@@ -836,16 +1509,19 @@ def run_child(spec: dict[str, Any]) -> None:
     if opened != Path(spec["copy"]).resolve():  # never write anything but this run's copy
         raise SystemExit(f"opened {opened}, expected the copy {spec['copy']}")
     scenario = parse_scenario(spec["scenario"])
+    policy_name, mode = parse_arm(spec["policy"])
     _progress(began, "schema ready")
     started = time.perf_counter()
     user = build_user(conn, scenario, spec["seed"])
+    # The arm's composition: its mode is the product's setting on this copy.
+    user["mode"] = mode
+    if mode:
+        run_write_unit(conn, lambda: set_mode(conn, mode), label="eval_sim.mode")
     setup_s = round(time.perf_counter() - started, 1)
-    _progress(
-        began, f"user built: Library {len(user['library'])}, truth cutoff {user['cutoff']:.3f}"
-    )
+    _progress(began, f"user built: Library {len(user['library'])}, truth cutoff {user['cutoff']}")
     # Rounds: the policy reads the history so far, the refresh serves, the user reacts.
     lens_id = library_lens_id(conn)
-    policy = POLICIES[spec["policy"]]()
+    policy = POLICIES[policy_name]()
     judged: set[str] = set()
     history: list[dict] = []
     drift_at = drift_round(spec["rounds"]) if scenario.drift else None
@@ -854,7 +1530,8 @@ def run_child(spec: dict[str, Any]) -> None:
         # Drift: from the middle round on, the taste has moved and the truth is drawn again.
         if rnd == drift_at:
             user["taste"] = drift_taste(user["taste"], user["unit"], user["streams"]["drift"])
-            user["truth"], user["cutoff"] = truth_of(conn, user)
+            user["scores"] = taste_scores(user["unit"], user["taste"])
+            user["truth"], user["cutoff"], _ = truth_of(conn, user)
         pkl = Path(spec["result"]).with_name(f"slate_input_r{rnd}.pkl")
         weights = policy(conn, history)
         seed = round_seed(spec["seed_set"], rnd)
@@ -867,6 +1544,9 @@ def run_child(spec: dict[str, Any]) -> None:
         "setup_s": setup_s,
         "reset": user["reset"],
         "drift_round": drift_at,
+        "planted": scenario.planted,
+        "rejected": user["rejected"],
+        "truth_groups": user["truth_groups"],
         "rounds": history,
     }
     Path(spec["result"]).write_text(json.dumps(result, indent=1, default=str), encoding="utf-8")
@@ -942,8 +1622,10 @@ def _mode_metrics(runs: list[dict], defaults: list[dict]) -> dict[str, Any]:
     ``recovery_rounds`` per user (drift scenarios only; None = not back),
     ``stable_recall`` (rounds before the drift, or all rounds), mean deck
     diversity and branch count, mean overlap with the defaults' deck of the same
-    user and round, the exploration cards shown and their truth hits, unique truth
-    finds per user and the truth share of the first screen.
+    user and round, the exploration cards shown and their truth hits, the edge
+    cards (band ``edge``) shown and their truth hits, unique truth finds per user,
+    per truth group (branches: the region of each truth work) and the truth share
+    of the first screen.
     """
     from alma.application.discovery.exploration import FIRST_SCREEN_CARDS
 
@@ -957,6 +1639,14 @@ def _mode_metrics(runs: list[dict], defaults: list[dict]) -> dict[str, Any]:
     rounds = [r for run in runs for r in run["rounds"]]
     reference = [r for run in defaults for r in run["rounds"]]
     exploration = [c for r in rounds for c in r["cards"] if c["exploration"]]
+    edge = [c for r in rounds for c in r["cards"] if c.get("band") == "edge"]
+    # Per truth group: the unique truth works of that group shown, averaged over users.
+    by_group: dict[str, list[int]] = {}
+    for run in runs:
+        groups = run.get("truth_groups") or {}
+        shown = {c["work"] for r in run["rounds"] for c in r["cards"] if c["in_truth"]}
+        for group in sorted(set(groups.values())):
+            by_group.setdefault(str(group), []).append(sum(groups.get(w) == group for w in shown))
     # Unique truth works shown per user over all rounds; every arm shows K cards a round.
     finds = [
         len({c["work"] for r in run["rounds"] for c in r["cards"] if c["in_truth"]}) for run in runs
@@ -974,6 +1664,9 @@ def _mode_metrics(runs: list[dict], defaults: list[dict]) -> dict[str, Any]:
         ),
         "exploration_cards": len(exploration),
         "exploration_hits": sum(c["in_truth"] for c in exploration),
+        "edge_cards": len(edge),
+        "edge_hits": sum(c["in_truth"] for c in edge),
+        "finds_by_group": {g: float(np.mean(v)) for g, v in by_group.items()},
         "unique_finds": float(np.mean(finds)),
         "first_screen_relevance": _mean(
             [
@@ -1032,6 +1725,20 @@ def _policy_summary(runs: list[dict], defaults: list[dict], groups: list[list[st
     base = [r["recall"] or 0.0 for run in defaults for r in run["rounds"]]
     # The policy's own oracle: the best fixed grid point on the pools its refreshes staged.
     oracle = [x for run in runs for x in _oracle(run)[1]]
+    shipped = resolve_family_weights(None)
+    planted = runs[0].get("planted")
+    known = (
+        {
+            "family": planted,
+            "recovered": sum(
+                known_recovered([r["weights"] for r in run["rounds"]], planted, shipped)
+                for run in runs
+            ),
+            "users": len(runs),
+        }
+        if planted
+        else None
+    )
     return {
         "recall_per_round": _per_round(recalls, len(runs)),
         "regret": compare(oracle, recalls, groups),
@@ -1044,9 +1751,8 @@ def _policy_summary(runs: list[dict], defaults: list[dict], groups: list[list[st
         ),
         "mode": _mode_metrics(runs, defaults),
         "user_losses": user_losses(runs, defaults),
-        "movement": movement(
-            [[r["weights"] for r in run["rounds"]] for run in runs], resolve_family_weights(None)
-        ),
+        "movement": movement([[r["weights"] for r in run["rounds"]] for run in runs], shipped),
+        "known_answer": known,
     }
 
 
@@ -1103,15 +1809,16 @@ def render(meta: dict[str, Any], scenarios: list[Scenario], summary: dict[str, A
         "",
         "## Scenarios",
         "",
-        "| scenario | Library | verdicts / month | noise | drift | quiet | users | verdicts per user | refresh s (mean) | run wall s (sum) |",
-        "|---|---|---|---|---|---|---|---|---|---|",
+        "| scenario | Library | verdicts / month | noise | drift | quiet | taste | rejects | missing | users | verdicts per user | refresh s (mean) | run wall s (sum) |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for s in scenarios:
         row = summary[s.name]
         base = row["policies"]["defaults"]
         lines.append(
             f"| {s.name} | {s.size} | {RATES_PER_MONTH[s.rate]} | {'random' if s.random else f'{s.noise:g}'} | "
-            f"{'yes' if s.drift else 'no'} | {'yes' if s.quiet else 'no'} | "
+            f"{'yes' if s.drift else 'no'} | {'yes' if s.quiet else 'no'} | {s.taste} | "
+            f"{s.reject or '-'} | {s.missing or '-'} | "
             f"{row['users']} | {base['verdicts_per_user']:.1f} | {base['refresh_s_mean']} | {row['wall_s']} |"
         )
     # One row per arm and scenario, one column per round; the oracle row closes each scenario.
@@ -1172,23 +1879,34 @@ def _mode_lines(scenarios: list[Scenario], summary: dict[str, Any]) -> list[str]
         "slots and their truth hits. Finds: unique truth works shown per user (same deck budget "
         "for every arm). First screen: truth share of the first cards. Moves: weight changes "
         "between rounds / steps (rollbacks to the defaults). Losing: users below the defaults "
-        "(worst user's mean recall difference).",
+        "(worst user's mean recall difference). Edge: cards of band edge and their truth hits "
+        "(none where the slate stamps no band). Known: users whose last weights moved towards "
+        "the planted family (a policy that holds cannot pass). Finds by branch: unique truth "
+        "finds per taste region (branches scenario).",
         "",
         "| scenario | policy | recovery | stable recall | distance | branches | overlap | "
-        "exploration (hits) | finds | first screen | moves / steps (rollbacks) | losing (worst) |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|",
+        "exploration (hits) | edge (hits) | finds | finds by branch | first screen | "
+        "moves / steps (rollbacks) | losing (worst) | known |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for s in scenarios:
         for policy, p in summary[s.name]["policies"].items():
             m, move, loss = p["mode"], p["movement"], p["user_losses"]
             recovery = ", ".join("-" if r is None else str(r) for r in m["recovery_rounds"])
+            groups = ", ".join(f"{g}: {v:.1f}" for g, v in m["finds_by_group"].items())
+            known = p["known_answer"]
+            known_text = (
+                f"{known['recovered']}/{known['users']} ({known['family']})" if known else "-"
+            )
             lines.append(
                 f"| {s.name} | {policy} | {recovery or 'n/a'} | {_number(m['stable_recall'])} | "
                 f"{_number(m['diversity_distance'])} | {m['branches']:.1f} | "
                 f"{_number(m['overlap_with_defaults'])} | {m['exploration_cards']} "
-                f"({m['exploration_hits']}) | {m['unique_finds']:.1f} | "
+                f"({m['exploration_hits']}) | {m['edge_cards']} ({m['edge_hits']}) | "
+                f"{m['unique_finds']:.1f} | {groups or '-'} | "
                 f"{_number(m['first_screen_relevance'])} | {move['moves']} / {move['steps']} "
-                f"({move['rollbacks']}) | {loss['losing']}/{loss['users']} ({loss['worst']:+.3f}) |"
+                f"({move['rollbacks']}) | {loss['losing']}/{loss['users']} ({loss['worst']:+.3f}) | "
+                f"{known_text} |"
             )
     return lines
 
@@ -1199,15 +1917,23 @@ NOT_MODELLED = (
     "and SQLite's own clock, e.g. the feedback_events.created_at default), so no single clock can be advanced.",
     "No new papers arrive: the corpus is the copy's, with no frontier, no Feed, no imports and no network.",
     "The user only likes and dislikes deck cards: no Save, love, dismiss, reading list, follow, Feed or search; the Library never grows.",
-    "Relevance is the taste's cosine on the stored vectors against one cutoff; a card without a vector is judged off-topic.",
-    "Taste and truth live in the same SPECTER2 vector space the semantic family reads, which favours it; a topic, author or venue taste is not drawn.",
+    "Relevance is the taste (cosine, liked authors or venues, citation links, a planted ranker score) against one cutoff; "
+    "a card without a vector is judged off-topic, so the corpus of every taste is the papers with a vector.",
+    "The default taste lives in the SPECTER2 space the semantic family reads, which favours it; the author, venue, bridge, "
+    "near-noise and known-answer tastes do not. A topic taste is not drawn.",
+    "Bridge and near-noise truth read direct citations with the Library only (no coupling, no co-citation); the known-answer "
+    "truth is the first round's pool rescored, so a work the pool never held cannot be truth.",
+    "Structured noise rejects one whole venue or author (the most frequent in the truth); the truth itself keeps its works.",
     "Position bias is one fixed law (1/position) and the user reads every card it picks; no fatigue, no skipping a round.",
     "The oracle rescores the pool the policy's refresh staged; it does not re-run retrieval or the staging cut under its weights.",
     "Weights reach the ranker by replacing its weight resolver for the refresh (no product hook yet); settings sliders are unused.",
     "Background work a round starts (materialised views, Health, deferred vector fetches) ends before the next refresh, as between weekly refreshes.",
     "The user sees only the cards it judges: an impression is recorded for each of them, none for the rest of the deck.",
-    "No card has a core or edge band (the slate exposes none); exploration means a random exploration slot of today's slate.",
-    "Every policy changes family weights only; a deck composition (edge share) arm needs a mode the slate does not expose yet.",
+    "A card's core or edge band is the one the slate stamped; a code tree without the edge-share mode stamps none, and "
+    "exploration then means a random exploration slot of today's slate.",
+    "A mode arm stores the Recommendation Mode in the copy and needs a code tree with the edge-share mode; the harness "
+    "runs the product of its own checkout, so arms of different code trees run as separate grids on the same seeds.",
+    "With an empty Library the Library lens has no seed: every round is the refresh's no-deck outcome.",
 )
 
 
@@ -1239,7 +1965,8 @@ def _arguments() -> argparse.Namespace:
         "--scenario",
         action="append",
         default=None,
-        help="size:rate:noise[:drift][:quiet] (noise may be random), repeatable; replaces the grid's",
+        help="size:rate:noise[:drift][:quiet][:taste=T][:reject=K][:missing=F] (noise may be random), "
+        "repeatable; replaces the grid's",
     )
     parser.add_argument("--users", type=int, default=None, help="users per scenario (grid's)")
     parser.add_argument("--rounds", type=int, default=None, help="refreshes per user (grid's)")
@@ -1247,7 +1974,8 @@ def _arguments() -> argparse.Namespace:
         "--policy",
         action="append",
         default=[],
-        help=f"policy besides the defaults: {sorted(POLICIES)}",
+        help=f"arm besides the defaults, <policy>[@<mode>]; policies {sorted(POLICIES)}, "
+        "modes from the code tree's edge-share mode",
     )
     parser.add_argument("--keep-copies", action="store_true", help="keep each run's database copy")
     parser.add_argument("--jobs", type=int, default=4, help="runs side by side (one process each)")
@@ -1255,9 +1983,8 @@ def _arguments() -> argparse.Namespace:
     args.db = args.db.expanduser().resolve()
     if not args.db.is_file():
         raise SystemExit(f"no database at {args.db}")
-    unknown = sorted(set(args.policy) - set(POLICIES))
-    if unknown:
-        raise SystemExit(f"unknown policies {unknown} (known: {sorted(POLICIES)})")
+    for arm in args.policy:
+        parse_arm(arm)  # fails early on an unknown policy or a mode this tree cannot set
     # The grid fills whatever the command line left open.
     scenarios, users, rounds = GRIDS[args.grid]
     args.scenario = args.scenario or list(scenarios)
