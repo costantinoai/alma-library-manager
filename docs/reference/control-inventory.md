@@ -152,7 +152,6 @@ These live in the same table but not in `DISCOVERY_SETTINGS_DEFAULTS`. The last 
 | `feed.last_seen_at` | `src/alma/application/feed.py` | unset | `feed` | State: when you last opened the Feed. | no measure | nowhere | live |
 | `feed.drop_runs` | `src/alma/application/feed.py` | unset | `feed_refresh_outcome` | State: refreshes in a row that lost yield, by `lost_yield`. | Feed refresh result. | nowhere | live |
 | `discovery.lens_seen.<lens>` | `src/alma/application/discovery/lens_crud.py` | unset | `get_lens_last_seen` | State: when a lens was last opened. | no measure | nowhere | live |
-| `hydration.post_hydration_chain_pending` | `src/alma/services/embedding_chain.py` | unset | `is_post_hydration_chain_pending` | State: an embedding chain is owed after hydration. | no measure | nowhere | live |
 
 ## Maintenance tasks
 
@@ -679,7 +678,6 @@ Registered in `setup_scheduler`. Network jobs also pass `scheduled_network_refus
 | `_CONVERGE_MAX_STEPS` | `src/alma/services/maintenance.py` | `30` | `run_onboarding_convergence` | Steps of the onboarding repair chain. | no measure | nowhere | live |
 | `_PER_RUN_PAPERS` | `src/alma/services/s2_vectors.py` | `1500` | `run_s2_vector_backfill` | Papers per run of the vector fetch. | Job result. | nowhere | live |
 | `DEFAULT_VECTOR_CHUNK_PAPERS` | `src/alma/services/s2_vectors.py` | `250` | `run_s2_vector_backfill` | Papers per request. | Job result. | nowhere | live |
-| `_AUTO_S2_FETCH_LIMIT` | `src/alma/services/embedding_chain.py` | `5000` | `schedule_post_hydration_chain` | Vectors fetched automatically after hydration. | Health embedding coverage. | nowhere | live |
 | `_AUTO_PAPER_INSERT_HYDRATION_LIMIT` | `src/alma/services/corpus_rehydrate.py` | `25` | `schedule_pending_hydration_sweep` | Papers hydrated right after insert. | Health page. | nowhere | live |
 | `_DATACITE_LOOKUP_LIMIT` | `src/alma/services/corpus_rehydrate.py` | `50` | `_link_datacite_components` | DataCite lookups per sweep. | Job result. | nowhere | live |
 | `TITLE_RESOLUTION_JACCARD_THRESHOLD` | `src/alma/services/title_resolution.py` | `0.92` | `_accept_match` | Title similarity accepted as the same work. | Health unresolved-identity count: many left unmatched means lower. Wrong matches have no measure. | nowhere | live |

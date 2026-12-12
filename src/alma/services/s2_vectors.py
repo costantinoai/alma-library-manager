@@ -253,11 +253,11 @@ def store_s2_vector_answer(
     """Settle the vector half of one Semantic Scholar answer for one paper.
 
     The one owner of "S2 answered for this paper; what about its vector?", for
-    every caller that already holds an S2 ``/paper/batch`` answer: this vector
-    job and the hydration sweep's S2 phase, which asks the same endpoint with
-    the same projection when a paper is ingested (ledger 106 step 3b). Without
-    it the sweep kept the vector but not the "no vector" answer, so the vector
-    job asked S2 a second time for every new paper S2 has no vector for.
+    every caller that already holds an S2 ``/paper/batch`` answer: the S2
+    dispatcher (`s2_dispatch`), the paper route at ingest and the retrieval
+    lanes (ledger 106 step 3b). Without it a caller kept the vector but not the
+    "no vector" answer, so S2 was asked a second time for every new paper it
+    has no vector for.
 
     Writes only; the caller holds the write unit. Returns ``"stored"`` (new or
     upgraded S2 vector), ``"present"`` (the S2 vector was already stored),
@@ -360,8 +360,8 @@ def defer_s2_vector(
     A failed request (a 429, a timeout, a 5xx) is never "no vector": the paper
     stays fetchable, its vector ledger row says why (``error``), and its S2
     enrichment row gets the retry clock of `retry_policy.source_error_retry`
-    (S2's rate-limit window after a 429), which the hydration sweep's S2 phase
-    honours. Health counts it as queued while that clock runs (118 ingest
+    (S2's rate-limit window after a 429), which the S2 dispatcher honours and
+    arms its alarm from (`s2_dispatch.arm_alarm`). Health counts it as queued while that clock runs (118 ingest
     defect #12). Writes only; the caller holds the write unit. Returns the
     clock, for the caller to book the retry (:func:`schedule_vector_retry`).
     """
@@ -410,9 +410,11 @@ def schedule_vector_retry(
 ) -> str | None:
     """Book the sweep that asks Semantic Scholar again when the clock is due.
 
-    The deferred papers' hydration sweep (its S2 phase carries the vector),
-    targeted, under ``parent_job_id`` in Activity, ``scheduled`` until
-    ``retry_after`` has passed. Call it after the write unit, never inside one.
+    The deferred papers' hydration sweep, targeted, under ``parent_job_id`` in
+    Activity, ``scheduled`` until ``retry_after`` has passed; it wakes the S2
+    dispatcher when it ends. Call it after the write unit, never inside one.
+    Its last caller is the author vector pass, which ledger 120 step 6 moves
+    onto the dispatcher; the dispatcher's own alarm needs no booked run.
     """
     from alma.services.corpus_rehydrate import schedule_pending_hydration_sweep
 
@@ -798,9 +800,8 @@ def run_s2_vector_backfill(
                     # Background yield (paused_for_user / credit_limit): RETRYABLE.
                     # Stamp 'completed' + abort_reason so the Health budget card can
                     # report the pause; unprocessed papers keep their eligibility
-                    # (no terminal stamp). Re-arm the vector chain (41.2) so the idle
-                    # drain resumes S2 once the app is idle — S2 has no durable
-                    # pending rows, so without this the yielded work would be lost.
+                    # (no terminal stamp); the drain tick wakes the S2 dispatcher for
+                    # them when the app is idle again.
                     reason = _yield_sink.get("reason", "")
                     msg = _yield_sink.get("message", "S2 vector fetch paused for user activity")
                     payload: dict = {
@@ -813,13 +814,6 @@ def run_s2_vector_backfill(
                         from alma.core.http_sources import provider_remaining_credits
 
                         payload["openalex_credits_remaining"] = provider_remaining_credits("openalex")
-                    try:
-                        from alma.services.embedding_chain import mark_post_hydration_chain_pending
-
-                        with write_section(conn, label="mark s2 chain pending"):
-                            mark_post_hydration_chain_pending(conn)
-                    except Exception as mark_exc:
-                        logger.debug("s2 chain-pending marker not set: %s", mark_exc)
                     set_job_status(
                         job_id,
                         status="completed",

@@ -36,22 +36,51 @@ due             an open gap with no clock running: never asked, an `error` row
 fetch run asks now. Every predicate takes the alias of the `papers` table and
 is combined by the caller with its own universe (`maintained_paper_sql`).
 
+The dispatcher (ledger 120 step 3) is the one route that asks S2 about stored
+papers: :func:`request_s2_dispatch` wakes it, :func:`run_dispatch` sends the due
+papers in bounded slices (:func:`select_due_papers`: metadata due OR vector due,
+Library first, a quarter of each slice for the oldest due), and applies every
+answer in a short write unit after reading the paper again. One process owns it
+(one uvicorn worker): a lock, the live job id and a "woken while running" flag
+live in memory; the retry clocks live in the ledger, so a restart re-arms from it
+(:func:`rearm_at_startup`).
+
 This module imports the two ledgers' owners; they read it lazily inside their
 selectors.
 """
 
 from __future__ import annotations
 
+import functools
+import logging
+import sqlite3
+import threading
+import time
+import uuid
+from collections import Counter
+from collections.abc import Callable
+from datetime import UTC, datetime
+from typing import Any
+
 from alma.ai.embedding_sources import EMBEDDING_SOURCE_SEMANTIC_SCHOLAR
+from alma.core.db_write import write_section
+from alma.core.paper_tiers import maintained_paper_sql
+from alma.core.time import utcnow
+from alma.core.utils import normalize_id_list
 from alma.discovery.semantic_scholar import S2_SPECTER2_MODEL
 from alma.services.corpus_rehydrate import (
     METADATA_PURPOSE,
     RETRYABLE_STATUS,
     S2_FIELDS_KEY,
     S2_SOURCE,
+    UNCHANGED_RETRY_AFTER,
     s2_retry_clock_sql,
+    write_ledger,
 )
+from alma.services.retry_policy import TRANSIENT_RETRY_AFTER
 from alma.services.s2_vectors import TERMINAL_FETCH_STATUSES
+
+logger = logging.getLogger(__name__)
 
 S2_VECTOR_FINAL_STATUSES: tuple[str, ...] = tuple(sorted(TERMINAL_FETCH_STATUSES))
 # Answers that can change with time. "Not found" at any age: S2's own lookup
@@ -225,3 +254,661 @@ def s2_metadata_due_sql(ledger_alias: str = "es", alias: str = "p") -> str:
             '{RETRYABLE_STATUS}', 'pending', 'queued'
         )
     )"""
+
+
+# ---------------------------------------------------------------------------
+# The dispatcher (ledger 120 step 3)
+# ---------------------------------------------------------------------------
+
+DISPATCH_OPERATION_KEY = "papers.s2_dispatch"
+"""Activity key of the automatic dispatch job (namespace ``papers`` in `job_policy`)."""
+DISPATCH_JOB_PREFIX = "s2_dispatch"
+ALARM_JOB_ID = "s2_dispatch_alarm"
+"""The one scheduler entry that wakes the dispatcher at the earliest S2 retry clock."""
+COALESCE_SECONDS = 30.0
+"""A wake starts the job this much later, so arrivals of the same minute go out together."""
+SLICE_MAX_REQUESTS = 3
+"""Batch requests in one slice; the due set is read again before the next slice."""
+SLICE_MAX_SECONDS = 120.0
+"""No new request after this much time in one slice; the rest stays due."""
+AGING_SHARE = 4
+"""One paper in this many of each slice is the oldest due paper of any tier."""
+
+_lock = threading.RLock()
+"""Held from "is a dispatch job live" until the answer is acted on, and at the job's end.
+
+Re-entrant: under pytest a job runs inline inside the call that starts it.
+"""
+_live_job_id: str | None = None
+"""The dispatch job this process runs now; ``None`` after a restart, whatever Activity says."""
+_woken_while_running = False
+"""A wake arrived while the job ran: the job starts again when it ends."""
+_slice_lock = threading.Lock()
+"""One slice at a time, automatic or scoped: one S2 request in flight per process."""
+
+
+def _due_order_sql(ledger_alias: str = "es", alias: str = "p") -> str:
+    """Oldest due first: the clock that passed first, else the oldest answer, else the paper."""
+    return (
+        f"COALESCE({ledger_alias}.next_retry_at, {ledger_alias}.updated_at, "
+        f"{alias}.created_at, '') ASC, {alias}.id ASC"
+    )
+
+
+def select_due_papers(
+    conn: sqlite3.Connection,
+    *,
+    limit: int | None,
+    target_paper_ids: list[str] | tuple[str, ...] | None = None,
+) -> list[sqlite3.Row]:
+    """The papers S2 is asked about now: metadata due OR vector due, in order of work.
+
+    One predicate for both needs: a paper with an id S2 takes, in the upkeep
+    universe, whose S2 metadata row is due (`s2_metadata_due_sql`) or whose S2
+    vector is an open gap with no clock running (`s2_vector_due_sql`). Order:
+    the tier of `work_priority` (Library and rated papers, then the Feed window,
+    then the rest), oldest due first inside a tier. With a ``limit`` of at least
+    `AGING_SHARE` papers, one paper in `AGING_SHARE` is the oldest due paper of
+    any tier, so a stream of Library papers cannot hold back the rest for ever.
+    """
+    from alma.services.work_priority import (
+        paper_priority_tier_sql,
+        priority_tier_params,
+    )
+
+    target_ids = normalize_id_list(target_paper_ids)
+    target_clause = ""
+    if target_ids:
+        target_clause = f"AND p.id IN ({','.join('?' for _ in target_ids)})"
+
+    def _query(
+        order_sql: str, order_params: list[Any], rows_wanted: int | None
+    ) -> list[sqlite3.Row]:
+        params: list[Any] = [
+            S2_SOURCE,
+            METADATA_PURPOSE,
+            *target_ids,
+            utcnow().isoformat(),
+            *order_params,
+        ]
+        limit_clause = ""
+        if rows_wanted is not None:
+            limit_clause = "LIMIT ?"
+            params.append(max(1, int(rows_wanted)))
+        return conn.execute(
+            f"""
+            SELECT p.id, p.title, p.doi, p.semantic_scholar_id, p.pmid, p.pmcid, p.mag_id,
+                   p.abstract, es.status AS s2_status
+            FROM papers p
+            LEFT JOIN paper_enrichment_status es
+              ON es.paper_id = p.id AND es.source = ? AND es.purpose = ?
+            WHERE {maintained_paper_sql('p')}
+              {target_clause}
+              AND {s2_channel_sql('p')}
+              AND ({s2_metadata_due_sql('es', 'p')} OR {s2_vector_due_sql('p')})
+            ORDER BY {order_sql}
+            {limit_clause}
+            """,
+            params,
+        ).fetchall()
+
+    by_tier = _query(
+        f"{paper_priority_tier_sql('p')}, {_due_order_sql()}",
+        priority_tier_params(),
+        limit,
+    )
+    if limit is None or limit < AGING_SHARE:
+        return by_tier
+    oldest = _query(_due_order_sql(), [], limit // AGING_SHARE)
+    picked: dict[str, sqlite3.Row] = {str(row["id"]): row for row in oldest}
+    for row in by_tier:
+        if len(picked) >= limit:
+            break
+        picked.setdefault(str(row["id"]), row)
+    return list(picked.values())
+
+
+def has_due_papers(
+    conn: sqlite3.Connection,
+    *,
+    target_paper_ids: list[str] | tuple[str, ...] | None = None,
+) -> bool:
+    """Whether S2 has a paper (of ``target_paper_ids``, if given) to be asked about now."""
+    return bool(select_due_papers(conn, limit=1, target_paper_ids=target_paper_ids))
+
+
+def earliest_clock(conn: sqlite3.Connection) -> datetime | None:
+    """The earliest S2 retry clock still ahead, read from the metadata ledger; ``None`` without one.
+
+    Only stored clocks (`next_retry_at`) of papers S2 can be asked about. The
+    recheck of an old "not found" or "no vector" answer has no stored clock: the
+    hydration drain tick finds it (`has_due_papers`).
+    """
+    row = conn.execute(
+        f"""
+        SELECT MIN(es.next_retry_at)
+        FROM paper_enrichment_status es
+        JOIN papers p ON p.id = es.paper_id
+        WHERE es.source = ? AND es.purpose = ?
+          AND es.status IN ('{RETRYABLE_STATUS}', 'unchanged')
+          AND es.next_retry_at > ?
+          AND {maintained_paper_sql('p')}
+          AND {s2_channel_sql('p')}
+        """,
+        (S2_SOURCE, METADATA_PURPOSE, utcnow().isoformat()),
+    ).fetchone()
+    value = row[0] if row else None
+    if not value:
+        return None
+    # Stored as UTC; a time without its zone is UTC, never the host's local time.
+    at = datetime.fromisoformat(str(value))
+    return at if at.tzinfo else at.replace(tzinfo=UTC)
+
+
+# -- One slice ---------------------------------------------------------------
+
+
+def _apply_answer(
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    *,
+    lookup_ids: list[str],
+    fetched: dict[str, dict],
+    terminal: dict[str, str],
+    retryable: dict[str, Any],
+) -> str:
+    """Write what S2 said about one paper. Caller holds the write unit. Returns the outcome.
+
+    The paper is read again first: an answer for ids the paper no longer has (an
+    edit, a merge, a resolution during the request) is not written; the next
+    slice asks with the new ids. Answers are matched by the id asked.
+    """
+    from alma.services.s2_vectors import (
+        _lookup_key_for_row,
+        _upsert_fetch_status,
+        apply_s2_answer,
+        defer_s2_vector,
+        store_s2_no_match,
+    )
+
+    paper_id = str(row["id"])
+    lookup_key = _lookup_key_for_row(row)
+    current = conn.execute(
+        "SELECT semantic_scholar_id, doi FROM papers WHERE id = ?", (paper_id,)
+    ).fetchone()
+    if current is None or _lookup_key_for_row(current) != lookup_key:
+        return "identity_changed"
+    if not lookup_ids:
+        # Only a DOI that fails the registry's shape: sending it costs a sure 400.
+        # Final until the DOI is rewritten (the id-change trigger clears it).
+        _upsert_fetch_status(
+            conn,
+            row=row,
+            model=S2_SPECTER2_MODEL,
+            status="bad_local_doi",
+            reason="Local DOI fails the registry's shape; fix the import or rerun hydration.",
+            lookup_ids=[],
+        )
+        write_ledger(
+            conn,
+            paper_id=paper_id,
+            source=S2_SOURCE,
+            lookup_key=lookup_key,
+            status="terminal_no_match",
+            reason="bad_local_doi",
+            fields_filled=[],
+            fields_key=S2_FIELDS_KEY,
+        )
+        return "bad_local_doi"
+    paper = next((fetched[item] for item in lookup_ids if item in fetched), None)
+    if paper is None:
+        errors = [retryable[item] for item in lookup_ids if item in retryable]
+        if errors:
+            # A rate limit on any id gives the short clock: S2 said "slow down".
+            error = next((err for err in errors if err.rate_limited), errors[0])
+            defer_s2_vector(conn, row=row, lookup_ids=lookup_ids, exc=error)
+            return "rate_limited" if error.rate_limited else "deferred"
+        reason = (
+            next((terminal[item] for item in lookup_ids if terminal.get(item)), "") or "s2_no_match"
+        )
+        write_ledger(
+            conn,
+            paper_id=paper_id,
+            source=S2_SOURCE,
+            lookup_key=lookup_key,
+            status="terminal_no_match",
+            reason=reason,
+            fields_filled=[],
+            fields_key=S2_FIELDS_KEY,
+        )
+        store_s2_no_match(
+            conn,
+            row=row,
+            lookup_ids=lookup_ids,
+            reason=f"Semantic Scholar has no paper for this lookup: {reason}",
+        )
+        return "not_found"
+    try:
+        filled, vector = apply_s2_answer(
+            conn, row=row, paper=paper, lookup_ids=lookup_ids, path="s2_dispatch"
+        )
+    except Exception as exc:  # recorded with a clock, never lost
+        logger.warning("S2 apply failed for %s: %s", paper_id, exc)
+        write_ledger(
+            conn,
+            paper_id=paper_id,
+            source=S2_SOURCE,
+            lookup_key=lookup_key,
+            status=RETRYABLE_STATUS,
+            reason=str(exc),
+            fields_filled=[],
+            fields_key=S2_FIELDS_KEY,
+            retry_after=TRANSIENT_RETRY_AFTER,
+        )
+        return "apply_error"
+    write_ledger(
+        conn,
+        paper_id=paper_id,
+        source=S2_SOURCE,
+        lookup_key=lookup_key,
+        status="enriched" if filled else "unchanged",
+        reason=f"filled:{len(filled)}" if filled else "no_local_improvements",
+        fields_filled=filled,
+        fields_key=S2_FIELDS_KEY,
+        retry_after=None if filled else UNCHANGED_RETRY_AFTER,
+    )
+    return f"vector_{vector}"
+
+
+def run_slice(
+    conn: sqlite3.Connection,
+    rows: list[sqlite3.Row],
+    *,
+    job_id: str,
+    add_job_log: Callable[..., None],
+    is_cancelled: Callable[[], bool],
+) -> Counter[str]:
+    """Send ``rows`` to S2 in at most `SLICE_MAX_REQUESTS` batch requests and apply the answers.
+
+    Each request carries the lookup ids of its papers (the S2 id and the DOI, or
+    the next ids S2 takes), as many papers as the transport's byte and id caps
+    allow (`s2_vectors.max_vector_chunk_papers`). The request runs outside any
+    write; its answers are written in one short unit. A refused key or field
+    (`IdentifierFetchOutcome.stopped`) ends the slice after that request: the
+    papers not sent get the same clock without a request. Papers not sent
+    because the slice ran out of time stay due.
+    """
+    from alma.application.author_backfill import take_centroid_refresh_counts
+    from alma.discovery.semantic_scholar import SemanticScholarBatchError
+    from alma.services.s2_vectors import (
+        _fetch_lookup_ids_resilient,
+        _lookup_ids_for_row,
+        _lookup_key_for_row,
+        defer_s2_vector,
+        max_vector_chunk_papers,
+    )
+
+    summary: Counter[str] = Counter()
+    chunk = max_vector_chunk_papers()
+    deadline = time.monotonic() + SLICE_MAX_SECONDS
+    lookup_ids = {str(row["id"]): _lookup_ids_for_row(row) for row in rows}
+    for start in range(0, len(rows), chunk):
+        if (
+            summary["requests"] >= SLICE_MAX_REQUESTS
+            or time.monotonic() > deadline
+            or is_cancelled()
+        ):
+            break
+        part = rows[start : start + chunk]
+        ids = list(dict.fromkeys(item for row in part for item in lookup_ids[str(row["id"])]))
+        fetched, terminal, retryable, stopped = _fetch_lookup_ids_resilient(
+            ids,
+            job_id=job_id,
+            add_job_log=add_job_log,
+            batch_label=f"s2_dispatch:{start}",
+        )
+        summary["requests"] += 1 if ids else 0
+        outcomes: Counter[str] = Counter()
+        take_centroid_refresh_counts()  # count only this unit's refresh
+        with write_section(conn, label="s2_dispatch apply"):
+            for row in part:
+                outcomes[
+                    _apply_answer(
+                        conn,
+                        row,
+                        lookup_ids=lookup_ids[str(row["id"])],
+                        fetched=fetched,
+                        terminal=terminal,
+                        retryable=retryable,
+                    )
+                ] += 1
+        outcomes["sent"] = len(part)
+        summary.update(outcomes)
+        summary.update(take_centroid_refresh_counts())
+        add_job_log(
+            job_id,
+            f"Semantic Scholar request: {len(part)} paper(s), {len(ids)} id(s)",
+            step="s2_request",
+            data={"lookup_ids": len(ids), **dict(outcomes)},
+        )
+        if stopped:
+            # S2 refused the request itself (the log says why, once): the next
+            # request would be refused too, so the rest gets the clock unsent.
+            summary["provider_stopped"] = 1
+            refusal = SemanticScholarBatchError(
+                f"not sent: Semantic Scholar refused the request ({stopped})"
+            )
+            with write_section(conn, label="s2_dispatch stop"):
+                for row in rows[start + chunk :]:
+                    current = conn.execute(
+                        "SELECT semantic_scholar_id, doi FROM papers WHERE id = ?",
+                        (str(row["id"]),),
+                    ).fetchone()
+                    if current is None or _lookup_key_for_row(current) != _lookup_key_for_row(row):
+                        continue
+                    defer_s2_vector(
+                        conn,
+                        row=row,
+                        lookup_ids=lookup_ids[str(row["id"])],
+                        exc=refusal,
+                    )
+                    summary["deferred_unsent"] += 1
+            break
+    return summary
+
+
+# -- One run ---------------------------------------------------------------
+
+
+def run_dispatch(
+    job_id: str,
+    *,
+    target_paper_ids: list[str] | tuple[str, ...] | None = None,
+    cap: int | None = None,
+    set_job_status: Callable[..., None],
+    add_job_log: Callable[..., None],
+    is_cancellation_requested: Callable[[str], bool],
+) -> dict[str, Any]:
+    """Ask S2 about the due papers, slice after slice, until none is due. Returns the summary.
+
+    ``target_paper_ids`` and ``cap`` make a scoped run (a repair the user asked
+    for): only those papers, at most ``cap`` of them. The due set is read again
+    before every slice, so a Library paper that arrives meanwhile goes out next.
+    A background run yields to the user (`scheduler.make_background_cancel_check`);
+    a paper is asked at most once per run. The caller ends the job's row.
+    """
+    from alma.api.deps import open_db_connection
+    from alma.api.scheduler import get_job_trigger_source, make_background_cancel_check
+
+    conn = open_db_connection()
+    try:
+        target_ids = normalize_id_list(target_paper_ids)
+        yield_sink: dict[str, str] = {}
+        is_cancelled = make_background_cancel_check(
+            conn,
+            job_id,
+            DISPATCH_OPERATION_KEY,
+            is_cancellation_requested,
+            trigger_source=get_job_trigger_source(job_id),
+            sink=yield_sink,
+            budget_source=None,
+        )
+        from alma.services.s2_vectors import max_vector_chunk_papers
+
+        slice_papers = SLICE_MAX_REQUESTS * max_vector_chunk_papers()
+        totals: Counter[str] = Counter()
+        asked: set[str] = set()
+        slices = 0
+        while not is_cancelled():
+            room = slice_papers if cap is None else min(slice_papers, cap - totals["sent"])
+            if room <= 0:
+                break
+            due = select_due_papers(conn, limit=room, target_paper_ids=target_ids or None)
+            rows = [row for row in due if str(row["id"]) not in asked]
+            if not rows:
+                # Nothing due, or only papers this run asked already (an answer
+                # that could not be stored): the next run asks them again.
+                break
+            with _slice_lock:
+                summary = run_slice(
+                    conn,
+                    rows,
+                    job_id=job_id,
+                    add_job_log=add_job_log,
+                    is_cancelled=is_cancelled,
+                )
+            slices += 1
+            asked.update(str(row["id"]) for row in rows)
+            totals.update(summary)
+            set_job_status(
+                job_id,
+                status="running",
+                processed=int(totals["sent"]),
+                total=int(totals["sent"]) + len(rows) - int(summary["sent"]),
+                message=_summary_text(totals),
+            )
+            if summary.get("provider_stopped") or not summary["sent"]:
+                break
+        result: dict[str, Any] = {
+            **{k: int(v) for k, v in totals.items()},
+            "slices": slices,
+        }
+        result["message"] = (
+            _summary_text(totals) if slices else "No papers are due at Semantic Scholar"
+        )
+        if yield_sink:
+            result["abort_reason"] = yield_sink.get("reason", "")
+            result["message"] = yield_sink.get("message", result["message"])
+        if target_ids:
+            result["target_paper_ids"] = target_ids
+        add_job_log(
+            job_id,
+            "Semantic Scholar dispatch done",
+            step="s2_dispatch_done",
+            data=result,
+        )
+        return result
+    finally:
+        conn.close()
+
+
+def _summary_text(totals: Counter[str]) -> str:
+    """The Activity line of a run: papers sent, requests, and what S2 said."""
+    deferred = totals["deferred"] + totals["rate_limited"] + totals["deferred_unsent"]
+    return (
+        f"Semantic Scholar: {int(totals['sent'])} paper(s) in {int(totals['requests'])} request(s); "
+        f"vector stored {int(totals['vector_stored'])}, no vector {int(totals['vector_missing_vector'])}, "
+        f"not found {int(totals['not_found'])}, deferred {int(deferred)}"
+    )
+
+
+# -- Lifecycle ---------------------------------------------------------------
+
+
+def request_s2_dispatch(
+    *,
+    reason: str,
+    parent_job_id: str | None = None,
+    delay_seconds: float | None = None,
+) -> str | None:
+    """Wake the dispatcher: the one call every producer of S2 work makes, after its commit.
+
+    Under the dispatch lock: a live job notes the wake and runs again when it
+    ends; otherwise a job starts `COALESCE_SECONDS` later (``delay_seconds``
+    overrides), so arrivals of the same moment go out together. The live job is
+    the one THIS process runs: an Activity row left ``running`` by a process
+    that died does not swallow the wake. Returns the job id, ``None`` when the
+    scheduler cannot be loaded (a CLI).
+    """
+    global _woken_while_running
+    with _lock:
+        if _live_job_id is not None:
+            _woken_while_running = True
+            return _live_job_id
+        return _start_locked(reason, parent_job_id=parent_job_id, delay_seconds=delay_seconds)
+
+
+def _start_locked(
+    reason: str, *, parent_job_id: str | None, delay_seconds: float | None
+) -> str | None:
+    """Publish a new dispatch job and hand it to the scheduler. Caller holds `_lock`."""
+    global _live_job_id
+    try:
+        from alma.api.scheduler import (
+            follow_on_trigger,
+            run_job_later,
+            schedule_immediate,
+            set_job_status,
+        )
+    except Exception:
+        return None
+    job_id = f"{DISPATCH_JOB_PREFIX}_{uuid.uuid4().hex[:10]}"
+    wait = COALESCE_SECONDS if delay_seconds is None else max(0.0, float(delay_seconds))
+    # S2 work is background work whoever asked for it: it never holds a user's
+    # operation open (the follow boundary, ledger 120).
+    trigger = follow_on_trigger(reason, parent_trigger_source="")
+    set_job_status(
+        job_id,
+        status="scheduled" if wait > 0 else "queued",
+        operation_key=DISPATCH_OPERATION_KEY,
+        trigger_source=trigger,
+        message=f"Semantic Scholar dispatch ({reason})",
+        started_at=utcnow().isoformat(),
+        result={"requested_by": parent_job_id} if parent_job_id else None,
+    )
+    _live_job_id = job_id
+    runner = functools.partial(_run_automatic, job_id)
+    if wait > 0:
+        run_job_later(job_id, runner, delay_seconds=wait)
+    else:
+        schedule_immediate(job_id, runner)
+    return job_id
+
+
+def _run_automatic(job_id: str) -> dict[str, Any]:
+    """The automatic dispatch job: admission, the run, then its own ending under the lock."""
+    from alma.api.deps import open_db_connection
+    from alma.api.scheduler import (
+        add_job_log,
+        is_cancellation_requested,
+        scheduled_network_refusal,
+        set_job_status,
+    )
+
+    result: dict[str, Any] = {}
+    try:
+        conn = open_db_connection()
+        try:
+            refusal = scheduled_network_refusal(conn, budget_source=None)
+        finally:
+            conn.close()
+        if refusal is not None:
+            result = {
+                "message": f"Semantic Scholar dispatch not started: {refusal[1]}",
+                "refused": refusal[0],
+            }
+        else:
+            result = run_dispatch(
+                job_id,
+                set_job_status=set_job_status,
+                add_job_log=add_job_log,
+                is_cancellation_requested=is_cancellation_requested,
+            )
+    finally:
+        _end_automatic(job_id, result)
+    return result
+
+
+def _end_automatic(job_id: str, result: dict[str, Any]) -> None:
+    """End the job under the lock, then start again (woken meanwhile) or arm the alarm.
+
+    The row is ended HERE, inside the lock: a wake that arrives after the run's
+    last empty read and before this point finds the job live and sets the flag
+    that starts the next run. A run that yielded or was refused does not start
+    again on its own: the drain tick asks again when the app is idle.
+    """
+    global _live_job_id, _woken_while_running
+    from alma.api.scheduler import set_job_status
+
+    with _lock:
+        if result:
+            set_job_status(
+                job_id,
+                status="completed",
+                processed=int(result.get("sent", 0)),
+                total=int(result.get("sent", 0)),
+                message=result.get("message", ""),
+                result=result,
+                finished_at=utcnow().isoformat(),
+            )
+        _live_job_id = None
+        woken = _woken_while_running
+        _woken_while_running = False
+        if woken and result and not result.get("abort_reason") and not result.get("refused"):
+            _start_locked("woken_while_running", parent_job_id=None, delay_seconds=None)
+            return
+    arm_alarm()
+    if result.get("slices"):
+        _chain_local_fill(job_id)
+
+
+def _chain_local_fill(job_id: str) -> None:
+    """After S2 has answered: the local SPECTER2 fill for what S2 had no vector for."""
+    try:
+        from alma.api.deps import open_db_connection
+        from alma.services.embedding_chain import schedule_post_s2_chain
+
+        conn = open_db_connection()
+        try:
+            schedule_post_s2_chain(conn, trigger_reason="post_s2_dispatch", parent_job_id=job_id)
+        finally:
+            conn.close()
+    except Exception as exc:  # the local fill check finds the same papers
+        logger.warning("local fill after S2 dispatch %s not scheduled: %s", job_id, exc)
+
+
+def arm_alarm() -> datetime | None:
+    """Set the one alarm to the earliest stored S2 retry clock ahead; returns it (``None``: no alarm)."""
+    from alma.api.deps import open_db_connection
+    from alma.api.scheduler import get_scheduler
+
+    conn = open_db_connection()
+    try:
+        at = earliest_clock(conn)
+    finally:
+        conn.close()
+    scheduler = get_scheduler()
+    if at is None:
+        if scheduler.get_job(ALARM_JOB_ID) is not None:
+            scheduler.remove_job(ALARM_JOB_ID)
+        return None
+    from apscheduler.triggers.date import DateTrigger
+
+    scheduler.add_job(
+        _alarm_fired,
+        trigger=DateTrigger(run_date=at),
+        id=ALARM_JOB_ID,
+        replace_existing=True,
+        misfire_grace_time=3600,
+    )
+    return at
+
+
+def _alarm_fired() -> None:
+    """A stored retry clock has passed: wake the dispatcher now."""
+    request_s2_dispatch(reason="retry_clock", delay_seconds=0)
+
+
+def rearm_at_startup() -> str | None:
+    """After a restart: start a run when work is due now, else arm the alarm from the ledger."""
+    from alma.api.deps import open_db_connection
+
+    conn = open_db_connection()
+    try:
+        due = has_due_papers(conn)
+    finally:
+        conn.close()
+    if due:
+        return request_s2_dispatch(reason="startup")
+    arm_alarm()
+    return None
