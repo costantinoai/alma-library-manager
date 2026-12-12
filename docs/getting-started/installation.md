@@ -114,29 +114,21 @@ npm run build      # writes to frontend/dist
 cd ..
 ```
 
-For active development, the one-command dev runner starts both servers
-**from the repo `.venv`** (so the local SPECTER2 runtime is available
-in-process) against an isolated `dev` profile that never touches your prod
-data — backend on `:8001`, Vite on `:5173`:
+For active development, run the two servers from the repo `.venv` (so the
+local SPECTER2 runtime is available in-process). `ALMA_ENV=dev` gives them an
+isolated `dev` profile that never touches your prod data:
 
 ```bash
-scripts/start-dev.sh
-```
-
-It auto-selects `.venv/bin/python` as the backend interpreter. Override with
-`BACKEND_PORT` / `FRONTEND_PORT` / `BACKEND_PYTHON` if needed. To run the two
-servers manually instead, use the `.venv` Python so AI is available:
-
-```bash
-# Terminal 1 — backend with auto-reload
-.venv/bin/python -m uvicorn alma.api.app:app --reload
+# Terminal 1 — backend with auto-reload, isolated dev profile
+ALMA_ENV=dev .venv/bin/python -m uvicorn alma.api.app:app --reload
 
 # Terminal 2 — Vite dev server (proxies /api/* to the backend)
 cd frontend && npm run dev
 ```
 
 Vite serves on `http://localhost:5173`; the backend serves API on
-`http://localhost:8000`.
+`http://localhost:8000`. Set `ALMA_ONNX_MODEL_DIR` first if you built the
+SPECTER2 model outside the default folder.
 
 ## 4. Configuration
 
