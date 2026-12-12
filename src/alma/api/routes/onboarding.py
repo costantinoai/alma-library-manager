@@ -31,6 +31,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from alma.api.deps import get_current_user, get_db
+from alma.api.helpers import raise_internal
 from alma.application import library as library_app
 from alma.application import walkthroughs
 from alma.application.followed_authors import (
@@ -511,19 +512,18 @@ def promote_owner_papers(
     Called by the frontend once the owner backfill job completes. Selects every
     paper attributed to the owner via ``publication_authors`` and routes it
     through ``add_to_library`` (monotonic rating, provenance preserved).
+
+    All or nothing: every paper is saved in ONE write unit, so a paper that
+    fails rolls the whole promotion back and the request fails; a failed read
+    of the owner's papers fails it too, never "promoted 0".
     """
-    try:
-        rows = db.execute(
-            """
-            SELECT DISTINCT pa.paper_id AS paper_id
-            FROM publication_authors pa
-            JOIN authors a ON lower(a.openalex_id) = lower(pa.openalex_id)
-            JOIN followed_authors fa ON fa.author_id = a.id
-            WHERE fa.is_owner = 1
-            """
-        ).fetchall()
-    except sqlite3.OperationalError:
-        rows = []
+    rows = db.execute("""
+        SELECT DISTINCT pa.paper_id AS paper_id
+        FROM publication_authors pa
+        JOIN authors a ON lower(a.openalex_id) = lower(pa.openalex_id)
+        JOIN followed_authors fa ON fa.author_id = a.id
+        WHERE fa.is_owner = 1
+        """).fetchall()
 
     def _persist() -> int:
         promoted = 0
@@ -531,16 +531,14 @@ def promote_owner_papers(
             paper_id = str(row["paper_id"] if isinstance(row, sqlite3.Row) else row[0])
             if not paper_id:
                 continue
-            try:
-                if library_app.add_to_library(
-                    db, paper_id, rating=3, added_from="onboarding"
-                ):
-                    promoted += 1
-            except Exception as exc:  # pragma: no cover - defensive
-                logger.debug("owner paper promote skipped for %s: %s", paper_id, exc)
+            if library_app.add_to_library(db, paper_id, rating=3, added_from="onboarding"):
+                promoted += 1
         return promoted
 
-    promoted = run_write_unit(db, _persist, label="onboarding_promote_owner_papers")
+    try:
+        promoted = run_write_unit(db, _persist, label="onboarding_promote_owner_papers")
+    except Exception as exc:
+        raise_internal("Failed to save the owner's papers", exc)
     return PromoteOwnerResponse(promoted=promoted)
 
 
