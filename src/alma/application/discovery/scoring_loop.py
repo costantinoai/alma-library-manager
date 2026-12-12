@@ -93,6 +93,12 @@ class ScoringAggregates:
     embedding_ready_count: int
     compressed_similarity_count: int
     low_similarity_count: int
+    #: Branch id to the number of candidates scored on that branch's own taste.
+    scored_on_branch_taste: dict[str, int]
+    #: Candidates scored on the lens's taste (ambiguous, lens-wide or without a branch taste).
+    scored_on_lens_taste: int
+    #: Of those, candidates attributed to a branch that had no taste of its own.
+    branch_without_taste: int
 
 
 def score_candidates(
@@ -134,9 +140,20 @@ def score_candidates(
     embedding_ready_count = 0
     compressed_similarity_count = 0
     low_similarity_count = 0
+    scored_on_branch_taste: dict[str, int] = {}
+    scored_on_lens_taste = 0
+    branch_without_taste = 0
     for key, candidate in merged.items():
-        # The taste this candidate is measured against: its branch's, else the lens's.
-        route = routes.get(str(candidate.get("branch_id") or ""), ctx)
+        # The taste this candidate is measured against: its branch's, else the
+        # lens's. Each route is counted, so Activity shows which taste scored whom.
+        branch_id = str(candidate.get("branch_id") or "")
+        route = routes.get(branch_id)
+        if route is not None:
+            scored_on_branch_taste[branch_id] = scored_on_branch_taste.get(branch_id, 0) + 1
+        else:
+            route = ctx
+            scored_on_lens_taste += 1
+            branch_without_taste += 1 if branch_id else 0
         profile = route.profile
         citation_fabric_map = route.citation_fabric_map
         candidate["retrieval_score_breakdown"] = dict(
@@ -322,4 +339,7 @@ def score_candidates(
         embedding_ready_count=embedding_ready_count,
         compressed_similarity_count=compressed_similarity_count,
         low_similarity_count=low_similarity_count,
+        scored_on_branch_taste=scored_on_branch_taste,
+        scored_on_lens_taste=scored_on_lens_taste,
+        branch_without_taste=branch_without_taste,
     )

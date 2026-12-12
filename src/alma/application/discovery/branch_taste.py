@@ -133,7 +133,7 @@ def branch_tastes(
     lens_id: str,
     seeds: list[dict],
     branches: list[dict],
-) -> dict[str, BranchTaste]:
+) -> tuple[dict[str, BranchTaste], int]:
     """Each branch's documents and verdicts.
 
     Positives are the branch's member seeds that are not rated down (the rule
@@ -157,6 +157,8 @@ def branch_tastes(
     -------
     dict of str to BranchTaste
         Branch id to its taste.
+    int
+        The number of current verdicts no branch owns (the lens-wide route).
     """
     sources = compute_paper_verdict_sources(db)
     owner = verdict_branches(db, lens_id, branches, sources)
@@ -181,7 +183,7 @@ def branch_tastes(
             verdicts=own,
             paper_ids=frozenset({str(seed["id"]) for seed in members} | set(own)),
         )
-    return tastes
+    return tastes, sum(1 for branch_id in owner.values() if branch_id is None)
 
 
 def branch_scoring_contexts(
