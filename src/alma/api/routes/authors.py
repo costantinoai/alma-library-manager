@@ -1173,6 +1173,16 @@ def merge_suggestion_into_endpoint(
     )
     if not result.get("success"):
         raise HTTPException(status_code=404, detail=f"Merge failed: {result.get('reason')}")
+    _log_author_action(
+        db,
+        "merge_suggestion",
+        (
+            f"Merged suggested profile {req.openalex_id} into {req.primary_author_id}: "
+            f"{result['papers_reassigned']} papers reassigned"
+        ),
+        author_id=req.primary_author_id,
+        data={"openalex_id": req.openalex_id, "papers_reassigned": result["papers_reassigned"]},
+    )
     return result
 
 
@@ -2397,6 +2407,14 @@ def reject_merge_candidate_endpoint(
     )
     if not result.get("success"):
         raise HTTPException(status_code=404, detail="Merge candidate not found")
+    primary_id, alt_id = result["rejected_pair"]
+    _log_author_action(
+        db,
+        "reject_merge_candidate",
+        f"Marked {primary_id} and {alt_id} as different people",
+        author_id=primary_id,
+        data={"candidate_id": candidate_id, "rejected_pair": [primary_id, alt_id]},
+    )
     return result
 
 
@@ -2423,6 +2441,16 @@ def merge_one_candidate_endpoint(
     )
     if not result.get("success"):
         raise HTTPException(status_code=404, detail="Merge candidate not found")
+    _log_author_action(
+        db,
+        "merge_candidate",
+        (
+            f"Merged a duplicate profile into {result['primary_author_id']}: "
+            f"{result['papers_reassigned']} papers reassigned"
+        ),
+        author_id=result["primary_author_id"],
+        data={"candidate_id": candidate_id, "papers_reassigned": result["papers_reassigned"]},
+    )
     return result
 
 

@@ -40,8 +40,9 @@ from alma.api.deps import get_current_user, get_db
 from alma.core.db_write import run_write_unit
 from alma.core.fetch_outcome import SourceRequestError
 from alma.core.network_policy import ExternalAccessError
-from alma.core.time import utcnow
+from alma.core.operations.activity import record_foreground_action
 from alma.core.paper_groups import resolve_paper_root_id
+from alma.core.time import utcnow
 from alma.core.utils import resolve_existing_paper_id
 
 logger = logging.getLogger(__name__)
@@ -369,6 +370,19 @@ def save_from_extension(
         if final_cid:
             collections_added = [final_cid]
 
+    # One Activity row records the save, written after the save's own units.
+    record_foreground_action(
+        db,
+        operation_key="library.extension.save",
+        message=f"Saved “{row.get('title') or row.get('id')}” from the browser ({action})",
+        result={
+            "paper_id": row.get("id"),
+            "action": action,
+            "destination": destination,
+            "rating": row.get("rating"),
+            "collections_added": collections_added,
+        },
+    )
     return {
         "paper_id": row.get("id"),
         "action": row.get("action"),
@@ -555,17 +569,18 @@ def undo_from_extension(
     prior = req.prior or None
     result = "restored" if prior else "removed_from_library"
 
-    def _persist() -> None:
+    def _persist() -> int:
         # Remove the collection memberships this save created (and only
         # those — pre-existing memberships survive; the collection row itself
-        # is never deleted).
+        # is never deleted). Counted for the Activity row.
+        removed = 0
         for cid in req.collections_added or []:
             cid = str(cid or "").strip()
             if cid:
-                db.execute(
+                removed += db.execute(
                     "DELETE FROM collection_items WHERE collection_id = ? AND paper_id = ?",
                     (cid, paper_id),
-                )
+                ).rowcount
 
         # Drop the positive feedback signal this save wrote (the most recent
         # browser_extension paper_action for this paper) so an undone save
@@ -617,6 +632,18 @@ def undo_from_extension(
                 """,
                 (now, paper_id),
             )
+        return removed
 
-    run_write_unit(db, _persist, label="extension_undo_save")
+    collections_removed = run_write_unit(db, _persist, label="extension_undo_save")
+    # One Activity row records the undo, written after its own unit.
+    record_foreground_action(
+        db,
+        operation_key="library.extension.undo",
+        message=(
+            "Undid a browser save: restored the paper's earlier state"
+            if prior
+            else "Undid a browser save: the paper left the Library"
+        ),
+        result={"paper_id": paper_id, "result": result, "collections_removed": collections_removed},
+    )
     return {"ok": True, "paper_id": paper_id, "result": result}

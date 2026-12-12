@@ -19,6 +19,7 @@ from alma.ai.environment import (
 )
 from alma.api.deps import get_current_user, get_db
 from alma.core.db_write import run_write_unit
+from alma.core.operations.activity import record_foreground_action
 from alma.core.settings_helpers import upsert_discovery_setting
 from alma.core.sql_helpers import standalone_paper_sql, table_exists
 from alma.core.time import utcnow
@@ -1141,11 +1142,19 @@ def delete_inactive_embeddings(
     except sqlite3.OperationalError:
         deleted = 0
 
+    message = f"Deleted {deleted} inactive embedding vectors."
+    # One Activity row records the delete, written after its own unit.
+    record_foreground_action(
+        db,
+        operation_key="ai.embeddings.delete_inactive",
+        message=message,
+        result={"active_model": active_model, "deleted": deleted},
+    )
     return DeleteInactiveEmbeddingsResponse(
         status="ok",
         active_model=active_model,
         deleted=deleted,
-        message=f"Deleted {deleted} inactive embedding vectors.",
+        message=message,
     )
 
 

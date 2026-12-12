@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from alma.api.deps import get_current_user, get_db
 from alma.application.paper_actions import VALID_SURFACES
 from alma.core.db_write import run_write_unit
+from alma.core.operations.activity import record_foreground_action
 from alma.services.feedback_substrate import TRACKED_ENGAGEMENT_TYPES, record_paper_engagement
 
 logger = logging.getLogger(__name__)
@@ -139,9 +140,17 @@ def reset_feedback_learning(conn: sqlite3.Connection = Depends(get_db)):
         return cleared
 
     cleared = run_write_unit(conn, _persist, label="feedback_reset")
+    total = sum(cleared.values())
+    # One Activity row records the reset, written after its own unit.
+    record_foreground_action(
+        conn,
+        operation_key="discovery.feedback.reset",
+        message=f"Reset learned feedback: {total} rows cleared",
+        result={"cleared": cleared, "total_rows_cleared": total},
+    )
 
     return {
         "success": True,
         "cleared": cleared,
-        "total_rows_cleared": sum(cleared.values()),
+        "total_rows_cleared": total,
     }
