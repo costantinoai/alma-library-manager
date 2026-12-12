@@ -533,24 +533,24 @@ def _apply_answer(
     slice asks with the new ids. Answers are matched by the id asked.
     """
     from alma.services.s2_vectors import (
-        _lookup_key_for_row,
-        _upsert_fetch_status,
         apply_s2_answer,
         defer_s2_vector,
+        lookup_key_for_row,
         store_s2_no_match,
+        upsert_fetch_status,
     )
 
     paper_id = str(row["id"])
-    lookup_key = _lookup_key_for_row(row)
+    lookup_key = lookup_key_for_row(row)
     current = conn.execute(
         "SELECT semantic_scholar_id, doi FROM papers WHERE id = ?", (paper_id,)
     ).fetchone()
-    if current is None or _lookup_key_for_row(current) != lookup_key:
+    if current is None or lookup_key_for_row(current) != lookup_key:
         return "identity_changed"
     if not lookup_ids:
         # Only a DOI that fails the registry's shape: sending it costs a sure 400.
         # Final until the DOI is rewritten (the id-change trigger clears it).
-        _upsert_fetch_status(
+        upsert_fetch_status(
             conn,
             row=row,
             model=S2_SPECTER2_MODEL,
@@ -750,17 +750,17 @@ def run_slice(
     from alma.application.author_backfill import take_centroid_refresh_counts
     from alma.discovery.semantic_scholar import SemanticScholarBatchError
     from alma.services.s2_vectors import (
-        _fetch_lookup_ids_resilient,
-        _lookup_ids_for_row,
-        _lookup_key_for_row,
         defer_s2_vector,
+        fetch_lookup_ids_resilient,
+        lookup_ids_for_row,
+        lookup_key_for_row,
         max_vector_chunk_papers,
     )
 
     summary: Counter[str] = Counter()
     chunk = max_vector_chunk_papers()
     deadline = time.monotonic() + SLICE_MAX_SECONDS
-    lookup_ids = {str(row["id"]): _lookup_ids_for_row(row) for row in rows}
+    lookup_ids = {str(row["id"]): lookup_ids_for_row(row) for row in rows}
     for start in range(0, len(rows), chunk):
         if (
             summary["requests"] >= SLICE_MAX_REQUESTS
@@ -770,7 +770,7 @@ def run_slice(
             break
         part = rows[start : start + chunk]
         ids = list(dict.fromkeys(item for row in part for item in lookup_ids[str(row["id"])]))
-        fetched, terminal, retryable, stopped = _fetch_lookup_ids_resilient(
+        fetched, terminal, retryable, stopped = fetch_lookup_ids_resilient(
             ids,
             job_id=job_id,
             add_job_log=add_job_log,
@@ -828,7 +828,7 @@ def run_slice(
                     "SELECT semantic_scholar_id, doi FROM papers WHERE id = ?",
                     (str(row["id"]),),
                 ).fetchone()
-                if current is None or _lookup_key_for_row(current) != _lookup_key_for_row(row):
+                if current is None or lookup_key_for_row(current) != lookup_key_for_row(row):
                     return
                 defer_s2_vector(
                     conn,
@@ -944,15 +944,15 @@ def _nothing_due_text(conn: sqlite3.Connection, target_ids: list[str]) -> str:
     So "nothing to do" is not read as "nothing left" (ledger 120 step 2).
     """
     from alma.services.embedding_chain import (
-        _count_s2_fetch_candidates,
-        _count_s2_recheck_waiting,
+        count_s2_fetch_candidates,
+        count_s2_recheck_waiting,
     )
 
     parts = ["No papers are due at Semantic Scholar"]
     if target_ids:
         return parts[0]
-    on_clock = _count_s2_fetch_candidates(conn)
-    later = _count_s2_recheck_waiting(conn)
+    on_clock = count_s2_fetch_candidates(conn)
+    later = count_s2_recheck_waiting(conn)
     if on_clock:
         parts.append(f"{on_clock} wait for its retry time")
     if later:

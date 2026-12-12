@@ -10,7 +10,7 @@ there is one code path per number = consistency by construction.
 It is **pure-read derivation** — no new tables. It reuses the existing
 building blocks rather than reinventing them:
 - ``corpus_rehydrate.build_enrichment_status`` — per-field missing counts.
-- ``embedding_chain._count_s2_fetch_candidates`` and
+- ``embedding_chain.count_s2_fetch_candidates`` and
   ``embeddings.count_local_embed_candidates`` — counts that mirror the actual
   repair SELECTs (so a shown count equals the work a repair would do).
 - the active-embedding-model coverage formula used by ``graphs.py``.
@@ -953,9 +953,9 @@ def assess_corpus(conn: sqlite3.Connection) -> dict[str, Any]:
     from alma.discovery.semantic_scholar import S2_SPECTER2_MODEL
     from alma.services.corpus_rehydrate import build_enrichment_status
     from alma.services.embedding_chain import (
-        _count_s2_fetch_candidates,
-        _count_s2_fetch_terminal,
-        _count_s2_recheck_waiting,
+        count_s2_fetch_candidates,
+        count_s2_fetch_terminal,
+        count_s2_recheck_waiting,
     )
     from alma.services.embeddings import LOCAL_EMBED_MAX_ATTEMPTS, count_local_embed_candidates
 
@@ -973,9 +973,9 @@ def assess_corpus(conn: sqlite3.Connection) -> dict[str, Any]:
     # pending instead of flagging a warning the op can never move.
     exhausted_by_field = enr.get("exhausted") or {}
     coverage = embedding_coverage(conn)  # carries its own ``error`` flag (assessed below)
-    s2_missing, s2_ok = _safe_assess("s2_fetch_candidates", lambda: _count_s2_fetch_candidates(conn))
-    s2_terminal, _ = _safe_assess("s2_fetch_terminal", lambda: _count_s2_fetch_terminal(conn))
-    s2_asked_later, _ = _safe_assess("s2_recheck_waiting", lambda: _count_s2_recheck_waiting(conn))
+    s2_missing, s2_ok = _safe_assess("s2_fetch_candidates", lambda: count_s2_fetch_candidates(conn))
+    s2_terminal, _ = _safe_assess("s2_fetch_terminal", lambda: count_s2_fetch_terminal(conn))
+    s2_asked_later, _ = _safe_assess("s2_recheck_waiting", lambda: count_s2_recheck_waiting(conn))
     # The local fill's own selector: what it embeds, and what it leaves out
     # because the paper failed too often with its current text.
     local_computable, local_ok = _safe_assess(
@@ -1030,7 +1030,7 @@ def assess_corpus(conn: sqlite3.Connection) -> dict[str, Any]:
         "title_resolution_queued", lambda: count_remaining_eligible(conn, queued_only=True)
     )
     s2_queued, _ = _safe_assess(
-        "s2_fetch_queued", lambda: _count_s2_fetch_candidates(conn, queued_only=True)
+        "s2_fetch_queued", lambda: count_s2_fetch_candidates(conn, queued_only=True)
     )
     local_queued, _ = _safe_assess(
         "local_specter2_queued",

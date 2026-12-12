@@ -834,9 +834,9 @@ def _count_s2_vector_due(conn: sqlite3.Connection, params=None) -> int:
     separately as ``exhausted``, so the dimension route subtracted them twice
     and showed no pending work while papers were due (task 117 item 4, bug 2).
     """
-    from alma.services.embedding_chain import _count_s2_fetch_candidates
+    from alma.services.embedding_chain import count_s2_fetch_candidates
 
-    return _count_s2_fetch_candidates(conn, due_only=True)
+    return count_s2_fetch_candidates(conn, due_only=True)
 
 
 def _count_preprint_twins(conn: sqlite3.Connection, params=None) -> int:
