@@ -667,20 +667,28 @@ def get_job_trigger_source(job_id: str) -> str | None:
 
 
 def _load_job_status_from_db(job_id: str) -> dict | None:
+    """The stored status of one job, or None when it has none.
+
+    A read that fails raises: answering None would turn a broken read into
+    "no such job" (a 404 in Activity). Only a database without the Activity
+    table has no stored row.
+    """
+
+    from alma.core.sql_helpers import table_exists
+
+    conn = _activity_conn()
     try:
-        conn = _activity_conn()
-        try:
-            row = conn.execute(
-                "SELECT * FROM operation_status WHERE job_id = ?",
-                (job_id,),
-            ).fetchone()
-            if not row:
-                return None
-            return _row_to_status(row)
-        finally:
-            conn.close()
-    except Exception:
-        return None
+        if not table_exists(conn, "operation_status"):
+            return None
+        row = conn.execute(
+            "SELECT * FROM operation_status WHERE job_id = ?",
+            (job_id,),
+        ).fetchone()
+        if not row:
+            return None
+        return _row_to_status(row)
+    finally:
+        conn.close()
 
 
 def _load_statuses_from_db(
@@ -715,19 +723,22 @@ def _load_statuses_from_db(
         where.append("(updated_at < ? OR (updated_at = ? AND job_id < ?))")
         params.extend([before[0], before[0], before[1]])
     clause = f"WHERE {' AND '.join(where)} " if where else ""
+    # A failed read raises (Activity must not show a shorter list as complete);
+    # only a database without the Activity table has no stored rows.
+    from alma.core.sql_helpers import table_exists
+
+    conn = _activity_conn()
     try:
-        conn = _activity_conn()
-        try:
-            rows = conn.execute(
-                f"SELECT * FROM operation_status {clause}"
-                "ORDER BY updated_at DESC, job_id DESC LIMIT ?",
-                (*params, max(1, limit)),
-            ).fetchall()
-            return [_row_to_status(r) for r in rows]
-        finally:
-            conn.close()
-    except Exception:
-        return []
+        if not table_exists(conn, "operation_status"):
+            return []
+        rows = conn.execute(
+            f"SELECT * FROM operation_status {clause}"
+            "ORDER BY updated_at DESC, job_id DESC LIMIT ?",
+            (*params, max(1, limit)),
+        ).fetchall()
+        return [_row_to_status(r) for r in rows]
+    finally:
+        conn.close()
 
 
 def _load_active_statuses_from_db(operation_key: str) -> list[dict]:
