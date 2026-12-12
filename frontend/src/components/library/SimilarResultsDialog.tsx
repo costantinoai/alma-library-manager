@@ -44,6 +44,8 @@ export function SimilarResultsDialog({
   onSave,
 }: SimilarResultsDialogProps) {
   const [expandedId, setExpandedId] = useState<string | null>(null)
+  // A source that gave no answer is an error, never "no results".
+  const unanswered = (data?.channels ?? []).filter((channel) => channel.error)
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -67,17 +69,34 @@ export function SimilarResultsDialog({
           <DialogDescription>
             Papers related to your {data?.seed_count ?? 0} selected publication{(data?.seed_count ?? 0) !== 1 ? 's' : ''}.
           </DialogDescription>
+          {unanswered.length > 0 && (
+            <div className="flex flex-wrap gap-1">
+              {unanswered.map((channel) => (
+                <StatusBadge key={channel.name} tone="warning" title={channel.error ?? undefined}>
+                  {channel.name} did not answer
+                </StatusBadge>
+              ))}
+            </div>
+          )}
         </DialogHeader>
 
         <div className="flex-1 overflow-y-auto space-y-3 py-2">
           {isLoading ? (
             <LoadingState message="Searching for similar papers..." />
           ) : !data || data.results.length === 0 ? (
-            <EmptyState
-              icon={DiscoverIcon}
-              title="No similar papers found."
-              description="Try selecting different papers or adjusting your discovery settings."
-            />
+            unanswered.length > 0 ? (
+              <EmptyState
+                icon={DiscoverIcon}
+                title="The sources did not answer."
+                description="Nothing came back from the sources marked above. Refresh to ask them again."
+              />
+            ) : (
+              <EmptyState
+                icon={DiscoverIcon}
+                title="No similar papers found."
+                description="Try selecting different papers or adjusting your discovery settings."
+              />
+            )
           ) : (
             data.results.map((item, idx) => {
               const itemKey = `${item.source_type}-${item.title}-${idx}`

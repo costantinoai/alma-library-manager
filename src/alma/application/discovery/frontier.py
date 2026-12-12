@@ -10,7 +10,7 @@ import heapq
 import json
 import logging
 import sqlite3
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Iterable, Iterator
 from concurrent.futures import as_completed
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -18,8 +18,7 @@ from typing import Any
 
 from alma.core.concurrency import bounded_thread_pool
 from alma.core.db_write import write_in_timed_sections, write_section
-from alma.core.fetch_outcome import SourceRequestError
-from alma.core.http_sources import source_diagnostics_scope
+from alma.core.http_sources import provider_lookup
 from alma.core.rotation import RotationWindow, load_cursor, save_cursors, take_window
 from alma.core.sql_helpers import standalone_paper_sql, taste_paper_sql, taste_papers_cte
 from alma.core.time import utcnow
@@ -313,25 +312,6 @@ def build_frontier(
     )
 
 
-def _provider_lookup(fetch: Callable[[], list[dict] | None]) -> tuple[list[dict], bool]:
-    """Run one provider lookup; return its rows and whether a provider answered.
-
-    A lookup that failed is "not answered", so its rotation window stays and
-    the next build asks again. Some wrappers still return ``[]`` for an outage
-    (the transport diagnostics tell which it was); the ones on the failure
-    contract raise `SourceRequestError`, and that is read here as the same
-    outcome, with the reason logged. Network-off and quota refusals
-    (`ExternalAccessError`) propagate: the build stops with that reason.
-    """
-    with source_diagnostics_scope() as lookup:
-        try:
-            rows = fetch() or []
-        except SourceRequestError as exc:
-            logger.info("Frontier lookup got no answer, window kept: %s", exc)
-            return [], False
-    return rows, bool(rows) or lookup.answered
-
-
 def build_discovery_frontier(
     db: sqlite3.Connection,
     *,
@@ -371,7 +351,7 @@ def build_discovery_frontier(
     def _search(query: str) -> tuple[list[dict], bool]:
         # A query counts as answered when any source answered it: an empty list
         # from one is still a real result while another sits out a rate limit.
-        return _provider_lookup(
+        return provider_lookup(
             lambda: source_search.search_across_sources(
                 query,
                 limit=max(1, int(per_query_limit)),
@@ -421,7 +401,7 @@ def build_discovery_frontier(
     positive, negative = _s2_seed_windows(db, seed_pools)
     windows += [positive, negative]
     if positive.picked:
-        recommended, answered = _provider_lookup(
+        recommended, answered = provider_lookup(
             lambda: semantic_scholar.recommend_from_seeds(
                 list(positive.picked),
                 list(negative.picked),
@@ -446,7 +426,7 @@ def build_discovery_frontier(
         windows.append(related)
         answered_seeds: set[str] = set()
         for seed_id in related.picked:
-            candidates, answered = _provider_lookup(
+            candidates, answered = provider_lookup(
                 lambda: semantic_scholar.recommend_for_paper(
                     seed_id,
                     limit=max(20, int(per_query_limit)),
@@ -470,7 +450,7 @@ def build_discovery_frontier(
     windows.append(citing)
     answered_works: set[str] = set()
     for seed_id in citing.picked:
-        citing_works, answered = _provider_lookup(
+        citing_works, answered = provider_lookup(
             lambda: fetch_citing_works_for_openalex_id(
                 seed_id,
                 limit=max(20, int(per_query_limit)),

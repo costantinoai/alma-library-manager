@@ -557,18 +557,24 @@ def discover_similar(
             raw_results, meta = discover_similar_candidates_with_meta(
                 db_path, paper_ids, limit=limit
             )
+            if meta.get("error"):
+                raise RuntimeError(meta["error"])
             items = _similarity_result_items_from_raw(raw_results)
             channels = [
                 SimilarityChannelStat(**channel)
                 for channel in (meta.get("channels") or [])
             ]
             dense_fallback_used = bool(meta.get("dense_fallback_used", False))
+            unanswered = [channel.name for channel in channels if channel.error]
 
-            cache_conn = open_db_connection()
-            try:
-                _write_similarity_cache(cache_conn, cache_key, sorted_ids, items)
-            finally:
-                cache_conn.close()
+            # A search a source did not answer is not cached: the next request
+            # asks again instead of serving the outage for the cache's lifetime.
+            if not unanswered:
+                cache_conn = open_db_connection()
+                try:
+                    _write_similarity_cache(cache_conn, cache_key, sorted_ids, items)
+                finally:
+                    cache_conn.close()
 
             payload = SimilarityResponse(
                 results=items,
@@ -587,6 +593,7 @@ def discover_similar(
                 message=(
                     f"Similarity ready ({len(items)} results"
                     + (", dense-fallback" if dense_fallback_used else "")
+                    + (f"; did not answer: {', '.join(unanswered)}" if unanswered else "")
                     + ")"
                 ),
                 result={"similarity": payload},

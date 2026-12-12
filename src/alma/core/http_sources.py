@@ -36,6 +36,7 @@ from alma.core.call_log import (
     release_attempt,
     sent_credentials,
 )
+from alma.core.fetch_outcome import SourceRequestError
 from alma.core.http_deadline import (
     deadline_sleep,
     release_socket,
@@ -634,6 +635,25 @@ def source_diagnostics_scope() -> Iterator[SourceDiagnosticsCollector]:
         yield collector
     finally:
         _ACTIVE_DIAGNOSTICS.reset(token)
+
+
+def provider_lookup(fetch: Callable[[], list[dict] | None]) -> tuple[list[dict], bool]:
+    """Run one provider lookup; return its rows and whether a provider answered.
+
+    The one reader of "no results" against "no answer". Some wrappers still
+    return ``[]`` for an outage (the transport diagnostics tell which it was);
+    the ones on the failure contract raise `SourceRequestError`, and that is
+    read here as the same outcome, with the reason logged. Network-off and
+    quota refusals (`ExternalAccessError`) propagate: the caller stops with
+    that reason.
+    """
+    with source_diagnostics_scope() as lookup:
+        try:
+            rows = fetch() or []
+        except SourceRequestError as exc:
+            logger.info("Provider lookup got no answer: %s", exc)
+            return [], False
+    return rows, bool(rows) or lookup.answered
 
 
 class _AnswerOnly:

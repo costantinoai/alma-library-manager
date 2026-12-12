@@ -20,6 +20,7 @@ import uuid
 from collections import defaultdict
 from typing import Any
 
+from alma.core.http_sources import provider_lookup
 from alma.core.paper_groups import (
     resolve_paper_root_id,
 )
@@ -623,13 +624,24 @@ def _discover_similar_with_meta_and_conn(
             )
         return fetched, skipped
 
-    openalex_related_fetched = 0
-    openalex_related_skipped = 0
-    openalex_citing_fetched = 0
-    openalex_citing_skipped = 0
-    s2_forpaper_fetched = 0
-    s2_forpaper_skipped = 0
-    s2_forpaper_error: str | None = None
+    # Per channel: candidates fetched, candidates already known, and how many
+    # lookups no provider answered. A lookup without an answer is an error the
+    # channel reports, never "no results" (the source-error rule).
+    tally = {
+        name: {"fetched": 0, "skipped_as_existing": 0, "asked": 0, "unanswered": 0}
+        for name in ("openalex_related", "openalex_citing", "semantic_scholar_recommend")
+    }
+
+    def _ask(channel: str, fetch, *, source_type: str, source_key: str) -> None:
+        rows, answered = provider_lookup(fetch)
+        stat = tally[channel]
+        stat["asked"] += 1
+        stat["unanswered"] += 0 if answered else 1
+        fetched, skipped = _merge_batch(rows, source_type=source_type, source_key=source_key)
+        stat["fetched"] += fetched
+        stat["skipped_as_existing"] += skipped
+
+    from alma.discovery import semantic_scholar as s2_mod
 
     for seed in seed_papers:
         doi = (seed.get("doi") or "").strip()
@@ -637,83 +649,46 @@ def _discover_similar_with_meta_and_conn(
         corpus_id = str(seed.get("semantic_scholar_corpus_id") or "").strip()
 
         if doi:
-            try:
-                related = openalex_related.fetch_related_works(doi, limit=per_strategy)
-            except Exception as exc:
-                related = []
-                logger.debug(
-                    "discover_similar: OpenAlex related_works failed for %s: %s",
-                    doi,
-                    exc,
-                )
-            f, s = _merge_batch(
-                related, source_type="openalex_related", source_key=doi
+            _ask(
+                "openalex_related",
+                lambda: openalex_related.fetch_related_works(doi, limit=per_strategy),
+                source_type="openalex_related",
+                source_key=doi,
             )
-            openalex_related_fetched += f
-            openalex_related_skipped += s
-
-            try:
-                citing = openalex_related.fetch_citing_works(doi, limit=per_strategy)
-            except Exception as exc:
-                citing = []
-                logger.debug(
-                    "discover_similar: OpenAlex citing_works failed for %s: %s",
-                    doi,
-                    exc,
-                )
-            f, s = _merge_batch(
-                citing, source_type="citation_chain", source_key=doi
+            _ask(
+                "openalex_citing",
+                lambda: openalex_related.fetch_citing_works(doi, limit=per_strategy),
+                source_type="citation_chain",
+                source_key=doi,
             )
-            openalex_citing_fetched += f
-            openalex_citing_skipped += s
-
-        from alma.discovery import semantic_scholar as s2_mod
 
         # THE owner of a paper's S2 lookup id (native paperId first).
         seed_id = s2_mod.best_s2_lookup_id({"s2": s2_id, "doi": doi, "corpus_id": corpus_id})
         if s2_source_enabled and seed_id:
-            try:
-                # CS papers of all years: measured to re-find Library papers even
-                # for non-CS seeds (ledger 104 item 8); OpenAlex lanes above
-                # cover the other fields.
-                s2_candidates = s2_mod.recommend_for_paper(
+            # CS papers of all years: measured to re-find Library papers even
+            # for non-CS seeds (ledger 104 item 8); OpenAlex lanes above
+            # cover the other fields.
+            _ask(
+                "semantic_scholar_recommend",
+                lambda: s2_mod.recommend_for_paper(
                     seed_id, pool=s2_mod.RECOMMENDATION_POOL_CS_ALL_YEARS, limit=per_strategy
-                )
-            except Exception as exc:
-                s2_candidates = []
-                s2_forpaper_error = str(exc)
-                logger.debug(
-                    "discover_similar: S2 recommend_for_paper failed for %s: %s",
-                    seed_id,
-                    exc,
-                )
-            f, s = _merge_batch(
-                s2_candidates,
+                ),
                 source_type="semantic_scholar_recommend",
                 source_key=seed_id,
             )
-            s2_forpaper_fetched += f
-            s2_forpaper_skipped += s
 
     meta["channels"] = [
         {
-            "name": "openalex_related",
-            "fetched": openalex_related_fetched,
-            "skipped_as_existing": openalex_related_skipped,
-            "error": None,
-        },
-        {
-            "name": "openalex_citing",
-            "fetched": openalex_citing_fetched,
-            "skipped_as_existing": openalex_citing_skipped,
-            "error": None,
-        },
-        {
-            "name": "semantic_scholar_recommend",
-            "fetched": s2_forpaper_fetched,
-            "skipped_as_existing": s2_forpaper_skipped,
-            "error": s2_forpaper_error,
-        },
+            "name": name,
+            "fetched": stat["fetched"],
+            "skipped_as_existing": stat["skipped_as_existing"],
+            "error": (
+                f"no answer for {stat['unanswered']} of {stat['asked']} seed(s)"
+                if stat["unanswered"]
+                else None
+            ),
+        }
+        for name, stat in tally.items()
     ]
 
     # Dense-fallback kicks in when every network channel returned zero
