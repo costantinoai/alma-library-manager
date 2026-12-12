@@ -37,6 +37,12 @@ Library of size 0 is the cold start.
 A round is one real refresh of the Library lens (``refresh_lens_recommendations``,
 offline, with one exploration seed per round shared by every user and policy),
 scored with the family weights the **weight policy** returns for that round.
+Each round runs in its own simulated week: ALMa's one clock
+(``alma.core.time.running_from``) starts round r at the run's start plus r
+weeks and runs from there, the user's setup a week before round 0. The parent
+picks the start once (``--start``, else its own time) and every child gets it
+in its spec, so verdict ageing, recency, the learner's ISO weeks and every
+stored timestamp move together, and every arm lives through the same weeks.
 The branches are built in the first round and continue afterwards, as in
 ALMa. The user then looks at the persisted deck with a position bias
 (position i is picked with probability proportional to 1/i, without repeats);
@@ -97,8 +103,9 @@ import sys
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Protocol
 from unittest import mock
@@ -352,6 +359,17 @@ def user_seed(seed_set: str, user: int) -> int:
 def round_seed(seed_set: str, rnd: int) -> int:
     """The exploration seed of round ``rnd``, shared by every user and policy of the set."""
     return fold_exploration_seed(SEED_SETS[seed_set] + rnd)
+
+
+def round_week(start: datetime, rnd: int) -> AbstractContextManager[None]:
+    """ALMa's clock for round ``rnd`` (0-based; -1 is the user's setup): ``start`` plus ``rnd`` weeks.
+
+    The clock runs from there at the machine's pace, so writes inside the round
+    keep their order; background threads the round starts read it too.
+    """
+    from alma.core import time as alma_time
+
+    return alma_time.running_from(start + timedelta(days=ROUND_DAYS * rnd))
 
 
 def drift_round(rounds: int) -> int:
@@ -1503,6 +1521,7 @@ def run_child(spec: dict[str, Any]) -> None:
 
     # Open the run's own copy and refuse anything else.
     began = time.perf_counter()
+    start = datetime.fromisoformat(spec["start"])
     init_db_schema()
     conn = open_db_connection()
     opened = Path(conn.execute("PRAGMA database_list").fetchone()[2]).resolve()
@@ -1512,11 +1531,13 @@ def run_child(spec: dict[str, Any]) -> None:
     policy_name, mode = parse_arm(spec["policy"])
     _progress(began, "schema ready")
     started = time.perf_counter()
-    user = build_user(conn, scenario, spec["seed"])
-    # The arm's composition: its mode is the product's setting on this copy.
-    user["mode"] = mode
-    if mode:
-        run_write_unit(conn, lambda: set_mode(conn, mode), label="eval_sim.mode")
+    # The user's Library and the arm's mode are set a week before the first refresh.
+    with round_week(start, -1):
+        user = build_user(conn, scenario, spec["seed"])
+        # The arm's composition: its mode is the product's setting on this copy.
+        user["mode"] = mode
+        if mode:
+            run_write_unit(conn, lambda: set_mode(conn, mode), label="eval_sim.mode")
     setup_s = round(time.perf_counter() - started, 1)
     _progress(began, f"user built: Library {len(user['library'])}, truth cutoff {user['cutoff']}")
     # Rounds: the policy reads the history so far, the refresh serves, the user reacts.
@@ -1533,13 +1554,18 @@ def run_child(spec: dict[str, Any]) -> None:
             user["scores"] = taste_scores(user["unit"], user["taste"])
             user["truth"], user["cutoff"], _ = truth_of(conn, user)
         pkl = Path(spec["result"]).with_name(f"slate_input_r{rnd}.pkl")
-        weights = policy(conn, history)
         seed = round_seed(spec["seed_set"], rnd)
-        history.append(
-            user_round(conn, user, scenario, lens_id, weights, rnd, seed, rnd in quiet, pkl, judged)
-        )
+        # The round's week: the policy, the refresh, the verdicts and their background work.
+        with round_week(start, rnd):
+            weights = policy(conn, history)
+            history.append(
+                user_round(
+                    conn, user, scenario, lens_id, weights, rnd, seed, rnd in quiet, pkl, judged
+                )
+            )
         _progress(began, f"round {rnd}: recall {history[-1]['recall']}")
     result = {
+        "start": spec["start"],
         "library": len(user["library"]),
         "setup_s": setup_s,
         "reset": user["reset"],
@@ -1570,6 +1596,7 @@ def run_user(args, scenario: Scenario, user: int, policy: str) -> dict[str, Any]
         "seed_set": args.seeds,
         "policy": policy,
         "rounds": args.rounds,
+        "start": args.start,
         "result": str(run_dir / "result.json"),
     }
     (run_dir / "spec.json").write_text(json.dumps(spec), encoding="utf-8")
@@ -1912,9 +1939,8 @@ def _mode_lines(scenarios: list[Scenario], summary: dict[str, Any]) -> list[str]
 
 
 NOT_MODELLED = (
-    "Time does not pass: rounds run seconds apart, so recency, feedback ageing and the corpus never change between rounds. "
-    "ALMa reads the time three ways (alma.core.time.utcnow, datetime.now in signal_projection, paper_signal and others, "
-    "and SQLite's own clock, e.g. the feedback_events.created_at default), so no single clock can be advanced.",
+    "Time passes only on ALMa's clock: each round is one simulated week (verdicts age, the learner sees ISO weeks), but "
+    "the corpus never changes between rounds, and the copy's own papers and events keep the dates they had at --start.",
     "No new papers arrive: the corpus is the copy's, with no frontier, no Feed, no imports and no network.",
     "The user only likes and dislikes deck cards: no Save, love, dismiss, reading list, follow, Feed or search; the Library never grows.",
     "Relevance is the taste (cosine, liked authors or venues, citation links, a planted ranker score) against one cutoff; "
@@ -1977,6 +2003,11 @@ def _arguments() -> argparse.Namespace:
         help=f"arm besides the defaults, <policy>[@<mode>]; policies {sorted(POLICIES)}, "
         "modes from the code tree's edge-share mode",
     )
+    parser.add_argument(
+        "--start",
+        default=None,
+        help="ALMa's clock at round 0, naive-UTC ISO (default: now); round r is r weeks later",
+    )
     parser.add_argument("--keep-copies", action="store_true", help="keep each run's database copy")
     parser.add_argument("--jobs", type=int, default=4, help="runs side by side (one process each)")
     args = parser.parse_args()
@@ -1990,6 +2021,13 @@ def _arguments() -> argparse.Namespace:
     args.scenario = args.scenario or list(scenarios)
     args.users = args.users or users
     args.rounds = args.rounds or rounds
+    # One start for every child, so every arm and user lives through the same weeks.
+    start = (
+        datetime.fromisoformat(args.start)
+        if args.start
+        else datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
+    )
+    args.start = start.isoformat()
     return args
 
 
@@ -2025,6 +2063,7 @@ def main() -> None:
         "seeds": args.seeds,
         "users": args.users,
         "rounds": args.rounds,
+        "start": args.start,
         "work": str(args.work),
         "wall_s": round(time.perf_counter() - started, 1),
     }
