@@ -801,6 +801,23 @@ def _reference_by_unit(deck: list[dict]) -> dict[str, list[tuple[dict[str, float
     return grouped
 
 
+def _gather_units(
+    db: sqlite3.Connection, lens_id: str, *, now: datetime
+) -> tuple[dict[str, UnitState], dict[str, list[LearnCard]]]:
+    """What a learner run reads: each unit's state and its mature, post-Reset cards.
+
+    The evidence is the persisted ranking log, impressions and verdict events
+    (``load_judged_cards``), never the current deck, which a refresh replaces.
+    """
+    states = load_unit_states(db, lens_id)
+    cards = unit_cards(
+        load_judged_cards(db, lens_id),
+        now=now,
+        evidence_since={unit: s.evidence_since for unit, s in states.items() if s.evidence_since},
+    )
+    return states, cards
+
+
 def update_lens_weights(
     db: sqlite3.Connection,
     lens_id: str,
@@ -833,12 +850,7 @@ def update_lens_weights(
     from alma.core.db_write import write_section
 
     baseline = resolve_family_weights(settings)
-    states = load_unit_states(db, lens_id)
-    cards = unit_cards(
-        load_judged_cards(db, lens_id),
-        now=now,
-        evidence_since={unit: s.evidence_since for unit, s in states.items() if s.evidence_since},
-    )
+    states, cards = _gather_units(db, lens_id, now=now)
     reference = _reference_by_unit(load_latest_deck(db, lens_id))
     decisions = []
     for unit in sorted(set(states) | set(cards)):
@@ -869,7 +881,9 @@ def run_weight_update(
     """The operation body: one learner run for a lens, logged step by step."""
     from alma.discovery.scoring import load_settings
 
-    decisions = update_lens_weights(db, lens_id, settings=load_settings(db), now=now or utcnow_aware())
+    decisions = update_lens_weights(
+        db, lens_id, settings=load_settings(db), now=now or utcnow_aware()
+    )
     for item in decisions:
         if ctx is not None:
             ctx.log_step(
@@ -892,25 +906,15 @@ def run_weight_update(
     }
 
 
-def lens_has_weight_evidence(db: sqlite3.Connection, lens_id: str) -> bool:
-    """Whether a learner run could do anything: state, or a verdict on one of the lens's cards."""
-    row = db.execute(
-        """
-        SELECT EXISTS (SELECT 1 FROM discovery_weight_state WHERE lens_id = ?)
-            OR EXISTS (
-                SELECT 1 FROM feedback_events fe
-                JOIN recommendations r
-                  ON r.id = json_extract(fe.context_json, '$.recommendation_id')
-                WHERE r.lens_id = ?
-            )
-            OR EXISTS (
-                SELECT 1 FROM recommendations
-                WHERE lens_id = ? AND COALESCE(TRIM(user_action), '') <> ''
-            )
-        """,
-        (lens_id, lens_id, lens_id),
-    ).fetchone()
-    return bool(row[0])
+def lens_has_weight_evidence(
+    db: sqlite3.Connection, lens_id: str, *, now: datetime | None = None
+) -> bool:
+    """Whether a learner run would decide anything: a unit with state or a readable verdict.
+
+    Reads exactly what :func:`update_lens_weights` reads (:func:`_gather_units`).
+    """
+    states, cards = _gather_units(db, lens_id, now=now or utcnow_aware())
+    return bool(states or cards)
 
 
 def schedule_weight_update(
