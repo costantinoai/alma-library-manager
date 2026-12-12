@@ -158,13 +158,17 @@ def plan_canonical_topics(conn: sqlite3.Connection) -> dict[str, list[tuple]]:
         ``links``: ``(topic_id, raw_term)`` for terms with a row not linked
         to its canonical topic. Empty lists when nothing would change.
     """
+    from alma.core.sql_helpers import table_exists
+
     plan: dict[str, list[tuple]] = {"topics": [], "aliases": [], "links": []}
-    try:
-        rows = conn.execute(
-            "SELECT term, topic_id, COUNT(*) AS cnt FROM publication_topics GROUP BY term, topic_id"
-        ).fetchall()
-    except sqlite3.OperationalError:
+    # No topic table means nothing to normalize; any other read failure (a
+    # locked database included) raises, so the run fails instead of reporting
+    # "nothing to do".
+    if not table_exists(conn, "publication_topics"):
         return plan
+    rows = conn.execute(
+        "SELECT term, topic_id, COUNT(*) AS cnt FROM publication_topics GROUP BY term, topic_id"
+    ).fetchall()
 
     # Normalize and group: normalized_form -> {raw_term: count}, and the
     # topics each raw term's rows link to now (None = not linked).
@@ -225,11 +229,12 @@ def apply_canonical_topics(conn: sqlite3.Connection, plan: dict[str, list[tuple]
     dict
         Rows created, updated and linked; a created count is a row that did
         not exist before, never an upsert of an unchanged row.
+        ``aliases_skipped`` counts the alias rows the database refused.
     """
     from alma.core.db_write import write_in_timed_sections
 
     now = utcnow().isoformat()
-    counts = {"aliases_created": 0, "aliases_updated": 0, "links_updated": 0}
+    counts = {"aliases_created": 0, "aliases_updated": 0, "aliases_skipped": 0, "links_updated": 0}
 
     def _write_topic(row: tuple) -> None:
         topic_id, canonical_name, normalized, _is_new = row
@@ -254,7 +259,11 @@ def apply_canonical_topics(conn: sqlite3.Connection, plan: dict[str, list[tuple]
                        raw_term = excluded.raw_term""",
                 (topic_id, raw_term, normalized, now),
             )
-        except sqlite3.IntegrityError:
+        except sqlite3.IntegrityError as exc:
+            # The rest of the plan still applies; the refused row is counted
+            # in the result and named in the log.
+            logger.warning("topic normalize: alias %r refused: %s", raw_term, exc)
+            counts["aliases_skipped"] += 1
             return
         counts["aliases_created" if is_new else "aliases_updated"] += 1
 
