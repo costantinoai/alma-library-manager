@@ -5,6 +5,7 @@ import { Archive, Database, Eye, HardDrive, Layers, Loader2, RotateCcw, ShieldAl
 import {
   api,
   getApiErrorMessage,
+  type ActivityOperationResponse,
   resetEmbeddings,
   resetFeedbackLearning,
   runMaintenanceOperation,
@@ -30,6 +31,7 @@ import { Button } from '@/components/ui/button'
 import { useToast, errorToast } from '@/hooks/useToast'
 import { formatBytes } from '@/lib/format'
 import { invalidateQueries } from '@/lib/queryHelpers'
+import { describeJobLaunch } from '@/lib/activity'
 import { describeMaintenanceLaunch } from '@/lib/maintenance'
 import { parseAlmaTimestamp } from '@/lib/utils'
 import { DisclosurePanel } from '@/components/ui/disclosure-panel'
@@ -47,11 +49,13 @@ export function LibraryManagementCard() {
   const libraryDatabase = libraryInfoQuery.data?.database
 
   const backupMutation = useMutation({
-    mutationFn: () => api.post('/library-mgmt/backup'),
-    onSuccess: () => {
-      void invalidateQueries(queryClient, ['library-info'])
-      toast({ title: 'Backup Created', description: 'Database backup created successfully.' })
+    // The backup runs as an Activity job; the list reloads when it completes.
+    mutationFn: () => api.post<ActivityOperationResponse>('/library-mgmt/backup'),
+    onSuccess: (data) => {
+      void invalidateQueries(queryClient, ['activity-operations'])
+      toast(describeJobLaunch(data, 'Database backup'))
     },
+    onError: (err) => errorToast('Backup failed', getApiErrorMessage(err)),
   })
 
   const deleteBackupMutation = useMutation({

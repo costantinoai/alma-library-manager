@@ -26,6 +26,7 @@ from alma.api.helpers import raise_internal
 from alma.config import get_db_path
 from alma.core import addons
 from alma.core.db_write import run_write_unit, write_section
+from alma.core.operations.activity import record_foreground_action
 from alma.core.sql_helpers import standalone_paper_sql
 from alma.core.sqlite_backup import online_sqlite_backup
 from alma.core.time import utcnow
@@ -279,22 +280,46 @@ def db_info(
 @router.post(
     "/backup",
     summary="Create database backup",
-    description="Create a timestamped backup of the unified database.",
+    description="Queue a timestamped backup of the unified database as an Activity job.",
 )
 def create_backup(
     user: dict = Depends(get_current_user),
 ):
-    """Copy the unified DB file into data/backups/ with a timestamp suffix."""
-    try:
-        result = _create_backup()
-        logger.info("Backup created: %s", result["backup_name"])
-        return {
-            "success": True,
-            "backup_name": result["backup_name"],
-            "db_size": result["db_size"],
-        }
-    except Exception as e:
-        raise_internal("Failed to create backup", e)
+    """Queue the backup (online copy, gzip, prune) as an Activity job.
+
+    Copying and compressing the whole database takes seconds to minutes, so it
+    never runs while the user waits (golden rule 3). A second click joins the
+    queued backup; the job's result holds ``backup_name`` and ``db_size``.
+    """
+    from alma.api.scheduler import activity_envelope
+    from alma.core.job_envelope import start_or_join
+
+    operation_key = "library.backup"
+
+    def _runner_factory(job_id: str):
+        def _run() -> dict:
+            result = _create_backup()
+            logger.info("Backup created: %s", result["backup_name"])
+            return {**result, "message": f"Backup created: scholar_{result['backup_name']}.db.gz"}
+
+        return _run
+
+    job_id, joined = start_or_join(
+        operation_key=operation_key,
+        job_id_prefix="library_backup",
+        trigger_source="user",
+        queued_message="Queued database backup",
+        runner_factory=_runner_factory,
+        extra_status_fields={"started_at": utcnow().isoformat()},
+    )
+    if not job_id:
+        raise HTTPException(status_code=500, detail="Could not queue the backup: no scheduler")
+    return activity_envelope(
+        job_id,
+        status="already_running" if joined else "queued",
+        operation_key=operation_key,
+        message="Backup already running" if joined else "Queued database backup",
+    )
 
 
 @router.delete(
@@ -304,19 +329,27 @@ def create_backup(
 )
 def delete_backup(
     backup_name: str,
+    db: sqlite3.Connection = Depends(get_db),
     user: dict = Depends(get_current_user),
 ):
-    """Delete a backup by timestamp or filename."""
+    """Delete a backup by timestamp or filename, and record it in Activity."""
     try:
         db_backup = _resolve_backup_file(backup_name)
         deleted_name = db_backup.name
         db_backup.unlink()
         logger.info("Deleted backup: %s", deleted_name)
-        return {"success": True, "deleted": deleted_name}
     except HTTPException:
         raise
     except Exception as e:
         raise_internal(f"Failed to delete backup '{backup_name}'", e)
+    # One Activity row through the request's own gated connection (golden rule 3).
+    record_foreground_action(
+        db,
+        operation_key="library.backup_delete",
+        message=f"Deleted backup {deleted_name}",
+        result={"deleted": deleted_name},
+    )
+    return {"success": True, "deleted": deleted_name}
 
 
 _RESET_TABLES = (
