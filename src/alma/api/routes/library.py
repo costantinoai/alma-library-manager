@@ -1081,13 +1081,37 @@ def rename_topic(
     else:
         topic_id = existing["topic_id"]
 
+    # The new name may already be another canonical topic: joining the two is
+    # the explicit "group" action, never a silent rename onto it.
+    clash = db.execute(
+        "SELECT canonical_name FROM topics WHERE normalized_name = ? AND topic_id <> ?",
+        (new_normalized, topic_id),
+    ).fetchone()
+    if clash:
+        raise HTTPException(
+            status_code=409,
+            detail=f"'{clash['canonical_name']}' is already a topic; group the two instead",
+        )
+
     now = utcnow().isoformat()
 
     def _persist() -> None:
-        # Update the canonical name
+        # Write the canonical row under its new name. A topic known only from
+        # raw publication_topics terms has no row yet, and the alias below
+        # references topics(topic_id), so the row is created here.
         db.execute(
-            "UPDATE topics SET canonical_name = ?, normalized_name = ? WHERE topic_id = ?",
-            (new_name, new_normalized, topic_id),
+            """INSERT INTO topics (topic_id, canonical_name, normalized_name, source, created_at)
+               VALUES (?, ?, ?, 'manual', ?)
+               ON CONFLICT(topic_id) DO UPDATE SET
+                   canonical_name = excluded.canonical_name,
+                   normalized_name = excluded.normalized_name""",
+            (topic_id, new_name, new_normalized, now),
+        )
+        # Link the raw terms of the old name that no topic claims yet.
+        db.execute(
+            "UPDATE publication_topics SET topic_id = ? "
+            "WHERE topic_id IS NULL AND LOWER(TRIM(term)) = LOWER(TRIM(?))",
+            (topic_id, old_name),
         )
         # Ensure old name is an alias
         db.execute(
