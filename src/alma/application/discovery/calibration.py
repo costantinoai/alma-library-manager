@@ -49,6 +49,7 @@ from alma.application import materialized_views as mv
 from alma.core.scoring_math import interpolate_calibration
 from alma.core.sql_helpers import standalone_paper_sql, taste_paper_sql, unjudged_candidate_sql
 from alma.core.time import utcnow
+from alma.services.feedback_substrate import verdict_event_sql
 
 logger = logging.getLogger(__name__)
 
@@ -312,7 +313,8 @@ def build_scoring_calibration(conn: sqlite3.Connection) -> dict[str, Any]:
 # step 3). What the fit reads, and how each part is keyed:
 #
 # * the labels (standalone taste papers, i.e. the Library and papers rated up,
-#   plus feedback events) and the active model's vector pool, each by its size
+#   plus verdict events; engagement events are not labels) and the active
+#   model's vector pool, each by its size
 #   on a geometric scale, one step per GROWTH_STEP. Adding dn values to n moves
 #   any percentile by at most dn / (n + dn), so within a step no table entry
 #   moves by more than ~5 points: one verdict does not refit, and a vector
@@ -337,7 +339,7 @@ _FINGERPRINT_SQL = with_version("SELECT 'fit inputs: see _fit_inputs_fingerprint
 
 _LABELS_SQL = f"""
     SELECT (SELECT COUNT(*) FROM papers p WHERE {taste_paper_sql('p')} AND {standalone_paper_sql('p')})
-         + (SELECT COUNT(*) FROM feedback_events)
+         + (SELECT COUNT(*) FROM feedback_events WHERE {verdict_event_sql()})
 """
 
 

@@ -44,6 +44,7 @@ import numpy as np
 from alma.ai.graph_versions import with_version
 from alma.application import materialized_views as mv
 from alma.core.sql_helpers import standalone_paper_sql, unjudged_candidate_sql
+from alma.services.feedback_substrate import verdict_event_sql
 
 EVAL_VERSION = "2026.09-4"  # -4: the Signal Lab evidence block left with the feature (D25)
 MIN_PROFILE = 20  # profile papers needed before the cutoff
@@ -461,7 +462,7 @@ EVAL_VIEW_KEY = "scoring:outcome_eval"
 _FINGERPRINT_SQL = with_version(
     f"""
     SELECT (SELECT COUNT(*) / 5 FROM papers WHERE {standalone_paper_sql('papers')} AND status = 'library'),
-           (SELECT COUNT(*) / 10 FROM feedback_events),
+           (SELECT COUNT(*) / 10 FROM feedback_events WHERE {verdict_event_sql()}),
            (SELECT COALESCE(GROUP_CONCAT(key || '=' || value, ';'), '')
               FROM (SELECT key, value FROM discovery_settings
                      WHERE key LIKE 'weights.%' ORDER BY key)),

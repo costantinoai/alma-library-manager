@@ -256,15 +256,34 @@ _AUTHOR_FEEDBACK_QUERIES = (
        )""",
 )
 _EMBEDDING_MODEL_QUERY = "SELECT value FROM discovery_settings WHERE key = 'embedding_model'"
-_TASTE_FINGERPRINT_QUERIES = (
-    _PAPER_TASTE_QUERY,
-    "SELECT COUNT(*), MAX(rowid) FROM feedback_events",
-    "SELECT COUNT(*), TOTAL(rowid), TOTAL(rowid * length(user_action)) "
-    "FROM recommendations WHERE user_action IS NOT NULL",
-    "SELECT MAX(action_at) FROM recommendations",
-    *_AUTHOR_FEEDBACK_QUERIES,
-    _EMBEDDING_MODEL_QUERY,
-)
+
+
+@functools.cache
+def _taste_fingerprint_queries() -> tuple[str, ...]:
+    """The reads of :func:`taste_state_fingerprint`, built once.
+
+    Feedback events count only when they are verdicts: an engagement event
+    (a paper opened, a reading-list change) feeds no taste-derived value, so it
+    must not invalidate one. The verdict predicate lives with the event
+    vocabulary in ``services.feedback_substrate``, which imports this module,
+    so it is read here at first use.
+
+    Returns
+    -------
+    tuple of str
+        One SQL query per source of taste.
+    """
+    from alma.services.feedback_substrate import verdict_event_sql
+
+    return (
+        _PAPER_TASTE_QUERY,
+        f"SELECT COUNT(*), MAX(rowid) FROM feedback_events WHERE {verdict_event_sql()}",
+        "SELECT COUNT(*), TOTAL(rowid), TOTAL(rowid * length(user_action)) "
+        "FROM recommendations WHERE user_action IS NOT NULL",
+        "SELECT MAX(action_at) FROM recommendations",
+        *_AUTHOR_FEEDBACK_QUERIES,
+        _EMBEDDING_MODEL_QUERY,
+    )
 
 
 #: How long a cache of a taste-derived value may lag what its fingerprint does
@@ -304,7 +323,7 @@ def taste_state_fingerprint(conn: sqlite3.Connection) -> tuple:
     cover background corpus growth or time decay: a cache pairs it with a TTL.
     A table that does not exist yet reads as ``None``.
     """
-    return _read_taste_fingerprint(conn, _TASTE_FINGERPRINT_QUERIES)
+    return _read_taste_fingerprint(conn, _taste_fingerprint_queries())
 
 
 def paper_taste_fingerprint(conn: sqlite3.Connection) -> tuple:

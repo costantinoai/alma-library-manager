@@ -65,6 +65,30 @@ TRACKED_ENGAGEMENT_TYPES: tuple[str, ...] = (
 )
 ENGAGEMENT_EVENT_TYPES: tuple[str, ...] = (READING_STATUS_EVENT, *TRACKED_ENGAGEMENT_TYPES)
 
+
+def verdict_event_sql(alias: str | None = None) -> str:
+    """SQL condition: a ``feedback_events`` row that is a verdict, not engagement.
+
+    Every event type outside ``ENGAGEMENT_EVENT_TYPES`` is a verdict, so a new
+    verdict type counts without a change here. A fingerprint of something
+    scoring reads counts only these rows: an engagement event changes no score,
+    so it must not rebuild one either.
+
+    Parameters
+    ----------
+    alias : str or None
+        Table alias of ``feedback_events`` in the caller's query, if any.
+
+    Returns
+    -------
+    str
+        A condition for a ``WHERE`` clause.
+    """
+    column = f"{alias}.event_type" if alias else "event_type"
+    engagement = ", ".join(f"'{event_type}'" for event_type in ENGAGEMENT_EVENT_TYPES)
+    return f"{column} NOT IN ({engagement})"
+
+
 #: A tracked event repeated on the same paper inside this many minutes is not
 #: recorded again, so reopening one paper while browsing stays one event.
 ENGAGEMENT_REPEAT_WINDOW_MINUTES = 30
