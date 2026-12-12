@@ -30,6 +30,9 @@ def get_bootstrap(
     db: sqlite3.Connection = Depends(get_db),
     user: dict = Depends(get_current_user),
 ):
+    """Counts for the first page load. A count that failed fails the request
+    (every table is part of the schema): a zero would read as "0 new"."""
+
     # Library counts
     total_papers = db.execute(
         f"SELECT COUNT(*) AS c FROM papers WHERE status = 'library' AND {standalone_paper_sql('papers')}"
@@ -43,74 +46,33 @@ def get_bootstrap(
         "SELECT COUNT(*) AS c FROM authors"
     ).fetchone()["c"]
 
-    followed_authors = 0
-    try:
-        followed_authors = db.execute(
-            "SELECT COUNT(*) AS c FROM followed_authors"
-        ).fetchone()["c"]
-    except Exception:
-        pass
-
-    total_collections = 0
-    try:
-        total_collections = db.execute(
-            "SELECT COUNT(*) AS c FROM collections"
-        ).fetchone()["c"]
-    except Exception:
-        pass
-
-    total_tags = 0
-    try:
-        total_tags = db.execute(
-            "SELECT COUNT(*) AS c FROM tags"
-        ).fetchone()["c"]
-    except Exception:
-        pass
+    followed_authors = db.execute("SELECT COUNT(*) AS c FROM followed_authors").fetchone()["c"]
+    total_collections = db.execute("SELECT COUNT(*) AS c FROM collections").fetchone()["c"]
+    total_tags = db.execute("SELECT COUNT(*) AS c FROM tags").fetchone()["c"]
 
     # Feed badge count — papers fetched in the latest completed refresh OR the
     # rolling last 24 hours. The Feed list and card pills share this predicate.
-    feed_unread = 0
-    try:
-        feed_unread = feed_app.count_new_feed_items(db)
-    except Exception:
-        pass
+    feed_unread = feed_app.count_new_feed_items(db)
 
     # Active lenses count
-    active_lenses = 0
-    try:
-        active_lenses = db.execute(
-            "SELECT COUNT(*) AS c FROM discovery_lenses WHERE is_active = 1"
-        ).fetchone()["c"]
-    except Exception:
-        pass
+    active_lenses = db.execute(
+        "SELECT COUNT(*) AS c FROM discovery_lenses WHERE is_active = 1"
+    ).fetchone()["c"]
 
     # Discovery badge: recommendations created by latest successful refresh.
-    pending_recs = 0
-    new_recs = 0
-    try:
-        pending_recs = db.execute(
-            f"""
-            SELECT COUNT(*) AS c
-            FROM recommendations r
-            JOIN papers p ON p.id = r.paper_id
-            WHERE r.user_action IS NULL
-              AND {standalone_paper_sql('p')}
-            """
-        ).fetchone()["c"]
-        new_recs = discovery_app.count_new_discovery_recommendations(db)
-    except Exception:
-        pass
+    pending_recs = db.execute(f"""
+        SELECT COUNT(*) AS c
+        FROM recommendations r
+        JOIN papers p ON p.id = r.paper_id
+        WHERE r.user_action IS NULL
+          AND {standalone_paper_sql('p')}
+        """).fetchone()["c"]
+    new_recs = discovery_app.count_new_discovery_recommendations(db)
 
-    has_owner = False
-    try:
-        has_owner = (
-            db.execute(
-                "SELECT COUNT(*) AS c FROM followed_authors WHERE is_owner = 1"
-            ).fetchone()["c"]
-            > 0
-        )
-    except Exception:
-        pass
+    has_owner = (
+        db.execute("SELECT COUNT(*) AS c FROM followed_authors WHERE is_owner = 1").fetchone()["c"]
+        > 0
+    )
 
     return {
         "library": {
