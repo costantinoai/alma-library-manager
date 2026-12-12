@@ -350,14 +350,50 @@ _slice_lock = threading.Lock()
 """One slice at a time, automatic or scoped: one S2 request in flight per process."""
 
 
+def _job_will_run(job_id: str) -> bool:
+    """Whether the dispatch job ``job_id`` runs (or will run) its body in this process.
+
+    Its worker thread runs it; or it waits, not stopped, for its start clock or
+    for a free worker. A job stopped during its wait, whose clock was dropped (a
+    misfire past the grace time) or lost with a stopped scheduler never reaches
+    `_end_automatic`, so its id must not keep the dispatcher taken (audit 131 A1).
+    """
+    from alma.api.scheduler import get_job_status, has_pending_start_clock, has_running_thread
+
+    if has_running_thread(job_id):
+        return True
+    status = get_job_status(job_id) or {}
+    if status.get("cancel_requested"):
+        return False
+    state = status.get("status")
+    return state == "queued" or (state == "scheduled" and has_pending_start_clock(job_id))
+
+
+def _drop_dead_live_job() -> None:
+    """Forget the live job when it will never run its body; a later wake starts a new one."""
+    global _live_job_id, _woken_while_running
+    job_id = _live_job_id
+    if job_id is None or _job_will_run(job_id):
+        return
+    logger.warning(
+        "S2 dispatch job %s ended without running; the next wake starts a new one", job_id
+    )
+    _live_job_id = None
+    _woken_while_running = False
+
+
 def dispatch_busy() -> bool:
     """A dispatch job is scheduled or running in this process, or an S2 slice is in flight.
 
     The one read-only look at the dispatcher's state for other work that gives
-    way to it (the local fill on the CPU, `embeddings`): the live automatic job
-    and the one-slice-at-a-time lock a scoped run holds too.
+    way to it (the local fill on the CPU, `embeddings`): the live automatic job,
+    while it will still run, and the one-slice-at-a-time lock a scoped run holds too.
     """
-    return _live_job_id is not None or _slice_lock.locked()
+    if _slice_lock.locked():
+        return True
+    with _lock:
+        _drop_dead_live_job()
+        return _live_job_id is not None
 
 
 def _due_order_sql(ledger_alias: str = "es", alias: str = "p") -> str:
@@ -942,7 +978,8 @@ def request_s2_dispatch(
     ends; otherwise a job starts `COALESCE_SECONDS` later (``delay_seconds``
     overrides), so arrivals of the same moment go out together. The live job is
     the one THIS process runs: an Activity row left ``running`` by a process
-    that died does not swallow the wake. ``paper_ids`` with ``parent_job_id``:
+    that died does not swallow the wake, nor does a job of this process that
+    will never run its body (`_drop_dead_live_job`). ``paper_ids`` with ``parent_job_id``:
     the papers are attributed to that operation (:func:`note_requester`), which
     gets its own child row after each request that carries them. Returns the
     job id, ``None`` when the scheduler cannot be loaded (a CLI).
@@ -951,6 +988,7 @@ def request_s2_dispatch(
     if paper_ids and parent_job_id:
         note_requester(paper_ids, parent_job_id)
     with _lock:
+        _drop_dead_live_job()
         if _live_job_id is not None:
             _woken_while_running = True
             return _live_job_id
