@@ -413,7 +413,7 @@ def _similarity_result_items_from_raw(raw_results: list[dict]) -> list[Similarit
                 breakdown = json.loads(breakdown)
             except (json.JSONDecodeError, TypeError):
                 breakdown = None
-        # Prefer the candidate's explicit `paper_id` (dense-fallback path
+        # Prefer the candidate's explicit `paper_id` (corpus-neighbour path
         # sets this to the real `papers.id` so `<PaperCard>` can open the
         # detail panel). For network-sourced rows, fall back to the
         # transient merge key which at least keeps React list keys stable.
@@ -564,7 +564,7 @@ def discover_similar(
                 SimilarityChannelStat(**channel)
                 for channel in (meta.get("channels") or [])
             ]
-            dense_fallback_used = bool(meta.get("dense_fallback_used", False))
+            corpus_neighbours = int(meta["corpus_neighbours"])
             unanswered = [channel.name for channel in channels if channel.error]
 
             # A search a source did not answer is not cached: the next request
@@ -582,7 +582,7 @@ def discover_similar(
                 cache_key=cache_key,
                 seed_count=len(paper_ids),
                 channels=channels,
-                dense_fallback_used=dense_fallback_used,
+                corpus_neighbours=corpus_neighbours,
             ).model_dump()
             set_job_status(
                 job_id,
@@ -592,7 +592,7 @@ def discover_similar(
                 total=len(items),
                 message=(
                     f"Similarity ready ({len(items)} results"
-                    + (", dense-fallback" if dense_fallback_used else "")
+                    + (f", {corpus_neighbours} from the corpus" if corpus_neighbours else "")
                     + (f"; did not answer: {', '.join(unanswered)}" if unanswered else "")
                     + ")"
                 ),

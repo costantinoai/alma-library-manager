@@ -3598,7 +3598,7 @@ export interface ConfirmStagedImportResponse {
 
 export interface SimilarityResultItem {
   /** Real `papers.id` when the candidate matches a local corpus row
-   *  (dense fallback). Absent for network-sourced candidates. */
+   *  (corpus neighbour). Absent for network-sourced candidates. */
   paper_id?: string | null
   /** Which retrieval lane surfaced the candidate. Always present on
    *  post-T2 responses; may be absent on legacy cached rows. */
@@ -3629,11 +3629,8 @@ export interface SimilarityResponse {
    *  Semantic Scholar recommend-for-paper). Empty for cached responses
    *  older than the T2 rollout. */
   channels?: SimilarityChannelStat[]
-  /** True when every network channel returned zero usable candidates
-   *  and the response was populated by the SPECTER2 centroid fallback.
-   *  Discovery UI surfaces this so the user understands why the results
-   *  look different from a typical seeded refresh. */
-  dense_fallback_used?: boolean
+  /** How many results are the seeds' nearest papers from the corpus. */
+  corpus_neighbours?: number
 }
 
 export interface ResetFeedbackLearningResponse {

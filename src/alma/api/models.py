@@ -694,7 +694,7 @@ class SimilarityResultItem(BaseModel):
     year: int | None = None
     # T2 response: which retrieval lane surfaced this candidate
     # (openalex_related / citation_chain / semantic_scholar_recommend
-    # / dense_fallback). Defaults to empty so legacy cached rows that
+    # / corpus_neighbour). Defaults to empty so legacy cached rows that
     # pre-date the contract still deserialize.
     source_type: str = ""
     # Free-form per-lane correlation key (DOI, query, paperId, etc.).
@@ -719,7 +719,8 @@ class SimilarityResponse(BaseModel):
     cache_key: str | None = None
     seed_count: int = 0
     channels: list[SimilarityChannelStat] = Field(default_factory=list)
-    dense_fallback_used: bool = False
+    # How many of the candidates are the seeds' nearest corpus papers.
+    corpus_neighbours: int = 0
 
 
 # ============================================================================

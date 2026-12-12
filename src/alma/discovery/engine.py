@@ -1,7 +1,8 @@
 """Similar-paper retrieval and the Library read helpers shared with it.
 
 ``discover_similar_with_meta`` backs ``POST /discovery/similar`` (OpenAlex related
-works, a dense fallback, the shared 8-signal scorer and a diversity interleaver).
+works, the seeds' nearest corpus papers, the shared 8-signal scorer and a diversity
+interleaver).
 ``application/openalex_manual.py`` reuses the settings, Library and preference
 readers here. Lens refreshes do not run through this module:
 they live in ``application/discovery``.
@@ -40,6 +41,10 @@ logger = logging.getLogger(__name__)
 
 
 DEFAULTS: dict[str, str] = dict(DISCOVERY_SETTINGS_DEFAULTS)
+
+#: Discover similar adds at most this many of the seeds' nearest corpus papers
+#: (unjudged, outside the Library) beside the network results, scored together.
+SIMILAR_CORPUS_NEIGHBOURS = 10
 
 
 def connect(db_path: str) -> sqlite3.Connection:
@@ -416,22 +421,19 @@ def _recommendation_skip_sets(conn: sqlite3.Connection) -> tuple[set[str], set[s
     return existing_titles | local_titles, existing_keys | local_keys
 
 
-def _dense_fallback_candidates(
+def _corpus_neighbour_candidates(
     conn: sqlite3.Connection,
     seed_papers: list[dict],
     *,
     limit: int,
 ) -> list[dict]:
-    """Nearest-neighbour fallback over `publication_embeddings`.
+    """The seeds' nearest corpus papers by SPECTER2 vector (`publication_embeddings`).
 
-    Used when the network channels (OpenAlex + S2) all return empty for
-    a `discover_similar` query — typically because every plausible
-    candidate is already in the Library or already on the recommendations
-    table. Every row here is a corpus paper, so the "already known" skip
-    sets of the network channels do not apply: the SQL keeps the papers
-    Discovery may still propose (not in the Library, not judged), and the
-    seeds themselves are left out. Returns candidates in the same merge
-    shape the rest of the engine emits, each with its ``paper_id``.
+    Every row here is a corpus paper, so the "already known" skip sets of the
+    network channels do not apply: the SQL keeps the papers Discovery may still
+    propose (not in the Library, not judged, one root per work), and the seeds
+    themselves are left out. Returns candidates in the same merge shape the
+    rest of the engine emits, each with its ``paper_id``.
     """
     if not sim_module.has_active_embeddings(conn):
         return []
@@ -439,7 +441,7 @@ def _dense_fallback_candidates(
     try:
         centroid = sim_module.compute_embedding_centroid(seed_papers, conn)
     except Exception as exc:
-        logger.debug("dense_fallback: centroid compute failed: %s", exc)
+        logger.debug("corpus neighbours: centroid compute failed: %s", exc)
     if centroid is None:
         return []
     try:
@@ -468,7 +470,7 @@ def _dense_fallback_candidates(
             (model,),
         ).fetchall()
     except sqlite3.OperationalError as exc:
-        logger.debug("dense_fallback: embedding join failed: %s", exc)
+        logger.debug("corpus neighbours: embedding join failed: %s", exc)
         return []
 
     ranked: list[tuple[float, dict]] = []
@@ -503,7 +505,7 @@ def _dense_fallback_candidates(
                 # `PaperDetailPanel` on click.
                 "id": real_paper_id or uuid.uuid4().hex,
                 "paper_id": real_paper_id or None,
-                "source_type": "dense_fallback",
+                "source_type": "corpus_neighbour",
                 "source_key": "specter2_centroid",
                 "title": (row_dict.get("title") or "").strip(),
                 "authors": (row_dict.get("authors") or "").strip(),
@@ -539,7 +541,7 @@ def _discover_similar_with_meta_and_conn(
                  "skipped_as_existing": int, "error": str | None},
                 ...
             ],
-            "dense_fallback_used": bool,
+            "corpus_neighbours": int,
             "seeds_with_doi": int,
             "seeds_with_s2_id": int,
             "seed_count": int,
@@ -571,7 +573,7 @@ def _discover_similar_with_meta_and_conn(
 
     meta: dict[str, Any] = {
         "channels": [],
-        "dense_fallback_used": False,
+        "corpus_neighbours": 0,
         "seeds_with_doi": 0,
         "seeds_with_s2_id": 0,
         "seed_count": len(seed_papers),
@@ -691,28 +693,24 @@ def _discover_similar_with_meta_and_conn(
         for name, stat in tally.items()
     ]
 
-    # Dense-fallback kicks in when every network channel returned zero
-    # usable candidates — typically a saturated library where the
-    # external lookups all hit the skip sets. Per `tasks/14` T2 plan +
-    # D-AUDIT-4 resolution.
-    if not merged:
-        fallback = _dense_fallback_candidates(conn, seed_papers, limit=max(limit, per_strategy))
-        if fallback:
-            meta["dense_fallback_used"] = True
-            for candidate in fallback:
-                # Corpus papers: no "already known" skip set (see the fallback).
-                merge_candidate(
-                    merged,
-                    set(),
-                    set(),
-                    candidate,
-                    source_type="dense_fallback",
-                    source_key="specter2_centroid",
-                    now=now,
-                )
+    # The seeds' nearest corpus papers come beside the network results, capped,
+    # and are scored with them below. A corpus paper is never a network
+    # candidate (those skip every stored paper), and the merge key keeps one
+    # candidate per work.
+    for candidate in _corpus_neighbour_candidates(conn, seed_papers, limit=SIMILAR_CORPUS_NEIGHBOURS):
+        merge_candidate(
+            merged,
+            set(),
+            set(),
+            candidate,
+            source_type="corpus_neighbour",
+            source_key="specter2_centroid",
+            now=now,
+        )
+        meta["corpus_neighbours"] += 1
 
     if not merged:
-        logger.info("discover_similar: no candidates found (network + dense)")
+        logger.info("discover_similar: no candidates found (network + corpus)")
         return [], meta
 
     preference_profile = build_preference_profile(
@@ -751,10 +749,10 @@ def _discover_similar_with_meta_and_conn(
 
     interleaved = diversity_interleave(scored_candidates, limit)
     logger.info(
-        "discover_similar: returning %d results from %d candidates (dense_fallback=%s)",
+        "discover_similar: returning %d results from %d candidates (%d from the corpus)",
         len(interleaved),
         len(merged),
-        meta["dense_fallback_used"],
+        meta["corpus_neighbours"],
     )
     return interleaved, meta
 
@@ -765,7 +763,7 @@ def discover_similar_with_meta(
     """Discover candidates + channel metadata (new form used by the route).
 
     Returns ``(candidates, meta)`` where ``meta`` exposes per-channel
-    fetch/skip counts, whether the dense-SPECTER2 fallback triggered,
+    fetch/skip counts, how many corpus neighbours were added,
     and how many seeds carried a DOI / S2 identifier.
     """
     conn = connect(db_path)
@@ -775,7 +773,7 @@ def discover_similar_with_meta(
         logger.error("discover_similar_with_meta failed: %s", exc)
         return [], {
             "channels": [],
-            "dense_fallback_used": False,
+            "corpus_neighbours": 0,
             "seeds_with_doi": 0,
             "seeds_with_s2_id": 0,
             "seed_count": 0,

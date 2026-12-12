@@ -930,7 +930,7 @@ export function DiscoveryPage() {
   )
 
   const renderSeededSimilarityCard = (item: SimilarityResultItem) => {
-    // `paper_id` is populated for dense-fallback matches (real papers.id)
+    // `paper_id` is populated for corpus-neighbour matches (real papers.id)
     // and mirrored in network-sourced rows when the T2 response pipeline
     // sees a merge key. Falls back to `source_key` (the lane's
     // correlation key) and finally the title so legacy cached rows still
@@ -1042,10 +1042,10 @@ export function DiscoveryPage() {
                 <p className="mt-1 text-xs text-slate-500">
                   Showing papers similar to this anchor. Re-root anytime with
                   the "Discover similar" action on any card below.
-                  {seededSimilarityQuery.data?.dense_fallback_used ? (
+                  {seededSimilarityQuery.data?.corpus_neighbours ? (
                     <span className="ml-1 text-slate-600">
-                      Network channels returned no new candidates — falling back to
-                      SPECTER2 nearest neighbours from your corpus.
+                      Includes {seededSimilarityQuery.data.corpus_neighbours} nearest
+                      papers from your corpus (SPECTER2).
                     </span>
                   ) : null}
                 </p>
