@@ -59,9 +59,11 @@ import {
   refreshPaperNetwork,
   removeFromLibrary,
   resolveImportedPublicationsOpenAlex,
+  trackInteraction,
   updateReadingStatus,
   updateSavedPaper,
   type KeptSeparatePaper,
+  type PaperActionSurface,
   type PaperComponent,
   type PreprintVersion,
   type Publication,
@@ -134,6 +136,8 @@ interface PaperDetailPanelProps {
   paper: Publication | null
   open: boolean
   onOpenChange: (open: boolean) => void
+  /** The page the popup opens on, recorded with the open and link clicks. */
+  surface: PaperActionSurface
 }
 
 /**
@@ -150,7 +154,7 @@ interface PaperDetailPanelProps {
  * organization primitives (notes, ratings, tags, collections) are scoped to
  * saved Library papers. Candidates render notes read-only when present.
  */
-export function PaperDetailPanel({ paper, open, onOpenChange }: PaperDetailPanelProps) {
+export function PaperDetailPanel({ paper, open, onOpenChange, surface }: PaperDetailPanelProps) {
   const [details, setDetails] = useState<PaperDetails | null>(null)
   const [loading, setLoading] = useState(false)
   const [notesDraft, setNotesDraft] = useState('')
@@ -199,6 +203,13 @@ export function PaperDetailPanel({ paper, open, onOpenChange }: PaperDetailPanel
     return () => { cancelled = true }
   }, [open, paper?.id])
 
+  // Opening the popup is engagement with the paper: recorded, never scored.
+  // The backend keeps one open per paper per window, so a re-render or a
+  // quick reopen adds nothing.
+  useEffect(() => {
+    if (open && paper?.id) trackInteraction('paper_open', paper.id, { surface })
+  }, [open, paper?.id, surface])
+
   // Prefer the freshly fetched record; fall back to the caller-provided one.
   const p: PaperDetails | null = details ?? (paper as PaperDetails | null)
 
@@ -209,6 +220,9 @@ export function PaperDetailPanel({ paper, open, onOpenChange }: PaperDetailPanel
     setNotesDraft(p?.notes ?? '')
   }, [p?.id, p?.notes])
 
+  const trackLinkClick = () => {
+    if (p?.id) trackInteraction('external_link_click', p.id, { surface })
+  }
   const doiUrl = p?.doi ? `https://doi.org/${p.doi.replace(/^https?:\/\/doi\.org\//, '')}` : null
   const publishedLabel = formatPublicationDate(p) || null
   const topics = (details?.topics ?? []).filter((t) => t && t.term)
@@ -504,6 +518,7 @@ export function PaperDetailPanel({ paper, open, onOpenChange }: PaperDetailPanel
               {p.url && (
                 <a
                   href={p.url}
+                  onClick={trackLinkClick}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="inline-flex items-center gap-1 text-alma-700 hover:text-alma-800 hover:underline"
@@ -515,6 +530,7 @@ export function PaperDetailPanel({ paper, open, onOpenChange }: PaperDetailPanel
               {p.oa_url && p.oa_url !== p.url && (
                 <a
                   href={p.oa_url}
+                  onClick={trackLinkClick}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="inline-flex items-center gap-1 text-alma-700 hover:text-alma-800 hover:underline"
@@ -526,6 +542,7 @@ export function PaperDetailPanel({ paper, open, onOpenChange }: PaperDetailPanel
               {doiUrl && (
                 <a
                   href={doiUrl}
+                  onClick={trackLinkClick}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="inline-flex items-center gap-1 text-alma-700 hover:text-alma-800 hover:underline"

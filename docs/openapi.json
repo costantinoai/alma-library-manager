@@ -14532,8 +14532,8 @@
         "tags": [
           "feedback"
         ],
-        "summary": "Track passive interaction events",
-        "description": "Record passive UI interactions without mutating preference profiles.",
+        "summary": "Track engagement with a paper",
+        "description": "Record a paper open, link click or abstract dwell as a valence-free event.\n\nWritten by ``feedback_substrate.record_paper_engagement`` through the one\nevent writer; a repeat inside its window is accepted and not stored. No\nscoring input reads these events.",
         "operationId": "track_interaction_api_v1_feedback_track_post",
         "security": [
           {
@@ -24651,9 +24651,14 @@
           "event_type": {
             "type": "string",
             "title": "Event Type",
-            "description": "One of: external_link_click, abstract_engagement, search_query"
+            "description": "One of paper_open, external_link_click, abstract_engagement"
           },
           "paper_id": {
+            "type": "string",
+            "title": "Paper Id",
+            "description": "The paper engaged with"
+          },
+          "surface": {
             "anyOf": [
               {
                 "type": "string"
@@ -24662,28 +24667,31 @@
                 "type": "null"
               }
             ],
-            "title": "Paper Id",
-            "description": "Paper ID (null for search queries)"
+            "title": "Surface",
+            "description": "Where it happened (a paper-action surface)"
           },
-          "context": {
+          "duration_ms": {
             "anyOf": [
               {
-                "additionalProperties": true,
-                "type": "object"
+                "type": "integer",
+                "minimum": 0.0
               },
               {
                 "type": "null"
               }
             ],
-            "title": "Context",
-            "description": "Event-specific context data"
+            "title": "Duration Ms",
+            "description": "Abstract dwell only: time spent"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
-          "event_type"
+          "event_type",
+          "paper_id"
         ],
-        "title": "TrackRequest"
+        "title": "TrackRequest",
+        "description": "One engagement with a paper. Nothing else is accepted, so nothing else\ncan be stored."
       },
       "UserProfileResponse": {
         "properties": {

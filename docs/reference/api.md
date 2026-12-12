@@ -257,7 +257,7 @@ rest.
 
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/feedback/track` | Record passive interaction events |
+| `POST` | `/feedback/track` | Record a paper open, link click or abstract dwell (not scored) |
 | `POST` | `/feedback/reset` | Reset learned feedback state |
 
 ### Insights & Reports

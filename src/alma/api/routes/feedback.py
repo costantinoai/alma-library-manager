@@ -3,23 +3,22 @@
 The public product no longer exposes the experimental preference
 workbench on `main`, but ALMa still needs two small feedback endpoints:
 
-- `/track` for passive interaction telemetry
+- `/track` for engagement with a paper (opens, link clicks, abstract dwell)
 - `/reset` for wiping learned feedback state from Settings
 """
 
 from __future__ import annotations
 
-import json
 import logging
 import sqlite3
-import uuid
-from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from alma.api.deps import get_current_user, get_db
+from alma.application.paper_actions import VALID_SURFACES
 from alma.core.db_write import run_write_unit
+from alma.services.feedback_substrate import TRACKED_ENGAGEMENT_TYPES, record_paper_engagement
 
 logger = logging.getLogger(__name__)
 
@@ -29,66 +28,54 @@ router = APIRouter(
 )
 
 
-_TRACK_EVENT_TYPES = {
-    "external_link_click",
-    "abstract_engagement",
-    "search_query",
-}
-
-
 class TrackRequest(BaseModel):
-    event_type: str = Field(
-        ...,
-        description="One of: external_link_click, abstract_engagement, search_query",
-    )
-    paper_id: str | None = Field(
-        None, description="Paper ID (null for search queries)"
-    )
-    context: dict[str, Any] | None = Field(
-        None, description="Event-specific context data"
-    )
+    """One engagement with a paper. Nothing else is accepted, so nothing else
+    can be stored."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    event_type: str = Field(..., description=f"One of {', '.join(TRACKED_ENGAGEMENT_TYPES)}")
+    paper_id: str = Field(..., description="The paper engaged with")
+    surface: str | None = Field(None, description="Where it happened (a paper-action surface)")
+    duration_ms: int | None = Field(None, ge=0, description="Abstract dwell only: time spent")
 
 
 @router.post(
     "/track",
     status_code=status.HTTP_204_NO_CONTENT,
-    summary="Track passive interaction events",
+    summary="Track engagement with a paper",
 )
 def track_interaction(
     body: TrackRequest,
     conn: sqlite3.Connection = Depends(get_db),
 ):
-    """Record passive UI interactions without mutating preference profiles."""
-    if body.event_type not in _TRACK_EVENT_TYPES:
+    """Record a paper open, link click or abstract dwell as a valence-free event.
+
+    Written by ``feedback_substrate.record_paper_engagement`` through the one
+    event writer; a repeat inside its window is accepted and not stored. No
+    scoring input reads these events.
+    """
+    if body.surface is not None and body.surface not in VALID_SURFACES:
         raise HTTPException(
             status_code=422,
-            detail=f"Invalid event_type '{body.event_type}'. Must be one of {_TRACK_EVENT_TYPES}",
+            detail=f"Invalid surface {body.surface!r}; expected one of {sorted(VALID_SURFACES)}",
         )
-
-    event_id = uuid.uuid4().hex
-    entity_type = "publication" if body.paper_id else "session"
-    entity_id = body.paper_id or ""
-
-    # Passive telemetry insert — gated single-statement write. (Not routed
-    # through record_feedback: these are non-signal UI events that must NOT
-    # touch preference profiles, per this endpoint's contract.)
-    run_write_unit(
-        conn,
-        lambda: conn.execute(
-            """INSERT INTO feedback_events
-               (id, event_type, entity_type, entity_id, value, context_json)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            (
-                event_id,
+    try:
+        run_write_unit(
+            conn,
+            lambda: record_paper_engagement(
+                conn,
                 body.event_type,
-                entity_type,
-                entity_id,
-                None,
-                json.dumps(body.context) if body.context else None,
+                body.paper_id,
+                surface=body.surface,
+                duration_ms=body.duration_ms,
             ),
-        ),
-        label="feedback_track",
-    )
+            label="feedback_track",
+        )
+    except ValueError as exc:  # an event type the owner does not record
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 

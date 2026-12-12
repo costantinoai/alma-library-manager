@@ -413,6 +413,7 @@ export function LibraryPage() {
       <PaperDetailPanel
         paper={selectedPaper}
         open={detailOpen}
+        surface="library"
         onOpenChange={(next) => {
           setDetailOpen(next)
           // Clear ?paper on close so re-clicking the same paper in search reopens it.

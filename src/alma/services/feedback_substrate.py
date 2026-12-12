@@ -51,6 +51,25 @@ SOURCE_BUCKET_WEIGHTS: dict[str, float] = {
 SOURCE_BUCKETS = tuple(SOURCE_BUCKET_WEIGHTS.keys())
 
 
+#: Engagement event types. They record what the user did with a paper and
+#: when, never a verdict: their value carries no ``action``, ``rating`` or
+#: ``signal_value``, so the verdict normaliser reads them as 0 and no scoring
+#: input counts them (``tests/test_ranking_ignores_engagement_events.py``).
+READING_STATUS_EVENT = "reading_status"
+#: Sent by the UI through ``POST /feedback/track``: the details popup opened,
+#: an external link (DOI, publisher, PDF) clicked, the inline abstract read.
+TRACKED_ENGAGEMENT_TYPES: tuple[str, ...] = (
+    "paper_open",
+    "external_link_click",
+    "abstract_engagement",
+)
+ENGAGEMENT_EVENT_TYPES: tuple[str, ...] = (READING_STATUS_EVENT, *TRACKED_ENGAGEMENT_TYPES)
+
+#: A tracked event repeated on the same paper inside this many minutes is not
+#: recorded again, so reopening one paper while browsing stays one event.
+ENGAGEMENT_REPEAT_WINDOW_MINUTES = 30
+
+
 # ---------------------------------------------------------------------------
 # Feedback recording
 # ---------------------------------------------------------------------------
@@ -68,7 +87,8 @@ def record_feedback(
     Args:
         conn: Database connection.
         event_type: One of 'triage_pick', 'swipe', 'rating',
-                    'topic_pref', 'author_pref', 'feed_action'.
+                    'topic_pref', 'author_pref', 'feed_action',
+                    'paper_action', or an ``ENGAGEMENT_EVENT_TYPES`` entry.
         entity_type: 'publication', 'topic', or 'author'.
         entity_id: Identifier for the entity.
         value: JSON-serialisable dict (e.g. ``{"choice": "like"}``).
@@ -179,6 +199,72 @@ def record_feedback(
     # the event + recommendation/profile/propagation writes commit
     # atomically together. No commit here (SQLite write discipline).
     return event_id
+
+
+def record_reading_change(
+    conn: sqlite3.Connection,
+    paper_id: str,
+    *,
+    reading_status: str | None,
+    previous_reading_status: str | None,
+) -> str:
+    """Record one reading-list change of ``paper_id`` (a group root).
+
+    The value holds the new state and the one it replaced, so a replay can undo
+    the change as of a cut, as ``paper_action`` events hold ``previous_*``.
+    Called by ``paper_actions.set_reading_status``, the one writer of the
+    column, inside the caller's write unit. Returns the event id.
+    """
+    return record_feedback(
+        conn,
+        event_type=READING_STATUS_EVENT,
+        entity_type="publication",
+        entity_id=paper_id,
+        value={
+            "reading_status": reading_status,
+            "previous_reading_status": previous_reading_status,
+        },
+        context={"paper_id": paper_id, "acted_at": utcnow().isoformat()},
+    )
+
+
+def record_paper_engagement(
+    conn: sqlite3.Connection,
+    event_type: str,
+    paper_id: str,
+    *,
+    surface: str | None = None,
+    duration_ms: int | None = None,
+) -> str | None:
+    """Record one tracked engagement on a paper, at most once per window.
+
+    ``event_type`` is one of ``TRACKED_ENGAGEMENT_TYPES``. The event lands on
+    the paper's group root and stores only the paper id, the surface it came
+    from and, for abstract dwell, the time spent; ``created_at`` is its time.
+    Inside the caller's write unit. Returns the event id, or None when the
+    same event on the paper is younger than ``ENGAGEMENT_REPEAT_WINDOW_MINUTES``.
+    Raises ``ValueError`` for another event type and ``LookupError`` for a
+    paper that does not exist.
+    """
+    if event_type not in TRACKED_ENGAGEMENT_TYPES:
+        raise ValueError(f"Unknown engagement event {event_type!r}")
+    root_id = resolve_action_paper_id(conn, str(paper_id or "").strip())
+    if not root_id:
+        raise LookupError(f"Paper {paper_id!r} not found")
+    # The window check reads the same table the insert writes, inside one unit.
+    repeated = conn.execute(
+        "SELECT 1 FROM feedback_events WHERE event_type = ? AND entity_type = 'publication' "
+        "AND entity_id = ? AND created_at >= datetime('now', ?) LIMIT 1",
+        (event_type, root_id, f"-{ENGAGEMENT_REPEAT_WINDOW_MINUTES} minutes"),
+    ).fetchone()
+    if repeated:
+        return None
+    context: dict[str, Any] = {"paper_id": root_id}
+    if surface is not None:
+        context["surface"] = surface
+    if duration_ms is not None:
+        context["duration_ms"] = duration_ms
+    return record_feedback(conn, event_type, "publication", root_id, context=context)
 
 
 def _resolve_recommendation_target(

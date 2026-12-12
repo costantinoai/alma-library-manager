@@ -265,6 +265,16 @@ def restore_to_inbox(db: sqlite3.Connection, paper_id: str) -> bool:
 #: list". Being ON the list IS `reading` — there is no separate queued step.
 READING_STATUSES: tuple[str | None, ...] = (None, "reading", "done", "excluded")
 
+#: Spellings that mean a listed state: ``''`` is off the list, the retired
+#: ``queued`` is ``reading``.
+_READING_ALIASES: dict[str, str | None] = {"": None, "queued": "reading"}
+
+
+def _reading_state(value: object) -> str | None:
+    """``value`` as a reading state, aliases resolved; not validated."""
+    text = str(value).strip().lower() if value is not None else ""
+    return _READING_ALIASES.get(text, text)
+
 
 def set_reading_status(
     db: sqlite3.Connection, paper_id: str, reading_status: str | None
@@ -276,7 +286,12 @@ def set_reading_status(
     disagreed: only two resolved the paper-group root, only three bumped
     `updated_at`, only one validated the value, and "off the list" was NULL in
     one and `''` in another. Orthogonal to membership (D2) and valence-free: no
-    rating, no feedback event.
+    rating, and the one `reading_status` event it records carries no verdict.
+
+    A change of state records that event (``feedback_substrate.
+    record_reading_change``) with the state it replaced, so a later replay can
+    place an add, a Done or a removal in time and undo it as of a cut. A write
+    that leaves the state as it was records nothing.
 
     One deliberate exception: group absorption (`core.paper_groups`) carries a
     child's reading state onto its root. That MOVES a value the user already
@@ -291,21 +306,34 @@ def set_reading_status(
     """
     from alma.core.paper_groups import resolve_action_paper_id
 
-    value = str(reading_status).strip().lower() if reading_status is not None else ""
-    status: str | None = {"": None, "queued": "reading"}.get(value, value)
+    status = _reading_state(reading_status)
     if status not in READING_STATUSES:
         raise ValueError(
             f"Invalid reading status {reading_status!r}; expected one of "
             f"{[s for s in READING_STATUSES if s]} or null"
         )
+    # Lazy import: a module-level ``application -> services`` import would be
+    # a cycle (``library.record_paper_feedback`` does the same).
+    from alma.services.feedback_substrate import record_reading_change
+
     root_id = resolve_action_paper_id(db, str(paper_id or "").strip())
     if not root_id:
         return None
-    cursor = db.execute(
+    # The state this write replaces, read inside the caller's unit so the
+    # event and the column change commit together. The stored value may be a
+    # legacy '' or 'queued', so it is compared resolved.
+    previous_status = _reading_state(
+        db.execute("SELECT reading_status FROM papers WHERE id = ?", (root_id,)).fetchone()[0]
+    )
+    db.execute(
         "UPDATE papers SET reading_status = ?, updated_at = ? WHERE id = ?",
         (status, utcnow().isoformat(), root_id),
     )
-    return root_id if cursor.rowcount > 0 else None
+    if previous_status != status:
+        record_reading_change(
+            db, root_id, reading_status=status, previous_reading_status=previous_status
+        )
+    return root_id
 
 
 # ---------------------------------------------------------------------------

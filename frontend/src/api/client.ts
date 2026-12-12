@@ -3656,20 +3656,25 @@ export function resetEmbeddings(): Promise<ResetEmbeddingsResponse> {
   return api.post('/library-mgmt/embeddings/reset')
 }
 
+/** Engagement with a paper that the backend records (and does not score). */
+export type EngagementEvent = 'paper_open' | 'external_link_click' | 'abstract_engagement'
+
 /**
- * Track a lightweight interaction event (fire-and-forget).
- * These are passive signals stored for future analysis — they do NOT
- * update preference profiles or block the UI.
+ * Record engagement with a paper (fire-and-forget): `POST /feedback/track`.
+ * Only the paper id, where it happened and, for abstract dwell, the time
+ * spent are sent; the backend keeps one event of a kind per paper per window
+ * and no score reads them.
  */
 export function trackInteraction(
-  eventType: 'external_link_click' | 'abstract_engagement' | 'search_query',
-  paperId?: string | null,
-  context?: Record<string, unknown>,
+  eventType: EngagementEvent,
+  paperId: string,
+  detail: { surface?: PaperActionSurface; durationMs?: number } = {},
 ): void {
   api.post('/feedback/track', {
     event_type: eventType,
-    paper_id: paperId ?? null,
-    context: context ?? null,
+    paper_id: paperId,
+    surface: detail.surface ?? null,
+    duration_ms: detail.durationMs ?? null,
     // Tracking failures must never affect UX — but we DO want them in the
     // browser console so dev sees if the backend feedback endpoint is
     // down. Silent .catch(() => {}) used to mask outages entirely.

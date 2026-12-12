@@ -216,8 +216,8 @@ Other routes that act on Discovery state:
 | `api/routes/publications.py:798` | PUT `/api/v1/papers/{paper_id}/rate` | Library papers; event has no recommendation context. |
 | `api/routes/publications.py:840` | POST `/api/v1/papers/{paper_id}/undo-feedback` | Per-aspect undo; deletes events. |
 | `api/routes/insights.py:1792` | GET `/api/v1/insights/recommendations` | Engagement read. |
-| `api/routes/feedback.py:52` | POST `/api/v1/feedback/track` | Direct `feedback_events` writer. |
-| `api/routes/feedback.py:104` | POST `/api/v1/feedback/reset` | Clears learning tables and `user_action`. |
+| `api/routes/feedback.py:43` | POST `/api/v1/feedback/track` | Paper opens, link clicks and abstract dwell through `feedback_substrate.record_paper_engagement`; valence-free, no scoring reader. |
+| `api/routes/feedback.py:96` | POST `/api/v1/feedback/reset` | Clears learning tables and `user_action`. |
 
 ### Tables and writers
 

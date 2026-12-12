@@ -661,6 +661,7 @@ function CorpusExplorerBody() {
         paper={selectedPaper}
         open={detailOpen}
         onOpenChange={setDetailOpen}
+        surface="papers"
       />
 
       {/* Soft-remove confirmation. D3: never hard-delete on normal remove. */}
