@@ -1182,32 +1182,6 @@ def _run_embedding_computation(job_id: str, scope: str = "missing_stale") -> Non
     )
 
 
-def _run_s2_vector_backfill(
-    job_id: str,
-    limit: int = 200,
-    continuation_depth: int = 0,
-    target_paper_ids: list[str] | tuple[str, ...] | None = None,
-) -> None:
-    """Background wrapper for S2/SPECTER2 vector backfill.
-
-    ``continuation_depth`` is propagated by self-rescheduling
-    continuations queued from inside the runner — see
-    ``alma.services.s2_vectors.run_s2_vector_backfill``.
-    """
-    from alma.api.scheduler import add_job_log, is_cancellation_requested, set_job_status
-    from alma.services.s2_vectors import run_s2_vector_backfill
-
-    run_s2_vector_backfill(
-        job_id,
-        limit=limit,
-        target_paper_ids=target_paper_ids,
-        set_job_status=set_job_status,
-        add_job_log=add_job_log,
-        is_cancellation_requested=is_cancellation_requested,
-        continuation_depth=continuation_depth,
-    )
-
-
 def _run_title_resolution_sweep(
     job_id: str, limit: int = 500, continuation_depth: int = 0
 ) -> None:

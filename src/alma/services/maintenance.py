@@ -30,8 +30,6 @@ and then deleted; forward code reads only the four current keys.
 
 from __future__ import annotations
 
-from alma.core.author_identity import author_operation_key
-
 import hashlib
 import json
 import logging
@@ -46,6 +44,7 @@ from typing import Any
 
 from alma.application import materialized_views as mv
 from alma.application.discovery.frontier import DEFAULT_BUILD_LIMIT as FRONTIER_WINDOW
+from alma.core.author_identity import author_operation_key
 from alma.core.operations.batch_outcome import batch_outcome
 from alma.core.time import utcnow
 from alma.services import health as health_service
@@ -145,18 +144,21 @@ def _run_corpus_metadata(job_id: str, cap: int, target_paper_ids=None, params=No
     )
 
 
-def _run_s2_vector(job_id: str, cap: int, target_paper_ids=None, params=None) -> None:
-    from alma.api.scheduler import add_job_log, is_cancellation_requested, set_job_status
-    from alma.services.s2_vectors import run_s2_vector_backfill
+def _run_s2_vector(job_id: str, cap: int, target_paper_ids=None, params=None) -> dict:
+    """The repair button: a scoped run of the S2 dispatcher (ledger 120 step 4).
 
-    # Honor the per-op batch override (_schedule_task injected it into params from
-    # the configured batch size, the same value the ETA was computed from).
-    chunk_size = int((params or {}).get("batch_size") or 250)
-    run_s2_vector_backfill(
+    Only ``target_paper_ids`` (else any due paper), at most ``cap`` of them, under
+    this job: the dispatcher's slices and lock, so it never asks S2 beside the
+    automatic run. Stop ends it after the request under way; nothing follows it.
+    The request size is the transport's (`s2_vectors.max_vector_chunk_papers`).
+    """
+    from alma.api.scheduler import add_job_log, is_cancellation_requested, set_job_status
+    from alma.services.s2_dispatch import run_dispatch
+
+    return run_dispatch(
         job_id,
-        limit=cap,
         target_paper_ids=target_paper_ids,
-        chunk_size=chunk_size,
+        cap=cap,
         set_job_status=set_job_status,
         add_job_log=add_job_log,
         is_cancellation_requested=is_cancellation_requested,

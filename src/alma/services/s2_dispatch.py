@@ -446,7 +446,10 @@ def _apply_answer(
             row=row,
             model=S2_SPECTER2_MODEL,
             status="bad_local_doi",
-            reason="Local DOI fails the registry's shape; fix the import or rerun hydration.",
+            reason=(
+                "Local DOI fails registry-shape regex; fix the import or rerun hydration "
+                "to rewrite the DOI before retrying."
+            ),
             lookup_ids=[],
         )
         write_ledger(
@@ -693,9 +696,7 @@ def run_dispatch(
             **{k: int(v) for k, v in totals.items()},
             "slices": slices,
         }
-        result["message"] = (
-            _summary_text(totals) if slices else "No papers are due at Semantic Scholar"
-        )
+        result["message"] = _summary_text(totals) if slices else _nothing_due_text(conn, target_ids)
         if yield_sink:
             result["abort_reason"] = yield_sink.get("reason", "")
             result["message"] = yield_sink.get("message", result["message"])
@@ -710,6 +711,31 @@ def run_dispatch(
         return result
     finally:
         conn.close()
+
+
+def _nothing_due_text(conn: sqlite3.Connection, target_ids: list[str]) -> str:
+    """What a run with nothing due says: what still waits, and for what.
+
+    So "nothing to do" is not read as "nothing left" (ledger 120 step 2).
+    """
+    from alma.services.embedding_chain import (
+        _count_s2_fetch_candidates,
+        _count_s2_recheck_waiting,
+    )
+
+    parts = ["No papers are due at Semantic Scholar"]
+    if target_ids:
+        return parts[0]
+    on_clock = _count_s2_fetch_candidates(conn)
+    later = _count_s2_recheck_waiting(conn)
+    if on_clock:
+        parts.append(f"{on_clock} wait for its retry time")
+    if later:
+        parts.append(
+            f"{later} paper{'s' if later != 1 else ''} it did not know or had no vector for "
+            f"{'are' if later != 1 else 'is'} asked again later"
+        )
+    return "; ".join(parts)
 
 
 def _summary_text(totals: Counter[str]) -> str:
