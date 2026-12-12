@@ -113,14 +113,32 @@ def candidate_work(candidate: dict) -> str:
     )
 
 
-def latest_set(conn: sqlite3.Connection) -> str:
-    """The suggestion set the run's refresh wrote (the newest)."""
-    row = conn.execute(
-        "SELECT id FROM suggestion_sets ORDER BY created_at DESC, rowid DESC LIMIT 1"
-    ).fetchone()
-    if row is None:
-        raise SystemExit("no suggestion set in the copy")
-    return row[0]
+def run_set(conn: sqlite3.Connection, result: dict) -> str:
+    """The suggestion set the run's refresh returned, as the run recorded it.
+
+    Parameters
+    ----------
+    conn : sqlite3.Connection
+        The run's own copy, read-only.
+    result : dict
+        The run's ``result.json``.
+
+    Returns
+    -------
+    str
+        The set id.
+
+    Raises
+    ------
+    SystemExit
+        When the run recorded no set id, or the copy does not hold it.
+    """
+    set_id = result.get("suggestion_set_id")
+    if not set_id:
+        raise SystemExit("the run recorded no suggestion set id: rerun it with the current evaluator")
+    if conn.execute("SELECT 1 FROM suggestion_sets WHERE id = ?", (set_id,)).fetchone() is None:
+        raise SystemExit(f"suggestion set {set_id!r} is not in the run's copy")
+    return set_id
 
 
 # ── 1. parity ───────────────────────────────────────────────────────────────
@@ -586,7 +604,7 @@ def replay_run(run: dict, *, baselines: bool) -> dict[str, Any]:
     conn = sqlite3.connect(f"file:{run['dir'] / 'scholar.db'}?mode=ro", uri=True)
     pre = sqlite3.connect(f"file:{run['dir'] / 'pre_refresh.db'}?mode=ro", uri=True)
     try:
-        set_id = latest_set(conn)
+        set_id = run_set(conn, run["result"])
         parity = {**score_parity(conn, set_id), **persisted_parity(conn, set_id)}
         captured = pickle.loads((run["dir"] / "slate_input.pkl").read_bytes())
         slate_parity(conn, set_id, captured)

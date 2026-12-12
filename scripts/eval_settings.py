@@ -1042,6 +1042,8 @@ def run_child(spec: dict[str, Any]) -> None:
     if "lens_error" not in result:
         try:
             latest = refreshed_deck(conn, lens["id"], refreshed)
+            # The replay reads this set and no other (the copy may hold older ones).
+            result["suggestion_set_id"] = latest["id"]
         except LookupError as exc:  # recorded like a failed refresh: the fold is left out
             result["lens_error"] = str(exc)
     rows = (
