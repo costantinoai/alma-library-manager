@@ -25,6 +25,7 @@ vi.mock('@/api/client', async (importOriginal) => {
     getDerivativeWorks: () => Promise.resolve({ direction: 'derivative', status: 'fresh', works: [], fetched_at: null }),
     refreshPaperNetwork: (...args: unknown[]) => refreshPaperNetwork(...args),
     waitForJob: (...args: unknown[]) => waitForJob(...args),
+    trackInteraction: vi.fn(),
   }
 })
 
@@ -35,7 +36,7 @@ function renderPanel() {
   return render(
     <QueryClientProvider client={client}>
       <TooltipProvider>
-        <PaperDetailPanel paper={paper} open onOpenChange={() => undefined} />
+        <PaperDetailPanel paper={paper} open onOpenChange={() => undefined} surface="discovery" />
       </TooltipProvider>
     </QueryClientProvider>,
   )

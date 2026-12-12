@@ -1577,7 +1577,7 @@ export function DiscoveryPage() {
 
       </div>
 
-      <PaperDetailPanel paper={selectedPaper} open={detailOpen} onOpenChange={setDetailOpen} />
+      <PaperDetailPanel paper={selectedPaper} open={detailOpen} onOpenChange={setDetailOpen} surface="discovery" />
     </div>
   )
 }

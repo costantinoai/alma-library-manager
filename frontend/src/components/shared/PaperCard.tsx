@@ -351,7 +351,7 @@ export function PaperCard({
     if (abstractExpandedAt.current && paper.id) {
       const durationMs = Date.now() - abstractExpandedAt.current
       if (durationMs > ABSTRACT_MIN_DWELL_MS) {
-        trackInteraction('abstract_engagement', paper.id, { duration_ms: durationMs })
+        trackInteraction('abstract_engagement', paper.id, { durationMs })
       }
       abstractExpandedAt.current = null
     }
@@ -371,9 +371,9 @@ export function PaperCard({
     setShowAbstract((prev) => !prev)
   }
 
-  const handleExternalLinkClick = (urlType: string) => {
+  const handleExternalLinkClick = () => {
     if (paper.id) {
-      trackInteraction('external_link_click', paper.id, { url_type: urlType })
+      trackInteraction('external_link_click', paper.id)
     }
   }
 
@@ -547,7 +547,7 @@ export function PaperCard({
                     target="_blank"
                     rel="noopener noreferrer"
                     className="text-lede font-semibold leading-snug text-alma-800 transition-colors hover:text-alma-600"
-                    onClick={(e) => { e.stopPropagation(); handleExternalLinkClick('url') }}
+                    onClick={(e) => { e.stopPropagation(); handleExternalLinkClick() }}
                   >
                     {paper.title}
                     <ExternalLink className="ml-1 inline-block h-3 w-3 text-slate-300" />
