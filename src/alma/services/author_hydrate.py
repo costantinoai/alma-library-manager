@@ -121,6 +121,8 @@ _OLD_CONTRACT_STAMPS: tuple[tuple[str, str, str, tuple[str, ...], str | None, st
     # The ORCID profile purpose did not read researcher-urls, so no Scholar id.
     ("orcid", "profile", "orcid_record_v1", ("enriched", "unchanged"), None, "rearmed_for_orcid_researcher_urls"),
 )
+#: The Activity operation that declares a re-arm of `_OLD_CONTRACT_STAMPS`.
+REARM_OPERATION_KEY = "authors.ledger_rearm"
 
 SOURCE_PURPOSES: dict[str, tuple[str, ...]] = {
     OPENALEX_SOURCE: (PROFILE_PURPOSE, AFFILIATION_PURPOSE, ALIASES_PURPOSE),
@@ -148,10 +150,10 @@ def reconcile_author_ledger(conn: sqlite3.Connection) -> dict[str, int]:
       v1 miss cannot be told apart from a poisoned one. Under `orcid_record_v1`
       the profile purpose never read the ORCID researcher links (the Scholar id).
       Those rows go back to `pending` once; the next fetch writes them under the
-      current key.
+      current key. A re-arm that touched rows is declared in Activity
+      (`_declare_rearm`): how many rows, per old contract, and why.
 
-    Returns the counts; the caller logs them. Writes through `write_section`; no
-    network.
+    Returns the counts. Writes through `write_section`; no network.
     """
     ensure_author_hydration_tables(conn)
     served = [(source, purpose) for source, purposes in SOURCE_PURPOSES.items() for purpose in purposes]
@@ -167,10 +169,11 @@ def reconcile_author_ledger(conn: sqlite3.Connection) -> dict[str, int]:
             """,
             (*SOURCE_PURPOSES.keys(), WORKS_PURPOSE, *served_params),
         ).rowcount
-        rearmed = 0
+        # (source, purpose, old fields key, why, rows) of every stamp that re-armed rows.
+        rearmed_stamps: list[tuple[str, str, str, str, int]] = []
         for source, purpose, old_key, statuses, reason, why in _OLD_CONTRACT_STAMPS:
             reason_clause = "AND reason = ?" if reason is not None else ""
-            rearmed += conn.execute(
+            count = conn.execute(
                 f"""
                 UPDATE author_enrichment_status
                 SET status = ?, reason = ?, attempts = 0, next_retry_at = NULL, updated_at = ?
@@ -187,8 +190,62 @@ def reconcile_author_ledger(conn: sqlite3.Connection) -> dict[str, int]:
                     *statuses,
                     *([reason] if reason is not None else []),
                 ),
-            ).rowcount or 0
-    return {"retired_unserved": int(retired or 0), "rearmed_old_contract": int(rearmed or 0)}
+            ).rowcount
+            if count:
+                rearmed_stamps.append((source, purpose, old_key, why, int(count)))
+    # After the section closed: the Activity row goes through the scheduler's
+    # own connection, never while this one holds the write lock.
+    if rearmed_stamps:
+        _declare_rearm(rearmed_stamps)
+    rearmed = sum(stamp[-1] for stamp in rearmed_stamps)
+    return {"retired_unserved": int(retired or 0), "rearmed_old_contract": rearmed}
+
+
+def _declare_rearm(rearmed_stamps: list[tuple[str, str, str, str, int]]) -> None:
+    """Record one re-arm as its own Activity operation (`REARM_OPERATION_KEY`).
+
+    A re-arm sends settled rows back to work, so it is never silent: one step
+    log per old contract names the source, purpose, old fields key, the rows
+    re-armed and the reason, and the terminal row carries the total. Inside a
+    periodic run (the hydration drain) the row nests under that run.
+    """
+    from alma.api.scheduler import add_job_log, set_job_status
+
+    job_id = f"author_ledger_rearm_{uuid.uuid4().hex[:10]}"
+    total = sum(stamp[-1] for stamp in rearmed_stamps)
+    set_job_status(
+        job_id,
+        status="running",
+        trigger_source="system",
+        operation_key=REARM_OPERATION_KEY,
+        started_at=_utcnow_iso(),
+        message="Re-arming author ledger rows stamped under an old contract",
+    )
+    for source, purpose, old_key, why, count in rearmed_stamps:
+        add_job_log(
+            job_id,
+            f"Re-armed {count} {source} {purpose} row(s) stamped under {old_key}: {why}",
+            step="rearm",
+            data={
+                "source": source,
+                "purpose": purpose,
+                "fields_key": old_key,
+                "reason": why,
+                "rows": count,
+            },
+        )
+    set_job_status(
+        job_id,
+        status="completed",
+        finished_at=_utcnow_iso(),
+        processed=total,
+        total=total,
+        message=f"Re-armed {total} author ledger row(s) stamped under an old contract",
+        result={
+            "rearmed_old_contract": total,
+            "by_reason": {why: count for _source, _purpose, _key, why, count in rearmed_stamps},
+        },
+    )
 
 
 def _row_value(row: sqlite3.Row, key: str) -> Any:
