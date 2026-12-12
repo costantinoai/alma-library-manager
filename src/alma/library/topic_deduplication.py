@@ -1,7 +1,8 @@
 """Canonical topic identity and synonym deduplication.
 
 Normalizes raw topic strings from OpenAlex into canonical forms, groups
-synonyms together.  The deterministic pass (``build_canonical_topics``) handles:
+synonyms together.  The deterministic pass (``plan_canonical_topics`` then
+``apply_canonical_topics``) handles:
 
 - Unicode NFKD normalisation + lowercase + punctuation stripping
 - Acronym expansion via a built-in dictionary
@@ -136,42 +137,39 @@ def _token_set(text: str) -> set[str]:
 # ============================================================================
 
 
-def build_canonical_topics(conn: sqlite3.Connection) -> dict:
-    """Scan publication_topics, normalize, group, and populate topics + topic_aliases.
+def plan_canonical_topics(conn: sqlite3.Connection) -> dict[str, list[tuple]]:
+    """Read what the deterministic dedup pass would change. Writes nothing.
 
-    This is the deterministic dedup pass.  It:
-    1. Reads all distinct ``term`` values from ``publication_topics``.
-    2. Normalizes each term.
-    3. Groups terms by normalized form.
-    4. Picks the most common raw form as the canonical name.
-    5. Inserts into ``topics`` and ``topic_aliases``.
-    6. Links ``publication_topics.topic_id`` to the canonical topic.
+    1. Reads every distinct ``term`` of ``publication_topics`` with the topic
+       its rows link to now.
+    2. Normalizes each term and groups terms by normalized form; the most
+       common raw form is the canonical name.
+    3. Compares each group with the stored ``topics`` and ``topic_aliases``
+       rows and with the stored links, and keeps only what differs.
 
-    Caller owns the transaction: this does NOT commit. Foreground routes
-    wrap it in ``run_write_unit`` (SQLite write discipline).
+    The pass gathers here, outside any write unit, so a run with nothing to
+    do never takes the writer; :func:`apply_canonical_topics` writes the plan.
 
-    Args:
-        conn: Active SQLite connection.
-
-    Returns:
-        Summary dict with counts.
+    Returns
+    -------
+    dict
+        ``topics``: ``(topic_id, canonical_name, normalized_name, is_new)``;
+        ``aliases``: ``(topic_id, raw_term, normalized_term, is_new)``;
+        ``links``: ``(topic_id, raw_term)`` for terms with a row not linked
+        to its canonical topic. Empty lists when nothing would change.
     """
-    _ensure_topic_tables(conn)
-
-    # 1. Read all distinct terms
+    plan: dict[str, list[tuple]] = {"topics": [], "aliases": [], "links": []}
     try:
         rows = conn.execute(
-            "SELECT term, COUNT(*) as cnt FROM publication_topics GROUP BY term"
+            "SELECT term, topic_id, COUNT(*) AS cnt FROM publication_topics GROUP BY term, topic_id"
         ).fetchall()
     except sqlite3.OperationalError:
-        return {"topics_created": 0, "aliases_created": 0, "links_updated": 0}
+        return plan
 
-    if not rows:
-        return {"topics_created": 0, "aliases_created": 0, "links_updated": 0}
-
-    # 2. Normalize and group
-    # normalized_form -> {raw_term: count}
+    # Normalize and group: normalized_form -> {raw_term: count}, and the
+    # topics each raw term's rows link to now (None = not linked).
     groups: dict[str, dict[str, int]] = defaultdict(dict)
+    linked_to: dict[str, set] = defaultdict(set)
     for row in rows:
         raw = (row["term"] or "").strip()
         if not raw:
@@ -179,59 +177,99 @@ def build_canonical_topics(conn: sqlite3.Connection) -> dict:
         normalized = normalize_topic(raw)
         if not normalized:
             continue
-        groups[normalized][raw] = row["cnt"]
+        groups[normalized][raw] = groups[normalized].get(raw, 0) + row["cnt"]
+        linked_to[raw].add(row["topic_id"])
 
-    topics_created = 0
-    aliases_created = 0
-    links_updated = 0
+    stored_topics = {
+        r["topic_id"]: (r["canonical_name"], r["normalized_name"])
+        for r in conn.execute("SELECT topic_id, canonical_name, normalized_name FROM topics")
+    }
+    stored_aliases = {
+        r["normalized_term"]: (r["topic_id"], r["raw_term"])
+        for r in conn.execute("SELECT topic_id, raw_term, normalized_term FROM topic_aliases")
+    }
 
     for normalized, raw_counts in groups.items():
         # Pick the most common raw form as canonical name
         canonical_name = max(raw_counts, key=lambda k: raw_counts[k])
         topic_id = _topic_id_from_normalized(normalized)
+        stored = stored_topics.get(topic_id)
+        if stored != (canonical_name, normalized):
+            plan["topics"].append((topic_id, canonical_name, normalized, stored is None))
 
-        # Upsert into topics table
+        # Every raw form of a group normalizes to the same alias key, so one
+        # alias row per group holds; the last raw form in term order names it.
+        alias_raw = list(raw_counts)[-1]
+        stored_alias = stored_aliases.get(normalized)
+        if stored_alias != (topic_id, alias_raw):
+            plan["aliases"].append((topic_id, alias_raw, normalized, stored_alias is None))
+
+        # Link the rows of each raw form that do not point at the topic yet.
+        for raw_term in raw_counts:
+            if linked_to[raw_term] != {topic_id}:
+                plan["links"].append((topic_id, raw_term))
+    return plan
+
+
+def apply_canonical_topics(conn: sqlite3.Connection, plan: dict[str, list[tuple]]) -> dict:
+    """Write a plan from :func:`plan_canonical_topics`: only the rows it names.
+
+    Caller owns the transaction: this does NOT commit. The maintenance runner
+    wraps it in ``write_section`` (SQLite write discipline).
+
+    Returns
+    -------
+    dict
+        Rows created, updated and linked; a created count is a row that did
+        not exist before, never an upsert of an unchanged row.
+    """
+    _ensure_topic_tables(conn)
+    now = utcnow().isoformat()
+
+    for topic_id, canonical_name, normalized, _is_new in plan["topics"]:
         conn.execute(
             """INSERT INTO topics (topic_id, canonical_name, normalized_name, source, created_at)
                VALUES (?, ?, ?, 'auto', ?)
                ON CONFLICT(topic_id) DO UPDATE SET
                    canonical_name = excluded.canonical_name,
                    normalized_name = excluded.normalized_name""",
-            (topic_id, canonical_name, normalized, utcnow().isoformat()),
+            (topic_id, canonical_name, normalized, now),
         )
-        topics_created += 1
 
-        # Insert aliases for all raw forms
-        for raw_term in raw_counts:
-            raw_normalized = normalize_topic(raw_term)
-            try:
-                conn.execute(
-                    """INSERT INTO topic_aliases
-                       (topic_id, raw_term, normalized_term, source, confidence, created_at)
-                       VALUES (?, ?, ?, 'auto', 1.0, ?)
-                       ON CONFLICT(normalized_term) DO UPDATE SET
-                           topic_id = excluded.topic_id,
-                           raw_term = excluded.raw_term""",
-                    (topic_id, raw_term, raw_normalized, utcnow().isoformat()),
-                )
-                aliases_created += 1
-            except sqlite3.IntegrityError:
-                pass
+    aliases_created = aliases_updated = 0
+    for topic_id, raw_term, normalized, is_new in plan["aliases"]:
+        try:
+            conn.execute(
+                """INSERT INTO topic_aliases
+                   (topic_id, raw_term, normalized_term, source, confidence, created_at)
+                   VALUES (?, ?, ?, 'auto', 1.0, ?)
+                   ON CONFLICT(normalized_term) DO UPDATE SET
+                       topic_id = excluded.topic_id,
+                       raw_term = excluded.raw_term""",
+                (topic_id, raw_term, normalized, now),
+            )
+        except sqlite3.IntegrityError:
+            continue
+        if is_new:
+            aliases_created += 1
+        else:
+            aliases_updated += 1
 
-        # Link publication_topics rows
-        for raw_term in raw_counts:
-            updated = conn.execute(
-                """UPDATE publication_topics SET topic_id = ?
-                   WHERE term = ? AND (topic_id IS NULL OR topic_id != ?)""",
-                (topic_id, raw_term, topic_id),
-            ).rowcount
-            links_updated += updated or 0
+    links_updated = 0
+    for topic_id, raw_term in plan["links"]:
+        updated = conn.execute(
+            """UPDATE publication_topics SET topic_id = ?
+               WHERE term = ? AND (topic_id IS NULL OR topic_id != ?)""",
+            (topic_id, raw_term, topic_id),
+        ).rowcount
+        links_updated += updated or 0
 
-    # Caller owns the transaction (foreground routes wrap this in
-    # `run_write_unit`; see SQLite write discipline). No commit here.
+    topics_created = sum(1 for row in plan["topics"] if row[3])
     return {
         "topics_created": topics_created,
+        "topics_updated": len(plan["topics"]) - topics_created,
         "aliases_created": aliases_created,
+        "aliases_updated": aliases_updated,
         "links_updated": links_updated,
     }
 
