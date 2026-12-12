@@ -285,7 +285,7 @@ Some jobs run on a schedule, not just on demand:
 | Local vector fill check (then the one-time re-embedding of vectors an older encoder made) | every 15 min | `ALMA_LOCAL_FILL_CHECK_INTERVAL_MINUTES` |
 | Author suggestion refresh check | every 6 h | `ALMA_AUTHOR_SUGGESTION_REFRESH_INTERVAL_HOURS` |
 | Idle maintenance healer | every hour | `ALMA_IDLE_MAINTENANCE_INTERVAL_HOURS` |
-| Scoring calibration | every 12 h | Settings `schedule.scoring_calibration_interval_hours` |
+| Scoring calibration | every 12 h | none |
 | Citation graph maintenance | every 24 h | Settings `schedule.graph_maintenance_interval_hours` |
 | Taste caches warm-up (author and feedback signals, author suggestions, PPR walks, any value a read was served stale) | 90 s after start, then every 10 min, and at once when a read found one older than the corpus | none |
 

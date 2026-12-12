@@ -134,7 +134,6 @@ These live in the same table but not in `DISCOVERY_SETTINGS_DEFAULTS`. The last 
 |---|---|---|---|---|---|---|---|
 | `addon.<id>.schema_version` | `src/alma/core/addons.py` | unset until first enable | `addons.ensure_schema` | Schema version of one add-on's tables. A value above the build's own blocks that add-on alone. Not for tuning; Remove deletes it. | no measure | nowhere | dynamic |
 | `branches.resolution` | `src/alma/application/discovery/seed_profile.py` | unset, then `1.0` | `_resolve_branch_resolution` | Global cluster detail when a lens has no override. Not in the defaults, and no route writes it. | Branch panel. | nowhere | live |
-| `schedule.health_snapshot_interval_minutes` | `src/alma/services/background_cadence.py` | unset, then 30 | `interval_for` | Minutes between forced full rebuilds of the Health snapshots. 0 stops the timer; changes still refresh them, coalesced to one per minute. `ALMA_HEALTH_SNAPSHOT_INTERVAL_MINUTES` wins over it. | Staleness on Health; CPU when idle. | API only | dynamic |
 | `ai.provider` | `src/alma/api/deps.py` | `local` when the converted SPECTER2 model and its runtime are in place (`onnx_embedder.model_present`); else `none` | `get_active_provider`, `ai_configure` | Who computes missing embeddings: `local` (SPECTER2 on ONNX Runtime, CUDA when the GPU build offers it, else the CPU) or `none`. | Health embedding coverage. | Settings: AI | live |
 | `ai.local_model` | `src/alma/ai/providers.py` | `specter2-base` | `get_active_provider` | Which local embedding model runs. | Health embedding coverage. | Settings: AI | live |
 | `ai.python_env_type` | `src/alma/api/deps.py` | detected at startup | `get_dependency_environment` | Kind of Python environment to import AI packages from. | AI status `dependency_environment`. | Settings: AI | live |
@@ -277,6 +276,7 @@ Names and purposes only. They live in the secret store and can also come from th
 | `SECRET_OPENALEX_API_KEY` | `src/alma/core/secrets.py` | unset | `get_openalex_api_key` | OpenAlex API key. Without it, 100 credits a day, so Settings reads it as required while the backend is OpenAlex. | Settings connection state, on save or Check; quota readout. | Settings: External APIs | live |
 | `SECRET_SEMANTIC_SCHOLAR_API_KEY` | `src/alma/core/secrets.py` | unset | `get_semantic_scholar_api_key` | Semantic Scholar API key. | Settings connection state, on save or Check. | Settings: External APIs | live |
 | `SECRET_SLACK_BOT_TOKEN` | `src/alma/core/secrets.py` | unset | `get_slack_token` | Slack bot token. | Settings connection state, read-only `auth.test`. | Settings: Plugins, Slack | live |
+| `SECRET_ZOTERO_API_KEY` | `src/alma/core/secrets.py` | unset | `imports._resolve_zotero_api_key` | Zotero API key. The Zotero tab of the Import dialog saves the key it was given; a later import with the field empty reuses it. | Settings connection state: set or not, and the last finished Zotero import (tested only by an import). | Import dialog: Zotero | live |
 | `SECRET_ANNAS_ARCHIVE_KEY` | `src/alma/core/secrets.py` | unset | `plugins.shadow_libraries._settings` | Anna's Archive member key. | Plugin Test button. | Settings: Plugins, advanced | live |
 | `SECRET_CONNECTION_STAMP_SALT` | `src/alma/core/secrets.py` | created on first check | `application.connection_status.config_stamp` | Keys the digest that ties a check to the value it tested. Not set by hand. Losing it reads every row as Set, not checked. | Settings connection state. | internal | live |
 
@@ -316,9 +316,6 @@ Names and purposes only. They live in the secret store and can also come from th
 | `ALMA_ALLOWED_ORIGINS` | `src/alma/api/origin_guard.py` | empty | `allowed_origins` | Addresses beyond localhost and IPs the app answers on. A malformed entry stops startup. | Refused-address message in the browser. | env; `.env` | live |
 | `FRONTEND_URL` | `src/alma/api/origin_guard.py` | unset | `allowed_origins` | One more allowed address. | Refused-address message. | env | live |
 | `API_KEY` | `src/alma/api/deps.py` | empty | `verify_api_key` | Requires a key on most routes. Secret. The web app sends no key, so setting it breaks the browser UI. | no measure | env; `.env` | live |
-| `API_HOST` | `src/alma/api/app.py` | `0.0.0.0` | `__main__` block | Bind address when run as a script. The image and dev script use uvicorn directly. | no measure | env | live |
-| `API_PORT` | `src/alma/api/app.py` | `8000` | `__main__` block | Port when run as a script. | no measure | env | live |
-| `DEBUG` | `src/alma/api/app.py` | `false` | `__main__` block | Reload when run as a script. | no measure | env | live |
 | `SCHEDULER_ENABLED` | `src/alma/api/scheduler.py` | `true` | `_scheduler_enabled` | Off registers no periodic job at all. | no measure | env | live |
 | `ALMA_SCHEDULER_WORKERS` | `src/alma/api/scheduler.py` | `5` | `_scheduler_max_workers`, clamped 1 to 16 | Background jobs running at once. | Writes failing with lock errors means lower; queues that never drain mean raise. | env | live |
 | `ALERT_CHECK_INTERVAL_HOURS` | `src/alma/addons/alerts/jobs.py` | `1` | `alert_check_interval_minutes` | Hours between alert evaluations. | Alert history lateness. | env | live |
@@ -328,11 +325,12 @@ Names and purposes only. They live in the secret store and can also come from th
 | `ALMA_DISABLE_IDLE_MAINTENANCE` | `src/alma/services/maintenance.py` | unset | `maintenance_repair_periodic` | Hard kill of the idle healer. | no measure | env | live |
 | `ALMA_HYDRATION_DRAIN_INTERVAL_MINUTES` | `src/alma/services/background_cadence.py` | `15` | `interval_for` | Minutes between checks for pending hydration. | Health page backlog. | env | live |
 | `ALMA_LOCAL_FILL_CHECK_INTERVAL_MINUTES` | `src/alma/services/background_cadence.py` | `15` | `interval_for` | Minutes between checks that start the local vector fill, then the one-time re-embedding of vectors an older encoder made. | Health page, local vectors row. | env | live |
-| `ALMA_HEALTH_SNAPSHOT_INTERVAL_MINUTES` | `src/alma/services/background_cadence.py` | unset (30) | `interval_for` | Minutes between forced full rebuilds of the Health snapshots; wins over the setting. 0 stops the timer. Floor 5. | Idle CPU on small machines; staleness on Health. | env | live |
+| `ALMA_HEALTH_SNAPSHOT_INTERVAL_MINUTES` | `src/alma/services/background_cadence.py` | unset (30) | `interval_for` | Minutes between forced full rebuilds of the Health snapshots; the one override of that interval. 0 stops the timer; changes still refresh them, coalesced to one per minute. Floor 5. | Idle CPU on small machines; staleness on Health. | env | live |
 | `ALMA_OPERATION_LOG_RETENTION_DAYS` | `src/alma/api/scheduler.py` | `30` | `_operation_log_retention_days` | Days of `operation_logs` kept. | Database size. | env | live |
 | `ALMA_BACKUP_RETAIN` | `src/alma/api/routes/library_mgmt.py` | `5` | `_backup_retain_count` | Backups kept on disk. | no measure | env | live |
 | `ALMA_DEFAULT_AI_PROVIDER` | `src/alma/api/deps.py` | follows the environment | `default_ai_provider`, migration | Forces the first-run embedding provider. | Health embedding coverage. | env | live |
 | `ALMA_ONNX_MODEL_DIR` | `src/alma/discovery/onnx_embedder.py` | `/opt/alma/models/specter2-onnx` | `onnx_embedder.model_dir` | Folder of the converted SPECTER2 model (ONNX, full precision), the one local encoder; every image ships it at the default path. The folder must hold `model.onnx`, `tokenizer.json` and their `SHA256SUMS`; a file that does not match its checksum makes the provider unavailable, with the reason shown. | Health embedding coverage. | env | live |
+| `ORT_DISABLE_TELEMETRY` | `src/alma/discovery/onnx_embedder.py` | `1`, set by ALMa when unset | `os.environ.setdefault` at module load, before ONNX Runtime is imported | Keeps ONNX Runtime's GPU build from sending usage events to Microsoft. A value set by the operator is kept. | no measure | env | live |
 | `SCHOLAR_RETRY_DELAYS` | `src/alma/core/fetcher.py` | `20,40,60` | module load of `core.fetcher` | Retry delays of the legacy Scholar scraper. | no measure | env | live |
 
 ### Credentials and contact
@@ -372,7 +370,6 @@ Read by Docker Compose or the image build, not by Python.
 | `NUMBA_CACHE_DIR` | `Dockerfile` | `/app/data/.numba-cache` | numba | Cache folder on the data volume. | no measure | Dockerfile | live |
 | `PYTHONDONTWRITEBYTECODE` | `docker-compose.yml` | `1` | Python | No bytecode files on a read-only image. | no measure | compose; Dockerfile | live |
 | `PYTHONUNBUFFERED` | `docker-compose.yml` | `1` | Python | Unbuffered logs. | no measure | compose; Dockerfile | live |
-| `ENVIRONMENT` | `Dockerfile` | `production` | Nothing in `src/` | Set in the image, read by nobody. | no measure | Dockerfile | no-op |
 | `PYTHONHASHSEED` | `Dockerfile` | `random` | Python | Hash randomization. | no measure | Dockerfile | live |
 | `PYTHONPYCACHEPREFIX` | `Dockerfile` | `/tmp/pycache` | Python | Moves bytecode off the read-only image. | no measure | Dockerfile | live |
 | `PIP_DISABLE_PIP_VERSION_CHECK` | `Dockerfile` | `1` | pip, build stage | Quieter build. | no measure | Dockerfile | live |

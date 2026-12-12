@@ -33,14 +33,11 @@ and Node environments.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `API_HOST` | `0.0.0.0` | Host the backend binds to. |
-| `API_PORT` | `8000` | Port the backend binds to. |
 | `API_KEY` | *(unset)* | If set, write routes and most read routes need `X-API-Key: <value>`. For API and connector use only: the web app sends no key, so setting this breaks the browser UI. See [Deployment](../operations/deployment.md#api-key). |
 | `ALMA_ALLOWED_ORIGINS` | *(unset)* | Comma-separated origins (`https://alma.example.com`): the addresses ALMa answers to and whose pages may change data. Needed for every hostname you open ALMa at other than `localhost`, `127.0.0.1` or an IP address, or ALMa refuses it. A malformed entry, a `*`, a username, a path, a query or a fragment stops startup. See [Deployment](../operations/deployment.md#browser-origins). |
 | `FRONTEND_URL` | *(unset)* | Origin of a separately hosted frontend. Treated as one more `ALMA_ALLOWED_ORIGINS` entry. |
 | `DB_PATH` | *(platform data dir)* | SQLite file path. Docker pins `./data/scholar.db`; bare-metal defaults to the OS data dir (`~/.local/share/alma/scholar.db` on Linux). |
 | `DATA_DIR` | *(platform data dir)* | Where caches, logs, and `secrets.json` go. Docker pins `./data`; bare-metal uses the OS data dir. |
-| `DEBUG` | `false` | Verbose logging + tracebacks in API responses. |
 
 ### External APIs
 
@@ -53,9 +50,6 @@ and Node environments.
 | `ALMA_USER_AGENT` | Override the User-Agent ALMa sends to all sources. |
 
 ### AI
-
-| Variable | Purpose |
-|---|---|
 
 Local SPECTER2 is configured through **Settings → Intelligence → AI
 provider**, including the dependency environment path.
@@ -83,13 +77,13 @@ profile.
 | `ALMA_UNATTENDED_NETWORK` | on for the `prod` profile, off otherwise | May the scheduler start work that calls external services on its own (feed / discovery / suggestion / citation-graph refreshes, the hydration drain's sweeps, Health auto-repair tasks that fetch). Every profile shares one provider key, so a dev or worktree copy seeded from prod would otherwise spend the same daily quota again. `1` turns it on for a copy, `0` holds it in prod. Runs you start by hand are never affected. |
 | `ALERT_CHECK_INTERVAL_HOURS` | `1` | How often the alert dispatcher runs. |
 | `INBOX_SWEEP_INTERVAL_MINUTES` | `5` | How often ALMa polls your [Inbox](../concepts/inbox.md) capture channels. Minutes, not hours — this is the phone→ALMa loop, so latency is the experience. `0` disables the sweep. Costs one API call per configured channel per sweep, and returns immediately when no channel is set up. |
-| `SCHOLAR_RETRY_DELAYS` | `20,40,60` | Comma-separated retry backoff (seconds) for external fetches. |
+| `SCHOLAR_RETRY_DELAYS` | `20,40,60` | Comma-separated retry backoff (seconds) of the legacy Google Scholar scraper; other sources do not read it. |
 | `ALMA_AUTHOR_SUGGESTION_REFRESH_INTERVAL_HOURS` | `6` | How often suggested authors are recomputed in the background. |
 | `ALMA_HYDRATION_DRAIN_INTERVAL_MINUTES` | `15` | How often the pending-hydration ledger is drained (the sweep that fills missing metadata, abstracts and identifiers). |
 | `ALMA_LOCAL_FILL_CHECK_INTERVAL_MINUTES` | `15` | How often ALMa checks for papers it can embed on this machine and starts the local vector fill; when the fill has nothing left, the same check starts the one-time re-embedding of local vectors an older encoder made. |
-| `ALMA_IDLE_MAINTENANCE_INTERVAL_HOURS` | `1` | How often idle-time maintenance (vacuum, checkpoint, reconciliation) may run. |
+| `ALMA_IDLE_MAINTENANCE_INTERVAL_HOURS` | `1` | How often the idle healer ticks; each tick runs at most one Health repair task you opted into. |
 | `ALMA_HEALTH_SNAPSHOT_INTERVAL_MINUTES` | `30` | How often Health rebuilds every snapshot whatever its fingerprint says (minimum 5). Changes refresh it sooner anyway: a save or a finished job asks for one refresh, at most one a minute, and only views whose inputs moved are rebuilt. |
-| `ALMA_OPERATION_LOG_RETENTION_DAYS` | unset | Trim `operation_logs` older than N days during maintenance. Unset keeps everything. |
+| `ALMA_OPERATION_LOG_RETENTION_DAYS` | `30` | Trim `operation_logs` older than N days during database housekeeping (minimum 1). |
 | `ALMA_BACKUP_RETAIN` | `5` | How many automatic database backups to keep before the oldest is pruned. |
 
 ### Network path
@@ -146,9 +140,10 @@ review. See [Capturing from your phone](../user-guide/capturing-from-your-phone.
 
 ### Secrets file
 
-`ALMA_SECRETS_PATH` — path to a JSON file with secrets that
-shouldn't be in `.env` (default `data/secrets.json`). Currently only
-used by select cleanup paths; most users can ignore it.
+`ALMA_SECRETS_PATH` — path of the secret store, a JSON file with the
+secrets that shouldn't be in `.env` (default `secrets.json` in the data
+dir, so each profile keeps its own; Docker: `/app/data/secrets.json`).
+Most users can leave it unset.
 
 The store holds namespaced runtime credentials written by the
 Settings cards (so they never land in `settings.json`):
@@ -158,7 +153,7 @@ Settings cards (so they never land in `settings.json`):
 | `slack.bot_token` | Settings → Plugins → Slack | Slack bot OAuth token. |
 | `semantic_scholar.api_key` | Settings → External APIs | Semantic Scholar API key. |
 | `openalex.api_key` | Settings → External APIs | OpenAlex API key. |
-| `zotero.api_key` | Settings → External APIs | Zotero API key. |
+| `zotero.api_key` | Import dialog → Zotero (saved on import; Settings → External APIs shows whether one is set) | Zotero API key. |
 
 ## `.env.example`
 
@@ -203,9 +198,9 @@ Settings page.
 |---|---|
 | Settings → External APIs | `.env`, `settings.json` (`openalex_email`), and the secret store |
 | Settings → Intelligence → AI provider | `discovery_settings` keys (`ai.provider`, `ai.local_model`, `ai.python_env_path`, …) |
-| Settings → Discovery weights | `discovery_settings` (`discovery.weights.*`, `discovery.limits.*`) |
-| Settings → Discovery weights → Branch behaviour | `discovery_settings` (`discovery.branches.*`) |
-| Settings → Discovery weights → Feed monitor defaults | `discovery_settings` (`feed.*`) |
+| Settings → Discovery weights | `discovery_settings` (`weights.*`, `limits.*`, `sources.*`, `schedule.refresh_*`, `schedule.graph_maintenance_interval_hours`, `cache.*`, `recommendation_mode`) |
+| Settings → Discovery weights → Branch behaviour | `discovery_settings` (`branches.*`) |
+| Settings → Discovery weights → Feed monitor defaults | `discovery_settings` (`monitor_defaults.*`) |
 | None, written by jobs | `discovery_settings` (`rotation.*`): the ring position of each rotating network budget, see `core/rotation.py` |
 | Settings → Plugins | Secret store for credentials; `settings.json` for non-secret integration config and activation |
 | Settings → Data & system → Corpus Explorer | (no setting; opens modal) |

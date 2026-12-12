@@ -146,7 +146,6 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PYTHONHASHSEED=random \
     PYTHONPYCACHEPREFIX=/tmp/pycache \
-    ENVIRONMENT=production \
     PATH="/opt/venv/bin:$PATH"
 
 # curl for the healthcheck; ca-certificates for TLS to upstream APIs.
