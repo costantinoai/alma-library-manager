@@ -16,9 +16,6 @@ from functools import wraps
 from alma.application.author_signal import (
     compute_author_signal,
 )
-from alma.application.author_signal import (
-    library_centroid as _library_centroid,
-)
 from alma.application.followed_authors import (
     get_followed_author_backfill_status,
     get_followed_author_backfill_status_map,
@@ -1870,28 +1867,124 @@ def _shared_library_authors_for_candidates(
     return out
 
 
+#: Label of the one region used when the Library lens has no stored branch yet.
+_WHOLE_LIBRARY_LABEL = "your Library"
+
+
+def _library_branch_centroids(db: sqlite3.Connection, buffer) -> list[tuple]:
+    """Mean unit vector of every retrieving branch of the active Library lenses.
+
+    The branches are Discovery's own stored partition (`discovery_branches`,
+    written by the Library lens refresh); nothing is clustered here. A branch
+    the user muted gets no turn, the rule of Discovery's branch lanes
+    (`branch_can_retrieve`). A Library lens that never refreshed has no stored
+    branch: the whole Library (its taste papers) is then the one region, with
+    no branch id. Each region's vector is the mean of its members' unit
+    vectors.
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        Open connection.
+    buffer : VectorBuffer
+        The shared buffer of the active model's stored vectors.
+
+    Returns
+    -------
+    list of tuple
+        ``(branch_id or None, label, mean unit vector)`` per region; empty when
+        no region has an embedded member.
+    """
+    import numpy as np
+
+    from alma.application.discovery.branch_attribution import branch_can_retrieve
+    from alma.application.discovery.lens_crud import (
+        _apply_branch_controls,
+        _resolve_lens_branch_controls,
+    )
+
+    def _mean(paper_ids) -> object:
+        # Members without a stored vector cannot place the region.
+        members = [buffer.rows[pid] for pid in paper_ids if pid in buffer.rows]
+        if not members:
+            return None
+        return buffer.unit_rows(np.asarray(members, dtype=np.int64)).mean(axis=0)
+
+    try:
+        rows = db.execute("""
+            SELECT b.id, b.label, b.seed_ids, l.branch_controls
+            FROM discovery_branches b
+            JOIN discovery_lenses l ON l.id = b.lens_id
+            WHERE l.context_type = 'library_global' AND COALESCE(l.is_active, 1) = 1
+              AND b.state = 'active'
+            ORDER BY b.id
+            """).fetchall()
+    except sqlite3.OperationalError:
+        rows = []
+    regions: list[tuple] = []
+    for row in rows:
+        # The lens's mute list decides, as it does for the vector lane.
+        controls = _resolve_lens_branch_controls(
+            {"branch_controls": json.loads(row["branch_controls"] or "{}")}
+        )
+        (branch,) = _apply_branch_controls([{"id": str(row["id"])}], controls)
+        mean = _mean(json.loads(row["seed_ids"]))
+        if branch_can_retrieve(branch) and mean is not None:
+            regions.append((str(row["id"]), str(row["label"] or ""), mean))
+    if rows:
+        return regions
+    library = [str(row[0]) for row in db.execute(f"""
+            SELECT p.id FROM papers p
+            WHERE {taste_paper_sql('p')} AND {standalone_paper_sql('p')}
+            """)]
+    mean = _mean(library)
+    return [] if mean is None else [(None, _WHOLE_LIBRARY_LABEL, mean)]
+
+
 def _semantic_similar_candidates(
     db: sqlite3.Connection,
     *,
     exclude_ids: set[str],
     limit: int,
 ) -> list[dict]:
-    """Rank authors by cosine similarity to the Library embedding centroid.
+    """Authors whose works sit close to a Library branch, taken branch by branch.
 
-    D12 (2026-04-24) bucket 3 of 6. Builds a Library centroid from the
-    active-model rows in `publication_embeddings`, then ranks every
-    openalex_id that has ≥2 embedded papers (across the full corpus, not
-    just Library) by the cosine distance of its author centroid to the
-    Library centroid.
+    D12 bucket 3 of 6, "works like yours" (ledger 117 item 3 step 1b; owner
+    2026-12-12: per-branch slots). Every author with at least two embedded
+    standalone papers is a candidate; the author's profile is the mean of ALL
+    their stored unit vectors (equal weights, the owner's baseline), compared
+    by cosine with each branch (`_library_branch_centroids`). Each author
+    joins the queue of the branch nearest to them; the list is then filled
+    one author per branch in turn with the cut of Discovery's branch lanes
+    (`_share_the_cut`), so a small branch gets its turn (D26: branches are
+    independent) and a muted branch gets none. The pool is chosen by
+    closeness, never by paper count; each row names its branch for the
+    card's explanation.
 
-    Pure local — no external calls. Skipped quietly when:
-      - `publication_embeddings` doesn't exist yet (new install)
-      - the Library has zero embedded papers (cold start)
-      - numpy isn't importable (stripped install)
+    Cost: one pass over the authorship rows of embedded papers (57,316 on the
+    December 2026 Pi copy), read from the shared vector buffer that Discovery
+    already holds: time is linear in those rows, and memory is the buffer plus
+    one vector per author at a time and one similarity per author and branch.
 
-    Candidates already passed in `exclude_ids` (followed authors or
-    already-surfaced openalex_ids from earlier buckets) are filtered out
-    so we don't spend cycles re-ranking them.
+    Pure local, no external call.
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        Open connection.
+    exclude_ids : set of str
+        Lower-case OpenAlex ids that are not scored (followed authors).
+    limit : int
+        How many rows to return at most.
+
+    Returns
+    -------
+    list of dict
+        In the order of the turns: ``candidate_openalex_id``,
+        ``candidate_name``, ``suggestion_type``, ``similarity`` (cosine with the
+        nearest branch), ``embedded_paper_count``, ``branch_id`` and
+        ``branch_label``. Empty when the tables, numpy, the active model or an
+        embedded Library paper are missing.
     """
     if limit <= 0:
         return []
@@ -1901,6 +1994,7 @@ def _semantic_similar_candidates(
         return []
     try:
         import numpy as np  # imported lazily to keep the authors module
+
         # importable on minimal installs where numpy may be absent.
     except ImportError:
         logger.debug("numpy unavailable — skipping semantic_similar author bucket")
@@ -1908,116 +2002,112 @@ def _semantic_similar_candidates(
 
     # Avoid a circular import at module load (discovery.similarity also
     # imports application code transitively).
+    from alma.application.discovery.retrieval._common import FAMILY_SEMANTIC, attach_hits
+    from alma.application.discovery.retrieval.external import _share_the_cut
+    from alma.core.vector_blob import corpus_vector_buffer
     from alma.discovery.similarity import get_active_embedding_model
 
     model = get_active_embedding_model(db)
     if not model:
         return []
-
-    # Library centroid — the single shared definition (also used by the
-    # canonical author signal's similarity component) so the rail and the
-    # signal can never drift apart.
-    from alma.core.vector_blob import decode_vector
-
-    lib_centroid, expected_dim = _library_centroid(db, model)
-    if lib_centroid is None:
+    buffer = corpus_vector_buffer(db, model)
+    regions = _library_branch_centroids(db, buffer)
+    if not regions:
         return []
+    # Unit direction of each branch.
+    centroids = np.vstack([vector for _id, _label, vector in regions])
+    centroids /= np.linalg.norm(centroids, axis=1, keepdims=True)
 
-    # Candidate authors — openalex_ids with ≥2 embedded papers (any
-    # status) and at least some corpus mass so we can form a meaningful
-    # centroid. Cap to top 200 by embedded-paper count to bound Python
-    # work; the cosine-ranking pass below narrows further.
+    # Every (author, embedded standalone paper) pair, grouped by author.
     try:
-        author_rows = db.execute(
+        pairs = db.execute(
             f"""
-            SELECT
-                lower(trim(pa.openalex_id)) AS candidate_openalex_id,
-                COALESCE(MAX(pa.display_name), '') AS candidate_name,
-                COUNT(DISTINCT pa.paper_id) AS embedded_paper_count
+            SELECT lower(trim(pa.openalex_id)) AS oid, pa.paper_id AS paper_id
             FROM publication_authors pa
-            JOIN publication_embeddings pe
-              ON pe.paper_id = pa.paper_id AND pe.model = ?
+            JOIN publication_embeddings pe ON pe.paper_id = pa.paper_id AND pe.model = ?
             JOIN papers p ON p.id = pa.paper_id
             WHERE COALESCE(TRIM(pa.openalex_id), '') <> ''
               AND {standalone_paper_sql('p')}
-            GROUP BY lower(trim(pa.openalex_id))
-            HAVING COUNT(DISTINCT pa.paper_id) >= 2
-            ORDER BY embedded_paper_count DESC
-            LIMIT 200
             """,
             (model,),
         ).fetchall()
     except sqlite3.OperationalError:
         return []
-
-    # Single fetch of every candidate author's paper embeddings; avoids
-    # N×1 round trips. Dict keyed by openalex_id → list of paper vectors.
-    openalex_ids = [str(row["candidate_openalex_id"] or "").strip() for row in author_rows]
-    openalex_ids = [oid for oid in openalex_ids if oid and oid not in exclude_ids]
-    if not openalex_ids:
+    papers_of: dict[str, set[int]] = {}
+    for row in pairs:
+        oid, index = row["oid"], buffer.rows.get(row["paper_id"])
+        if index is not None and oid not in exclude_ids:
+            papers_of.setdefault(oid, set()).add(index)
+    # Two vectors at least: one paper is a point, not an author's work. Sorted
+    # by id, so equal similarities keep a fixed order.
+    authors = sorted((oid, sorted(rows)) for oid, rows in papers_of.items() if len(rows) >= 2)
+    if not authors:
         return []
-    placeholders = ",".join("?" * len(openalex_ids))
-    try:
-        vec_rows = db.execute(
+
+    # Each author's profile against every branch; only the nearest branch and
+    # its similarity are kept. A zero mean has no direction and no similarity.
+    best_sim = np.zeros(len(authors), dtype=np.float32)
+    best_region = np.zeros(len(authors), dtype=np.int64)
+    for position, (_oid, rows) in enumerate(authors):
+        profile = buffer.unit_rows(np.asarray(rows, dtype=np.int64)).mean(axis=0)
+        norm = float(np.linalg.norm(profile))
+        if norm == 0.0:
+            continue
+        sims = centroids @ profile
+        best_region[position] = int(np.argmax(sims))
+        best_sim[position] = sims[best_region[position]] / norm
+
+    # One queue per branch, best first; an author pointing away from every
+    # branch is no suggestion. The queues are cut in turns by the branch
+    # lanes' own rule, on throwaway candidates that carry one hit each. No
+    # branch can fill more than `limit` seats, so each queue stops there.
+    ranked: list[int] = []
+    per_branch: dict[int, int] = {}
+    for i in np.argsort(-best_sim, kind="stable").tolist():
+        if best_sim[i] > 0.0 and per_branch.get(int(best_region[i]), 0) < limit:
+            per_branch[int(best_region[i])] = per_branch.get(int(best_region[i]), 0) + 1
+            ranked.append(i)
+    queued = [
+        attach_hits(
+            [{"openalex_id": authors[i][0], "score": float(best_sim[i]), "_position": i}],
+            family=FAMILY_SEMANTIC,
+            retriever_id="authors:semantic_similar",
+            source_api="local",
+            branch_id=str(best_region[i]),
+        )[0]
+        for i in ranked
+    ]
+    order = [item["_position"] for item in _share_the_cut(queued, limit=limit, probing_ids=set())]
+    if not order:
+        return []
+    winners = [authors[i][0] for i in order]
+    names = {
+        str(row["oid"]): str(row["name"] or "")
+        for row in db.execute(
             f"""
-            SELECT lower(pa.openalex_id) AS oid, pe.embedding AS embedding
-            FROM publication_authors pa
-            JOIN publication_embeddings pe
-              ON pe.paper_id = pa.paper_id AND pe.model = ?
-            JOIN papers p ON p.id = pa.paper_id
-            WHERE lower(pa.openalex_id) IN ({placeholders})
-              AND {standalone_paper_sql('p')}
+            SELECT lower(trim(openalex_id)) AS oid, COALESCE(MAX(display_name), '') AS name
+            FROM publication_authors
+            WHERE lower(trim(openalex_id)) {IN_ID_LIST}
+            GROUP BY lower(trim(openalex_id))
             """,
-            (model, *openalex_ids),
-        ).fetchall()
-    except sqlite3.OperationalError:
-        return []
-    per_author_vecs: dict[str, list] = {}
-    for row in vec_rows:
-        oid = str(row["oid"] or "").strip()
-        blob = row["embedding"]
-        if not oid or not blob:
-            continue
-        # Pin to the library dim so legacy-fp32 rows decode correctly
-        # and any genuine mismatch is silently skipped here rather
-        # than blowing up the np.stack below.
-        try:
-            vec = decode_vector(blob, expected_dim=expected_dim)
-        except Exception:
-            continue
-        if vec.shape[0] != expected_dim:
-            continue
-        per_author_vecs.setdefault(oid, []).append(vec)
-
-    ranked: list[tuple[float, str, str, int]] = []
-    for row in author_rows:
-        oid = str(row["candidate_openalex_id"] or "").strip()
-        if not oid or oid in exclude_ids:
-            continue
-        vecs = per_author_vecs.get(oid)
-        if not vecs:
-            continue
-        author_centroid = np.mean(np.stack(vecs), axis=0)
-        author_norm = float(np.linalg.norm(author_centroid))
-        if author_norm <= 0.0:
-            continue
-        author_centroid = author_centroid / author_norm
-        similarity = float(np.dot(lib_centroid, author_centroid))  # cosine in [-1, 1]
-        if similarity <= 0.0:
-            continue  # negatively-correlated authors aren't useful suggestions
-        ranked.append((similarity, oid, str(row["candidate_name"] or ""),
-                       int(row["embedded_paper_count"] or 0)))
-    ranked.sort(reverse=True)
-
+            (id_list(winners),),
+        )
+    }
     out: list[dict] = []
-    for sim, oid, name, paper_count in ranked[:limit]:
-        out.append({
-            "candidate_openalex_id": oid,
-            "candidate_name": name,
-            "suggestion_type": "semantic_similar",
-            "similarity": sim,
-            "embedded_paper_count": paper_count,
-        })
+    for i in order:
+        oid, rows = authors[i]
+        branch_id, label, _vector = regions[int(best_region[i])]
+        out.append(
+            {
+                "candidate_openalex_id": oid,
+                "candidate_name": names.get(oid, ""),
+                "suggestion_type": "semantic_similar",
+                "similarity": float(best_sim[i]),
+                "embedded_paper_count": len(rows),
+                "branch_id": branch_id,
+                "branch_label": label,
+            }
+        )
     return out
 
 
@@ -2195,10 +2285,14 @@ def _build_author_signals(item: dict) -> list[dict]:
     elif kind == "semantic_similar":
         sim = float(item.get("similarity") or 0.0)
         if sim > 0.0:
+            # The branch the author's works sit closest to is the "why".
             chips.append({
                 "kind": "specter_cosine",
                 "label": f"SPECTER {sim:.2f}",
                 "value": round(sim, 3),
+                "subject": (
+                    f"closest to {item['branch_label']}" if item.get("branch_label") else None
+                ),
             })
         embedded = int(item.get("embedded_paper_count") or 0)
         if embedded > 0:
@@ -2910,6 +3004,8 @@ def _compute_author_suggestions(
                 "shared_topics": [],
                 "shared_venues": [],
                 "embedded_paper_count": embedded,
+                "branch_id": row.get("branch_id"),
+                "branch_label": row.get("branch_label"),
                 "negative_signal": float(feedback.get("score") or 0.0),
                 "last_removed_at": feedback.get("last_removed_at"),
             }
