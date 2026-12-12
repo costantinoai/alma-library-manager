@@ -34,7 +34,7 @@ from scipy.linalg import null_space
 from scipy.optimize import minimize
 from scipy.stats import t as student_t
 
-from alma.core.time import utcnow
+from alma.core.time import utcnow, utcnow_aware
 
 from .calibration import ScoringCalibration, growth_step
 from .observations import JudgedCard, load_judged_cards, load_latest_deck
@@ -869,7 +869,7 @@ def run_weight_update(
     """The operation body: one learner run for a lens, logged step by step."""
     from alma.discovery.scoring import load_settings
 
-    decisions = update_lens_weights(db, lens_id, settings=load_settings(db), now=now or utcnow())
+    decisions = update_lens_weights(db, lens_id, settings=load_settings(db), now=now or utcnow_aware())
     for item in decisions:
         if ctx is not None:
             ctx.log_step(

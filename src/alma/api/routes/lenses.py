@@ -21,7 +21,7 @@ from alma.api.models import (
 from alma.application import discovery as discovery_app
 from alma.core.db_write import run_write_unit
 from alma.core.operations import OperationOutcome, OperationRunner
-from alma.core.time import utcnow
+from alma.core.time import utcnow, utcnow_aware
 
 logger = logging.getLogger(__name__)
 
@@ -283,7 +283,7 @@ def reset_lens_adaptation(lens_id: str, db: sqlite3.Connection = Depends(get_db)
         raise HTTPException(status_code=404, detail="Lens not found")
     count = run_write_unit(
         db,
-        lambda: reset_lens_weights(db, lens_id, now=utcnow()),
+        lambda: reset_lens_weights(db, lens_id, now=utcnow_aware()),
         label=f"adaptive weights reset: {lens_id}",
     )
     record_foreground_action(
