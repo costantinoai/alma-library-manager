@@ -7,7 +7,7 @@ and ``on_tag_deleted``.
 
 import logging
 import sqlite3
-import uuid
+from functools import partial
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
@@ -159,18 +159,25 @@ def bulk_generate_suggestions(
     Returns:
         Job ID and status message.
     """
-    from alma.api.scheduler import (
-        activity_envelope,
-        find_active_job,
-        schedule_immediate,
-        set_job_status,
-    )
+    from alma.api.scheduler import activity_envelope
+    from alma.core.job_envelope import start_or_join
 
     operation_key = "tags.bulk_generate_suggestions"
-    existing = find_active_job(operation_key)
-    if existing:
+    # Find and publish are one step: of two asks at once, one starts the job
+    # and the other joins it.
+    job_id, joined = start_or_join(
+        operation_key=operation_key,
+        job_id_prefix="bulk_tag_suggest",
+        trigger_source="user",
+        queued_message="Bulk tag suggestion generation queued",
+        runner_factory=lambda jid: partial(_run_bulk_tag_suggestions, jid),
+        extra_status_fields={"started_at": utcnow().isoformat()},
+    )
+    if job_id is None:
+        raise HTTPException(status_code=503, detail="Scheduler unavailable; nothing was queued.")
+    if joined:
         env = activity_envelope(
-            str(existing.get("job_id") or ""),
+            job_id,
             status="already_running",
             operation_key=operation_key,
             message="Bulk tag suggestion job already running",
@@ -183,23 +190,6 @@ def bulk_generate_suggestions(
             operation_key=env.get("operation_key"),
             message=env.get("message") or "Already running",
         )
-
-    job_id = f"bulk_tag_suggest_{uuid.uuid4().hex[:8]}"
-
-    set_job_status(
-        job_id,
-        status="queued",
-        operation_key=operation_key,
-        trigger_source="user",
-        message="Bulk tag suggestion generation queued",
-        started_at=utcnow().isoformat(),
-    )
-
-    schedule_immediate(
-        job_id,
-        _run_bulk_tag_suggestions,
-        job_id,
-    )
 
     env = activity_envelope(
         job_id,

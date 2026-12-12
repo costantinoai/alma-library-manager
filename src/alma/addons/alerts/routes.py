@@ -611,22 +611,17 @@ def evaluate_alert(
 
     Conforms to the activity-envelope pattern (`lessons.md:1027`):
     1. Validate input synchronously -> fast 4xx for missing alert.
-    2. Dedupe with ``find_active_job`` so concurrent clicks don't double-send
+    2. Dedupe with ``start_or_join`` so concurrent clicks don't double-send
        (the key is the runner's, so a click during the sweep's evaluation of
-       the same digest joins it too).
+       the same digest joins it too; finding and publishing are one step).
     3. The runner opens its own connection (per `lessons.md:1042`).
     4. Returns the envelope; the result lands in ``operation_status.result``.
     """
-    import uuid as _uuid
     from functools import partial
 
     from alma.addons.alerts.jobs import run_alert_evaluation
-    from alma.api.scheduler import (
-        activity_envelope,
-        find_active_job,
-        schedule_immediate,
-        set_job_status,
-    )
+    from alma.api.scheduler import activity_envelope, get_job_status
+    from alma.core.job_envelope import start_or_join
 
     alert_row = db.execute("SELECT id, name FROM alerts WHERE id = ?", (alert_id,)).fetchone()
     if alert_row is None:
@@ -634,30 +629,29 @@ def evaluate_alert(
     alert_name = str(alert_row["name"] or alert_id)
 
     operation_key = f"alerts.evaluate:{alert_id}"
-    existing = find_active_job(operation_key)
-    if existing:
+    job_id, joined = start_or_join(
+        operation_key=operation_key,
+        job_id_prefix=f"alerts_evaluate_{alert_id[:10]}",
+        trigger_source="user",
+        queued_message=f"Evaluating alert '{alert_name}'",
+        runner_factory=lambda jid: partial(
+            run_alert_evaluation, alert_id, job_id=jid, trigger_source="user"
+        ),
+        extra_status_fields={
+            "actor": str(user.get("username") or "api_user"),
+            "started_at": utcnow().isoformat(),
+        },
+    )
+    if job_id is None:
+        raise HTTPException(status_code=503, detail="Scheduler unavailable; nothing was queued.")
+    if joined:
         return activity_envelope(
-            existing["job_id"],
-            status=str(existing.get("status") or "running"),
+            job_id,
+            status=str((get_job_status(job_id) or {}).get("status") or "running"),
             operation_key=operation_key,
             message=f"Alert '{alert_name}' is already being evaluated",
             already_running=True,
         )
-
-    job_id = f"alerts_evaluate_{alert_id[:10]}_{_uuid.uuid4().hex[:8]}"
-    set_job_status(
-        job_id,
-        status="queued",
-        operation_key=operation_key,
-        trigger_source="user",
-        actor=str(user.get("username") or "api_user"),
-        started_at=utcnow().isoformat(),
-        message=f"Evaluating alert '{alert_name}'",
-    )
-    # `partial`: `schedule_immediate` takes `job_id` itself, positionally.
-    schedule_immediate(
-        job_id, partial(run_alert_evaluation, alert_id, job_id=job_id, trigger_source="user")
-    )
     return activity_envelope(
         job_id,
         status="queued",

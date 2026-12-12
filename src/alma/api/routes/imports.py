@@ -10,7 +10,7 @@ operation_key, activity_url, ...}``).
 import hashlib
 import logging
 import sqlite3
-import uuid
+from functools import partial
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import StreamingResponse
@@ -275,39 +275,12 @@ def _queue_import_background(
     fresh on the worker thread) and returns an ``ImportResult``. The response
     is an Activity envelope the frontend can poll via ``activity_url``.
     """
-    from alma.api.scheduler import (
-        activity_envelope,
-        add_job_log,
-        find_active_job,
-        schedule_immediate,
-        set_job_status,
-    )
-
-    existing = find_active_job(operation_key)
-    if existing:
-        return activity_envelope(
-            str(existing.get("job_id") or ""),
-            status="already_running",
-            operation_key=operation_key,
-            message=f"{queued_message} — already running",
-        )
-
-    job_id = f"import_{uuid.uuid4().hex[:10]}"
-    set_job_status(
-        job_id,
-        status="queued",
-        operation_key=operation_key,
-        trigger_source="user",
-        started_at=utcnow().isoformat(),
-        processed=0,
-        total=0,
-        message=queued_message,
-    )
-    add_job_log(job_id, queued_message, step="queued")
+    from alma.api.scheduler import activity_envelope, add_job_log, set_job_status
+    from alma.core.job_envelope import start_or_join
 
     safe_secrets = [s for s in (secrets or []) if s]
 
-    def _runner() -> None:
+    def _runner(job_id: str) -> None:
         conn = open_db_connection()
         try:
             set_job_status(
@@ -371,7 +344,26 @@ def _queue_import_background(
         finally:
             conn.close()
 
-    schedule_immediate(job_id, _runner)
+    # Find and publish are one step: of two asks at once, one starts the job
+    # and the other joins it.
+    job_id, joined = start_or_join(
+        operation_key=operation_key,
+        job_id_prefix="import",
+        trigger_source="user",
+        queued_message=queued_message,
+        runner_factory=lambda jid: partial(_runner, jid),
+        log_message=queued_message,
+        extra_status_fields={"started_at": utcnow().isoformat(), "processed": 0, "total": 0},
+    )
+    if job_id is None:
+        raise HTTPException(status_code=503, detail="Scheduler unavailable; nothing was queued.")
+    if joined:
+        return activity_envelope(
+            job_id,
+            status="already_running",
+            operation_key=operation_key,
+            message=f"{queued_message} — already running",
+        )
     return activity_envelope(
         job_id,
         status="queued",
@@ -834,11 +826,10 @@ def resolve_imported_publications_openalex(
     from alma.api.scheduler import (
         activity_envelope,
         add_job_log,
-        find_active_job,
         is_cancellation_requested,
-        schedule_immediate,
         set_job_status,
     )
+    from alma.core.job_envelope import start_or_join
     from alma.library.enrichment import enrich_publication
 
     def _collect_targets(conn: sqlite3.Connection) -> list[str]:
@@ -875,15 +866,6 @@ def resolve_imported_publications_openalex(
         "|".join(targets[:500]).encode("utf-8")
     ).hexdigest()[:12]
     operation_key = f"imports.resolve_openalex:{target_fingerprint}:{total}"
-    existing = find_active_job(operation_key)
-    if existing:
-        return activity_envelope(
-            str(existing.get("job_id") or ""),
-            status="already_running",
-            operation_key=operation_key,
-            message="OpenAlex resolve already running for same workset",
-            total=total,
-        )
 
     def _run(conn: sqlite3.Connection, job_id: str) -> dict:
         enriched = 0
@@ -938,21 +920,7 @@ def resolve_imported_publications_openalex(
         add_job_log(job_id, "Resolve completed", step="resolve_done", data=summary)
         return summary
 
-    # Always a background job: the request never asks OpenAlex (golden rule 3).
-    job_id = f"resolve_openalex_{uuid.uuid4().hex[:10]}"
-    set_job_status(
-        job_id,
-        status="queued",
-        operation_key=operation_key,
-        trigger_source="user",
-        started_at=utcnow().isoformat(),
-        processed=0,
-        total=total,
-        message="Queued OpenAlex resolution for publications",
-    )
-    add_job_log(job_id, f"Queued OpenAlex resolution for {total} publications", step="queued")
-
-    def _bg():
+    def _bg(job_id: str) -> None:
         conn = open_db_connection()
         try:
             set_job_status(job_id, status="running", message="Resolving publications via OpenAlex")
@@ -972,7 +940,28 @@ def resolve_imported_publications_openalex(
         finally:
             conn.close()
 
-    schedule_immediate(job_id, _bg)
+    # Always a background job: the request never asks OpenAlex (golden rule 3).
+    # Find and publish are one step: of two asks for the same workset at once,
+    # one starts the job and the other joins it.
+    job_id, joined = start_or_join(
+        operation_key=operation_key,
+        job_id_prefix="resolve_openalex",
+        trigger_source="user",
+        queued_message="Queued OpenAlex resolution for publications",
+        runner_factory=lambda jid: partial(_bg, jid),
+        log_message=f"Queued OpenAlex resolution for {total} publications",
+        extra_status_fields={"started_at": utcnow().isoformat(), "processed": 0, "total": total},
+    )
+    if job_id is None:
+        raise HTTPException(status_code=503, detail="Scheduler unavailable; nothing was queued.")
+    if joined:
+        return activity_envelope(
+            job_id,
+            status="already_running",
+            operation_key=operation_key,
+            message="OpenAlex resolve already running for same workset",
+            total=total,
+        )
     return activity_envelope(
         job_id,
         status="queued",

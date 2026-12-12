@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-import uuid
+from functools import partial
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
@@ -306,12 +306,8 @@ def refresh_lens(
     """
 
     from alma.api.deps import open_db_connection
-    from alma.api.scheduler import (
-        activity_envelope,
-        find_active_job,
-        schedule_immediate,
-        set_job_status,
-    )
+    from alma.api.scheduler import activity_envelope, find_active_job, set_job_status
+    from alma.core.job_envelope import start_or_join
 
     try:
         lens_row = discovery_app.get_lens(db, lens_id)
@@ -328,33 +324,9 @@ def refresh_lens(
     rebuild_key = f"{refresh_key}:rebuild"
     operation_key = rebuild_key if rebuild_branches else refresh_key
     operation_label = "Branch rebuild" if rebuild_branches else "Lens refresh"
-    existing = find_active_job(rebuild_key) or (
-        None if rebuild_branches else find_active_job(refresh_key)
-    )
-    if existing:
-        return activity_envelope(
-            str(existing.get("job_id") or ""),
-            status="already_running",
-            operation_key=operation_key,
-            message=f"{operation_label} ({lens_label}) already running",
-            lens_id=lens_id,
-        )
-
-    job_id = f"lens_refresh_{uuid.uuid4().hex[:10]}"
-    set_job_status(
-        job_id,
-        status="queued",
-        operation_key=operation_key,
-        trigger_source="user",
-        started_at=utcnow().isoformat(),
-        message=f"{operation_label} ({lens_label}): queued",
-        processed=0,
-        total=int(limit),
-    )
-
     actor = str(user.get("username") or "api_user")
 
-    def _runner():
+    def _runner(job_id: str) -> None:
         # Scheduler thread owns its own connection — never reuse the
         # request-scoped `db` here (see lessons → "Activity envelope migration
         # pattern" point 4).
@@ -431,10 +403,40 @@ def refresh_lens(
             except Exception:
                 pass
 
-    try:
-        schedule_immediate(job_id, _runner)
-    except Exception as exc:
-        raise_internal("Failed to schedule lens refresh", exc)
+    # A plain refresh joins a rebuild in flight. Its own key is then found and
+    # published in one step (`start_or_join`): of two asks at once, one starts
+    # the job and the other joins it.
+    rebuilding = None if rebuild_branches else find_active_job(rebuild_key)
+    if rebuilding:
+        job_id, joined = str(rebuilding.get("job_id") or ""), True
+    else:
+        try:
+            job_id, joined = start_or_join(
+                operation_key=operation_key,
+                job_id_prefix="lens_refresh",
+                trigger_source="user",
+                queued_message=f"{operation_label} ({lens_label}): queued",
+                runner_factory=lambda jid: partial(_runner, jid),
+                extra_status_fields={
+                    "started_at": utcnow().isoformat(),
+                    "processed": 0,
+                    "total": int(limit),
+                },
+            )
+        except Exception as exc:
+            raise_internal("Failed to schedule lens refresh", exc)
+        if job_id is None:
+            raise HTTPException(
+                status_code=503, detail="Scheduler unavailable; nothing was queued."
+            )
+    if joined:
+        return activity_envelope(
+            job_id,
+            status="already_running",
+            operation_key=operation_key,
+            message=f"{operation_label} ({lens_label}) already running",
+            lens_id=lens_id,
+        )
 
     return activity_envelope(
         job_id,

@@ -113,7 +113,7 @@ def _needs_enrichment(db: sqlite3.Connection, paper_id: str) -> bool:
 def _schedule_paper_enrichment(paper_id: str, *, parent_job_id: str | None = None) -> None:
     """Queue an Activity-backed OpenAlex enrichment job for one paper.
 
-    Dedupes via ``find_active_job`` so re-saving a paper doesn't enqueue
+    Dedupes via ``start_or_join`` so re-saving a paper doesn't enqueue
     the same job twice. When the scheduler isn't available (subprocesses
     that don't import ``alma.api.scheduler``) or queueing fails, the save
     stands and the failure is logged at error level. The job opens its own
@@ -123,6 +123,7 @@ def _schedule_paper_enrichment(paper_id: str, *, parent_job_id: str | None = Non
     ``parent_job_id`` names the job that saved the paper (the online-save
     job, an import), so Activity nests this enrichment under it.
     """
+
     # Under pytest ``schedule_immediate`` runs the job inline, which would
     # make ``add_to_library`` call the real OpenAlex enrichment network
     # path for every save. Tests that care about enrichment must invoke
@@ -133,43 +134,16 @@ def _schedule_paper_enrichment(paper_id: str, *, parent_job_id: str | None = Non
         return
     try:
         from alma.api.deps import open_db_connection
-        from alma.api.scheduler import (
-            find_active_job,
-            schedule_immediate,
-            set_job_status,
-        )
+        from alma.api.scheduler import set_job_status
+        from alma.core.job_envelope import start_or_join
         from alma.library.enrichment import enrich_publication
     except Exception as exc:
         logger.error("Library enrichment for %s not queued: scheduler unavailable (%s)", paper_id, exc)
         return
 
     operation_key = f"library.enrich:{paper_id}"
-    try:
-        if find_active_job(operation_key):
-            return
-    except Exception as exc:
-        logger.error("Library enrichment for %s not queued: active-job check failed (%s)", paper_id, exc)
-        return
 
-    job_id = f"library_enrich_{uuid.uuid4().hex[:10]}"
-    now = utcnow().isoformat()
-    try:
-        set_job_status(
-            job_id,
-            status="queued",
-            operation_key=operation_key,
-            trigger_source="library.add",
-            started_at=now,
-            message=f"Enriching paper {paper_id[:8]} via OpenAlex",
-            processed=0,
-            total=1,
-            parent_job_id=parent_job_id,
-        )
-    except Exception as exc:
-        logger.error("Library enrichment for %s not queued: status row failed (%s)", paper_id, exc)
-        return
-
-    def _runner():
+    def _runner(job_id: str) -> None:
         conn = None
         try:
             conn = open_db_connection()
@@ -209,10 +183,20 @@ def _schedule_paper_enrichment(paper_id: str, *, parent_job_id: str | None = Non
                 except Exception:
                     pass
 
+    # Find and publish are one step: of two saves at once, one starts the job
+    # and the other joins it.
     try:
-        schedule_immediate(job_id, _runner)
+        start_or_join(
+            operation_key=operation_key,
+            job_id_prefix="library_enrich",
+            trigger_source="library.add",
+            queued_message=f"Enriching paper {paper_id[:8]} via OpenAlex",
+            runner_factory=lambda jid: lambda: _runner(jid),
+            parent_job_id=parent_job_id,
+            extra_status_fields={"started_at": utcnow().isoformat(), "processed": 0, "total": 1},
+        )
     except Exception as exc:
-        logger.error("Library enrichment for %s not queued: schedule_immediate failed (%s)", paper_id, exc)
+        logger.error("Library enrichment for %s not queued (%s)", paper_id, exc)
 
 
 # ============================================================================
