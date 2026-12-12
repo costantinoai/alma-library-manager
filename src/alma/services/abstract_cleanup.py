@@ -6,8 +6,9 @@ local vector. This operation, queued once at start while any stored abstract
 still carries the label, runs as one background job in Activity:
 
 1. read the labelled abstracts (a plain read, no write lock);
-2. write each cleaned abstract in short write units, guarded on the text read,
-   skipping an abstract the user edited by hand (`core.paper_updates`);
+2. write each cleaned abstract in short write units, guarded on the text read
+   and on the hand-edit mark at the write (`core.paper_updates`), so an
+   abstract the user edited by hand, even after the read, is never written;
 3. mark each changed paper's LOCAL vector due (``encoder = NULL``, the "made
    from another text or encoder" state of `embeddings.local_reencode_due_sql`)
    in the same unit; a Semantic Scholar vector is never touched;
@@ -25,7 +26,7 @@ from typing import Any
 
 from alma.ai.embedding_sources import EMBEDDING_SOURCE_LOCAL
 from alma.core.db_write import run_write_unit
-from alma.core.paper_updates import hand_edited_columns
+from alma.core.paper_updates import hand_edited_columns, not_hand_edited_sql
 from alma.core.time import utcnow
 from alma.core.utils import clean_abstract
 
@@ -65,13 +66,16 @@ def _write_chunk(
     Returns ``(abstracts written, ids of the papers whose local vector is now due)``.
     """
     now = utcnow().isoformat()
+    # Guarded on the text read and on the hand-edit mark as it is now: a row
+    # edited since the read keeps its abstract.
+    update_sql = (
+        "UPDATE papers SET abstract = ?, updated_at = ? WHERE id = ? AND abstract = ? "
+        f"AND {not_hand_edited_sql('abstract')}"
+    )
     changed = [
         paper_id
         for paper_id, stored, cleaned in chunk
-        if conn.execute(
-            "UPDATE papers SET abstract = ?, updated_at = ? WHERE id = ? AND abstract = ?",
-            (cleaned, now, paper_id, stored),
-        ).rowcount
+        if conn.execute(update_sql, (cleaned, now, paper_id, stored)).rowcount
     ]
     if not changed:
         return 0, []

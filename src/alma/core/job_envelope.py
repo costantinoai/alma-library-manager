@@ -15,8 +15,9 @@ start a job. One process owns the scheduler (one uvicorn worker).
 
 The scheduler module is imported lazily so this helper stays importable
 from CLI / test contexts where the FastAPI app isn't wired. Returns
-``None`` when the scheduler can't be loaded; callers treat that as a
-no-op.
+``None`` when the scheduler is not installed (an ``ImportError``); callers
+treat that as a no-op. Any other failure to load it raises: a broken
+import is an error, never "no scheduler".
 """
 from __future__ import annotations
 
@@ -84,8 +85,8 @@ def start_or_join(
 
     Returns ``(job_id, joined)``: the active job and ``True`` when one was
     already in flight for ``operation_key``, else the newly queued job and
-    ``False``. ``(None, False)`` when the scheduler is not importable (e.g.,
-    during tests or CLI tools). Finding and publishing are one step: of two
+    ``False``. ``(None, False)`` when the scheduler is not installed (an
+    ``ImportError``, e.g. a CLI tool); any other import failure raises. Finding and publishing are one step: of two
     callers at once, one starts the job and the other joins it.
 
     Optional kwargs let callers stamp:
@@ -111,7 +112,7 @@ def start_or_join(
             schedule_immediate,
             set_job_status,
         )
-    except Exception:
+    except ImportError:
         return None, False
 
     status_kwargs: dict[str, Any] = {

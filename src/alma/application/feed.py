@@ -1878,6 +1878,10 @@ def score_feed_items(
     total_rows = len(feed_rows)
     scored = 0
     without_vector = 0
+    # Items whose scoring raised: they keep their old score, and the run says
+    # how many with the first error, in Activity as well as in the log.
+    failed = 0
+    first_error = ""
 
     def _write_score(update: tuple[int, str, str]) -> None:
         """Store one item's score: ``(signal_value, breakdown_json, feed_item_id)``."""
@@ -1911,6 +1915,8 @@ def score_feed_items(
                 batch_updates.append((signal_value, _json.dumps(breakdown, default=str), fr["feed_item_id"]))
             except Exception as exc:
                 logger.warning("Failed to score feed item %s: %s", fr["feed_item_id"], exc)
+                failed += 1
+                first_error = first_error or f"{fr['feed_item_id']}: {type(exc).__name__}: {exc}"
                 continue
 
         scored += write_in_timed_sections(db, batch_updates, _write_score, label="feed score batch")
@@ -1935,6 +1941,18 @@ def score_feed_items(
             break
 
     logger.info("Scored %d feed items via the family ranker", scored)
+    if failed:
+        message = (
+            f"Feed scoring: {failed} of {total_rows} items could not be scored and keep "
+            f"their old score; first error: {first_error}"
+        )
+        logger.warning(message)
+        if ctx is not None:
+            ctx.log_step(
+                "score_failed_items",
+                message,
+                data={"items": failed, "total": total_rows, "first_error": first_error},
+            )
     # The explicit outcome of a missing vector: how many scores were measured
     # without the paper's own vector, so Activity says it.
     if without_vector:

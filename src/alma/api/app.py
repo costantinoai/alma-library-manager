@@ -53,6 +53,7 @@ from alma.api.routes.settings import router as settings_router
 from alma.api.routes.tags import router as tags_router
 from alma.api.scheduler import (
     record_scheduler_start_failure,
+    record_startup_task_failure,
     scheduler_readiness,
     setup_scheduler,
     shutdown_scheduler,
@@ -185,6 +186,7 @@ async def lifespan(app: FastAPI):
         schedule_build_if_needed()
     except Exception as e:
         logger.warning(f"Failed to queue the title index build: {e}")
+        record_startup_task_failure("title_index_build", "the title index build", e)
 
     # One-time strip of the "Abstract" label from stored abstracts (a background
     # operation in Activity; the paper writer strips it at ingest after that).
@@ -194,6 +196,7 @@ async def lifespan(app: FastAPI):
         schedule_if_needed()
     except Exception as e:
         logger.warning(f"Failed to queue the abstract label strip: {e}")
+        record_startup_task_failure("abstract_label_strip", "the abstract label strip", e)
 
     # One-time check of papers with stacked author rows (owner rule 6): queued
     # while any awaits a verdict, only when network work may start on its own.
@@ -203,6 +206,7 @@ async def lifespan(app: FastAPI):
         schedule_authorship_check_if_needed()
     except Exception as e:
         logger.error(f"Failed to queue the authorship check: {e}", exc_info=True)
+        record_startup_task_failure("authorship_check", "the stacked-authorship check", e)
 
     yield
 

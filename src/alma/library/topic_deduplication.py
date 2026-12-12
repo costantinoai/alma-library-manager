@@ -158,13 +158,17 @@ def plan_canonical_topics(conn: sqlite3.Connection) -> dict[str, list[tuple]]:
         ``links``: ``(topic_id, raw_term)`` for terms with a row not linked
         to its canonical topic. Empty lists when nothing would change.
     """
+    from alma.core.sql_helpers import table_exists
+
     plan: dict[str, list[tuple]] = {"topics": [], "aliases": [], "links": []}
-    try:
-        rows = conn.execute(
-            "SELECT term, topic_id, COUNT(*) AS cnt FROM publication_topics GROUP BY term, topic_id"
-        ).fetchall()
-    except sqlite3.OperationalError:
+    # No topic table means nothing to normalize; any other read failure (a
+    # locked database included) raises, so the run fails instead of reporting
+    # "nothing to do".
+    if not table_exists(conn, "publication_topics"):
         return plan
+    rows = conn.execute(
+        "SELECT term, topic_id, COUNT(*) AS cnt FROM publication_topics GROUP BY term, topic_id"
+    ).fetchall()
 
     # Normalize and group: normalized_form -> {raw_term: count}, and the
     # topics each raw term's rows link to now (None = not linked).
@@ -214,19 +218,26 @@ def plan_canonical_topics(conn: sqlite3.Connection) -> dict[str, list[tuple]]:
 def apply_canonical_topics(conn: sqlite3.Connection, plan: dict[str, list[tuple]]) -> dict:
     """Write a plan from :func:`plan_canonical_topics`: only the rows it names.
 
-    Caller owns the transaction: this does NOT commit. The maintenance runner
-    wraps it in ``write_section`` (SQLite write discipline).
+    The rows are written in short writer sections cut by time
+    (`db_write.write_in_timed_sections`): topics first, then the aliases that
+    point at them, then the links. An empty plan opens no section. Call it
+    outside any write unit; the ``topics`` and ``topic_aliases`` tables come
+    from the database bootstrap (the plan already read them).
 
     Returns
     -------
     dict
         Rows created, updated and linked; a created count is a row that did
         not exist before, never an upsert of an unchanged row.
+        ``aliases_skipped`` counts the alias rows the database refused.
     """
-    _ensure_topic_tables(conn)
-    now = utcnow().isoformat()
+    from alma.core.db_write import write_in_timed_sections
 
-    for topic_id, canonical_name, normalized, _is_new in plan["topics"]:
+    now = utcnow().isoformat()
+    counts = {"aliases_created": 0, "aliases_updated": 0, "aliases_skipped": 0, "links_updated": 0}
+
+    def _write_topic(row: tuple) -> None:
+        topic_id, canonical_name, normalized, _is_new = row
         conn.execute(
             """INSERT INTO topics (topic_id, canonical_name, normalized_name, source, created_at)
                VALUES (?, ?, ?, 'auto', ?)
@@ -236,8 +247,8 @@ def apply_canonical_topics(conn: sqlite3.Connection, plan: dict[str, list[tuple]
             (topic_id, canonical_name, normalized, now),
         )
 
-    aliases_created = aliases_updated = 0
-    for topic_id, raw_term, normalized, is_new in plan["aliases"]:
+    def _write_alias(row: tuple) -> None:
+        topic_id, raw_term, normalized, is_new = row
         try:
             conn.execute(
                 """INSERT INTO topic_aliases
@@ -248,29 +259,32 @@ def apply_canonical_topics(conn: sqlite3.Connection, plan: dict[str, list[tuple]
                        raw_term = excluded.raw_term""",
                 (topic_id, raw_term, normalized, now),
             )
-        except sqlite3.IntegrityError:
-            continue
-        if is_new:
-            aliases_created += 1
-        else:
-            aliases_updated += 1
+        except sqlite3.IntegrityError as exc:
+            # The rest of the plan still applies; the refused row is counted
+            # in the result and named in the log.
+            logger.warning("topic normalize: alias %r refused: %s", raw_term, exc)
+            counts["aliases_skipped"] += 1
+            return
+        counts["aliases_created" if is_new else "aliases_updated"] += 1
 
-    links_updated = 0
-    for topic_id, raw_term in plan["links"]:
+    def _write_link(row: tuple) -> None:
+        topic_id, raw_term = row
         updated = conn.execute(
             """UPDATE publication_topics SET topic_id = ?
                WHERE term = ? AND (topic_id IS NULL OR topic_id != ?)""",
             (topic_id, raw_term, topic_id),
         ).rowcount
-        links_updated += updated or 0
+        counts["links_updated"] += updated or 0
+
+    write_in_timed_sections(conn, plan["topics"], _write_topic, label="topic normalize: topics")
+    write_in_timed_sections(conn, plan["aliases"], _write_alias, label="topic normalize: aliases")
+    write_in_timed_sections(conn, plan["links"], _write_link, label="topic normalize: links")
 
     topics_created = sum(1 for row in plan["topics"] if row[3])
     return {
         "topics_created": topics_created,
         "topics_updated": len(plan["topics"]) - topics_created,
-        "aliases_created": aliases_created,
-        "aliases_updated": aliases_updated,
-        "links_updated": links_updated,
+        **counts,
     }
 
 

@@ -4,7 +4,6 @@ import hashlib
 import json
 import logging
 import sqlite3
-import uuid
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -481,12 +480,8 @@ def discover_similar(
     pool and returns an ``activity_envelope``; the frontend polls
     ``GET /activity/{job_id}`` for the ``result.similarity`` payload.
     """
-    from alma.api.scheduler import (
-        activity_envelope,
-        find_active_job,
-        schedule_immediate,
-        set_job_status,
-    )
+    from alma.api.scheduler import activity_envelope, set_job_status
+    from alma.core.job_envelope import start_or_join
 
     if not req.paper_ids:
         raise HTTPException(status_code=400, detail="No paper IDs provided")
@@ -523,30 +518,10 @@ def discover_similar(
             logger.debug("Cache lookup failed: %s", redact_sensitive_text(str(exc)))
 
     operation_key = f"discovery.similar:{cache_key}"
-    existing = find_active_job(operation_key)
-    if existing:
-        return activity_envelope(
-            str(existing.get("job_id") or ""),
-            status="already_running",
-            operation_key=operation_key,
-            message="Similarity search already running for these seeds",
-            cache_key=cache_key,
-        )
-
-    job_id = f"similar_{uuid.uuid4().hex[:10]}"
-    set_job_status(
-        job_id,
-        status="queued",
-        operation_key=operation_key,
-        trigger_source="user",
-        started_at=utcnow().isoformat(),
-        message=f"Discovering similar papers for {len(req.paper_ids)} seed(s)",
-    )
-
     paper_ids = list(req.paper_ids)
     limit = req.limit
 
-    def _runner():
+    def _runner(job_id: str) -> None:
         try:
             from alma.api.models import SimilarityChannelStat
             from alma.discovery.engine import (
@@ -608,7 +583,30 @@ def discover_similar(
                 error=str(exc),
             )
 
-    schedule_immediate(job_id, _runner)
+    # Find the search running for these seeds and publish a new one in one
+    # step, so two requests at once start one job.
+    job_id, joined = start_or_join(
+        operation_key=operation_key,
+        job_id_prefix="similar",
+        trigger_source="user",
+        queued_message=f"Discovering similar papers for {len(paper_ids)} seed(s)",
+        runner_factory=lambda jid: lambda: _runner(jid),
+        log_message="Queued similarity discovery",
+        extra_status_fields={"started_at": utcnow().isoformat()},
+    )
+    if job_id is None:
+        raise HTTPException(
+            status_code=500,
+            detail="Could not queue the similarity search: the scheduler is not available",
+        )
+    if joined:
+        return activity_envelope(
+            job_id,
+            status="already_running",
+            operation_key=operation_key,
+            message="Similarity search already running for these seeds",
+            cache_key=cache_key,
+        )
     return activity_envelope(
         job_id,
         status="queued",
