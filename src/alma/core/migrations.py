@@ -2397,6 +2397,20 @@ def _m_0075_drop_s2_vector_request_batch_size(conn: sqlite3.Connection) -> None:
     )
 
 
+
+def _m_0076_drop_health_snapshot_interval_setting(conn: sqlite3.Connection) -> None:
+    """Delete the stored ``schedule.health_snapshot_interval_minutes``; no control sets it now.
+
+    The Health snapshot cadence read it as a user override, but no route or
+    screen ever wrote it. ``ALMA_HEALTH_SNAPSHOT_INTERVAL_MINUTES`` stays the
+    one override, so a stored row is dead.
+    """
+    if not table_exists(conn, "discovery_settings"):
+        return
+    conn.execute(
+        "DELETE FROM discovery_settings WHERE key = 'schedule.health_snapshot_interval_minutes'"
+    )
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "papers_columns", _m_0001_papers_columns),
     (2, "papers_status_relabels", _m_0002_papers_status_relabels),
@@ -2473,6 +2487,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (73, "drop_settings_without_a_control", _m_0073_drop_settings_without_a_control),
     (74, "s2_requested_by_job_id", _m_0074_s2_requested_by_job_id),
     (75, "drop_s2_vector_request_batch_size", _m_0075_drop_s2_vector_request_batch_size),
+    (76, "drop_health_snapshot_interval_setting", _m_0076_drop_health_snapshot_interval_setting),
 ]
 
 #: The schema version a fully-migrated (or freshly-bootstrapped) DB carries.

@@ -47,7 +47,6 @@ CADENCES: dict[str, Cadence] = {
         unit="minutes",
         default=30,
         env="ALMA_HEALTH_SNAPSHOT_INTERVAL_MINUTES",
-        setting="schedule.health_snapshot_interval_minutes",
         minimum=5,
     ),
     # Re-arms pending hydration sweeps (network + DB).
