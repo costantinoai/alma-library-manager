@@ -70,7 +70,7 @@ export function RepairConfirmDialog({
   running,
 }: RepairConfirmDialogProps) {
   // The live apply-plan (dry_run:false) so the backend mints a confirmation
-  // token + fingerprint for THIS exact scope / limit / batch.
+  // token + fingerprint for THIS exact scope / limit.
   const planQuery = useQuery({
     queryKey: [
       'health',
@@ -78,13 +78,11 @@ export function RepairConfirmDialog({
       op.key,
       request.scope,
       request.max_items,
-      request.request_batch_size,
     ],
     queryFn: () =>
       estimateMaintenanceOperation(op.key, {
         scope: request.scope ?? undefined,
         max_items: request.max_items,
-        request_batch_size: request.request_batch_size ?? undefined,
         dry_run: false,
       }),
     enabled: open,

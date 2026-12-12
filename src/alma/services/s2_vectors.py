@@ -53,7 +53,6 @@ TERMINAL_FETCH_STATUSES = {
 #: Conflating the two is why a "500 papers" batch setting silently emitted
 #: 1 000 ids and got re-chunked behind the user's back.
 LOOKUP_IDS_PER_PAPER = 2
-DEFAULT_VECTOR_CHUNK_PAPERS = 250
 
 
 def max_vector_chunk_papers() -> int:

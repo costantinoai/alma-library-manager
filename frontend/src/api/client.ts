@@ -508,11 +508,6 @@ export interface MaintenanceOperation {
   quota: ProviderQuotaForecast | null
   /** Run-time controls the card should render (scope select / dry-run preview). */
   params_spec: MaintenanceParamsSpec | null
-  /** Effective API batch size (items/request), or null when the batch is fixed. */
-  request_batch_size: number | null
-  request_batch_default: number | null
-  request_batch_max: number | null
-  request_batch_unit: string | null
   auto_enabled: boolean
   default_auto_enabled: boolean
   /**
@@ -557,7 +552,6 @@ export interface MaintenanceRunRequest {
   /** Omit to let the backend apply the task's remembered manual limit (e.g. a
    *  drilldown "fix all"); set it for the exact visible Run-now limit. */
   max_items?: number
-  request_batch_size?: number | null
   scope?: string | null
   dry_run?: boolean
   force?: boolean
@@ -743,13 +737,12 @@ export function mergeOneCandidate(id: string): Promise<{ success: boolean; paper
 /** Recompute just the pending count + ETA for chosen params (e.g. a new scope). */
 export function estimateMaintenanceOperation(
   key: string,
-  params?: { scope?: string; dry_run?: boolean; max_items?: number; request_batch_size?: number },
+  params?: { scope?: string; dry_run?: boolean; max_items?: number },
 ): Promise<MaintenanceEstimate> {
   const qs = new URLSearchParams()
   if (params?.scope != null) qs.set('scope', params.scope)
   if (params?.dry_run != null) qs.set('dry_run', String(params.dry_run))
   if (params?.max_items != null) qs.set('max_items', String(params.max_items))
-  if (params?.request_batch_size != null) qs.set('request_batch_size', String(params.request_batch_size))
   const query = qs.toString()
   return api.get<MaintenanceEstimate>(
     `/health/operations/${encodeURIComponent(key)}/estimate${query ? `?${query}` : ''}`,
@@ -770,7 +763,6 @@ export function setMaintenanceConfig(
     auto_enabled?: boolean
     auto_daily_cap?: number
     remembered_manual_limit?: number
-    request_batch_size?: number
   },
 ): Promise<MaintenanceOperation> {
   return api.post<MaintenanceOperation>(

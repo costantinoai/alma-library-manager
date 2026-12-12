@@ -208,7 +208,6 @@ export function HealthPage() {
         auto_enabled?: boolean
         auto_daily_cap?: number
         remembered_manual_limit?: number
-        request_batch_size?: number
       }
     }) => setMaintenanceConfig(key, body),
     onSuccess: async () => {
@@ -367,7 +366,6 @@ export function HealthPage() {
       auto_enabled?: boolean
       auto_daily_cap?: number
       remembered_manual_limit?: number
-      request_batch_size?: number
     },
   ) => configMutation.mutate({ key, body })
   const onResume = (key: string) => resumeMutation.mutate(key)
