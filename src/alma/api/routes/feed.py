@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from alma.api.deps import get_current_user, get_db, open_db_connection
-from alma.api.helpers import ActivityJobContext, background_mode_requested, raise_internal
+from alma.api.helpers import ActivityJobContext, raise_internal
 from alma.api.models import (
     FeedItemResponse,
     FeedMonitorCreateRequest,
@@ -22,7 +21,6 @@ from alma.application import feed as feed_app
 from alma.application import feed_monitors as monitor_app
 from alma.application.discovery import lens_crud
 from alma.core.db_write import run_write_unit
-from alma.core.operations import OperationOutcome, OperationRunner
 from alma.core.time import utcnow
 
 logger = logging.getLogger(__name__)
@@ -89,59 +87,85 @@ def update_feed_settings(
     return body
 
 
-def _run_feed_refresh_sync(*, db: sqlite3.Connection, user: dict) -> dict[str, object]:
-    """Run a feed refresh synchronously using the operation lifecycle store."""
-    runner = OperationRunner(db)
+def _queue_feed_refresh(
+    *,
+    operation_key: str,
+    job_id_prefix: str,
+    queued_message: str,
+    running_message: str,
+    total: int,
+    refresh,
+) -> dict:
+    """Queue one Feed refresh as an Activity job, or join the one already running.
 
-    def _handler(ctx):
-        result = feed_app.refresh_feed_inbox(db, ctx=ctx)
-        status, message = feed_app.feed_refresh_outcome(result)
-        return OperationOutcome(
-            status=status,
-            message=message,
-            result=result,
-        )
+    A refresh asks OpenAlex once per monitor, so it never runs inside the
+    request (golden rule 3). ``refresh(conn, ctx)`` is the application call the
+    job makes; it returns the refresh summary, or None when the monitor is gone.
+    Finding a running job and publishing a new one is one step
+    (``job_envelope.start_or_join``), so a double click joins the first job.
+    """
+    from alma.api.scheduler import activity_envelope, set_job_status
+    from alma.core.job_envelope import start_or_join
 
-    op = runner.run(
-        operation_key="feed.refresh_inbox",
-        handler=_handler,
+    def _runner_factory(job_id: str):
+        def _run() -> dict:
+            conn = open_db_connection()
+            try:
+                result = refresh(conn, ActivityJobContext(job_id))
+            finally:
+                conn.close()
+            if result is None:
+                # The monitor was deleted between the request and the run.
+                return {"found": False, "message": "Feed monitor not found"}
+            final_status, final_message = feed_app.feed_refresh_outcome(result)
+            if final_status == "failed":
+                # Every monitor failed: a terminal failed row, kept by the scheduler.
+                set_job_status(
+                    job_id,
+                    status="failed",
+                    finished_at=utcnow().isoformat(),
+                    processed=total,
+                    total=total,
+                    message=final_message,
+                    error=final_message,
+                    result=result,
+                )
+                return result
+            # The scheduler ends the row as completed with this message and result.
+            set_job_status(job_id, processed=total, total=total)
+            return {**result, "message": final_message}
+
+        return _run
+
+    job_id, joined = start_or_join(
+        operation_key=operation_key,
+        job_id_prefix=job_id_prefix,
         trigger_source="user",
-        actor=str(user.get("username") or "api_user"),
-        running_message="Feed refresh: fetching new papers from active monitors",
+        queued_message=queued_message,
+        runner_factory=_runner_factory,
+        log_message=queued_message,
+        extra_status_fields={"started_at": utcnow().isoformat(), "processed": 0, "total": total},
     )
-    return {"operation": op, "result": op.get("result")}
-
-
-def _run_feed_monitor_refresh_sync(*, db: sqlite3.Connection, user: dict, monitor_id: str) -> dict[str, object]:
-    """Run a single feed-monitor refresh synchronously using operation tracking."""
-    runner = OperationRunner(db)
-
-    def _handler(ctx):
-        result = feed_app.refresh_feed_monitor(db, monitor_id, ctx=ctx)
-        if result is None:
-            return OperationOutcome(
-                status="noop",
-                message="Feed monitor not found",
-                result={"found": False},
-            )
-        status, message = feed_app.feed_refresh_outcome(result)
-        return OperationOutcome(
-            status=status,
-            message=message,
-            result=result,
+    if not job_id:
+        raise HTTPException(
+            status_code=500, detail="Could not queue the feed refresh: no scheduler"
         )
-
-    op = runner.run(
-        operation_key=f"feed.monitor.refresh:{monitor_id}",
-        handler=_handler,
-        trigger_source="user",
-        actor=str(user.get("username") or "api_user"),
-        queued=False,
-        running_message="Refreshing feed monitor",
+    if joined:
+        return activity_envelope(
+            job_id,
+            status="already_running",
+            operation_key=operation_key,
+            message=running_message,
+            total=total,
+        )
+    return activity_envelope(
+        job_id,
+        status="queued",
+        operation_key=operation_key,
+        message=queued_message,
+        total=total,
+        processed=0,
     )
-    if op["status"] == "noop" and (op.get("result") or {}).get("found") is False:
-        raise HTTPException(status_code=404, detail="Feed monitor not found")
-    return {"operation": op, "result": op.get("result")}
 
 
 @router.get(
@@ -383,97 +407,24 @@ def update_feed_monitor(
     "/refresh",
     summary="Refresh feed inbox from active monitors",
 )
-def refresh_feed_inbox(
-    background: bool | None = Query(
-        default=None,
-        description="Run as a background Activity job when the scheduler is enabled",
-    ),
-    db: sqlite3.Connection = Depends(get_db),
-    user: dict = Depends(get_current_user),
-):
-    """Fetch recent works from active monitors and populate the feed inbox."""
+def refresh_feed_inbox(db: sqlite3.Connection = Depends(get_db)):
+    """Queue a fetch of recent works from every active monitor (an Activity job)."""
     try:
-        if not background_mode_requested(background):
-            return _run_feed_refresh_sync(db=db, user=user)
-
         # A helper whose caller owns the write unit: this route is that caller.
         run_write_unit(db, lambda: monitor_app.sync_author_monitors(db), label="sync_author_monitors")
-        active_monitors = [monitor for monitor in monitor_app.list_feed_monitors(db) if monitor.get("enabled", True)]
-        if not active_monitors:
-            return _run_feed_refresh_sync(db=db, user=user)
-
-        from alma.api.scheduler import (
-            activity_envelope,
-            add_job_log,
-            find_active_job,
-            schedule_immediate,
-            set_job_status,
+        active_total = sum(
+            1 for monitor in monitor_app.list_feed_monitors(db) if monitor.get("enabled", True)
         )
-
-        operation_key = "feed.refresh_inbox"
-        existing = find_active_job(operation_key)
-        if existing:
-            return activity_envelope(
-                str(existing.get("job_id") or ""),
-                status="already_running",
-                operation_key=operation_key,
-                message="Feed refresh already running",
-                total=len(active_monitors),
-            )
-
-        job_id = f"feed_refresh_{uuid.uuid4().hex[:10]}"
-        queued_message = f"Queued feed refresh for {len(active_monitors)} active monitors"
-        set_job_status(
-            job_id,
-            status="queued",
-            operation_key=operation_key,
-            trigger_source="user",
-            started_at=utcnow().isoformat(),
-            processed=0,
-            total=len(active_monitors),
-            message=queued_message,
+        return _queue_feed_refresh(
+            operation_key="feed.refresh_inbox",
+            job_id_prefix="feed_refresh",
+            queued_message=f"Queued feed refresh for {active_total} active monitors",
+            running_message="Feed refresh already running",
+            total=active_total,
+            refresh=lambda conn, ctx: feed_app.refresh_feed_inbox(conn, ctx=ctx),
         )
-        add_job_log(job_id, queued_message, step="queued", data={"monitors_total": len(active_monitors)})
-
-        def _runner() -> None:
-            conn = open_db_connection()
-            try:
-                result = feed_app.refresh_feed_inbox(conn, ctx=ActivityJobContext(job_id))
-                final_status, final_message = feed_app.feed_refresh_outcome(result)
-                set_job_status(
-                    job_id,
-                    status=final_status,
-                    finished_at=utcnow().isoformat(),
-                    processed=len(active_monitors),
-                    total=len(active_monitors),
-                    message=final_message,
-                    result=result,
-                    operation_key=operation_key,
-                    trigger_source="user",
-                )
-            except Exception as exc:
-                add_job_log(job_id, f"Feed refresh failed: {exc}", level="ERROR", step="failed")
-                set_job_status(
-                    job_id,
-                    status="failed",
-                    finished_at=utcnow().isoformat(),
-                    message=f"Feed refresh failed: {exc}",
-                    error=str(exc),
-                    operation_key=operation_key,
-                    trigger_source="user",
-                )
-            finally:
-                conn.close()
-
-        schedule_immediate(job_id, _runner)
-        return activity_envelope(
-            job_id,
-            status="queued",
-            operation_key=operation_key,
-            message=queued_message,
-            total=len(active_monitors),
-            processed=0,
-        )
+    except HTTPException:
+        raise
     except Exception as exc:
         raise_internal("Failed to refresh feed inbox", exc)
 
@@ -484,112 +435,30 @@ def refresh_feed_inbox(
 )
 def refresh_feed_monitor(
     monitor_id: str,
-    background: bool | None = Query(
-        default=None,
-        description="Run as a background Activity job when the scheduler is enabled",
-    ),
     db: sqlite3.Connection = Depends(get_db),
-    user: dict = Depends(get_current_user),
 ):
+    """Queue a refresh of one monitor (an Activity job); 404 for an unknown monitor."""
     try:
-        if not background_mode_requested(background):
-            return _run_feed_monitor_refresh_sync(db=db, user=user, monitor_id=monitor_id)
-
         # A helper whose caller owns the write unit: this route is that caller.
         run_write_unit(db, lambda: monitor_app.sync_author_monitors(db), label="sync_author_monitors")
-        monitors = monitor_app.list_feed_monitors(db)
-        monitor = next((item for item in monitors if str(item.get("id") or "") == str(monitor_id or "")), None)
+        monitor = next(
+            (
+                item
+                for item in monitor_app.list_feed_monitors(db)
+                if str(item.get("id") or "") == str(monitor_id or "")
+            ),
+            None,
+        )
         if monitor is None:
             raise HTTPException(status_code=404, detail="Feed monitor not found")
-        if not monitor.get("enabled", True):
-            return _run_feed_monitor_refresh_sync(db=db, user=user, monitor_id=monitor_id)
-
-        from alma.api.scheduler import (
-            activity_envelope,
-            add_job_log,
-            find_active_job,
-            schedule_immediate,
-            set_job_status,
-        )
-
-        operation_key = f"feed.monitor.refresh:{monitor_id}"
-        existing = find_active_job(operation_key)
         monitor_label = str(monitor.get("label") or monitor_id)
-        if existing:
-            return activity_envelope(
-                str(existing.get("job_id") or ""),
-                status="already_running",
-                operation_key=operation_key,
-                message=f"Feed monitor refresh already running for {monitor_label}",
-                total=1,
-            )
-
-        job_id = f"feed_monitor_refresh_{uuid.uuid4().hex[:10]}"
-        queued_message = f"Queued feed monitor refresh for {monitor_label}"
-        set_job_status(
-            job_id,
-            status="queued",
-            operation_key=operation_key,
-            trigger_source="user",
-            started_at=utcnow().isoformat(),
-            processed=0,
+        return _queue_feed_refresh(
+            operation_key=f"feed.monitor.refresh:{monitor_id}",
+            job_id_prefix="feed_monitor_refresh",
+            queued_message=f"Queued feed monitor refresh for {monitor_label}",
+            running_message=f"Feed monitor refresh already running for {monitor_label}",
             total=1,
-            message=queued_message,
-        )
-        add_job_log(job_id, queued_message, step="queued", data={"monitor_id": monitor_id})
-
-        def _runner() -> None:
-            conn = open_db_connection()
-            try:
-                result = feed_app.refresh_feed_monitor(conn, monitor_id, ctx=ActivityJobContext(job_id))
-                if result is None:
-                    set_job_status(
-                        job_id,
-                        status="noop",
-                        finished_at=utcnow().isoformat(),
-                        processed=1,
-                        total=1,
-                        message="Feed monitor not found",
-                        result={"found": False},
-                        operation_key=operation_key,
-                        trigger_source="user",
-                    )
-                    return
-
-                final_status, final_message = feed_app.feed_refresh_outcome(result)
-                set_job_status(
-                    job_id,
-                    status=final_status,
-                    finished_at=utcnow().isoformat(),
-                    processed=1,
-                    total=1,
-                    message=final_message,
-                    result=result,
-                    operation_key=operation_key,
-                    trigger_source="user",
-                )
-            except Exception as exc:
-                add_job_log(job_id, f"Feed monitor refresh failed: {exc}", level="ERROR", step="failed")
-                set_job_status(
-                    job_id,
-                    status="failed",
-                    finished_at=utcnow().isoformat(),
-                    message=f"Feed monitor refresh failed: {exc}",
-                    error=str(exc),
-                    operation_key=operation_key,
-                    trigger_source="user",
-                )
-            finally:
-                conn.close()
-
-        schedule_immediate(job_id, _runner)
-        return activity_envelope(
-            job_id,
-            status="queued",
-            operation_key=operation_key,
-            message=queued_message,
-            total=1,
-            processed=0,
+            refresh=lambda conn, ctx: feed_app.refresh_feed_monitor(conn, monitor_id, ctx=ctx),
         )
     except HTTPException:
         raise

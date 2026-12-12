@@ -136,15 +136,11 @@ function MonitorRow({ monitor }: { monitor: FeedMonitor }) {
         ['feed-inbox'],
         ['activity-operations'],
       )
-      const status = String(result?.status ?? result?.operation?.status ?? '')
-      // A small monitor can refresh inline and come back `completed`; only a
-      // queued run is a launch.
+      // The refresh always runs as an Activity job.
       toast(
-        status === 'completed' || status === 'noop'
-          ? { title: 'Monitor refreshed', description: result?.message || 'Recent matching papers were checked.' }
-          : describeJobLaunch({ ...result, status }, 'Monitor refresh', {
-              startedDetail: 'Feed data will update automatically when it finishes.',
-            }),
+        describeJobLaunch(result, 'Monitor refresh', {
+          startedDetail: 'Feed data will update automatically when it finishes.',
+        }),
       )
     },
     onError: () => errorToast('Could not refresh monitor'),
