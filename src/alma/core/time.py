@@ -1,5 +1,13 @@
 """UTC time helpers with the project's SQLite-compatible semantics.
 
+The one owner of "now". Every date ALMa stores or compares reads
+:func:`utcnow` (or a helper built on it), and :func:`utcnow` reads the
+process-wide clock held here. A test or the simulator moves that clock in one
+place (:func:`frozen`, :func:`running_from`); a module that imported
+``utcnow`` by name still follows, because the function looks the clock up at
+call time. The machine clock (:func:`machine_now`) never moves: APScheduler
+runs jobs on it.
+
 Also the one owner of a *publication* date of known precision
 (:class:`PartialDate`). Sources publish dates at year, month or day
 precision; ALMa must never round a coarser date up to a fabricated day
@@ -10,8 +18,11 @@ guess as a fact (``tasks/lessons.md`` → "Don't fabricate missing timestamps").
 from __future__ import annotations
 
 import re
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Literal
 
 DatePrecision = Literal["year", "month", "day"]
@@ -108,14 +119,86 @@ def partial_date_from_text(text: object) -> PartialDate | None:
     return _valid_partial(int(year), int(month) if month else None, int(day) if day else None)
 
 
+def machine_now() -> datetime:
+    """Return the machine's own clock as an aware UTC ``datetime``.
+
+    Only for what runs in real time: APScheduler run dates and delays. A date
+    ALMa stores or compares reads :func:`utcnow`, which a test or the
+    simulator may move; this one never moves.
+    """
+    return datetime.now(timezone.utc)
+
+
+def _machine_naive() -> datetime:
+    """The machine clock as naive UTC: the default reading of :func:`utcnow`."""
+    return machine_now().replace(tzinfo=None)
+
+
+# The process-wide clock every date read goes through. One global, not a
+# context variable: background threads started inside a moved clock must see it.
+_clock: Callable[[], datetime] = _machine_naive
+
+
 def utcnow() -> datetime:
     """Return the current UTC time as a timezone-naive ``datetime``.
 
     ALMa persists UTC timestamps in SQLite ``DATETIME`` columns without an
-    offset. Constructing an aware value first avoids the deprecated stdlib
-    constructor while preserving that storage contract.
+    offset. The value comes from the process-wide clock, which is the machine
+    clock unless :func:`frozen` or :func:`running_from` moved it.
     """
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+    return _clock()
+
+
+def utcnow_aware() -> datetime:
+    """Return :func:`utcnow` as an aware UTC ``datetime`` (for offset-aware arithmetic)."""
+    return utcnow().replace(tzinfo=timezone.utc)
+
+
+def localnow() -> datetime:
+    """Return :func:`utcnow` in the machine's local time zone, naive.
+
+    For what a person reads as local time: backup file names, the default
+    "from year" of a search.
+    """
+    return utcnow_aware().astimezone().replace(tzinfo=None)
+
+
+def _naive_utc(at: datetime) -> datetime:
+    """``at`` as naive UTC: an aware value is converted, a naive one is taken as UTC."""
+    return at.astimezone(timezone.utc).replace(tzinfo=None) if at.tzinfo else at
+
+
+@contextmanager
+def _clock_in_use(clock: Callable[[], datetime]) -> Iterator[None]:
+    """Make ``clock`` the process-wide clock for the block, then restore the previous one."""
+    global _clock
+    previous = _clock
+    _clock = clock
+    try:
+        yield
+    finally:
+        _clock = previous
+
+
+@contextmanager
+def frozen(at: datetime) -> Iterator[None]:
+    """Every date read in the block (all threads) returns ``at``, as naive UTC."""
+    instant = _naive_utc(at)
+    with _clock_in_use(lambda: instant):
+        yield
+
+
+@contextmanager
+def running_from(at: datetime) -> Iterator[None]:
+    """The clock starts at ``at`` when the block opens and runs at the machine's pace.
+
+    Writes in the block keep their order (time still advances), shifted to the
+    chosen start: how the simulator places each round in its own week.
+    """
+    start = _naive_utc(at)
+    opened = time.monotonic()
+    with _clock_in_use(lambda: start + timedelta(seconds=time.monotonic() - opened)):
+        yield
 
 
 def parse_utc(stamp: object) -> datetime | None:
