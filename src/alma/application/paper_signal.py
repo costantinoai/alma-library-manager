@@ -40,6 +40,7 @@ from datetime import datetime, timezone
 from alma.application.signal_projection import load_paper_verdicts
 from alma.core.scoring_math import age_decay, redistributed_composite
 from alma.core.sql_helpers import IN_ID_LIST, id_list, standalone_paper_sql, taste_paper_sql
+from alma.core.time import utcnow_aware
 
 logger = logging.getLogger(__name__)
 
@@ -268,7 +269,7 @@ def score_papers_batch(
     if state is None:
         state = load_library_state(db)
     if now is None:
-        now = datetime.now(timezone.utc)
+        now = utcnow_aware()
     weights = PAPER_SIGNAL_WEIGHTS
 
     try:

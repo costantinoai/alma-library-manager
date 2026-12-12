@@ -32,13 +32,13 @@ import logging
 import sqlite3
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from typing import Any
 
 from alma.ai.graph_versions import with_version
 from alma.application import materialized_views as mv
 from alma.core.paper_groups import PAPER_GROUP_DEFECT_KEYS
 from alma.core.paper_tiers import maintained_paper_sql
+from alma.core.time import utcnow_aware
 from alma.services.s2_dispatch import s2_passed_clocks_sql
 
 logger = logging.getLogger(__name__)
@@ -1394,7 +1394,7 @@ def assess_corpus(conn: sqlite3.Connection) -> dict[str, Any]:
         by_severity[d["severity"]] = by_severity.get(d["severity"], 0) + 1
 
     return {
-        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "generated_at": utcnow_aware().isoformat(),
         "totals": {
             "papers_total": papers_total,
             "with_openalex_id": int(enr.get("with_openalex_id") or 0),
@@ -1796,7 +1796,7 @@ def assess_authors(conn: sqlite3.Connection) -> dict[str, Any]:
         + (affiliation_conflicts or 0)
     )
     return {
-        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "generated_at": utcnow_aware().isoformat(),
         "totals": {
             "authors_total": total,
             "issue_count": issue_count,

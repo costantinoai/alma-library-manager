@@ -22,7 +22,7 @@ from alma.core.paper_groups import (
 from alma.core.paper_tiers import promote_to_full, schedule_hydration_after_promotion
 from alma.core.paper_updates import record_hand_edits
 from alma.core.sql_helpers import standalone_paper_sql, table_exists
-from alma.core.time import utcnow
+from alma.core.time import utcnow, utcnow_aware
 from alma.core.utils import (
     normalize_doi,
     normalize_title_key,
@@ -905,7 +905,7 @@ def restored_save_time(value: str) -> str:
     except ValueError as exc:
         raise ValueError(f"added_at {value!r} is not an ISO date-time") from exc
     aware = parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
-    if aware > datetime.now(timezone.utc):
+    if aware > utcnow_aware():
         raise ValueError(f"added_at {value!r} is in the future")
     return text
 

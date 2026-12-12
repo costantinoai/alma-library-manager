@@ -32,7 +32,7 @@ from typing import Any, Literal
 from alma.application import connection_status
 from alma.core import addons
 from alma.core.sql_helpers import standalone_paper_sql, table_exists
-from alma.core.time import parse_utc
+from alma.core.time import parse_utc, utcnow_aware
 from alma.services.health import EMBEDDINGS_READY_THRESHOLD
 
 logger = logging.getLogger(__name__)
@@ -553,7 +553,7 @@ def assess(db: sqlite3.Connection, *, now: datetime | None = None) -> list[dict[
     if not table_exists(db, "operation_status"):
         return []
 
-    moment = now or datetime.now(timezone.utc)
+    moment = now or utcnow_aware()
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=timezone.utc)
 

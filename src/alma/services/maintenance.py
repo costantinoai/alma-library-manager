@@ -39,14 +39,14 @@ import time
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, fields
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Any
 
 from alma.application import materialized_views as mv
 from alma.application.discovery.frontier import DEFAULT_BUILD_LIMIT as FRONTIER_WINDOW
 from alma.core.author_identity import author_operation_key
 from alma.core.operations.batch_outcome import batch_outcome
-from alma.core.time import utcnow
+from alma.core.time import utcnow, utcnow_aware
 from alma.services import health as health_service
 from alma.services.maintenance_contracts import (
     MaintenanceAssessmentError,
@@ -2639,7 +2639,7 @@ def list_operations(
                 }
             )
     return {
-        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "generated_at": utcnow_aware().isoformat(),
         "recommended_next": recommended,
         "stages": stages,
         "operations": operations,
@@ -3428,7 +3428,7 @@ def _schedule_converge_retry_after_quota_reset(
 
     from alma.api.scheduler import get_scheduler
 
-    now = datetime.now(timezone.utc)
+    now = utcnow_aware()
     run_at = (now + timedelta(days=1)).replace(hour=0, minute=5, second=0, microsecond=0)
     get_scheduler().add_job(
         schedule_onboarding_convergence,

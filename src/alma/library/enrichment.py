@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-import time
 
 from alma.application.ingest import (
     IngestItem,
@@ -24,7 +23,7 @@ from alma.core.author_names import same_person_name
 from alma.core.db_write import write_section
 from alma.core.operations.batch_outcome import batch_outcome
 from alma.core.resolution import pick_same_person
-from alma.core.time import utcnow_iso
+from alma.core.time import utcnow, utcnow_iso
 from alma.core.utils import normalize_openalex_id
 from alma.openalex.client import (
     _ensure_schema,
@@ -54,7 +53,7 @@ def _set_openalex_resolution_status(
             openalex_resolution_updated_at = ?
         WHERE id = ?
         """,
-        (status, (reason or "")[:1000], time.strftime("%Y-%m-%dT%H:%M:%SZ"), paper_id),
+        (status, (reason or "")[:1000], utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"), paper_id),
     )
 
 

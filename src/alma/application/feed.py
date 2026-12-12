@@ -10,7 +10,7 @@ import uuid
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import as_completed
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 
 from alma.application.feed_query_language import (
     FeedQuerySyntaxError,
@@ -765,7 +765,7 @@ def feed_new_window(
     bounded interval rather than being folded into one overly broad cutoff.
     """
     recent_cutoff = (
-        (now or datetime.now(timezone.utc).replace(tzinfo=None))
+        (now or utcnow())
         - timedelta(hours=FEED_NEW_LOOKBACK_HOURS)
     ).isoformat()
     latest_start, latest_finish = latest_feed_fetch_window(db)
@@ -841,7 +841,7 @@ def count_new_feed_items(
     action that hides a Feed paper.
     """
     inbox_cutoff = (
-        (now or datetime.now(timezone.utc).replace(tzinfo=None))
+        (now or utcnow())
         - timedelta(days=int(since_days))
     ).isoformat()
     try:

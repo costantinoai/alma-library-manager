@@ -14,7 +14,7 @@ from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from dataclasses import replace as replace_fields
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any
 
 from alma.core.keywords import coerce_stored_value, parse_keywords
@@ -29,6 +29,7 @@ from alma.core.sql_helpers import (
     not_rejected_sql,
     standalone_paper_sql_for_db,
 )
+from alma.core.time import utcnow_aware
 from alma.core.topics import DEFAULT_TOPIC_SCORE, topic_relevance
 from alma.core.utils import float_or_none
 
@@ -255,7 +256,7 @@ def load_paper_verdict_sources(
         card (if any) supplied the winning statement. An undone event is
         deleted, so the winner is then whatever stood before it.
     """
-    now = datetime.now(timezone.utc)
+    now = utcnow_aware()
     verdicts, settled, saved = _event_verdicts(
         db, paper_ids, now=now, half_life_days=half_life_days, max_age_days=max_age_days
     )
@@ -1092,7 +1093,7 @@ def _project_author_feedback(
     except sqlite3.OperationalError:
         rows = []
 
-    now = datetime.now(timezone.utc)
+    now = utcnow_aware()
     for row in rows:
         oid = str(row["openalex_id"] or "").strip()
         if not oid:

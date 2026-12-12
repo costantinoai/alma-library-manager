@@ -702,13 +702,13 @@ def get_fetch_year() -> int | None:
     Returns:
         int: Year to fetch from (inclusive), or None for full history.
     """
-    from datetime import datetime
+    from alma.core.time import localnow
 
     backend = get_backend()
     if backend == "openalex" and get_fetch_full_history():
         return None
     year = get_from_year()
-    return year if year is not None else datetime.now().year
+    return year if year is not None else localnow().year
 
 
 def get_openalex_email() -> str | None:

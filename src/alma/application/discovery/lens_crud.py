@@ -19,7 +19,7 @@ import math
 import sqlite3
 import uuid
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Any
 
 from alma.application import library as library_app
@@ -113,7 +113,7 @@ def mark_lens_seen(
     when: str | None = None,
 ) -> str:
     """Stamp one rendered lens. Caller owns the gated write unit."""
-    stamp = when or datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+    stamp = when or utcnow().isoformat()
     upsert_setting(db, f"{DISCOVERY_LENS_SEEN_PREFIX}{lens_id}", stamp)
     return stamp
 

@@ -29,7 +29,6 @@ import logging
 import os
 import re
 import sqlite3
-from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -67,7 +66,7 @@ from alma.core.secrets import (
 )
 from alma.core.sql_helpers import table_exists
 from alma.core.sqlite_config import SQLITE_CONNECT_TIMEOUT_S, apply_busy_timeout
-from alma.core.time import utcnow
+from alma.core.time import utcnow, utcnow_aware
 from alma.openalex.http import get_client as get_openalex_client
 from alma.openalex.http import reset_client as reset_openalex_client
 
@@ -96,7 +95,7 @@ def _archive_timestamp() -> str:
     archive keys — two rotations in the same wall-clock second otherwise
     share a key and silently lose the intermediate value.
     """
-    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+    return utcnow_aware().strftime("%Y%m%dT%H%M%S_%fZ")
 
 
 def _try_write_dotenv_rotation(env_key: str, new_value: str, previous: str) -> None:

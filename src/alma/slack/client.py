@@ -18,12 +18,12 @@ import os
 import re
 import threading
 import time
-from datetime import datetime, timezone
 from functools import lru_cache
 from types import SimpleNamespace
 from typing import Any
 
 from alma.core.author_names import parse_author_names
+from alma.core.time import utcnow_aware
 from alma.core.url_safety import web_link
 
 logger = logging.getLogger(__name__)
@@ -626,7 +626,7 @@ class SlackNotifier:
             blocks.append({"type": "divider"})
 
         # Footer with timestamp
-        now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        now = utcnow_aware().strftime("%Y-%m-%d %H:%M UTC")
         blocks.append(
             {
                 "type": "context",

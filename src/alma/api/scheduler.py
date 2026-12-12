@@ -52,7 +52,7 @@ from alma.core.concurrency import enter_job_fanout
 from alma.core.db_write import save_stray_write, write_section
 from alma.core.operations.batch_outcome import settle_batch_fields
 from alma.core.redaction import redact_sensitive_data, redact_sensitive_text
-from alma.core.time import utcnow
+from alma.core.time import machine_now, utcnow
 from alma.core.utils import json_dumps_safe
 
 logger = logging.getLogger(__name__)
@@ -2238,7 +2238,7 @@ def setup_scheduler() -> None:
         anchored_next_run("health_snapshot_periodic", timedelta(minutes=floor_minutes)) is None
     )
     register_cadence_job(
-        sched, "health_snapshot_periodic", next_run_time=datetime.now(timezone.utc) if floor_due else None
+        sched, "health_snapshot_periodic", next_run_time=machine_now() if floor_due else None
     )
     if not floor_due:
         request_refresh(delay_seconds=0)
@@ -2289,7 +2289,7 @@ def setup_scheduler() -> None:
     register_cadence_job(
         sched,
         "warm_taste_caches",
-        next_run_time=datetime.now(timezone.utc) + timedelta(seconds=_TASTE_WARM_START_DELAY_S),
+        next_run_time=machine_now() + timedelta(seconds=_TASTE_WARM_START_DELAY_S),
     )
     from alma.core.sql_helpers import set_taste_warm_requester
 
@@ -2301,7 +2301,7 @@ def setup_scheduler() -> None:
     register_cadence_job(
         sched,
         "library_signal_refresh",
-        next_run_time=datetime.now(timezone.utc) + timedelta(seconds=_LIBRARY_SIGNAL_START_DELAY_S),
+        next_run_time=machine_now() + timedelta(seconds=_LIBRARY_SIGNAL_START_DELAY_S),
     )
 
     # -- Discovery recommendation refresh (interval, opt-in) --------------
@@ -2465,7 +2465,7 @@ def _request_taste_warm() -> None:
     try:
         if sched is None:
             raise JobLookupError("warm_taste_caches")
-        sched.modify_job("warm_taste_caches", next_run_time=datetime.now(timezone.utc))
+        sched.modify_job("warm_taste_caches", next_run_time=machine_now())
     except JobLookupError:
         # Cadence off or the scheduler is down: the read keeps the value it
         # has, and the TTL bounds how stale it can get.
@@ -3923,7 +3923,7 @@ def run_job_later(job_id: str, func: Callable[[], object], *, delay_seconds: flo
     (`job_envelope.schedule_with_envelope(start_after=...)`). The job's row is
     the caller's to write (``scheduled``, with ``result.resume_at``).
     """
-    run_at = datetime.now() + timedelta(seconds=max(1.0, float(delay_seconds)))
+    run_at = machine_now() + timedelta(seconds=max(1.0, float(delay_seconds)))
     get_scheduler().add_job(
         _start_after_clock,
         trigger=DateTrigger(run_date=run_at),
@@ -4102,7 +4102,7 @@ def schedule_immediate(job_id: str, func, *args, **kwargs) -> bool:
 
     sched.add_job(
         _wrapped,
-        trigger=DateTrigger(run_date=datetime.now()),
+        trigger=DateTrigger(run_date=machine_now()),
         id=job_id,
         replace_existing=True,
     )

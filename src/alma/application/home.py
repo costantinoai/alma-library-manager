@@ -23,6 +23,7 @@ from alma.application import materialized_views as mv
 from alma.application.discovery import lens_crud
 from alma.core import addons
 from alma.core.sql_helpers import standalone_paper_sql, table_exists
+from alma.core.time import utcnow_aware
 from alma.services import author_attention
 from alma.services import health as health_service
 
@@ -52,7 +53,7 @@ def _window(
     except (ZoneInfoNotFoundError, ValueError) as exc:
         raise ValueError(f"Unknown IANA timezone: {timezone_name}") from exc
 
-    current = now or datetime.now(timezone.utc)
+    current = now or utcnow_aware()
     if current.tzinfo is None:
         current = current.replace(tzinfo=timezone.utc)
     local_now = current.astimezone(zone)
@@ -90,7 +91,7 @@ def _local_days(
     instead of smearing every bucket after it.
     """
     zone = ZoneInfo(timezone_name)
-    current = now or datetime.now(timezone.utc)
+    current = now or utcnow_aware()
     if current.tzinfo is None:
         current = current.replace(tzinfo=timezone.utc)
     today = current.astimezone(zone).date()
@@ -296,7 +297,7 @@ def build_daily_brief(
     user_row = db.execute("SELECT value FROM discovery_settings WHERE key = 'user.name'").fetchone()
 
     return {
-        "generated_at": (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat(),
+        "generated_at": (now or utcnow_aware()).astimezone(timezone.utc).isoformat(),
         "day_start": day_start_api,
         "timezone": timezone_name,
         "user_name": str((user_row["value"] if user_row else "") or "").strip() or None,

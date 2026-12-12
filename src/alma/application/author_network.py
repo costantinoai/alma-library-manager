@@ -46,6 +46,7 @@ from alma.core.operations.batch_outcome import batch_outcome
 from alma.core.rotation import RotationWindow, load_cursor, save_cursors, take_window
 from alma.core.scoring_math import redistributed_composite
 from alma.core.sql_helpers import standalone_paper_sql, taste_paper_sql
+from alma.core.time import utcnow_aware
 from alma.core.utils import normalize_doi
 from alma.openalex import client as openalex_client
 
@@ -156,7 +157,7 @@ def is_cache_stale(
         return True
     if exp.tzinfo is None:
         exp = exp.replace(tzinfo=timezone.utc)
-    return datetime.now(timezone.utc) >= exp
+    return utcnow_aware() >= exp
 
 
 def _write_cache(
@@ -176,7 +177,7 @@ def _write_cache(
     `lessons.md` "Background jobs must release writer lock").
     """
 
-    now = datetime.now(timezone.utc)
+    now = utcnow_aware()
     expires = now + timedelta(hours=ttl_hours)
     db.execute(
         """
@@ -507,7 +508,7 @@ def refresh_openalex_related_network(
         window = _select_seed_authors(conn)
         seeds = list(window.picked)
         ttl = AUTHOR_SUGGESTION_CACHE_TTL_HOURS
-        now_dt = datetime.now(timezone.utc)
+        now_dt = utcnow_aware()
 
         if not seeds:
             with write_section(conn, label="author network: openalex empty cache"):
@@ -669,7 +670,7 @@ def refresh_s2_related_network(
         window = _select_seed_dois(conn)
         seeds = list(window.picked)
         ttl = AUTHOR_SUGGESTION_CACHE_TTL_HOURS
-        now_dt = datetime.now(timezone.utc)
+        now_dt = utcnow_aware()
 
         if not seeds:
             with write_section(conn, label="author network: s2 empty cache"):

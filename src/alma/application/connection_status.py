@@ -54,7 +54,7 @@ import secrets as secrets_module
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Any, Literal
 
 import requests
@@ -76,7 +76,7 @@ from alma.core.secrets import (
     get_secret,
     set_secret,
 )
-from alma.core.time import parse_utc, utcnow
+from alma.core.time import parse_utc, utcnow, utcnow_aware
 
 logger = logging.getLogger(__name__)
 
@@ -414,7 +414,7 @@ def assess_connection(
     ``outage`` is :func:`core.call_log.egress_down` read once by the caller,
     since it is the same for every dependency.
     """
-    moment = now or datetime.now(timezone.utc)
+    moment = now or utcnow_aware()
     reading = connection.read(db)
 
     used = last_conclusive_run(db, connection.job_prefixes) if connection.job_prefixes else None
@@ -971,7 +971,7 @@ def get_connection(connection_id: str) -> Connection:
 
 def assess(db: sqlite3.Connection, *, now: datetime | None = None) -> list[dict[str, Any]]:
     """One record per dependency. Pure local read, safe on a hot path."""
-    moment = now or datetime.now(timezone.utc)
+    moment = now or utcnow_aware()
     outage = egress_down(db)
     return [
         assess_connection(db, connection, outage=outage, now=moment) for connection in connections()

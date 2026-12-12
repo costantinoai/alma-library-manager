@@ -13,13 +13,13 @@ import logging
 import sqlite3
 import threading
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from functools import partial
 from typing import Any
 
 from alma.api.scheduler import BOOKKEEPING_OPERATION_PREFIXES, owns_job_thread
 from alma.application import materialized_views as mv
-from alma.core.time import utcnow
+from alma.core.time import machine_now, utcnow
 from alma.services import health as health_service
 
 logger = logging.getLogger(__name__)
@@ -262,7 +262,7 @@ def rebuild_all(
         finally:
             with _rebuild_state_lock:
                 _rebuild_running = False
-                _last_rebuild_finished_at = datetime.now(timezone.utc)
+                _last_rebuild_finished_at = machine_now()
                 run_again = _rebuild_requested_again
                 _rebuild_requested_again = False
             if run_again:
@@ -392,7 +392,7 @@ def request_refresh(*, delay_seconds: int = 2) -> None:
             return
         if scheduler.get_job(HEALTH_REFRESH_JOB_ID) is not None:
             return  # one is already pending; it will see this change too
-        run_at = datetime.now(timezone.utc) + timedelta(seconds=max(0, int(delay_seconds)))
+        run_at = machine_now() + timedelta(seconds=max(0, int(delay_seconds)))
         # The gap coalesces bursts of mutations and job ends (delay > 0). A
         # refresh asked for now (startup warm-up, delay 0) does not wait.
         if last_finished is not None and delay_seconds > 0:

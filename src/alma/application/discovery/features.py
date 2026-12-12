@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import math
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any
+
+from alma.core.time import utcnow_aware
 
 from .value_keys import candidate_value_keys
 
@@ -99,7 +101,7 @@ def build_feature_snapshot(
     counterfactual evaluation.
     """
 
-    feature_timestamp = timestamp or datetime.now(timezone.utc).isoformat()
+    feature_timestamp = timestamp or utcnow_aware().isoformat()
     breakdown = candidate.get("score_breakdown") or {}
     reward: dict[str, dict] = {}
     retrieval_breakdown = candidate.get("retrieval_score_breakdown") or {}

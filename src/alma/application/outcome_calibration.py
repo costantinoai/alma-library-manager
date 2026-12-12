@@ -13,10 +13,10 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 
 from alma.core.scoring_math import age_decay, clamp
 from alma.core.scoring_math import days_since as _days_since
+from alma.core.time import utcnow_aware
 
 # Bayesian priors. α=β means the prior peaks at 0.5 (no opinion); a
 # higher sum means more "data" is needed to move the smoothed estimate
@@ -88,7 +88,7 @@ def compute_author_bucket_calibration(
     author rail suggestions don't write into it.
     """
     out = OutcomeCalibration()
-    now = datetime.now(timezone.utc)
+    now = utcnow_aware()
 
     # Positive outcomes — every follow logged through the rail.
     try:

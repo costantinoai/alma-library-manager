@@ -28,7 +28,7 @@ from alma.core.db_write import run_write_unit, write_section
 from alma.core.operations.activity import record_foreground_action
 from alma.core.sql_helpers import standalone_paper_sql
 from alma.core.sqlite_backup import online_sqlite_backup
-from alma.core.time import utcnow
+from alma.core.time import localnow, utcnow
 
 logger = logging.getLogger(__name__)
 
@@ -145,7 +145,7 @@ def _create_backup() -> dict:
     backups_path = _backups_dir()
     backups_path.mkdir(parents=True, exist_ok=True)
 
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    timestamp = localnow().strftime("%Y%m%d_%H%M%S")
     db_src = get_db_path()
 
     raw_size = db_src.stat().st_size if db_src.exists() else 0

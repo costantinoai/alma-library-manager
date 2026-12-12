@@ -43,7 +43,6 @@ import sqlite3
 import threading
 from collections import Counter
 from collections.abc import Callable, Mapping
-from datetime import datetime, timezone
 from typing import Any
 
 from alma.core.author_identity import canonical_author_oid
@@ -59,6 +58,7 @@ from alma.core.fetch_outcome import SourceRequestError
 from alma.core.operations.batch_outcome import batch_outcome
 from alma.core.paper_groups import is_standalone_paper
 from alma.core.sql_helpers import standalone_paper_sql
+from alma.core.time import utcnow_aware
 from alma.core.utils import (
     normalize_openalex_id,
 )
@@ -165,7 +165,7 @@ def compute_author_centroid(
             return None
     if not model:
         return None
-    read_at = datetime.now(timezone.utc).isoformat()
+    read_at = utcnow_aware().isoformat()
     try:
         rows = conn.execute(
             f"""
@@ -877,7 +877,7 @@ def refresh_author_works_and_vectors(
         # rebuild fight this thread for the GIL (measured 2026-10-31), and the
         # gate stays held for all of it. Several authors take turns on the gate,
         # so a foreground write can wait out several windows in a row.
-        now_iso = datetime.now(timezone.utc).isoformat()
+        now_iso = utcnow_aware().isoformat()
         new_paper_ids: list[str] = []
         author_display = str((profile.value("name") if profile is not None else "") or "").strip()
 
@@ -1031,7 +1031,7 @@ def _record_seed_attempt(
                     declared_works,
                     local_papers,
                     reason[:500],
-                    datetime.now(timezone.utc).isoformat(),
+                    utcnow_aware().isoformat(),
                 ),
             )
     except sqlite3.OperationalError as exc:
@@ -1205,7 +1205,7 @@ def seed_papers_for_author(
     # (finding C-5, 2026-07-26). Walking the cursor also makes exhaustion
     # PROVABLE — see `catalogue_walked` below.
     needed = target_papers - existing
-    now_iso = datetime.now(timezone.utc).isoformat()
+    now_iso = utcnow_aware().isoformat()
     landed: list[str] = []
     pages_read = 0
     catalogue_walked = False
