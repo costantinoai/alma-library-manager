@@ -4110,8 +4110,13 @@ export function getFeedSettings(): Promise<FeedSettings> {
   return api.get<FeedSettings>('/feed/settings')
 }
 
-export function updateFeedSettings(body: FeedSettings): Promise<FeedSettings> {
-  return api.put<FeedSettings>('/feed/settings', body)
+/** The stored settings; `reschedule_error` says the live schedule did not follow them. */
+export interface FeedSettingsUpdate extends FeedSettings {
+  reschedule_error: string | null
+}
+
+export function updateFeedSettings(body: FeedSettings): Promise<FeedSettingsUpdate> {
+  return api.put<FeedSettingsUpdate>('/feed/settings', body)
 }
 
 /** Background-ops governance knobs (task 37): GET/PUT /health/governance. */

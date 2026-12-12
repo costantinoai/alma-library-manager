@@ -52,6 +52,10 @@ export function FeedAutoRefreshCard() {
       }),
     onSuccess: async (saved) => {
       await invalidateQueries(queryClient, ['feed-settings'], ['activity-operations'])
+      if (saved.reschedule_error) {
+        errorToast('Saved, but the schedule did not change', saved.reschedule_error)
+        return
+      }
       toast({
         title: 'Feed auto-refresh updated',
         description: saved.auto_refresh_enabled

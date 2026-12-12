@@ -49,6 +49,12 @@ class FeedSettings(BaseModel):
     refresh_interval_hours: int = Field(6, ge=0, le=168)
 
 
+class FeedSettingsUpdateResponse(FeedSettings):
+    """The stored settings, and why the live schedule could not follow them (else None)."""
+
+    reschedule_error: str | None = None
+
+
 @router.get("/settings", response_model=FeedSettings, summary="Get feed auto-refresh settings")
 def get_feed_settings(db: sqlite3.Connection = Depends(get_db)):
     """Return the feed inbox auto-refresh opt-in + interval."""
@@ -59,7 +65,11 @@ def get_feed_settings(db: sqlite3.Connection = Depends(get_db)):
     )
 
 
-@router.put("/settings", response_model=FeedSettings, summary="Update feed auto-refresh settings")
+@router.put(
+    "/settings",
+    response_model=FeedSettingsUpdateResponse,
+    summary="Update feed auto-refresh settings",
+)
 def update_feed_settings(
     body: FeedSettings,
     db: sqlite3.Connection = Depends(get_db),
@@ -69,7 +79,9 @@ def update_feed_settings(
 
     The two KV upserts run in one gated write unit (SQLite write discipline);
     rescheduling happens after the commit so the live scheduler matches the new
-    setting without a restart.
+    setting without a restart. A reschedule that fails leaves the settings
+    stored and says so in ``reschedule_error`` (and a WARNING): the scheduler
+    still runs the old interval until the next restart or save.
     """
     def _apply() -> None:
         lens_crud.upsert_setting(db, "schedule.feed_refresh_enabled", str(body.auto_refresh_enabled).lower())
@@ -77,14 +89,16 @@ def update_feed_settings(
 
     run_write_unit(db, _apply, label="feed_settings_update")
 
+    reschedule_error: str | None = None
     try:
         from alma.api.scheduler import reschedule_feed_refresh
 
         reschedule_feed_refresh(body.auto_refresh_enabled, body.refresh_interval_hours)
-    except Exception as e:
-        logger.debug("Could not reschedule feed refresh job: %s", e)
+    except Exception as exc:
+        logger.warning("Could not reschedule the feed refresh job: %s", exc)
+        reschedule_error = str(exc)
 
-    return body
+    return FeedSettingsUpdateResponse(**body.model_dump(), reschedule_error=reschedule_error)
 
 
 def _queue_feed_refresh(
