@@ -379,6 +379,9 @@ def merge_candidate(
     if candidate_key not in merged or merged[candidate_key]["score"] < score:
         merged[candidate_key] = {
             "id": uuid.uuid4().hex,
+            # The stored paper a corpus candidate is (None for a network one),
+            # so the result opens its detail panel.
+            "paper_id": candidate.get("paper_id") or None,
             "source_type": source_type,
             "source_key": source_key,
             "title": (candidate.get("title") or "").strip(),
@@ -416,8 +419,6 @@ def _dense_fallback_candidates(
     conn: sqlite3.Connection,
     seed_papers: list[dict],
     *,
-    skip_titles: set[str],
-    skip_keys: set[str],
     limit: int,
 ) -> list[dict]:
     """Nearest-neighbour fallback over `publication_embeddings`.
@@ -425,8 +426,11 @@ def _dense_fallback_candidates(
     Used when the network channels (OpenAlex + S2) all return empty for
     a `discover_similar` query — typically because every plausible
     candidate is already in the Library or already on the recommendations
-    table. Returns candidates in the same merge-shape the rest of the
-    engine emits.
+    table. Every row here is a corpus paper, so the "already known" skip
+    sets of the network channels do not apply: the SQL keeps the papers
+    Discovery may still propose (not in the Library, not judged), and the
+    seeds themselves are left out. Returns candidates in the same merge
+    shape the rest of the engine emits, each with its ``paper_id``.
     """
     if not sim_module.has_active_embeddings(conn):
         return []
@@ -472,10 +476,7 @@ def _dense_fallback_candidates(
         if not paper_id or paper_id in seed_ids:
             continue
         row_dict = dict(row)
-        title_lower = (row_dict.get("title") or "").strip().lower()
-        if not title_lower or title_lower in skip_titles:
-            continue
-        if canonical_candidate_key(row_dict) in skip_keys:
+        if not (row_dict.get("title") or "").strip():
             continue
         try:
             from alma.core.vector_blob import decode_vector
@@ -720,20 +721,15 @@ def _discover_similar_with_meta_and_conn(
     # external lookups all hit the skip sets. Per `tasks/14` T2 plan +
     # D-AUDIT-4 resolution.
     if not merged:
-        fallback = _dense_fallback_candidates(
-            conn,
-            seed_papers,
-            skip_titles=skip_titles,
-            skip_keys=skip_keys,
-            limit=max(limit, per_strategy),
-        )
+        fallback = _dense_fallback_candidates(conn, seed_papers, limit=max(limit, per_strategy))
         if fallback:
             meta["dense_fallback_used"] = True
             for candidate in fallback:
+                # Corpus papers: no "already known" skip set (see the fallback).
                 merge_candidate(
                     merged,
-                    skip_titles,
-                    skip_keys,
+                    set(),
+                    set(),
                     candidate,
                     source_type="dense_fallback",
                     source_key="specter2_centroid",
