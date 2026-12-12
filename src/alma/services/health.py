@@ -10,9 +10,9 @@ there is one code path per number = consistency by construction.
 It is **pure-read derivation** — no new tables. It reuses the existing
 building blocks rather than reinventing them:
 - ``corpus_rehydrate.build_enrichment_status`` — per-field missing counts.
-- ``embedding_chain._count_s2_fetch_candidates`` / ``_count_local_specter2_candidates``
-  — counts that mirror the actual repair SELECTs (so a shown count equals
-  the work a repair would do).
+- ``embedding_chain.count_s2_fetch_candidates`` and
+  ``embeddings.count_local_embed_candidates`` — counts that mirror the actual
+  repair SELECTs (so a shown count equals the work a repair would do).
 - the active-embedding-model coverage formula used by ``graphs.py``.
 
 Each emitted **dimension** carries not just the metric but the
@@ -950,13 +950,14 @@ def assess_corpus(conn: sqlite3.Connection) -> dict[str, Any]:
     Reuses ``build_enrichment_status`` + the candidate counts + coverage so
     every number reconciles with the surfaces that compute them today.
     """
+    from alma.discovery.semantic_scholar import S2_SPECTER2_MODEL
     from alma.services.corpus_rehydrate import build_enrichment_status
     from alma.services.embedding_chain import (
-        _count_local_specter2_candidates,
-        _count_s2_fetch_candidates,
-        _count_s2_fetch_terminal,
-        _count_s2_recheck_waiting,
+        count_s2_fetch_candidates,
+        count_s2_fetch_terminal,
+        count_s2_recheck_waiting,
     )
+    from alma.services.embeddings import LOCAL_EMBED_MAX_ATTEMPTS, count_local_embed_candidates
 
     # H-2: every assessor runs through _safe_assess, so a failure becomes a typed
     # ``error`` dimension (loud in the log, count=None in the UI) — never a
@@ -972,11 +973,20 @@ def assess_corpus(conn: sqlite3.Connection) -> dict[str, Any]:
     # pending instead of flagging a warning the op can never move.
     exhausted_by_field = enr.get("exhausted") or {}
     coverage = embedding_coverage(conn)  # carries its own ``error`` flag (assessed below)
-    s2_missing, s2_ok = _safe_assess("s2_fetch_candidates", lambda: _count_s2_fetch_candidates(conn))
-    s2_terminal, _ = _safe_assess("s2_fetch_terminal", lambda: _count_s2_fetch_terminal(conn))
-    s2_asked_later, _ = _safe_assess("s2_recheck_waiting", lambda: _count_s2_recheck_waiting(conn))
+    s2_missing, s2_ok = _safe_assess("s2_fetch_candidates", lambda: count_s2_fetch_candidates(conn))
+    s2_terminal, _ = _safe_assess("s2_fetch_terminal", lambda: count_s2_fetch_terminal(conn))
+    s2_asked_later, _ = _safe_assess("s2_recheck_waiting", lambda: count_s2_recheck_waiting(conn))
+    # The local fill's own selector: what it embeds, and what it leaves out
+    # because the paper failed too often with its current text.
     local_computable, local_ok = _safe_assess(
-        "local_specter2_candidates", lambda: _count_local_specter2_candidates(conn)
+        "local_specter2_candidates",
+        lambda: count_local_embed_candidates(conn, scope="missing", model=S2_SPECTER2_MODEL),
+    )
+    local_failed, _ = _safe_assess(
+        "local_specter2_failed",
+        lambda: count_local_embed_candidates(
+            conn, scope="missing", model=S2_SPECTER2_MODEL, failed=True
+        ),
     )
     # The paper-group check reads the repair's own preview, so the check, the
     # operation's pending count and the run agree on one selector: relationship
@@ -1020,10 +1030,13 @@ def assess_corpus(conn: sqlite3.Connection) -> dict[str, Any]:
         "title_resolution_queued", lambda: count_remaining_eligible(conn, queued_only=True)
     )
     s2_queued, _ = _safe_assess(
-        "s2_fetch_queued", lambda: _count_s2_fetch_candidates(conn, queued_only=True)
+        "s2_fetch_queued", lambda: count_s2_fetch_candidates(conn, queued_only=True)
     )
     local_queued, _ = _safe_assess(
-        "local_specter2_queued", lambda: _count_local_specter2_candidates(conn, queued_only=True)
+        "local_specter2_queued",
+        lambda: count_local_embed_candidates(
+            conn, scope="missing", model=S2_SPECTER2_MODEL, queued_only=True
+        ),
     )
     uncovered_queued, _ = _safe_assess(
         "coverage_queued", lambda: _count_uncovered_queued(conn)
@@ -1335,11 +1348,19 @@ def assess_corpus(conn: sqlite3.Connection) -> dict[str, Any]:
                 "has no vector for. Papers missing a title or abstract can't be embedded "
                 "at all; fix those via metadata rehydration first (see the missing-abstract "
                 "/ missing-title gaps above)."
+                + (
+                    f" {local_failed} more failed {LOCAL_EMBED_MAX_ATTEMPTS} times with their "
+                    "current title and abstract; they are tried again when that text changes."
+                    if local_failed
+                    else ""
+                )
                 if local_ok
                 else unmeasured_reason(local_ok, what="Papers that can be embedded locally")
             ),
             impact="Covers papers Semantic Scholar can't supply a vector for.",
             repair_task="embedding",
+            # Failed with their current text: the fill leaves them out until it changes.
+            exhausted=local_failed or None,
         )
     )
 
@@ -1420,9 +1441,12 @@ def assess_corpus(conn: sqlite3.Connection) -> dict[str, Any]:
 # (ledger 120 step 2): a wait that ends changes no row.
 # v18→v19: the paper-group dimension reads the repair preview and is always
 # emitted (task 117 item 4, bug 3).
+# v19→v20: the local-embedding dimension reads the fill's selector and carries
+# the failed-out papers as its no-fix slice. A failed attempt updates its row
+# in place (the attempt count), so the latest fetch-status time is an input.
 _HEALTH_CORPUS_FINGERPRINT_SQL = f"""
     SELECT
-      'health-logic-v19',
+      'health-logic-v20',
       (SELECT COUNT(*) FROM papers p WHERE {maintained_paper_sql('p')}),
       (SELECT COALESCE(MAX(updated_at),'') FROM papers),
       (SELECT COUNT(*) FROM paper_enrichment_status),
@@ -1430,6 +1454,7 @@ _HEALTH_CORPUS_FINGERPRINT_SQL = f"""
       (SELECT COUNT(*) FROM publication_embeddings pe
          JOIN papers p ON p.id = pe.paper_id WHERE {maintained_paper_sql('p')}),
       (SELECT COUNT(*) FROM publication_embedding_fetch_status),
+      (SELECT COALESCE(MAX(updated_at),'') FROM publication_embedding_fetch_status),
       (SELECT COALESCE(MAX(value),'') FROM discovery_settings WHERE key LIKE '%embedding_model%'),
       {s2_passed_clocks_sql()}
 """
@@ -2004,12 +2029,6 @@ _DIMENSION_PREDICATES: dict[str, str] = {
         f"{_HAS_OA} AND NOT EXISTS "
         "(SELECT 1 FROM publication_references pr WHERE pr.paper_id = p.id)"
     ),
-    "embeddings.local_computable": (
-        "NOT EXISTS (SELECT 1 FROM publication_embeddings pe "
-        f"WHERE pe.paper_id = p.id AND pe.model = '{_SPECTER2_MODEL}') "
-        "AND COALESCE(NULLIF(TRIM(p.title), ''), '') <> '' "
-        "AND COALESCE(NULLIF(TRIM(p.abstract), ''), '') <> ''"
-    ),
 }
 
 # Short, dimension-specific "what's wrong with this row" label.
@@ -2192,11 +2211,37 @@ def dimension_items(
             logger.error("dimension_items drilldown %r failed: %s", key, exc, exc_info=True)
             return []
 
+    if key == "embeddings.local_computable":
+        # The local fill's own selector, in its order of work, so the list is
+        # exactly what the count and the next fill take.
+        from alma.discovery.semantic_scholar import S2_SPECTER2_MODEL
+        from alma.services.embeddings import local_embed_candidates
+
+        try:
+            ids = [
+                str(row["id"])
+                for row in local_embed_candidates(
+                    conn, scope="missing", model=S2_SPECTER2_MODEL, limit=limit, offset=offset
+                )
+            ]
+            by_id = {
+                str(row["paper_id"]): row
+                for row in conn.execute(
+                    f"SELECT {_ITEM_COLUMNS}, '' AS extra FROM papers p "
+                    f"WHERE p.id IN ({','.join('?' for _ in ids)})",
+                    ids,
+                )
+            }
+        except sqlite3.OperationalError as exc:
+            logger.error("dimension_items drilldown %r failed: %s", key, exc, exc_info=True)
+            return []
+        return _project_dimension_rows(key, [by_id[pid] for pid in ids if pid in by_id])
+
     pred = _DIMENSION_PREDICATES.get(key)
     if pred is not None:
-        # Every metadata-gap / local-computable count excludes subordinate and
-        # LIGHT rows (build_enrichment_status + _count_local_specter2_candidates
-        # both use maintained_paper_sql), so the drilldown must too or it won't reconcile
+        # Every metadata-gap count excludes subordinate and LIGHT rows
+        # (build_enrichment_status uses maintained_paper_sql), so the drilldown
+        # must too or it won't reconcile
         # with the headline count (H-1). One injection here gates every simple
         # predicate at once.
         sql = (
@@ -2281,6 +2326,7 @@ def dimension_items_page(
 
 # Valid drilldown keys = simple predicates + the special-cased dims.
 DIMENSION_ITEM_KEYS: frozenset[str] = frozenset(_DIMENSION_PREDICATES) | {
+    "embeddings.local_computable",
     "identity.unresolved",
     "identity.paper_group_integrity",
     "papers.stacked_authorships",

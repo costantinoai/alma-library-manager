@@ -63,7 +63,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from alma.ai.embedding_sources import EMBEDDING_SOURCE_SEMANTIC_SCHOLAR
-from alma.core.db_write import write_section
+from alma.core.db_write import write_in_timed_sections, write_section
 from alma.core.paper_tiers import maintained_paper_sql
 from alma.core.time import utcnow
 from alma.core.utils import normalize_id_list
@@ -235,15 +235,15 @@ def s2_metadata_due_sql(ledger_alias: str = "es", alias: str = "p") -> str:
 
     ``ledger_alias`` is the caller's LEFT JOIN of `paper_enrichment_status` on
     the S2 source and the metadata purpose. Due: no row yet; the row was
-    written for other ids or another field set; enqueued; deferred or
-    "unchanged" with a clock that has passed or was never stored (rows of
-    older versions); or a status this version does not know.
+    written for other ids; enqueued; deferred or "unchanged" with a clock that
+    has passed or was never stored (rows of older versions); or a status this
+    version does not know. A row written for another field set is not due by
+    itself: :func:`rearm_old_s2_fields` re-arms it, declared in Activity.
     """
     es = ledger_alias
     return f"""(
         {es}.paper_id IS NULL
         OR COALESCE({es}.lookup_key, '') != {s2_lookup_key_sql(alias)}
-        OR COALESCE({es}.fields_key, '') != '{S2_FIELDS_KEY}'
         OR COALESCE({es}.status, '') IN ('pending', 'queued')
         OR (
             {es}.status IN ('{RETRYABLE_STATUS}', 'unchanged')
@@ -254,6 +254,69 @@ def s2_metadata_due_sql(ledger_alias: str = "es", alias: str = "p") -> str:
             '{RETRYABLE_STATUS}', 'pending', 'queued'
         )
     )"""
+
+
+FIELDS_REARM_OPERATION_KEY = "papers.s2_fields_rearm"
+"""Activity key of the declared re-arm of S2 rows written for an old field list."""
+_SETTLED_METADATA_STATUSES = ("enriched", "unchanged", "terminal_no_match")
+
+
+def rearm_old_s2_fields(conn: sqlite3.Connection) -> int:
+    """Send settled S2 metadata rows of an old field list back to work, declared in Activity.
+
+    When `S2_FIELDS_KEY` changes (S2 is asked for other fields), a row S2
+    answered under the old list holds less than ALMa now reads. Such rows go
+    back to ``pending`` with a reason naming the new list, and one Activity
+    operation (`FIELDS_REARM_OPERATION_KEY`, through `retry_policy.declare_rearm`)
+    says how many per old list: never a silent mass re-arm (old ledger 107).
+    Only papers the dispatcher asks (upkeep universe, an id S2 takes), so a
+    re-armed row is work it will pick. A row still on its retry clock keeps the
+    clock; its answer is written under the new list. Idempotent: a re-armed row
+    is pending, and its answer carries the current key. Run by the hydration
+    drain before it wakes the dispatcher. Returns the rows re-armed.
+    """
+    from alma.services.retry_policy import declare_rearm
+
+    why = f"rearmed_for_{S2_FIELDS_KEY}"
+    statuses = _sql_list(_SETTLED_METADATA_STATUSES)
+    old_rows_sql = f"""
+        FROM paper_enrichment_status es
+        WHERE es.source = ? AND es.purpose = ?
+          AND COALESCE(es.fields_key, '') != ?
+          AND COALESCE(es.status, '') IN ({statuses})
+          AND EXISTS (
+              SELECT 1 FROM papers p
+              WHERE p.id = es.paper_id AND {maintained_paper_sql('p')} AND {s2_channel_sql('p')}
+          )
+    """
+    params = (S2_SOURCE, METADATA_PURPOSE, S2_FIELDS_KEY)
+    with write_section(conn, label="s2 fields re-arm"):
+        # Count per old list first, for the declaration, then re-arm the same rows.
+        by_old_key = conn.execute(
+            f"SELECT COALESCE(es.fields_key, '') AS old_key, COUNT(*) AS n {old_rows_sql} GROUP BY 1",
+            params,
+        ).fetchall()
+        if by_old_key:
+            conn.execute(
+                f"""
+                UPDATE paper_enrichment_status
+                SET status = 'pending', reason = ?, attempts = 0, next_retry_at = NULL, updated_at = ?
+                WHERE source = ? AND purpose = ?
+                  AND paper_id IN (SELECT es.paper_id {old_rows_sql})
+                """,
+                (why, utcnow().isoformat(), S2_SOURCE, METADATA_PURPOSE, *params),
+            )
+    # After the section closed: the Activity row goes through the scheduler's
+    # own connection, never while this one holds the write lock.
+    rearmed = [(S2_SOURCE, METADATA_PURPOSE, str(row[0]), why, int(row[1])) for row in by_old_key]
+    if rearmed:
+        declare_rearm(
+            operation_key=FIELDS_REARM_OPERATION_KEY,
+            job_prefix="s2_fields_rearm",
+            ledger="Semantic Scholar paper",
+            rearmed_stamps=rearmed,
+        )
+    return sum(stamp[-1] for stamp in rearmed)
 
 
 # ---------------------------------------------------------------------------
@@ -285,6 +348,52 @@ _woken_while_running = False
 """A wake arrived while the job ran: the job starts again when it ends."""
 _slice_lock = threading.Lock()
 """One slice at a time, automatic or scoped: one S2 request in flight per process."""
+
+
+def _job_will_run(job_id: str) -> bool:
+    """Whether the dispatch job ``job_id`` runs (or will run) its body in this process.
+
+    Its worker thread runs it; or it waits, not stopped, for its start clock or
+    for a free worker. A job stopped during its wait, whose clock was dropped (a
+    misfire past the grace time) or lost with a stopped scheduler never reaches
+    `_end_automatic`, so its id must not keep the dispatcher taken (audit 131 A1).
+    """
+    from alma.api.scheduler import get_job_status, has_pending_start_clock, has_running_thread
+
+    if has_running_thread(job_id):
+        return True
+    status = get_job_status(job_id) or {}
+    if status.get("cancel_requested"):
+        return False
+    state = status.get("status")
+    return state == "queued" or (state == "scheduled" and has_pending_start_clock(job_id))
+
+
+def _drop_dead_live_job() -> None:
+    """Forget the live job when it will never run its body; a later wake starts a new one."""
+    global _live_job_id, _woken_while_running
+    job_id = _live_job_id
+    if job_id is None or _job_will_run(job_id):
+        return
+    logger.warning(
+        "S2 dispatch job %s ended without running; the next wake starts a new one", job_id
+    )
+    _live_job_id = None
+    _woken_while_running = False
+
+
+def dispatch_busy() -> bool:
+    """A dispatch job is scheduled or running in this process, or an S2 slice is in flight.
+
+    The one read-only look at the dispatcher's state for other work that gives
+    way to it (the local fill on the CPU, `embeddings`): the live automatic job,
+    while it will still run, and the one-slice-at-a-time lock a scoped run holds too.
+    """
+    if _slice_lock.locked():
+        return True
+    with _lock:
+        _drop_dead_live_job()
+        return _live_job_id is not None
 
 
 def _due_order_sql(ledger_alias: str = "es", alias: str = "p") -> str:
@@ -424,24 +533,24 @@ def _apply_answer(
     slice asks with the new ids. Answers are matched by the id asked.
     """
     from alma.services.s2_vectors import (
-        _lookup_key_for_row,
-        _upsert_fetch_status,
         apply_s2_answer,
         defer_s2_vector,
+        lookup_key_for_row,
         store_s2_no_match,
+        upsert_fetch_status,
     )
 
     paper_id = str(row["id"])
-    lookup_key = _lookup_key_for_row(row)
+    lookup_key = lookup_key_for_row(row)
     current = conn.execute(
         "SELECT semantic_scholar_id, doi FROM papers WHERE id = ?", (paper_id,)
     ).fetchone()
-    if current is None or _lookup_key_for_row(current) != lookup_key:
+    if current is None or lookup_key_for_row(current) != lookup_key:
         return "identity_changed"
     if not lookup_ids:
         # Only a DOI that fails the registry's shape: sending it costs a sure 400.
         # Final until the DOI is rewritten (the id-change trigger clears it).
-        _upsert_fetch_status(
+        upsert_fetch_status(
             conn,
             row=row,
             model=S2_SPECTER2_MODEL,
@@ -641,17 +750,17 @@ def run_slice(
     from alma.application.author_backfill import take_centroid_refresh_counts
     from alma.discovery.semantic_scholar import SemanticScholarBatchError
     from alma.services.s2_vectors import (
-        _fetch_lookup_ids_resilient,
-        _lookup_ids_for_row,
-        _lookup_key_for_row,
         defer_s2_vector,
+        fetch_lookup_ids_resilient,
+        lookup_ids_for_row,
+        lookup_key_for_row,
         max_vector_chunk_papers,
     )
 
     summary: Counter[str] = Counter()
     chunk = max_vector_chunk_papers()
     deadline = time.monotonic() + SLICE_MAX_SECONDS
-    lookup_ids = {str(row["id"]): _lookup_ids_for_row(row) for row in rows}
+    lookup_ids = {str(row["id"]): lookup_ids_for_row(row) for row in rows}
     for start in range(0, len(rows), chunk):
         if (
             summary["requests"] >= SLICE_MAX_REQUESTS
@@ -661,7 +770,7 @@ def run_slice(
             break
         part = rows[start : start + chunk]
         ids = list(dict.fromkeys(item for row in part for item in lookup_ids[str(row["id"])]))
-        fetched, terminal, retryable, stopped = _fetch_lookup_ids_resilient(
+        fetched, terminal, retryable, stopped = fetch_lookup_ids_resilient(
             ids,
             job_id=job_id,
             add_job_log=add_job_log,
@@ -670,25 +779,31 @@ def run_slice(
         summary["requests"] += 1 if ids else 0
         outcomes: Counter[str] = Counter()
         by_parent: dict[str, Counter[str]] = {}
-        take_centroid_refresh_counts()  # count only this unit's refresh
-        with write_section(conn, label="s2_dispatch apply"):
-            for row in part:
-                outcome = _apply_answer(
-                    conn,
-                    row,
-                    lookup_ids=lookup_ids[str(row["id"])],
-                    fetched=fetched,
-                    terminal=terminal,
-                    retryable=retryable,
-                )
-                outcomes[outcome] += 1
-                parent = str(row["requested_by_job_id"] or "")
-                if parent:
-                    by_parent.setdefault(parent, Counter()).update({outcome: 1, "sent": 1})
-                    if outcome not in _ASKED_AGAIN_OUTCOMES:
-                        # A final answer ends the attribution; a deferred paper keeps
-                        # its parent for the request that answers it.
-                        _clear_requester(conn, str(row["id"]))
+        take_centroid_refresh_counts()  # count only this request's refreshes
+
+        def _apply_one(row: sqlite3.Row) -> None:
+            """Write S2's answer for one paper (local only: the request is done)."""
+            outcome = _apply_answer(
+                conn,
+                row,
+                lookup_ids=lookup_ids[str(row["id"])],
+                fetched=fetched,
+                terminal=terminal,
+                retryable=retryable,
+            )
+            outcomes[outcome] += 1
+            parent = str(row["requested_by_job_id"] or "")
+            if parent:
+                by_parent.setdefault(parent, Counter()).update({outcome: 1, "sent": 1})
+                if outcome not in _ASKED_AGAIN_OUTCOMES:
+                    # A final answer ends the attribution; a deferred paper keeps
+                    # its parent for the request that answers it.
+                    _clear_requester(conn, str(row["id"]))
+
+        # One answer holds up to a chunk of papers, each a paper merge, a vector
+        # and two ledger rows: written in sections cut by time, so no section
+        # holds the writer gate for the whole answer (audit 131 A2).
+        write_in_timed_sections(conn, part, _apply_one, label="s2_dispatch apply")
         outcomes["sent"] = len(part)
         summary.update(outcomes)
         summary.update(take_centroid_refresh_counts())
@@ -706,21 +821,26 @@ def run_slice(
             refusal = SemanticScholarBatchError(
                 f"not sent: Semantic Scholar refused the request ({stopped})"
             )
-            with write_section(conn, label="s2_dispatch stop"):
-                for row in rows[start + chunk :]:
-                    current = conn.execute(
-                        "SELECT semantic_scholar_id, doi FROM papers WHERE id = ?",
-                        (str(row["id"]),),
-                    ).fetchone()
-                    if current is None or _lookup_key_for_row(current) != _lookup_key_for_row(row):
-                        continue
-                    defer_s2_vector(
-                        conn,
-                        row=row,
-                        lookup_ids=lookup_ids[str(row["id"])],
-                        exc=refusal,
-                    )
-                    summary["deferred_unsent"] += 1
+
+            def _defer_one(row: sqlite3.Row) -> None:
+                """Give one unsent paper the refusal's clock, if its ids are unchanged."""
+                current = conn.execute(
+                    "SELECT semantic_scholar_id, doi FROM papers WHERE id = ?",
+                    (str(row["id"]),),
+                ).fetchone()
+                if current is None or lookup_key_for_row(current) != lookup_key_for_row(row):
+                    return
+                defer_s2_vector(
+                    conn,
+                    row=row,
+                    lookup_ids=lookup_ids[str(row["id"])],
+                    exc=refusal,
+                )
+                summary["deferred_unsent"] += 1
+
+            write_in_timed_sections(
+                conn, rows[start + chunk :], _defer_one, label="s2_dispatch stop"
+            )
             break
     return summary
 
@@ -824,15 +944,15 @@ def _nothing_due_text(conn: sqlite3.Connection, target_ids: list[str]) -> str:
     So "nothing to do" is not read as "nothing left" (ledger 120 step 2).
     """
     from alma.services.embedding_chain import (
-        _count_s2_fetch_candidates,
-        _count_s2_recheck_waiting,
+        count_s2_fetch_candidates,
+        count_s2_recheck_waiting,
     )
 
     parts = ["No papers are due at Semantic Scholar"]
     if target_ids:
         return parts[0]
-    on_clock = _count_s2_fetch_candidates(conn)
-    later = _count_s2_recheck_waiting(conn)
+    on_clock = count_s2_fetch_candidates(conn)
+    later = count_s2_recheck_waiting(conn)
     if on_clock:
         parts.append(f"{on_clock} wait for its retry time")
     if later:
@@ -869,7 +989,8 @@ def request_s2_dispatch(
     ends; otherwise a job starts `COALESCE_SECONDS` later (``delay_seconds``
     overrides), so arrivals of the same moment go out together. The live job is
     the one THIS process runs: an Activity row left ``running`` by a process
-    that died does not swallow the wake. ``paper_ids`` with ``parent_job_id``:
+    that died does not swallow the wake, nor does a job of this process that
+    will never run its body (`_drop_dead_live_job`). ``paper_ids`` with ``parent_job_id``:
     the papers are attributed to that operation (:func:`note_requester`), which
     gets its own child row after each request that carries them. Returns the
     job id, ``None`` when the scheduler cannot be loaded (a CLI).
@@ -878,6 +999,7 @@ def request_s2_dispatch(
     if paper_ids and parent_job_id:
         note_requester(paper_ids, parent_job_id)
     with _lock:
+        _drop_dead_live_job()
         if _live_job_id is not None:
             _woken_while_running = True
             return _live_job_id

@@ -162,15 +162,17 @@ def local_embed_candidates(
     scope: str,
     model: str,
     limit: int | None = None,
+    offset: int = 0,
     target_paper_ids: list[str] | tuple[str, ...] | None = None,
 ) -> list[sqlite3.Row]:
     """The papers a local run embeds, in the order of work. The one eligibility selector.
 
     Every local fill reads it: the automatic one (the chain, the periodic
-    check) and the manual ones (Settings -> AI, the maintenance repair). Order
-    (owner, `work_priority`): Library, reading list and rated papers, then the
-    Feed's window, then the rest; the newest fetch first inside a tier. Rows
-    carry ``id``, ``title`` and ``abstract``.
+    check) and the manual ones (Settings -> AI, the maintenance repair), and
+    Health lists it page by page (``offset``). Order (owner, `work_priority`):
+    Library, reading list and rated papers, then the Feed's window, then the
+    rest; the newest fetch first inside a tier. Rows carry ``id``, ``title``
+    and ``abstract``.
     """
     from alma.services.work_priority import paper_priority_tier_sql, priority_tier_params
 
@@ -185,9 +187,14 @@ def local_embed_candidates(
         WHERE {where}
         ORDER BY {paper_priority_tier_sql('p')},
                  COALESCE(p.fetched_at, p.updated_at, p.created_at, '') DESC, p.id ASC
-        LIMIT ?
+        LIMIT ? OFFSET ?
         """,
-        [*params, *priority_tier_params(), -1 if limit is None else max(1, int(limit))],
+        [
+            *params,
+            *priority_tier_params(),
+            -1 if limit is None else max(1, int(limit)),
+            max(0, int(offset)),
+        ],
     ).fetchall()
 
 
@@ -242,17 +249,6 @@ def _record_local_failure(
         (paper_id, model, EMBEDDING_SOURCE_LOCAL),
     ).fetchone()
     return int(row[0])
-
-
-def _s2_dispatch_busy() -> bool:
-    """A Semantic Scholar dispatch job is due or running, or a scoped S2 slice is in flight.
-
-    Read-only look at the dispatcher's own state (`s2_dispatch`): the live
-    automatic job (scheduled or running) and the one-slice-at-a-time lock.
-    """
-    from alma.services import s2_dispatch
-
-    return s2_dispatch._live_job_id is not None or s2_dispatch._slice_lock.locked()
 
 
 @dataclass
@@ -485,6 +481,7 @@ def run_embedding_computation(
             is_background_trigger,
             make_background_cancel_check,
         )
+        from alma.services.s2_dispatch import dispatch_busy
 
         trigger_source = get_job_trigger_source(job_id)
         gives_way_to_s2 = provider_runtime.get("device") != "cuda" and is_background_trigger(
@@ -619,7 +616,7 @@ def run_embedding_computation(
             if should_stop():
                 yielded = True
                 break
-            if gives_way_to_s2 and _s2_dispatch_busy():
+            if gives_way_to_s2 and dispatch_busy():
                 yielded = True
                 yield_sink["reason"] = YIELD_S2_DISPATCH
                 yield_sink["message"] = (

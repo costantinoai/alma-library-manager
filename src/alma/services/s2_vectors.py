@@ -25,7 +25,6 @@ import logging
 import sqlite3
 import time
 from collections.abc import Callable
-from datetime import timedelta
 
 from alma.ai.embedding_sources import EMBEDDING_SOURCE_SEMANTIC_SCHOLAR
 from alma.core.time import utcnow
@@ -107,7 +106,7 @@ def _lookup_ids_for_values(semantic_scholar_id: str, doi: str) -> list[str]:
 _SECOND_CHANCE_NAMESPACES = ("arxiv", "pmid", "pmcid", "mag")
 
 
-def _lookup_ids_for_row(row: sqlite3.Row) -> list[str]:
+def lookup_ids_for_row(row: sqlite3.Row) -> list[str]:
     """Return S2 Graph API lookup ids for one local paper: at most `LOOKUP_IDS_PER_PAPER`.
 
     The S2 id and the DOI first; a slot either leaves free takes the paper's
@@ -141,7 +140,7 @@ def lookup_key_for_values(semantic_scholar_id: str, doi: str) -> str:
     return f"{s2_id}|{doi_value}"
 
 
-def _lookup_key_for_row(row: sqlite3.Row) -> str:
+def lookup_key_for_row(row: sqlite3.Row) -> str:
     return lookup_key_for_values(
         str(row["semantic_scholar_id"] or ""),
         str(row["doi"] or ""),
@@ -156,7 +155,7 @@ def _lookup_status_for_s2_paper(row: sqlite3.Row, paper: dict, lookup_ids: list[
     return lookup_key_for_values(s2_id, doi), effective_lookup_ids
 
 
-def _upsert_fetch_status(
+def upsert_fetch_status(
     conn: sqlite3.Connection,
     *,
     row: sqlite3.Row,
@@ -185,7 +184,7 @@ def _upsert_fetch_status(
             FETCH_SOURCE,
             status,
             reason,
-            lookup_key or _lookup_key_for_row(row),
+            lookup_key or lookup_key_for_row(row),
             json.dumps(lookup_ids),
             utcnow().isoformat(),
         ),
@@ -233,7 +232,7 @@ def store_s2_vector_answer(
     # S2 sent a vector no reader can use: its own outcome, with the reason.
     if refusal is not None:
         logger.warning("S2 vector for %s refused: %s", paper_id, refusal)
-        _upsert_fetch_status(
+        upsert_fetch_status(
             conn,
             row=row,
             model=model,
@@ -244,7 +243,7 @@ def store_s2_vector_answer(
         )
         return "refused_vector"
     if not vector:
-        _upsert_fetch_status(
+        upsert_fetch_status(
             conn,
             row=row,
             model=model,
@@ -270,7 +269,7 @@ def store_s2_vector_answer(
             refresh_centroids_after_write(conn, [paper_id], model=model)
     except Exception as exc:  # recorded as a retryable `error` row, never lost
         logger.warning("S2 vector store failed for %s: %s", paper_id, exc)
-        _upsert_fetch_status(
+        upsert_fetch_status(
             conn,
             row=row,
             model=model,
@@ -297,7 +296,7 @@ def store_s2_no_match(
     Cleared when the paper's identifiers change (trigger
     ``papers_clear_fetch_status_on_id_change``). Writes only.
     """
-    _upsert_fetch_status(
+    upsert_fetch_status(
         conn,
         row=row,
         model=semantic_scholar.S2_SPECTER2_MODEL,
@@ -313,7 +312,7 @@ def defer_s2_vector(
     row: sqlite3.Row,
     lookup_ids: list[str],
     exc: Exception,
-) -> timedelta:
+) -> None:
     """Record that Semantic Scholar did not answer for this paper's vector.
 
     A failed request (a 429, a timeout, a 5xx) is never "no vector": the paper
@@ -321,8 +320,7 @@ def defer_s2_vector(
     enrichment row gets the retry clock of `retry_policy.source_error_retry`
     (S2's rate-limit window after a 429), which the S2 dispatcher honours and
     arms its alarm from (`s2_dispatch.arm_alarm`). Health counts it as queued while that clock runs (118 ingest
-    defect #12). Writes only; the caller holds the write unit. Returns the
-    clock.
+    defect #12). Writes only; the caller holds the write unit.
     """
     from alma.core.fetch_outcome import SourceRequestError
     from alma.services.corpus_rehydrate import (
@@ -337,8 +335,8 @@ def defer_s2_vector(
         reason, retry_after = source_error_retry(exc)
     else:
         reason, retry_after = f"semantic_scholar_error:{type(exc).__name__}", TRANSIENT_RETRY_AFTER
-    lookup_key = _lookup_key_for_row(row)
-    _upsert_fetch_status(
+    lookup_key = lookup_key_for_row(row)
+    upsert_fetch_status(
         conn,
         row=row,
         model=semantic_scholar.S2_SPECTER2_MODEL,
@@ -358,7 +356,6 @@ def defer_s2_vector(
         fields_key=S2_FIELDS_KEY,
         retry_after=retry_after,
     )
-    return retry_after
 
 
 def store_resolved_s2_vector(conn: sqlite3.Connection, *, paper_row, resolution) -> str | None:
@@ -469,7 +466,7 @@ S2_STOP_TEXT = {
 """What the owner reads when S2 refuses the request itself (`IdentifierFetchOutcome.stopped`)."""
 
 
-def _fetch_lookup_ids_resilient(
+def fetch_lookup_ids_resilient(
     lookup_ids: list[str],
     *,
     job_id: str,

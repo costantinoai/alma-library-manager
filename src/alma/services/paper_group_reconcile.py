@@ -129,11 +129,6 @@ def preview_paper_group_repairs(
     }
 
 
-def count_paper_group_reconcile_candidates(conn: sqlite3.Connection) -> int:
-    """Pending REPAIRABLE work, from the shared preview selector."""
-    return int(preview_paper_group_repairs(conn)["repairable"])
-
-
 def _repair_dangling_relationships(conn: sqlite3.Connection, *, unit) -> dict[str, int]:
     """Handle links whose target row no longer exists.
 

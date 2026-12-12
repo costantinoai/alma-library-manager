@@ -87,11 +87,11 @@ def _has_local_specter2_provider(conn: sqlite3.Connection) -> bool:
         return False
 
 
-def _count_s2_fetch_terminal(conn: sqlite3.Connection) -> int:
+def count_s2_fetch_terminal(conn: sqlite3.Connection) -> int:
     """Papers with a DOI/s2_id and no S2 vector that are FINAL in the S2 fetch
     ledger: Semantic Scholar was asked and has no vector for their current ids
     (`s2_dispatch.S2_VECTOR_FINAL_STATUSES`). The complement of
-    ``_count_s2_fetch_candidates``: these will NOT be re-fetched, so the Health
+    ``count_s2_fetch_candidates``: these will NOT be re-fetched, so the Health
     page surfaces them as 'no fix via S2 — only local fill helps'."""
     from alma.services.s2_dispatch import s2_vector_final_sql, s2_vector_stored_sql
 
@@ -110,7 +110,7 @@ def _count_s2_fetch_terminal(conn: sqlite3.Connection) -> int:
         return 0
 
 
-def _count_s2_recheck_waiting(conn: sqlite3.Connection) -> int:
+def count_s2_recheck_waiting(conn: sqlite3.Connection) -> int:
     """Recent papers S2 had no vector for, waiting for their next scheduled ask
     (`s2_dispatch`): neither an open gap nor final. Health names them in a note."""
     from alma.services.s2_dispatch import s2_vector_asked_again_later_sql
@@ -129,7 +129,7 @@ def _count_s2_recheck_waiting(conn: sqlite3.Connection) -> int:
         return 0
 
 
-def _count_s2_fetch_candidates(
+def count_s2_fetch_candidates(
     conn: sqlite3.Connection,
     *,
     target_paper_ids: list[str] | tuple[str, ...] | None = None,
@@ -142,7 +142,7 @@ def _count_s2_fetch_candidates(
     what Health shows as fetchable. ``queued_only`` (41.3) keeps the part that
     is waiting: enqueued and never attempted, or deferred with a retry clock
     running (a 429). A recent paper that is only asked again later is not in
-    the gap (`_count_s2_recheck_waiting`).
+    the gap (`count_s2_recheck_waiting`).
     ``due_only`` keeps what a fetch run asks now; the callers that decide
     whether to start or continue a run use it, so no run starts for papers that
     all wait on a clock.
@@ -179,29 +179,6 @@ def _count_s2_fetch_candidates(
         params,
     ).fetchone()
     return int((row["c"] if row else 0) or 0)
-
-
-def _count_local_specter2_candidates(
-    conn: sqlite3.Connection,
-    *,
-    target_paper_ids: list[str] | tuple[str, ...] | None = None,
-    queued_only: bool = False,
-) -> int:
-    """Papers that local SPECTER2 *can* compute right now (`embeddings.local_embed_candidates`).
-
-    ``queued_only`` (41.3) restricts to the enqueued-never-attempted subset for
-    the Health "queued" split.
-    """
-    from alma.discovery.semantic_scholar import S2_SPECTER2_MODEL
-    from alma.services.embeddings import count_local_embed_candidates
-
-    return count_local_embed_candidates(
-        conn,
-        scope="missing",
-        model=S2_SPECTER2_MODEL,
-        target_paper_ids=target_paper_ids,
-        queued_only=queued_only,
-    )
 
 
 def _schedule_with_envelope(
@@ -318,6 +295,9 @@ def schedule_post_s2_chain(
     user already opted in by configuring the local provider AND a paper
     was inserted, so there's clear intent.
     """
+    from alma.discovery.semantic_scholar import S2_SPECTER2_MODEL
+    from alma.services.embeddings import count_local_embed_candidates
+
     target_ids = normalize_id_list(target_paper_ids)
     return _schedule_local_run(
         conn,
@@ -326,7 +306,9 @@ def schedule_post_s2_chain(
         job_id_prefix="auto_local_specter2",
         chain_step="local_specter2_fill",
         what="Local SPECTER2 fill",
-        count=lambda: _count_local_specter2_candidates(conn, target_paper_ids=target_ids or None),
+        count=lambda: count_local_embed_candidates(
+            conn, scope="missing", model=S2_SPECTER2_MODEL, target_paper_ids=target_ids or None
+        ),
         chain_id=chain_id,
         trigger_reason=trigger_reason,
         parent_trigger_source=parent_trigger_source,

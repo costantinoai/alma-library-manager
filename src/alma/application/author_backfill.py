@@ -713,6 +713,7 @@ def refresh_author_works_and_vectors(
     author_openalex_id: str,
     *,
     ctx: Any | None = None,
+    parent_job_id: str | None = None,
     full_refetch: bool = False,
     profile_cache: dict[str, AuthorRecord] | None = None,
 ) -> dict:
@@ -726,6 +727,11 @@ def refresh_author_works_and_vectors(
     progress must push to operation_status"): if present, calls
     `ctx.log_step(step, message=..., processed=..., total=...)` at
     every phase boundary so the Activity row advances live.
+
+    `parent_job_id` is the operation the author's follow-on work (the metadata
+    sweep, the S2 requests) nests under; without it, the job of ``ctx``. A batch
+    that runs each author without a log context (`backfill_all_resolved_authors`)
+    passes its own job here.
 
     `full_refetch=True` bypasses the `local >= declared` shortcut and
     always paginates — useful when OpenAlex reshuffles a prolific
@@ -763,6 +769,7 @@ def refresh_author_works_and_vectors(
             except Exception:
                 logger.debug("ctx.log_step failed on %s", step, exc_info=True)
 
+    parent_job_id = parent_job_id or job_id_of(ctx)
     conn = open_db_connection()
     # Bound before the try so the failure path below can always name the
     # identity it is recording an outcome for.
@@ -827,7 +834,7 @@ def refresh_author_works_and_vectors(
             )
             # Stored works still without S2 data go to the dispatcher.
             summary["s2_requested"] = _hand_s2_work_to_dispatcher(
-                conn, oid_norm, reason="author_backfill", parent_job_id=job_id_of(ctx), log=_log
+                conn, oid_norm, reason="author_backfill", parent_job_id=parent_job_id, log=_log
             )
             return summary
 
@@ -905,7 +912,7 @@ def refresh_author_works_and_vectors(
                 schedule_pending_hydration_sweep(
                     reason="author_backfill",
                     target_paper_ids=new_paper_ids,
-                    parent_job_id=job_id_of(ctx),
+                    parent_job_id=parent_job_id,
                 )
             except Exception as exc:
                 _log("enrich_enqueue_skipped", f"Author enrichment enqueue skipped: {exc}")
@@ -924,7 +931,7 @@ def refresh_author_works_and_vectors(
         # Phase 6: the S2 metadata and vectors of the author's papers (new
         # works, stored works without an S2 vector) are background work.
         summary["s2_requested"] = _hand_s2_work_to_dispatcher(
-            conn, oid_norm, reason="author_backfill", parent_job_id=job_id_of(ctx), log=_log
+            conn, oid_norm, reason="author_backfill", parent_job_id=parent_job_id, log=_log
         )
         return summary
     except Exception as exc:
@@ -1348,6 +1355,7 @@ def backfill_all_resolved_authors(
     """
 
     from alma.api.deps import open_db_connection
+    from alma.application.ingest import job_id_of
     from alma.services.author_hydrate import (
         authors_needing_works_params,
         authors_needing_works_sql,
@@ -1408,8 +1416,10 @@ def backfill_all_resolved_authors(
             summary["cancelled"] = True
             break
         try:
+            # No per-author log context (one line per author would flood the
+            # batch's log), but the batch's job is the parent of its S2 work.
             per = refresh_author_works_and_vectors(
-                db_path, oid, ctx=None, profile_cache=profile_cache
+                db_path, oid, ctx=None, parent_job_id=job_id_of(ctx), profile_cache=profile_cache
             )
         except Exception as exc:
             # Recorded retryable by the runner; named in Activity so a failed

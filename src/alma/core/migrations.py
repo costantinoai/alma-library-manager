@@ -2253,6 +2253,12 @@ def _m_0067_s2_no_match_asked_again_once(conn: sqlite3.Connection) -> None:
     time from an answer matched by the asked id. The vector job's own
     ``unmatched`` rows stay: it always matched by the asked id. Runs once
     (versioned). No schema change.
+
+    Historical: it ran on every install before re-arms were declared in
+    Activity, and it writes no Activity row. A later contract change re-arms
+    through a declared operation instead (`retry_policy.declare_rearm`, as
+    `s2_dispatch.rearm_old_s2_fields` does), never through a migration like
+    this one.
     """
     if not table_exists(conn, "paper_enrichment_status"):
         return

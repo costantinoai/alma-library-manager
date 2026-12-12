@@ -46,6 +46,8 @@ from alma.services.retry_policy import (
     TRANSIENT_RETRY_AFTER,
     UNCHANGED_RECHECK_AFTER,
     WORKS_RECHECK_AFTER,
+    RearmedStamp,
+    declare_rearm,
     source_error_retry,
 )
 
@@ -151,7 +153,7 @@ def reconcile_author_ledger(conn: sqlite3.Connection) -> dict[str, int]:
       the profile purpose never read the ORCID researcher links (the Scholar id).
       Those rows go back to `pending` once; the next fetch writes them under the
       current key. A re-arm that touched rows is declared in Activity
-      (`_declare_rearm`): how many rows, per old contract, and why.
+      (`retry_policy.declare_rearm`): how many rows, per old contract, and why.
 
     Returns the counts. Writes through `write_section`; no network.
     """
@@ -170,7 +172,7 @@ def reconcile_author_ledger(conn: sqlite3.Connection) -> dict[str, int]:
             (*SOURCE_PURPOSES.keys(), WORKS_PURPOSE, *served_params),
         ).rowcount
         # (source, purpose, old fields key, why, rows) of every stamp that re-armed rows.
-        rearmed_stamps: list[tuple[str, str, str, str, int]] = []
+        rearmed_stamps: list[RearmedStamp] = []
         for source, purpose, old_key, statuses, reason, why in _OLD_CONTRACT_STAMPS:
             reason_clause = "AND reason = ?" if reason is not None else ""
             count = conn.execute(
@@ -196,56 +198,14 @@ def reconcile_author_ledger(conn: sqlite3.Connection) -> dict[str, int]:
     # After the section closed: the Activity row goes through the scheduler's
     # own connection, never while this one holds the write lock.
     if rearmed_stamps:
-        _declare_rearm(rearmed_stamps)
+        declare_rearm(
+            operation_key=REARM_OPERATION_KEY,
+            job_prefix="author_ledger_rearm",
+            ledger="author ledger",
+            rearmed_stamps=rearmed_stamps,
+        )
     rearmed = sum(stamp[-1] for stamp in rearmed_stamps)
     return {"retired_unserved": int(retired or 0), "rearmed_old_contract": rearmed}
-
-
-def _declare_rearm(rearmed_stamps: list[tuple[str, str, str, str, int]]) -> None:
-    """Record one re-arm as its own Activity operation (`REARM_OPERATION_KEY`).
-
-    A re-arm sends settled rows back to work, so it is never silent: one step
-    log per old contract names the source, purpose, old fields key, the rows
-    re-armed and the reason, and the terminal row carries the total. Inside a
-    periodic run (the hydration drain) the row nests under that run.
-    """
-    from alma.api.scheduler import add_job_log, set_job_status
-
-    job_id = f"author_ledger_rearm_{uuid.uuid4().hex[:10]}"
-    total = sum(stamp[-1] for stamp in rearmed_stamps)
-    set_job_status(
-        job_id,
-        status="running",
-        trigger_source="system",
-        operation_key=REARM_OPERATION_KEY,
-        started_at=_utcnow_iso(),
-        message="Re-arming author ledger rows stamped under an old contract",
-    )
-    for source, purpose, old_key, why, count in rearmed_stamps:
-        add_job_log(
-            job_id,
-            f"Re-armed {count} {source} {purpose} row(s) stamped under {old_key}: {why}",
-            step="rearm",
-            data={
-                "source": source,
-                "purpose": purpose,
-                "fields_key": old_key,
-                "reason": why,
-                "rows": count,
-            },
-        )
-    set_job_status(
-        job_id,
-        status="completed",
-        finished_at=_utcnow_iso(),
-        processed=total,
-        total=total,
-        message=f"Re-armed {total} author ledger row(s) stamped under an old contract",
-        result={
-            "rearmed_old_contract": total,
-            "by_reason": {why: count for _source, _purpose, _key, why, count in rearmed_stamps},
-        },
-    )
 
 
 def _row_value(row: sqlite3.Row, key: str) -> Any:
