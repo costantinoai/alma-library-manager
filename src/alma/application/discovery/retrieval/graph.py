@@ -6,6 +6,7 @@ import json
 import sqlite3
 from typing import Any
 
+from alma.core.scoring_math import rrf_weight
 from alma.core.sql_helpers import (
     IN_ID_LIST,
     admissible_candidate_sql,
@@ -46,7 +47,9 @@ def _retrieve_graph_channel(
 
     # Direct references follow the positive seeds only: a disliked seed's
     # reference list says nothing about what the lens wants.
-    positive_ids = [str(seed.get("id")) for seed in split_preference_pubs(seeds)[0] if seed.get("id")]
+    positive_ids = [
+        str(seed.get("id")) for seed in split_preference_pubs(seeds)[0] if seed.get("id")
+    ]
     direct = _direct_reference_candidates(
         db, positive_ids, limit=max(limit * 2, 50), collection_lens=collection_lens
     )
@@ -153,11 +156,16 @@ def _retrieve_graph_channel(
             ):
                 existing["score"] = candidate["score"]
 
-    ranked = sorted(
-        merged.values(),
-        key=lambda item: float(item.get("score") or 0.0),
-        reverse=True,
-    )[: max(1, int(limit))]
+    # The cut fuses the sub-runs by rank (reciprocal rank fusion): each sub-run
+    # scales its score to its own top, so raw scores from different sub-runs are
+    # not comparable, and one run of near-1.0 scores would take every slot. A work
+    # several sub-runs return gains from each.
+    fused = {
+        key: sum(rrf_weight(hit.rank) for hit in candidate.get("retrieval_hits") or [])
+        for key, candidate in merged.items()
+    }
+    order = sorted(merged, key=lambda key: (-fused[key], key))
+    ranked = [merged[key] for key in order[: max(1, int(limit))]]
     return ranked, {
         "seed_total": len(seed_ids),
         "direct_reference_candidates": len(direct),
