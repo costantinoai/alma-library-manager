@@ -29,6 +29,7 @@ from alma.discovery import (
     openalex_related,
     semantic_scholar,
 )
+from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
 
 logger = logging.getLogger(__name__)
 
@@ -60,14 +61,6 @@ SOURCE_KEYS = (
     "europe_pmc",
 )
 PREPRINT_SOURCE_KEYS = frozenset({"arxiv", "biorxiv"})
-DEFAULT_SOURCE_ENABLED: dict[str, bool] = {
-    "openalex": True,
-    "semantic_scholar": True,
-    "crossref": True,
-    "arxiv": True,
-    "biorxiv": True,
-    "europe_pmc": True,
-}
 def _merge_unique_list(existing: object, incoming: object) -> list:
     merged: list = []
     seen: set[str] = set()
@@ -152,10 +145,12 @@ def resolve_source_policy(
     cfg = settings or {}
     enabled: dict[str, bool] = {}
     for source in SOURCE_KEYS:
+        # An unset switch takes its default from the one Discovery defaults table.
+        key = f"sources.{source}.enabled"
         enabled[source] = _setting_bool(
             cfg,
-            f"sources.{source}.enabled",
-            DEFAULT_SOURCE_ENABLED[source],
+            key,
+            DISCOVERY_SETTINGS_DEFAULTS[key] == "true",
         )
 
     return enabled
