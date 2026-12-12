@@ -366,25 +366,27 @@ def _run_collapse_duplicate_identity(job_id: str, cap: int, target_paper_ids=Non
 class _ProgressCtx:
     """Minimal ``ctx`` adapter forwarding a service's ``log_step`` progress to
     the Activity row, so batch runners written for the route layer report
-    processed/total under the maintenance envelope without bespoke wiring."""
+    processed/total under the maintenance envelope without bespoke wiring.
+    ``job_id`` is public: work the service hands on names this job as its
+    parent (`ingest.job_id_of`)."""
 
     def __init__(self, job_id: str, set_job_status: Callable[..., Any], add_job_log: Callable[..., Any]):
-        self._job_id = job_id
+        self.job_id = job_id
         self._set = set_job_status
         self._log = add_job_log
 
     def log_step(self, step: str, *, message: str | None = None, processed=None, total=None, **_: Any) -> None:
         fields = {k: v for k, v in {"processed": processed, "total": total}.items() if v is not None}
         if fields:
-            self._set(self._job_id, **fields)
+            self._set(self.job_id, **fields)
         if message:
-            self._log(self._job_id, message, step=step)
+            self._log(self.job_id, message, step=step)
 
 
 def _run_author_works(job_id: str, cap: int, target_paper_ids=None, params=None):
     """Author works expansion (step 3): paginate + upsert each resolved author's
-    OpenAlex works (and the S2 vectors / centroid they imply). Bounded by `cap`
-    authors. Distinct from `author_metadata` (identity/profile fill) and
+    OpenAlex works (and the centroid they imply; their S2 vectors go to the S2
+    dispatcher). Bounded by `cap` authors. Distinct from `author_metadata` (identity/profile fill) and
     `author_centroids` (centroid-only recompute)."""
     from alma.api.deps import _db_path
     from alma.api.scheduler import add_job_log, is_cancellation_requested, set_job_status

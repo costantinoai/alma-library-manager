@@ -689,7 +689,7 @@ def _refresh_author_cache_impl(
 
     # Phase C (2026-04-24): prefer the modern OpenAlex-backed backfill when
     # we have an openalex_id. It's collision-safe (canonical-triple dedup +
-    # INSERT OR IGNORE + per-batch commits), fetches S2 SPECTER2 vectors, and
+    # INSERT OR IGNORE + per-batch commits), hands S2 vectors to the S2 dispatcher, and
     # refreshes the author centroid as a side-effect. Google Scholar remains
     # the fallback for scholar-only authors without an openalex_id.
     pubs: list = []
@@ -701,15 +701,10 @@ def _refresh_author_cache_impl(
     backfill_profile: AuthorRecord | None = None
     backfill_summary: dict | None = None
     openalex_failure: Exception | None = None
-    # "N vectors deferred (rate limited)": the outcome names vectors S2 did not give.
-    vectors_note = ""
     if openalex_id:
         try:
             from alma.api.deps import _db_path
-            from alma.application.author_backfill import (
-                deferred_vectors_text,
-                refresh_author_works_and_vectors,
-            )
+            from alma.application.author_backfill import refresh_author_works_and_vectors
 
             refresh_job_id = job_id
 
@@ -751,7 +746,6 @@ def _refresh_author_cache_impl(
             )
             used_modern_backfill = True
             backfill_profile = backfill_summary.get("profile") if isinstance(backfill_summary, dict) else None
-            vectors_note = deferred_vectors_text(backfill_summary) if isinstance(backfill_summary, dict) else ""
             if job_id:
                 add_job_log(
                     job_id,
@@ -760,13 +754,7 @@ def _refresh_author_cache_impl(
                         f"{backfill_summary.get('works_fetched', 0)} works fetched, "
                         f"{backfill_summary.get('papers_new', 0)} new / "
                         f"{backfill_summary.get('papers_updated', 0)} updated, "
-                        f"{backfill_summary.get('vectors_fetched', 0)} vectors"
-                        + (
-                            f", {backfill_summary.get('vectors_in_sweep')} more with the metadata sweep"
-                            if backfill_summary.get("vectors_in_sweep")
-                            else ""
-                        )
-                        + (f", {vectors_note}" if vectors_note else "")
+                        f"{backfill_summary.get('s2_requested', 0)} paper(s) handed to Semantic Scholar"
                     ),
                     step="refresh_openalex_done",
                     data=backfill_summary,
@@ -920,8 +908,7 @@ def _refresh_author_cache_impl(
             f"{new_count} new / {total_count} total"
             if mode == "deep"
             else f"Refreshed {author_name}: {new_count} new / {total_count} total"
-        ) + (f"; {vectors_note}" if vectors_note else ""),
-        "vectors_deferred": int(backfill_summary.get("vectors_deferred") or 0) if vectors_note else 0,
+        ),
     }
 
 
