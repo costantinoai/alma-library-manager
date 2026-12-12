@@ -67,7 +67,9 @@ CALIBRATION_VIEW_KEY = "scoring:calibration"
 # 2026.12-1: the negative taste documents are every paper with a negative
 #            current verdict, and the feedback centroid is weighted by verdict
 #            (ranker v12), so the negative tables and the Feedback prior move.
-CALIBRATION_VERSION = "2026.12-1"
+# 2026.12-2: a plain Save is a small positive verdict (ranker v13), so every
+#            saved paper enters the feedback centroid and the Feedback prior moves.
+CALIBRATION_VERSION = "2026.12-2"
 
 #: The quantile grid every CDF table is sampled on. Dense at the top because a
 #: Discovery deck is drawn from the top percent of the corpus.

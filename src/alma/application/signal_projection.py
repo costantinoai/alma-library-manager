@@ -166,7 +166,7 @@ def load_paper_verdicts(
 ) -> dict[str, float]:
     """One current verdict per paper, from the first source that states one.
 
-    The single owner of "how does the user feel about this paper". Three
+    The single owner of "how does the user feel about this paper". Four
     sources are read in order and the first that states a verdict wins; a later
     source is never added, because one action is often stored in all three
     places (a Love writes an event, sets 5 stars and, from Discovery, may leave
@@ -175,6 +175,7 @@ def load_paper_verdicts(
     1. Feedback events (:func:`_event_verdicts`), newest first.
     2. Else the stored rating (:func:`_rating_verdicts`), with no time decay.
     3. Else a legacy ``recommendations.user_action`` (:func:`_legacy_verdicts`).
+    4. Else membership alone (:func:`_save_verdicts`): :data:`SAVE_VERDICT`.
 
     Parameters
     ----------
@@ -195,7 +196,7 @@ def load_paper_verdicts(
         The signed verdict in [-1, 1] of every paper that has one.
     """
     now = datetime.now(timezone.utc)
-    verdicts, settled = _event_verdicts(
+    verdicts, settled, saved = _event_verdicts(
         db, paper_ids, now=now, half_life_days=half_life_days, max_age_days=max_age_days
     )
     rated = _rating_verdicts(db, paper_ids, skip=settled)
@@ -211,6 +212,7 @@ def load_paper_verdicts(
             max_age_days=max_age_days,
         )
     )
+    verdicts.update(_save_verdicts(db, paper_ids, saved=saved, skip=settled | set(verdicts)))
     return verdicts
 
 
@@ -239,7 +241,7 @@ def _event_verdicts(
     now: datetime,
     half_life_days: float,
     max_age_days: float,
-) -> tuple[dict[str, float], set[str]]:
+) -> tuple[dict[str, float], set[str], set[str]]:
     """Step 1: the newest feedback event that states a verdict, time-decayed.
 
     Rows are read newest first, so a repeated Like is one label and a changed
@@ -255,10 +257,11 @@ def _event_verdicts(
 
     Returns
     -------
-    tuple of (dict of str to float, set of str)
-        The verdicts, and every paper whose events settled the question
-        (a verdict, a neutral rating, a negative ended by a Save, or an expired
-        verdict). No later source may speak for a settled paper.
+    tuple of (dict of str to float, set of str, set of str)
+        The verdicts; every paper whose events settled the question (a
+        verdict, a neutral rating, a negative ended by a Save, or an expired
+        verdict), for which no later source may speak; and every unsettled
+        paper with a Save event, whose membership step 4 reads.
     """
     rows = _scoped_rows(
         db,
@@ -291,7 +294,7 @@ def _event_verdicts(
         if age_days is not None and age_days > max_age_days:
             continue
         verdicts[paper_id] = signal * age_decay(age_days, half_life_days=half_life_days)
-    return verdicts, settled
+    return verdicts, settled, saved_since - settled
 
 
 def _rating_verdicts(
@@ -370,6 +373,32 @@ def _legacy_verdicts(
             continue
         verdicts[paper_id] = signal * age_decay(age_days, half_life_days=half_life_days)
     return verdicts
+
+
+def _save_verdicts(
+    db: sqlite3.Connection, paper_ids: list[str] | None, *, saved: set[str], skip: set[str]
+) -> dict[str, float]:
+    """Step 4: :data:`SAVE_VERDICT` for a paper whose only statement is membership.
+
+    That is a paper with a Save event and nothing that states an opinion, or a
+    Library paper at the 3 stars a plain Save stamps. Every earlier step wins
+    over it, and a paper you hid or removed teaches nothing positive (D3).
+    """
+    # A Library paper at 3 stars is in the Library, so it is not rejected.
+    members = _scoped_rows(
+        db,
+        "SELECT p.id FROM papers p WHERE p.status = 'library' AND COALESCE(p.rating, 0) = 3{scope}",
+        "p.id",
+        paper_ids,
+    )
+    # The Save events were already read within the scope; only rejection is checked.
+    savers = _scoped_rows(
+        db,
+        f"SELECT p.id FROM papers p WHERE {not_rejected_sql('p')}{{scope}}",
+        "p.id",
+        sorted(saved),
+    )
+    return {str(row[0]): SAVE_VERDICT for row in (*members, *savers) if str(row[0]) not in skip}
 
 
 def compute_paper_signal_map(
@@ -1165,6 +1194,12 @@ def _project_author_institutions(
                     _add(out.author, coauthor_id, contribution)
     except sqlite3.OperationalError:
         return
+
+
+#: The verdict of a paper whose only statement is membership (a Save, or a
+#: Library paper at the 3 stars a plain Save stamps): below 4 stars' 0.5,
+#: above nothing.
+SAVE_VERDICT = 0.25
 
 
 def _rating_to_signal(rating: float) -> float:

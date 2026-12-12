@@ -20,7 +20,8 @@ from __future__ import annotations
 
 # The Insights overview and diagnostics payloads.
 # 2026.12-1: a paper's outcome reads one current verdict, not a sum of sources.
-INSIGHTS_LOGIC_VERSION = "2026.12-1"
+# 2026.12-2: a plain Save is a small positive verdict in a paper's outcome.
+INSIGHTS_LOGIC_VERSION = "2026.12-2"
 
 
 def with_version(fingerprint_sql: str, *versions: str) -> str:

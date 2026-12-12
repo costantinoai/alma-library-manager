@@ -60,7 +60,9 @@ from .features import build_feature_snapshot
 # its events, else its rating, else a legacy recommendation action, never their
 # sum; the feedback centroid and the negative taste documents read the same
 # verdicts. The Feedback family of a v11 and a v12 score are not comparable.
-RANKER_VERSION = "discovery-v12-one-verdict"
+# v13: membership alone is a small positive verdict (`SAVE_VERDICT`, the last
+# step of the resolver), so a plain Save now moves the Feedback family.
+RANKER_VERSION = "discovery-v13-save-verdict"
 
 # Bounded post-family penalty. Retraction is a verified lifecycle fact, not
 # missingness, so it sits outside the families where no signal can hide it.
