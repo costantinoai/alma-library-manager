@@ -1091,7 +1091,12 @@ def fetch_works_outcome(
                 missing.discard(key)
             elif lookup.outcome == "not_found":
                 missing.add(key)
-            else:  # every other outcome, a 400 included: retry later, never a miss
+            elif lookup.outcome == "invalid_id":
+                # 400/414 on one id: OpenAlex rejected the id itself, terminal
+                # as on the batch path (a rescued miss leaves the miss bucket).
+                missing.discard(key)
+                rejected.add(key)
+            else:  # every other outcome: retry later, never a miss
                 logger.warning(
                     "OpenAlex singleton %s %s (left retryable): %s",
                     path_of(key),
