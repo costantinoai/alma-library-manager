@@ -15,9 +15,7 @@ Design rationale (2026-04-24):
     its weight is redistributed proportionally to present components
     — so an unrated paper with a good embedding + strong topic
     alignment still scores well, rather than being zeroed out.
-  - Weights live in `DISCOVERY_SETTINGS_DEFAULTS` under
-    `paper_signal_weights.*` so they're tunable without a code
-    change.
+  - Weights are `PAPER_SIGNAL_WEIGHTS` below.
 
 Signals blended:
   rating          — (rating - 3) / 2 clamped to [0, 1]; 0 if unrated
@@ -45,18 +43,21 @@ from alma.core.sql_helpers import IN_ID_LIST, id_list, standalone_paper_sql, tas
 logger = logging.getLogger(__name__)
 
 
-# -- tunable defaults -------------------------------------------------
-# These are just fallbacks used when the settings table is empty; the
-# live source of truth is always `DISCOVERY_SETTINGS_DEFAULTS` merged
-# with user overrides.
-_COMPONENT_NAMES: tuple[str, ...] = (
-    "rating",
-    "topic_alignment",
-    "embedding_sim",
-    "author_alignment",
-    "feedback_events",
-    "recency",
-)
+# -- weights ----------------------------------------------------------
+# The D12 paper-signal composite: the share of each component in a paper's
+# signal. Used wherever one "how strong is this paper as a signal right now"
+# number is needed (seed selection for network author suggestions, the Library
+# signal score). A missing component's weight goes to the present ones, so a
+# paper without a vector still scores.
+PAPER_SIGNAL_WEIGHTS: dict[str, float] = {
+    "rating": 0.20,
+    "topic_alignment": 0.20,
+    "embedding_sim": 0.25,
+    "author_alignment": 0.15,
+    "feedback_events": 0.10,
+    "recency": 0.10,
+}
+_COMPONENT_NAMES: tuple[str, ...] = tuple(PAPER_SIGNAL_WEIGHTS)
 
 _RECENCY_HALF_LIFE_DAYS = 730.0  # ~2 years
 _FEEDBACK_SATURATION = 1.0  # a fresh Love (one verdict at full strength) reads 1.0
@@ -244,29 +245,6 @@ def _load_author_centroid_similarities(
 
 # -- scoring ----------------------------------------------------------
 
-def _resolve_weights(db: sqlite3.Connection) -> dict[str, float]:
-    """Read `paper_signal_weights.*` from discovery_settings."""
-
-    from alma.discovery.defaults import merge_discovery_defaults
-
-    try:
-        settings_rows = db.execute(
-            "SELECT key, value FROM discovery_settings"
-        ).fetchall()
-        stored = {row["key"]: row["value"] for row in settings_rows}
-    except sqlite3.OperationalError:
-        stored = {}
-    merged = merge_discovery_defaults(stored)
-    out: dict[str, float] = {}
-    for name in _COMPONENT_NAMES:
-        raw = merged.get(f"paper_signal_weights.{name}", "0.0")
-        try:
-            out[name] = max(0.0, float(raw))
-        except (TypeError, ValueError):
-            out[name] = 0.0
-    return out
-
-
 def score_papers_batch(
     db: sqlite3.Connection,
     paper_ids: list[str],
@@ -291,7 +269,7 @@ def score_papers_batch(
         state = load_library_state(db)
     if now is None:
         now = datetime.now(timezone.utc)
-    weights = _resolve_weights(db)
+    weights = PAPER_SIGNAL_WEIGHTS
 
     try:
         import numpy as np

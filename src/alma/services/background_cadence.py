@@ -74,9 +74,7 @@ CADENCES: dict[str, Cadence] = {
         unit="minutes", default=5, env="INBOX_SWEEP_INTERVAL_MINUTES",
     ),
     # Ranking calibration and outcome fit: numpy sampling + scipy fit over the corpus.
-    "scoring_calibration_refresh": Cadence(
-        unit="hours", default=12, setting="schedule.scoring_calibration_interval_hours",
-    ),
+    "scoring_calibration_refresh": Cadence(unit="hours", default=12),
     # Reference backfill, frontier coupling and S2 vectors (network + DB).
     "maintain_citation_graph": Cadence(
         unit="hours", default=24, setting="schedule.graph_maintenance_interval_hours",

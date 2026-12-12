@@ -86,24 +86,6 @@ DISCOVERY_SETTINGS_DEFAULTS: dict[str, str] = {
     "sources.arxiv.enabled": "true",
     "sources.biorxiv.enabled": "true",
     "sources.europe_pmc.enabled": "true",
-    # Semantic Scholar bulk-search filters (T12, 2026-04-25).  All opt-in
-    # (empty default = no filter emitted → same request shape as before),
-    # so existing lens behavior is preserved for users who don't set
-    # them.  Comma-separated values map to S2's `fieldsOfStudy`,
-    # `publicationTypes` query params.  `open_access_pdf` is a flag.
-    #
-    # S2 `fieldsOfStudy` accepts: Computer Science, Medicine, Biology,
-    #   Chemistry, Materials Science, Physics, Geology, Psychology,
-    #   Art, History, Geography, Sociology, Business, Political Science,
-    #   Economics, Philosophy, Mathematics, Engineering,
-    #   Environmental Science, Agricultural and Food Sciences, Education,
-    #   Law, Linguistics.
-    # S2 `publicationTypes` accepts: Review, JournalArticle, CaseReport,
-    #   ClinicalTrial, Dataset, Editorial, LettersAndComments,
-    #   MetaAnalysis, News, Study, Book, BookSection.
-    "sources.semantic_scholar.fields_of_study": "",
-    "sources.semantic_scholar.publication_types": "",
-    "sources.semantic_scholar.open_access_pdf": "false",
     "monitor_defaults.author_per_refresh": "20",
     "monitor_defaults.search_limit": "15",
     "monitor_defaults.search_temperature": "0.22",
@@ -124,52 +106,6 @@ DISCOVERY_SETTINGS_DEFAULTS: dict[str, str] = {
     "schedule.graph_maintenance_interval_hours": "24",
     "cache.similarity_ttl_hours": "24",
     "recommendation_mode": "balanced",
-    # D12 paper-signal composite (blends rating + topic + embedding +
-    # author centroid + feedback events + recency). Used wherever a single
-    # "how strong is this paper as a signal right now" number is
-    # needed — today: seed selection for network author suggestions.
-    # Missing components get their weight redistributed to the
-    # present ones, so a paper without a vector still scores.
-    "paper_signal_weights.rating": "0.20",
-    "paper_signal_weights.topic_alignment": "0.20",
-    "paper_signal_weights.embedding_sim": "0.25",
-    "paper_signal_weights.author_alignment": "0.15",
-    "paper_signal_weights.feedback_events": "0.10",
-    "paper_signal_weights.recency": "0.10",
-    # D12 candidate-author composite (score of a candidate surfaced by
-    # openalex_related / s2_related). Also uses the redistribution
-    # rule — a candidate without a centroid still ranks via
-    # topic_overlap / seed_cooccurrence / venue_overlap / recency.
-    "candidate_author_weights.seed_cooccurrence": "0.25",
-    "candidate_author_weights.topic_overlap": "0.25",
-    "candidate_author_weights.centroid_sim": "0.20",
-    "candidate_author_weights.venue_overlap": "0.15",
-    "candidate_author_weights.recency_activity": "0.10",
-    "candidate_author_weights.h_index_soft": "0.05",
-    # D12 AUTH-SUG-5 bucket weights. Applied to each candidate's raw
-    # bucket score in list_author_suggestions. Priority-based dedup
-    # still runs first so `cited_by_high_signal > adjacent` label
-    # precedence stays intact; weights only reorder the final list.
-    #
-    # External-network buckets (openalex_related / s2_related) carry
-    # the discovery value of the rail — they surface authors the user
-    # has NOT already co-authored with or cited. Library_core /
-    # adjacent / cited_by_high_signal will always have evidence the
-    # network buckets cannot match (raw co-authorship, citation graph
-    # presence) so a flat 0.5 weight against library_core's 1.0 was
-    # silently starving the discovery side. Equal-footing 0.9 lets a
-    # well-scored OpenAlex/S2-related candidate compete for the rail
-    # without overtaking a candidate who is literally a library
-    # co-author of a 5★ paper. cited_by_high_signal also bumped (it
-    # uses ratings now, same trust level as library_core).
-    "author_suggestion_weights.library_core": "1.0",
-    "author_suggestion_weights.cited_by_high_signal": "0.9",
-    "author_suggestion_weights.adjacent": "0.7",
-    "author_suggestion_weights.semantic_similar": "0.8",
-    "author_suggestion_weights.openalex_related": "0.9",
-    "author_suggestion_weights.s2_related": "0.9",
-    # TTL for `author_suggestion_cache` rows (network bucket payloads).
-    "author_suggestion_cache_ttl_hours": "24",
 }
 
 

@@ -1078,30 +1078,12 @@ def search_papers_bulk(
     *,
     limit: int = 20,
     from_year: int | None = None,
-    fields_of_study: list[str] | None = None,
-    publication_types: list[str] | None = None,
-    open_access_pdf: bool = False,
 ) -> list[dict]:
     """Search Semantic Scholar using the bulk search endpoint.
 
     This path is intended for monitor refreshes and other non-interactive
     workflows where we want fewer singleton search calls and broader result
     slices than the interactive search API.
-
-    Optional server-side filters (T12, 2026-04-25) — pass-throughs to S2's
-    `/paper/search/bulk` endpoint so the external source returns a tighter
-    slice and the downstream scoring loop doesn't waste work on obviously
-    off-topic candidates:
-
-    * ``fields_of_study`` — list of S2 top-level field names
-      (e.g. ``["Computer Science", "Mathematics"]``).  Joined with commas.
-    * ``publication_types`` — list of S2 publication types
-      (e.g. ``["JournalArticle", "Review"]``).  Joined with commas.
-    * ``open_access_pdf`` — when True, restrict to papers with an
-      accessible open-access PDF.  Flag-only parameter (no value).
-
-    All three are no-ops when left at their default (None / False), so
-    existing callers see no change.
 
     A failed search request raises `SemanticScholarBatchError` (see
     `_search_request`); ``[]`` means S2 answered with no match. Network-off
@@ -1143,18 +1125,6 @@ def search_papers_bulk(
             params["year"] = f"{int(from_year)}-"
         except (TypeError, ValueError):
             pass
-    # Only emit filter params when non-empty so the URL stays short in
-    # the common "no filter" case.  S2 rejects requests that send
-    # `fieldsOfStudy=` (empty) outright.
-    fos = [str(f).strip() for f in (fields_of_study or []) if str(f).strip()]
-    if fos:
-        params["fieldsOfStudy"] = ",".join(fos)
-    pts = [str(p).strip() for p in (publication_types or []) if str(p).strip()]
-    if pts:
-        params["publicationTypes"] = ",".join(pts)
-    if open_access_pdf:
-        params["openAccessPdf"] = ""
-
     papers = _search_request("/paper/search/bulk", params=params, query=query, timeout=20)
     if not papers:
         return []

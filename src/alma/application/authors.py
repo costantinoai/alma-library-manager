@@ -57,7 +57,7 @@ logger = logging.getLogger(__name__)
 #
 # Every per-bucket scoring formula in `list_author_suggestions` and its
 # helpers clamps to `_MAX_SUGGESTION_SCORE`. Downstream multipliers
-# (bucket weights from `discovery_settings.author_suggestion_weights.*`,
+# (bucket weights `AUTHOR_SUGGESTION_WEIGHTS`,
 # the multi-source consensus bonus, the network-bucket composite × 100
 # scaling) are all calibrated against this band ceiling. If the band
 # ever rescales, change THIS constant and every formula stays
@@ -74,6 +74,24 @@ _MAX_SUGGESTION_SCORE = 100.0
 # strong single-bucket signal (e.g. lead author of a 5★). Bonus is
 # expressed as a fraction so it stays calibrated if `_MAX` rescales.
 _CONSENSUS_BONUS_FRACTION = 0.12
+
+# D12 AUTH-SUG-5 bucket weights, applied to each candidate's raw bucket score in
+# `list_author_suggestions`. Priority-based dedup runs first, so the
+# `cited_by_high_signal > adjacent` label precedence stays; the weights only
+# reorder the final list. The external-network buckets (openalex_related /
+# s2_related) carry the discovery value of the rail: they surface authors the
+# user has not co-authored with or cited, and the Library buckets always have
+# evidence they cannot match, so they stand at 0.9 against library_core's 1.0;
+# a well-scored network candidate can compete for the rail without overtaking a
+# Library co-author of a 5-star paper.
+AUTHOR_SUGGESTION_WEIGHTS: dict[str, float] = {
+    "library_core": 1.0,
+    "cited_by_high_signal": 0.9,
+    "adjacent": 0.7,
+    "semantic_similar": 0.8,
+    "openalex_related": 0.9,
+    "s2_related": 0.9,
+}
 
 # Paper-feedback projection scales. Kept as named calibration points because
 # task-10 A/Bs must move one central knob, not hidden literals inside the scorer.
@@ -3094,8 +3112,8 @@ def _compute_author_suggestions(
                 )
                 item["dismissal_penalty"] = round(penalty, 1)
 
-    # D12 AUTH-SUG-5: apply tunable per-bucket weights from
-    # `discovery_settings.author_suggestion_weights.*`, then sort by
+    # D12 AUTH-SUG-5: apply the per-bucket weights
+    # (`AUTHOR_SUGGESTION_WEIGHTS`), then sort by
     # weighted score. Priority-based dedup already ran during
     # orchestration, so `cited_by_high_signal > adjacent` label
     # precedence is preserved (the locked test
@@ -3103,14 +3121,14 @@ def _compute_author_suggestions(
     # still asserts the label, not the numeric order). Weighted score
     # overwrites the `score` field so every surface reads the same
     # final number; raw bucket math is a helper intermediate.
-    bucket_weights = _load_author_suggestion_weights(db)
+    bucket_weights = AUTHOR_SUGGESTION_WEIGHTS
     # Phase 4 #3 — per-bucket outcome calibration. Computed once per
     # call. Empty on a fresh DB (no follow / reject events with bucket
     # attribution yet) → multiplier 1.0 → no behavior change. After
     # enough rail-side feedback accumulates, buckets the user
     # consistently follows from get pushed toward 1.5x; buckets they
     # consistently reject get pulled toward 0.5x. Composes
-    # multiplicatively with the static `bucket_weights` knob.
+    # multiplicatively with the static `bucket_weights`.
     from alma.application.outcome_calibration import (
         compute_author_bucket_calibration,
     )
@@ -3322,32 +3340,6 @@ def _diversify_final(
         if len(out) >= limit:
             break
         out.append(item)
-    return out
-
-
-def _load_author_suggestion_weights(db: sqlite3.Connection) -> dict[str, float]:
-    """Read `author_suggestion_weights.*` from discovery_settings."""
-
-    from alma.discovery.defaults import merge_discovery_defaults
-
-    try:
-        rows = db.execute(
-            "SELECT key, value FROM discovery_settings "
-            "WHERE key LIKE 'author_suggestion_weights.%'"
-        ).fetchall()
-        stored = {row["key"]: row["value"] for row in rows}
-    except sqlite3.OperationalError:
-        stored = {}
-    merged = merge_discovery_defaults(stored)
-    out: dict[str, float] = {}
-    for key, value in merged.items():
-        if not key.startswith("author_suggestion_weights."):
-            continue
-        bucket = key[len("author_suggestion_weights."):]
-        try:
-            out[bucket] = max(0.0, float(value))
-        except (TypeError, ValueError):
-            out[bucket] = 0.0
     return out
 
 

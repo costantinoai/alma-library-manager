@@ -21,7 +21,7 @@ Architecture:
     `expires_at` only says when the next run is due.
   - Per-candidate scoring blends seed_cooccurrence + topic_overlap +
     centroid_sim + venue_overlap + recency_activity + h_index_soft
-    (weights live in `DISCOVERY_SETTINGS_DEFAULTS.candidate_author_weights.*`).
+    (weights: `CANDIDATE_AUTHOR_WEIGHTS`).
 
 Read helpers `_openalex_related_candidates` + `_s2_related_candidates`
 are pure reads from the cache. They're called by
@@ -46,7 +46,6 @@ from alma.core.rotation import RotationWindow, load_cursor, save_cursors, take_w
 from alma.core.scoring_math import redistributed_composite
 from alma.core.sql_helpers import standalone_paper_sql, taste_paper_sql
 from alma.core.utils import normalize_doi
-from alma.discovery.defaults import merge_discovery_defaults
 from alma.openalex import client as openalex_client
 
 logger = logging.getLogger(__name__)
@@ -73,14 +72,20 @@ _MAX_RECS_PER_DOI = 25
 # hold some 60,000 of them (22 MB). The weakest leave first; the rail reads the top.
 _MAX_STORED_CANDIDATES = 2000
 
-_CANDIDATE_COMPONENTS = (
-    "seed_cooccurrence",
-    "topic_overlap",
-    "centroid_sim",
-    "venue_overlap",
-    "recency_activity",
-    "h_index_soft",
-)
+#: The D12 candidate-author composite: the share of each component in the score
+#: of a candidate surfaced by openalex_related / s2_related. A candidate without
+#: a component (no centroid) gives its weight to the present ones.
+CANDIDATE_AUTHOR_WEIGHTS: dict[str, float] = {
+    "seed_cooccurrence": 0.25,
+    "topic_overlap": 0.25,
+    "centroid_sim": 0.20,
+    "venue_overlap": 0.15,
+    "recency_activity": 0.10,
+    "h_index_soft": 0.05,
+}
+_CANDIDATE_COMPONENTS = tuple(CANDIDATE_AUTHOR_WEIGHTS)
+#: Age in hours at which a network bucket row (`author_suggestion_cache`) is fetched again.
+AUTHOR_SUGGESTION_CACHE_TTL_HOURS = 24.0
 
 
 # -- cache I/O -------------------------------------------------------
@@ -89,22 +94,6 @@ def _cache_key(seed_ids: Any = None) -> str:
     """Cache slot is constant — signature kept for test back-compat."""
 
     return _CACHE_SLOT
-
-
-def _cache_ttl_hours(db: sqlite3.Connection) -> float:
-    try:
-        rows = db.execute(
-            "SELECT key, value FROM discovery_settings "
-            "WHERE key = 'author_suggestion_cache_ttl_hours'"
-        ).fetchall()
-        stored = {row["key"]: row["value"] for row in rows}
-    except sqlite3.OperationalError:
-        stored = {}
-    merged = merge_discovery_defaults(stored)
-    try:
-        return max(1.0, float(merged.get("author_suggestion_cache_ttl_hours", "24")))
-    except (TypeError, ValueError):
-        return 24.0
 
 
 def load_cached_candidates(
@@ -393,25 +382,6 @@ def _select_seed_dois(
 
 # -- candidate scoring -----------------------------------------------
 
-def _resolve_candidate_weights(db: sqlite3.Connection) -> dict[str, float]:
-    try:
-        settings_rows = db.execute(
-            "SELECT key, value FROM discovery_settings WHERE key LIKE 'candidate_author_weights.%'"
-        ).fetchall()
-        stored = {row["key"]: row["value"] for row in settings_rows}
-    except sqlite3.OperationalError:
-        stored = {}
-    merged = merge_discovery_defaults(stored)
-    out: dict[str, float] = {}
-    for name in _CANDIDATE_COMPONENTS:
-        raw = merged.get(f"candidate_author_weights.{name}", "0.0")
-        try:
-            out[name] = max(0.0, float(raw))
-        except (TypeError, ValueError):
-            out[name] = 0.0
-    return out
-
-
 def _corpus_author_oids(db: sqlite3.Connection) -> set[str]:
     try:
         rows = db.execute(
@@ -535,7 +505,7 @@ def refresh_openalex_related_network(
         _log_step(ctx, "seed_select", "Selecting seed authors")
         window = _select_seed_authors(conn)
         seeds = list(window.picked)
-        ttl = _cache_ttl_hours(conn)
+        ttl = AUTHOR_SUGGESTION_CACHE_TTL_HOURS
         now_dt = datetime.now(timezone.utc)
 
         if not seeds:
@@ -550,7 +520,7 @@ def refresh_openalex_related_network(
         library_topics = set(library_state.topic_weights)
         lib_venues = _library_venue_set(conn)
         corpus_oids = _corpus_author_oids(conn)
-        weights = _resolve_candidate_weights(conn)
+        weights = CANDIDATE_AUTHOR_WEIGHTS
         carried = _candidates_to_carry(
             conn, SOURCE_OPENALEX_RELATED, corpus_oids=corpus_oids, now=now_dt
         )
@@ -691,7 +661,7 @@ def refresh_s2_related_network(
         _log_step(ctx, "seed_select", "Selecting seed DOIs")
         window = _select_seed_dois(conn)
         seeds = list(window.picked)
-        ttl = _cache_ttl_hours(conn)
+        ttl = AUTHOR_SUGGESTION_CACHE_TTL_HOURS
         now_dt = datetime.now(timezone.utc)
 
         if not seeds:
@@ -704,7 +674,7 @@ def refresh_s2_related_network(
         library_topics = set(library_state.topic_weights)
         lib_venues = _library_venue_set(conn)
         corpus_oids = _corpus_author_oids(conn)
-        weights = _resolve_candidate_weights(conn)
+        weights = CANDIDATE_AUTHOR_WEIGHTS
         carried = _candidates_to_carry(
             conn, SOURCE_S2_RELATED, corpus_oids=corpus_oids, now=now_dt
         )

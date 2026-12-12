@@ -139,18 +139,6 @@ def _merge_candidate_metadata(best: dict, other: dict) -> dict:
     return merged
 
 
-def _split_csv_setting(settings: dict[str, str] | None, key: str) -> list[str]:
-    """Parse a comma-separated setting into a trimmed-non-empty list.
-
-    Returns ``[]`` when the setting is missing or all whitespace so the
-    caller can pass ``value or None`` to opt out of the filter cleanly.
-    """
-    if not settings:
-        return []
-    raw = str(settings.get(key) or "")
-    return [part.strip() for part in raw.split(",") if part.strip()]
-
-
 def resolve_source_policy(
     settings: dict[str, str] | None,
 ) -> dict[str, bool]:
@@ -178,7 +166,6 @@ def _build_source_calls(
     *,
     per_source_limit,
     from_year,
-    settings,
     semantic_scholar_mode,
     enabled,
     s2_fail_fast=False,
@@ -198,9 +185,6 @@ def _build_source_calls(
     gets a 1-retry budget and raises on 429 instead of sitting in the shared
     client's background backoff chain (5 retries, up to 60 s) — the lane
     surfaces a truthful "rate-limited" error instead of a generic timeout."""
-    s2_fields_of_study = _split_csv_setting(settings, "sources.semantic_scholar.fields_of_study")
-    s2_publication_types = _split_csv_setting(settings, "sources.semantic_scholar.publication_types")
-    s2_open_access_pdf = _setting_bool(settings or {}, "sources.semantic_scholar.open_access_pdf", False)
     source_calls = []
     from alma.core.provider_quota import provider_can_start
     from alma.openalex.http import SEARCH_COST_CREDITS
@@ -242,9 +226,6 @@ def _build_source_calls(
                         query,
                         limit=per_source_limit,
                         from_year=from_year,
-                        fields_of_study=s2_fields_of_study or None,
-                        publication_types=s2_publication_types or None,
-                        open_access_pdf=s2_open_access_pdf,
                     )
                     if semantic_scholar_mode == "bulk"
                     else semantic_scholar.search_papers(
@@ -472,7 +453,6 @@ def search_across_sources(
         query,
         per_source_limit=per_source_limit,
         from_year=from_year,
-        settings=settings,
         semantic_scholar_mode=semantic_scholar_mode,
         enabled=enabled,
         skipped=skipped,
@@ -641,7 +621,6 @@ def stream_across_sources(
         query,
         per_source_limit=per_source_limit,
         from_year=from_year,
-        settings=settings,
         semantic_scholar_mode=semantic_scholar_mode,
         enabled=enabled,
         s2_fail_fast=s2_fail_fast,

@@ -2344,6 +2344,34 @@ def _m_0072_papers_edited_fields(conn: sqlite3.Connection) -> None:
     _add_columns(conn, "papers", {"edited_fields": EDITED_FIELDS_COLUMN_DDL})
 
 
+def _m_0073_drop_settings_without_a_control(conn: sqlite3.Connection) -> None:
+    """Delete the stored Discovery settings no control can set; each is a constant now.
+
+    The paper-signal, candidate-author and author-suggestion weights, the
+    author-suggestion cache age, the three Semantic Scholar bulk-search filters
+    and the scoring calibration interval were read from ``discovery_settings``
+    but no route or screen wrote them (a Reset stored their defaults). Their
+    owners now hold them as named constants, so a stored row is dead.
+    """
+    if not table_exists(conn, "discovery_settings"):
+        return
+    conn.execute(
+        """
+        DELETE FROM discovery_settings
+        WHERE key LIKE 'paper\\_signal\\_weights.%' ESCAPE '\\'
+           OR key LIKE 'candidate\\_author\\_weights.%' ESCAPE '\\'
+           OR key LIKE 'author\\_suggestion\\_weights.%' ESCAPE '\\'
+           OR key IN (
+               'author_suggestion_cache_ttl_hours',
+               'sources.semantic_scholar.fields_of_study',
+               'sources.semantic_scholar.publication_types',
+               'sources.semantic_scholar.open_access_pdf',
+               'schedule.scoring_calibration_interval_hours'
+           )
+        """
+    )
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "papers_columns", _m_0001_papers_columns),
     (2, "papers_status_relabels", _m_0002_papers_status_relabels),
@@ -2417,6 +2445,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (70, "max_branches_within_cap", _m_0070_max_branches_within_cap),
     (71, "drop_dead_tables", _m_0071_drop_dead_tables),
     (72, "papers_edited_fields", _m_0072_papers_edited_fields),
+    (73, "drop_settings_without_a_control", _m_0073_drop_settings_without_a_control),
 ]
 
 #: The schema version a fully-migrated (or freshly-bootstrapped) DB carries.
