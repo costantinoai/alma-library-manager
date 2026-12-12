@@ -40,6 +40,7 @@ from typing import Any
 
 from alma.core.db_write import commit_unless_gated, gate_held_by_current_thread, run_write_unit
 from alma.core.redaction import redact_sensitive_text
+from alma.core.sql_helpers import is_missing_table
 from alma.core.time import utcnow
 
 logger = logging.getLogger(__name__)
@@ -179,15 +180,6 @@ def _compute_fingerprint(conn: sqlite3.Connection, view: View) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _is_missing_table(exc: sqlite3.Error) -> bool:
-    """True only for a genuinely absent `materialized_views` table.
-
-    The ONE failure that legitimately means "no cache yet". Every other SQLite
-    error means the store could not answer, which is a different fact and must
-    never be rendered as an empty result."""
-    return "no such table" in str(exc).lower()
-
-
 def _read_row(conn: sqlite3.Connection, view_key: str) -> dict | None:
     """Read one cache row. Returns None ONLY when the row genuinely does not exist.
 
@@ -212,7 +204,7 @@ def _read_row(conn: sqlite3.Connection, view_key: str) -> dict | None:
             (view_key,),
         ).fetchone()
     except sqlite3.Error as exc:
-        if _is_missing_table(exc):
+        if is_missing_table(exc):
             # Schema init should always have created it; treat a genuinely
             # absent table as "no cache yet", but never silently.
             logger.warning(
@@ -433,7 +425,7 @@ def stored_version(conn: sqlite3.Connection, view_key: str) -> dict[str, Any] | 
         # Same contract as `_read_row`: a failed read is not "nothing stored".
         # This one gates conditional serves, so swallowing it silently turned a
         # broken store into "no validator" — a full re-serve on every request.
-        if _is_missing_table(exc):
+        if is_missing_table(exc):
             logger.warning(
                 "materialized_views: cache table missing while reading version of %s: %s",
                 view_key,
@@ -475,7 +467,7 @@ def invalidate(conn: sqlite3.Connection, view_key: str) -> None:
         try:
             conn.execute("DELETE FROM materialized_views WHERE view_key = ?", (view_key,))
         except sqlite3.Error as exc:
-            if _is_missing_table(exc):
+            if is_missing_table(exc):
                 # Table missing — nothing stored, nothing to invalidate.
                 return
             # A failed invalidation must NOT look like a successful one: the caller

@@ -34,6 +34,18 @@ def table_exists(db: sqlite3.Connection, table: str) -> bool:
     return row is not None
 
 
+def is_missing_table(exc: sqlite3.Error) -> bool:
+    """Whether a failed read failed only because a table does not exist.
+
+    The one failure that may read as "no rows": an optional table (an add-on, a
+    late migration, a partial test schema) that is not there yet. Every other
+    SQLite error (a locked or busy database, a malformed query, a disk error)
+    means the store could not answer, so the caller re-raises it instead of
+    reading it as an empty result.
+    """
+    return "no such table" in str(exc).lower()
+
+
 def id_list(ids: Iterable[str | int]) -> str:
     """One bound parameter holding a whole list, for `IN_ID_LIST`.
 

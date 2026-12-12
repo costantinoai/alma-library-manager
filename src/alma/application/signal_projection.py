@@ -26,6 +26,7 @@ from alma.core.sql_helpers import (
     author_feedback_fingerprint,
     cached_taste_value,
     id_list,
+    is_missing_table,
     not_rejected_sql,
     standalone_paper_sql_for_db,
 )
@@ -284,15 +285,19 @@ def _scoped_rows(
 
     ``query`` carries a ``{scope}`` slot that receives an ``AND id_column IN
     (...)`` clause for a scoped read and nothing for a full one. A database
-    that lacks one of the tables reads as no rows.
+    that lacks one of the tables reads as no rows; any other failure (a locked
+    or busy database, a malformed query) raises, so a refresh fails loudly
+    instead of ranking as if the user had no opinions.
     """
     try:
         if paper_ids is None:
             return db.execute(query.format(scope="")).fetchall()
         scope = f" AND {id_column} {IN_ID_LIST}"
         return db.execute(query.format(scope=scope), (id_list(paper_ids),)).fetchall()
-    except sqlite3.OperationalError:
-        return []
+    except sqlite3.OperationalError as exc:
+        if is_missing_table(exc):
+            return []
+        raise
 
 
 def _event_verdicts(
