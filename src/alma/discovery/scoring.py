@@ -36,6 +36,7 @@ from alma.application.author_signal import build_discovery_author_affinity
 from alma.application.signal_projection import (
     ProjectedPaperSignals,
     cached_projected_paper_signals,
+    compute_paper_signal_map,
 )
 from alma.core import topics
 from alma.core.author_names import parse_author_names
@@ -54,7 +55,6 @@ from alma.core.sql_helpers import (
     id_list,
     preference_evidence_sql,
     standalone_paper_sql,
-    taste_paper_sql,
 )
 from alma.core.time import utcnow
 from alma.core.utils import candidate_paper_id
@@ -99,13 +99,30 @@ def _pub_text(pub: dict) -> str:
 # ---------------------------------------------------------------------------
 
 def compute_centroid_from_ids(
-    conn: sqlite3.Connection, paper_ids: list[str]
+    conn: sqlite3.Connection,
+    paper_ids: list[str],
+    weights: dict[str, float] | None = None,
 ) -> Any | None:
-    """Compute average embedding from cached publication_embeddings rows.
+    """Average the cached embeddings of ``paper_ids``.
 
-    Only rows produced by the currently-active embedding model are
-    averaged; vectors from older models are ignored so the result
-    always has the active model's dimensionality.
+    Only rows produced by the currently-active embedding model are averaged;
+    vectors from older models are ignored so the result always has the active
+    model's dimensionality.
+
+    Parameters
+    ----------
+    conn : sqlite3.Connection
+        The database to read.
+    paper_ids : list of str
+        The papers whose vectors are averaged.
+    weights : dict of str to float, optional
+        A weight per paper id; each vector counts in proportion to it. Without
+        it every vector counts once.
+
+    Returns
+    -------
+    numpy.ndarray or None
+        The (weighted) mean vector, or None when no paper has a vector.
     """
     if not paper_ids:
         return None
@@ -114,7 +131,7 @@ def compute_centroid_from_ids(
     active_model = sim_module.get_active_embedding_model(conn)
     rows = conn.execute(
         f"""
-        SELECT pe.embedding
+        SELECT pe.paper_id, pe.embedding
         FROM publication_embeddings pe
         JOIN papers p ON p.id = pe.paper_id
         WHERE pe.model = ?
@@ -126,10 +143,15 @@ def compute_centroid_from_ids(
     if not rows:
         return None
     from alma.core.vector_blob import decode_vectors_uniform
-    matrix, _ = decode_vectors_uniform(r["embedding"] for r in rows)
+
+    matrix, kept = decode_vectors_uniform(r["embedding"] for r in rows)
     if matrix.size == 0:
         return None
-    return np.mean(matrix, axis=0)
+    if weights is None:
+        return np.mean(matrix, axis=0)
+    # A vector dropped while decoding drops its weight with it.
+    row_weights = [weights[str(r["paper_id"])] for r, keep in zip(rows, kept) if keep]
+    return np.average(matrix, axis=0, weights=row_weights)
 
 
 # ---------------------------------------------------------------------------
@@ -435,7 +457,7 @@ def compute_preference_profile(
         if author_name:
             followed_author_names.add(author_name)
 
-    # -- Feedback centroids from past recommendations --
+    # -- Feedback centroid from the papers you rated up --
     # Structured per-author / per-topic / per-venue / per-keyword / per-tag
     # signal flows through `load_projected_paper_signals` instead — the
     # `_incorporate_feedback` now produces only the positive embedding
@@ -475,48 +497,41 @@ def _normalize_weights(weights: dict[str, float]) -> dict[str, float]:
 def _incorporate_feedback(
     conn: sqlite3.Connection, settings: dict[str, str]
 ) -> tuple[Any, Any]:
-    """Build the positive semantic centroid from recommendation feedback.
+    """Build the positive semantic centroid from the papers you rated up.
 
-    The centroid averages cached active-model embeddings of the recommended
-    papers that teach ALMa today (`taste_paper_sql`: saved, or rated up and
-    not rejected), so a paper saved from Discovery and later removed stops
-    counting (D3) although its recommendation row keeps `user_action='save'`.
-    Explicit negative preference flows through the canonical
-    structured projection (ratings + feedback events); a visibility-only
-    dismiss must never become a global negative centroid. The positive
-    centroid feeds `measure_candidate`'s `feedback_adj` via cosine similarity.
-    Structured signal (authors / topics / venues / keywords / tags) flows
-    through `signal_projection` instead — see
-    `load_projected_paper_signals`. The legacy
-    title-word + comma-split-author fallback that used to live here
-    has been removed: it was a coarse last-resort path, the structured
-    projection layer covers the same ground far more accurately, and
-    keeping a fallback that reads `recommendations.title` produced
-    spurious matches on common stopword-like tokens.
+    The papers are every standalone paper whose current verdict is positive
+    (:func:`compute_paper_signal_map`, the one resolver), wherever the verdict
+    was given: a Like from the Library or the Feed counts as much as one from
+    Discovery. Each vector is weighted by its verdict, so a 5-star paper
+    (1.0) weighs twice a 4-star one (0.5). A paper you removed carries a
+    negative verdict (D3), so it is not here. The centroid feeds
+    `measure_candidate`'s `feedback_adj` via cosine similarity.
+
+    Explicit negative preference flows through the structured projection
+    (`load_projected_paper_signals`) and the negative taste documents; a
+    visibility-only dismiss must never become a global negative centroid, so
+    the second value is always None.
+
+    Parameters
+    ----------
+    conn : sqlite3.Connection
+        The database to read.
+    settings : dict of str to str
+        The discovery settings; no setting shapes the centroid.
+
+    Returns
+    -------
+    tuple
+        The positive centroid (None without a positive verdict that has a
+        vector) and None.
     """
-    liked_paper_ids: list[str] = []
-    try:
-        rows = conn.execute(
-            f"""SELECT r.paper_id, r.user_action
-               FROM recommendations r
-               JOIN papers p ON p.id = r.paper_id
-               WHERE {taste_paper_sql('p')}
-                 AND {standalone_paper_sql('p')}"""
-        ).fetchall()
-    except sqlite3.OperationalError:
-        logger.warning("recommendations table not available for feedback incorporation")
-        return None, None
-
-    for row in rows:
-        paper_id = row["paper_id"] or ""
-        if not paper_id:
-            continue
-        liked_paper_ids.append(paper_id)
-
+    positive = {
+        paper_id: value for paper_id, value in compute_paper_signal_map(conn).items() if value > 0.0
+    }
     pos_centroid = None
-    if liked_paper_ids:
+    if positive:
         try:
-            pos_centroid = compute_centroid_from_ids(conn, liked_paper_ids)
+            pos_centroid = compute_centroid_from_ids(conn, list(positive), weights=positive)
         except Exception as exc:
             logger.warning("Failed to compute positive feedback centroid: %s", exc)
     return pos_centroid, None

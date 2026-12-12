@@ -6,10 +6,9 @@ author-suggestion buckets; the same helper is reusable from Discovery
 lens seeding.
 
 Design rationale (2026-04-24):
-  - Rating alone is too discrete (five buckets) and misses every
-    paper a user hasn't bothered to rate yet. The composite lifts
-    unrated papers that still look strong on topic / embedding /
-    author signals.
+  - A verdict alone is too discrete and misses every paper a user
+    hasn't judged yet. The composite lifts unjudged papers that still
+    look strong on topic / embedding / author signals.
   - Every component is independent and normalized to [0, 1]. When a
     component is missing (no vector, unrated, no publication date)
     its weight is redistributed proportionally to present components
@@ -18,13 +17,15 @@ Design rationale (2026-04-24):
   - Weights are `PAPER_SIGNAL_WEIGHTS` below.
 
 Signals blended:
-  rating          — (rating - 3) / 2 clamped to [0, 1]; 0 if unrated
   topic_alignment — mean of library topic-weights over paper's topics
   embedding_sim   — cos(paper_vec, library_centroid), [-1,1]→[0,1]
   author_alignment— max cos(author_centroid, library_centroid) over
                     this paper's authors that have cached centroids
-  feedback_events — the one decayed verdict on the paper (newest wins),
-                    [-1,1]→[0,1]; absent when the paper has none
+  feedback_events — the paper's one current verdict (`load_paper_verdicts`:
+                    its events, else its stored rating, else a legacy
+                    recommendation action), [-1,1]→[0,1]; absent when the
+                    paper has none. The composite reads the rating only
+                    through this part, so it counts once.
   recency         — half-life decay over publication_date (2yr)
 """
 
@@ -50,11 +51,10 @@ logger = logging.getLogger(__name__)
 # signal score). A missing component's weight goes to the present ones, so a
 # paper without a vector still scores.
 PAPER_SIGNAL_WEIGHTS: dict[str, float] = {
-    "rating": 0.20,
     "topic_alignment": 0.20,
     "embedding_sim": 0.25,
     "author_alignment": 0.15,
-    "feedback_events": 0.10,
+    "feedback_events": 0.30,
     "recency": 0.10,
 }
 _COMPONENT_NAMES: tuple[str, ...] = tuple(PAPER_SIGNAL_WEIGHTS)
@@ -278,11 +278,11 @@ def score_papers_batch(
 
     ids_param = id_list(paper_ids)
 
-    # --- papers: rating + publication_date ---------------------------
+    # --- papers: publication_date ----------------------------------
     try:
         rows = db.execute(
             f"""
-            SELECT id, rating, publication_date
+            SELECT id, publication_date
             FROM papers
             WHERE id {IN_ID_LIST}
               AND {standalone_paper_sql('papers')}
@@ -294,7 +294,6 @@ def score_papers_batch(
     paper_meta: dict[str, dict] = {}
     for row in rows:
         paper_meta[str(row["id"])] = {
-            "rating": int(row["rating"] or 0),
             "publication_date": str(row["publication_date"] or "") or None,
         }
     if not paper_meta:
@@ -402,11 +401,6 @@ def score_papers_batch(
     for pid, meta in paper_meta.items():
         components: dict[str, float] = {n: 0.0 for n in _COMPONENT_NAMES}
         present: dict[str, bool] = {n: False for n in _COMPONENT_NAMES}
-
-        rating = meta["rating"]
-        if rating > 0:
-            components["rating"] = max(0.0, min(1.0, (rating - 3.0) / 2.0))
-            present["rating"] = True
 
         if pid in topic_align:
             components["topic_alignment"] = topic_align[pid]

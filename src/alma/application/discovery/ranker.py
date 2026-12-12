@@ -56,7 +56,11 @@ from .features import build_feature_snapshot
 # v9: the Citation family's count atom reads citations FOR THE PAPER'S AGE
 # (`core.scoring_math.impact_for_age`, ledger 109): 0.5 = as expected for its
 # age, where v8 read log(count)/log(1000) and gave every new paper 0.
-RANKER_VERSION = "discovery-v11-availability-at-measurement"
+# v12: one current verdict per paper (`signal_projection.load_paper_verdicts`):
+# its events, else its rating, else a legacy recommendation action, never their
+# sum; the feedback centroid and the negative taste documents read the same
+# verdicts. The Feedback family of a v11 and a v12 score are not comparable.
+RANKER_VERSION = "discovery-v12-one-verdict"
 
 # Bounded post-family penalty. Retraction is a verified lifecycle fact, not
 # missingness, so it sits outside the families where no signal can hide it.

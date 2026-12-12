@@ -17,6 +17,7 @@ import sqlite3
 from collections import defaultdict
 from typing import Any, NamedTuple
 
+from alma.application.signal_projection import compute_paper_signal_map
 from alma.core.scoring_math import clamp
 from alma.core.sql_helpers import (
     IN_ID_LIST,
@@ -398,25 +399,53 @@ def load_library_preference_inputs(
 ) -> tuple[list[dict], list[dict], list[dict]]:
     """Load the whole-Library taste inputs (used by the ``library_global`` lens).
 
-    ONE rule with every other lens (:func:`split_preference_pubs`): a paper in
-    the Library is an endorsement unless it was explicitly rated down (1-2).
+    Positives follow ONE rule with every other lens
+    (:func:`split_preference_pubs`): a taste paper is an endorsement unless it
+    was explicitly rated down (1-2). Until 2026-09-18 rating-3 papers were
+    excluded as "lukewarm", but a plain Save stamps rating 3
+    (``ACTION_RATINGS["add"]``), so the default way of keeping a paper
+    contributed nothing: on the dev Library 106 of 141 saves were invisible to
+    the centroid, exemplars and lexical profile, and taste was learned from 35
+    papers. Product decision (user, 2026-09-18): an unrated save is a positive.
 
-    Until 2026-09-18 rating-3 papers were excluded as "lukewarm" — but a plain
-    Save stamps rating 3 (``ACTION_RATINGS["add"]``), so the default way of
-    keeping a paper contributed nothing: on the dev Library 106 of 141 saves
-    were invisible to the centroid, exemplars and lexical profile, and taste was
-    learned from 35 papers. Product decision (user, 2026-09-18): an unrated save
-    is a positive.
+    Negatives are every standalone paper whose current verdict is negative
+    (:func:`~alma.application.signal_projection.compute_paper_signal_map`, the
+    one resolver), in the Library or not: a tracked paper you disliked and never
+    saved is as much a "not this" as a saved one you rated down, and a paper you
+    removed carries its Remove as a negative verdict.
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        The database to read.
+
+    Returns
+    -------
+    tuple of (list of dict, list of dict, list of dict)
+        The taste papers, the positive taste documents and the negative ones,
+        each newest-added first.
     """
+    columns = "id, title, abstract, url, doi, authors, journal, year, rating, added_at"
     rows = db.execute(
-        f"""SELECT id, title, abstract, url, doi, authors, journal, year, rating, added_at
+        f"""SELECT {columns}
            FROM papers
            WHERE {taste_paper_sql("papers")}
              AND {standalone_paper_sql("papers")}
            ORDER BY COALESCE(added_at, '') DESC"""
     ).fetchall()
     library_pubs = [dict(r) for r in rows]
-    positive_pubs, negative_pubs = split_preference_pubs(library_pubs)
+    positive_pubs, _ = split_preference_pubs(library_pubs)
+    negative_ids = [pid for pid, value in compute_paper_signal_map(db).items() if value < 0.0]
+    negative_pubs = [
+        dict(r)
+        for r in db.execute(
+            f"""SELECT {columns}
+               FROM papers
+               WHERE id {IN_ID_LIST}
+               ORDER BY COALESCE(added_at, '') DESC""",
+            (id_list(negative_ids),),
+        ).fetchall()
+    ]
     return library_pubs, positive_pubs, negative_pubs
 
 

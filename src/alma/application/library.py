@@ -1111,7 +1111,7 @@ def sync_surface_resolution(
     # A Save, Like or Love replaces a Dislike, so a row still showing that
     # Dislike takes the new state like an unresolved row does. Without this the
     # Feed button stays lit, and a stored `user_action='dislike'` keeps counting
-    # in `_add_recommendation_signals` after the verdict has ended.
+    # as the legacy verdict of `load_paper_verdicts` after the verdict has ended.
     replaces_dislike = action in {"add", "save", "like", "love"}
     if feed_status and table_exists(db, "feed_items"):
         db.execute(

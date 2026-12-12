@@ -64,7 +64,10 @@ CALIBRATION_VIEW_KEY = "scoring:calibration"
 #            table and prior mean is read against a different Library.
 # 2026.11-1: the Citation family reads citations for the paper's age (ranker
 #            v9), so its prior mean must be re-measured.
-CALIBRATION_VERSION = "2026.11-1"
+# 2026.12-1: the negative taste documents are every paper with a negative
+#            current verdict, and the feedback centroid is weighted by verdict
+#            (ranker v12), so the negative tables and the Feedback prior move.
+CALIBRATION_VERSION = "2026.12-1"
 
 #: The quantile grid every CDF table is sampled on. Dense at the top because a
 #: Discovery deck is drawn from the top percent of the corpus.
