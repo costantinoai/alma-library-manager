@@ -4212,7 +4212,11 @@ export function addPaperToCollections(
 export function feedBulkAction(
   feedItemIds: string[],
   action: FeedAction,
-): Promise<{ results: Array<{ feed_item_id: string; item: FeedInboxItem | null }> }> {
+): Promise<{
+  affected: number
+  results: Array<{ feed_item_id: string; item: FeedInboxItem | null }>
+  failed: Array<{ feed_item_id: string; error: string }>
+}> {
   return api.post('/feed/bulk-action', {
     feed_item_ids: feedItemIds,
     action,

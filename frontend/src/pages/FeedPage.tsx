@@ -489,11 +489,18 @@ export function FeedPage() {
 
   const bulkMutation = useMutation({
     mutationFn: ({ action }: { action: FeedAction }) => feedBulkAction(Array.from(selectedIds), action),
-    onSuccess: async () => {
+    onSuccess: async (data) => {
       await invalidateFeedAction()
-      const appliedCount = selectedIds.size
       setSelectedIds(new Set())
-      toast({ title: 'Bulk action applied', description: `${appliedCount} feed items updated.` })
+      if (data.failed.length > 0) {
+        // Items that could not be applied are named, never counted as done.
+        errorToast(
+          `${data.failed.length} of ${data.affected + data.failed.length} feed items not updated`,
+          data.failed[0].error,
+        )
+        return
+      }
+      toast({ title: 'Bulk action applied', description: `${data.affected} feed items updated.` })
     },
     onError: (err) => {
       errorToast('Bulk action failed', getApiErrorMessage(err))

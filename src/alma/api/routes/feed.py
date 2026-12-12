@@ -472,28 +472,33 @@ def bulk_feed_action(
     db: sqlite3.Connection = Depends(get_db),
     user: dict = Depends(get_current_user),
 ):
+    """Apply one action item by item; the response names every item that failed and why."""
     if body.action not in feed_app.VALID_FEED_ACTIONS:
         raise HTTPException(status_code=400, detail=f"Invalid feed action: {body.action}")
     results: list[dict] = []
+    failed: list[dict] = []
     for feed_item_id in body.feed_item_ids:
+        fid = str(feed_item_id or "").strip()
         try:
             # One unit per item, not one around the loop: a bulk action must
             # not hold the writer across ten items, and one bad id must not roll
             # the other nine back.
             result = run_write_unit(
                 db,
-                lambda fid=str(feed_item_id or "").strip(): feed_app.apply_feed_action(
-                    db, fid, body.action
-                ),
+                lambda fid=fid: feed_app.apply_feed_action(db, fid, body.action),
                 label="feed_action_bulk",
             )
-            if result is not None:
-                results.append(result)
         except Exception as exc:
-            logger.debug("Bulk feed action failed for %s: %s", feed_item_id, exc)
+            logger.warning("Bulk feed action %s failed for %s: %s", body.action, fid, exc)
+            failed.append({"feed_item_id": fid, "error": str(exc)})
             continue
+        if result is None:
+            failed.append({"feed_item_id": fid, "error": "Feed item not found"})
+            continue
+        results.append(result)
     return {
         "affected": len(results),
         "action": body.action,
         "results": results,
+        "failed": failed,
     }
