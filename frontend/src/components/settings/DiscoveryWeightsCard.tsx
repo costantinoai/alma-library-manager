@@ -358,6 +358,11 @@ export function DiscoveryWeightsCard() {
                 ))}
               </div>
               <p className="mt-3 text-xs text-slate-500">
+                These are the baseline weights. Each branch starts from them and moves a
+                bounded step away only when its own verdicts show a better order; a lens
+                note says when that happened, and Reset returns it here.
+              </p>
+              <p className="mt-2 text-xs text-slate-500">
                 Weights are relative: the ranker rescales them to sum to 1. "Share"
                 is what each slider actually gets. Changes apply the next time a lens is
                 refreshed — already-ranked decks keep the scores they were given.
