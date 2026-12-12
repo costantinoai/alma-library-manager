@@ -103,6 +103,22 @@ _SCORED_CALIBRATION_SQL = (
     "(CASE WHEN json_valid(fi.score_breakdown) "
     "THEN json_extract(fi.score_breakdown, '$.explanation.calibration.version') END)"
 )
+# A stored score measured without the paper's own vector: the scoring pass ran
+# before the vector was stored, or none exists (`measure_candidate` writes
+# `candidate_embedding_ready`). False only for a JSON breakdown that says so.
+_SCORED_WITHOUT_VECTOR_SQL = (
+    "(CASE WHEN json_valid(fi.score_breakdown) "
+    "THEN json_extract(fi.score_breakdown, '$.candidate_embedding_ready') END) = 0"
+)
+
+
+def _vector_arrived_sql() -> str:
+    """A Feed row scored without its paper's vector, whose vector of the active
+    model is stored now. One ``?``: the active embedding model."""
+    return (
+        f"({_SCORED_WITHOUT_VECTOR_SQL} AND EXISTS (SELECT 1 FROM publication_embeddings pe "
+        "WHERE pe.paper_id = fi.paper_id AND pe.model = ?))"
+    )
 
 
 def feed_view_cutoff(days: int = FEED_INBOX_DAYS) -> str:
@@ -1305,7 +1321,8 @@ _SCORABLE_SQL = "fi.status = 'new' AND p.title IS NOT NULL"
 
 
 def feed_score_versions(db: sqlite3.Connection) -> dict[str, str | None]:
-    """The ranker and calibration versions a Feed score computed now would carry.
+    """The ranker and calibration versions a Feed score computed now would carry,
+    and the embedding model whose vectors it would read.
 
     Pure read. The calibration is the STORED one (`load_calibration`), which is
     what a scoring pass reads: comparing against the code's
@@ -1314,24 +1331,41 @@ def feed_score_versions(db: sqlite3.Connection) -> dict[str, str | None]:
     """
     from alma.application.discovery.calibration import load_calibration
     from alma.application.discovery.ranker import RANKER_VERSION
+    from alma.discovery.similarity import get_active_embedding_model
 
     generation = load_calibration(db).generation or {}
-    return {"ranker_version": RANKER_VERSION, "calibration_version": generation.get("version")}
+    return {
+        "ranker_version": RANKER_VERSION,
+        "calibration_version": generation.get("version"),
+        "embedding_model": get_active_embedding_model(db),
+    }
 
 
 def _stale_score_sql() -> str:
     """A Feed row in view whose stored score names another ranker or calibration
-    version. Three ``?`` (:func:`_stale_score_params`); ``IS NOT`` is NULL-safe,
-    so an uncalibrated score is current while the install is uncalibrated."""
-    return f"({_in_view_sql()} AND ({_SCORED_RANKER_SQL} IS NOT ? OR {_SCORED_CALIBRATION_SQL} IS NOT ?))"
+    version, or was measured without the paper's vector that is stored now.
+    Four ``?`` (:func:`_stale_score_params`); ``IS NOT`` is NULL-safe, so an
+    uncalibrated score is current while the install is uncalibrated."""
+    return (
+        f"({_in_view_sql()} AND ({_SCORED_RANKER_SQL} IS NOT ? "
+        f"OR {_SCORED_CALIBRATION_SQL} IS NOT ? OR {_vector_arrived_sql()}))"
+    )
 
 
-def _stale_score_params(versions: dict[str, str | None]) -> tuple[str, str | None, str | None]:
-    return feed_view_cutoff(), versions["ranker_version"], versions["calibration_version"]
+def _stale_score_params(
+    versions: dict[str, str | None],
+) -> tuple[str, str | None, str | None, str | None]:
+    return (
+        feed_view_cutoff(),
+        versions["ranker_version"],
+        versions["calibration_version"],
+        versions["embedding_model"],
+    )
 
 
 def _stale_reason(versions: dict[str, str | None], origins: list[dict]) -> str:
-    """What moved, for Activity: ``ranker A (95), B (2) → C; calibration X (97) → Y``."""
+    """What moved, for Activity: ``ranker A (95), B (2) → C; calibration X (97) → Y;
+    vector arrived (12)``."""
     parts: list[str] = []
     for key, label in (("ranker_version", "ranker"), ("calibration_version", "calibration")):
         counts: Counter[str] = Counter()
@@ -1341,28 +1375,51 @@ def _stale_reason(versions: dict[str, str | None], origins: list[dict]) -> str:
         if counts:
             old = ", ".join(f"{version} ({items})" for version, items in counts.most_common())
             parts.append(f"{label} {old} → {versions[key] or 'none'}")
+    # Scored before the paper's vector was stored: the vector is there now.
+    arrived = sum(int(origin["items"]) for origin in origins if origin.get("vector_arrived"))
+    if arrived:
+        parts.append(f"vector arrived ({arrived})")
     return "; ".join(parts)
+
+
+def _vector_arrived_in_view(db: sqlite3.Connection, embedding_model: str | None) -> bool:
+    """Pure read: is any scored new Feed item in view scored without its vector,
+    which is stored now? Stops at the first such row."""
+    row = db.execute(
+        f"""SELECT 1 FROM feed_items fi
+            JOIN papers p ON p.id = fi.paper_id
+            WHERE {_SCORABLE_SQL} AND fi.signal_value <> 0
+              AND {_in_view_sql()} AND {_vector_arrived_sql()}
+            LIMIT 1""",
+        (feed_view_cutoff(), embedding_model),
+    ).fetchone()
+    return row is not None
 
 
 def stale_feed_scores(db: sqlite3.Connection) -> dict:
     """Pure read: the new Feed items in view whose score came from another ranker
-    or calibration version, grouped by the versions they carry.
+    or calibration version, or was measured before the paper's vector was
+    stored, grouped by the versions they carry and whether a vector arrived.
 
-    Returns ``ranker_version`` / ``calibration_version`` (current), ``items``,
-    ``from`` (one row per old version pair) and ``reason`` (Activity text).
-    Unscored rows are not counted: the scoring pass takes them in any case.
+    Returns ``ranker_version`` / ``calibration_version`` / ``embedding_model``
+    (current), ``items``, ``from`` (one row per old version pair and
+    ``vector_arrived``) and ``reason`` (Activity text). Unscored rows are not
+    counted: the scoring pass takes them in any case. A row measured without a
+    vector that is still missing is not stale: its score says so
+    (``candidate_embedding_ready`` false) and stays until the vector comes.
     """
     versions = feed_score_versions(db)
     rows = db.execute(
         f"""SELECT {_SCORED_RANKER_SQL} AS ranker_version,
                    {_SCORED_CALIBRATION_SQL} AS calibration_version,
+                   {_vector_arrived_sql()} AS vector_arrived,
                    COUNT(*) AS items
             FROM feed_items fi
             JOIN papers p ON p.id = fi.paper_id
             WHERE {_SCORABLE_SQL} AND fi.signal_value <> 0 AND {_stale_score_sql()}
-            GROUP BY 1, 2
+            GROUP BY 1, 2, 3
             ORDER BY items DESC""",
-        _stale_score_params(versions),
+        (versions["embedding_model"], *_stale_score_params(versions)),
     ).fetchall()
     origins = [dict(row) for row in rows]
     return {
@@ -1375,12 +1432,20 @@ def stale_feed_scores(db: sqlite3.Connection) -> dict:
 
 def _stale_set_key(versions: dict, origins: list[dict]) -> tuple:
     """What identifies a stale set: the current versions and, per old version
-    pair, how many items carry it. Equal keys mean a rescore would meet the
-    same rows under the same tables."""
+    pair and vector arrival, how many items carry it. Equal keys mean a rescore
+    would meet the same rows under the same tables."""
     return (
         versions.get("ranker_version"),
         versions.get("calibration_version"),
-        sorted((o["ranker_version"] or "", o["calibration_version"] or "", int(o["items"])) for o in origins),
+        sorted(
+            (
+                o["ranker_version"] or "",
+                o["calibration_version"] or "",
+                int(o.get("vector_arrived") or 0),
+                int(o["items"]),
+            )
+            for o in origins
+        ),
     )
 
 
@@ -1407,20 +1472,27 @@ def request_stale_feed_rescore(
     Nothing is queued until the set changes (a version moves, an item is
     rescored or leaves the view).
 
+    A vector's arrival is a change too: an item scored before its paper's
+    vector was stored is stale once the vector is (:func:`_vector_arrived_sql`),
+    so the next refresh or tick rescores it with the vector.
+
     Cheap when nothing moved: when the last completed rescore left no stale
-    item and no version changed since, every score in view is current, so the
+    item, no version changed since and no awaited vector arrived
+    (:func:`_vector_arrived_in_view`), every score in view is current, so the
     scan of every row's JSON breakdown (:func:`stale_feed_scores`) is skipped.
 
     Returns the :func:`stale_feed_scores` summary plus ``job_id``.
     """
     # Nothing can be stale if the last rescore left the Feed current under the
-    # versions a score computed now would carry: skip the JSON scan.
+    # versions a score computed now would carry, and no vector an item was
+    # scored without has arrived since: skip the JSON scan.
     last = last_completed_result(db, FEED_RESCORE_OPERATION_KEY)
     versions = feed_score_versions(db)
     if (
         last is not None
         and not last.get("still_stale")
         and all(last.get(key) == value for key, value in versions.items())
+        and not _vector_arrived_in_view(db, versions["embedding_model"])
     ):
         return None
     stale = stale_feed_scores(db)
@@ -1510,6 +1582,7 @@ def rescore_stale_feed_items(
         "from": before["from"],
         "ranker_version": before["ranker_version"],
         "calibration_version": before["calibration_version"],
+        "embedding_model": before["embedding_model"],
     }
 
 
@@ -1593,7 +1666,7 @@ def score_feed_items(
 ) -> int:
     """Score Feed items through the one ranker: the unscored new ones, or with
     ``stale`` the scored new ones in view whose score came from another ranker
-    or calibration version.
+    or calibration version, or was measured before the paper's vector was stored.
 
     Measures with ``measure_candidate()`` and ranks with
     ``ranker.rank_candidate()`` — the same two steps Discovery runs, which is
@@ -1659,13 +1732,14 @@ def score_feed_items(
                       (SELECT COUNT(DISTINCT sib.author_id) FROM feed_items sib
                         WHERE sib.paper_id = fi.paper_id) AS monitor_match_count,
                       fi.signal_value AS scored_signal,
+                      {_vector_arrived_sql()} AS scored_vector_arrived,
                       {_SCORED_RANKER_SQL} AS scored_ranker_version,
                       {_SCORED_CALIBRATION_SQL} AS scored_calibration_version
                FROM feed_items fi
                LEFT JOIN papers p ON p.id = fi.paper_id
                WHERE {_SCORABLE_SQL}
                  AND {f"fi.signal_value <> 0 AND {_stale_score_sql()}" if stale else "fi.signal_value = 0"}""",
-            _stale_score_params(versions) if stale else (),
+            (versions["embedding_model"], *(_stale_score_params(versions) if stale else ())),
         ).fetchall()
     except Exception:
         logger.warning("Feed scoring could not read the items to score; nothing scored", exc_info=True)
@@ -1679,23 +1753,37 @@ def score_feed_items(
         return 0
 
     # Say which stale scores this pass replaces, and why, before it starts.
-    stale_origins: Counter[tuple[str | None, str | None]] = Counter()
+    stale_origins: Counter[tuple[str | None, str | None, int]] = Counter()
     feed_rows = [dict(row) for row in feed_rows]
     for row in feed_rows:
-        carried = (row.pop("scored_ranker_version"), row.pop("scored_calibration_version"))
+        carried = (
+            row.pop("scored_ranker_version"),
+            row.pop("scored_calibration_version"),
+            int(row.pop("scored_vector_arrived") or 0),
+        )
         if row.pop("scored_signal"):
             stale_origins[carried] += 1
     if stale_origins:
         origins = [
-            {"ranker_version": ranker, "calibration_version": calibration, "items": items}
-            for (ranker, calibration), items in stale_origins.most_common()
+            {
+                "ranker_version": ranker,
+                "calibration_version": calibration,
+                "vector_arrived": arrived,
+                "items": items,
+            }
+            for (ranker, calibration, arrived), items in stale_origins.most_common()
         ]
         reason = _stale_reason(versions, origins)
-        logger.info("Feed scoring: rescoring %d items scored under an older version (%s)", stale_origins.total(), reason)
+        logger.info(
+            "Feed scoring: rescoring %d items with an out-of-date score (%s)",
+            stale_origins.total(),
+            reason,
+        )
         if ctx is not None:
             ctx.log_step(
                 "rescore_stale",
-                f"Feed scoring: rescoring {stale_origins.total()} items scored under an older version ({reason})",
+                f"Feed scoring: rescoring {stale_origins.total()} items "
+                f"with an out-of-date score ({reason})",
                 data={"from": origins, **versions},
             )
 
@@ -1751,13 +1839,15 @@ def score_feed_items(
     # Scoring needs the candidate's OWN vector, not just the library centroids:
     # `measure_candidate` reports `candidate_embedding_ready=False` without it,
     # which made the whole semantic family unmeasurable for every Feed paper.
-    # One batched read, same source Discovery uses.
+    # One batched read, same source Discovery uses. A paper whose vector is not
+    # stored yet is scored without it, and its score says so
+    # (`candidate_embedding_ready` false): once the vector is stored, the item
+    # is stale and the rescore operation measures it again (`_vector_arrived_sql`).
     candidate_embeddings: dict = {}
     try:
         from alma.core.vector_blob import decode_vector
-        from alma.discovery import similarity as sim_module_emb
 
-        active_model = sim_module_emb.get_active_embedding_model(db)
+        active_model = versions["embedding_model"]
         paper_ids = [str(fr["id"]) for fr in feed_rows if fr["id"]]
         for start in range(0, len(paper_ids), 400):
             chunk = paper_ids[start:start + 400]
@@ -1770,8 +1860,11 @@ def score_feed_items(
                 vector = decode_vector(row["embedding"])
                 if vector is not None:
                     candidate_embeddings[str(row["paper_id"])] = vector
-    except Exception as exc:
-        logger.debug("Feed candidate-embedding preload failed: %s", exc)
+    except Exception:
+        logger.warning(
+            "Feed candidate-embedding preload failed; items are scored without their vector",
+            exc_info=True,
+        )
 
     # ── Score and persist, one batch at a time ──
     # Each batch is scored first (CPU-bound: measure_candidate uses the
@@ -1784,6 +1877,7 @@ def score_feed_items(
     scored_at = utcnow().isoformat()
     total_rows = len(feed_rows)
     scored = 0
+    without_vector = 0
 
     def _write_score(update: tuple[int, str, str]) -> None:
         """Store one item's score: ``(signal_value, breakdown_json, feed_item_id)``."""
@@ -1813,6 +1907,7 @@ def score_feed_items(
                     calibration=calibration,
                 )
                 signal_value = max(0, min(100, int(round(score))))
+                without_vector += not breakdown.get("candidate_embedding_ready")
                 batch_updates.append((signal_value, _json.dumps(breakdown, default=str), fr["feed_item_id"]))
             except Exception as exc:
                 logger.warning("Failed to score feed item %s: %s", fr["feed_item_id"], exc)
@@ -1840,6 +1935,20 @@ def score_feed_items(
             break
 
     logger.info("Scored %d feed items via the family ranker", scored)
+    # The explicit outcome of a missing vector: how many scores were measured
+    # without the paper's own vector, so Activity says it.
+    if without_vector:
+        message = (
+            f"Feed scoring: {without_vector} of {total_rows} items scored without their vector; "
+            "each is rescored when its vector is stored"
+        )
+        logger.info(message)
+        if ctx is not None:
+            ctx.log_step(
+                "scored_without_vector",
+                message,
+                data={"items": without_vector, "total": total_rows},
+            )
     return scored
 
 
