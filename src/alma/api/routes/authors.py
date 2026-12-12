@@ -6,6 +6,7 @@ import re
 import sqlite3
 import threading
 import uuid
+from collections.abc import Callable
 from datetime import datetime
 from types import SimpleNamespace
 from typing import Any
@@ -134,6 +135,46 @@ _RESOLUTION_STATUSES = {
     # flagging it." Excluded from needs-attention + author-health counts.
     "dismissed",
 }
+
+
+def _start_or_join_author_job(
+    *,
+    operation_key: str,
+    job_id_prefix: str,
+    queued_message: str,
+    runner: Callable[[str], Any],
+    log_message: str | None = None,
+    log_data: dict[str, Any] | None = None,
+    trigger_source: str = "user",
+    parent_job_id: str | None = None,
+    before_publish: Callable[[str], None] | None = None,
+) -> tuple[str, bool]:
+    """Start one author job in Activity, or join the one running for ``operation_key``.
+
+    Finding and publishing are one step (`job_envelope.start_or_join`), so two
+    requests at once give one job. ``runner(job_id)`` is the job's body. Returns
+    ``(job_id, joined)``; each route builds its own answer from it. No scheduler
+    means no job: that fails loudly instead of answering with no id.
+    """
+    from alma.core.job_envelope import start_or_join
+
+    job_id, joined = start_or_join(
+        operation_key=operation_key,
+        job_id_prefix=job_id_prefix,
+        trigger_source=trigger_source,
+        queued_message=queued_message,
+        runner_factory=lambda jid: lambda: runner(jid),
+        parent_job_id=parent_job_id,
+        log_message=log_message or queued_message,
+        log_data=log_data,
+        extra_status_fields={"started_at": utcnow().isoformat()},
+        before_publish=before_publish,
+    )
+    if job_id is None:
+        raise HTTPException(
+            status_code=500, detail="Could not queue the author job: the scheduler is not available"
+        )
+    return job_id, joined
 
 
 def _immediate_job_response(
@@ -1306,42 +1347,30 @@ def follow_author_from_paper(
 
 def _schedule_follow_from_paper_lookup(paper_id: str, author_name: str) -> dict[str, Any]:
     """Run the follow whose author the paper does not identify yet as one background job in Activity."""
-    from alma.api.scheduler import (
-        activity_envelope,
-        add_job_log,
-        find_active_job,
-        schedule_immediate,
-        set_job_status,
-    )
+    from alma.api.scheduler import activity_envelope
 
-    operation_key = f"authors.follow_from_paper:{paper_id}:{_normalize_text(author_name)}"
-    existing = find_active_job(operation_key)
-    if existing:
-        return activity_envelope(
-            str(existing.get("job_id") or ""),
-            status="already_running",
-            operation_key=operation_key,
-            message=f"Already following {author_name}",
-        )
-    job_id = f"author_follow_{uuid.uuid4().hex[:10]}"
-    set_job_status(
-        job_id,
-        status="queued",
-        operation_key=operation_key,
-        trigger_source="user",
-        started_at=utcnow().isoformat(),
-        message=f"Following {author_name}: finding them first",
-    )
-    add_job_log(job_id, f"Queued follow of {author_name} from paper {paper_id}", step="queued")
-
-    def _runner() -> dict:
+    def _runner(job_id: str) -> dict:
         conn = open_db_connection()
         try:
             return _follow_author_from_paper_lookup(conn, paper_id, author_name, job_id=job_id)
         finally:
             conn.close()
 
-    schedule_immediate(job_id, _runner)
+    operation_key = f"authors.follow_from_paper:{paper_id}:{_normalize_text(author_name)}"
+    job_id, joined = _start_or_join_author_job(
+        operation_key=operation_key,
+        job_id_prefix="author_follow",
+        queued_message=f"Following {author_name}: finding them first",
+        log_message=f"Queued follow of {author_name} from paper {paper_id}",
+        runner=_runner,
+    )
+    if joined:
+        return activity_envelope(
+            job_id,
+            status="already_running",
+            operation_key=operation_key,
+            message=f"Already following {author_name}",
+        )
     return _immediate_job_response(job_id, operation_key=operation_key, queued_message=f"Following {author_name}")
 
 
@@ -2285,13 +2314,7 @@ def discover_author_aliases(
     and annotates each alias (merge by row or by id, or refused). A failed
     OpenAlex lookup fails the job with the reason: nothing was checked.
     """
-    from alma.api.scheduler import (
-        activity_envelope,
-        add_job_log,
-        find_active_job,
-        schedule_immediate,
-        set_job_status,
-    )
+    from alma.api.scheduler import activity_envelope, add_job_log
     from alma.application.author_merge import (
         annotate_discovered_aliases,
         discover_aliases_via_orcid,
@@ -2309,18 +2332,8 @@ def discover_author_aliases(
             detail="Author has no OpenAlex ID — set one first via /identifiers",
         )
     name = str(row["name"] or author_id)
-    operation_key = author_operation_key("discover_aliases", author_id)
-    existing = find_active_job(operation_key)
-    if existing:
-        return activity_envelope(
-            str(existing.get("job_id") or ""), status="already_running", operation_key=operation_key,
-            message=f"Already looking for other profiles of {name}",
-        )
-    job_id = f"author_discover_aliases_{uuid.uuid4().hex[:10]}"
-    set_job_status(job_id, status="queued", operation_key=operation_key, trigger_source="user",
-                   started_at=utcnow().isoformat(), message=f"Looking for other profiles of {name}")
 
-    def _runner() -> dict:
+    def _runner(job_id: str) -> dict:
         summary = discover_aliases_via_orcid(primary_oid)  # network first, no connection held
         if summary.get("lookup_error"):
             raise RuntimeError(f"Could not ask OpenAlex: {summary['lookup_error']}. Nothing was checked, try again.")
@@ -2335,7 +2348,20 @@ def discover_author_aliases(
                     data={"orcid": summary.get("orcid"), "count": len(summary["aliases"])})
         return summary
 
-    schedule_immediate(job_id, _runner)
+    operation_key = author_operation_key("discover_aliases", author_id)
+    job_id, joined = _start_or_join_author_job(
+        operation_key=operation_key,
+        job_id_prefix="author_discover_aliases",
+        queued_message=f"Looking for other profiles of {name}",
+        runner=_runner,
+    )
+    if joined:
+        return activity_envelope(
+            job_id,
+            status="already_running",
+            operation_key=operation_key,
+            message=f"Already looking for other profiles of {name}",
+        )
     return _immediate_job_response(
         job_id, operation_key=operation_key, queued_message=f"Looking for other profiles of {name}"
     )
@@ -2714,13 +2740,7 @@ def author_search_scholar_manual(
     The request only checks the setting and the author; the scrape runs in the
     job and its result carries the candidates (the tab waits for it).
     """
-    from alma.api.scheduler import (
-        activity_envelope,
-        add_job_log,
-        find_active_job,
-        schedule_immediate,
-        set_job_status,
-    )
+    from alma.api.scheduler import activity_envelope, add_job_log
 
     if not _id_resolution_settings()["scholar_scrape_manual_enabled"]:
         raise HTTPException(status_code=403, detail="Manual Google Scholar scraping is disabled in settings")
@@ -2728,18 +2748,8 @@ def author_search_scholar_manual(
     if not row:
         raise HTTPException(status_code=404, detail="Author not found")
     name = str(row["name"] or author_id)
-    operation_key = author_operation_key("scholar_search", author_id)
-    existing = find_active_job(operation_key)
-    if existing:
-        return activity_envelope(
-            str(existing.get("job_id") or ""), status="already_running", operation_key=operation_key,
-            message=f"Already searching Google Scholar for {name}",
-        )
-    job_id = f"author_scholar_search_{uuid.uuid4().hex[:10]}"
-    set_job_status(job_id, status="queued", operation_key=operation_key, trigger_source="user",
-                   started_at=utcnow().isoformat(), message=f"Searching Google Scholar for {name}")
 
-    def _runner() -> dict:
+    def _runner(job_id: str) -> dict:
         conn = open_db_connection()
         try:
             titles = _get_author_sample_titles(conn, author_id, limit=5)
@@ -2750,7 +2760,20 @@ def author_search_scholar_manual(
                     data={"count": len(candidates)})
         return {"author_id": author_id, "name": name, "titles": titles, "candidates": candidates, "mode": "manual"}
 
-    schedule_immediate(job_id, _runner)
+    operation_key = author_operation_key("scholar_search", author_id)
+    job_id, joined = _start_or_join_author_job(
+        operation_key=operation_key,
+        job_id_prefix="author_scholar_search",
+        queued_message=f"Searching Google Scholar for {name}",
+        runner=_runner,
+    )
+    if joined:
+        return activity_envelope(
+            job_id,
+            status="already_running",
+            operation_key=operation_key,
+            message=f"Already searching Google Scholar for {name}",
+        )
     return _immediate_job_response(job_id, operation_key=operation_key, queued_message=f"Searching Google Scholar for {name}")
 
 
@@ -3110,35 +3133,14 @@ def repair_author(
         from alma.api.scheduler import (
             activity_envelope,
             add_job_log,
-            find_active_job,
-            schedule_immediate,
             set_job_status,
         )
 
         author_name = str(row["name"] or author_id)
         operation_key = author_operation_key("repair", author_id)
-        existing = find_active_job(operation_key)
-        if existing:
-            return activity_envelope(
-                str(existing.get("job_id") or ""),
-                status="already_running",
-                operation_key=operation_key,
-                message=f"Author repair already running for {author_name}",
-            )
-
-        job_id = f"author_repair_{uuid.uuid4().hex[:10]}"
         queued_message = f"Queued author repair for {author_name}"
-        set_job_status(
-            job_id,
-            status="queued",
-            operation_key=operation_key,
-            trigger_source="user",
-            started_at=utcnow().isoformat(),
-            message=queued_message,
-        )
-        add_job_log(job_id, queued_message, step="queued", data={"author_id": author_id})
 
-        def _runner() -> None:
+        def _runner(job_id: str) -> None:
             conn = open_db_connection()
             try:
                 result = _run_repair(conn)
@@ -3186,7 +3188,21 @@ def repair_author(
             finally:
                 conn.close()
 
-        schedule_immediate(job_id, _runner)
+        job_id, joined = _start_or_join_author_job(
+            operation_key=operation_key,
+            job_id_prefix="author_repair",
+            queued_message=queued_message,
+            log_message=queued_message,
+            log_data={"author_id": author_id},
+            runner=_runner,
+        )
+        if joined:
+            return activity_envelope(
+                job_id,
+                status="already_running",
+                operation_key=operation_key,
+                message=f"Author repair already running for {author_name}",
+            )
         return activity_envelope(
             job_id,
             status="queued",
@@ -3441,43 +3457,14 @@ def _schedule_identity_lookup(
     job per author at a time: a second ask joins the running one. ``parent_job_id``
     nests it under the action that asked for it in Activity.
     """
-    from alma.api.scheduler import (
-        activity_envelope,
-        add_job_log,
-        find_active_job,
-        schedule_immediate,
-        set_job_status,
-    )
+    from alma.api.scheduler import activity_envelope
 
-    operation_key = author_operation_key("identity_profile_refresh", author_id)
-    existing = find_active_job(operation_key)
-    if existing:
-        running_id = str(existing.get("job_id") or "")
-        if then_backfill:
-            _ask_running_lookup_for_backfill(running_id, author_id, parent_job_id=parent_job_id)
-        return activity_envelope(
-            running_id,
-            status="already_running",
-            operation_key=operation_key,
-            message=f"Already looking up {author_name}",
-        )
+    def _register(job_id: str) -> None:
+        # Registered before the job is visible, so any join that finds it can tell it.
+        with _LOOKUP_BACKFILL_LOCK:
+            _LOOKUP_WANTS_BACKFILL[job_id] = then_backfill
 
-    job_id = f"author_identity_profile_{uuid.uuid4().hex[:10]}"
-    # Registered before the job is visible, so any join that finds it can tell it.
-    with _LOOKUP_BACKFILL_LOCK:
-        _LOOKUP_WANTS_BACKFILL[job_id] = then_backfill
-    set_job_status(
-        job_id,
-        status="queued",
-        operation_key=operation_key,
-        trigger_source=trigger_source,
-        parent_job_id=parent_job_id,
-        started_at=utcnow().isoformat(),
-        message=f"Looking up {author_name}",
-    )
-    add_job_log(job_id, f"Queued identity/profile lookup for {author_name}", step="queued")
-
-    def _runner() -> dict:
+    def _runner(job_id: str) -> dict:
         result: dict | None = None
         try:
             conn = open_db_connection()
@@ -3492,7 +3479,26 @@ def _schedule_identity_lookup(
             result["backfill"] = backfill
         return result
 
-    schedule_immediate(job_id, _runner)
+    operation_key = author_operation_key("identity_profile_refresh", author_id)
+    job_id, joined = _start_or_join_author_job(
+        operation_key=operation_key,
+        job_id_prefix="author_identity_profile",
+        queued_message=f"Looking up {author_name}",
+        log_message=f"Queued identity/profile lookup for {author_name}",
+        runner=_runner,
+        trigger_source=trigger_source,
+        parent_job_id=parent_job_id,
+        before_publish=_register,
+    )
+    if joined:
+        if then_backfill:
+            _ask_running_lookup_for_backfill(job_id, author_id, parent_job_id=parent_job_id)
+        return activity_envelope(
+            job_id,
+            status="already_running",
+            operation_key=operation_key,
+            message=f"Already looking up {author_name}",
+        )
     return _immediate_job_response(
         job_id,
         operation_key=operation_key,
@@ -3516,47 +3522,36 @@ def deep_refresh_author(
     This always uses the configured ``from_year`` from settings (not the
     last-fetched timestamp), ensuring a complete re-fetch of the author's publication history.
     """
-    from alma.api.scheduler import (
-        activity_envelope,
-        add_job_log,
-        find_active_job,
-        schedule_immediate,
-        set_job_status,
-    )
+    from alma.api.scheduler import activity_envelope
 
     row = db.execute("SELECT name FROM authors WHERE id = ?", (author_id,)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Author not found")
     author_name = row["name"] or author_id
-    operation_key = author_operation_key("deep_refresh", author_id)
-    existing = find_active_job(operation_key)
-    if existing:
-        return activity_envelope(
-            str(existing.get("job_id") or ""),
-            status="already_running",
-            operation_key=operation_key,
-            message=f"Deep refresh already running for {author_name}",
-        )
 
-    job_id = f"author_deep_refresh_{uuid.uuid4().hex[:10]}"
-    set_job_status(
-        job_id,
-        status="queued",
-        operation_key=operation_key,
-        trigger_source="user",
-        started_at=utcnow().isoformat(),
-        message=f"Deep refreshing author: {author_name}",
-    )
-    add_job_log(job_id, f"Queued deep refresh for {author_name}", step="queued")
-
-    def _runner() -> dict:
+    def _runner(job_id: str) -> dict:
         conn = open_db_connection()
         try:
             return _refresh_author_cache_impl(conn, author_id, mode="deep", job_id=job_id)
         finally:
             conn.close()
 
-    schedule_immediate(job_id, _runner)
+    # Shares its key with the follow backfill: a follow and a deep refresh at once give one job.
+    operation_key = author_operation_key("deep_refresh", author_id)
+    job_id, joined = _start_or_join_author_job(
+        operation_key=operation_key,
+        job_id_prefix="author_deep_refresh",
+        queued_message=f"Deep refreshing author: {author_name}",
+        log_message=f"Queued deep refresh for {author_name}",
+        runner=_runner,
+    )
+    if joined:
+        return activity_envelope(
+            job_id,
+            status="already_running",
+            operation_key=operation_key,
+            message=f"Deep refresh already running for {author_name}",
+        )
     return _immediate_job_response(
         job_id,
         operation_key=operation_key,

@@ -78,6 +78,7 @@ def start_or_join(
     log_data: Mapping[str, Any] | None = None,
     extra_status_fields: Mapping[str, Any] | None = None,
     start_after: timedelta | None = None,
+    before_publish: Callable[[str], None] | None = None,
 ) -> tuple[str | None, bool]:
     """Schedule ``runner_factory(job_id)`` under an idempotent Activity job.
 
@@ -99,6 +100,9 @@ def start_or_join(
     - ``start_after``: the run waits for a clock (a provider's retry time). The
       row is ``scheduled`` with ``result.resume_at`` and the time in its
       message, visible and cancellable in Activity until it starts.
+    - ``before_publish(job_id)``: runs under the launch lock with the new id,
+      before the row is visible, so state a joining caller reads is already
+      there when it can find the job.
     """
     try:
         from alma.api.scheduler import (
@@ -130,6 +134,8 @@ def start_or_join(
         if existing:
             return str(existing.get("job_id") or "") or None, True
         job_id = f"{job_id_prefix}_{uuid.uuid4().hex[:10]}"
+        if before_publish is not None:
+            before_publish(job_id)
         # Published before the lock is released: the next caller finds this row.
         set_job_status(job_id, **status_kwargs)
 

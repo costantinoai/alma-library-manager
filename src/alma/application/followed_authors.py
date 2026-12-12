@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 import math
 import sqlite3
-import uuid
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -331,47 +330,19 @@ def schedule_followed_author_historical_backfill(
     two jobs didn't dedup and could race on the same author's papers (the 2h
     double-failure under a `UNIQUE constraint failed: papers.openalex_id`).
     Both entry points now share `authors.deep_refresh:{author_id}` as their
-    canonical operation_key, so the Activity envelope's `find_active_job`
-    rejects the second queuing and returns the in-flight job.
+    canonical operation_key, and `job_envelope.start_or_join` finds and
+    publishes under one lock, so a second queuing (even at the same moment)
+    returns the in-flight job.
     """
     author_key = str(author_id or "").strip()
     if not author_key:
         return None
 
     from alma.api.deps import open_db_connection
-    from alma.api.scheduler import (
-        activity_envelope,
-        add_job_log,
-        find_active_job,
-        schedule_immediate,
-        set_job_status,
-    )
+    from alma.api.scheduler import activity_envelope, add_job_log
+    from alma.core.job_envelope import start_or_join
 
-    operation_key = author_operation_key("deep_refresh", author_key)
-    existing = find_active_job(operation_key)
-    if existing:
-        return activity_envelope(
-            str(existing.get("job_id") or ""),
-            status="already_running",
-            operation_key=operation_key,
-            message=f"Author refresh already running for {author_key}",
-        )
-
-    job_id = f"author_deep_refresh_{uuid.uuid4().hex[:10]}"
-    started_at = utcnow().isoformat()
-    set_job_status(
-        job_id,
-        status="queued",
-        started_at=started_at,
-        updated_at=started_at,
-        operation_key=operation_key,
-        trigger_source=trigger,
-        parent_job_id=parent_job_id,
-        message=f"Queued historical backfill for followed author {author_key}",
-        current_author=author_key,
-    )
-
-    def _runner() -> dict:
+    def _runner(job_id: str) -> dict:
         conn = open_db_connection()
         try:
             from alma.api.routes.authors import _refresh_author_cache_impl
@@ -400,7 +371,33 @@ def schedule_followed_author_historical_backfill(
         finally:
             conn.close()
 
-    schedule_immediate(job_id, _runner)
+    operation_key = author_operation_key("deep_refresh", author_key)
+    started_at = utcnow().isoformat()
+    queued_message = f"Queued historical backfill for followed author {author_key}"
+    # Find and publish are one step: two follows at once give one job.
+    job_id, joined = start_or_join(
+        operation_key=operation_key,
+        job_id_prefix="author_deep_refresh",
+        trigger_source=trigger,
+        queued_message=queued_message,
+        runner_factory=lambda jid: lambda: _runner(jid),
+        parent_job_id=parent_job_id,
+        log_message=queued_message,
+        extra_status_fields={
+            "started_at": started_at,
+            "updated_at": started_at,
+            "current_author": author_key,
+        },
+    )
+    if job_id is None:
+        raise RuntimeError("Could not queue the author backfill: the scheduler is not available")
+    if joined:
+        return activity_envelope(
+            job_id,
+            status="already_running",
+            operation_key=operation_key,
+            message=f"Author refresh already running for {author_key}",
+        )
     return activity_envelope(
         job_id,
         status="queued",
