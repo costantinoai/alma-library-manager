@@ -138,15 +138,16 @@ def _fetch_work(path_id: str) -> dict | None:
     """One work for the manual resolve, by ``W…`` or ``doi:…``: the work, None, or a raised provider error.
 
     The policy of this path per `WorkLookup` outcome: OpenAlex answering that
-    it has no such work (404), rejecting the id (400/414) or refusing the
-    request with another status gives None, and the caller goes on to its next
-    input; an untitled work is rejected the same way. A throttled, failed or
-    malformed answer raises `SourceRequestError` naming OpenAlex (with its retry
-    time), so the user is told "OpenAlex is busy" and no title search runs in
-    its place; a request ALMa did not send raises its `ExternalAccessError`.
+    it has no such work (404) or rejecting the id (400/414) gives None, and the
+    caller goes on to its next input; an untitled work is rejected the same
+    way. A refused (401/403: the key), throttled, failed or malformed answer
+    raises `SourceRequestError` naming OpenAlex (with its retry time), so the
+    user is told OpenAlex failed, a bad key never reads as "no such work", and
+    no title search runs in its place; a request ALMa did not send raises its
+    `ExternalAccessError`.
     """
     lookup = get_client().lookup_work(path_id, select=_WORKS_SELECT_FIELDS, timeout=20)
-    if lookup.outcome in ("not_found", "invalid_id", "refused"):
+    if lookup.outcome in ("not_found", "invalid_id"):
         # Loud-on-error: the status is information the user may want.
         logger.warning("OpenAlex /works/%s returned HTTP %s", path_id, lookup.status_code)
         return None
