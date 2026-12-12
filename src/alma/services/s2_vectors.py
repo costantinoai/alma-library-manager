@@ -25,7 +25,6 @@ import logging
 import sqlite3
 import time
 from collections.abc import Callable
-from datetime import timedelta
 
 from alma.ai.embedding_sources import EMBEDDING_SOURCE_SEMANTIC_SCHOLAR
 from alma.core.time import utcnow
@@ -313,7 +312,7 @@ def defer_s2_vector(
     row: sqlite3.Row,
     lookup_ids: list[str],
     exc: Exception,
-) -> timedelta:
+) -> None:
     """Record that Semantic Scholar did not answer for this paper's vector.
 
     A failed request (a 429, a timeout, a 5xx) is never "no vector": the paper
@@ -321,8 +320,7 @@ def defer_s2_vector(
     enrichment row gets the retry clock of `retry_policy.source_error_retry`
     (S2's rate-limit window after a 429), which the S2 dispatcher honours and
     arms its alarm from (`s2_dispatch.arm_alarm`). Health counts it as queued while that clock runs (118 ingest
-    defect #12). Writes only; the caller holds the write unit. Returns the
-    clock.
+    defect #12). Writes only; the caller holds the write unit.
     """
     from alma.core.fetch_outcome import SourceRequestError
     from alma.services.corpus_rehydrate import (
@@ -358,7 +356,6 @@ def defer_s2_vector(
         fields_key=S2_FIELDS_KEY,
         retry_after=retry_after,
     )
-    return retry_after
 
 
 def store_resolved_s2_vector(conn: sqlite3.Connection, *, paper_row, resolution) -> str | None:
