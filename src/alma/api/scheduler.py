@@ -3268,6 +3268,14 @@ def drain_pending_hydration_periodic() -> dict | None:
                 logger.info("author-ledger reconcile: %s", author_fix)
         except Exception:
             logger.exception("author-ledger reconcile failed")
+        # The paper side of the same rule: S2 rows answered under an old field
+        # list go back to work once, declared in Activity (ledger 117 item 4).
+        try:
+            from alma.services.s2_dispatch import rearm_old_s2_fields
+
+            rearm_old_s2_fields(conn)
+        except Exception:
+            logger.exception("S2 field-list re-arm failed")
 
         papers_pending = _pending("paper_enrichment_status")
         authors_pending = _pending("author_enrichment_status")

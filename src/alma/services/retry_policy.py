@@ -4,9 +4,11 @@ Status writers across paper, author, title-resolution, and duplicate-scan
 pipelines must use the same clocks so Health can explain one policy truth.
 """
 
+import uuid
 from datetime import timedelta
 
 from alma.core.fetch_outcome import SourceRequestError
+from alma.core.time import utcnow_iso
 
 TRANSIENT_RETRY_AFTER = timedelta(hours=6)
 #: Shortest job-level clock after a rate limit. No provider figure; ALMa
@@ -57,3 +59,68 @@ def source_error_retry(exc: SourceRequestError) -> tuple[str, timedelta]:
         )
     status = exc.status_code if exc.status_code is not None else "transport"
     return f"{exc.source}_error:{status}", TRANSIENT_RETRY_AFTER
+
+
+#: One ledger stamp a re-arm sent back to work: (source, purpose, old fields
+#: key, reason written on the rows, rows re-armed).
+RearmedStamp = tuple[str, str, str, str, int]
+
+
+def declare_rearm(
+    *,
+    operation_key: str,
+    job_prefix: str,
+    ledger: str,
+    rearmed_stamps: list[RearmedStamp],
+) -> None:
+    """Record one re-arm of settled ledger rows as its own Activity operation.
+
+    A re-arm sends rows a source has already answered back to work when the
+    contract they were written under changes (a new field list, a fixed
+    request), so it is never silent (old ledger 107: "never a silent mass
+    re-arm"). One step log per old contract names the source, purpose, old
+    fields key, the rows re-armed and the reason; the terminal row carries the
+    total. Inside a periodic run (the hydration drain) the row nests under that
+    run. ``ledger`` names the rows in the messages ("author ledger").
+
+    Call it after the write section that re-armed the rows has closed: the
+    Activity row goes through the scheduler's own connection, never while the
+    caller's connection holds the write lock.
+    """
+    from alma.api.scheduler import add_job_log, set_job_status
+
+    job_id = f"{job_prefix}_{uuid.uuid4().hex[:10]}"
+    total = sum(stamp[-1] for stamp in rearmed_stamps)
+    set_job_status(
+        job_id,
+        status="running",
+        trigger_source="system",
+        operation_key=operation_key,
+        started_at=utcnow_iso(),
+        message=f"Re-arming {ledger} rows stamped under an old contract",
+    )
+    for source, purpose, old_key, why, count in rearmed_stamps:
+        add_job_log(
+            job_id,
+            f"Re-armed {count} {source} {purpose} row(s) stamped under {old_key}: {why}",
+            step="rearm",
+            data={
+                "source": source,
+                "purpose": purpose,
+                "fields_key": old_key,
+                "reason": why,
+                "rows": count,
+            },
+        )
+    set_job_status(
+        job_id,
+        status="completed",
+        finished_at=utcnow_iso(),
+        processed=total,
+        total=total,
+        message=f"Re-armed {total} {ledger} row(s) stamped under an old contract",
+        result={
+            "rearmed_old_contract": total,
+            "by_reason": {why: count for _source, _purpose, _key, why, count in rearmed_stamps},
+        },
+    )

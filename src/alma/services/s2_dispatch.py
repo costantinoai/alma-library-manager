@@ -235,15 +235,15 @@ def s2_metadata_due_sql(ledger_alias: str = "es", alias: str = "p") -> str:
 
     ``ledger_alias`` is the caller's LEFT JOIN of `paper_enrichment_status` on
     the S2 source and the metadata purpose. Due: no row yet; the row was
-    written for other ids or another field set; enqueued; deferred or
-    "unchanged" with a clock that has passed or was never stored (rows of
-    older versions); or a status this version does not know.
+    written for other ids; enqueued; deferred or "unchanged" with a clock that
+    has passed or was never stored (rows of older versions); or a status this
+    version does not know. A row written for another field set is not due by
+    itself: :func:`rearm_old_s2_fields` re-arms it, declared in Activity.
     """
     es = ledger_alias
     return f"""(
         {es}.paper_id IS NULL
         OR COALESCE({es}.lookup_key, '') != {s2_lookup_key_sql(alias)}
-        OR COALESCE({es}.fields_key, '') != '{S2_FIELDS_KEY}'
         OR COALESCE({es}.status, '') IN ('pending', 'queued')
         OR (
             {es}.status IN ('{RETRYABLE_STATUS}', 'unchanged')
@@ -254,6 +254,69 @@ def s2_metadata_due_sql(ledger_alias: str = "es", alias: str = "p") -> str:
             '{RETRYABLE_STATUS}', 'pending', 'queued'
         )
     )"""
+
+
+FIELDS_REARM_OPERATION_KEY = "papers.s2_fields_rearm"
+"""Activity key of the declared re-arm of S2 rows written for an old field list."""
+_SETTLED_METADATA_STATUSES = ("enriched", "unchanged", "terminal_no_match")
+
+
+def rearm_old_s2_fields(conn: sqlite3.Connection) -> int:
+    """Send settled S2 metadata rows of an old field list back to work, declared in Activity.
+
+    When `S2_FIELDS_KEY` changes (S2 is asked for other fields), a row S2
+    answered under the old list holds less than ALMa now reads. Such rows go
+    back to ``pending`` with a reason naming the new list, and one Activity
+    operation (`FIELDS_REARM_OPERATION_KEY`, through `retry_policy.declare_rearm`)
+    says how many per old list: never a silent mass re-arm (old ledger 107).
+    Only papers the dispatcher asks (upkeep universe, an id S2 takes), so a
+    re-armed row is work it will pick. A row still on its retry clock keeps the
+    clock; its answer is written under the new list. Idempotent: a re-armed row
+    is pending, and its answer carries the current key. Run by the hydration
+    drain before it wakes the dispatcher. Returns the rows re-armed.
+    """
+    from alma.services.retry_policy import declare_rearm
+
+    why = f"rearmed_for_{S2_FIELDS_KEY}"
+    statuses = _sql_list(_SETTLED_METADATA_STATUSES)
+    old_rows_sql = f"""
+        FROM paper_enrichment_status es
+        WHERE es.source = ? AND es.purpose = ?
+          AND COALESCE(es.fields_key, '') != ?
+          AND COALESCE(es.status, '') IN ({statuses})
+          AND EXISTS (
+              SELECT 1 FROM papers p
+              WHERE p.id = es.paper_id AND {maintained_paper_sql('p')} AND {s2_channel_sql('p')}
+          )
+    """
+    params = (S2_SOURCE, METADATA_PURPOSE, S2_FIELDS_KEY)
+    with write_section(conn, label="s2 fields re-arm"):
+        # Count per old list first, for the declaration, then re-arm the same rows.
+        by_old_key = conn.execute(
+            f"SELECT COALESCE(es.fields_key, '') AS old_key, COUNT(*) AS n {old_rows_sql} GROUP BY 1",
+            params,
+        ).fetchall()
+        if by_old_key:
+            conn.execute(
+                f"""
+                UPDATE paper_enrichment_status
+                SET status = 'pending', reason = ?, attempts = 0, next_retry_at = NULL, updated_at = ?
+                WHERE source = ? AND purpose = ?
+                  AND paper_id IN (SELECT es.paper_id {old_rows_sql})
+                """,
+                (why, utcnow().isoformat(), S2_SOURCE, METADATA_PURPOSE, *params),
+            )
+    # After the section closed: the Activity row goes through the scheduler's
+    # own connection, never while this one holds the write lock.
+    rearmed = [(S2_SOURCE, METADATA_PURPOSE, str(row[0]), why, int(row[1])) for row in by_old_key]
+    if rearmed:
+        declare_rearm(
+            operation_key=FIELDS_REARM_OPERATION_KEY,
+            job_prefix="s2_fields_rearm",
+            ledger="Semantic Scholar paper",
+            rearmed_stamps=rearmed,
+        )
+    return sum(stamp[-1] for stamp in rearmed)
 
 
 # ---------------------------------------------------------------------------
