@@ -123,6 +123,11 @@ def normalize_feedback_event_value(event_type: str, raw_value: Any = None) -> fl
     return 0.0
 
 
+def is_visibility_action(action: Any) -> bool:
+    """True for an action that only hides a card (Dismiss): it states no verdict (D6)."""
+    return str(action or "").strip().lower() in _VISIBILITY_ACTIONS
+
+
 def _is_rating_event(raw_value: Any) -> bool:
     """True for a stars-only event, the one kind that can state "no opinion"."""
     value = coerce_stored_value(raw_value)
@@ -563,14 +568,45 @@ def _build_full_projection(db: sqlite3.Connection) -> ProjectedPaperSignals:
 
 
 def _build_feedback_profile(db: sqlite3.Connection) -> tuple[ProjectedPaperSignals, dict[str, float]]:
-    author_feedback = cached_taste_value(
+    paper_events = compute_paper_signal_map(db)
+    return _project_feedback_profile(db, paper_events, author_feedback=_cached_author_feedback(db)), paper_events
+
+
+def _cached_author_feedback(db: sqlite3.Connection) -> ProjectedPaperSignals:
+    """The follow and author-judgment contributions, shared by every projection."""
+    return cached_taste_value(
         db,
         "author_feedback_projection",
         _load_author_feedback_projection,
         taste_stamp=author_feedback_fingerprint,
     )
-    paper_events = compute_paper_signal_map(db)
-    return _project_feedback_profile(db, paper_events, author_feedback=author_feedback), paper_events
+
+
+def project_verdicts(db: sqlite3.Connection, verdicts: dict[str, float]) -> ProjectedPaperSignals:
+    """Project the given paper verdicts, and only those, onto every ranking dimension.
+
+    The global projection (:func:`cached_projected_paper_signals`) projects every
+    verdict in the database. A Discovery branch learns only from the verdicts
+    attributed to it (D26), so it projects its own map through the same steps:
+    the papers' authors, topics, venues, keywords and tags, then their semantic
+    and citation neighbours. Explicit statements about authors (follows and
+    author judgments) are not paper verdicts and are added as in the global
+    projection.
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        The database to read.
+    verdicts : dict of str to float
+        Paper id to its current verdict (:func:`compute_paper_signal_map`).
+
+    Returns
+    -------
+    ProjectedPaperSignals
+        The projection of ``verdicts``.
+    """
+    profile = _project_feedback_profile(db, verdicts, author_feedback=_cached_author_feedback(db))
+    return _with_paper_neighbors(db, verdicts, profile)
 
 
 def _load_author_feedback_projection(db: sqlite3.Connection) -> ProjectedPaperSignals:

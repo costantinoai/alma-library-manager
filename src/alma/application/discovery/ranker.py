@@ -65,7 +65,13 @@ from .features import build_feature_snapshot
 # v14: the Preference family reads the one verdict per paper carried to its
 # topics and authors (`feedback_substrate.get_preference_affinity_signal`),
 # not the per-event `preference_profiles` accumulator.
-RANKER_VERSION = "discovery-v14-affinity-from-verdicts"
+# v15: taste is branch-local (D26). A candidate attributed to a branch is
+# measured against that branch's own seeds and verdicts (profile, centroids,
+# exemplars, lexical profile, projected feedback, Preference maps, citation
+# fabric, seed support, graph proximity); an ambiguous or lens-wide one against
+# the lens's. Calibration reads no verdict. A v14 and a v15 score of a branch
+# candidate are not comparable.
+RANKER_VERSION = "discovery-v15-branch-local-taste"
 
 # Bounded post-family penalty. Retraction is a verified lifecycle fact, not
 # missingness, so it sits outside the families where no signal can hide it.

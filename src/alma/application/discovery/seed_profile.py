@@ -425,9 +425,8 @@ def load_library_preference_inputs(
         The taste papers, the positive taste documents and the negative ones,
         each newest-added first.
     """
-    columns = "id, title, abstract, url, doi, authors, journal, year, rating, added_at"
     rows = db.execute(
-        f"""SELECT {columns}
+        f"""SELECT {_TASTE_DOCUMENT_COLUMNS}
            FROM papers
            WHERE {taste_paper_sql("papers")}
              AND {standalone_paper_sql("papers")}
@@ -436,17 +435,38 @@ def load_library_preference_inputs(
     library_pubs = [dict(r) for r in rows]
     positive_pubs, _ = split_preference_pubs(library_pubs)
     negative_ids = [pid for pid, value in compute_paper_signal_map(db).items() if value < 0.0]
-    negative_pubs = [
+    return library_pubs, positive_pubs, load_taste_documents(db, negative_ids)
+
+
+#: The columns a taste document carries (text, identity, rating, recency).
+_TASTE_DOCUMENT_COLUMNS = "id, title, abstract, url, doi, authors, journal, year, rating, added_at"
+
+
+def load_taste_documents(db: sqlite3.Connection, paper_ids: list[str]) -> list[dict]:
+    """The given papers as taste documents, newest-added first.
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        The database to read.
+    paper_ids : list of str
+        The papers to load.
+
+    Returns
+    -------
+    list of dict
+        One document per paper found.
+    """
+    return [
         dict(r)
         for r in db.execute(
-            f"""SELECT {columns}
+            f"""SELECT {_TASTE_DOCUMENT_COLUMNS}
                FROM papers
                WHERE id {IN_ID_LIST}
                ORDER BY COALESCE(added_at, '') DESC""",
-            (id_list(negative_ids),),
+            (id_list(paper_ids),),
         ).fetchall()
     ]
-    return library_pubs, positive_pubs, negative_pubs
 
 
 def _top_profile_terms(

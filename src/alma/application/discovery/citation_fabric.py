@@ -123,6 +123,68 @@ def _citers_of(
     return out
 
 
+def _seed_reference_lists(
+    db: sqlite3.Connection, refs_by_seed: dict[str, set[str]]
+) -> dict[str, set[str]]:
+    """The reference lists of the first-class seeds among ``refs_by_seed``.
+
+    A subordinate row (a preprint twin) repeats its parent's list, so only
+    first-class seeds count, as in every other citation count (D15).
+    """
+    return {
+        pid: refs_by_seed[pid]
+        for pid in _first_class_citers(db, list(refs_by_seed))
+        if pid in refs_by_seed
+    }
+
+
+def _seed_support(seed_refs: dict[str, set[str]], work: str, *, own_id: str | None = None) -> int:
+    """How many seeds (other than the paper itself) cite ``work`` in their own list."""
+    return sum(1 for seed, refs in seed_refs.items() if seed != own_id and work in refs)
+
+
+def seed_support_counts(
+    db: sqlite3.Connection, work_ids: dict[str, str], positive_ids: list[str]
+) -> dict[str, int]:
+    """Seed support of candidates known only by their OpenAlex work id.
+
+    The same measure the fabric takes for a local paper: the distinct
+    first-class positive seeds whose stored reference list cites the work. A
+    frontier lead has no ``papers`` row, so the graph lane counted it against
+    every lens seed; a Discovery branch counts it against its own seeds (D26).
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        The database to read.
+    work_ids : dict of str to str
+        Scoring key to OpenAlex work id (``W123``, the bare number or its URL).
+    positive_ids : list of str
+        The positive seed paper ids.
+
+    Returns
+    -------
+    dict of str to int
+        Scoring key to its seed support, for every key whose work id is
+        usable while at least one seed has a stored reference list (otherwise
+        support is not observable and the key is absent).
+    """
+    seeds = [p for p in dict.fromkeys(positive_ids) if p]
+    try:
+        seed_refs = _seed_reference_lists(db, _refs_by_paper(db, seeds)) if seeds else {}
+    except sqlite3.OperationalError:
+        return {}
+    if not seed_refs:
+        return {}
+    out: dict[str, int] = {}
+    for key, raw in work_ids.items():
+        # A bare id, ``W123`` or an OpenAlex URL: the number is what references store.
+        work = str(raw or "").strip().rsplit("/", 1)[-1].upper().removeprefix("W")
+        if work.isdigit():
+            out[key] = _seed_support(seed_refs, work)
+    return out
+
+
 def build_citation_fabric_maps(
     db: sqlite3.Connection,
     candidate_paper_ids: dict[str, str],
@@ -177,12 +239,7 @@ def build_citation_fabric_maps(
         citers_of_pos = set(citer_to_pos.keys())
         cand_citers = _citers_of(db, list(cand_work.values()))  # cand work → citers
 
-        # --- Seed support: first-class seeds whose own list cites the candidate ---
-        # A subordinate row (a preprint twin) repeats its parent's list, so only
-        # first-class seeds count, as in every other citation count (D15).
-        seed_refs = {
-            pid: pos_refs[pid] for pid in _first_class_citers(db, list(pos_refs)) if pid in pos_refs
-        }
+        seed_refs = _seed_reference_lists(db, pos_refs)
     except sqlite3.OperationalError:
         return {}
 
@@ -222,9 +279,7 @@ def build_citation_fabric_maps(
         # Seed support, observable only with a work id and seed reference lists.
         seed_support: dict[str, int] = {}
         if work and seed_refs:
-            seed_support["seed_support_count"] = sum(
-                1 for seed, refs in seed_refs.items() if seed != pid and work in refs
-            )
+            seed_support["seed_support_count"] = _seed_support(seed_refs, work, own_id=pid)
 
         per_pid[pid] = {
             **seed_support,

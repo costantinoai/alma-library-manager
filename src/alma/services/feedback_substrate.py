@@ -1149,7 +1149,24 @@ def preload_preference_profile_maps(conn: sqlite3.Connection) -> dict[str, Any]:
     # Lazy import: `signal_projection` sits in `application`, which imports this module.
     from alma.application.signal_projection import cached_projected_feedback_profile
 
-    projection = cached_projected_feedback_profile(conn)
+    return preference_maps(cached_projected_feedback_profile(conn))
+
+
+def preference_maps(projection: Any) -> dict[str, Any]:
+    """The Preference family's topic and author maps of one verdict projection.
+
+    Parameters
+    ----------
+    projection : ProjectedPaperSignals
+        A projection of paper verdicts: the global one, or a Discovery
+        branch's own (D26).
+
+    Returns
+    -------
+    dict
+        ``topic`` and ``author`` (lower-cased term or display name to a value
+        in [-1, 1]) and an empty ``authors_by_paper``.
+    """
     return {"topic": projection.topic, "author": projection.author_name, "authors_by_paper": {}}
 
 

@@ -37,6 +37,7 @@ from alma.application.signal_projection import (
     ProjectedPaperSignals,
     cached_projected_paper_signals,
     compute_paper_signal_map,
+    project_verdicts,
 )
 from alma.core import topics
 from alma.core.author_names import parse_author_names
@@ -245,6 +246,7 @@ def compute_preference_profile(
     settings: dict[str, str] | None = None,
     *,
     scope_paper_ids: set[str] | None = None,
+    verdicts: dict[str, float] | None = None,
 ) -> dict:
     """Compute a user preference profile from rated publications.
 
@@ -265,12 +267,21 @@ def compute_preference_profile(
     signal — is skipped, so a collection lens is not contaminated by topics
     and authors from the rest of the Library. ``None`` (the default) keeps the
     Library-wide behaviour used by the ``library_global`` lens.
+
+    ``verdicts`` makes the profile learn ONLY from the given papers (a
+    Discovery branch, D26): author affinity accumulates over the positive and
+    negative papers by the same rule as topics and venues, instead of reading
+    the Library-wide author signal, and the feedback centroid and the projected
+    feedback are built from these verdicts alone (an empty map learns from no
+    verdict). ``None`` (the default) reads every verdict in the database.
     """
     if settings is None:
         settings = load_settings(conn)
 
     topic_weights: dict[str, float] = {}
     journal_affinity: dict[str, float] = {}
+    # Only filled for a profile scoped to its own verdicts (see ``verdicts``).
+    author_counts: dict[str, float] = {}
 
     def _accumulate(pubs: list[dict], weight: float) -> None:
         for pub in pubs:
@@ -297,6 +308,11 @@ def compute_preference_profile(
             journal = (pub.get("journal") or "").strip().lower()
             if journal:
                 journal_affinity[journal] = journal_affinity.get(journal, 0) + weight
+            if verdicts is not None:
+                # Every match key of every author, so a lookup by any of them hits.
+                for name in parse_author_names(pub.get("authors") or ""):
+                    for key in author_affinity_keys(name):
+                        author_counts[key] = author_counts.get(key, 0.0) + weight
 
     _accumulate(positive_pubs, 1.0)
     _accumulate(negative_pubs, -1.0)
@@ -440,7 +456,13 @@ def compute_preference_profile(
     # / `_dismissal_cluster_penalty` below, so the two never double-count the
     # same feedback. This replaces the old name-prevalence count and gives the
     # ranker embedding-similarity-aware author affinity for free.
-    author_affinity = build_discovery_author_affinity(conn)
+    # A profile scoped to its own verdicts reads its authors from its own papers;
+    # the canonical author signal is built from the whole Library and every rating.
+    author_affinity = (
+        build_discovery_author_affinity(conn)
+        if verdicts is None
+        else log_prevalence_weights(author_counts)
+    )
     followed_author_ids: set[str] = set()
     followed_author_names: set[str] = set()
     for row in conn.execute(
@@ -463,8 +485,14 @@ def compute_preference_profile(
     # `_incorporate_feedback` now produces only the positive embedding
     # centroid. Explicit negative preference stays in the structured
     # projection; visibility-only dismissals never enter either path.
-    feedback_pos_centroid, feedback_neg_centroid = _incorporate_feedback(conn, settings)
-    projected_feedback = cached_projected_paper_signals(conn)
+    if verdicts is None:
+        feedback_pos_centroid, feedback_neg_centroid = _incorporate_feedback(
+            conn, compute_paper_signal_map(conn)
+        )
+        projected_feedback = cached_projected_paper_signals(conn)
+    else:
+        feedback_pos_centroid, feedback_neg_centroid = _incorporate_feedback(conn, verdicts)
+        projected_feedback = project_verdicts(conn, verdicts)
 
     return {
         "topic_weights": topic_weights,
@@ -495,14 +523,14 @@ def _normalize_weights(weights: dict[str, float]) -> dict[str, float]:
 
 
 def _incorporate_feedback(
-    conn: sqlite3.Connection, settings: dict[str, str]
+    conn: sqlite3.Connection, verdicts: dict[str, float]
 ) -> tuple[Any, Any]:
     """Build the positive semantic centroid from the papers you rated up.
 
-    The papers are every standalone paper whose current verdict is positive
-    (:func:`compute_paper_signal_map`, the one resolver), wherever the verdict
-    was given: a Like from the Library or the Feed counts as much as one from
-    Discovery. Each vector is weighted by its verdict, so a 5-star paper
+    The papers are those of ``verdicts`` whose verdict is positive: every
+    standalone paper's (:func:`compute_paper_signal_map`, the one resolver),
+    wherever it was given, or a Discovery branch's own. A Like from the
+    Library or the Feed counts as much as one from Discovery. Each vector is weighted by its verdict, so a 5-star paper
     (1.0) weighs twice a 4-star one (0.5). A paper you removed carries a
     negative verdict (D3), so it is not here. The centroid feeds
     `measure_candidate`'s `feedback_adj` via cosine similarity.
@@ -516,8 +544,8 @@ def _incorporate_feedback(
     ----------
     conn : sqlite3.Connection
         The database to read.
-    settings : dict of str to str
-        The discovery settings; no setting shapes the centroid.
+    verdicts : dict of str to float
+        Paper id to its current verdict.
 
     Returns
     -------
@@ -525,9 +553,7 @@ def _incorporate_feedback(
         The positive centroid (None without a positive verdict that has a
         vector) and None.
     """
-    positive = {
-        paper_id: value for paper_id, value in compute_paper_signal_map(conn).items() if value > 0.0
-    }
+    positive = {paper_id: value for paper_id, value in verdicts.items() if value > 0.0}
     pos_centroid = None
     if positive:
         try:

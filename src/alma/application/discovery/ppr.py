@@ -218,12 +218,78 @@ def _compute_ppr_variants(
         raise ValueError(f"alpha must lie strictly between 0 and 1, got {alpha!r}")
     if not seed_scopes:
         return {}
+    scopes = list(dict.fromkeys(seed_scopes))
+    return _walk(
+        db, {scope: _load_seed_ids(db, scope) for scope in scopes}, alpha=alpha, top_k=top_k
+    )
 
+
+def compute_seed_set_walks(
+    db: sqlite3.Connection,
+    seed_sets: dict[str, tuple[str, ...]],
+    *,
+    alpha: float = DEFAULT_ALPHA,
+    top_k: int = PPR_CACHED_TOP_K,
+) -> dict[str, dict[str, float]]:
+    """Walks restarted from the given seed sets, e.g. one Discovery branch's papers.
+
+    The Library and loved walks (:func:`compute_ppr_variants`) restart from
+    every paper you kept or loved; a branch measures proximity to its own seeds
+    only (D26). Same block walk, cached per seed sets and graph state, and read
+    through the same admission filter.
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        Connection the graph and the admission state are read on.
+    seed_sets : dict of str to tuple of str
+        Name of each walk to the paper ids it restarts from.
+    alpha : float
+        Probability of following an edge rather than restarting, in (0, 1).
+    top_k : int
+        How many scored papers each walk keeps.
+
+    Returns
+    -------
+    dict
+        ``{name: {paper_id: score}}``, scores scaled so each walk's best is 1;
+        an empty seed set gives an empty walk.
+    """
+    from alma.core.sql_helpers import cached_taste_value
+
+    key = tuple(sorted((name, tuple(sorted(ids))) for name, ids in seed_sets.items()))
+    cached = cached_taste_value(
+        db,
+        "ppr_seed_set_walks",
+        lambda conn, sets, walk_alpha, k: _walk(conn, dict(sets), alpha=walk_alpha, top_k=k),
+        key=(key, float(alpha), int(top_k)),
+        inputs_stamp=_ppr_inputs_stamp,
+        # The walk reads its seeds from the key, not from taste.
+        taste_stamp=lambda conn: None,
+    )
+    inadmissible = _inadmissible_ids(db)
+    return {
+        name: {
+            pid: score for pid, score in (cached.get(name) or {}).items() if pid not in inadmissible
+        }
+        for name in seed_sets
+    }
+
+
+def _walk(
+    db: sqlite3.Connection,
+    seed_sets: dict[str, list[str] | tuple[str, ...]],
+    *,
+    alpha: float,
+    top_k: int,
+) -> dict[str, dict[str, float]]:
+    """One block walk with a restart column per seed set (see ``_compute_ppr_variants``)."""
     import numpy as np
 
+    scopes = list(seed_sets)
     edges = _load_edges(db)
     if not edges:
-        return {scope: {} for scope in seed_scopes}
+        return {scope: {} for scope in scopes}
     node_by_index, transition, dangling = _transition_matrix(edges)
     index_of = {node: index for index, node in enumerate(node_by_index)}
 
@@ -232,8 +298,7 @@ def _compute_ppr_variants(
         return np.fromiter((index_of[i] for i in ids if i in index_of), dtype=np.int64)
 
     # One restart column per scope: uniform over that scope's seeds in the graph.
-    scopes = list(dict.fromkeys(seed_scopes))
-    seed_rows = {scope: rows_of(_load_seed_ids(db, scope)) for scope in scopes}
+    seed_rows = {scope: rows_of(seed_sets[scope]) for scope in scopes}
     restart = np.zeros((len(node_by_index), len(scopes)), dtype=np.float64)
     for column, scope in enumerate(scopes):
         if seed_rows[scope].size:

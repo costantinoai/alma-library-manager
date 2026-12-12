@@ -44,6 +44,7 @@ from .. import library as library_app
 from ..ingest import IngestItem, persist
 from .branch_attribution import attribute_candidate, branch_coverage
 from .branch_identity import branch_structure_report, persist_branch_identities
+from .branch_taste import branch_scoring_contexts, branch_tastes
 from .calibration import ensure_calibration  # also registers the scoring:calibration view
 from .citation_fabric import build_citation_fabric_maps
 from .exploration import build_slate
@@ -1274,29 +1275,43 @@ def _refresh_lens_recommendations(
     # This install's derived calibration: built now if never built, refreshed
     # in the background if the corpus/library moved significantly.
     calibration = ensure_calibration(db)
-    _scoring_aggregates = score_candidates(
-        merged,
-        ScoringContext(
-            db=db,
-            calibration=calibration,
-            profile=profile,
-            scoring_settings=scoring_settings,
-            positive_centroid=positive_centroid,
-            negative_centroid=negative_centroid,
-            positive_texts=positive_texts,
-            negative_texts=negative_texts,
-            positive_example_embeddings=positive_example_embeddings,
-            negative_example_embeddings=negative_example_embeddings,
-            candidate_text_map=candidate_text_map,
-            candidate_embedding_map=candidate_embedding_map,
-            citation_fabric_map=citation_fabric_map,
-            lexical_profile=lexical_profile,
-            precomputed_lexical_map=precomputed_lexical_map,
-            user_topic_embeddings=user_topic_embeddings,
-            preloaded_preference_profile=preloaded_preference_profile,
-            topic_provider=_topic_provider,
-        ),
+    lens_context = ScoringContext(
+        db=db,
+        calibration=calibration,
+        profile=profile,
+        scoring_settings=scoring_settings,
+        positive_centroid=positive_centroid,
+        negative_centroid=negative_centroid,
+        positive_texts=positive_texts,
+        negative_texts=negative_texts,
+        positive_example_embeddings=positive_example_embeddings,
+        negative_example_embeddings=negative_example_embeddings,
+        candidate_text_map=candidate_text_map,
+        candidate_embedding_map=candidate_embedding_map,
+        citation_fabric_map=citation_fabric_map,
+        lexical_profile=lexical_profile,
+        precomputed_lexical_map=precomputed_lexical_map,
+        user_topic_embeddings=user_topic_embeddings,
+        preloaded_preference_profile=preloaded_preference_profile,
+        topic_provider=_topic_provider,
     )
+    # D26: a candidate attributed to a branch is measured against that branch's
+    # own seeds and verdicts; ambiguous and lens-wide ones against the lens's.
+    branch_started = perf_counter()
+    branch_contexts = branch_scoring_contexts(
+        db,
+        lens_context,
+        branch_tastes(db, lens_id, seeds, resolved_branches),
+        merged,
+        candidate_paper_ids,
+    )
+    timings_ms["branch_taste"] = int(round((perf_counter() - branch_started) * 1000))
+    _log(
+        "branch_taste",
+        f"Lens '{lens_name}': {len(branch_contexts)} branches scored on their own taste",
+        data={"branches": len(branch_contexts), "branch_taste_ms": timings_ms["branch_taste"]},
+    )
+    _scoring_aggregates = score_candidates(merged, lens_context, branch_contexts=branch_contexts)
     feature_timestamp = utcnow().isoformat()
     apply_repaired_prior(
         merged,

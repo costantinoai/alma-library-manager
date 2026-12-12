@@ -34,8 +34,11 @@ class ProfileInputs:
     positive_texts: list[str]
     negative_texts: list[str]
     exemplars: list
+    negative_exemplars: list
     lexical_profile: Any
     model: str
+    #: The Preference family's topic and author maps, from the profile's projection.
+    preference_maps: dict
 
 
 def build_profile_inputs(
@@ -44,6 +47,7 @@ def build_profile_inputs(
     negative_pubs: list[dict],
     *,
     scope_paper_ids: set[str] | None = None,
+    verdicts: dict[str, float] | None = None,
 ) -> ProfileInputs:
     """The taste profile and its embedding/lexical companions, one owner.
 
@@ -51,26 +55,44 @@ def build_profile_inputs(
     (collection topics, tags and the followed-author prior only count papers
     in the set) — the evaluation passes the profile's papers so signals from
     later-judged papers cannot leak in through those aggregates.
+
+    ``verdicts`` is ``compute_preference_profile``'s: the profile learns from
+    these verdicts only (a Discovery branch's, D26, or none for the
+    calibration); ``None`` reads every verdict in the database.
     """
     from alma.application.discovery.lens_crud import read_settings
     from alma.discovery import similarity as sim
     from alma.discovery.scoring import compute_preference_profile
+    from alma.services.feedback_substrate import preference_maps
 
     settings = read_settings(conn)
     positive_texts = [t for t in (sim.build_similarity_text(p, conn=conn) for p in positive_pubs) if t]
     negative_texts = [t for t in (sim.build_similarity_text(p, conn=conn) for p in negative_pubs) if t]
+    profile = compute_preference_profile(
+        conn,
+        positive_pubs,
+        negative_pubs,
+        settings,
+        scope_paper_ids=scope_paper_ids,
+        verdicts=verdicts,
+    )
     return ProfileInputs(
-        profile=compute_preference_profile(
-            conn, positive_pubs, negative_pubs, settings, scope_paper_ids=scope_paper_ids
-        ),
+        profile=profile,
         settings=settings,
         positive_centroid=sim.compute_embedding_centroid(positive_pubs, conn),
         negative_centroid=sim.compute_embedding_centroid(negative_pubs, conn) if negative_pubs else None,
         positive_texts=positive_texts,
         negative_texts=negative_texts,
+        # The same exemplar counts a lens refresh loads (12 positive, 8 negative).
         exemplars=sim.load_publication_example_embeddings(positive_pubs, conn, limit=12),
+        negative_exemplars=(
+            sim.load_publication_example_embeddings(negative_pubs, conn, limit=8)
+            if negative_pubs
+            else []
+        ),
         lexical_profile=sim.build_lexical_profile(positive_texts, negative_texts) if positive_texts else None,
         model=sim.get_active_embedding_model(conn),
+        preference_maps=preference_maps(profile["projected_feedback"]),
     )
 
 
@@ -95,6 +117,7 @@ def measure_corpus_papers(
     from alma.core.vector_blob import decode_vector
     from alma.discovery import similarity as sim_module
     from alma.discovery.scoring import measure_candidate, resolve_candidate_topics
+    from alma.services.feedback_substrate import preload_candidate_authors
 
     ids = list(paper_ids)
     for start in range(0, len(ids), 200):
@@ -130,6 +153,11 @@ def measure_corpus_papers(
             if inputs.lexical_profile is not None and inputs.positive_texts
             else {}
         )
+        # The Preference family reads the profile's own maps, never the global ones.
+        preloaded = {
+            **inputs.preference_maps,
+            "authors_by_paper": preload_candidate_authors(conn, chunk),
+        }
         for candidate in candidates:
             breakdown = measure_candidate(
                 candidate,
@@ -145,6 +173,7 @@ def measure_corpus_papers(
                 precomputed_lexical_details=lexical.get(candidate["paper_id"]),
                 lexical_profile=inputs.lexical_profile,
                 positive_example_embeddings=inputs.exemplars,
+                preloaded_preference_profile=preloaded,
                 calibration=calibration,
             )
             candidate["score_breakdown"] = breakdown

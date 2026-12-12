@@ -1,0 +1,308 @@
+"""Each Discovery branch learns only from its own seeds and verdicts (D26).
+
+A lens is split into branches, and a candidate is attributed to at most one of
+them (:mod:`.branch_attribution`). This module gives every branch its own taste
+inputs, so a verdict given in one branch cannot tilt another:
+
+* :func:`verdict_branches` says which branch each verdict belongs to: the branch
+  of the Discovery card it was given on, else the branch whose seeds hold the
+  paper, else none (the lens-wide route).
+* :func:`branch_tastes` collects each branch's documents and verdicts.
+* :func:`branch_scoring_contexts` turns them into the scoring inputs of the
+  branches that own candidates, through the same owners the lens uses
+  (``offline_measure.build_profile_inputs``, the citation fabric, the walk).
+
+Weights are not branch-local here: every branch ranks with the lens's one
+weight map (ledger 132 owns per-branch weights).
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from dataclasses import dataclass, replace
+from typing import Any
+
+from alma.application.signal_projection import compute_paper_signal_map, is_visibility_action
+from alma.core.keywords import coerce_stored_value
+from alma.core.sql_helpers import POSITIVE_RATING
+
+from .citation_fabric import build_citation_fabric_maps, seed_support_counts
+from .offline_measure import build_profile_inputs
+from .ppr import compute_seed_set_walks
+from .scoring_loop import ScoringContext
+from .seed_profile import load_taste_documents, split_preference_pubs
+
+
+@dataclass(frozen=True)
+class BranchTaste:
+    """What one branch learns from: its documents and its verdicts."""
+
+    branch_id: str
+    #: The branch's member seeds that are not rated down.
+    positive_pubs: list[dict]
+    #: Its seeds rated down and the papers with a negative verdict attributed to it.
+    negative_pubs: list[dict]
+    #: Paper id to current verdict, for the papers whose verdict is attributed to it.
+    verdicts: dict[str, float]
+    #: Every paper the branch learns from (its seeds and its verdict papers).
+    paper_ids: frozenset[str]
+
+
+def verdict_branches(
+    db: sqlite3.Connection, lens_id: str, branches: list[dict]
+) -> dict[str, str | None]:
+    """Which branch of this lens each paper's verdict belongs to.
+
+    1. A paper with Discovery actions in this lens (feedback events whose
+       context names the lens, or a recommendation row of the lens with an
+       action) belongs to the branch of those cards when exactly one branch
+       showed it; a card shown lens-wide or ambiguously (no branch id), or cards
+       of two branches, give no branch. A Dismiss is not a verdict (D6) and is
+       not counted.
+    2. Otherwise a seed belongs to the branch whose members hold it, so a Like
+       given in the Library or the Feed trains that branch.
+    3. Otherwise the paper belongs to no branch.
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        The database to read.
+    lens_id : str
+        The lens.
+    branches : list of dict
+        The lens's branches, each with ``id`` and ``_seed_ids``.
+
+    Returns
+    -------
+    dict of str to (str or None)
+        Paper id to its branch id, or None for the lens-wide route, for every
+        paper with a Discovery action in this lens or a seed membership.
+    """
+    shown_in: dict[str, set[str]] = {}
+    for paper_id, raw_value, branch_id in db.execute(
+        """
+        SELECT entity_id, value, json_extract(context_json, '$.branch_id')
+        FROM feedback_events
+        WHERE entity_type IN ('publication', 'paper')
+          AND json_valid(context_json)
+          AND json_extract(context_json, '$.lens_id') = ?
+        """,
+        (lens_id,),
+    ).fetchall():
+        value = coerce_stored_value(raw_value)
+        action = value.get("action") if isinstance(value, dict) else None
+        if not is_visibility_action(action):
+            shown_in.setdefault(str(paper_id), set()).add(str(branch_id or ""))
+    for paper_id, branch_id, action in db.execute(
+        """
+        SELECT paper_id, branch_id, user_action
+        FROM recommendations
+        WHERE lens_id = ? AND COALESCE(TRIM(user_action), '') <> ''
+        """,
+        (lens_id,),
+    ).fetchall():
+        if not is_visibility_action(action):
+            shown_in.setdefault(str(paper_id), set()).add(str(branch_id or ""))
+
+    owner: dict[str, str | None] = {
+        paper_id: next(iter(cards)) if len(cards) == 1 and "" not in cards else None
+        for paper_id, cards in shown_in.items()
+    }
+    for branch in branches:
+        for seed_id in branch.get("_seed_ids") or []:
+            owner.setdefault(str(seed_id), str(branch["id"]))
+    return owner
+
+
+def branch_tastes(
+    db: sqlite3.Connection,
+    lens_id: str,
+    seeds: list[dict],
+    branches: list[dict],
+) -> dict[str, BranchTaste]:
+    """Each branch's documents and verdicts.
+
+    Positives are the branch's member seeds that are not rated down (the rule
+    every lens uses, ``split_preference_pubs``). Negatives are its seeds rated
+    down plus every paper whose negative verdict is attributed to it. The
+    verdicts are the one resolver's (``compute_paper_signal_map``: standalone
+    papers only, D15), restricted to the papers attributed to the branch.
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        The database to read.
+    lens_id : str
+        The lens.
+    seeds : list of dict
+        The lens's seed papers.
+    branches : list of dict
+        The lens's branches, each with ``id`` and ``_seed_ids``.
+
+    Returns
+    -------
+    dict of str to BranchTaste
+        Branch id to its taste.
+    """
+    verdicts = compute_paper_signal_map(db)
+    owner = verdict_branches(db, lens_id, branches)
+    seed_by_id = {str(seed.get("id")): seed for seed in seeds if seed.get("id")}
+    tastes: dict[str, BranchTaste] = {}
+    for branch in branches:
+        branch_id = str(branch["id"])
+        members = [
+            seed_by_id[str(i)] for i in branch.get("_seed_ids") or [] if str(i) in seed_by_id
+        ]
+        positive_pubs, negative_seeds = split_preference_pubs(members)
+        own = {pid: verdicts[pid] for pid, b in owner.items() if b == branch_id and pid in verdicts}
+        negative_seed_ids = {str(pub["id"]) for pub in negative_seeds}
+        negative_ids = [
+            pid for pid, value in own.items() if value < 0.0 and pid not in negative_seed_ids
+        ]
+        tastes[branch_id] = BranchTaste(
+            branch_id=branch_id,
+            positive_pubs=positive_pubs,
+            negative_pubs=[*negative_seeds, *load_taste_documents(db, negative_ids)],
+            verdicts=own,
+            paper_ids=frozenset({str(seed["id"]) for seed in members} | set(own)),
+        )
+    return tastes
+
+
+def branch_scoring_contexts(
+    db: sqlite3.Connection,
+    lens_context: ScoringContext,
+    tastes: dict[str, BranchTaste],
+    merged: dict[str, dict],
+    candidate_paper_ids: dict[str, str],
+) -> dict[str, ScoringContext]:
+    """The scoring inputs of every branch that owns at least one candidate.
+
+    Each is the lens context with the taste replaced by the branch's own:
+    profile, centroids, exemplars, texts, lexical profile, Preference maps,
+    citation fabric, lead seed support and graph proximity. The candidates'
+    own text, vectors, the settings and the calibration are shared.
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        The database to read.
+    lens_context : ScoringContext
+        The lens-wide inputs (the route of ambiguous and lens-wide candidates).
+    tastes : dict of str to BranchTaste
+        Each branch's taste (:func:`branch_tastes`).
+    merged : dict of str to dict
+        The candidates by scoring key, attributed.
+    candidate_paper_ids : dict of str to str
+        Scoring key to local paper id, for candidates that have one.
+
+    Returns
+    -------
+    dict of str to ScoringContext
+        Branch id to its scoring inputs.
+    """
+    from alma.discovery import similarity as sim_module
+
+    keys_by_branch: dict[str, list[str]] = {}
+    for key, candidate in merged.items():
+        branch_id = str(candidate.get("branch_id") or "")
+        if branch_id in tastes:
+            keys_by_branch.setdefault(branch_id, []).append(key)
+    if not keys_by_branch:
+        return {}
+
+    # One block walk for every branch: proximity to its seeds and to its loved seeds.
+    walks = compute_seed_set_walks(
+        db,
+        {
+            f"{branch_id}:{scope}": tuple(
+                str(pub["id"])
+                for pub in tastes[branch_id].positive_pubs
+                if scope == "library" or int(pub.get("rating") or 0) >= POSITIVE_RATING
+            )
+            for branch_id in keys_by_branch
+            for scope in ("library", "loved")
+        },
+    )
+
+    contexts: dict[str, ScoringContext] = {}
+    for branch_id, keys in keys_by_branch.items():
+        taste = tastes[branch_id]
+        inputs = build_profile_inputs(
+            db,
+            taste.positive_pubs,
+            taste.negative_pubs,
+            scope_paper_ids=set(taste.paper_ids),
+            verdicts=taste.verdicts,
+        )
+        texts = {
+            key: lens_context.candidate_text_map[key]
+            for key in keys
+            if key in lens_context.candidate_text_map
+        }
+        positive_ids = [str(pub["id"]) for pub in taste.positive_pubs]
+        local = {key: candidate_paper_ids[key] for key in keys if key in candidate_paper_ids}
+        leads = {
+            key: str(merged[key].get("openalex_id") or "")
+            for key in keys
+            if key not in local and merged[key].get("seed_overlap") is not None
+        }
+        contexts[branch_id] = replace(
+            lens_context,
+            profile=inputs.profile,
+            positive_centroid=inputs.positive_centroid,
+            negative_centroid=inputs.negative_centroid,
+            positive_texts=inputs.positive_texts,
+            negative_texts=inputs.negative_texts,
+            positive_example_embeddings=inputs.exemplars,
+            negative_example_embeddings=inputs.negative_exemplars,
+            lexical_profile=inputs.lexical_profile,
+            precomputed_lexical_map=(
+                sim_module.batch_compute_lexical_similarity(texts, inputs.lexical_profile)
+                if inputs.lexical_profile is not None and texts
+                else {}
+            ),
+            citation_fabric_map=build_citation_fabric_maps(
+                db,
+                local,
+                positive_ids,
+                title_lookup={
+                    str(pub["id"]): str(pub.get("title") or "") for pub in taste.positive_pubs
+                },
+            ),
+            lead_seed_support=seed_support_counts(db, leads, positive_ids),
+            ppr=_branch_proximity(merged, keys, candidate_paper_ids, walks, branch_id),
+            preloaded_preference_profile={
+                **inputs.preference_maps,
+                "authors_by_paper": lens_context.preloaded_preference_profile["authors_by_paper"],
+            },
+        )
+    return contexts
+
+
+def _branch_proximity(
+    merged: dict[str, dict],
+    keys: list[str],
+    candidate_paper_ids: dict[str, str],
+    walks: dict[str, dict[str, float]],
+    branch_id: str,
+) -> dict[str, dict[str, Any]]:
+    """Each candidate's proximity to the branch's seeds, where the lane observed one.
+
+    The graph lane marks which candidates its walk reached (``ppr_library`` /
+    ``ppr_loved`` not None); the branch reads its own walk for exactly those,
+    so which candidates carry the atom does not change, only what it measures.
+    """
+    out: dict[str, dict[str, Any]] = {}
+    for key in keys:
+        candidate = merged[key]
+        paper_id = candidate_paper_ids.get(key) or str(candidate.get("paper_id") or "")
+        out[key] = {
+            scope: (
+                walks[f"{branch_id}:{scope}"].get(paper_id, 0.0)
+                if candidate.get(f"ppr_{scope}") is not None
+                else None
+            )
+            for scope in ("library", "loved")
+        }
+    return out

@@ -47,9 +47,8 @@ from typing import Any
 from alma.ai.graph_versions import with_version
 from alma.application import materialized_views as mv
 from alma.core.scoring_math import interpolate_calibration
-from alma.core.sql_helpers import standalone_paper_sql, taste_paper_sql, unjudged_candidate_sql
+from alma.core.sql_helpers import standalone_paper_sql, taste_paper_sql
 from alma.core.time import utcnow
-from alma.services.feedback_substrate import verdict_event_sql
 
 logger = logging.getLogger(__name__)
 
@@ -71,7 +70,13 @@ CALIBRATION_VIEW_KEY = "scoring:calibration"
 #            saved paper enters the feedback centroid and the Feedback prior moves.
 # 2026.12-3: the Preference family reads the one verdict per paper (ranker
 #            v14), so its prior mean must be re-measured.
-CALIBRATION_VERSION = "2026.12-3"
+# 2026.12-4: the fit reads no verdict (D26, ranker v15): the corpus is measured
+#            against the Library's membership only, with no negatives, no
+#            feedback centroid and no projected verdicts, the sample is drawn by
+#            membership, and a feedback event no longer moves the refit key. A
+#            verdict in one Discovery branch cannot move another branch's
+#            percentiles or priors.
+CALIBRATION_VERSION = "2026.12-4"
 
 #: The quantile grid every CDF table is sampled on. Dense at the top because a
 #: Discovery deck is drawn from the top percent of the corpus.
@@ -216,23 +221,28 @@ def build_scoring_calibration(conn: sqlite3.Connection) -> dict[str, Any]:
 
     model = sim.get_active_embedding_model(conn)
 
-    _, positive_pubs, negative_pubs = load_library_preference_inputs(conn)
+    # Membership only (D26): every Discovery branch learns from its own verdicts,
+    # so a scale shared by all of them must not move with any verdict.
+    _, positive_pubs, _ = load_library_preference_inputs(conn)
     if len(positive_pubs) < _MIN_LIBRARY:
         return {"ready": False, "reason": "library too small to measure against"}
 
+    # The papers a deck could hold, by membership: a verdict on a tracked paper
+    # must not take it out of the sample.
     ids = [
         r["id"]
         for r in conn.execute(
             f"""SELECT p.id FROM papers p JOIN publication_embeddings pe ON pe.paper_id = p.id
-               WHERE {standalone_paper_sql('p')} AND {unjudged_candidate_sql('p')} AND pe.model = ?""",
+               WHERE {standalone_paper_sql('p')} AND NOT {taste_paper_sql('p')} AND pe.model = ?""",
             (model,),
         )
     ]
     if len(ids) < _MIN_SAMPLE:
         return {"ready": False, "reason": "corpus has too few embedded papers to measure"}
 
-    # The one offline measurement path, shared with the outcome evaluation.
-    inputs = build_profile_inputs(conn, positive_pubs, negative_pubs)
+    # The one offline measurement path, shared with the outcome evaluation, with
+    # no negative documents and no verdicts.
+    inputs = build_profile_inputs(conn, positive_pubs, [], verdicts={})
     positive_centroid = inputs.positive_centroid
 
     # Seeded, so the same corpus yields the same tables: the fingerprint says
@@ -319,9 +329,8 @@ def build_scoring_calibration(conn: sqlite3.Connection) -> dict[str, Any]:
 # on the 1 Nov prod copy 2 of 5 refits moved nothing but that day (ledger 108
 # step 3). What the fit reads, and how each part is keyed:
 #
-# * the labels (standalone taste papers, i.e. the Library and papers rated up,
-#   plus verdict events; engagement events are not labels) and the active
-#   model's vector pool, each by its size
+# * the labels (standalone taste papers, i.e. the Library and papers rated up;
+#   no feedback event, since the fit reads no verdict) and the active model's vector pool, each by its size
 #   on a geometric scale, one step per GROWTH_STEP. Adding dn values to n moves
 #   any percentile by at most dn / (n + dn), so within a step no table entry
 #   moves by more than ~5 points: one verdict does not refit, and a vector
@@ -345,8 +354,7 @@ MAX_AGE_DAYS = 14
 _FINGERPRINT_SQL = with_version("SELECT 'fit inputs: see _fit_inputs_fingerprint'", CALIBRATION_VERSION)
 
 _LABELS_SQL = f"""
-    SELECT (SELECT COUNT(*) FROM papers p WHERE {taste_paper_sql('p')} AND {standalone_paper_sql('p')})
-         + (SELECT COUNT(*) FROM feedback_events WHERE {verdict_event_sql()})
+    SELECT COUNT(*) FROM papers p WHERE {taste_paper_sql('p')} AND {standalone_paper_sql('p')}
 """
 
 

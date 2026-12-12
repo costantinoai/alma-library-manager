@@ -67,6 +67,13 @@ class ScoringContext:
     preloaded_preference_profile: Any
     topic_provider: Any
     calibration: Any = None  # ScoringCalibration; None ⇒ uncalibrated fallback
+    #: A branch's own graph proximity per candidate key (``library``/``loved``,
+    #: None where the lane observed none); None on the lens-wide route, which
+    #: reads the lane's Library walk.
+    ppr: dict | None = None
+    #: A branch's own seed support of candidates with no local paper, by key;
+    #: None on the lens-wide route, which reads the lane's count.
+    lead_seed_support: dict | None = None
 
 
 @dataclass
@@ -88,32 +95,31 @@ class ScoringAggregates:
     low_similarity_count: int
 
 
-def score_candidates(merged: dict, ctx: ScoringContext) -> ScoringAggregates:
+def score_candidates(
+    merged: dict,
+    ctx: ScoringContext,
+    *,
+    branch_contexts: dict[str, ScoringContext] | None = None,
+) -> ScoringAggregates:
     """Score every candidate in ``merged`` in place; return the aggregates.
 
     The loop body is a verbatim lift of the inline scoring pass that used to live
     in ``refresh_lens_recommendations`` — only the surrounding inputs/outputs were
     formalized into ``ScoringContext`` / ``ScoringAggregates``.
+
+    ``branch_contexts`` holds each Discovery branch's own taste (D26): a
+    candidate attributed to a branch is measured against that branch's inputs
+    only; an ambiguous or lens-wide candidate against ``ctx``, the lens's.
     """
-    # Unpack the context into the local names the lifted loop body expects.
+    # Inputs every route shares: the candidates' own text and vectors.
     db = ctx.db
-    profile = ctx.profile
     scoring_settings = ctx.scoring_settings
-    positive_centroid = ctx.positive_centroid
-    negative_centroid = ctx.negative_centroid
-    positive_texts = ctx.positive_texts
-    negative_texts = ctx.negative_texts
-    positive_example_embeddings = ctx.positive_example_embeddings
-    negative_example_embeddings = ctx.negative_example_embeddings
     candidate_text_map = ctx.candidate_text_map
     candidate_embedding_map = ctx.candidate_embedding_map
-    citation_fabric_map = ctx.citation_fabric_map
-    lexical_profile = ctx.lexical_profile
-    precomputed_lexical_map = ctx.precomputed_lexical_map
     user_topic_embeddings = ctx.user_topic_embeddings
-    preloaded_preference_profile = ctx.preloaded_preference_profile
     _topic_provider = ctx.topic_provider
     signal_names = SIGNAL_NAMES
+    routes = branch_contexts or {}
 
     signal_value_sums = {name: 0.0 for name in signal_names}
     text_mode_counts: dict[str, int] = {}
@@ -129,6 +135,10 @@ def score_candidates(merged: dict, ctx: ScoringContext) -> ScoringAggregates:
     compressed_similarity_count = 0
     low_similarity_count = 0
     for key, candidate in merged.items():
+        # The taste this candidate is measured against: its branch's, else the lens's.
+        route = routes.get(str(candidate.get("branch_id") or ""), ctx)
+        profile = route.profile
+        citation_fabric_map = route.citation_fabric_map
         candidate["retrieval_score_breakdown"] = dict(
             candidate.get("score_breakdown") or {}
         )
@@ -156,26 +166,30 @@ def score_candidates(merged: dict, ctx: ScoringContext) -> ScoringAggregates:
                 -cocitation_count / 3.0
             )
         # Seed support likewise: the graph lane counted the positive seeds citing a
-        # lead it found, the same measure the fabric takes for local papers.
+        # lead it found, the same measure the fabric takes for local papers. A
+        # branch counts its own seeds, and none when it cannot observe it.
         if (
             candidate.get("seed_overlap") is not None
             and "seed_support_count" not in citation_fabric
         ):
-            citation_fabric["seed_support_count"] = int(candidate.get("seed_overlap") or 0)
+            if route.lead_seed_support is None:
+                citation_fabric["seed_support_count"] = int(candidate.get("seed_overlap") or 0)
+            elif key in route.lead_seed_support:
+                citation_fabric["seed_support_count"] = int(route.lead_seed_support[key])
         candidate["citation_fabric_available"] = bool(citation_fabric)
         breakdown = measure_candidate(
             candidate, profile,
-            positive_centroid, negative_centroid,
-            positive_texts, negative_texts,
+            route.positive_centroid, route.negative_centroid,
+            route.positive_texts, route.negative_texts,
             db, scoring_settings,
             candidate_text=candidate_text_map.get(key),
             candidate_embedding=candidate_embedding_map.get(key),
-            lexical_profile=lexical_profile,
-            positive_example_embeddings=positive_example_embeddings,
-            negative_example_embeddings=negative_example_embeddings,
-            precomputed_lexical_details=precomputed_lexical_map.get(key),
+            lexical_profile=route.lexical_profile,
+            positive_example_embeddings=route.positive_example_embeddings,
+            negative_example_embeddings=route.negative_example_embeddings,
+            precomputed_lexical_details=route.precomputed_lexical_map.get(key),
             user_topic_embeddings=user_topic_embeddings,
-            preloaded_preference_profile=preloaded_preference_profile,
+            preloaded_preference_profile=route.preloaded_preference_profile,
             topic_provider=_topic_provider,
             citation_fabric=citation_fabric,
             calibration=ctx.calibration,
@@ -193,8 +207,14 @@ def score_candidates(merged: dict, ctx: ScoringContext) -> ScoringAggregates:
         branch_explore = [t for t in (candidate.get("branch_explore_topics") or []) if t]
         if branch_explore:
             breakdown["branch_explore_topics"] = branch_explore
-        breakdown["ppr_library_raw"] = float(candidate.get("ppr_library") or 0.0)
-        breakdown["ppr_loved_raw"] = float(candidate.get("ppr_loved") or 0.0)
+        # Graph proximity: the lane's Library walk, or the branch's own walk.
+        proximity = (
+            {"library": candidate.get("ppr_library"), "loved": candidate.get("ppr_loved")}
+            if route.ppr is None
+            else route.ppr.get(key) or {}
+        )
+        breakdown["ppr_library_raw"] = float(proximity.get("library") or 0.0)
+        breakdown["ppr_loved_raw"] = float(proximity.get("loved") or 0.0)
         # How many independent retrieval families surfaced this paper. Kept as
         # provenance for the "found by N sources" chip; the ranker reads the
         # same fact as the `retrieval` family's `retrieval_family_count` atom,
