@@ -1963,6 +1963,27 @@ def record_scheduler_start_failure(exc: Exception) -> None:
     _scheduler_start_error = str(exc) or type(exc).__name__
 
 
+def record_startup_task_failure(task: str, label: str, exc: BaseException) -> None:
+    """Record a start-up task that failed as a failed Activity row.
+
+    The app's start-up queueing (one-time operations) and the scheduler's
+    re-arms run once per start; their failure must be visible in Activity, not
+    only in the log. ``task`` names the row's operation key
+    (``operations.startup.<task>``), ``label`` is the plain name shown in the message.
+    """
+    now = utcnow().isoformat()
+    set_job_status(
+        f"startup_{task}_{uuid.uuid4().hex[:10]}",
+        status="failed",
+        operation_key=f"operations.startup.{task}",
+        trigger_source="system",
+        started_at=now,
+        finished_at=now,
+        message=f"Start-up: {label} did not start",
+        error=f"{type(exc).__name__}: {exc}",
+    )
+
+
 def scheduler_readiness() -> str:
     """Say whether background work can run: ``running``, ``disabled`` or ``failed``.
 
@@ -2355,6 +2376,7 @@ def setup_scheduler() -> None:
         rearm_at_startup()
     except Exception as exc:
         logger.warning("S2 dispatcher re-arm at startup skipped: %s", exc)
+        record_startup_task_failure("s2_dispatch_rearm", "the Semantic Scholar re-arm", exc)
 
     # Resume self-rescheduling sweeps that the previous process orphaned
     # mid-run (the reaper above cancelled them but cannot re-arm their
@@ -2369,6 +2391,9 @@ def setup_scheduler() -> None:
             logger.warning("Resumed %d orphaned self-rescheduling sweep(s)", resumed)
     except Exception as exc:
         logger.warning("Orphaned-sweep resume skipped: %s", exc)
+        record_startup_task_failure(
+            "resume_orphaned_sweeps", "the resume of interrupted sweeps", exc
+        )
 
 
 def shutdown_scheduler() -> None:
