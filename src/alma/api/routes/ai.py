@@ -487,24 +487,10 @@ def _build_s2_backfill_status(conn: sqlite3.Connection, model: str) -> dict:
         (terminal_row["bad_local_doi"] if terminal_row else 0) or 0
     )
     terminal_error = int((terminal_row["error"] if terminal_row else 0) or 0)
-    try:
-        local_compute_row = conn.execute(
-            f"""
-            SELECT COUNT(*) AS c
-            FROM papers p
-            WHERE NOT EXISTS (
-                SELECT 1 FROM publication_embeddings pe
-                WHERE pe.paper_id = p.id AND pe.model = ?
-            )
-            AND {standalone_paper_sql('p')}
-            AND COALESCE(NULLIF(TRIM(p.title), ''), '') != ''
-            AND COALESCE(NULLIF(TRIM(p.abstract), ''), '') != ''
-            """,
-            (model,),
-        ).fetchone()
-    except sqlite3.OperationalError:
-        local_compute_row = None
-    local_compute_candidates = int((local_compute_row["c"] if local_compute_row else 0) or 0)
+    # The fill's own selector: the papers a local run would embed now.
+    from alma.services.embeddings import count_local_embed_candidates
+
+    local_compute_candidates = count_local_embed_candidates(conn, scope="missing", model=model)
     all_missing_without_vector = (
         total_missing
         + terminal_unmatched
