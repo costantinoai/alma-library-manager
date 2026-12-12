@@ -56,7 +56,7 @@ from .features import build_feature_snapshot
 # v9: the Citation family's count atom reads citations FOR THE PAPER'S AGE
 # (`core.scoring_math.impact_for_age`, ledger 109): 0.5 = as expected for its
 # age, where v8 read log(count)/log(1000) and gave every new paper 0.
-RANKER_VERSION = "discovery-v9-citations-for-age"
+RANKER_VERSION = "discovery-v10-seed-support"
 
 # Bounded post-family penalty. Retraction is a verified lifecycle fact, not
 # missingness, so it sits outside the families where no signal can hide it.
@@ -259,6 +259,7 @@ FAMILY_SPECS: tuple[FamilySpec, ...] = (
             Atom("fwci", "Field-weighted impact", 0.10, scale=2.0, curve="log_ratio"),
             Atom("coupling_strength", "Shared references with your library", 0.20, "max", "graph"),
             Atom("cocitation_strength", "Cited alongside your library", 0.20, "max", "graph"),
+            Atom("seed_support", "Cited by your library papers", 0.20, "max", "graph"),
             Atom("ppr_library_raw", "Graph proximity to library", 0.20, "max", "ppr"),
             Atom("ppr_loved_raw", "Graph proximity to loved papers", 0.20, "max", "ppr"),
         ),

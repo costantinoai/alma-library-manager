@@ -76,6 +76,26 @@ def clamp(value: float, lo: float, hi: float) -> float:
 RRF_K: int = 60
 
 
+def seed_support_strength(count: int) -> float:
+    """Bounded strength of seed support: ``1 - 2 ** -count``.
+
+    ``count`` is how many positive seeds cite a candidate. One seed gives 0.5,
+    two 0.75, three 0.875: zero, one and several stay distinguishable, and the
+    value approaches 1 only with many seeds, so it never saturates early.
+
+    Parameters
+    ----------
+    count : int
+        Number of distinct positive seeds citing the candidate (>= 0).
+
+    Returns
+    -------
+    float
+        The strength in [0, 1).
+    """
+    return 1.0 - 2.0 ** (-max(0, int(count)))
+
+
 def rrf_weight(rank: int, *, k: int = RRF_K) -> float:
     """Contribution of ONE appearance at 1-based ``rank`` to an RRF score.
 

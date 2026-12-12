@@ -47,6 +47,7 @@ from alma.core.scoring_math import (
     impact_for_age,
     log_prevalence_weights,
     paper_age_years,
+    seed_support_strength,
 )
 from alma.core.sql_helpers import (
     IN_ID_LIST,
@@ -988,6 +989,11 @@ def measure_candidate(
     # papers"). Strengths are always emitted; counts/partners only when non-zero.
     breakdown["coupling_strength"] = round(coupling_strength, 4)
     breakdown["cocitation_strength"] = round(cocitation_strength, 4)
+    # Seed support only when the fabric could observe it: absent means
+    # unavailable, never a zero.
+    if "seed_support_count" in cf:
+        breakdown["seed_support_count"] = int(cf["seed_support_count"] or 0)
+        breakdown["seed_support"] = round(seed_support_strength(breakdown["seed_support_count"]), 6)
     if cf.get("coupling_count"):
         breakdown["coupling_count"] = int(cf.get("coupling_count") or 0)
         if cf.get("coupling_partner_id"):

@@ -155,6 +155,13 @@ def score_candidates(merged: dict, ctx: ScoringContext) -> ScoringAggregates:
             citation_fabric["cocitation_strength"] = 1.0 - math.exp(
                 -cocitation_count / 3.0
             )
+        # Seed support likewise: the graph lane counted the positive seeds citing a
+        # lead it found, the same measure the fabric takes for local papers.
+        if (
+            candidate.get("seed_overlap") is not None
+            and "seed_support_count" not in citation_fabric
+        ):
+            citation_fabric["seed_support_count"] = int(candidate.get("seed_overlap") or 0)
         candidate["citation_fabric_available"] = bool(citation_fabric)
         breakdown = measure_candidate(
             candidate, profile,

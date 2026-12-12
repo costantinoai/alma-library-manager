@@ -10,6 +10,10 @@ scoring context:
   works* (shared references / a shared past): bibliographic coupling.
 - **cocitation_strength** — some corpus paper cites the candidate *together
   with* a high-signal paper (shared citers / a shared reception): co-citation.
+- **seed_support_count** — how many high-signal papers cite the candidate
+  *directly* (distinct first-class seeds with a stored reference to it). Only
+  set when it can be observed: the candidate has an OpenAlex work id and at
+  least one seed has a stored reference list; then 0 is a known zero.
 
 Each raw count ``n`` is squashed to ``[0, 1)`` by ``n / (n + k)`` — a soft,
 run-size-independent saturation (0 → 0, k → 0.5, ∞ → 1) rather than an
@@ -53,6 +57,24 @@ def _refs_by_paper(
         ).fetchall()
         for r in rows:
             out[str(r[0])].add(str(r[1]))
+    return out
+
+
+def _first_class_citers(db: sqlite3.Connection, paper_ids: list[str]) -> set[str]:
+    """The given papers that are first-class citers with a stored reference list."""
+    out: set[str] = set()
+    for chunk in _chunk(paper_ids):
+        placeholders = ",".join("?" for _ in chunk)
+        rows = db.execute(
+            f"""
+            SELECT DISTINCT pr.paper_id
+            FROM publication_references pr
+            WHERE pr.paper_id IN ({placeholders})
+              AND {standalone_citer_sql("pr.paper_id")}
+            """,
+            chunk,
+        ).fetchall()
+        out.update(str(r[0]) for r in rows)
     return out
 
 
@@ -113,7 +135,8 @@ def build_citation_fabric_maps(
     """Return ``{scoring_key: {coupling_strength, cocitation_strength,
     coupling_count, cocitation_count, coupling_partner_id,
     cocitation_partner_id, coupling_partner_title, cocitation_partner_title}}``
-    for every candidate that resolves to a local paper.
+    for every candidate that resolves to a local paper, plus ``seed_support_count``
+    when seed support is observable for it (see the module docstring).
 
     ``candidate_paper_ids`` maps a scoring key → local paper id; ``positive_ids``
     is the high-signal (loved / saved) paper-id set. ``title_lookup`` (paper id →
@@ -153,6 +176,13 @@ def build_citation_fabric_maps(
                 citer_to_pos[c].add(pp)
         citers_of_pos = set(citer_to_pos.keys())
         cand_citers = _citers_of(db, list(cand_work.values()))  # cand work → citers
+
+        # --- Seed support: first-class seeds whose own list cites the candidate ---
+        # A subordinate row (a preprint twin) repeats its parent's list, so only
+        # first-class seeds count, as in every other citation count (D15).
+        seed_refs = {
+            pid: pos_refs[pid] for pid in _first_class_citers(db, list(pos_refs)) if pid in pos_refs
+        }
     except sqlite3.OperationalError:
         return {}
 
@@ -189,7 +219,15 @@ def build_citation_fabric_maps(
                 if tally:
                     cocite_partner = tally.most_common(1)[0][0]
 
+        # Seed support, observable only with a work id and seed reference lists.
+        seed_support: dict[str, int] = {}
+        if work and seed_refs:
+            seed_support["seed_support_count"] = sum(
+                1 for seed, refs in seed_refs.items() if seed != pid and work in refs
+            )
+
         per_pid[pid] = {
+            **seed_support,
             "coupling_count": coupling_count,
             "cocitation_count": cocite_count,
             "coupling_strength": (

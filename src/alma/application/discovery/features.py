@@ -44,6 +44,7 @@ _SCALAR_DIAGNOSTICS = (
     "cocitation_strength",
     "coupling_count",
     "cocitation_count",
+    "seed_support",
     "ppr_library_raw",
     "ppr_loved_raw",
 )
