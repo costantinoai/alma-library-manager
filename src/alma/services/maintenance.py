@@ -46,6 +46,7 @@ from typing import Any
 
 from alma.application import materialized_views as mv
 from alma.application.discovery.frontier import DEFAULT_BUILD_LIMIT as FRONTIER_WINDOW
+from alma.application.followed_authors import LIBRARY_UPKEEP_MIN_SAVED_PAPERS
 from alma.core.operations.batch_outcome import batch_outcome
 from alma.core.time import utcnow
 from alma.services import health as health_service
@@ -468,10 +469,16 @@ def _count_thin_suggested_authors(conn: sqlite3.Connection, params=None) -> int:
 
 
 def _run_corpus_backfill_stale(job_id: str, cap: int, target_paper_ids=None, params=None):
-    """Bulk historical-corpus backfill for followed authors and authors of
-    Library papers whose corpus needs maintenance (stale-first, then failed /
+    """Bulk historical-corpus backfill for followed authors and kept-current
+    Library authors whose corpus needs maintenance (stale-first, then failed /
     unverified / thin) — the canonical ``author_attention`` pool, capped at
     ``cap`` authors per run.
+
+    A kept-current Library author is named on at least
+    ``LIBRARY_UPKEEP_MIN_SAVED_PAPERS`` saved papers and not followed. The run
+    first gives each such author with no ``authors`` row a background row
+    (gathered with a read, then written in one write section), and logs how
+    many Library authors the upkeep leaves out.
 
     The two kinds share the one cap: followed authors are taken first, and
     Library authors fill what the cap leaves. Activity reports each kind's
@@ -493,13 +500,36 @@ def _run_corpus_backfill_stale(job_id: str, cap: int, target_paper_ids=None, par
         is_cancellation_requested,
         set_job_status,
     )
+    from alma.application import followed_authors
     from alma.application.followed_authors import UPKEEP_FOLLOWED, UPKEEP_LIBRARY
+    from alma.core.db_write import write_section
     from alma.services import author_attention
 
     state_priority = {"stale": 0, "failed": 1, "unverified": 2, "thin": 3}
     scope_priority = {UPKEEP_FOLLOWED: 0, UPKEEP_LIBRARY: 1}
     with _maintenance_conn() as conn:
+        # Kept-current Library authors need an authors row before the pool can
+        # hold them: read which ones lack it, then write those rows.
+        missing = followed_authors.library_authors_missing_rows(conn)
+        rows_created = 0
+        if missing:
+            with write_section(conn, label="corpus_backfill_stale: Library author rows"):
+                rows_created = followed_authors.create_library_author_rows(conn, missing)
+        not_kept_current = followed_authors.count_library_authors_not_kept_current(conn)
         _counts, rows = author_attention.corpus_backfill_rows(conn, include_library=True)
+    add_job_log(
+        job_id,
+        f"Created {rows_created} background author rows for Library authors with "
+        f"{followed_authors.LIBRARY_UPKEEP_MIN_SAVED_PAPERS}+ saved papers",
+        step="library_author_rows",
+        data={"created": rows_created},
+    )
+    add_job_log(
+        job_id,
+        followed_authors.library_not_kept_current_text(not_kept_current),
+        step="library_not_kept_current",
+        data={"count": not_kept_current},
+    )
     # Followed authors first, then Library authors; within each, the state order.
     candidates = sorted(
         (r for r in rows if str(r.get("state") or "") in author_attention.CORPUS_ACTIONABLE_STATES),
@@ -594,6 +624,8 @@ def _run_corpus_backfill_stale(job_id: str, cap: int, target_paper_ids=None, par
         "total": total,
         UPKEEP_FOLLOWED: tally[UPKEEP_FOLLOWED],
         UPKEEP_LIBRARY: tally[UPKEEP_LIBRARY],
+        "library_rows_created": rows_created,
+        "library_not_kept_current": not_kept_current,
         "message": summary,
         # Skipped authors were never tried: another job holds them.
         "batch": batch_outcome(attempted=done + failed, failed=failed, noun="corpora"),
@@ -688,16 +720,17 @@ def _run_housekeeping(job_id: str, cap: int, target_paper_ids=None, params=None)
 
 
 def _count_corpus_backfill_stale(conn: sqlite3.Connection, params=None) -> int:
-    """Followed authors and authors of Library papers whose historical corpus
-    needs maintenance (stale / thin / failed / unverified) — the canonical
-    ``author_attention`` pool the runner walks, so the card's count is the set
-    a run works through. Walks each member's operation history: tens of
-    followed authors plus one row per OpenAlex identity named on a Library
-    paper."""
+    """Followed authors and kept-current Library authors whose historical
+    corpus needs maintenance (stale / thin / failed / unverified) — the
+    canonical ``author_attention`` pool the runner walks, so the card's count
+    is the set a run works through. A kept-current Library author with no
+    ``authors`` row yet counts too: the run creates the row, and the author's
+    history has never been pulled. Walks each member's operation history."""
+    from alma.application.followed_authors import library_authors_missing_rows
     from alma.services import author_attention
 
     _counts, rows = author_attention.corpus_backfill_rows(conn, include_library=True)
-    return sum(
+    return len(library_authors_missing_rows(conn)) + sum(
         1
         for r in rows
         if str(r.get("state") or "") in author_attention.CORPUS_ACTIONABLE_STATES
@@ -1199,11 +1232,13 @@ REGISTRY: dict[str, MaintenanceTask] = {
             key="corpus_backfill_stale",
             label="Backfill stale author corpora",
             description=(
-                "Re-pull the historical corpus of followed authors and of the "
-                "authors of Library papers that nothing has pulled in over 4 "
-                "months (no monitor refresh, no backfill) — plus corpora whose "
-                "last backfill failed, was never verified, or looks thin. "
-                "Followed authors first, then Library authors, under one cap; "
+                "Re-pull the historical corpus of followed authors and of "
+                f"Library authors with {LIBRARY_UPKEEP_MIN_SAVED_PAPERS}+ saved "
+                "papers that nothing has pulled "
+                "in over 4 months (no monitor refresh, no backfill) — plus "
+                "corpora whose last backfill failed, was never verified, or "
+                "looks thin. Followed authors first, then Library authors, "
+                "under one cap; "
                 "stale-first, one author at a time, via the same deep refresh "
                 "the per-author Backfill button runs. Opt in to "
                 "auto-repair to let the idle healer keep the library's corpora "

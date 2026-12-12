@@ -29,7 +29,7 @@ Dimensions:
 
 ``corpus``
     Followed-author historical-backfill states (Health's upkeep sweep also
-    reads the authors of Library papers through the same builder). ``stale`` / ``thin`` /
+    reads the kept-current Library authors through the same builder). ``stale`` / ``thin`` /
     ``failed`` / ``unverified`` are actionable (a Backfill fixes them);
     ``pending`` / ``running`` are informational — queued work is not a
     problem to fix and must never grow a button.
@@ -47,8 +47,9 @@ from alma.application.followed_authors import (
     UPKEEP_FOLLOWED,
     UPKEEP_LIBRARY,
     get_followed_author_backfill_status,
+    library_upkeep_identities_sql,
 )
-from alma.core.sql_helpers import standalone_paper_sql, table_exists
+from alma.core.sql_helpers import table_exists
 from alma.services import health as health_service
 
 # Corpus states a Backfill action genuinely fixes vs. states that only inform.
@@ -136,12 +137,11 @@ def _upkeep_members_sql(include_library: bool) -> str:
     """SELECT of the authors whose historical corpus is kept current.
 
     Each row is ``(id, name, works_count, scope)``. Followed authors with an
-    OpenAlex id are always members. With ``include_library``, the authors of
-    Library papers are members too: one ``authors`` row per OpenAlex identity
-    (the lowest id), named on a saved, first-class paper, not removed, and not
-    already covered by a followed row with the same identity. An author with no
-    OpenAlex id is left out: no backfill can run for them, and their identity
-    row owns the fix.
+    OpenAlex id are always members. With ``include_library``, the kept-current
+    Library authors are members too (``library_upkeep_identities_sql``: not
+    followed, named on enough saved papers): one ``authors`` row per OpenAlex
+    identity (the lowest id), not removed. An author with no OpenAlex id is
+    left out: no backfill can run for them, and their identity row owns the fix.
     """
     followed = f"""
         SELECT a.id, a.name, COALESCE(a.works_count, 0) AS works_count, '{UPKEEP_FOLLOWED}' AS scope
@@ -159,17 +159,7 @@ def _upkeep_members_sql(include_library: bool) -> str:
         WHERE COALESCE(TRIM(a.openalex_id), '') <> ''
           AND COALESCE(a.status, '') <> 'removed'
           AND lower(trim(a.openalex_id)) IN (
-              SELECT lower(trim(pa.openalex_id))
-              FROM publication_authors pa
-              JOIN papers p ON p.id = pa.paper_id
-              WHERE p.status = 'library'
-                AND {standalone_paper_sql('p')}
-          )
-          AND lower(trim(a.openalex_id)) NOT IN (
-              SELECT lower(trim(fa_a.openalex_id))
-              FROM authors fa_a
-              JOIN followed_authors fa ON fa.author_id = fa_a.id
-              WHERE COALESCE(TRIM(fa_a.openalex_id), '') <> ''
+              SELECT author_oid FROM ({library_upkeep_identities_sql()})
           )
         GROUP BY lower(trim(a.openalex_id))
     """
@@ -190,8 +180,8 @@ def corpus_backfill_rows(
     include_library : bool
         False (the Authors page and Health's followed-author summary): followed
         authors only. True (Health's upkeep sweep and its pending count): the
-        authors of Library papers who are not followed are added, each row
-        marked with ``scope`` so callers count the two kinds apart.
+        kept-current Library authors who have a row are added, each row marked
+        with ``scope`` so callers count the two kinds apart.
 
     Returns
     -------
