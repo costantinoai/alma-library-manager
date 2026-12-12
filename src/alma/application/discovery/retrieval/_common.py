@@ -104,7 +104,7 @@ def local_paper_candidate(row) -> dict:
         "year": row["year"],
         "publication_date": row["publication_date"],
         "journal": text("journal"),
-        "cited_by_count": row["cited_by_count"] or 0,
+        "cited_by_count": row["cited_by_count"],
         "is_retracted": bool(row["is_retracted"]),
     }
     # Present only when actually known, so `build_feature_snapshot` can mark

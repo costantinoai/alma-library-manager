@@ -526,6 +526,11 @@ def _incorporate_feedback(
 # Candidate measurement
 # ---------------------------------------------------------------------------
 
+def _has_rows(examples) -> bool:
+    """Whether an exemplar collection (a list or an array) holds at least one row."""
+    return examples is not None and len(examples) > 0
+
+
 def measure_candidate(
     candidate: dict,
     preference_profile: dict,
@@ -678,10 +683,14 @@ def measure_candidate(
         else 0.0
     )
 
+    # Lexical similarity is measured only against a fitted profile (positive
+    # texts); text alone measures nothing.
+    lexical_measured = False
     if precomputed_lexical_details is not None:
         # Use batch-precomputed results (avoids per-candidate transform overhead)
         lexical_details = precomputed_lexical_details
         lexical_similarity_raw = float(lexical_details.get("raw_score") or 0.0)
+        lexical_measured = True
     elif candidate_text.strip() and positive_texts:
         try:
             lexical_details = sim_module.compute_lexical_similarity_details(
@@ -691,6 +700,7 @@ def measure_candidate(
                 profile=lexical_profile,
             )
             lexical_similarity_raw = float(lexical_details.get("raw_score") or 0.0)
+            lexical_measured = True
         except Exception as exc:
             logger.debug("Lexical similarity failed: %s", exc)
             lexical_similarity_raw = 0.0
@@ -962,6 +972,18 @@ def measure_candidate(
     breakdown["text_similarity_semantic_weight"] = round(float(semantic_blend_weight), 3)
     breakdown["text_similarity_lexical_weight"] = round(float(lexical_blend_weight), 3)
     breakdown["candidate_embedding_ready"] = bool(semantic_details.get("candidate_embedding_ready"))
+    # Which similarity atoms were measured against real lens evidence: a vector
+    # or a text compared with nothing is unknown, not a measured zero.
+    vector_ready = breakdown["candidate_embedding_ready"]
+    breakdown["semantic_centroid_available"] = vector_ready and positive_centroid is not None
+    breakdown["semantic_exemplar_available"] = vector_ready and _has_rows(
+        positive_example_embeddings
+    )
+    breakdown["semantic_negative_available"] = vector_ready and (
+        negative_centroid is not None or _has_rows(negative_example_embeddings)
+    )
+    breakdown["lexical_available"] = lexical_measured
+    breakdown["lexical_negative_available"] = lexical_measured and bool(negative_texts)
     breakdown["topic_match_mode"] = topic_match_mode
     breakdown["projected_feedback_raw"] = round(float(projected_adj or 0.0), 4)
     breakdown["projected_feedback_axes_raw"] = {

@@ -175,9 +175,26 @@ def build_feature_snapshot(
     for name in _SCALAR_DIAGNOSTICS:
         availability = name in breakdown
         if name.startswith("semantic_similarity"):
-            availability = bool(breakdown.get("candidate_embedding_ready"))
+            # Measured against the lens evidence the atom compares with; the
+            # measure step records which evidence existed (a vector alone
+            # measures nothing).
+            if "negative" in name:
+                availability = bool(breakdown.get("semantic_negative_available"))
+            elif "centroid" in name:
+                availability = bool(breakdown.get("semantic_centroid_available"))
+            elif "exemplar" in name:
+                availability = bool(breakdown.get("semantic_exemplar_available"))
+            else:
+                availability = bool(
+                    breakdown.get("semantic_centroid_available")
+                    or breakdown.get("semantic_exemplar_available")
+                )
         elif name.startswith("lexical_similarity"):
-            availability = bool(str(candidate.get("title") or candidate.get("abstract") or "").strip())
+            # Needs a fitted lexical profile; the penalty needs negative texts.
+            if "negative" in name:
+                availability = bool(breakdown.get("lexical_negative_available"))
+            else:
+                availability = bool(breakdown.get("lexical_available"))
         elif (
             name.startswith("coupling")
             or name.startswith("cocitation")

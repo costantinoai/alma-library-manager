@@ -56,7 +56,7 @@ from .features import build_feature_snapshot
 # v9: the Citation family's count atom reads citations FOR THE PAPER'S AGE
 # (`core.scoring_math.impact_for_age`, ledger 109): 0.5 = as expected for its
 # age, where v8 read log(count)/log(1000) and gave every new paper 0.
-RANKER_VERSION = "discovery-v10-seed-support"
+RANKER_VERSION = "discovery-v11-availability-at-measurement"
 
 # Bounded post-family penalty. Retraction is a verified lifecycle fact, not
 # missingness, so it sits outside the families where no signal can hide it.
@@ -337,18 +337,31 @@ def _family_reading(
     """Derive one family's value, availability and per-atom explanation.
 
     A family is *available* when at least one of its non-penalty atoms was
-    measured. An unavailable family is dropped from the score entirely (see
-    :func:`repaired_prior_score`) rather than being credited a neutral value —
-    a paper with no journal must not collect half the venue weight for free.
+    measured. Unknown costs nothing and buys nothing, at every level: a family
+    with no measured reward atom takes its calibrated prior, and inside a
+    measured family an unmeasured atom (or a group with no measured member)
+    is imputed at that same prior instead of adding 0, so a paper is never
+    ranked by how completely it happens to be measured. A measured penalty
+    always applies, also to a family imputed at its prior.
+
+    Returns
+    -------
+    tuple[float, bool, list[dict]]
+        The family value in [0, 1] (what the score uses), whether any reward
+        atom was measured, and one explanation entry per atom (``imputed``
+        marks a reward atom filled at the prior).
     """
 
     calibration = calibration or UNCALIBRATED
+    prior = calibration.prior(spec.key, spec.prior_mean)
     atoms: list[dict] = []
-    total = 0.0
+    reward = 0.0
+    penalty = 0.0
     available = False
     # `max`-role atoms share a group; the group pays its weight ONCE, combined
-    # by the family's declared policy (`FamilySpec.combine`).
-    max_groups: dict[str, tuple[float, float]] = {}
+    # by the family's declared policy (`FamilySpec.combine`) over its measured
+    # members; a group with none is imputed at the prior.
+    max_groups: dict[str, tuple[float, float, bool]] = {}
     group_best: dict[str, tuple[str, float]] = {}
 
     for atom in spec.atoms:
@@ -364,6 +377,7 @@ def _family_reading(
                 "role": atom.role,
                 "group": atom.group or None,
                 "available": atom_available,
+                "imputed": atom.role != "penalty" and not atom_available,
                 # Filled in below for grouped atoms: did THIS atom's value reach
                 # the score? Published rather than left for the reader to infer,
                 # because the answer now depends on the group's combine policy
@@ -373,20 +387,25 @@ def _family_reading(
         )
         if atom.role == "max":
             mode = spec.combine.get(atom.group, "max")
-            best_weight, best_value = max_groups.get(atom.group, (atom.weight, 0.0))
+            group_weight, best_value, measured = max_groups.get(
+                atom.group, (atom.weight, 0.0, False)
+            )
+            if not atom_available:
+                max_groups[atom.group] = (group_weight, best_value, measured)
+                continue
             if mode == "noisy_or":
                 combined = 1.0 - (1.0 - _clip(best_value)) * (1.0 - _clip(value))
             else:
                 combined = max(best_value, value)
-            max_groups[atom.group] = (best_weight, combined)
-            if atom_available:
-                leader_key, leader_value = group_best.get(atom.group, ("", -1.0))
-                if value > leader_value:
-                    group_best[atom.group] = (atom.key, value)
+            max_groups[atom.group] = (group_weight, combined, True)
+            leader_key, leader_value = group_best.get(atom.group, ("", -1.0))
+            if value > leader_value:
+                group_best[atom.group] = (atom.key, value)
         elif atom.role == "penalty":
-            total -= atom.weight * value
+            if atom_available:
+                penalty += atom.weight * value
         else:
-            total += atom.weight * value
+            reward += atom.weight * (value if atom_available else prior)
 
     # Under `max` only the strongest member is paid; under `noisy_or` every
     # measured member contributes.
@@ -399,10 +418,13 @@ def _family_reading(
         elif spec.combine.get(group, "max") == "max":
             entry["counted"] = group_best.get(group, ("", 0.0))[0] == entry["key"]
 
-    for group_weight, group_value in max_groups.values():
-        total += group_weight * group_value
+    for group_weight, group_value, measured in max_groups.values():
+        reward += group_weight * (group_value if measured else prior)
 
-    return _clip(total), available, atoms
+    # No reward atom measured: the whole reward part is the prior.
+    if not available:
+        reward = prior
+    return _clip(reward - penalty), available, atoms
 
 
 def repaired_prior_score(
@@ -445,11 +467,12 @@ def repaired_prior_score(
     points_total = 0.0
     for spec in FAMILY_SPECS:
         measured_value, available, atoms = readings[spec.key]
-        # Imputed when unmeasured. `value` is what the score actually used, so
-        # the arithmetic on screen always reconciles; `available` tells the UI
-        # to label it as an estimate rather than an observation.
+        # The reading already imputes every unmeasured part at the prior. `value`
+        # is what the score actually used, so the arithmetic on screen always
+        # reconciles; `available` tells the UI to label a wholly unmeasured
+        # family as an estimate rather than an observation.
         prior = calibration.prior(spec.key, spec.prior_mean)
-        value = measured_value if available else prior
+        value = measured_value
         weight = max(0.0, configured.get(spec.key, 0.0))
         points = 100.0 * weight * value
         points_total += points
