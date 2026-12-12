@@ -34,9 +34,6 @@ logger = logging.getLogger(__name__)
 # Half-life for exponential time decay on affinity weights (days).
 DEFAULT_DECAY_HALF_LIFE_DAYS = 30
 
-# Minimum interactions before preference_profiles influence scoring.
-MIN_INTERACTIONS_FOR_SCORING = 2
-
 # Where a judged candidate came from. Every recommendation-backed feedback
 # event stamps `source_bucket ∈ SOURCE_BUCKETS` into `context_json` so stats
 # can audit which bucket is driving signal (`mode_breakdown` companion
@@ -1129,64 +1126,31 @@ def _median(values: list[float]) -> float | None:
 # Preference-based scoring signal for discovery engine
 # ---------------------------------------------------------------------------
 
-def preload_preference_profile_maps(
-    conn: sqlite3.Connection,
-) -> dict[str, Any] | None:
-    """One-pass prefetch for `get_preference_affinity_signal` hot-loop callers.
+def preload_preference_profile_maps(conn: sqlite3.Connection) -> dict[str, Any]:
+    """The topic and author maps `get_preference_affinity_signal` reads, once per pass.
 
-    D-AUDIT-10a (2026-04-24). `get_preference_affinity_signal` issues
-    four DB round trips per candidate: (1) `SUM(interaction_count)`, (2)
-    topic-affinity lookup, (3) `publication_authors` fetch, (4)
-    author-affinity lookup, plus (5) source-affinity. Across 500
-    candidates that's ~2 500 trips under the writer lock — a measurable
-    tail on top of the scoring-loop topic work. This helper runs every
-    read ONCE and hands back a bundle:
+    Both come from the one current verdict per paper
+    (:func:`alma.application.signal_projection.cached_projected_feedback_profile`,
+    which carries each verdict to the paper's topics and authors), so a paper
+    judged once counts once however many events it has.
 
-    - ``total`` — sum of `interaction_count` across the whole table.
-    - ``profiles`` — `{(entity_type, entity_id): (affinity_weight,
-      confidence)}` for every `preference_profiles` row.
-    - ``authors_by_paper`` — `{paper_id: [display_name, ...]}` for a
-      supplied set of paper_ids (passed separately for batching).
+    Parameters
+    ----------
+    conn : sqlite3.Connection
+        The database to read.
 
-    Callers in the lens-refresh scoring loop pass this bundle via
-    ``preloaded`` on every `get_preference_affinity_signal(...)` call;
-    callers outside (ad-hoc scoring, tests) can omit it and fall back
-    to the per-call DB path. Returns ``None`` when
-    `preference_profiles` is missing or empty — keeps ``preloaded``
-    compatibility for the `None`-guarded hot path in `score_candidate`.
+    Returns
+    -------
+    dict
+        ``topic`` and ``author`` (lower-cased term or display name to a value
+        in [-1, 1]) and an empty ``authors_by_paper`` that a hot-loop caller
+        fills with :func:`preload_candidate_authors`.
     """
-    try:
-        row = conn.execute(
-            "SELECT SUM(interaction_count) AS total FROM preference_profiles"
-        ).fetchone()
-    except sqlite3.OperationalError:
-        return None
-    total = int((row["total"] if row and row["total"] else 0) or 0)
-    if total < MIN_INTERACTIONS_FOR_SCORING:
-        return {"total": total, "profiles": {}, "authors_by_paper": {}}
+    # Lazy import: `signal_projection` sits in `application`, which imports this module.
+    from alma.application.signal_projection import cached_projected_feedback_profile
 
-    profiles: dict[tuple[str, str], tuple[float, float]] = {}
-    try:
-        prof_rows = conn.execute(
-            "SELECT entity_type, entity_id, affinity_weight, confidence "
-            "FROM preference_profiles"
-        ).fetchall()
-        for r in prof_rows:
-            etype = str(r["entity_type"] or "").strip()
-            # Normalise entity_ids the same way the candidate lookup
-            # does — lower-case topic/author terms, raw source keys.
-            eid_raw = str(r["entity_id"] or "")
-            eid = eid_raw.strip().lower() if etype in ("topic", "author") else eid_raw.strip()
-            if not etype or not eid:
-                continue
-            profiles[(etype, eid)] = (
-                float(r["affinity_weight"] or 0.0),
-                float(r["confidence"] or 0.0),
-            )
-    except sqlite3.OperationalError:
-        return {"total": total, "profiles": {}, "authors_by_paper": {}}
-
-    return {"total": total, "profiles": profiles, "authors_by_paper": {}}
+    projection = cached_projected_feedback_profile(conn)
+    return {"topic": projection.topic, "author": projection.author_name, "authors_by_paper": {}}
 
 
 def preload_candidate_authors(
@@ -1233,174 +1197,54 @@ def get_preference_affinity_signal(
     *,
     preloaded: dict[str, Any] | None = None,
 ) -> float:
-    """Compute a preference affinity score for a discovery candidate.
+    """How much the candidate's topics and authors carry your verdicts, in [-1, 1].
 
-    Aggregates topic and author affinity from preference_profiles.
-    Returns a value in [-1, 1] (normalised).
+    The mean of the projected verdict of every candidate topic and author that
+    has one (:func:`preload_preference_profile_maps`); 0 when none has. Each
+    paper enters those maps once, with its one current verdict.
 
-    Only produces a non-zero signal when the user has enough interactions
-    (>= MIN_INTERACTIONS_FOR_SCORING).  Uses graduated volume scaling
-    that ramps from 0.3 to 1.0 over 2-10 interactions.
+    Parameters
+    ----------
+    conn : sqlite3.Connection
+        The database to read when ``preloaded`` is not given.
+    candidate : dict
+        The candidate paper: ``id``, ``title``, ``topics`` and ``authors``.
+    preloaded : dict, optional
+        The bundle of :func:`preload_preference_profile_maps`, with
+        ``authors_by_paper`` filled, so a scoring loop reads no database per
+        candidate.
 
-    When called from `refresh_lens_recommendations`' scoring loop,
-    `preloaded` should be the bundle returned by
-    `preload_preference_profile_maps` (plus `authors_by_paper` from
-    `preload_candidate_authors`). The hot path then does dict lookups
-    only — no DB round trips per candidate. Callers outside the loop
-    can omit `preloaded` and pay the legacy per-call cost.
+    Returns
+    -------
+    float
+        The mean matched value, or 0.0.
     """
-    # Check total interaction count (from preload when available).
-    if preloaded is not None:
-        total = int(preloaded.get("total") or 0)
-    else:
-        try:
-            row = conn.execute(
-                "SELECT SUM(interaction_count) as total FROM preference_profiles"
-            ).fetchone()
-            total = int(row["total"] if row and row["total"] else 0)
-        except sqlite3.OperationalError:
-            return 0.0
+    maps = preloaded if preloaded is not None else preload_preference_profile_maps(conn)
 
-    if total < MIN_INTERACTIONS_FOR_SCORING:
-        return 0.0
-
-    # Graduated volume scaling: ramps 0.3→1.0 over 2-10 interactions
-    volume_scale = min(1.0, 0.3 + (total - 2) * 0.0875)
-
-    # Confidence is a WEIGHT, not a scale factor.
-    #
-    # `confidence` is `min(1, interaction_count / 20)` — a per-entity
-    # reliability, and on a personal corpus an individual topic or author is
-    # seen once or twice, so it sits at 0.05–0.15. The old code summed
-    # `weight * confidence` and divided by the COUNT of matches, which turned
-    # that reliability into a multiplier on the output: a strongly liked topic
-    # you had seen twice contributed 0.3 * 0.1 = 0.03. Averaged over a few
-    # matches and shifted to [0, 1], every candidate landed within ~0.015 of
-    # 0.500 — the signal carried real information and none of it survived the
-    # arithmetic (198 of 233 stored rows were exactly 0.500).
-    #
-    # Dividing by the total confidence instead makes this a confidence-weighted
-    # MEAN of affinities: a well-evidenced entity outvotes a thinly-evidenced
-    # one, the result keeps `affinity_weight`'s full [-1, 1] range, and global
-    # caution stays where it belongs — in `volume_scale`, which reads the total
-    # interaction count across the whole profile rather than one entity's.
-    score = 0.0
-    confidence_mass = 0.0
-    components = 0
-
-    profiles_map: dict[tuple[str, str], tuple[float, float]] | None = (
-        preloaded.get("profiles") if preloaded is not None else None
-    )
-
-    # Topic signal
+    # Topics: the candidate's own terms, else the longer words of its title.
     title = (candidate.get("title") or candidate.get("recommended_title") or "").strip().lower()
     topics = candidate.get("topics", [])
-    topic_terms = [t.get("term", "").lower() for t in topics if isinstance(t, dict)]
+    topic_terms = [t.get("term", "").strip().lower() for t in topics if isinstance(t, dict)]
     if not topic_terms and title:
-        # Fallback: words from title as pseudo-topics
         topic_terms = [w.strip(".,;:!?()[]{}\"'") for w in title.split() if len(w) > 3]
 
-    if topic_terms:
-        if profiles_map is not None:
-            for term in topic_terms:
-                hit = profiles_map.get(("topic", term))
-                if hit is not None:
-                    score += hit[0] * hit[1]
-                    confidence_mass += hit[1]
-                    components += 1
-        else:
-            placeholders = ",".join("?" * len(topic_terms))
-            try:
-                rows = conn.execute(
-                    f"SELECT entity_id, affinity_weight, confidence "
-                    f"FROM preference_profiles "
-                    f"WHERE entity_type = 'topic' AND entity_id IN ({placeholders})",
-                    topic_terms,
-                ).fetchall()
-                for r in rows:
-                    score += r["affinity_weight"] * r["confidence"]
-                    confidence_mass += r["confidence"]
-                    components += 1
-            except sqlite3.OperationalError:
-                pass
-
-    # Author signal — prefer structured publication_authors table
+    # Authors: the structured authorship rows, else the stored authors string.
     paper_id = candidate.get("id") or candidate.get("paper_id") or ""
     author_names: list[str] = []
     if paper_id:
         if preloaded is not None:
             author_names = list(preloaded.get("authors_by_paper", {}).get(paper_id, []))
         else:
-            try:
-                pa_rows = conn.execute(
-                    "SELECT display_name FROM publication_authors WHERE paper_id = ?",
-                    (paper_id,),
-                ).fetchall()
-                author_names = [r["display_name"].strip().lower() for r in pa_rows if r["display_name"]]
-            except (sqlite3.OperationalError, AttributeError):
-                pass
-
+            author_names = preload_candidate_authors(conn, [paper_id]).get(paper_id, [])
     if not author_names:
-        # Fallback to the stored authors string
-        authors_str = (candidate.get("authors") or candidate.get("recommended_authors") or "").strip()
+        authors_str = (
+            candidate.get("authors") or candidate.get("recommended_authors") or ""
+        ).strip()
         if authors_str:
             author_names = [a.lower() for a in parse_author_names(authors_str)]
 
-    if author_names:
-        if profiles_map is not None:
-            for name in author_names:
-                hit = profiles_map.get(("author", name))
-                if hit is not None:
-                    score += hit[0] * hit[1]
-                    confidence_mass += hit[1]
-                    components += 1
-        else:
-            placeholders = ",".join("?" * len(author_names))
-            try:
-                rows = conn.execute(
-                    f"SELECT entity_id, affinity_weight, confidence "
-                    f"FROM preference_profiles "
-                    f"WHERE entity_type = 'author' AND entity_id IN ({placeholders})",
-                    author_names,
-                ).fetchall()
-                for r in rows:
-                    score += r["affinity_weight"] * r["confidence"]
-                    confidence_mass += r["confidence"]
-                    components += 1
-            except sqlite3.OperationalError:
-                pass
-
-    # Source signal
-    source_key = str(candidate.get("source_key") or "").strip()
-    source_type = str(candidate.get("source_type") or "").strip()
-    source_entity = source_key or source_type
-    if source_entity:
-        if profiles_map is not None:
-            hit = profiles_map.get(("source", source_entity))
-            if hit is not None:
-                score += hit[0] * hit[1]
-                confidence_mass += hit[1]
-                components += 1
-        else:
-            try:
-                row = conn.execute(
-                    """
-                    SELECT affinity_weight, confidence
-                    FROM preference_profiles
-                    WHERE entity_type = 'source' AND entity_id = ?
-                    """,
-                    (source_entity,),
-                ).fetchone()
-                if row:
-                    score += float(row["affinity_weight"]) * float(row["confidence"])
-                    confidence_mass += float(row["confidence"])
-                    components += 1
-            except sqlite3.OperationalError:
-                pass
-
-    if components == 0 or confidence_mass <= 0.0:
+    matched = [maps["topic"][term] for term in topic_terms if term in maps["topic"]]
+    matched += [maps["author"][name] for name in author_names if name in maps["author"]]
+    if not matched:
         return 0.0
-
-    # Confidence-weighted mean of the matched affinities, then global caution.
-    avg = score / confidence_mass
-    return max(-1.0, min(1.0, avg * volume_scale))
+    return max(-1.0, min(1.0, sum(matched) / len(matched)))

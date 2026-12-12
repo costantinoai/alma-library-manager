@@ -1243,14 +1243,9 @@ def _refresh_lens_recommendations(
                         sim_module._topic_embedding_cache[term] = None
     timings_ms["candidate_topic_embeddings"] = int(round((perf_counter() - phase_started) * 1000))
 
-    # D-AUDIT-10a (2026-04-24): preload preference_profiles + candidate
-    # authors once per refresh. `get_preference_affinity_signal` inside
-    # `score_candidate` otherwise makes 4 DB round trips per candidate
-    # (`SUM(interaction_count)` + topic affinity lookup + per-candidate
-    # `publication_authors` + author affinity lookup) — on a 500-candidate
-    # refresh that's ~2 000 trips under the SQLite writer lock. Hoisting
-    # to one preload + an `IN (?, ?, …)` authors batch collapses the
-    # hot-loop cost to cheap dict hits.
+    # Preload the verdict topic and author maps and the candidate authors once
+    # per refresh, so `get_preference_affinity_signal` inside `score_candidate`
+    # reads dicts instead of the database for every candidate.
     phase_started = perf_counter()
     from alma.services.feedback_substrate import (
         preload_candidate_authors as _preload_authors,
@@ -1259,14 +1254,14 @@ def _refresh_lens_recommendations(
         preload_preference_profile_maps as _preload_pref,
     )
     preloaded_preference_profile = _preload_pref(db)
-    if preloaded_preference_profile is not None:
-        candidate_paper_id_list = [
-            str(candidate.get("paper_id") or candidate.get("id") or "").strip()
-            for candidate in merged.values()
-        ]
-        preloaded_preference_profile["authors_by_paper"] = _preload_authors(
-            db, candidate_paper_id_list,
-        )
+    candidate_paper_id_list = [
+        str(candidate.get("paper_id") or candidate.get("id") or "").strip()
+        for candidate in merged.values()
+    ]
+    preloaded_preference_profile["authors_by_paper"] = _preload_authors(
+        db,
+        candidate_paper_id_list,
+    )
     timings_ms["preference_profile_preload"] = int(round((perf_counter() - phase_started) * 1000))
 
     # Measure each candidate; ranking follows in apply_repaired_prior. The per-candidate

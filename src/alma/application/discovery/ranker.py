@@ -62,7 +62,10 @@ from .features import build_feature_snapshot
 # verdicts. The Feedback family of a v11 and a v12 score are not comparable.
 # v13: membership alone is a small positive verdict (`SAVE_VERDICT`, the last
 # step of the resolver), so a plain Save now moves the Feedback family.
-RANKER_VERSION = "discovery-v13-save-verdict"
+# v14: the Preference family reads the one verdict per paper carried to its
+# topics and authors (`feedback_substrate.get_preference_affinity_signal`),
+# not the per-event `preference_profiles` accumulator.
+RANKER_VERSION = "discovery-v14-affinity-from-verdicts"
 
 # Bounded post-family penalty. Retraction is a verified lifecycle fact, not
 # missingness, so it sits outside the families where no signal can hide it.
@@ -282,7 +285,7 @@ FAMILY_SPECS: tuple[FamilySpec, ...] = (
     FamilySpec(
         key="preference",
         label="Preference",
-        description="The taste profile accumulated from your ratings and history.",
+        description="Your verdicts, carried to the topics and authors of the papers you judged.",
         weight_setting="weights.preference_affinity",
         weight_default=DEFAULT_SIGNAL_WEIGHTS["preference_affinity"],
         prior_mean=0.513,

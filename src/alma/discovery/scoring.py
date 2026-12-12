@@ -15,7 +15,7 @@ Nine measured signals:
   6. recency_boost     — preference for recent publications
   7. citation_quality  — citations for the paper's age (`core.scoring_math.impact_for_age`)
   8. feedback_adj      — adjustment from explicit paper preference history
-  9. preference_affinity — accumulated swipe / rating feedback
+  9. preference_affinity — your verdicts carried to the paper's topics and authors
 
 plus the finer-grained atoms the ranker's families are actually built from
 (the three semantic similarity views, the three lexical views, citation-fabric
@@ -921,11 +921,9 @@ def measure_candidate(
     # -- 9. Preference affinity --
     pref_affinity_raw = 0.0
     try:
-        # D-AUDIT-10a (2026-04-24): prefer the caller-supplied preload
-        # so we don't re-issue the 4-round-trip DB query per candidate
-        # inside the scoring loop. Outside the refresh loop (tests,
-        # ad-hoc scoring) callers omit `preloaded_preference_profile`
-        # and the legacy path runs.
+        # The scoring loop passes its preload, so no candidate reads the
+        # database here; a caller outside the loop omits it and the maps are
+        # read for this one call.
         pref_affinity_raw = get_preference_affinity_signal(
             conn, candidate, preloaded=preloaded_preference_profile,
         )

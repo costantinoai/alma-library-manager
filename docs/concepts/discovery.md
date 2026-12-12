@@ -209,8 +209,8 @@ The hybrid scorer combines (default weights configurable):
   to papers you've liked, loved, disliked, or removed. The
   signal propagates through the paper itself, its authors and
   co-authors, topics, venue, keywords, and tags.
-* **Preference affinity** — distance from your `preference_profiles`
-  centroid.
+* **Preference affinity** — how much the candidate's topics and authors
+  carry your verdicts on the papers you judged, each paper counted once.
 
 The ten families the ranker weighs are assembled from these measurements —
 `semantic` and `lexical` split the text similarity, `citation` folds in the

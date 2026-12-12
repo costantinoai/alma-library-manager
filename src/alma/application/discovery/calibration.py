@@ -69,7 +69,9 @@ CALIBRATION_VIEW_KEY = "scoring:calibration"
 #            (ranker v12), so the negative tables and the Feedback prior move.
 # 2026.12-2: a plain Save is a small positive verdict (ranker v13), so every
 #            saved paper enters the feedback centroid and the Feedback prior moves.
-CALIBRATION_VERSION = "2026.12-2"
+# 2026.12-3: the Preference family reads the one verdict per paper (ranker
+#            v14), so its prior mean must be re-measured.
+CALIBRATION_VERSION = "2026.12-3"
 
 #: The quantile grid every CDF table is sampled on. Dense at the top because a
 #: Discovery deck is drawn from the top percent of the corpus.

@@ -476,27 +476,20 @@ Range before normalization: -1…+1. The weighted scorer stores it as a
 
 ### `preference_affinity`
 
-A **confidence-weighted mean of your recorded affinities** for the entities this
-candidate touches — its topics, its authors, and the source it came from — read
-from `preference_profiles` (`feedback_substrate.get_preference_affinity_signal`).
-It is not a vector distance; every entity that matches a profile row contributes
-its `affinity_weight`, weighted by that row's `confidence`:
+The **mean of your verdicts carried to this candidate's topics and authors**
+(`feedback_substrate.get_preference_affinity_signal`). Each paper you judged
+enters once, with its one current verdict (`signal_projection.load_paper_verdicts`),
+and the verdict is spread to the paper's topics and authors by the same
+projection the Feedback family reads (`cached_projected_feedback_profile`). Every
+candidate topic or author with a projected value contributes it, and the raw
+signal is their mean in $[-1, 1]$. Shifted to $[0, 1]$ for the breakdown, so
+**0.500 means "no matching evidence"**.
 
-$$\text{raw} = \frac{\sum_i w_i c_i}{\sum_i c_i} \times \text{volume\_scale}$$
+Repeating an action on one paper does not grow it: the per-event
+`preference_profiles` accumulator it read until ranker v14 added every event.
 
-where $w_i \in [-1, 1]$ is the stored affinity, $c_i = \min(1,\,n_i/20)$ is that
-entity's reliability from its own interaction count, and `volume_scale` ramps
-0.3 → 1.0 over 2–10 interactions across the *whole* profile. Shifted to
-$[0, 1]$ for the breakdown, so **0.500 means "no matching evidence"**.
-
-Dividing by $\sum c_i$ rather than by the match count matters more than it
-looks: until 2026-07-27 the code divided by the count, which turned a per-entity
-reliability into a multiplier on the output. On a personal corpus an entity is
-seen once or twice, so $c \approx 0.05$–$0.15$, and the signal was pinned within
-±0.015 of 0.500 on 85% of rows. See
-[discovery-pipeline §7.3](./discovery-pipeline.md) for the full diagnosis.
-
-Range: 0…1. Requires `preference_profiles` to have entries; no embeddings needed.
+Range: 0…1. Needs at least one judged paper sharing a topic or an author; no
+embeddings needed.
 
 ### `source_relevance` boost per channel
 
