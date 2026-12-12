@@ -276,6 +276,7 @@ Names and purposes only. They live in the secret store and can also come from th
 | `SECRET_OPENALEX_API_KEY` | `src/alma/core/secrets.py` | unset | `get_openalex_api_key` | OpenAlex API key. Without it, 100 credits a day, so Settings reads it as required while the backend is OpenAlex. | Settings connection state, on save or Check; quota readout. | Settings: External APIs | live |
 | `SECRET_SEMANTIC_SCHOLAR_API_KEY` | `src/alma/core/secrets.py` | unset | `get_semantic_scholar_api_key` | Semantic Scholar API key. | Settings connection state, on save or Check. | Settings: External APIs | live |
 | `SECRET_SLACK_BOT_TOKEN` | `src/alma/core/secrets.py` | unset | `get_slack_token` | Slack bot token. | Settings connection state, read-only `auth.test`. | Settings: Plugins, Slack | live |
+| `SECRET_ZOTERO_API_KEY` | `src/alma/core/secrets.py` | unset | `imports._resolve_zotero_api_key` | Zotero API key. The Zotero tab of the Import dialog saves the key it was given; a later import with the field empty reuses it. | Settings connection state: set or not, and the last finished Zotero import (tested only by an import). | Import dialog: Zotero | live |
 | `SECRET_ANNAS_ARCHIVE_KEY` | `src/alma/core/secrets.py` | unset | `plugins.shadow_libraries._settings` | Anna's Archive member key. | Plugin Test button. | Settings: Plugins, advanced | live |
 | `SECRET_CONNECTION_STAMP_SALT` | `src/alma/core/secrets.py` | created on first check | `application.connection_status.config_stamp` | Keys the digest that ties a check to the value it tested. Not set by hand. Losing it reads every row as Set, not checked. | Settings connection state. | internal | live |
 
@@ -329,6 +330,7 @@ Names and purposes only. They live in the secret store and can also come from th
 | `ALMA_BACKUP_RETAIN` | `src/alma/api/routes/library_mgmt.py` | `5` | `_backup_retain_count` | Backups kept on disk. | no measure | env | live |
 | `ALMA_DEFAULT_AI_PROVIDER` | `src/alma/api/deps.py` | follows the environment | `default_ai_provider`, migration | Forces the first-run embedding provider. | Health embedding coverage. | env | live |
 | `ALMA_ONNX_MODEL_DIR` | `src/alma/discovery/onnx_embedder.py` | `/opt/alma/models/specter2-onnx` | `onnx_embedder.model_dir` | Folder of the converted SPECTER2 model (ONNX, full precision), the one local encoder; every image ships it at the default path. The folder must hold `model.onnx`, `tokenizer.json` and their `SHA256SUMS`; a file that does not match its checksum makes the provider unavailable, with the reason shown. | Health embedding coverage. | env | live |
+| `ORT_DISABLE_TELEMETRY` | `src/alma/discovery/onnx_embedder.py` | `1`, set by ALMa when unset | `os.environ.setdefault` at module load, before ONNX Runtime is imported | Keeps ONNX Runtime's GPU build from sending usage events to Microsoft. A value set by the operator is kept. | no measure | env | live |
 | `SCHOLAR_RETRY_DELAYS` | `src/alma/core/fetcher.py` | `20,40,60` | module load of `core.fetcher` | Retry delays of the legacy Scholar scraper. | no measure | env | live |
 
 ### Credentials and contact
