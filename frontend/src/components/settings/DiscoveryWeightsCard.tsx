@@ -334,48 +334,6 @@ export function DiscoveryWeightsCard() {
           onSubmit={form.handleSubmit((data) => discSaveMutation.mutate(data))}
         >
           <SettingsSections>
-            {/* Signal weights — sliders so the 0-1 budget is visual */}
-            <SettingsSection title="Signal Weights" trailing={headerStat}>
-              <RankerOutcomeLine />
-              <div className="grid gap-4 lg:grid-cols-2">
-                {WEIGHT_LABELS.map((item) => (
-                  <WeightSlider
-                    key={item.key}
-                    label={item.label}
-                    description={item.description}
-                    value={values.weights[item.key] ?? 0}
-                    share={
-                      weightSum > 0
-                        ? (values.weights[item.key] ?? 0) / weightSum
-                        : undefined
-                    }
-                    savedShare={item.families.reduce(
-                      (sum, family) => sum + (effective[family] ?? 0),
-                      0,
-                    )}
-                    onChange={(v) => setWeight(item.key, v)}
-                  />
-                ))}
-              </div>
-              <p className="mt-3 text-xs text-slate-500">
-                These are the baseline weights. Each branch starts from them and moves a
-                bounded step away only when its own verdicts show a better order; a lens
-                note says when that happened, and Reset returns it here.
-              </p>
-              <p className="mt-2 text-xs text-slate-500">
-                Weights are relative: the ranker rescales them to sum to 1. "Share"
-                is what each slider actually gets. Changes apply the next time a lens is
-                refreshed — already-ranked decks keep the scores they were given.
-              </p>
-              <p className="mt-2 text-xs text-slate-500">
-                The defaults are fitted to outcomes: they are the weights that best
-                ranked papers later kept above papers rejected and above the rest of
-                the corpus. Topic, Author and Recency start at 0 because they did not
-                help there — most of a monitored corpus is already by authors you
-                follow. Raise them if your library behaves differently.
-              </p>
-            </SettingsSection>
-
             {/* Source control */}
             <SettingsSection title="Source Control">
               <div className="grid gap-3">
@@ -451,6 +409,56 @@ export function DiscoveryWeightsCard() {
                   }
                 />
               </div>
+            </SettingsSection>
+
+            {/* Signal weights: an Advanced override, closed by default. The
+                learner adapts the family weights per lens branch from the
+                user's verdicts; these sliders replace the shipped defaults it
+                starts from. Sliders so the 0-1 budget is visual. */}
+            <SettingsSection
+              title="Signal Weights (Advanced)"
+              trailing={headerStat}
+              defaultOpen={false}
+              description="Override. The learner adapts these weights for each lens branch from your verdicts; set the sliders only to override the shipped defaults it starts from."
+            >
+              <RankerOutcomeLine />
+              <div className="grid gap-4 lg:grid-cols-2">
+                {WEIGHT_LABELS.map((item) => (
+                  <WeightSlider
+                    key={item.key}
+                    label={item.label}
+                    description={item.description}
+                    value={values.weights[item.key] ?? 0}
+                    share={
+                      weightSum > 0
+                        ? (values.weights[item.key] ?? 0) / weightSum
+                        : undefined
+                    }
+                    savedShare={item.families.reduce(
+                      (sum, family) => sum + (effective[family] ?? 0),
+                      0,
+                    )}
+                    onChange={(v) => setWeight(item.key, v)}
+                  />
+                ))}
+              </div>
+              <p className="mt-3 text-xs text-slate-500">
+                These are the baseline weights. Each branch starts from them and moves a
+                bounded step away only when its own verdicts show a better order; a lens
+                note says when that happened, and Reset returns it here.
+              </p>
+              <p className="mt-2 text-xs text-slate-500">
+                Weights are relative: the ranker rescales them to sum to 1. "Share"
+                is what each slider actually gets. Changes apply the next time a lens is
+                refreshed — already-ranked decks keep the scores they were given.
+              </p>
+              <p className="mt-2 text-xs text-slate-500">
+                The defaults are fitted to outcomes: they are the weights that best
+                ranked papers later kept above papers rejected and above the rest of
+                the corpus. Topic, Author and Recency start at 0 because they did not
+                help there — most of a monitored corpus is already by authors you
+                follow. Raise them if your library behaves differently.
+              </p>
             </SettingsSection>
 
             {/* Recommendation mode: how much of each deck goes to edge papers,

@@ -70,6 +70,11 @@ function renderCard() {
   )
 }
 
+/** Opens the Signal Weights section: an Advanced override, closed by default. */
+function openWeights() {
+  fireEvent.click(screen.getByRole('button', { name: /^Signal Weights \(Advanced\)/ }))
+}
+
 /** The slider row for one family: its title paragraph and its number input. */
 function row(label: string) {
   const title = screen.getByText((_, el) => el?.tagName === 'P' && (el.textContent ?? '').startsWith(label))
@@ -86,6 +91,7 @@ describe('DiscoveryWeightsCard', () => {
   it('reads the saved shares and the reference from the API', async () => {
     renderCard()
     await screen.findByText('Typical paper scores 55')
+    openWeights()
     expect(row('Recency').title).toHaveTextContent(/^Recency\s*share 9%$/)
     expect(row('Topic').title).toHaveTextContent(/^Topic\s*share 18%$/)
   })
@@ -93,6 +99,7 @@ describe('DiscoveryWeightsCard', () => {
   it('recomputes every share live over the NEW total while editing', async () => {
     renderCard()
     await screen.findByText('Typical paper scores 55')
+    openWeights()
 
     fireEvent.change(row('Recency').input, { target: { value: '0.9' } })
 
@@ -107,6 +114,7 @@ describe('DiscoveryWeightsCard', () => {
   it('after save the card re-reads what the ranker now uses', async () => {
     renderCard()
     await screen.findByText('Typical paper scores 55')
+    openWeights()
     fireEvent.change(row('Recency').input, { target: { value: '0.9' } })
     await waitFor(() => expect(row('Recency').title).toHaveTextContent('saved 9%'))
 
