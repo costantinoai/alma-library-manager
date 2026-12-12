@@ -314,78 +314,75 @@ def _build_s2_backfill_status(conn: sqlite3.Connection, model: str) -> dict:
     from alma.services.s2_dispatch import s2_lookup_key_sql, s2_vector_final_sql
 
     fetch_status_available = table_exists(conn, "publication_embedding_fetch_status")
-    try:
-        if fetch_status_available:
-            row = conn.execute(
-                f"""
-                SELECT
-                    COUNT(*) AS total_missing,
-                    SUM(
-                        CASE
-                            WHEN (
-                                COALESCE(NULLIF(TRIM(p.semantic_scholar_id), ''), '') != ''
-                                OR COALESCE(NULLIF(TRIM(p.doi), ''), '') != ''
-                            )
-                            THEN 1 ELSE 0
-                        END
-                    ) AS eligible_missing,
-                    SUM(
-                        CASE
-                            WHEN (
-                                COALESCE(NULLIF(TRIM(p.semantic_scholar_id), ''), '') = ''
-                                AND COALESCE(NULLIF(TRIM(p.doi), ''), '') = ''
-                            )
-                            THEN 1 ELSE 0
-                        END
-                    ) AS ineligible_missing
-                FROM papers p
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM publication_embeddings pe
-                    WHERE pe.paper_id = p.id AND pe.model = ?
-                )
-                AND {standalone_paper_sql('p')}
-                AND NOT {s2_vector_final_sql('p')}
-                """,
-                (model,),
-            ).fetchone()
-        else:
-            row = conn.execute(
-                f"""
-                SELECT
-                    COUNT(*) AS total_missing,
-                    SUM(
-                        CASE
-                            WHEN (
-                                COALESCE(NULLIF(TRIM(p.semantic_scholar_id), ''), '') != ''
-                                OR COALESCE(NULLIF(TRIM(p.doi), ''), '') != ''
-                            )
-                            THEN 1 ELSE 0
-                        END
-                    ) AS eligible_missing,
-                    SUM(
-                        CASE
-                            WHEN (
-                                COALESCE(NULLIF(TRIM(p.semantic_scholar_id), ''), '') = ''
-                                AND COALESCE(NULLIF(TRIM(p.doi), ''), '') = ''
-                            )
-                            THEN 1 ELSE 0
-                        END
-                    ) AS ineligible_missing
-                FROM papers p
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM publication_embeddings pe
-                    WHERE pe.paper_id = p.id AND pe.model = ?
-                )
-                AND {standalone_paper_sql('p')}
-                """,
-                (model,),
-            ).fetchone()
-    except sqlite3.OperationalError:
-        row = None
+    if fetch_status_available:
+        row = conn.execute(
+            f"""
+            SELECT
+                COUNT(*) AS total_missing,
+                SUM(
+                    CASE
+                        WHEN (
+                            COALESCE(NULLIF(TRIM(p.semantic_scholar_id), ''), '') != ''
+                            OR COALESCE(NULLIF(TRIM(p.doi), ''), '') != ''
+                        )
+                        THEN 1 ELSE 0
+                    END
+                ) AS eligible_missing,
+                SUM(
+                    CASE
+                        WHEN (
+                            COALESCE(NULLIF(TRIM(p.semantic_scholar_id), ''), '') = ''
+                            AND COALESCE(NULLIF(TRIM(p.doi), ''), '') = ''
+                        )
+                        THEN 1 ELSE 0
+                    END
+                ) AS ineligible_missing
+            FROM papers p
+            WHERE NOT EXISTS (
+                SELECT 1 FROM publication_embeddings pe
+                WHERE pe.paper_id = p.id AND pe.model = ?
+            )
+            AND {standalone_paper_sql('p')}
+            AND NOT {s2_vector_final_sql('p')}
+            """,
+            (model,),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            f"""
+            SELECT
+                COUNT(*) AS total_missing,
+                SUM(
+                    CASE
+                        WHEN (
+                            COALESCE(NULLIF(TRIM(p.semantic_scholar_id), ''), '') != ''
+                            OR COALESCE(NULLIF(TRIM(p.doi), ''), '') != ''
+                        )
+                        THEN 1 ELSE 0
+                    END
+                ) AS eligible_missing,
+                SUM(
+                    CASE
+                        WHEN (
+                            COALESCE(NULLIF(TRIM(p.semantic_scholar_id), ''), '') = ''
+                            AND COALESCE(NULLIF(TRIM(p.doi), ''), '') = ''
+                        )
+                        THEN 1 ELSE 0
+                    END
+                ) AS ineligible_missing
+            FROM papers p
+            WHERE NOT EXISTS (
+                SELECT 1 FROM publication_embeddings pe
+                WHERE pe.paper_id = p.id AND pe.model = ?
+            )
+            AND {standalone_paper_sql('p')}
+            """,
+            (model,),
+        ).fetchone()
 
-    try:
-        if not fetch_status_available:
-            raise sqlite3.OperationalError("publication_embedding_fetch_status missing")
+    # Terminal S2 outcomes live in the fetch-status table; none without it.
+    terminal_row = None
+    if fetch_status_available:
         terminal_row = conn.execute(
             f"""
             SELECT
@@ -408,74 +405,69 @@ def _build_s2_backfill_status(conn: sqlite3.Connection, model: str) -> dict:
             """,
             (model, model),
         ).fetchone()
-    except sqlite3.OperationalError:
-        terminal_row = None
 
-    try:
-        if fetch_status_available:
-            status_rows = conn.execute(
-                f"""
-                SELECT
-                    COALESCE(NULLIF(p.status, ''), 'unknown') AS status,
-                    COUNT(*) AS total_missing,
-                    SUM(
-                        CASE
-                            WHEN (
-                                COALESCE(NULLIF(TRIM(p.semantic_scholar_id), ''), '') != ''
-                                OR COALESCE(NULLIF(TRIM(p.doi), ''), '') != ''
-                            )
-                            THEN 1 ELSE 0
-                        END
-                    ) AS eligible_missing
-                FROM papers p
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM publication_embeddings pe
-                    WHERE pe.paper_id = p.id AND pe.model = ?
-                )
-                AND {standalone_paper_sql('p')}
-                AND NOT {s2_vector_final_sql('p')}
-                GROUP BY COALESCE(NULLIF(p.status, ''), 'unknown')
-                """,
-                (model,),
-            ).fetchall()
-        else:
-            status_rows = conn.execute(
-                f"""
-                SELECT
-                    COALESCE(NULLIF(p.status, ''), 'unknown') AS status,
-                    COUNT(*) AS total_missing,
-                    SUM(
-                        CASE
-                            WHEN (
-                                COALESCE(NULLIF(TRIM(p.semantic_scholar_id), ''), '') != ''
-                                OR COALESCE(NULLIF(TRIM(p.doi), ''), '') != ''
-                            )
-                            THEN 1 ELSE 0
-                        END
-                    ) AS eligible_missing
-                FROM papers p
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM publication_embeddings pe
-                    WHERE pe.paper_id = p.id AND pe.model = ?
-                )
-                AND {standalone_paper_sql('p')}
-                GROUP BY COALESCE(NULLIF(p.status, ''), 'unknown')
-                """,
-                (model,),
-            ).fetchall()
-        by_status = {
-            str(item["status"]): {
-                "total_missing": int(item["total_missing"] or 0),
-                "eligible_missing": int(item["eligible_missing"] or 0),
-                "ineligible_missing": max(
-                    0,
-                    int(item["total_missing"] or 0) - int(item["eligible_missing"] or 0),
-                ),
-            }
-            for item in status_rows
+    if fetch_status_available:
+        status_rows = conn.execute(
+            f"""
+            SELECT
+                COALESCE(NULLIF(p.status, ''), 'unknown') AS status,
+                COUNT(*) AS total_missing,
+                SUM(
+                    CASE
+                        WHEN (
+                            COALESCE(NULLIF(TRIM(p.semantic_scholar_id), ''), '') != ''
+                            OR COALESCE(NULLIF(TRIM(p.doi), ''), '') != ''
+                        )
+                        THEN 1 ELSE 0
+                    END
+                ) AS eligible_missing
+            FROM papers p
+            WHERE NOT EXISTS (
+                SELECT 1 FROM publication_embeddings pe
+                WHERE pe.paper_id = p.id AND pe.model = ?
+            )
+            AND {standalone_paper_sql('p')}
+            AND NOT {s2_vector_final_sql('p')}
+            GROUP BY COALESCE(NULLIF(p.status, ''), 'unknown')
+            """,
+            (model,),
+        ).fetchall()
+    else:
+        status_rows = conn.execute(
+            f"""
+            SELECT
+                COALESCE(NULLIF(p.status, ''), 'unknown') AS status,
+                COUNT(*) AS total_missing,
+                SUM(
+                    CASE
+                        WHEN (
+                            COALESCE(NULLIF(TRIM(p.semantic_scholar_id), ''), '') != ''
+                            OR COALESCE(NULLIF(TRIM(p.doi), ''), '') != ''
+                        )
+                        THEN 1 ELSE 0
+                    END
+                ) AS eligible_missing
+            FROM papers p
+            WHERE NOT EXISTS (
+                SELECT 1 FROM publication_embeddings pe
+                WHERE pe.paper_id = p.id AND pe.model = ?
+            )
+            AND {standalone_paper_sql('p')}
+            GROUP BY COALESCE(NULLIF(p.status, ''), 'unknown')
+            """,
+            (model,),
+        ).fetchall()
+    by_status = {
+        str(item["status"]): {
+            "total_missing": int(item["total_missing"] or 0),
+            "eligible_missing": int(item["eligible_missing"] or 0),
+            "ineligible_missing": max(
+                0,
+                int(item["total_missing"] or 0) - int(item["eligible_missing"] or 0),
+            ),
         }
-    except sqlite3.OperationalError:
-        by_status = {}
+        for item in status_rows
+    }
 
     total_missing = int((row["total_missing"] if row else 0) or 0)
     eligible_missing = int((row["eligible_missing"] if row else 0) or 0)
@@ -542,20 +534,17 @@ def _infer_env_type_from_path(env_path: str) -> str:
 
 
 def _embedding_source_counts(conn: sqlite3.Connection, model: str) -> dict[str, int]:
-    try:
-        rows = conn.execute(
-            f"""
-            SELECT COALESCE(NULLIF(TRIM(pe.source), ''), ?) AS source, COUNT(*) AS vectors
-            FROM publication_embeddings pe
-            JOIN papers p ON p.id = pe.paper_id
-            WHERE pe.model = ?
-              AND {standalone_paper_sql('p')}
-            GROUP BY COALESCE(NULLIF(TRIM(pe.source), ''), ?)
-            """,
-            (EMBEDDING_SOURCE_UNKNOWN, model, EMBEDDING_SOURCE_UNKNOWN),
-        ).fetchall()
-    except sqlite3.OperationalError:
-        return {}
+    rows = conn.execute(
+        f"""
+        SELECT COALESCE(NULLIF(TRIM(pe.source), ''), ?) AS source, COUNT(*) AS vectors
+        FROM publication_embeddings pe
+        JOIN papers p ON p.id = pe.paper_id
+        WHERE pe.model = ?
+          AND {standalone_paper_sql('p')}
+        GROUP BY COALESCE(NULLIF(TRIM(pe.source), ''), ?)
+        """,
+        (EMBEDDING_SOURCE_UNKNOWN, model, EMBEDDING_SOURCE_UNKNOWN),
+    ).fetchall()
     return {
         str(row["source"] or EMBEDDING_SOURCE_UNKNOWN): int(row["vectors"] or 0)
         for row in rows
@@ -583,10 +572,7 @@ def _ai_status_fingerprint(db: sqlite3.Connection) -> tuple:
         "SELECT COUNT(*), MAX(rowid) FROM papers",
         "SELECT MAX(rowid) FROM publication_embedding_fetch_status",
     ):
-        try:
-            parts.append(tuple(db.execute(sql).fetchone() or ()))
-        except sqlite3.OperationalError:
-            parts.append(None)
+        parts.append(tuple(db.execute(sql).fetchone() or ()))
     return tuple(parts)
 
 
@@ -648,12 +634,9 @@ def _compute_ai_status(db: sqlite3.Connection) -> dict:
     for info in providers_info:
         info["active"] = info["name"] == configured_provider
 
-    try:
-        pub_count = db.execute(
-            f"SELECT COUNT(*) FROM papers p WHERE {standalone_paper_sql('p')}"
-        ).fetchone()[0]
-    except sqlite3.OperationalError:
-        pub_count = 0
+    pub_count = db.execute(
+        f"SELECT COUNT(*) FROM papers p WHERE {standalone_paper_sql('p')}"
+    ).fetchone()[0]
 
     configured_embedding_model = get_active_embedding_model(db)
     expected_embedding_model = (
@@ -667,32 +650,29 @@ def _compute_ai_status(db: sqlite3.Connection) -> dict:
     cov = embedding_coverage(db, model=expected_embedding_model)
     embedding_count = cov["embeddings_count"]
 
-    try:
-        lifecycle_row = db.execute(
-            f"""
-            SELECT
-                COUNT(*) AS total_papers,
-                SUM(CASE WHEN active_pe.paper_id IS NULL THEN 1 ELSE 0 END) AS missing_embeddings,
-                SUM(
-                    CASE
-                        WHEN active_pe.paper_id IS NULL
-                         AND EXISTS (
-                            SELECT 1 FROM publication_embeddings other_pe
-                            WHERE other_pe.paper_id = p.id AND other_pe.model <> ?
-                         )
-                        THEN 1 ELSE 0
-                    END
-                ) AS stale_embeddings,
-                SUM(CASE WHEN active_pe.paper_id IS NOT NULL THEN 1 ELSE 0 END) AS up_to_date_embeddings
-            FROM papers p
-            LEFT JOIN publication_embeddings active_pe
-              ON active_pe.paper_id = p.id AND active_pe.model = ?
-            WHERE {standalone_paper_sql('p')}
-            """,
-            (expected_embedding_model, expected_embedding_model),
-        ).fetchone()
-    except sqlite3.OperationalError:
-        lifecycle_row = None
+    lifecycle_row = db.execute(
+        f"""
+        SELECT
+            COUNT(*) AS total_papers,
+            SUM(CASE WHEN active_pe.paper_id IS NULL THEN 1 ELSE 0 END) AS missing_embeddings,
+            SUM(
+                CASE
+                    WHEN active_pe.paper_id IS NULL
+                     AND EXISTS (
+                        SELECT 1 FROM publication_embeddings other_pe
+                        WHERE other_pe.paper_id = p.id AND other_pe.model <> ?
+                     )
+                    THEN 1 ELSE 0
+                END
+            ) AS stale_embeddings,
+            SUM(CASE WHEN active_pe.paper_id IS NOT NULL THEN 1 ELSE 0 END) AS up_to_date_embeddings
+        FROM papers p
+        LEFT JOIN publication_embeddings active_pe
+          ON active_pe.paper_id = p.id AND active_pe.model = ?
+        WHERE {standalone_paper_sql('p')}
+        """,
+        (expected_embedding_model, expected_embedding_model),
+    ).fetchone()
 
     total_papers = int((lifecycle_row["total_papers"] if lifecycle_row else pub_count) or pub_count or 0)
     missing_embeddings = int((lifecycle_row["missing_embeddings"] if lifecycle_row else 0) or 0)
@@ -708,126 +688,117 @@ def _compute_ai_status(db: sqlite3.Connection) -> dict:
     local_total = int(canonical_source_counts.get(EMBEDDING_SOURCE_LOCAL, 0) or 0)
     unknown_total = int(canonical_source_counts.get(EMBEDDING_SOURCE_UNKNOWN, 0) or 0)
 
-    try:
-        status_rows = db.execute(
-            f"""
-            SELECT
-                COALESCE(NULLIF(p.status, ''), 'unknown') AS status,
-                COUNT(DISTINCT p.id) AS total,
-                COUNT(DISTINCT active_pe.paper_id) AS up_to_date,
-                COUNT(DISTINCT canonical_pe.paper_id) AS canonical_total,
-                COUNT(DISTINCT CASE WHEN canonical_pe.source = ? THEN canonical_pe.paper_id END) AS downloaded_total,
-                COUNT(DISTINCT CASE WHEN canonical_pe.source = ? THEN canonical_pe.paper_id END) AS local_total,
-                COUNT(DISTINCT CASE WHEN COALESCE(NULLIF(TRIM(canonical_pe.source), ''), ?) = ? THEN canonical_pe.paper_id END) AS unknown_total
-            FROM papers p
-            LEFT JOIN publication_embeddings active_pe
-              ON active_pe.paper_id = p.id AND active_pe.model = ?
-            LEFT JOIN publication_embeddings canonical_pe
-              ON canonical_pe.paper_id = p.id AND canonical_pe.model = ?
-            WHERE {standalone_paper_sql('p')}
-            GROUP BY COALESCE(NULLIF(p.status, ''), 'unknown')
-            """,
-            (
-                EMBEDDING_SOURCE_SEMANTIC_SCHOLAR,
-                EMBEDDING_SOURCE_LOCAL,
-                EMBEDDING_SOURCE_UNKNOWN,
-                EMBEDDING_SOURCE_UNKNOWN,
-                expected_embedding_model,
-                S2_SPECTER2_MODEL,
-            ),
-        ).fetchall()
-        coverage_by_status = {
-            str(row["status"]): {
-                "total": int(row["total"] or 0),
-                "up_to_date": int(row["up_to_date"] or 0),
-                "missing": max(0, int(row["total"] or 0) - int(row["up_to_date"] or 0)),
-                "canonical_total": int(row["canonical_total"] or 0),
-                "downloaded_total": int(row["downloaded_total"] or 0),
-                "local_total": int(row["local_total"] or 0),
-                "unknown_total": int(row["unknown_total"] or 0),
-            }
-            for row in status_rows
+    status_rows = db.execute(
+        f"""
+        SELECT
+            COALESCE(NULLIF(p.status, ''), 'unknown') AS status,
+            COUNT(DISTINCT p.id) AS total,
+            COUNT(DISTINCT active_pe.paper_id) AS up_to_date,
+            COUNT(DISTINCT canonical_pe.paper_id) AS canonical_total,
+            COUNT(DISTINCT CASE WHEN canonical_pe.source = ? THEN canonical_pe.paper_id END) AS downloaded_total,
+            COUNT(DISTINCT CASE WHEN canonical_pe.source = ? THEN canonical_pe.paper_id END) AS local_total,
+            COUNT(DISTINCT CASE WHEN COALESCE(NULLIF(TRIM(canonical_pe.source), ''), ?) = ? THEN canonical_pe.paper_id END) AS unknown_total
+        FROM papers p
+        LEFT JOIN publication_embeddings active_pe
+          ON active_pe.paper_id = p.id AND active_pe.model = ?
+        LEFT JOIN publication_embeddings canonical_pe
+          ON canonical_pe.paper_id = p.id AND canonical_pe.model = ?
+        WHERE {standalone_paper_sql('p')}
+        GROUP BY COALESCE(NULLIF(p.status, ''), 'unknown')
+        """,
+        (
+            EMBEDDING_SOURCE_SEMANTIC_SCHOLAR,
+            EMBEDDING_SOURCE_LOCAL,
+            EMBEDDING_SOURCE_UNKNOWN,
+            EMBEDDING_SOURCE_UNKNOWN,
+            expected_embedding_model,
+            S2_SPECTER2_MODEL,
+        ),
+    ).fetchall()
+    coverage_by_status = {
+        str(row["status"]): {
+            "total": int(row["total"] or 0),
+            "up_to_date": int(row["up_to_date"] or 0),
+            "missing": max(0, int(row["total"] or 0) - int(row["up_to_date"] or 0)),
+            "canonical_total": int(row["canonical_total"] or 0),
+            "downloaded_total": int(row["downloaded_total"] or 0),
+            "local_total": int(row["local_total"] or 0),
+            "unknown_total": int(row["unknown_total"] or 0),
         }
-    except sqlite3.OperationalError:
-        coverage_by_status = {}
+        for row in status_rows
+    }
 
     def _stale_count_for_model(model: str) -> int:
         if total_papers <= 0:
             return 0
-        try:
-            row = db.execute(
-                f"""
-                SELECT COUNT(*) AS c
-                FROM papers p
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM publication_embeddings active_pe
-                    WHERE active_pe.paper_id = p.id AND active_pe.model = ?
-                )
-                  AND {standalone_paper_sql('p')}
-                  AND EXISTS (
-                    SELECT 1 FROM publication_embeddings other_pe
-                    WHERE other_pe.paper_id = p.id AND other_pe.model <> ?
-                  )
-                """,
-                (model, model),
-            ).fetchone()
-            return int((row["c"] if row else 0) or 0)
-        except sqlite3.OperationalError:
-            return 0
-
-    try:
-        model_rows = db.execute(
+        row = db.execute(
             f"""
-            SELECT pe.model, COUNT(*) AS vectors, MAX(pe.created_at) AS last_created_at
-            FROM publication_embeddings pe
-            JOIN papers p ON p.id = pe.paper_id
-            WHERE {standalone_paper_sql('p')}
-            GROUP BY pe.model
-            ORDER BY vectors DESC, model ASC
-            """
-        ).fetchall()
-        model_source_rows = db.execute(
-            f"""
-            SELECT
-                pe.model,
-                COALESCE(NULLIF(TRIM(pe.source), ''), ?) AS source,
-                COUNT(*) AS vectors
-            FROM publication_embeddings pe
-            JOIN papers p ON p.id = pe.paper_id
-            WHERE {standalone_paper_sql('p')}
-            GROUP BY pe.model, COALESCE(NULLIF(TRIM(pe.source), ''), ?)
-            ORDER BY model ASC, vectors DESC, source ASC
-            """,
-            (EMBEDDING_SOURCE_UNKNOWN, EMBEDDING_SOURCE_UNKNOWN),
-        ).fetchall()
-        model_sources: dict[str, dict[str, int]] = {}
-        for row in model_source_rows:
-            model = str(row["model"] or "")
-            if not model:
-                continue
-            model_sources.setdefault(model, {})[str(row["source"] or EMBEDDING_SOURCE_UNKNOWN)] = int(
-                row["vectors"] or 0
+            SELECT COUNT(*) AS c
+            FROM papers p
+            WHERE NOT EXISTS (
+                SELECT 1 FROM publication_embeddings active_pe
+                WHERE active_pe.paper_id = p.id AND active_pe.model = ?
             )
-        model_coverage = [
-            {
-                "model": str(row["model"] or ""),
-                "vectors": int(row["vectors"] or 0),
-                "coverage_pct": round(int(row["vectors"] or 0) / total_papers * 100, 1) if total_papers > 0 else 0.0,
-                "last_created_at": row["last_created_at"],
-                "stale": _stale_count_for_model(str(row["model"] or "")),
-                "active": str(row["model"] or "") == expected_embedding_model,
-                "source": (
-                    next(iter(model_sources.get(str(row["model"] or ""), {})), EMBEDDING_SOURCE_UNKNOWN)
-                    if len(model_sources.get(str(row["model"] or ""), {})) == 1
-                    else "mixed"
-                ),
-                "sources": model_sources.get(str(row["model"] or ""), {}),
-            }
-            for row in model_rows
-            if str(row["model"] or "").strip()
-        ]
-    except sqlite3.OperationalError:
-        model_coverage = []
+              AND {standalone_paper_sql('p')}
+              AND EXISTS (
+                SELECT 1 FROM publication_embeddings other_pe
+                WHERE other_pe.paper_id = p.id AND other_pe.model <> ?
+              )
+            """,
+            (model, model),
+        ).fetchone()
+        return int((row["c"] if row else 0) or 0)
+
+    model_rows = db.execute(f"""
+        SELECT pe.model, COUNT(*) AS vectors, MAX(pe.created_at) AS last_created_at
+        FROM publication_embeddings pe
+        JOIN papers p ON p.id = pe.paper_id
+        WHERE {standalone_paper_sql('p')}
+        GROUP BY pe.model
+        ORDER BY vectors DESC, model ASC
+        """).fetchall()
+    model_source_rows = db.execute(
+        f"""
+        SELECT
+            pe.model,
+            COALESCE(NULLIF(TRIM(pe.source), ''), ?) AS source,
+            COUNT(*) AS vectors
+        FROM publication_embeddings pe
+        JOIN papers p ON p.id = pe.paper_id
+        WHERE {standalone_paper_sql('p')}
+        GROUP BY pe.model, COALESCE(NULLIF(TRIM(pe.source), ''), ?)
+        ORDER BY model ASC, vectors DESC, source ASC
+        """,
+        (EMBEDDING_SOURCE_UNKNOWN, EMBEDDING_SOURCE_UNKNOWN),
+    ).fetchall()
+    model_sources: dict[str, dict[str, int]] = {}
+    for row in model_source_rows:
+        model = str(row["model"] or "")
+        if not model:
+            continue
+        model_sources.setdefault(model, {})[str(row["source"] or EMBEDDING_SOURCE_UNKNOWN)] = int(
+            row["vectors"] or 0
+        )
+    model_coverage = [
+        {
+            "model": str(row["model"] or ""),
+            "vectors": int(row["vectors"] or 0),
+            "coverage_pct": (
+                round(int(row["vectors"] or 0) / total_papers * 100, 1) if total_papers > 0 else 0.0
+            ),
+            "last_created_at": row["last_created_at"],
+            "stale": _stale_count_for_model(str(row["model"] or "")),
+            "active": str(row["model"] or "") == expected_embedding_model,
+            "source": (
+                next(iter(model_sources.get(str(row["model"] or ""), {})), EMBEDDING_SOURCE_UNKNOWN)
+                if len(model_sources.get(str(row["model"] or ""), {})) == 1
+                else "mixed"
+            ),
+            "sources": model_sources.get(str(row["model"] or ""), {}),
+        }
+        for row in model_rows
+        if str(row["model"] or "").strip()
+    ]
     if expected_embedding_model and not any(row["model"] == expected_embedding_model for row in model_coverage):
         model_coverage.append(
             {
