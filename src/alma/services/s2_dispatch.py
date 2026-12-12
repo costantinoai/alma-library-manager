@@ -1018,7 +1018,9 @@ def _start_locked(
             schedule_immediate,
             set_job_status,
         )
-    except Exception:
+    except ImportError:
+        # Only an absent scheduler means "no scheduler loaded"; any other
+        # failure while loading it is a real error and must stay loud.
         return None
     job_id = f"{DISPATCH_JOB_PREFIX}_{uuid.uuid4().hex[:10]}"
     wait = COALESCE_SECONDS if delay_seconds is None else max(0.0, float(delay_seconds))
