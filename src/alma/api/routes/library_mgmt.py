@@ -501,6 +501,12 @@ def reset_embeddings(
         return cleared
 
     cleared = run_write_unit(conn, _persist, label="reset_embeddings")
+    record_foreground_action(
+        conn,
+        operation_key="library.embeddings_reset",
+        message=f"Deleted {sum(cleared.values())} cached embedding rows",
+        result={"cleared": cleared},
+    )
 
     return {
         "success": True,

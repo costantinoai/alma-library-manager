@@ -183,6 +183,12 @@ def unsave_publication(
         lambda: library_app.soft_remove_from_library(db, str(root_id)),
         label="library_unsave",
     )
+    record_foreground_action(
+        db,
+        operation_key="library.remove",
+        message=f"Removed paper {root_id} from the Library",
+        result={"paper_id": str(root_id)},
+    )
 
 
 @router.put(
@@ -317,6 +323,12 @@ def bulk_clear_rating(
         lambda: library_app.clear_library_ratings(db, root_ids),
         label="library_bulk_clear_rating",
     )
+    record_foreground_action(
+        db,
+        operation_key="library.bulk_clear_rating",
+        message=f"Cleared the rating of {affected} papers",
+        result={"paper_ids": root_ids, "affected": affected},
+    )
     return _BulkActionResponse(affected=affected)
 
 
@@ -344,6 +356,12 @@ def bulk_remove(
             library_app.soft_remove_from_library(db, str(row["id"]))
 
     run_write_unit(db, _persist, label="library_bulk_remove")
+    record_foreground_action(
+        db,
+        operation_key="library.bulk_remove",
+        message=f"Removed {len(rows)} papers from the Library",
+        result={"paper_ids": [str(row["id"]) for row in rows]},
+    )
     return _BulkActionResponse(affected=len(rows))
 
 
@@ -368,6 +386,12 @@ def bulk_add_to_collection(
         db,
         lambda: library_app.add_papers_to_collection(db, req.collection_id, req.paper_ids),
         label="library_bulk_add_to_collection",
+    )
+    record_foreground_action(
+        db,
+        operation_key="library.bulk_add_to_collection",
+        message=f"Added {added} papers to collection {req.collection_id}",
+        result={"collection_id": req.collection_id, "affected": added},
     )
     return _BulkActionResponse(affected=added)
 
@@ -488,6 +512,12 @@ def delete_collection(
 
     if run_write_unit(db, _persist, label="collection_delete") == 0:
         raise HTTPException(status_code=404, detail="Collection not found")
+    record_foreground_action(
+        db,
+        operation_key="library.collection_delete",
+        message=f"Deleted collection {collection_id}",
+        result={"collection_id": collection_id},
+    )
 
 
 class _AddItemBody(BaseModel):
@@ -1029,7 +1059,6 @@ def rename_topic(
                 return topic
         raise HTTPException(status_code=404, detail="Topic not found")
 
-
     from alma.library.topic_deduplication import _topic_id_from_normalized, normalize_topic
 
     old_normalized = normalize_topic(old_name)
@@ -1068,6 +1097,12 @@ def rename_topic(
         )
 
     run_write_unit(db, _persist, label="topic_rename")
+    record_foreground_action(
+        db,
+        operation_key="topics.rename",
+        message=f"Renamed topic '{old_name}' to '{new_name}'",
+        result={"old_name": old_name, "new_name": new_name},
+    )
 
     for topic in _list_topic_summaries(db):
         if topic.canonical.lower() == new_name.lower():
@@ -1088,7 +1123,6 @@ def group_topic(
     target = normalize_topic_term(req.target)
     if not source or not target:
         raise HTTPException(status_code=422, detail="Source and target cannot be empty")
-
 
     from alma.library.topic_deduplication import (
         _topic_id_from_normalized,
@@ -1132,6 +1166,12 @@ def group_topic(
                 )
 
     run_write_unit(db, _persist, label="topic_group")
+    record_foreground_action(
+        db,
+        operation_key="topics.group",
+        message=f"Grouped topic '{source}' under '{target}'",
+        result={"source": source, "target": target},
+    )
 
     for topic in _list_topic_summaries(db):
         if topic.canonical.lower() == target.lower():
@@ -1155,7 +1195,6 @@ def delete_topic(
     canonical = normalize_topic_term(topic_name)
     if not canonical:
         raise HTTPException(status_code=422, detail="Topic name cannot be empty")
-
 
     from alma.library.topic_deduplication import (
         _topic_id_from_normalized,
@@ -1218,6 +1257,15 @@ def delete_topic(
             )
 
     run_write_unit(db, _persist, label="topic_delete")
+    record_foreground_action(
+        db,
+        operation_key="topics.delete",
+        message=(
+            f"Deleted topic '{canonical}'"
+            + (f", its papers moved to '{replacement_term}'" if replacement_term else "")
+        ),
+        result={"topic": canonical, "replacement": replacement_term},
+    )
 
 
 @router.delete(
@@ -1444,8 +1492,15 @@ def unfollow_author(
         # Single entry point — deletes from followed_authors, demotes
         # authors.author_type, and tears down the mirrored feed_monitors row.
         apply_follow_state(db, canonical_author_id, followed=False)
+        return canonical_author_id
 
-    run_write_unit(db, _persist_unfollow, label="unfollow_author")
+    canonical_author_id = run_write_unit(db, _persist_unfollow, label="unfollow_author")
+    record_foreground_action(
+        db,
+        operation_key="authors.unfollow",
+        message=f"Stopped following {canonical_author_id}",
+        result={"author_id": canonical_author_id},
+    )
 
 
 # ===================================================================

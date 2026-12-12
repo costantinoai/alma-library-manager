@@ -40,6 +40,7 @@ from alma.application.followed_authors import (
     resolve_canonical_author_id,
 )
 from alma.core.db_write import run_write_unit
+from alma.core.operations.activity import record_foreground_action
 from alma.core.settings_helpers import delete_discovery_settings, upsert_discovery_setting
 from alma.core.sql_helpers import standalone_paper_sql
 from alma.core.utils import normalize_openalex_id, normalize_orcid
@@ -267,6 +268,11 @@ def clear_owner(
         db,
         lambda: db.execute("UPDATE followed_authors SET is_owner = 0 WHERE is_owner = 1"),
         label="onboarding_clear_owner",
+    )
+    record_foreground_action(
+        db,
+        operation_key="onboarding.clear_owner",
+        message="Cleared the owner author (the follow is kept)",
     )
 
 
@@ -539,6 +545,12 @@ def promote_owner_papers(
         promoted = run_write_unit(db, _persist, label="onboarding_promote_owner_papers")
     except Exception as exc:
         raise_internal("Failed to save the owner's papers", exc)
+    record_foreground_action(
+        db,
+        operation_key="onboarding.promote_owner_papers",
+        message=f"Saved {promoted} of the owner's papers to the Library",
+        result={"promoted": promoted, "candidates": len(rows)},
+    )
     return PromoteOwnerResponse(promoted=promoted)
 
 

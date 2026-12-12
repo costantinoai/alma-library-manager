@@ -21,6 +21,7 @@ from alma.application import feed as feed_app
 from alma.application import feed_monitors as monitor_app
 from alma.application.discovery import lens_crud
 from alma.core.db_write import run_write_unit
+from alma.core.operations.activity import record_foreground_action
 from alma.core.time import utcnow
 
 logger = logging.getLogger(__name__)
@@ -337,6 +338,13 @@ def create_feed_monitor(
             source_id=payload.source_id,
             filter_keywords=payload.filter_keywords,
         )
+        # One Activity row through the request's own gated connection.
+        record_foreground_action(
+            db,
+            operation_key="feed.monitor_create",
+            message=f"Created {created.get('monitor_type')} monitor '{created.get('label')}'",
+            result={"monitor_id": created.get("id")},
+        )
         return FeedMonitorResponse(**created).model_dump()
     except sqlite3.IntegrityError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
@@ -375,6 +383,12 @@ def delete_feed_monitor(
         deleted = monitor_app.delete_feed_monitor(db, monitor_id)
         if not deleted:
             raise HTTPException(status_code=404, detail="Feed monitor not found")
+        record_foreground_action(
+            db,
+            operation_key="feed.monitor_delete",
+            message=f"Deleted feed monitor {monitor_id}",
+            result={"monitor_id": monitor_id},
+        )
         return {"success": True, "monitor_id": monitor_id}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -406,6 +420,12 @@ def update_feed_monitor(
         )
         if updated is None:
             raise HTTPException(status_code=404, detail="Feed monitor not found")
+        record_foreground_action(
+            db,
+            operation_key="feed.monitor_update",
+            message=f"Updated feed monitor '{updated.get('label')}'",
+            result={"monitor_id": monitor_id, "changed": payload.model_dump(exclude_none=True)},
+        )
         return FeedMonitorResponse(**updated).model_dump()
     except sqlite3.IntegrityError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
