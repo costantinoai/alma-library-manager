@@ -1530,7 +1530,7 @@ def _evaluate_rule(
         # evaluations that pass an `alert_created_at`; test-fire skips it
         # so the user sees the broader pre-watermark match set.
         watermark_clause = ""
-        params: list[object] = [monitor_id, since, max_age_days, *statuses]
+        params: list[object] = [monitor_id, since, utcnow().isoformat(), max_age_days, *statuses]
         if alert_created_at:
             watermark_clause = " AND fi.fetched_at >= ?"
             params.append(alert_created_at)
@@ -1544,7 +1544,7 @@ def _evaluate_rule(
               AND fi.fetched_at >= ?
               AND p.publication_date IS NOT NULL
               AND TRIM(p.publication_date) != ''
-              AND p.publication_date >= date('now', '-' || ? || ' days')
+              AND p.publication_date >= date(?, '-' || ? || ' days')
               AND lower(COALESCE(fi.status, 'new')) IN ({status_placeholders})
               AND {standalone_paper_sql("p")}
               {watermark_clause}

@@ -187,8 +187,8 @@ def record_feedback(
 
     conn.execute(
         """INSERT INTO feedback_events
-           (id, event_type, entity_type, entity_id, value, context_json)
-           VALUES (?, ?, ?, ?, ?, ?)""",
+           (id, event_type, entity_type, entity_id, value, context_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, datetime(?))""",
         (
             event_id,
             event_type,
@@ -196,6 +196,7 @@ def record_feedback(
             entity_id,
             json.dumps(value) if value else None,
             json.dumps(enriched_context) if enriched_context else None,
+            utcnow().isoformat(),
         ),
     )
 
@@ -275,8 +276,13 @@ def record_paper_engagement(
     # The window check reads the same table the insert writes, inside one unit.
     repeated = conn.execute(
         "SELECT 1 FROM feedback_events WHERE event_type = ? AND entity_type = 'publication' "
-        "AND entity_id = ? AND created_at >= datetime('now', ?) LIMIT 1",
-        (event_type, root_id, f"-{ENGAGEMENT_REPEAT_WINDOW_MINUTES} minutes"),
+        "AND entity_id = ? AND created_at >= datetime(?, ?) LIMIT 1",
+        (
+            event_type,
+            root_id,
+            utcnow().isoformat(),
+            f"-{ENGAGEMENT_REPEAT_WINDOW_MINUTES} minutes",
+        ),
     ).fetchone()
     if repeated:
         return None
@@ -766,20 +772,24 @@ def compute_signal_stats(conn: sqlite3.Connection) -> dict:
 
     try:
         # SQL-backed aggregates: do the counting / breakdowns in SQLite rather
-        # than loading every feedback event into Python on each call.
+        # than loading every feedback event into Python on each call. The
+        # "today" and "last N days" windows end at ALMa's clock.
+        now = utcnow().isoformat()
         stats["total_interactions"] = int(
             conn.execute("SELECT COUNT(*) AS c FROM feedback_events").fetchone()["c"] or 0
         )
         stats["today_interactions"] = int(
             conn.execute(
-                "SELECT COUNT(*) AS c FROM feedback_events WHERE date(created_at) = date('now')"
+                "SELECT COUNT(*) AS c FROM feedback_events WHERE date(created_at) = date(?)",
+                (now,),
             ).fetchone()["c"]
             or 0
         )
         stats["week_interactions"] = int(
             conn.execute(
                 "SELECT COUNT(*) AS c FROM feedback_events "
-                "WHERE datetime(created_at) >= datetime('now', '-7 days')"
+                "WHERE datetime(created_at) >= datetime(?, '-7 days')",
+                (now,),
             ).fetchone()["c"]
             or 0
         )
@@ -811,9 +821,10 @@ def compute_signal_stats(conn: sqlite3.Connection) -> dict:
                 """
                 SELECT CAST(json_extract(context_json, '$.reaction_ms') AS REAL) AS ms
                 FROM feedback_events
-                WHERE datetime(created_at) >= datetime('now', '-30 days')
+                WHERE datetime(created_at) >= datetime(?, '-30 days')
                   AND json_extract(context_json, '$.reaction_ms') IS NOT NULL
-                """
+                """,
+                (now,),
             ).fetchall()
             if r["ms"] is not None and float(r["ms"]) > 0
         ]
@@ -895,8 +906,9 @@ def compute_signal_stats(conn: sqlite3.Connection) -> dict:
             ) AS n
             FROM feedback_events
             WHERE entity_type = 'publication'
-              AND datetime(created_at) >= datetime('now', '-7 days')
-            """
+              AND datetime(created_at) >= datetime(?, '-7 days')
+            """,
+            (now,),
         ).fetchone()
         source_diversity = int((diversity_row["n"] if diversity_row else 0) or 0)
 

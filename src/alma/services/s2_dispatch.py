@@ -65,7 +65,7 @@ from typing import Any
 from alma.ai.embedding_sources import EMBEDDING_SOURCE_SEMANTIC_SCHOLAR
 from alma.core.db_write import write_in_timed_sections, write_section
 from alma.core.paper_tiers import maintained_paper_sql
-from alma.core.time import utcnow
+from alma.core.time import utcnow, utcnow_sql
 from alma.core.utils import normalize_id_list
 from alma.discovery.semantic_scholar import S2_SPECTER2_MODEL
 from alma.services.corpus_rehydrate import (
@@ -95,9 +95,6 @@ S2_RECHECK_INTERVAL_DAYS = 30
 # S2 where possible, nothing waits on it for a month.
 S2_NOT_FOUND_RECHECK_DAYS = 7
 S2_RECHECK_HORIZON_DAYS = 365
-
-_SQL_NOW = "strftime('%Y-%m-%dT%H:%M:%f', 'now')"
-
 
 def _sql_list(values: tuple[str, ...]) -> str:
     """Code constants as a SQL list; never used for values read from data."""
@@ -134,7 +131,7 @@ def _answer_row_sql(alias: str, statuses: tuple[str, ...], *, older_than_days: i
     if older_than_days is not None:
         age = (
             "AND s2fs.updated_at <= "
-            f"strftime('%Y-%m-%dT%H:%M:%f', 'now', '-{int(older_than_days)} days')"
+            f"strftime('%Y-%m-%dT%H:%M:%f', {utcnow_sql()}, '-{int(older_than_days)} days')"
         )
     return f"""EXISTS (
         SELECT 1 FROM publication_embedding_fetch_status s2fs
@@ -149,7 +146,10 @@ def _answer_row_sql(alias: str, statuses: tuple[str, ...], *, older_than_days: i
 
 def _recent_paper_sql(alias: str = "p") -> str:
     """Published inside the recheck horizon. No publication date: not recent."""
-    return f"COALESCE({alias}.publication_date, '') >= date('now', '-{S2_RECHECK_HORIZON_DAYS} days')"
+    return (
+        f"COALESCE({alias}.publication_date, '') >= "
+        f"date({utcnow_sql()}, '-{S2_RECHECK_HORIZON_DAYS} days')"
+    )
 
 
 def _recheck_answer_sql(alias: str, *, older_than_days: int | None = None) -> str:
@@ -226,7 +226,8 @@ def s2_passed_clocks_sql() -> str:
     """
     return f"""(SELECT COUNT(*) FROM paper_enrichment_status
         WHERE source = '{S2_SOURCE}' AND purpose = '{METADATA_PURPOSE}'
-          AND next_retry_at IS NOT NULL AND next_retry_at <= {_SQL_NOW}),
+          AND next_retry_at IS NOT NULL
+          AND next_retry_at <= strftime('%Y-%m-%dT%H:%M:%f', {utcnow_sql()})),
       (SELECT COUNT(*) FROM papers s2rp WHERE {s2_vector_recheck_due_sql('s2rp')})"""
 
 

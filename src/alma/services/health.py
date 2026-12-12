@@ -1455,15 +1455,21 @@ _HEALTH_CORPUS_FINGERPRINT_SQL = f"""
          JOIN papers p ON p.id = pe.paper_id WHERE {maintained_paper_sql('p')}),
       (SELECT COUNT(*) FROM publication_embedding_fetch_status),
       (SELECT COALESCE(MAX(updated_at),'') FROM publication_embedding_fetch_status),
-      (SELECT COALESCE(MAX(value),'') FROM discovery_settings WHERE key LIKE '%embedding_model%'),
-      {s2_passed_clocks_sql()}
+      (SELECT COALESCE(MAX(value),'') FROM discovery_settings WHERE key LIKE '%embedding_model%')
 """
+
+
+def _passed_clocks(conn: sqlite3.Connection) -> str:
+    """S2 clocks and rechecks passed by now, read at each fingerprint (ALMa's clock moves)."""
+    row = conn.execute(f"SELECT {s2_passed_clocks_sql()}").fetchone()
+    return "|".join(str(value) for value in row)
 
 
 mv.register(
     mv.View(
         key=HEALTH_CORPUS_VIEW_KEY,
         fingerprint_sql=_HEALTH_CORPUS_FINGERPRINT_SQL,
+        fingerprint_extra=_passed_clocks,
         build_fn=assess_corpus,
         operation_key="materialize.health.corpus",
     )

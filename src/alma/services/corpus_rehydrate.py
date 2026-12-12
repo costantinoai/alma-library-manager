@@ -23,6 +23,7 @@ from alma.core.paper_field_state import authorships_due_sql, defer_due_authorshi
 from alma.core.paper_groups import is_standalone_paper
 from alma.core.paper_tiers import FULL as FULL_TIER
 from alma.core.paper_tiers import maintained_paper_sql
+from alma.core.time import utcnow_sql
 from alma.core.utils import (
     json_dumps_sorted,
     normalize_doi,
@@ -244,7 +245,7 @@ def s2_retry_clock_sql(alias: str = "p") -> str:
           AND s2es.source = '{S2_SOURCE}'
           AND s2es.purpose = '{METADATA_PURPOSE}'
           AND s2es.status = '{RETRYABLE_STATUS}'
-          AND s2es.next_retry_at > strftime('%Y-%m-%dT%H:%M:%f', 'now')
+          AND s2es.next_retry_at > strftime('%Y-%m-%dT%H:%M:%f', {utcnow_sql()})
     )"""
 
 
@@ -309,7 +310,7 @@ def retry_clock_running_sql(alias: str = "p") -> str:
           AND rwes.source IN ({_RETRY_CLOCK_SOURCES_SQL})
           AND rwes.purpose = '{METADATA_PURPOSE}'
           AND rwes.status = '{RETRYABLE_STATUS}'
-          AND rwes.next_retry_at > strftime('%Y-%m-%dT%H:%M:%f', 'now')
+          AND rwes.next_retry_at > strftime('%Y-%m-%dT%H:%M:%f', {utcnow_sql()})
     )"""
 
 
@@ -322,7 +323,7 @@ def retry_clock_next_sql(alias: str = "p") -> str:
           AND rwes.source IN ({_RETRY_CLOCK_SOURCES_SQL})
           AND rwes.purpose = '{METADATA_PURPOSE}'
           AND rwes.status = '{RETRYABLE_STATUS}'
-          AND rwes.next_retry_at > strftime('%Y-%m-%dT%H:%M:%f', 'now')
+          AND rwes.next_retry_at > strftime('%Y-%m-%dT%H:%M:%f', {utcnow_sql()})
     )"""
 
 

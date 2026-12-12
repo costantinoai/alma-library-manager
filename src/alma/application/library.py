@@ -1687,13 +1687,13 @@ def list_collections(db: sqlite3.Connection) -> list[dict]:
                   CASE
                       WHEN MAX(CASE WHEN p.id IS NOT NULL THEN ci.added_at END) IS NULL
                           THEN NULL
-                      WHEN julianday('now') - julianday(
+                      WHEN julianday(?) - julianday(
                           MAX(CASE WHEN p.id IS NOT NULL THEN ci.added_at END)
                       ) < 7 THEN 'fresh'
-                      WHEN julianday('now') - julianday(
+                      WHEN julianday(?) - julianday(
                           MAX(CASE WHEN p.id IS NOT NULL THEN ci.added_at END)
                       ) < 30 THEN 'active'
-                      WHEN julianday('now') - julianday(
+                      WHEN julianday(?) - julianday(
                           MAX(CASE WHEN p.id IS NOT NULL THEN ci.added_at END)
                       ) < 90 THEN 'stale'
                       ELSE 'dormant'
@@ -1704,7 +1704,7 @@ def list_collections(db: sqlite3.Connection) -> list[dict]:
              AND """ + standalone_paper_sql("p") + """
            GROUP BY c.id
            ORDER BY c.created_at DESC""",
-        (LIBRARY_STATUS,),
+        (*[utcnow().isoformat()] * 3, LIBRARY_STATUS),
     ).fetchall()
     return [dict(r) for r in rows]
 

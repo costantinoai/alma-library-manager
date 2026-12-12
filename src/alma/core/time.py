@@ -218,5 +218,22 @@ def parse_utc(stamp: object) -> datetime | None:
 
 
 def utcnow_iso() -> str:
-    """Return the current naive-UTC time in ISO-8601 form."""
+    """Return the current naive-UTC time in ISO-8601 form.
+
+    Also what a SQL statement binds for "now" (``datetime(?)``,
+    ``strftime('%Y-%m-%dT%H:%M:%f', ?)``): SQLite's own ``'now'`` reads a
+    clock this module cannot move.
+    """
     return utcnow().isoformat()
+
+
+def utcnow_sql() -> str:
+    """:func:`utcnow_iso` as a quoted SQL literal, read when called.
+
+    Only for a parameter-free SQL fragment that callers splice into their own
+    statement (a selector's ``EXISTS`` predicate), where a bound value would
+    shift the caller's parameter order. The fragment must be built per query,
+    never kept in a module constant. A statement that owns its parameters binds
+    :func:`utcnow_iso` instead.
+    """
+    return f"'{utcnow_iso()}'"

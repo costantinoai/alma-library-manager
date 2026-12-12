@@ -71,7 +71,7 @@ from alma.core.fetch_pipeline import (
     run_staged_fetch_pipeline,
 )
 from alma.core.paper_tiers import maintained_paper_sql
-from alma.core.time import utcnow
+from alma.core.time import utcnow, utcnow_sql
 from alma.core.utils import title_tokens as _title_tokens
 from alma.core.utils import utcnow_iso as _utcnow_iso
 from alma.discovery import semantic_scholar
@@ -187,8 +187,8 @@ def identity_unresolved_sql(alias: str = "p") -> str:
 
     and title resolution has not reached a dead end for it: a sticky
     ``enriched`` / ``terminal_no_match`` stamp, or a retry clock still running
-    (``next_retry_at`` is naive-UTC ISO, compared as text with SQLite's
-    ``strftime``, as `core.paper_field_state.authorships_due_sql` does).
+    (``next_retry_at`` is naive-UTC ISO, compared as text with ``strftime`` of
+    ALMa's clock, as `core.paper_field_state.authorships_due_sql` does).
     """
     a = alias
     model = semantic_scholar.S2_SPECTER2_MODEL
@@ -223,7 +223,7 @@ def identity_unresolved_sql(alias: str = "p") -> str:
                   OR (
                       tre.status IN ('{_RETRYABLE_STATUS}', 'unchanged')
                       AND tre.next_retry_at IS NOT NULL
-                      AND tre.next_retry_at > strftime('%Y-%m-%dT%H:%M:%f', 'now')
+                      AND tre.next_retry_at > strftime('%Y-%m-%dT%H:%M:%f', {utcnow_sql()})
                   )
               )
         ))"""

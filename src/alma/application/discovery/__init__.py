@@ -264,14 +264,14 @@ def _cache_put(db: sqlite3.Connection, cache_key: str, cache_type: str,
         with write_section(db, label=f"discovery scoring cache: {cache_key}"):
             db.execute(
                 """INSERT INTO scoring_cache (cache_key, cache_type, fingerprint, value_json, value_blob, created_at)
-                   VALUES (?, ?, ?, ?, ?, datetime('now'))
+                   VALUES (?, ?, ?, ?, ?, datetime(?))
                    ON CONFLICT(cache_key) DO UPDATE SET
                        cache_type = excluded.cache_type,
                        fingerprint = excluded.fingerprint,
                        value_json = excluded.value_json,
                        value_blob = excluded.value_blob,
                        created_at = excluded.created_at""",
-                (cache_key, cache_type, fingerprint, value_json, value_blob),
+                (cache_key, cache_type, fingerprint, value_json, value_blob, utcnow().isoformat()),
             )
     except Exception as exc:
         logger.debug("Cache write failed for %s: %s", cache_key, exc)

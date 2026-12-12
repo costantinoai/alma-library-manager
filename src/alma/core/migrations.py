@@ -124,13 +124,14 @@ def _m_0002_papers_status_relabels(conn: sqlite3.Connection) -> None:
         UPDATE papers
         SET status = 'library',
             added_from = COALESCE(NULLIF(TRIM(added_from), ''), 'import'),
-            added_at = COALESCE(added_at, fetched_at, datetime('now'))
+            added_at = COALESCE(added_at, fetched_at, datetime(?))
         WHERE status = 'tracked'
           AND (
             added_from = 'import'
             OR notes LIKE 'Imported from %'
           )
-        """
+        """,
+        (utcnow().isoformat(),),
     )
     conn.execute("UPDATE papers SET status = 'tracked' WHERE status = 'disliked'")
     # D2 (2026-04-26): collapse the `queued` reading-state into `reading`.
@@ -1402,11 +1403,11 @@ def _m_0038_rename_paper_signal_feedback_weight(conn: sqlite3.Connection) -> Non
         conn.execute(
             """
             INSERT INTO discovery_settings (key, value, updated_at)
-            VALUES ('paper_signal_weights.feedback_events', ?, CURRENT_TIMESTAMP)
+            VALUES ('paper_signal_weights.feedback_events', ?, datetime(?))
             ON CONFLICT(key) DO UPDATE SET
                 value = excluded.value, updated_at = excluded.updated_at
             """,
-            (row[0],),
+            (row[0], utcnow().isoformat()),
         )
     conn.execute("DELETE FROM discovery_settings WHERE key = 'paper_signal_weights.signal_lab'")
 

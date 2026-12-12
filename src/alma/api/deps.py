@@ -38,6 +38,7 @@ from alma.core.migrations import (
     stamp_schema_version,
 )
 from alma.core.sqlite_config import SQLITE_CONNECT_TIMEOUT_S, apply_busy_timeout
+from alma.core.time import utcnow_iso
 from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
 from alma.plugins.registry import PluginRegistry
 from alma.plugins.registry import get_plugin_registry as runtime_plugins
@@ -1346,8 +1347,9 @@ def init_db_schema() -> None:
             )
             for k, v in _DEFAULT_DISCOVERY_SETTINGS.items():
                 conn.execute(
-                    "INSERT OR IGNORE INTO discovery_settings (key, value) VALUES (?, ?)",
-                    (k, v),
+                    "INSERT OR IGNORE INTO discovery_settings (key, value, updated_at) "
+                    "VALUES (?, ?, datetime(?))",
+                    (k, v, utcnow_iso()),
                 )
             # Source installs used to inherit Docker's `/opt/venv`
             # default when settings were created in a container, then

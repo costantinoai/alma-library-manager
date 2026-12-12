@@ -1302,12 +1302,7 @@ _OPERATIONAL_FINGERPRINT_SQL = """
     SELECT
       'op-logic-v5',  -- logic-version token: bump when the states-list logic changes
                       -- (data fingerprints can't see code changes — task 24 de-dupe).
-      strftime('%Y-%m-%dT%H', 'now'),
-                      -- Hour bucket: the payload embeds now()-relative facts the data
-                      -- fingerprints can't see — the 24h failed-ops window aging out,
-                      -- and Slack/plugin config read from files outside the DB. The
-                      -- bucket bounds that staleness to <=1h (config-save paths also
-                      -- force a rebuild for instant feedback).
+                      -- The hour bucket is `_hour_bucket` (fingerprint_extra).
       COALESCE((SELECT fingerprint FROM materialized_views WHERE view_key = 'insights:diag:feed'), ''),
       COALESCE((SELECT fingerprint FROM materialized_views WHERE view_key = 'insights:diag:ai'), ''),
       COALESCE((SELECT fingerprint FROM materialized_views WHERE view_key = 'insights:diag:authors'), ''),
@@ -1344,6 +1339,21 @@ _SECTION_BUILDS: dict[str, tuple[str, Any]] = {
     "evaluation": (_EVALUATION_FINGERPRINT_SQL, _build_diag_evaluation),
 }
 
+
+
+def _hour_bucket(conn: sqlite3.Connection) -> str:
+    """The current hour of ALMa's clock, part of the operational fingerprint.
+
+    The payload embeds now()-relative facts the data fingerprints can't see: the
+    24h failed-ops window aging out, and Slack/plugin config read from files
+    outside the DB. The bucket bounds that staleness to <=1h (config-save paths
+    also force a rebuild for instant feedback).
+    """
+    return utcnow().strftime("%Y-%m-%dT%H")
+
+
+_SECTION_EXTRAS = {"operational": _hour_bucket}
+
 _SECTION_DEPENDENCIES = {
     "operational": ("feed", "ai", "authors"),
     "evaluation": ("feed", "discovery", "ai", "authors", "feedback", "operational"),
@@ -1358,6 +1368,7 @@ for _section, (_fp_sql, _build_fn) in _SECTION_BUILDS.items():
             # embedding-dimension fix) invalidates its cached payload — input data
             # alone can't, which is why a corrected metric used to stay stale.
             fingerprint_sql=with_version(_fp_sql, INSIGHTS_LOGIC_VERSION),
+            fingerprint_extra=_SECTION_EXTRAS.get(_section),
             build_fn=_build_fn,
             dependencies=tuple(_section_view_key(key) for key in _SECTION_DEPENDENCIES.get(_section, ())),
             operation_key=f"materialize.insights.diag.{_section}",

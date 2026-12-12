@@ -1103,8 +1103,8 @@ def record_orcid_aliases(
 # re-checked periodically — but NOT every page load (that was the old bug: the
 # count never dropped). 30 days is a maintenance-freshness cadence, not a
 # correctness deadline. Compared against ``orcid_swept_at`` via SQLite
-# ``datetime('now', …)`` so storage + comparison share one format (see
-# ``_stamp_orcid_swept``).
+# ``datetime(<now>, …)`` so storage + comparison share one format (see
+# ``_stamp_orcid_swept``); <now> is bound from ``alma.core.time``.
 ORCID_RESWEEP_WINDOW = "-30 days"
 ORCID_SWEEP_LEDGER_PURPOSE = "orcid_duplicate_scan"
 
@@ -1113,17 +1113,23 @@ ORCID_SWEEP_LEDGER_PURPOSE = "orcid_duplicate_scan"
 # identically by the Health pending count (`count_dedup_orcid_candidates`) and
 # the sweep's own target selection, so the card's number == what a run scans ==
 # what a dry-run previews. ``a`` must be aliased to the ``authors`` row; the
-# caller binds ``ORCID_RESWEEP_WINDOW`` as the single ``?`` parameter.
+# caller binds ``_sweep_pending_params()`` (now, the re-sweep window, now).
 _SWEEP_PENDING_SQL = (
-    "(a.orcid_swept_at IS NULL OR a.orcid_swept_at < datetime('now', ?)) "
+    "(a.orcid_swept_at IS NULL OR a.orcid_swept_at < datetime(?, ?)) "
     "AND NOT EXISTS ("
     "SELECT 1 FROM author_enrichment_status aes "
     "WHERE aes.author_id = a.id AND aes.source = 'openalex' "
     f"AND aes.purpose = '{ORCID_SWEEP_LEDGER_PURPOSE}' "
     "AND aes.status = 'retryable_error' "
-    "AND datetime(aes.next_retry_at) > datetime('now')"
+    "AND datetime(aes.next_retry_at) > datetime(?)"
     ")"
 )
+
+
+def _sweep_pending_params() -> tuple[str, str, str]:
+    """The values ``_SWEEP_PENDING_SQL`` binds, in order: now, the re-sweep window, now."""
+    now = utcnow().isoformat()
+    return (now, ORCID_RESWEEP_WINDOW, now)
 
 
 def count_dedup_orcid_candidates(db: sqlite3.Connection) -> int:
@@ -1148,7 +1154,7 @@ def count_dedup_orcid_candidates(db: sqlite3.Connection) -> int:
           AND COALESCE(NULLIF(TRIM(a.openalex_id), ''), '') <> ''
           AND {_SWEEP_PENDING_SQL}
         """,
-        (ORCID_RESWEEP_WINDOW,),
+        _sweep_pending_params(),
     ).fetchone()
     return int((row["c"] if row else 0) or 0)
 
@@ -1501,7 +1507,7 @@ def scan_duplicate_candidates(
         LEFT JOIN followed_authors fa ON fa.author_id = a.id
         WHERE COALESCE(a.status, 'active') = 'active'
         """,
-        (ORCID_RESWEEP_WINDOW,),
+        _sweep_pending_params(),
     ).fetchall()
 
     by_oid: dict[str, dict] = {}
@@ -1651,14 +1657,14 @@ def scan_duplicate_candidates(
 
         # Stamp this target as freshly scanned so the scan-coverage count drops
         # (real runs only — dry-run writes nothing). Stored via SQLite
-        # `datetime('now')` so storage + `_SWEEP_PENDING_SQL` share one format.
+        # `datetime(<now>)` so storage + `_SWEEP_PENDING_SQL` share one format.
         # Own gated section: the writer is released before the next target's
         # network call (write discipline).
         if not dry_run:
             with write_section(db, label="author_dedup_swept"):
                 db.execute(
-                    "UPDATE authors SET orcid_swept_at = datetime('now') WHERE id = ?",
-                    (target["author_id"],),
+                    "UPDATE authors SET orcid_swept_at = datetime(?) WHERE id = ?",
+                    (utcnow().isoformat(), target["author_id"]),
                 )
                 db.execute(
                     "DELETE FROM author_enrichment_status "
@@ -1746,16 +1752,24 @@ def _record_merge_candidate(
             keep_source, keep_conf = source, confidence
         db.execute(
             "UPDATE author_merge_candidates SET alt_openalex_id = ?, shared_orcid = ?, "
-            "papers_estimate = ?, source = ?, confidence = ?, discovered_at = datetime('now') "
+            "papers_estimate = ?, source = ?, confidence = ?, discovered_at = datetime(?) "
             "WHERE id = ?",
-            (alt_openalex_id, shared_orcid, int(papers_estimate), keep_source, keep_conf, str(existing["id"])),
+            (
+                alt_openalex_id,
+                shared_orcid,
+                int(papers_estimate),
+                keep_source,
+                keep_conf,
+                utcnow().isoformat(),
+                str(existing["id"]),
+            ),
         )
         return False
     db.execute(
         "INSERT INTO author_merge_candidates "
         "(id, primary_author_id, alt_author_id, alt_openalex_id, shared_orcid, "
         " papers_estimate, source, confidence, alt_name, discovered_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))",
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime(?))",
         (
             uuid.uuid4().hex,
             primary_author_id,
@@ -1766,6 +1780,7 @@ def _record_merge_candidate(
             source,
             confidence,
             alt_name,
+            utcnow().isoformat(),
         ),
     )
     return True
@@ -1804,8 +1819,8 @@ def record_merge_rejection(
     db.execute(
         "INSERT OR IGNORE INTO author_merge_rejections "
         "(id, author_id_lo, author_id_hi, source, reason, rejected_at) "
-        "VALUES (?, ?, ?, ?, ?, datetime('now'))",
-        (uuid.uuid4().hex, lo, hi, source, reason),
+        "VALUES (?, ?, ?, ?, ?, datetime(?))",
+        (uuid.uuid4().hex, lo, hi, source, reason, utcnow().isoformat()),
     )
 
 

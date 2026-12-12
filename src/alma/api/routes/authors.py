@@ -1215,8 +1215,8 @@ def mark_suggestion_not_duplicate_endpoint(
     def _persist() -> None:
         db.execute(
             "INSERT OR IGNORE INTO author_suggestion_not_duplicate (openalex_id, created_at) "
-            "VALUES (?, datetime('now'))",
-            (oid,),
+            "VALUES (?, datetime(?))",
+            (oid, utcnow().isoformat()),
         )
 
     run_write_unit(db, _persist, label="suggestion_not_duplicate")

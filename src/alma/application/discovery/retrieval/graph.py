@@ -16,6 +16,7 @@ from alma.core.sql_helpers import (
     standalone_citer_sql,
     standalone_paper_sql,
 )
+from alma.core.time import utcnow_iso
 
 from ..ppr import PPR_CACHED_TOP_K, SEED_LIBRARY, SEED_LOVED, compute_ppr_variants
 from ..seed_profile import split_preference_pubs
@@ -481,9 +482,9 @@ def _candidates_by_openalex_id(
             FROM discovery_frontier
             WHERE openalex_id IN ({placeholders})
               AND terminal_at IS NULL
-              AND (expires_at IS NULL OR expires_at > datetime('now'))
+              AND (expires_at IS NULL OR expires_at > datetime(?))
             """,
-            chunk,
+            [*chunk, utcnow_iso()],
         ).fetchall()
         for row in frontier_rows:
             work_id = str(row["openalex_id"] or "")
