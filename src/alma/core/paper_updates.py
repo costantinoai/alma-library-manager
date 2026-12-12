@@ -159,6 +159,21 @@ def hand_edited_columns(row: Mapping[str, Any] | sqlite3.Row) -> frozenset[str]:
     return frozenset(json.loads(text)) if text else frozenset()
 
 
+def not_hand_edited_sql(column: str) -> str:
+    """SQL predicate on ``papers``: the user has not edited ``column`` by hand.
+
+    The write-time form of :func:`hand_edited_columns`, for a guarded UPDATE:
+    a hand edit made after the writer read the row (even one that kept the
+    same text) still stops the write.
+    """
+    if column not in HAND_EDITABLE_COLUMNS:
+        raise ValueError(f"{column!r} is not a hand-editable column")
+    return (
+        "NOT EXISTS (SELECT 1 FROM json_each(COALESCE(edited_fields, '[]')) "
+        f"WHERE value = '{column}')"
+    )
+
+
 def record_hand_edits(stored: Mapping[str, Any], changes: Mapping[str, Any]) -> str | None:
     """The new ``edited_fields`` value after a hand edit, or None when no listed column changed.
 
