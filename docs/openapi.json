@@ -8200,7 +8200,7 @@
           "library-import"
         ],
         "summary": "Preview enrichment cost for a Zotero library import",
-        "description": "Fetch Zotero metadata without writing rows and forecast enrichment cost.",
+        "description": "Fetch Zotero metadata without writing rows and forecast enrichment cost.\n\nPaging through a whole Zotero library is network work, so it runs as a\nbackground Activity job. The response is its queued envelope; the job's\nresult is the preview (``ImportPreflightResponse``), and a library that\ndid not answer fails the job with an error naming Zotero.",
         "operationId": "preflight_zotero_endpoint_api_v1_library_import_preflight_zotero_post",
         "security": [
           {
@@ -8240,9 +8240,7 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ImportPreflightResponse"
-                }
+                "schema": {}
               }
             }
           },
