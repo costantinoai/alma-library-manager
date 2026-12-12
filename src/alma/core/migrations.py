@@ -2417,6 +2417,36 @@ def _m_0076_drop_health_snapshot_interval_setting(conn: sqlite3.Connection) -> N
         "DELETE FROM discovery_settings WHERE key = 'schedule.health_snapshot_interval_minutes'"
     )
 
+#: The learned ranking weights of each Discovery unit (ledger 132): one row per
+#: lens and unit ('' = the lens's lens-wide cards). The bootstrap DDL in
+#: `api/deps.py` and migration 76 create it from this one statement.
+DISCOVERY_WEIGHT_STATE_DDL = """CREATE TABLE IF NOT EXISTS discovery_weight_state (
+    lens_id TEXT NOT NULL REFERENCES discovery_lenses(id) ON DELETE CASCADE,
+    unit TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    baseline_key TEXT NOT NULL,
+    offsets TEXT NOT NULL DEFAULT '{}',
+    deployed_at TEXT,
+    fit_evidence TEXT NOT NULL DEFAULT '[]',
+    candidate TEXT,
+    evidence_since TEXT,
+    checked_until TEXT,
+    fit_works INTEGER NOT NULL DEFAULT 0,
+    decision TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (lens_id, unit)
+)"""
+
+
+def _m_0077_discovery_weight_state(conn: sqlite3.Connection) -> None:
+    """Add the durable state of the adaptive family-weight learner (ledger 132).
+
+    A new table and nothing else: every unit starts with no row, which is the
+    configured baseline, so existing decks and scores are unchanged.
+    """
+    conn.execute(DISCOVERY_WEIGHT_STATE_DDL)
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "papers_columns", _m_0001_papers_columns),
     (2, "papers_status_relabels", _m_0002_papers_status_relabels),
@@ -2494,6 +2524,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (74, "s2_requested_by_job_id", _m_0074_s2_requested_by_job_id),
     (75, "drop_s2_vector_request_batch_size", _m_0075_drop_s2_vector_request_batch_size),
     (76, "drop_health_snapshot_interval_setting", _m_0076_drop_health_snapshot_interval_setting),
+    (77, "discovery_weight_state", _m_0077_discovery_weight_state),
 ]
 
 #: The schema version a fully-migrated (or freshly-bootstrapped) DB carries.

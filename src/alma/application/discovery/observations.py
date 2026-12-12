@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import uuid
 from dataclasses import dataclass
@@ -10,6 +11,7 @@ from typing import Any
 
 from alma.application.signal_projection import (
     load_last_save_rowids,
+    load_paper_verdict_sources,
     normalize_feedback_event_value,
 )
 from alma.core.time import utcnow
@@ -313,3 +315,161 @@ def load_ltr_observations(
             )
         )
     return observations
+
+
+#: The first ranker generation that scored a card on its own branch's taste (C5,
+#: D26). An older card's snapshot mixes the lens's taste into it, so it cannot
+#: teach one branch.
+MIN_LEARNING_RANKER = 15
+_RANKER_GENERATION = re.compile(r"discovery-v(\d+)")
+
+
+@dataclass(frozen=True)
+class JudgedCard:
+    """One shown card that holds its paper's current winning verdict."""
+
+    ranking_candidate_id: str
+    recommendation_id: str
+    suggestion_set_id: str
+    paper_id: str
+    #: When the deck was built (the ranking row's ``created_at``).
+    deck_at: str
+    branch_id: str | None
+    branch_attribution: str | None
+    #: The slate band the card was chosen in (``selection.band``).
+    band: str | None
+    reward_features: dict
+    #: The calibration record the card was scored through (None = uncalibrated).
+    calibration: dict | None
+    #: The resolver's signed verdict, already aged from its own timestamp.
+    verdict: float
+    event_id: str | None
+    verdict_at: str
+
+
+def _second(stamp: Any) -> str:
+    """A stored time on one spelling at second precision (``YYYY-MM-DDTHH:MM:SS``)."""
+    return str(stamp or "").replace(" ", "T")[:19]
+
+
+def _ranker_generation(version: Any) -> int:
+    match = _RANKER_GENERATION.match(str(version or ""))
+    return int(match.group(1)) if match else 0
+
+
+def load_judged_cards(db: sqlite3.Connection, lens_id: str) -> list[JudgedCard]:
+    """Every shown card of a lens that won its paper's current verdict.
+
+    The evidence the weight learner reads (``adaptive_weights``, ledger 132).
+    A card counts only when all hold:
+
+    * it was on the slate, its snapshot has the current feature schema and a
+      ranker of :data:`MIN_LEARNING_RANKER` or later;
+    * it was seen in the relevance view (the order the ranker made);
+    * the paper's winning statement in the one resolver
+      (``signal_projection.load_paper_verdict_sources``) was given on THIS card:
+      a later action on another card, in Feed or in the Library wins elsewhere,
+      so this card loses its label instead of being relabelled, and an undone
+      event is gone, so whatever wins after it decides;
+    * that statement has a valence and a provenance (a stored rating alone has
+      none), and it was given after the card was seen and scored.
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        The database to read.
+    lens_id : str
+        The lens.
+
+    Returns
+    -------
+    list of JudgedCard
+        One entry per qualifying card, in deck then position order.
+    """
+    rows = db.execute(
+        """
+        SELECT rc.id, rc.suggestion_set_id, rc.paper_id, rc.created_at,
+               rc.feature_timestamp, rc.reward_features, rc.exposure_features,
+               rc.ranker_version, di.recommendation_id, MIN(di.seen_at) AS seen_at
+        FROM discovery_ranking_candidates rc
+        JOIN discovery_impressions di ON di.ranking_candidate_id = rc.id
+        WHERE rc.lens_id = ?
+          AND rc.selected = 1
+          AND rc.feature_schema_version = ?
+          AND di.sort_mode = 'relevance'
+        GROUP BY rc.id, di.recommendation_id
+        ORDER BY rc.created_at, rc.final_position
+        """,
+        (lens_id, FEATURE_SCHEMA_VERSION),
+    ).fetchall()
+    rows = [row for row in rows if _ranker_generation(row[7]) >= MIN_LEARNING_RANKER]
+    if not rows:
+        return []
+    sources = load_paper_verdict_sources(db, paper_ids=sorted({str(row[2]) for row in rows}))
+    cards: list[JudgedCard] = []
+    for row in rows:
+        paper_id, recommendation_id = str(row[2]), str(row[8])
+        source = sources.get(paper_id)
+        # Only the winning statement, given on this card, with a valence and a time.
+        if (
+            source is None
+            or source.recommendation_id != recommendation_id
+            or source.value == 0.0
+            or not source.created_at
+        ):
+            continue
+        verdict_at = _second(source.created_at)
+        if verdict_at < _second(row[9]) or verdict_at < _second(row[4]):
+            continue
+        exposure = json.loads(row[6] or "{}")
+        cards.append(
+            JudgedCard(
+                ranking_candidate_id=str(row[0]),
+                recommendation_id=recommendation_id,
+                suggestion_set_id=str(row[1]),
+                paper_id=paper_id,
+                deck_at=_second(row[3]),
+                branch_id=exposure.get("branch_id"),
+                branch_attribution=exposure.get("branch_attribution"),
+                band=(exposure.get("selection") or {}).get("band"),
+                reward_features=json.loads(row[5] or "{}"),
+                calibration=(exposure.get("ranking_weights") or {}).get("calibration"),
+                verdict=float(source.value),
+                event_id=source.event_id,
+                verdict_at=verdict_at,
+            )
+        )
+    return cards
+
+
+def load_latest_deck(db: sqlite3.Connection, lens_id: str) -> list[dict]:
+    """The shown cards of a lens's newest logged deck, in slate order.
+
+    Each entry has the card's ``branch_id``, ``branch_attribution``,
+    ``reward_features`` and ``calibration``: what a weight change is replayed on.
+    """
+    rows = db.execute(
+        """
+        SELECT reward_features, exposure_features
+        FROM discovery_ranking_candidates
+        WHERE lens_id = ? AND selected = 1
+          AND suggestion_set_id = (
+              SELECT suggestion_set_id FROM discovery_ranking_candidates
+              WHERE lens_id = ? ORDER BY created_at DESC LIMIT 1
+          )
+        ORDER BY final_position
+        """,
+        (lens_id, lens_id),
+    ).fetchall()
+    deck = []
+    for reward, exposure_raw in rows:
+        exposure = json.loads(exposure_raw or "{}")
+        deck.append(
+            {
+                "branch_id": exposure.get("branch_id"),
+                "branch_attribution": exposure.get("branch_attribution"),
+                "reward_features": json.loads(reward or "{}"),
+                "calibration": (exposure.get("ranking_weights") or {}).get("calibration"),
+            }
+        )
+    return deck

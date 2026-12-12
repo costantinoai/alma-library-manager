@@ -32,7 +32,11 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from alma.config import (
     get_db_path,
 )
-from alma.core.migrations import apply_pending_migrations, stamp_schema_version
+from alma.core.migrations import (
+    DISCOVERY_WEIGHT_STATE_DDL,
+    apply_pending_migrations,
+    stamp_schema_version,
+)
 from alma.core.sqlite_config import SQLITE_CONNECT_TIMEOUT_S, apply_busy_timeout
 from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
 from alma.plugins.registry import PluginRegistry
@@ -896,6 +900,9 @@ def init_db_schema() -> None:
                 "CREATE INDEX IF NOT EXISTS idx_ranking_candidates_paper ON discovery_ranking_candidates(paper_id, created_at)",
             ]:
                 conn.execute(idx_sql)
+
+            # Learned ranking weights per lens unit (ledger 132).
+            conn.execute(DISCOVERY_WEIGHT_STATE_DDL)
 
             conn.execute(
                 """CREATE TABLE IF NOT EXISTS discovery_impressions (

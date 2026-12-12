@@ -378,6 +378,8 @@ SCHEDULING_MODULES: frozenset[str] = frozenset(
         "application/pdfs/jobs.py",
         "application/feed.py",
         "application/discovery/__init__.py",
+        # The adaptive family-weight learner, a child of the lens refresh (ledger 132).
+        "application/discovery/adaptive_weights.py",
         "library/importer.py",
         "services/s2_vectors.py",
         # The S2 dispatcher (namespace "papers", ledger 120 step 3).

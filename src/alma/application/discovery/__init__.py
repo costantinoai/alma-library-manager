@@ -42,6 +42,7 @@ from alma.services.s2_vectors import store_candidate_s2_vector
 
 from .. import library as library_app
 from ..ingest import IngestItem, persist
+from .adaptive_weights import load_learned_weights, schedule_weight_update
 from .branch_attribution import attribute_candidate, branch_coverage
 from .branch_identity import branch_structure_report, persist_branch_identities
 from .branch_taste import branch_scoring_contexts, branch_tastes
@@ -1317,11 +1318,13 @@ def _refresh_lens_recommendations(
     )
     _scoring_aggregates = score_candidates(merged, lens_context, branch_contexts=branch_contexts)
     feature_timestamp = utcnow().isoformat()
+    # Each unit's learned weights (ledger 132, D26), read once for the lens.
     apply_repaired_prior(
         merged,
         timestamp=feature_timestamp,
         scoring_settings=scoring_settings,
         calibration=calibration,
+        learned=load_learned_weights(db, lens_id, scoring_settings),
     )
     # MMR consumes the same verified, same-model vectors as semantic scoring.
     # Keep them private/in-memory: ranking snapshots record the semantic atoms,
@@ -1852,6 +1855,14 @@ def _refresh_lens_recommendations(
     # Conditional (only when its inputs moved) and deferred past our write lock;
     # the 12-hour tick alone never fires on a backend that restarts often.
     request_outcome_eval_refresh_after_job(db, label="discovery.lens.refresh")
+    # The deck and its log are committed: the learner may read them. A child of
+    # this refresh in Activity, queued only when the lens has verdicts to read.
+    schedule_weight_update(
+        db,
+        lens_id,
+        parent_job_id=parent_job_id,
+        trigger_source=f"discovery.lens.refresh:{trigger_source}",
+    )
     _log(
         "done",
         f"Lens '{lens_name}': refresh complete with {inserted} retained recommendations",
