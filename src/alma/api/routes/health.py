@@ -174,7 +174,6 @@ def estimate_operation(
     scope: str | None = Query(None),
     dry_run: bool | None = Query(None),
     max_items: int | None = Query(None, ge=1),
-    request_batch_size: int | None = Query(None, ge=1),
     db: sqlite3.Connection = Depends(get_db),
     _user: dict = Depends(get_current_user),
 ):
@@ -186,7 +185,6 @@ def estimate_operation(
             max_items=max_items or maintenance.get_task_manual_limit(db, task),
             scope=scope,
             dry_run=bool(dry_run) if dry_run is not None else bool(task.supports_dry_run),
-            request_batch_size=request_batch_size,
         )
         plan = maintenance.plan_task(db, task, spec, health_payload=_health_payload(db))
     except MaintenanceAssessmentError as exc:
@@ -206,7 +204,6 @@ class RunMaintenanceRequest(BaseModel):
 
     target_ids: list[str] = Field(default_factory=list)
     max_items: int | None = Field(default=None, ge=1)
-    request_batch_size: int | None = Field(default=None, ge=1)
     scope: str | None = None
     dry_run: bool = False
     force: bool = False
@@ -238,7 +235,6 @@ def run_operation(
             trigger=MaintenanceTrigger.USER,
             target_ids=request.target_ids,
             max_items=request.max_items or maintenance.get_task_manual_limit(db, task),
-            request_batch_size=request.request_batch_size,
             scope=request.scope,
             dry_run=request.dry_run,
             force=request.force,
@@ -286,7 +282,6 @@ class MaintenanceConfigRequest(BaseModel):
     auto_enabled: bool | None = Field(default=None, description="Allow safe idle repair")
     auto_daily_cap: int | None = Field(default=None, ge=1)
     remembered_manual_limit: int | None = Field(default=None, ge=1)
-    request_batch_size: int | None = Field(default=None, ge=1)
 
 
 @router.post(
@@ -310,7 +305,6 @@ def set_operation_config(
             auto_enabled=body.auto_enabled,
             auto_daily_cap=body.auto_daily_cap,
             remembered_manual_limit=body.remembered_manual_limit,
-            request_batch_size=body.request_batch_size,
         )
     except MaintenanceValidationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc

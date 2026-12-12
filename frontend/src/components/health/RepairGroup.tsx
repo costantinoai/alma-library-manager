@@ -27,7 +27,6 @@ interface RepairGroupProps {
       auto_enabled?: boolean
       auto_daily_cap?: number
       remembered_manual_limit?: number
-      request_batch_size?: number
     },
   ) => void
   /** Lift the cooldown a manual stop put on this task. */

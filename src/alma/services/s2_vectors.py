@@ -53,7 +53,6 @@ TERMINAL_FETCH_STATUSES = {
 #: Conflating the two is why a "500 papers" batch setting silently emitted
 #: 1 000 ids and got re-chunked behind the user's back.
 LOOKUP_IDS_PER_PAPER = 2
-DEFAULT_VECTOR_CHUNK_PAPERS = 250
 
 
 def max_vector_chunk_papers() -> int:
@@ -155,27 +154,6 @@ def _lookup_status_for_s2_paper(row: sqlite3.Row, paper: dict, lookup_ids: list[
     doi = str(row["doi"] or "").strip() or _doi_from_s2(paper)
     effective_lookup_ids = list(dict.fromkeys(lookup_ids + _lookup_ids_for_values(s2_id, doi)))
     return lookup_key_for_values(s2_id, doi), effective_lookup_ids
-
-
-def _ensure_fetch_status_table(conn: sqlite3.Connection) -> None:
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS publication_embedding_fetch_status (
-            paper_id TEXT NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
-            model TEXT NOT NULL,
-            source TEXT NOT NULL,
-            status TEXT NOT NULL,
-            reason TEXT,
-            lookup_key TEXT,
-            lookup_ids_json TEXT,
-            attempts INTEGER NOT NULL DEFAULT 0,
-            updated_at TEXT NOT NULL,
-            PRIMARY KEY (paper_id, model, source)
-        )"""
-    )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_embedding_fetch_status_model "
-        "ON publication_embedding_fetch_status(model, source, status)"
-    )
 
 
 def _upsert_fetch_status(
@@ -314,8 +292,8 @@ def store_s2_no_match(
 ) -> None:
     """Record that Semantic Scholar has no paper for this row's lookup ids.
 
-    Same terminal ``unmatched`` row the vector job writes, so a paper the
-    hydration sweep already asked about is not asked again by the vector job.
+    Same terminal ``unmatched`` row the S2 dispatcher writes, so a paper the
+    hydration sweep already asked about is not asked again by the dispatcher.
     Cleared when the paper's identifiers change (trigger
     ``papers_clear_fetch_status_on_id_change``). Writes only.
     """
@@ -344,7 +322,7 @@ def defer_s2_vector(
     (S2's rate-limit window after a 429), which the S2 dispatcher honours and
     arms its alarm from (`s2_dispatch.arm_alarm`). Health counts it as queued while that clock runs (118 ingest
     defect #12). Writes only; the caller holds the write unit. Returns the
-    clock, for the caller to book the retry (:func:`schedule_vector_retry`).
+    clock.
     """
     from alma.core.fetch_outcome import SourceRequestError
     from alma.services.corpus_rehydrate import (
@@ -383,39 +361,13 @@ def defer_s2_vector(
     return retry_after
 
 
-def schedule_vector_retry(
-    paper_ids: list[str],
-    *,
-    retry_after: timedelta,
-    parent_job_id: str | None = None,
-) -> str | None:
-    """Book the sweep that asks Semantic Scholar again when the clock is due.
-
-    The deferred papers' hydration sweep, targeted, under ``parent_job_id`` in
-    Activity, ``scheduled`` until ``retry_after`` has passed; it wakes the S2
-    dispatcher when it ends. Call it after the write unit, never inside one.
-    Its last caller is the author vector pass, which ledger 120 step 6 moves
-    onto the dispatcher; the dispatcher's own alarm needs no booked run.
-    """
-    from alma.services.corpus_rehydrate import schedule_pending_hydration_sweep
-
-    if not paper_ids:
-        return None
-    return schedule_pending_hydration_sweep(
-        reason="s2_vector_retry",
-        target_paper_ids=paper_ids,
-        parent_job_id=parent_job_id,
-        start_after=retry_after,
-    )
-
-
 def store_resolved_s2_vector(conn: sqlite3.Connection, *, paper_row, resolution) -> str | None:
     """Settle a paper's S2 vector from what the paper route already fetched.
 
     ``resolve_identities`` asks S2 ``/paper/batch`` with the full projection, so
     its S2 record carries ``embedding.specter_v2`` (or S2's "no vector"). The
     ingest writer that holds that ``Resolution`` passes it here, after it knows
-    the local paper id, so the vector lands at ingest and the vector job never
+    the local paper id, so the vector lands at ingest and the S2 dispatcher never
     asks S2 again for it (ledger 106 step 3b; 118 ingest defect #5).
 
     ``paper_row`` is the paper's row as read before the write (``id``, ``doi``,
@@ -424,7 +376,7 @@ def store_resolved_s2_vector(conn: sqlite3.Connection, *, paper_row, resolution)
     returns ``"stored"``. Returns the :func:`store_s2_vector_answer` outcome,
     ``"unmatched"`` when every S2 id lookup answered "no", or ``None`` when S2
     said nothing final about the vector (not asked, a failed request, or a
-    projection without the vector: the vector job asks later).
+    projection without the vector: the S2 dispatcher asks later).
     """
     from alma.core.records import Presence
 
@@ -452,10 +404,10 @@ def store_candidate_s2_vector(conn: sqlite3.Connection, *, paper_id: str, candid
     The Discovery slate saves candidates the retrieval lanes already fetched;
     an S2 candidate carries S2's vector as ``specter2_embedding`` (model
     ``specter2_model``). This hands it to :func:`store_s2_vector_answer`, so
-    the slate stores it and clears the fetch-status row exactly as the vector
-    job does. A candidate without a vector says nothing final: the bulk and
+    the slate stores it and clears the fetch-status row exactly as the S2
+    dispatcher does. A candidate without a vector says nothing final: the bulk and
     recommendation lanes never ask S2 for the vector, so no ``missing_vector``
-    is stamped and the vector job asks later. A vector of another model (a
+    is stamped and the S2 dispatcher asks later. A vector of another model (a
     local one, from the frontier) is not an S2 vector and is not stored here.
 
     Writes only; the caller holds the write unit and refreshes centroids after

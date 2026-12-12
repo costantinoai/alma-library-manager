@@ -2382,6 +2382,21 @@ def _m_0074_s2_requested_by_job_id(conn: sqlite3.Connection) -> None:
     _add_columns(conn, "paper_enrichment_status", {"requested_by_job_id": "TEXT"})
 
 
+def _m_0075_drop_s2_vector_request_batch_size(conn: sqlite3.Connection) -> None:
+    """Delete the stored request size of the S2 vector repair; no control sets it now.
+
+    Startup seeded ``maintenance.s2_vector.request_batch_size`` and the Health
+    card let the user change it, but since the S2 dispatcher runs the repair
+    (ledger 120 step 4) every request carries what the transport's caps allow
+    and the run never read it. It was the only task with such a setting.
+    """
+    if not table_exists(conn, "discovery_settings"):
+        return
+    conn.execute(
+        "DELETE FROM discovery_settings WHERE key = 'maintenance.s2_vector.request_batch_size'"
+    )
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "papers_columns", _m_0001_papers_columns),
     (2, "papers_status_relabels", _m_0002_papers_status_relabels),
@@ -2457,6 +2472,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (72, "papers_edited_fields", _m_0072_papers_edited_fields),
     (73, "drop_settings_without_a_control", _m_0073_drop_settings_without_a_control),
     (74, "s2_requested_by_job_id", _m_0074_s2_requested_by_job_id),
+    (75, "drop_s2_vector_request_batch_size", _m_0075_drop_s2_vector_request_batch_size),
 ]
 
 #: The schema version a fully-migrated (or freshly-bootstrapped) DB carries.

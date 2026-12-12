@@ -25,8 +25,9 @@ Rate rules (as of 2026-05, encoded from the live adapters + each API's docs):
   A key therefore *does* change the rate. Batch = 50 ids/request.
 - **Semantic Scholar** — ``/paper/batch`` and ``/paper/search`` are capped at
   **1 req/s even with a key** (the key buys reliability, not a higher rate).
-  ``/paper/batch`` takes up to 500 ids; we send 250. Title search is 1 id/request
-  — this is the slow, one-call-per-paper sweep.
+  A ``/paper/batch`` request carries as many papers as both of its caps allow
+  (`s2_vectors.max_vector_chunk_papers`). Title search is 1 id/request — this
+  is the slow, one-call-per-paper sweep.
 """
 
 from __future__ import annotations
@@ -41,37 +42,30 @@ class RateProfile:
     """How fast one operation can drain its backlog over the network."""
 
     source: str  # human label shown in the basis string ("OpenAlex", …)
-    batch_size: int  # default items per request (1 = one-at-a-time)
+    batch_size: int  # items per request (1 = one-at-a-time)
     rps_authed: float  # requests/sec when the source's key is configured
     rps_anon: float  # requests/sec without a key
     auth_affects_rate: bool  # whether a key changes the *rate* (vs only reliability)
     auth_source: str  # "openalex" | "semantic_scholar"
-    # Largest batch the endpoint accepts; when set (> batch_size) the op exposes a
-    # per-op batch-size override (the ETA + the runner both honor it). ``None`` =
-    # the batch is fixed (per-item ops, or a multi-phase op with no single knob).
-    max_batch_size: int | None = None
 
 
 def _s2_vector_profile() -> RateProfile:
-    """S2 vector-backfill profile, with its batch ceiling read from transport.
+    """S2 vector profile: as many papers per request as the S2 dispatcher sends.
 
-    `services/s2_vectors.max_vector_chunk_papers()` derives the ceiling from
-    `semantic_scholar.plan_paper_batch`, which knows both API caps. Reading it
-    here means the ETA quotes the request count the runner will actually issue —
-    the previous hard-coded `max_batch_size=500` described neither cap and let
-    the UI offer a setting that silently split into twice as many requests.
+    `services/s2_vectors.max_vector_chunk_papers()` derives it from
+    `semantic_scholar.plan_paper_batch`, which knows both API caps, and the
+    dispatcher packs its requests by it, so the ETA quotes the request count the
+    run will actually issue.
     """
-    from alma.services.s2_vectors import DEFAULT_VECTOR_CHUNK_PAPERS, max_vector_chunk_papers
+    from alma.services.s2_vectors import max_vector_chunk_papers
 
-    ceiling = max_vector_chunk_papers()
     return RateProfile(
         "Semantic Scholar",
-        min(DEFAULT_VECTOR_CHUNK_PAPERS, ceiling),
+        max_vector_chunk_papers(),
         1.0,
         1.0,
         False,
         "semantic_scholar",
-        max_batch_size=ceiling,
     )
 
 
@@ -101,18 +95,6 @@ PROFILES: dict[str, RateProfile] = {
 }
 
 
-def effective_batch_size(key: str, override: int | None) -> int:
-    """The batch size op ``key`` will actually use: the override (clamped to the
-    endpoint's [1, max]) when the op is overridable, else the profile default.
-    Single source of truth so the ETA and the runner can't disagree."""
-    p = PROFILES.get(key)
-    if p is None:
-        return max(1, int(override or 1))
-    if override is None or not p.max_batch_size:
-        return p.batch_size
-    return max(1, min(int(override), p.max_batch_size))
-
-
 def detect_auth() -> tuple[bool, bool]:
     """``(openalex_authed, semantic_scholar_authed)`` from the env / secret store."""
     from alma.config import get_openalex_api_key, get_semantic_scholar_api_key
@@ -140,13 +122,8 @@ def estimate_eta(
     *,
     openalex_authed: bool,
     s2_authed: bool,
-    batch_size: int | None = None,
 ) -> dict[str, Any] | None:
     """Estimate how long operation ``key`` needs to drain ``items`` eligible rows.
-
-    ``batch_size`` overrides the profile default for overridable ops (clamped to
-    the endpoint max); the request count — and therefore the ETA — recomputes from
-    it, so the frontend can show a live ETA as the user changes the batch.
 
     Returns ``None`` when there's nothing to do, or the operation isn't network-
     bound (no profile) — so callers can simply omit the ETA. The returned dict is
@@ -159,7 +136,7 @@ def estimate_eta(
     if profile is None or items <= 0:
         return None
 
-    batch = effective_batch_size(key, batch_size)
+    batch = profile.batch_size
     requests = math.ceil(items / batch)
     authed = openalex_authed if profile.auth_source == "openalex" else s2_authed
     rps = (profile.rps_authed if authed else profile.rps_anon) or 0.5

@@ -83,23 +83,6 @@ class MaintenanceTrigger(StrEnum):
 
 
 @dataclass(frozen=True, slots=True)
-class BatchSpec:
-    """One upstream endpoint's request-payload bound."""
-
-    unit: MaintenanceUnit
-    default: int
-    maximum: int
-
-    def validate(self, value: int | None) -> int:
-        chosen = self.default if value is None else int(value)
-        if chosen < 1 or chosen > self.maximum:
-            raise MaintenanceValidationError(
-                f"request_batch_size must be between 1 and {self.maximum}"
-            )
-        return chosen
-
-
-@dataclass(frozen=True, slots=True)
 class ScopeSpec:
     options: tuple[str, ...]
     default: str
@@ -122,7 +105,6 @@ class MaintenanceRunSpec(BaseModel):
     scope: str | None = None
     target_ids: list[str] = Field(default_factory=list)
     max_items: int = Field(ge=1)
-    request_batch_size: int | None = Field(default=None, ge=1)
     dry_run: bool = False
     force: bool = False
     confirmation_token: str | None = None
@@ -275,7 +257,6 @@ class MaintenanceTask:
     scope: ScopeSpec | None = None
     supports_dry_run: bool = False
     supports_force: bool = False
-    request_batch: BatchSpec | None = None
     eta_key: str | None = None
 
     def validate_max_items(self, value: int) -> int:

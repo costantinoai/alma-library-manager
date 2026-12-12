@@ -1,8 +1,8 @@
 """Which stored papers Semantic Scholar (S2) is asked about, and when.
 
-One owner for the rule (ledger 120 step 1). The vector job, the Health count,
-the Health list and the AI status read these predicates; none spells its own
-SQL. The request clock is the S2 row of the metadata ledger
+One owner for the rule (ledger 120 step 1). The dispatcher below, the Health
+count, the Health list and the AI status read these predicates; none spells
+its own SQL. The request clock is the S2 row of the metadata ledger
 (`paper_enrichment_status.next_retry_at`): the vector ledger
 (`publication_embedding_fetch_status`) records outcomes only and has no clock.
 

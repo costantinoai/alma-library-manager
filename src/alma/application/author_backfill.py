@@ -1,4 +1,4 @@
-"""Corpus author backfill — fetch all works + SPECTER2 vectors for a resolved author.
+"""Corpus author backfill — fetch all works of a resolved author; S2 vectors follow in the background.
 
 Why this exists: author centroids (the mean SPECTER2 vector of an
 author's works, used by `paper_signal.author_alignment` and by the
@@ -15,14 +15,15 @@ What it does per author:
   3. Upsert each work into `papers` + `publication_authors` using
      the canonical dedup triple (openalex_id → doi →
      (year, normalized_title)).
-  4. For any newly-landed (or previously vector-less) paper with a
-     DOI or Semantic Scholar ID, batch-fetch the SPECTER2 vector
-     via `fetch_papers_batch(fields='embedding.specter_v2')` and
-     insert into `publication_embeddings`.
-  5. Recompute this author's centroid over ALL their
+  4. Recompute this author's centroid over ALL their
      `publication_embeddings` (corpus-wide, per lesson "feature
      vectors should be built from the widest available ground truth
      for that entity") and UPSERT into `author_centroids`.
+  5. Hand the author's papers that Semantic Scholar can be asked about now
+     (new works, stored works without an S2 vector) to the S2 dispatcher,
+     which asks for their metadata and SPECTER2 vectors in the background.
+     The operation is done when OpenAlex has answered and the works are
+     stored (ledger 120 step 6).
 
 The batch variant walks every author with a resolved OpenAlex ID and no settled
 works-fetch outcome in `author_enrichment_status` (source `openalex`, purpose
@@ -41,11 +42,10 @@ import logging
 import sqlite3
 import threading
 from collections import Counter
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from typing import Any
 
-from alma.ai.embedding_sources import EMBEDDING_SOURCE_SEMANTIC_SCHOLAR
 from alma.core.author_identity import canonical_author_oid
 from alma.core.author_record import AuthorRecord
 from alma.core.db_write import (
@@ -60,17 +60,12 @@ from alma.core.operations.batch_outcome import batch_outcome
 from alma.core.paper_groups import is_standalone_paper
 from alma.core.sql_helpers import standalone_paper_sql
 from alma.core.utils import (
-    canonical_lookup_doi,
     normalize_openalex_id,
 )
 from alma.discovery import semantic_scholar
 from alma.openalex import client as openalex_client
 
 logger = logging.getLogger(__name__)
-
-
-_S2_BATCH_SIZE = 100
-_VECTOR_FIELDS = "paperId,externalIds,embedding.specter_v2"
 
 
 def _settle_works_outcome(
@@ -651,286 +646,64 @@ def recompute_author_centroids(
     return summary
 
 
-def _fetch_missing_s2_vectors_for_author(
+def _hand_s2_work_to_dispatcher(
     conn: sqlite3.Connection,
     openalex_id: str,
     *,
-    log: Callable[..., None] | None = None,
-    parent_job_id: str | None = None,
-    skip_paper_ids: Collection[str] = (),
-) -> Counter[str]:
-    """Fetch missing S2/SPECTER2 vectors for one author's local papers.
+    reason: str,
+    parent_job_id: str | None,
+    log: Callable[..., None],
+) -> int:
+    """Wake the S2 dispatcher for the author's papers that are due at S2; return their count.
 
-    ``skip_paper_ids`` are papers another S2 request of the same run already
-    covers: the hydration sweep the backfill schedules asks S2 once for their
-    metadata AND vector (`corpus_rehydrate.papers_the_s2_sweep_will_ask`).
-    They are left out here and counted as ``vectors_in_sweep``, so a new paper
-    is sent to S2 once, not twice (118 defect 39).
+    The follow boundary (ledger 120 step 6): a follow, a deep refresh or a seed
+    is done when OpenAlex has answered and the works are stored; asking
+    Semantic Scholar for their metadata and vectors is background work. The
+    author's papers that S2 can be asked about now (`s2_dispatch.select_due_papers`:
+    new works, stored works without an S2 vector) are handed to the one S2
+    dispatcher with ``parent_job_id`` as their requester, so the operation
+    gets a child row in Activity for each S2 request that carries them.
 
-    A failed S2 request (a 429 from the shared pool, a timeout) defers its
-    papers through the vector owner (`s2_vectors.defer_s2_vector`: retryable,
-    with the provider's retry clock) and books ONE retry sweep for them under
-    ``parent_job_id`` (`s2_vectors.schedule_vector_retry`). The summary counts
-    them as ``vectors_deferred`` (``vectors_rate_limited`` of those after a
-    429), so the caller's outcome says so instead of "0 vectors" (118 ingest
-    defect #12).
+    Called after the works and their outcome are committed: the requester is
+    written in its own write unit (`s2_dispatch.note_requester`). A failed wake
+    is logged and does not fail the operation: the papers stay due and the
+    hydration drain tick wakes the dispatcher for them.
     """
+    from alma.services.s2_dispatch import request_s2_dispatch, select_due_papers
 
-    oid = str(openalex_id or "").strip().lower()
-    summary: Counter[str] = Counter()
-    if not oid:
-        return summary
-    model = semantic_scholar.S2_SPECTER2_MODEL
-    from alma.services.s2_vectors import (
-        TERMINAL_FETCH_STATUSES,
-        _doi_from_s2,
-        _ensure_fetch_status_table,
-        _lookup_ids_for_row,
-        _lookup_key_for_row,
-        _upsert_fetch_status,
-        defer_s2_vector,
-        schedule_vector_retry,
-        store_s2_vector_answer,
-    )
-
-    _ensure_fetch_status_table(conn)
-    terminal_statuses = tuple(sorted(TERMINAL_FETCH_STATUSES))
-    terminal_clause = ",".join("?" for _ in terminal_statuses)
-    pending = conn.execute(
-        f"""
-        SELECT p.id, p.doi, p.semantic_scholar_id
-        FROM publication_authors pa
-        JOIN papers p ON p.id = pa.paper_id
-        LEFT JOIN publication_embedding_fetch_status fs
-         ON fs.paper_id = p.id
-         AND fs.model = ?
-         AND fs.source = ?
-         AND fs.lookup_key = (
-             lower(trim(COALESCE(p.semantic_scholar_id, '')))
-             || '|'
-             || lower(trim(COALESCE(p.doi, '')))
-         )
-        WHERE lower(pa.openalex_id) = ?
-          AND {standalone_paper_sql('p')}
-          AND (
-               COALESCE(NULLIF(TRIM(p.doi), ''), '') <> ''
-            OR COALESCE(NULLIF(TRIM(p.semantic_scholar_id), ''), '') <> ''
-          )
-          AND NOT EXISTS (
-              SELECT 1
-              FROM publication_embeddings pe
-              WHERE pe.paper_id = p.id
-                AND pe.model = ?
-                AND pe.source = ?
-          )
-          AND COALESCE(fs.status, '') NOT IN ({terminal_clause})
-        """,
-        (
-            model,
-            EMBEDDING_SOURCE_SEMANTIC_SCHOLAR,
-            oid,
-            model,
-            EMBEDDING_SOURCE_SEMANTIC_SCHOLAR,
-            *terminal_statuses,
-        ),
-    ).fetchall()
-
-    lookups: list[tuple[str, str]] = []
-    pending_by_id: dict[str, sqlite3.Row] = {}
-    bad_doi_rows: list[sqlite3.Row] = []
-    skip = {str(pid) for pid in skip_paper_ids}
-    for row in pending:
-        paper_id = str(row["id"])
-        if paper_id in skip:
-            summary["vectors_in_sweep"] += 1
-            continue
-        pending_by_id[paper_id] = row
-        lookup_ids = _lookup_ids_for_row(row)
-        if lookup_ids:
-            # Preserve the previous one-request-per-paper author budget:
-            # prefer S2 id, fall back to a validated DOI.
-            lookups.append((paper_id, lookup_ids[0]))
-            continue
-        if str(row["doi"] or "").strip():
-            bad_doi_rows.append(row)
-
-    # Write the bad_local_doi statuses through the writer GATE before the first
-    # S2 call. Gating matters twice over: BEGIN IMMEDIATE (not a raw DEFERRED
-    # commit that loses the lock-upgrade race under concurrency → "database is
-    # locked"), and the section closes before any network, so the writer lock is
-    # never held across the chunk loop's minutes-long S2 rate-limit / 429 backoff
-    # (the original "database is locked" root cause, verified live 2026-06-05).
-    if bad_doi_rows:
-        with write_section(conn, label="author vectors: bad_local_doi"):
-            for row in bad_doi_rows:
-                _upsert_fetch_status(
-                    conn,
-                    row=row,
-                    model=model,
-                    status="bad_local_doi",
-                    reason=(
-                        "Local DOI fails registry-shape regex; fix the import "
-                        "or rerun hydration to rewrite the DOI before retrying."
-                    ),
-                    lookup_ids=[],
-                    lookup_key=_lookup_key_for_row(row),
-                )
-                summary["bad_local_doi"] += 1
-    if not lookups:
-        return summary
-
-    if log is not None:
-        log(
-            "fetch_vectors",
-            f"Fetching SPECTER2 vectors for {len(lookups)} author paper(s)",
-            processed=0,
-            total=len(lookups),
+    paper_ids = [
+        str(row["paper_id"])
+        for row in conn.execute(
+            "SELECT DISTINCT paper_id FROM publication_authors WHERE lower(openalex_id) = ?",
+            (str(openalex_id or "").strip().lower(),),
         )
-    vectors_found = 0
-    deferred_ids: list[str] = []
-    retry_after = None
-    for chunk_start in range(0, len(lookups), _S2_BATCH_SIZE):
-        chunk = lookups[chunk_start:chunk_start + _S2_BATCH_SIZE]
-        lookup_ids = [lid for _, lid in chunk]
-        try:
-            batch = semantic_scholar.fetch_papers_batch(
-                lookup_ids,
-                fields=_VECTOR_FIELDS,
-                batch_size=_S2_BATCH_SIZE,
-                raise_on_error=True,
-            )
-        except semantic_scholar.SemanticScholarBatchError as exc:
-            logger.warning(
-                "author S2 vector fetch deferred for %s (%d ids): %s",
-                oid,
-                len(lookup_ids),
-                exc,
-            )
-            summary["vector_fetch_errors"] += len(chunk)
-            # Gated write of the deferrals (BEGIN IMMEDIATE, committed on exit).
-            # The section opens AFTER the failed fetch and closes before the
-            # next chunk's S2 call, so the writer lock is never held across a
-            # 429 backoff sleep — the repeat-error path used to keep a raw txn
-            # open across every retry.
-            with write_section(conn, label="author vectors: s2_error"):
-                for paper_id, lookup_id in chunk:
-                    row = pending_by_id.get(paper_id)
-                    if row is None:
-                        continue
-                    clock = defer_s2_vector(conn, row=row, lookup_ids=[lookup_id], exc=exc)
-                    retry_after = clock if retry_after is None else max(retry_after, clock)
-                    deferred_ids.append(paper_id)
-                    summary["vectors_deferred"] += 1
-                    if exc.rate_limited:
-                        summary["vectors_rate_limited"] += 1
-            continue
-        by_lookup = {
-            str(v.get("_requested_id") or "").strip(): v
-            for v in batch.values()
-            if v.get("_requested_id")
-        }
-        by_s2 = {
-            str(v.get("paperId") or "").strip(): v
-            for v in batch.values()
-            if str(v.get("paperId") or "").strip()
-        }
-        by_doi = {
-            doi: v
-            for v in batch.values()
-            if (doi := _doi_from_s2(v))
-        }
-        # Gated write of this chunk's vectors/statuses — opened AFTER the S2
-        # batch fetch above, so the writer lock (BEGIN IMMEDIATE) is held only
-        # for the local writes, never across the network call. The by_* dicts
-        # are in-memory projections of the already-fetched batch.
-        with write_section(conn, label="author vectors: upsert"):
-            for paper_id, lookup_id in chunk:
-                local_row = pending_by_id.get(paper_id)
-                if local_row is None:
-                    continue
-                s2_id = str(local_row["semantic_scholar_id"] or "").strip()
-                doi = canonical_lookup_doi(str(local_row["doi"] or "")) or ""
-                paper = (
-                    by_lookup.get(lookup_id)
-                    or (by_s2.get(s2_id) if s2_id else None)
-                    or (by_doi.get(doi) if doi else None)
-                )
-                if not paper:
-                    summary["vectors_missing"] += 1
-                    _upsert_fetch_status(
-                        conn,
-                        row=local_row,
-                        model=model,
-                        status="unmatched",
-                        reason=(
-                            "Semantic Scholar returned no paper for current "
-                            "DOI/S2 lookup id"
-                        ),
-                        lookup_ids=[lookup_id],
-                        lookup_key=_lookup_key_for_row(local_row),
-                    )
-                    continue
-                # The vector, or S2's "no vector", through the vector owner.
-                outcome = store_s2_vector_answer(conn, row=local_row, paper=paper, lookup_ids=[lookup_id])
-                if outcome == "stored":
-                    vectors_found += 1
-                elif outcome == "missing_vector":
-                    summary["vectors_missing"] += 1
-                elif outcome == "refused_vector":
-                    summary["vectors_refused"] += 1
-        if log is not None:
-            log(
-                "fetch_vectors",
-                f"Vectors: {vectors_found}/{len(lookups)}",
-                processed=min(chunk_start + _S2_BATCH_SIZE, len(lookups)),
-                total=len(lookups),
-            )
-    summary["vectors_fetched"] = vectors_found
-    if deferred_ids and retry_after is not None:
-        try:
-            retry_job = schedule_vector_retry(
-                deferred_ids, retry_after=retry_after, parent_job_id=parent_job_id
-            )
-        except Exception as exc:  # the deferrals are durable; the drain still finds them
-            logger.warning("author S2 vector retry not booked for %s: %s", oid, exc)
-            retry_job = None
-        if log is not None:
-            log(
-                "vectors_deferred",
-                f"{deferred_vectors_text(summary)}; retry sweep "
-                + (f"{retry_job} booked" if retry_job else "not booked (the hydration drain retries them)"),
-            )
-    return summary
-
-
-def _take_vector_summary(summary: dict[str, Any], vector_summary: Mapping[str, Any]) -> None:
-    """Copy a vector pass's counts into the backfill summary."""
-    for key in (
-        "vectors_fetched",
-        "vectors_missing",
-        "vectors_refused",
-        "vector_fetch_errors",
-        "vectors_deferred",
-        "vectors_rate_limited",
-        "vectors_in_sweep",
-    ):
-        summary[key] = int(vector_summary.get(key) or 0)
-
-
-def deferred_vectors_text(summary: Mapping[str, Any]) -> str:
-    """``"N vectors deferred (rate limited)"`` for a vector summary, or ``""``.
-
-    The one wording for an outcome line, so a job that got 429s never reads
-    as "0 vectors" and done.
-    """
-    deferred = int(summary.get("vectors_deferred") or 0)
-    if not deferred:
-        return ""
-    limited = int(summary.get("vectors_rate_limited") or 0)
-    cause = "rate limited" if limited == deferred else (
-        f"{limited} rate limited" if limited else "Semantic Scholar did not answer"
+    ]
+    # No papers: nothing to ask (an empty target would select every due paper).
+    if not paper_ids:
+        return 0
+    due: list[str] = []
+    try:
+        due = [
+            str(row["id"])
+            for row in select_due_papers(conn, limit=None, target_paper_ids=paper_ids)
+        ]
+        if not due:
+            return 0
+        job_id = request_s2_dispatch(reason=reason, parent_job_id=parent_job_id, paper_ids=due)
+    except Exception as exc:
+        logger.warning("S2 dispatcher not woken for %s: %s", openalex_id, exc)
+        log(
+            "s2_request_failed",
+            f"Semantic Scholar not woken for the author's papers ({type(exc).__name__}: {exc}); "
+            "the hydration drain asks them later",
+        )
+        return 0
+    log(
+        "s2_requested",
+        f"{len(due)} paper(s) handed to the Semantic Scholar dispatcher"
+        + (f" ({job_id})" if job_id else ""),
     )
-    return f"{deferred} vector{'s' if deferred != 1 else ''} deferred ({cause})"
+    return len(due)
 
 
 # -- backfill runner (per author) ------------------------------------
@@ -943,7 +716,11 @@ def refresh_author_works_and_vectors(
     full_refetch: bool = False,
     profile_cache: dict[str, AuthorRecord] | None = None,
 ) -> dict:
-    """Fetch all works + SPECTER2 vectors for one author.
+    """Fetch all works of one author; hand their S2 work to the dispatcher.
+
+    Done when OpenAlex has answered and the works are stored: the S2 metadata
+    and vectors of the author's papers are asked in the background by the S2
+    dispatcher, under this operation's job (`_hand_s2_work_to_dispatcher`).
 
     `ctx` is an optional log-step forwarder (see lesson "Activity
     progress must push to operation_status"): if present, calls
@@ -970,13 +747,7 @@ def refresh_author_works_and_vectors(
         "works_fetched": 0,
         "papers_new": 0,
         "papers_updated": 0,
-        "vectors_fetched": 0,
-        "vectors_missing": 0,
-        "vectors_refused": 0,
-        "vector_fetch_errors": 0,
-        "vectors_deferred": 0,
-        "vectors_rate_limited": 0,
-        "vectors_in_sweep": 0,
+        "s2_requested": 0,
         "centroid_updated": False,
         "skipped": False,
         # Pass the OpenAlex profile we already fetched in Phase 1 back to
@@ -1045,13 +816,6 @@ def refresh_author_works_and_vectors(
                 processed=declared,
                 total=declared,
             )
-            vector_summary = _fetch_missing_s2_vectors_for_author(
-                conn,
-                oid_norm,
-                log=_log,
-                parent_job_id=job_id_of(ctx),
-            )
-            _take_vector_summary(summary, vector_summary)
             # Still refresh the centroid — embeddings may have just arrived.
             _settle_works_outcome(
                 conn,
@@ -1060,6 +824,10 @@ def refresh_author_works_and_vectors(
                 reason=f"already hold {existing_count}/{declared} declared works",
                 summary=summary,
                 log=_log,
+            )
+            # Stored works still without S2 data go to the dispatcher.
+            summary["s2_requested"] = _hand_s2_work_to_dispatcher(
+                conn, oid_norm, reason="author_backfill", parent_job_id=job_id_of(ctx), log=_log
             )
             return summary
 
@@ -1125,46 +893,22 @@ def refresh_author_works_and_vectors(
         write_in_timed_sections(conn, works, _write_work, label="author_backfill works upsert")
 
         # Phase 4: route newly-inserted works through the CENTRAL enrichment
-        # ledger so they get abstract recovery → S2 metadata and vector → local
-        # fill like every other entry path (task 47 Phase 9). Batched: the
-        # writer enqueued them already; this is the run's ONE sweep. The sweep
-        # is idempotent (fixed key) and enqueue only writes pending rows for
-        # genuinely-missing fields, so fully-hydrated works cost nothing.
-        #
-        # Which of them the sweep's S2 call covers is read BEFORE the sweep is
-        # scheduled (it may start at once and move their ledger rows).
-        in_sweep: set[str] = set()
+        # ledger so they get abstract recovery and metadata like every other
+        # entry path (task 47 Phase 9). Batched: the writer enqueued them
+        # already; this is the run's ONE sweep. The sweep is idempotent (fixed
+        # key) and enqueue only writes pending rows for genuinely-missing
+        # fields, so fully-hydrated works cost nothing.
         if new_paper_ids:
             try:
-                from alma.services.corpus_rehydrate import (
-                    papers_the_s2_sweep_will_ask,
-                    schedule_pending_hydration_sweep,
-                )
+                from alma.services.corpus_rehydrate import schedule_pending_hydration_sweep
 
-                covered = papers_the_s2_sweep_will_ask(conn, new_paper_ids)
-                sweep_job = schedule_pending_hydration_sweep(
+                schedule_pending_hydration_sweep(
                     reason="author_backfill",
                     target_paper_ids=new_paper_ids,
                     parent_job_id=job_id_of(ctx),
                 )
-                # No sweep, no cover: the vector pass below keeps those papers.
-                in_sweep = covered if sweep_job else set()
             except Exception as exc:
                 _log("enrich_enqueue_skipped", f"Author enrichment enqueue skipped: {exc}")
-
-        # Phase 4.5: papers still missing an S2-sourced SPECTER2 vector that the
-        # sweep does NOT cover (works that were already stored, light-tier
-        # works) are fetched here. One S2 request per paper: what the sweep
-        # asks is left to the sweep. The vector model is always Semantic
-        # Scholar's SPECTER2 model, not the app's active provider model.
-        vector_summary = _fetch_missing_s2_vectors_for_author(
-            conn,
-            oid_norm,
-            log=_log,
-            parent_job_id=job_id_of(ctx),
-            skip_paper_ids=in_sweep,
-        )
-        _take_vector_summary(summary, vector_summary)
 
         # Phase 5: record the works outcome, then recompute the centroid — as
         # two separate gated units (see `_settle_works_outcome`).
@@ -1176,6 +920,11 @@ def refresh_author_works_and_vectors(
             reason=f"fetched {summary['works_fetched']} works",
             summary=summary,
             log=_log,
+        )
+        # Phase 6: the S2 metadata and vectors of the author's papers (new
+        # works, stored works without an S2 vector) are background work.
+        summary["s2_requested"] = _hand_s2_work_to_dispatcher(
+            conn, oid_norm, reason="author_backfill", parent_job_id=job_id_of(ctx), log=_log
         )
         return summary
     except Exception as exc:
@@ -1323,6 +1072,7 @@ def seed_papers_for_author(
     *,
     target_papers: int = SEED_TARGET_PAPERS,
     log: Callable[..., None] | None = None,
+    parent_job_id: str | None = None,
 ) -> dict:
     """Land an author's most-cited OWN papers so they gain a semantic position.
 
@@ -1343,6 +1093,8 @@ def seed_papers_for_author(
     and stay invisible, which is the failure this function exists to remove.
 
     Papers land as `status='tracked'` (corpus context, never Library — D2/D4).
+    Their S2 vectors are asked by the S2 dispatcher in the background, with
+    ``parent_job_id`` (the operation that seeds) as their requester.
 
     Returns a summary dict; never raises on upstream failure.
     """
@@ -1361,7 +1113,7 @@ def seed_papers_for_author(
         "papers_landed": 0,
         "first_author_used": 0,
         "topped_up": 0,
-        "vectors_fetched": 0,
+        "s2_requested": 0,
         "skipped": False,
         "reason": "",
     }
@@ -1562,12 +1314,11 @@ def seed_papers_for_author(
         return summary
 
     # Vectors are what actually buy the map position — a paper with no embedding
-    # leaves the author exactly as unplaceable as before.
-    try:
-        vectors = _fetch_missing_s2_vectors_for_author(conn, oid_norm, log=None)
-        summary["vectors_fetched"] = int(vectors.get("vectors_fetched") or 0)
-    except Exception as exc:  # noqa: BLE001 — a vector miss must not lose the papers
-        logger.warning("seed: vector fetch failed for %s: %s", oid_norm, exc)
+    # leaves the author exactly as unplaceable as before. The S2 dispatcher asks
+    # for them in the background; the co-author centroids follow its writes.
+    summary["s2_requested"] = _hand_s2_work_to_dispatcher(
+        conn, oid_norm, reason="author_seed", parent_job_id=parent_job_id, log=_log
+    )
 
     try:
         summary["centroid_updated"] = refresh_author_centroid(
@@ -1638,7 +1389,7 @@ def backfill_all_resolved_authors(
         "processed": 0,
         "skipped": 0,
         "papers_new": 0,
-        "vectors_fetched": 0,
+        "s2_requested": 0,
         "centroids_updated": 0,
         "centroid_failures": 0,
         "failures": 0,
@@ -1671,7 +1422,7 @@ def backfill_all_resolved_authors(
         if per.get("skipped"):
             summary["skipped"] += 1
         summary["papers_new"] += int(per.get("papers_new") or 0)
-        summary["vectors_fetched"] += int(per.get("vectors_fetched") or 0)
+        summary["s2_requested"] += int(per.get("s2_requested") or 0)
         if per.get("centroid_updated"):
             summary["centroids_updated"] += 1
         if per.get("centroid_error"):

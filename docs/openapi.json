@@ -12819,23 +12819,6 @@
             }
           },
           {
-            "name": "request_batch_size",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "integer",
-                  "minimum": 1
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Request Batch Size"
-            }
-          },
-          {
             "name": "x-api-key",
             "in": "header",
             "required": false,
@@ -22171,18 +22154,6 @@
               }
             ],
             "title": "Remembered Manual Limit"
-          },
-          "request_batch_size": {
-            "anyOf": [
-              {
-                "type": "integer",
-                "minimum": 1.0
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Request Batch Size"
           }
         },
         "type": "object",
@@ -23939,18 +23910,6 @@
               }
             ],
             "title": "Max Items"
-          },
-          "request_batch_size": {
-            "anyOf": [
-              {
-                "type": "integer",
-                "minimum": 1.0
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Request Batch Size"
           },
           "scope": {
             "anyOf": [

@@ -3491,6 +3491,7 @@ def seed_thin_suggestion_authors(
         count_local_papers_for_author,
         seed_papers_for_author,
     )
+    from alma.application.ingest import job_id_of
 
     def _log(step: str, message: str, **progress) -> None:
         if ctx is not None:
@@ -3504,7 +3505,7 @@ def seed_thin_suggestion_authors(
         "thin": 0,
         "seeded": 0,
         "papers_landed": 0,
-        "vectors_fetched": 0,
+        "s2_requested": 0,
         "failures": 0,
         # Under-covered authors this run did NOT reach because `max_seeds` cut
         # it short. Reported so a capped run never reads as "nothing left".
@@ -3542,7 +3543,7 @@ def seed_thin_suggestion_authors(
 
         attempted = 0
         for index, (openalex_id, name) in enumerate(thin, start=1):
-            # Each author costs an OpenAlex works page plus an S2 vector fetch,
+            # Each author costs an OpenAlex works page,
             # so Cancel must land between authors rather than after the batch.
             if is_cancellation_requested is not None and is_cancellation_requested():
                 summary["cancelled"] = True
@@ -3551,7 +3552,7 @@ def seed_thin_suggestion_authors(
                 break
             attempted += 1
             try:
-                result = seed_papers_for_author(conn, openalex_id)
+                result = seed_papers_for_author(conn, openalex_id, parent_job_id=job_id_of(ctx))
             except Exception as exc:  # noqa: BLE001 — one author must not sink the batch
                 logger.warning("suggestion seed failed for %s (%s): %s", name, openalex_id, exc)
                 summary["failures"] += 1
@@ -3561,7 +3562,7 @@ def seed_thin_suggestion_authors(
             if landed:
                 summary["seeded"] += 1
                 summary["papers_landed"] += landed
-                summary["vectors_fetched"] += int(result.get("vectors_fetched") or 0)
+                summary["s2_requested"] += int(result.get("s2_requested") or 0)
             _log(
                 "seed_author",
                 f"{name}: {landed} paper(s) landed",

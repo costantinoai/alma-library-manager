@@ -416,75 +416,6 @@ def _select_openalex_candidates(
     ).fetchall()
 
 
-def _select_s2_candidates(
-    conn: sqlite3.Connection,
-    *,
-    limit: int | None,
-    target_paper_ids: list[str] | tuple[str, ...] | None = None,
-) -> list[sqlite3.Row]:
-    """Pick papers eligible for the batched Semantic Scholar phase.
-
-    Eligibility: has DOI or `semantic_scholar_id`, isn't a canonical
-    duplicate, and the S2 ledger row is missing, stale for a changed
-    lookup, pending, or past its retry clock. The phase exists because
-    S2 carries fields OpenAlex doesn't — `tldr`,
-    `influentialCitationCount` — that the Discovery ranker and
-    PaperCard surfaces actively consume.
-    """
-    params: list[Any] = [S2_SOURCE, METADATA_PURPOSE]
-    target_ids = normalize_id_list(target_paper_ids)
-    target_clause = ""
-    if target_ids:
-        target_clause = f"AND p.id IN ({','.join('?' for _ in target_ids)})"
-        params.extend(target_ids)
-    params.append(_utcnow_iso())
-    # Order of work (owner): Library, reading list and rated papers, then the
-    # Feed's window, then the rest (`work_priority`). S2 refuses about half of
-    # the requests, so what is asked first is what is answered first.
-    from alma.services.work_priority import paper_priority_tier_sql, priority_tier_params
-
-    params.extend(priority_tier_params())
-    limit_clause = ""
-    if limit is not None:
-        params.append(max(1, int(limit)))
-        limit_clause = "LIMIT ?"
-    # The one S2 rule (`s2_dispatch`): which papers S2 can be asked about, and
-    # which of them are due for metadata now.
-    from alma.services.s2_dispatch import s2_channel_sql, s2_metadata_due_sql
-
-    return conn.execute(
-        f"""
-        SELECT
-            p.id,
-            p.title,
-            p.doi,
-            p.semantic_scholar_id,
-            p.pmid,
-            p.pmcid,
-            p.mag_id,
-            p.abstract,
-            es.status AS s2_status
-        FROM papers p
-        LEFT JOIN paper_enrichment_status es
-          ON es.paper_id = p.id
-         AND es.source = ?
-         AND es.purpose = ?
-        WHERE {maintained_paper_sql('p')}
-          {target_clause}
-          AND {s2_channel_sql('p')}
-          AND {s2_metadata_due_sql('es', 'p')}
-        ORDER BY
-            {paper_priority_tier_sql('p')},
-            CASE WHEN COALESCE(NULLIF(TRIM(p.tldr), ''), '') = '' THEN 0 ELSE 1 END,
-            CASE WHEN COALESCE(NULLIF(TRIM(p.abstract), ''), '') = '' THEN 0 ELSE 1 END,
-            COALESCE(p.fetched_at, p.updated_at, p.created_at, '') DESC,
-            p.id ASC
-        {limit_clause}
-        """,
-        params,
-    ).fetchall()
-
-
 def count_corpus_metadata_candidates(conn: sqlite3.Connection) -> int:
     """Distinct papers eligible in ANY corpus-metadata phase (42.3).
 
@@ -658,23 +589,6 @@ def _fetch_openalex_chunk(chunk_ids: list[str]) -> tuple[dict[str, dict], dict[s
         return {}, {wid: f"OpenAlex returned HTTP {resp.status_code}" for wid in ids}, 1
 
     return _request(clean_ids)
-
-
-def papers_the_s2_sweep_will_ask(
-    conn: sqlite3.Connection, paper_ids: list[str] | tuple[str, ...] | set[str]
-) -> set[str]:
-    """Of ``paper_ids``, those the sweep's Semantic Scholar phase will ask.
-
-    The sweep's own candidate rule answers (`_select_s2_candidates`), so a
-    caller cannot drift from it. That one S2 call carries the paper's vector
-    with its metadata: a caller about to schedule the sweep for these papers
-    must not ask S2 for their vector itself (118 defect 39: every new paper of
-    a followed author was sent to S2 twice).
-    """
-    ids = [str(pid).strip() for pid in paper_ids if str(pid or "").strip()]
-    if not ids:
-        return set()
-    return {str(row["id"]) for row in _select_s2_candidates(conn, limit=None, target_paper_ids=ids)}
 
 
 def _select_crossref_abstract_candidates(

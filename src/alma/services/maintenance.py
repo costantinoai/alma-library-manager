@@ -18,14 +18,14 @@ that same ``operation_key``, so a Run-now can never double-fire alongside a
 manual job already in flight.
 
 Pure orchestration + reads — no new tables. Per-task config lives in
-``discovery_settings`` under four separated, validated keys:
+``discovery_settings`` under three separated, validated keys:
 ``maintenance.<key>.auto_enabled`` (idle-healer opt-in; never true for a
 destructive task), ``maintenance.<key>.auto_daily_cap`` (unattended units per
-UTC day), ``maintenance.<key>.remembered_manual_limit`` (the visible Run-now
-default), and ``maintenance.<key>.request_batch_size`` (upstream payload size,
-overridable ops only). The ambiguous legacy ``enabled`` / ``daily_cap`` /
-``batch_size`` keys are migrated once at startup by ``migrate_maintenance_config``
-and then deleted; forward code reads only the four current keys.
+UTC day) and ``maintenance.<key>.remembered_manual_limit`` (the visible Run-now
+default). The size of an upstream request is the task's own, not a setting.
+The ambiguous legacy ``enabled`` / ``daily_cap`` / ``batch_size`` keys are
+migrated once at startup by ``migrate_maintenance_config`` and then deleted;
+forward code reads only the three current keys.
 """
 
 from __future__ import annotations
@@ -49,7 +49,6 @@ from alma.core.operations.batch_outcome import batch_outcome
 from alma.core.time import utcnow
 from alma.services import health as health_service
 from alma.services.maintenance_contracts import (
-    BatchSpec,
     MaintenanceAssessmentError,
     MaintenanceRunPlan,
     MaintenanceRunSpec,
@@ -366,25 +365,27 @@ def _run_collapse_duplicate_identity(job_id: str, cap: int, target_paper_ids=Non
 class _ProgressCtx:
     """Minimal ``ctx`` adapter forwarding a service's ``log_step`` progress to
     the Activity row, so batch runners written for the route layer report
-    processed/total under the maintenance envelope without bespoke wiring."""
+    processed/total under the maintenance envelope without bespoke wiring.
+    ``job_id`` is public: work the service hands on names this job as its
+    parent (`ingest.job_id_of`)."""
 
     def __init__(self, job_id: str, set_job_status: Callable[..., Any], add_job_log: Callable[..., Any]):
-        self._job_id = job_id
+        self.job_id = job_id
         self._set = set_job_status
         self._log = add_job_log
 
     def log_step(self, step: str, *, message: str | None = None, processed=None, total=None, **_: Any) -> None:
         fields = {k: v for k, v in {"processed": processed, "total": total}.items() if v is not None}
         if fields:
-            self._set(self._job_id, **fields)
+            self._set(self.job_id, **fields)
         if message:
-            self._log(self._job_id, message, step=step)
+            self._log(self.job_id, message, step=step)
 
 
 def _run_author_works(job_id: str, cap: int, target_paper_ids=None, params=None):
     """Author works expansion (step 3): paginate + upsert each resolved author's
-    OpenAlex works (and the S2 vectors / centroid they imply). Bounded by `cap`
-    authors. Distinct from `author_metadata` (identity/profile fill) and
+    OpenAlex works (and the centroid they imply; their S2 vectors go to the S2
+    dispatcher). Bounded by `cap` authors. Distinct from `author_metadata` (identity/profile fill) and
     `author_centroids` (centroid-only recompute)."""
     from alma.api.deps import _db_path
     from alma.api.scheduler import add_job_log, is_cancellation_requested, set_job_status
@@ -867,24 +868,6 @@ def _count_title_resolution_eligible(conn: sqlite3.Connection, params=None) -> i
     return int(count_remaining_eligible(conn) or 0)
 
 
-def _s2_vector_batch_maximum() -> int:
-    """Largest S2 vector batch (in papers) that fits BOTH `/paper/batch` caps.
-
-    Read from `services.s2_vectors`, which derives it from the transport's own
-    `plan_paper_batch`. Declaring a literal here is what let the Settings slider
-    offer a value the runner would then silently clamp.
-    """
-    from alma.services.s2_vectors import max_vector_chunk_papers
-
-    return max_vector_chunk_papers()
-
-
-def _s2_vector_batch_default() -> int:
-    from alma.services.s2_vectors import DEFAULT_VECTOR_CHUNK_PAPERS
-
-    return min(DEFAULT_VECTOR_CHUNK_PAPERS, _s2_vector_batch_maximum())
-
-
 # --------------------------------------------------------------------------
 # Task registry
 # --------------------------------------------------------------------------
@@ -968,18 +951,6 @@ REGISTRY: dict[str, MaintenanceTask] = {
             max_manual_limit=5_000,
             default_auto_daily_cap=500,
             auto_chunk_size=200,
-            # Bounds are DERIVED from the transport, not declared here. A second
-            # hard-coded copy (`default=250, maximum=500`) let the Settings
-            # slider offer 500 while `eta`/the runner clamped to the byte-safe
-            # ceiling, so the estimate and the queued preflight disagreed. The
-            # unit is papers: `/paper/batch` caps a response at 10 MB and one
-            # vector-bearing row is ~19 KB, so the payload binds before the
-            # 500-lookup-id cap does.
-            request_batch=BatchSpec(
-                MaintenanceUnit.PAPER,
-                default=_s2_vector_batch_default(),
-                maximum=_s2_vector_batch_maximum(),
-            ),
             sources=(SOURCE_SEMANTIC_SCHOLAR,),
         ),
         MaintenanceTask(
@@ -1798,25 +1769,6 @@ def get_task_manual_limit(conn: sqlite3.Connection, task: MaintenanceTask) -> in
     )
 
 
-def get_task_request_batch_size(
-    conn: sqlite3.Connection, task: MaintenanceTask
-) -> int | None:
-    """The exact upstream lookup-ID payload size used by ETA and runner.
-
-    Invalid persisted values are not clamped. Startup migration corrects legacy
-    rows; a later corrupt/manual edit falls back to the declared default.
-    """
-    if task.request_batch is None:
-        return None
-    return _read_validated_int(
-        conn,
-        _setting_key(task.key, "request_batch_size"),
-        default=task.request_batch.default,
-        minimum=1,
-        maximum=task.request_batch.maximum,
-    )
-
-
 def set_task_config(
     conn: sqlite3.Connection,
     task: MaintenanceTask,
@@ -1824,7 +1776,6 @@ def set_task_config(
     auto_enabled: bool | None = None,
     auto_daily_cap: int | None = None,
     remembered_manual_limit: int | None = None,
-    request_batch_size: int | None = None,
 ) -> None:
     """Persist only validated values; impossible intent is rejected, never clamped."""
     from alma.application.discovery import upsert_setting
@@ -1839,10 +1790,6 @@ def set_task_config(
             task.validate_max_items(remembered_manual_limit)
         except MaintenanceValidationError as exc:
             raise MaintenanceValidationError(str(exc).replace("max_items", "manual_limit")) from exc
-    if request_batch_size is not None:
-        if task.request_batch is None:
-            raise MaintenanceValidationError(f"{task.key} has no configurable request batch")
-        task.request_batch.validate(request_batch_size)
 
     def _persist() -> None:
         if auto_enabled is not None:
@@ -1858,12 +1805,6 @@ def set_task_config(
                 conn,
                 _setting_key(task.key, "remembered_manual_limit"),
                 str(remembered_manual_limit),
-            )
-        if request_batch_size is not None:
-            upsert_setting(
-                conn,
-                _setting_key(task.key, "request_batch_size"),
-                str(request_batch_size),
             )
 
     run_write_unit(conn, _persist, label=f"maintenance config {task.key}")
@@ -1888,7 +1829,6 @@ def migrate_maintenance_config(conn: sqlite3.Connection) -> list[dict[str, Any]]
         legacy = {
             "enabled": _read_raw_setting(conn, _setting_key(task.key, "enabled")),
             "daily_cap": _read_raw_setting(conn, _setting_key(task.key, "daily_cap")),
-            "batch_size": _read_raw_setting(conn, _setting_key(task.key, "batch_size")),
         }
 
         if _read_raw_setting(conn, _setting_key(task.key, "auto_enabled")) is None:
@@ -1911,13 +1851,6 @@ def migrate_maintenance_config(conn: sqlite3.Connection) -> list[dict[str, Any]]
         if _read_raw_setting(conn, _setting_key(task.key, "remembered_manual_limit")) is None:
             value = _legacy_int(legacy["daily_cap"], task.default_manual_limit, task.max_manual_limit)
             upsert_setting(conn, _setting_key(task.key, "remembered_manual_limit"), str(value))
-        if task.request_batch is not None and _read_raw_setting(
-            conn, _setting_key(task.key, "request_batch_size")
-        ) is None:
-            value = _legacy_int(
-                legacy["batch_size"], task.request_batch.default, task.request_batch.maximum
-            )
-            upsert_setting(conn, _setting_key(task.key, "request_batch_size"), str(value))
 
         delete_discovery_settings(
             conn,
@@ -2036,18 +1969,11 @@ def _validated_spec(task: MaintenanceTask, spec: MaintenanceRunSpec) -> Maintena
     scope = task.scope.validate(spec.scope) if task.scope is not None else None
     if task.scope is None and spec.scope is not None:
         raise MaintenanceValidationError(f"{task.key} has no scope control")
-    batch = (
-        task.request_batch.validate(spec.request_batch_size)
-        if task.request_batch is not None
-        else None
-    )
-    if task.request_batch is None and spec.request_batch_size is not None:
-        raise MaintenanceValidationError(f"{task.key} has no configurable request batch")
     if spec.dry_run and not task.supports_dry_run:
         raise MaintenanceValidationError(f"{task.key} does not support dry-run")
     if spec.force and not task.supports_force:
         raise MaintenanceValidationError(f"{task.key} does not support force")
-    return spec.model_copy(update={"scope": scope, "request_batch_size": batch})
+    return spec.model_copy(update={"scope": scope})
 
 
 def plan_task(
@@ -2116,7 +2042,6 @@ def plan_task(
         selected,
         openalex_authed=openalex_authed,
         s2_authed=s2_authed,
-        batch_size=validated.request_batch_size,
     )
     expected_requests = {str(eta["source"]): int(eta["requests"])} if eta else {}
     from alma.core.provider_quota import forecast_operation_quota
@@ -2168,12 +2093,11 @@ def _task_budget(
     *,
     health_payload: dict[str, Any] | None = None,
     params: dict[str, Any] | None = None,
-    batch_size: int | None = None,
     target_paper_ids: list[str] | None = None,
     limit: int | None = None,
     allow_unknown: bool = False,
 ) -> dict[str, Any]:
-    """Canonical pending/batch/ETA budget for maintenance UI and launches."""
+    """Canonical pending/ETA budget for maintenance UI and launches."""
     from alma.services.eta import detect_auth, estimate_eta
 
     effective = {**default_params(task), **(params or {})}
@@ -2193,13 +2117,6 @@ def _task_budget(
             pending = None
             assessment_error = exc.to_wire()
 
-    if batch_size is not None:
-        if task.request_batch is None:
-            raise MaintenanceValidationError(f"{task.key} has no configurable request batch")
-        batch = task.request_batch.validate(batch_size)
-    else:
-        batch = get_task_request_batch_size(conn, task)
-
     if pending is None:
         return {
             "params": effective,
@@ -2209,7 +2126,6 @@ def _task_budget(
             "assessment_error": assessment_error,
             "run_limit": limit,
             "selected_items": None,
-            "batch_size": batch,
             "eta": None,
             "quota": None,
         }
@@ -2221,7 +2137,6 @@ def _task_budget(
         selected,
         openalex_authed=openalex_authed,
         s2_authed=s2_authed,
-        batch_size=batch,
     )
     expected_requests = {str(eta["source"]): int(eta["requests"])} if eta else {}
     from alma.core.provider_quota import forecast_operation_quota
@@ -2241,7 +2156,6 @@ def _task_budget(
         "assessment_error": None,
         "run_limit": int(limit) if limit is not None else None,
         "selected_items": int(selected),
-        "batch_size": batch,
         "eta": eta,
         "quota": quota_forecast.to_wire() if quota_forecast else None,
     }
@@ -2460,14 +2374,10 @@ def describe_task(
         "candidates_pending": pending,
         "assessment_error": assessment_error,
         "params_spec": params_spec or None,
-        "request_batch_size": budget["batch_size"],
-        "request_batch_default": task.request_batch.default if task.request_batch else None,
-        "request_batch_max": task.request_batch.maximum if task.request_batch else None,
-        "request_batch_unit": task.request_batch.unit.value if task.request_batch else None,
-        # ETA to drain the whole backlog over the network for the DEFAULT params +
-        # the configured batch size (None for local / nothing-pending). Recomputed
-        # each poll (shrinks as work completes); the /estimate endpoint recomputes
-        # it live when the user changes scope or batch size.
+        # ETA to drain the whole backlog over the network for the DEFAULT params
+        # (None for local / nothing-pending). Recomputed each poll (shrinks as
+        # work completes); the /estimate endpoint recomputes it live when the
+        # user changes scope or run limit.
         "eta": budget["eta"],
         "quota": budget["quota"],
         "auto_enabled": get_task_auto_enabled(conn, task),
@@ -2495,24 +2405,20 @@ def estimate_task(
     health_payload: dict[str, Any],
     *,
     params: dict[str, Any] | None = None,
-    batch_size: int | None = None,
 ) -> dict[str, Any]:
-    """Recompute just the pending count + ETA for chosen ``params`` / ``batch_size``
-    (e.g. a different scope or a dragged batch slider), so the UI can refresh the
-    ETA live without re-listing every operation. ``batch_size`` here is the user's
-    in-progress choice (not yet persisted); falls back to the stored config."""
+    """Recompute just the pending count + ETA for chosen ``params`` (e.g. a
+    different scope), so the UI can refresh the ETA live without re-listing
+    every operation."""
     budget = _task_budget(
         conn,
         task,
         health_payload=health_payload,
         params=params,
-        batch_size=batch_size,
     )
     return {
         "key": task.key,
         "params": budget["params"],
         "candidates_pending": budget["candidates_pending"],
-        "request_batch_size": budget["batch_size"],
         "eta": budget["eta"],
         "quota": budget["quota"],
     }
@@ -2736,7 +2642,6 @@ def _maintenance_preflight_payload(
         "candidates_pending": budget["candidates_pending"],
         "run_limit": budget["run_limit"],
         "selected_items": budget["selected_items"],
-        "batch_size": budget["batch_size"],
         "eta": budget["eta"],
     }
 
@@ -2769,14 +2674,7 @@ def _schedule_task(
 
     runner = task.runner
 
-    # Inject the configured batch size so the runner uses the SAME value the ETA
-    # was computed from (overridable ops only; None for fixed-batch ops). Run-now
-    # and the healer both flow through here, so both honor the override.
-    run_params = dict(params or {})
-    batch = get_task_request_batch_size(conn, task)
-    if batch is not None and "batch_size" not in run_params:
-        run_params["batch_size"] = batch
-    run_params = run_params or None
+    run_params = dict(params or {}) or None
     preflight = _maintenance_preflight_payload(
         conn,
         task,
@@ -2841,7 +2739,6 @@ def run_task_now(
             trigger=MaintenanceTrigger.USER,
             target_ids=targets,
             max_items=len(targets) if targets else get_task_manual_limit(conn, task),
-            request_batch_size=legacy.pop("batch_size", None),
             scope=legacy.pop("scope", None),
             dry_run=bool(legacy.pop("dry_run", False)),
             force=bool(legacy.pop("force", False)),
@@ -2901,7 +2798,6 @@ def run_task_now(
             "scope": plan.spec.scope,
             "dry_run": plan.spec.dry_run if task.supports_dry_run else None,
             "force": plan.spec.force if task.supports_force else None,
-            "batch_size": plan.spec.request_batch_size,
         }.items()
         if value is not None
     }

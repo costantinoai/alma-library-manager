@@ -106,11 +106,11 @@ dimensions. Each **RepairCard** shows:
   references / topics / authors / DOI / date / URL, embedding coverage,
   fetchable S2 vectors, locally-computable embeddings, the retry ledger — each
   with a **severity** and a click-through to the affected papers.
-- **The controls to act**, once per operation, as three SEPARATE numbers (no
+- **The controls to act**, once per operation, as two SEPARATE numbers (no
   more "daily cap" doubling as run size): a **manual run limit** (units for one
-  click, sent atomically with Run), an **auto daily cap** (unattended units per
-  UTC day), and a **request batch size** (upstream IDs per HTTP call, endpoint-
-  bounded). Invalid values are **rejected (422), never silently clamped**.
+  click, sent atomically with Run) and an **auto daily cap** (unattended units
+  per UTC day). The size of each upstream request is the operation's own (the
+  most the endpoint takes), not a setting. Invalid values are **rejected (422), never silently clamped**.
   Destructive operations (dedup/merge, orphan GC, library dedup) have **no
   Auto-repair toggle** and require an explicit confirmation before applying.
 - A **cost** tag — *local* (your database), *network* (OpenAlex / Crossref /
@@ -130,9 +130,8 @@ source API's rate limit. The estimate is computed from one rate model
 
 - **auth-aware** — OpenAlex runs ~10 req/s with a key vs ~1 req/s without; a
   Semantic Scholar key buys reliability, not a higher rate (still 1 req/s).
-- **scope- and batch-aware** — it recomputes live as you change an operation's
-  scope or batch size (e.g. `s2_vector` over 569 papers: ~2 s at batch 500, ~3 s
-  at batch 250; `title_resolution` over ~1,800 papers ≈ 30 min at 1 req/s).
+- **scope-aware** — it recomputes live as you change an operation's scope or
+  run limit (e.g. `title_resolution` over ~1,800 papers ≈ 30 min at 1 req/s).
 
 Local SPECTER2 compute shows no ETA — it is fast and not rate-limited.
 
@@ -258,8 +257,8 @@ GET  /api/v1/insights/health                                   # canonical data 
 GET  /api/v1/insights/diagnostics/sections/operational         # system-component states + remediation targets
 GET  /api/v1/health/operations                                 # ordered stages + recommended_next + ops (status, ETA, config, last run)
 GET  /api/v1/health/operations/{key}/estimate?scope=&dry_run=&batch_size=  # scope/batch-aware count + ETA
-POST /api/v1/health/operations/{key}/run                       # run now — atomic spec { max_items?, target_ids?, request_batch_size?, scope?, dry_run?, confirmation_token?, plan_fingerprint? }
-POST /api/v1/health/operations/{key}/config                    # { auto_enabled?, auto_daily_cap?, remembered_manual_limit?, request_batch_size? } — invalid → 422
+POST /api/v1/health/operations/{key}/run                       # run now — atomic spec { max_items?, target_ids?, scope?, dry_run?, confirmation_token?, plan_fingerprint? }
+POST /api/v1/health/operations/{key}/config                    # { auto_enabled?, auto_daily_cap?, remembered_manual_limit? } — invalid → 422
 POST /api/v1/health/operations/{key}/resume                    # lift the 24h cooldown a manual stop left on this task
 GET  /api/v1/health/dimensions/{key}/items                     # affected papers (drilldown, paginated)
 ```

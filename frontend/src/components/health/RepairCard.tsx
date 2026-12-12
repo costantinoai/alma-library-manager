@@ -63,7 +63,6 @@ interface RepairCardProps {
       auto_enabled?: boolean
       auto_daily_cap?: number
       remembered_manual_limit?: number
-      request_batch_size?: number
     },
   ) => void
   /** Lift the cooldown a manual stop put on this task. */
@@ -108,33 +107,23 @@ export function RepairCard({
     typeof scopeSpec?.default === 'string' ? scopeSpec.default : scopeSpec?.options?.[0] ?? ''
   const [scope, setScope] = useState<string>(defaultScope)
 
-  // Per-op API batch size (overridable ops only — e.g. S2 vectors). Local state
-  // for a responsive field; persisted on blur, but the ETA recomputes live as it
-  // changes so the user sees the call count / time drop before committing.
-  const batchOverridable = op.request_batch_max != null
-  const persistedBatch = op.request_batch_size ?? op.request_batch_default ?? 1
-  const [batch, setBatch] = useState<number>(persistedBatch)
-  useEffect(() => setBatch(persistedBatch), [persistedBatch])
-
   // Destructive ops route their Run through an explicit review dialog that
   // carries the backend confirmation token; safe ops run on the single click.
   const [confirmOpen, setConfirmOpen] = useState(false)
 
-  // "Dirty" = the chosen scope/batch differs from what the polled op row reflects,
+  // "Dirty" = the chosen scope/limit differs from what the polled op row reflects,
   // so re-query a live count + ETA instead of using the (cached) row values.
   const scopeDirty = !!scopeSpec && scope !== defaultScope
-  const batchDirty = batchOverridable && batch !== persistedBatch
   const limitDirty = manualLimit !== op.manual_limit
-  const dirty = scopeDirty || batchDirty || limitDirty
+  const dirty = scopeDirty || limitDirty
   const assessmentFailed = op.candidates_pending == null || !!op.assessment_error
   const prerequisiteUnknown = op.blocked_by.some((item) => item.pending == null)
   const estimateQuery = useQuery({
-    queryKey: ['health', 'estimate', op.key, scope, batch, manualLimit],
+    queryKey: ['health', 'estimate', op.key, scope, manualLimit],
     queryFn: () =>
       estimateMaintenanceOperation(op.key, {
         scope: scopeSpec ? scope : undefined,
         max_items: manualLimit,
-        request_batch_size: batchOverridable ? batch : undefined,
       }),
     enabled: dirty && !assessmentFailed && !prerequisiteUnknown,
     staleTime: 30_000,
@@ -150,7 +139,6 @@ export function RepairCard({
 
   const runRequest = (extra?: Partial<MaintenanceRunRequest>): MaintenanceRunRequest => ({
     max_items: manualLimit,
-    request_batch_size: batchOverridable ? batch : undefined,
     scope: scopeSpec ? scope : undefined,
     ...extra,
   })
@@ -383,28 +371,6 @@ export function RepairCard({
               onChange={setAutoCap}
               onBlur={() => {
                 if (autoCap !== op.auto_daily_cap) onConfig(op.key, { auto_daily_cap: autoCap })
-              }}
-              className="min-w-0"
-            />
-          ) : null}
-
-          {batchOverridable ? (
-            <SettingsNumberField
-              label={
-                <span className="inline-flex items-center gap-1">
-                  Batch size
-                  <JargonHint
-                    title="Batch size"
-                    description={`${op.request_batch_unit?.replace(/_/g, ' ') ?? 'lookup IDs'} per upstream request (max ${op.request_batch_max}). This is separate from the total run limit.`}
-                  />
-                </span>
-              }
-              value={batch}
-              min={1}
-              max={op.request_batch_max ?? undefined}
-              onChange={setBatch}
-              onBlur={() => {
-                if (batch !== persistedBatch) onConfig(op.key, { request_batch_size: batch })
               }}
               className="min-w-0"
             />
