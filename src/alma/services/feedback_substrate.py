@@ -51,6 +51,14 @@ SOURCE_BUCKET_WEIGHTS: dict[str, float] = {
 SOURCE_BUCKETS = tuple(SOURCE_BUCKET_WEIGHTS.keys())
 
 
+#: Engagement event types. They record what the user did with a paper and
+#: when, never a verdict: their value carries no ``action``, ``rating`` or
+#: ``signal_value``, so the verdict normaliser reads them as 0 and no scoring
+#: input counts them (``tests/test_ranking_ignores_engagement_events.py``).
+READING_STATUS_EVENT = "reading_status"
+ENGAGEMENT_EVENT_TYPES: tuple[str, ...] = (READING_STATUS_EVENT,)
+
+
 # ---------------------------------------------------------------------------
 # Feedback recording
 # ---------------------------------------------------------------------------
@@ -68,7 +76,8 @@ def record_feedback(
     Args:
         conn: Database connection.
         event_type: One of 'triage_pick', 'swipe', 'rating',
-                    'topic_pref', 'author_pref', 'feed_action'.
+                    'topic_pref', 'author_pref', 'feed_action',
+                    'paper_action', or an ``ENGAGEMENT_EVENT_TYPES`` entry.
         entity_type: 'publication', 'topic', or 'author'.
         entity_id: Identifier for the entity.
         value: JSON-serialisable dict (e.g. ``{"choice": "like"}``).
@@ -179,6 +188,33 @@ def record_feedback(
     # the event + recommendation/profile/propagation writes commit
     # atomically together. No commit here (SQLite write discipline).
     return event_id
+
+
+def record_reading_change(
+    conn: sqlite3.Connection,
+    paper_id: str,
+    *,
+    reading_status: str | None,
+    previous_reading_status: str | None,
+) -> str:
+    """Record one reading-list change of ``paper_id`` (a group root).
+
+    The value holds the new state and the one it replaced, so a replay can undo
+    the change as of a cut, as ``paper_action`` events hold ``previous_*``.
+    Called by ``paper_actions.set_reading_status``, the one writer of the
+    column, inside the caller's write unit. Returns the event id.
+    """
+    return record_feedback(
+        conn,
+        event_type=READING_STATUS_EVENT,
+        entity_type="publication",
+        entity_id=paper_id,
+        value={
+            "reading_status": reading_status,
+            "previous_reading_status": previous_reading_status,
+        },
+        context={"paper_id": paper_id, "acted_at": utcnow().isoformat()},
+    )
 
 
 def _resolve_recommendation_target(
