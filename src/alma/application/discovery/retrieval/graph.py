@@ -17,6 +17,7 @@ from alma.core.sql_helpers import (
 )
 
 from ..ppr import PPR_CACHED_TOP_K, SEED_LIBRARY, SEED_LOVED, compute_ppr_variants
+from ..seed_profile import split_preference_pubs
 from ._common import (
     FAMILY_CITATION,
     LOCAL_PAPER_SELECT,
@@ -43,8 +44,11 @@ def _retrieve_graph_channel(
     if not seed_ids:
         return [], _summary()
 
+    # Direct references follow the positive seeds only: a disliked seed's
+    # reference list says nothing about what the lens wants.
+    positive_ids = [str(seed.get("id")) for seed in split_preference_pubs(seeds)[0] if seed.get("id")]
     direct = _direct_reference_candidates(
-        db, seed_ids, limit=max(limit * 2, 50), collection_lens=collection_lens
+        db, positive_ids, limit=max(limit * 2, 50), collection_lens=collection_lens
     )
     attach_hits(
         direct,
@@ -172,14 +176,20 @@ def _direct_reference_candidates(
     limit: int,
     collection_lens: bool = False,
 ) -> list[dict]:
-    """Works the lens seeds cite, ranked by how many corpus papers cite them.
+    """Works the lens seeds cite, ranked by how many of those seeds cite them.
+
+    Seed support (distinct standalone seeds with a stored edge to the work)
+    orders the lane and gives its score, normalised by the lane's top support;
+    how many corpus papers cite the work only breaks ties, then the work id.
+    A work many seeds cite is what the lens is about; a work the whole corpus
+    cites is merely popular.
 
     Parameters
     ----------
     db : sqlite3.Connection
         Open connection.
     seed_ids : list[str]
-        The lens seed paper ids.
+        The lens's positive seed paper ids (the caller drops disliked seeds).
     limit : int
         The lane's budget of cited works.
     collection_lens : bool
@@ -196,7 +206,7 @@ def _direct_reference_candidates(
         f"""
         SELECT CAST(pr.referenced_work_id AS TEXT) AS rid,
                COUNT(DISTINCT pr.paper_id) AS corpus_overlap,
-               SUM(CASE WHEN pr.paper_id {IN_ID_LIST} THEN 1 ELSE 0 END)
+               COUNT(DISTINCT CASE WHEN pr.paper_id {IN_ID_LIST} THEN pr.paper_id END)
                    AS seed_overlap
         FROM publication_references pr
         WHERE pr.referenced_work_id IN (
@@ -207,7 +217,7 @@ def _direct_reference_candidates(
           AND {standalone_citer_sql("pr.paper_id")}
           AND pr.referenced_work_id NOT IN ({inadmissible_work_ids_sql(collection_lens=collection_lens)})
         GROUP BY pr.referenced_work_id
-        ORDER BY corpus_overlap DESC, seed_overlap DESC, pr.referenced_work_id
+        ORDER BY seed_overlap DESC, corpus_overlap DESC, pr.referenced_work_id
         LIMIT ?
         """,
         [id_list(seed_ids), id_list(seed_ids), max(1, int(limit))],
@@ -217,19 +227,19 @@ def _direct_reference_candidates(
 
     work_ids = [f"W{row['rid']}" for row in rows]
     candidates = _candidates_by_openalex_id(db, work_ids, collection_lens=collection_lens)
-    top_overlap = max(int(row["corpus_overlap"] or 0) for row in rows) or 1
+    top_support = max(int(row["seed_overlap"] or 0) for row in rows) or 1
     out: list[dict] = []
     for row in rows:
         work_id = f"W{row['rid']}"
         candidate = candidates.get(work_id)
         if not candidate:
             continue
-        corpus_overlap = int(row["corpus_overlap"] or 0)
+        seed_support = int(row["seed_overlap"] or 0)
         candidate.update(
             {
-                "score": round(corpus_overlap / top_overlap, 6),
-                "reference_support_count": corpus_overlap,
-                "seed_overlap": int(row["seed_overlap"] or 0),
+                "score": round(seed_support / top_support, 6),
+                "reference_support_count": int(row["corpus_overlap"] or 0),
+                "seed_overlap": seed_support,
                 "source_type": "graph_reference",
                 "source_api": "local",
                 "source_key": "lens_seeds",
