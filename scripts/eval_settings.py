@@ -111,10 +111,7 @@ def _drop_frontier(conn: sqlite3.Connection) -> dict[str, int]:
     read them too, so the primary benchmark removes them before any lane runs.
     The corpus (``papers``, vectors) is untouched: held-out works stay findable.
     """
-    return {
-        "frontier_rows_removed": conn.execute("DELETE FROM discovery_frontier").rowcount,
-        "frontier_edges_removed": conn.execute("DELETE FROM discovery_frontier_edges").rowcount,
-    }
+    return {"frontier_rows_removed": conn.execute("DELETE FROM discovery_frontier").rowcount}
 
 
 TRANSFORMS: dict[str, Callable[[sqlite3.Connection], dict[str, int]]] = {
