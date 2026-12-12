@@ -162,15 +162,17 @@ def local_embed_candidates(
     scope: str,
     model: str,
     limit: int | None = None,
+    offset: int = 0,
     target_paper_ids: list[str] | tuple[str, ...] | None = None,
 ) -> list[sqlite3.Row]:
     """The papers a local run embeds, in the order of work. The one eligibility selector.
 
     Every local fill reads it: the automatic one (the chain, the periodic
-    check) and the manual ones (Settings -> AI, the maintenance repair). Order
-    (owner, `work_priority`): Library, reading list and rated papers, then the
-    Feed's window, then the rest; the newest fetch first inside a tier. Rows
-    carry ``id``, ``title`` and ``abstract``.
+    check) and the manual ones (Settings -> AI, the maintenance repair), and
+    Health lists it page by page (``offset``). Order (owner, `work_priority`):
+    Library, reading list and rated papers, then the Feed's window, then the
+    rest; the newest fetch first inside a tier. Rows carry ``id``, ``title``
+    and ``abstract``.
     """
     from alma.services.work_priority import paper_priority_tier_sql, priority_tier_params
 
@@ -185,9 +187,14 @@ def local_embed_candidates(
         WHERE {where}
         ORDER BY {paper_priority_tier_sql('p')},
                  COALESCE(p.fetched_at, p.updated_at, p.created_at, '') DESC, p.id ASC
-        LIMIT ?
+        LIMIT ? OFFSET ?
         """,
-        [*params, *priority_tier_params(), -1 if limit is None else max(1, int(limit))],
+        [
+            *params,
+            *priority_tier_params(),
+            -1 if limit is None else max(1, int(limit)),
+            max(0, int(offset)),
+        ],
     ).fetchall()
 
 

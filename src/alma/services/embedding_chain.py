@@ -181,29 +181,6 @@ def _count_s2_fetch_candidates(
     return int((row["c"] if row else 0) or 0)
 
 
-def _count_local_specter2_candidates(
-    conn: sqlite3.Connection,
-    *,
-    target_paper_ids: list[str] | tuple[str, ...] | None = None,
-    queued_only: bool = False,
-) -> int:
-    """Papers that local SPECTER2 *can* compute right now (`embeddings.local_embed_candidates`).
-
-    ``queued_only`` (41.3) restricts to the enqueued-never-attempted subset for
-    the Health "queued" split.
-    """
-    from alma.discovery.semantic_scholar import S2_SPECTER2_MODEL
-    from alma.services.embeddings import count_local_embed_candidates
-
-    return count_local_embed_candidates(
-        conn,
-        scope="missing",
-        model=S2_SPECTER2_MODEL,
-        target_paper_ids=target_paper_ids,
-        queued_only=queued_only,
-    )
-
-
 def _schedule_with_envelope(
     *,
     operation_key: str,
@@ -318,6 +295,9 @@ def schedule_post_s2_chain(
     user already opted in by configuring the local provider AND a paper
     was inserted, so there's clear intent.
     """
+    from alma.discovery.semantic_scholar import S2_SPECTER2_MODEL
+    from alma.services.embeddings import count_local_embed_candidates
+
     target_ids = normalize_id_list(target_paper_ids)
     return _schedule_local_run(
         conn,
@@ -326,7 +306,9 @@ def schedule_post_s2_chain(
         job_id_prefix="auto_local_specter2",
         chain_step="local_specter2_fill",
         what="Local SPECTER2 fill",
-        count=lambda: _count_local_specter2_candidates(conn, target_paper_ids=target_ids or None),
+        count=lambda: count_local_embed_candidates(
+            conn, scope="missing", model=S2_SPECTER2_MODEL, target_paper_ids=target_ids or None
+        ),
         chain_id=chain_id,
         trigger_reason=trigger_reason,
         parent_trigger_source=parent_trigger_source,
