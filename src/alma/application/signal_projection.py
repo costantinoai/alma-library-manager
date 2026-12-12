@@ -537,6 +537,12 @@ def compute_paper_verdict_sources(
     provenance: a Discovery branch reads it to learn only from the verdicts
     whose winning statement was given on its own cards (D26).
 
+    One read per taste state: the result is cached through
+    ``cached_taste_value``, so every reader in one refresh (the Library lens's
+    preference inputs, the lens profile's feedback, the branch tastes and the
+    signal map) shares one resolver run instead of repeating its full-table
+    reads.
+
     Parameters
     ----------
     db : sqlite3.Connection
@@ -549,8 +555,22 @@ def compute_paper_verdict_sources(
     Returns
     -------
     dict of str to VerdictSource
-        Every standalone paper's verdict and its source.
+        Every standalone paper's verdict and its source (a copy; the cached
+        value is shared).
     """
+    sources = cached_taste_value(
+        db,
+        "paper_verdict_sources",
+        _build_standalone_verdict_sources,
+        key=(half_life_days, max_age_days),
+    )
+    return dict(sources)
+
+
+def _build_standalone_verdict_sources(
+    db: sqlite3.Connection, half_life_days: float, max_age_days: float
+) -> dict[str, VerdictSource]:
+    """Resolve every paper's verdict and keep the standalone papers' (D15)."""
     sources = load_paper_verdict_sources(
         db, half_life_days=half_life_days, max_age_days=max_age_days
     )
