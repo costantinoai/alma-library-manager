@@ -85,6 +85,49 @@ class ProjectedPaperSignals:
     citation_neighbor: dict[str, float] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class VerdictSource:
+    """A paper's current verdict and the statement that won it.
+
+    ``kind`` names the resolver step that stated it: ``event`` (a feedback
+    event), ``rating`` (the stored stars), ``legacy`` (a recommendation row's
+    action) or ``save`` (membership alone). The provenance fields name the
+    winning record when it carries them: the event's or row's id and time, and
+    the Discovery card it was given on (lens, branch, recommendation). A
+    verdict given outside Discovery, or one from a rating or membership, has
+    none.
+    """
+
+    value: float
+    kind: str
+    event_id: str | None = None
+    created_at: str | None = None
+    lens_id: str | None = None
+    branch_id: str | None = None
+    recommendation_id: str | None = None
+
+
+def _event_source(
+    value: float, kind: str, event_id: Any, created_at: Any, context: Any
+) -> VerdictSource:
+    """A source from a feedback event row, with the card its context names."""
+    card = coerce_stored_value(context)
+    card = card if isinstance(card, dict) else {}
+
+    def text(key: str) -> str | None:
+        return str(card.get(key) or "").strip() or None
+
+    return VerdictSource(
+        value=value,
+        kind=kind,
+        event_id=str(event_id) if event_id is not None else None,
+        created_at=str(created_at) if created_at is not None else None,
+        lens_id=text("lens_id"),
+        branch_id=text("branch_id"),
+        recommendation_id=text("recommendation_id"),
+    )
+
+
 def normalize_feedback_event_value(event_type: str, raw_value: Any = None) -> float:
     """Return a signed preference value in [-1, 1] for one feedback event."""
 
@@ -121,11 +164,6 @@ def normalize_feedback_event_value(event_type: str, raw_value: Any = None) -> fl
     if mapped != 0.0:
         return mapped
     return 0.0
-
-
-def is_visibility_action(action: Any) -> bool:
-    """True for an action that only hides a card (Dismiss): it states no verdict (D6)."""
-    return str(action or "").strip().lower() in _VISIBILITY_ACTIONS
 
 
 def _is_rating_event(raw_value: Any) -> bool:
@@ -169,6 +207,20 @@ def load_paper_verdicts(
     half_life_days: float = _EVENT_HALF_LIFE_DAYS,
     max_age_days: float = _EVENT_MAX_AGE_DAYS,
 ) -> dict[str, float]:
+    """One current verdict per paper: the values of :func:`load_paper_verdict_sources`."""
+    sources = load_paper_verdict_sources(
+        db, paper_ids=paper_ids, half_life_days=half_life_days, max_age_days=max_age_days
+    )
+    return {paper_id: source.value for paper_id, source in sources.items()}
+
+
+def load_paper_verdict_sources(
+    db: sqlite3.Connection,
+    *,
+    paper_ids: list[str] | None = None,
+    half_life_days: float = _EVENT_HALF_LIFE_DAYS,
+    max_age_days: float = _EVENT_MAX_AGE_DAYS,
+) -> dict[str, VerdictSource]:
     """One current verdict per paper, from the first source that states one.
 
     The single owner of "how does the user feel about this paper". Four
@@ -197,8 +249,11 @@ def load_paper_verdicts(
 
     Returns
     -------
-    dict of str to float
-        The signed verdict in [-1, 1] of every paper that has one.
+    dict of str to VerdictSource
+        The signed verdict in [-1, 1] of every paper that has one, with the
+        step and the record that won it, so a reader can tell which Discovery
+        card (if any) supplied the winning statement. An undone event is
+        deleted, so the winner is then whatever stood before it.
     """
     now = datetime.now(timezone.utc)
     verdicts, settled, saved = _event_verdicts(
@@ -246,7 +301,7 @@ def _event_verdicts(
     now: datetime,
     half_life_days: float,
     max_age_days: float,
-) -> tuple[dict[str, float], set[str], set[str]]:
+) -> tuple[dict[str, VerdictSource], set[str], dict[str, VerdictSource]]:
     """Step 1: the newest feedback event that states a verdict, time-decayed.
 
     Rows are read newest first, so a repeated Like is one label and a changed
@@ -262,16 +317,17 @@ def _event_verdicts(
 
     Returns
     -------
-    tuple of (dict of str to float, set of str, set of str)
+    tuple of (dict of str to VerdictSource, set of str, dict of str to VerdictSource)
         The verdicts; every paper whose events settled the question (a
         verdict, a neutral rating, a negative ended by a Save, or an expired
         verdict), for which no later source may speak; and every unsettled
-        paper with a Save event, whose membership step 4 reads.
+        paper with a Save event, with its newest Save, whose membership step
+        4 reads.
     """
     rows = _scoped_rows(
         db,
         """
-        SELECT entity_id, event_type, value, created_at
+        SELECT entity_id, event_type, value, created_at, id, context_json
         FROM feedback_events
         WHERE entity_type IN ('publication', 'paper'){scope}
         ORDER BY created_at DESC, rowid DESC
@@ -279,9 +335,9 @@ def _event_verdicts(
         "entity_id",
         paper_ids,
     )
-    verdicts: dict[str, float] = {}
+    verdicts: dict[str, VerdictSource] = {}
     settled: set[str] = set()
-    saved_since: set[str] = set()
+    saved_since: dict[str, VerdictSource] = {}
     for row in rows:
         paper_id = str(row[0] or "").strip()
         if not paper_id or paper_id in settled:
@@ -289,8 +345,8 @@ def _event_verdicts(
         signal = normalize_feedback_event_value(row[1], row[2])
         # A no-valence event is skipped; a Save among them still ends an older negative.
         if signal == 0.0 and not _is_rating_event(row[2]):
-            if _is_save_event(row[2]):
-                saved_since.add(paper_id)
+            if _is_save_event(row[2]) and paper_id not in saved_since:
+                saved_since[paper_id] = _event_source(SAVE_VERDICT, "save", row[4], row[3], row[5])
             continue
         settled.add(paper_id)
         if signal == 0.0 or (signal < 0.0 and paper_id in saved_since):
@@ -298,13 +354,14 @@ def _event_verdicts(
         age_days = _days_since(row[3], now)
         if age_days is not None and age_days > max_age_days:
             continue
-        verdicts[paper_id] = signal * age_decay(age_days, half_life_days=half_life_days)
-    return verdicts, settled, saved_since - settled
+        value = signal * age_decay(age_days, half_life_days=half_life_days)
+        verdicts[paper_id] = _event_source(value, "event", row[4], row[3], row[5])
+    return verdicts, settled, {pid: save for pid, save in saved_since.items() if pid not in settled}
 
 
 def _rating_verdicts(
     db: sqlite3.Connection, paper_ids: list[str] | None, *, skip: set[str]
-) -> dict[str, float]:
+) -> dict[str, VerdictSource]:
     """Step 2: the stored star rating of every paper no event settled.
 
     A rating is a standing statement (a 5-star paper is still a 5-star paper
@@ -322,14 +379,14 @@ def _rating_verdicts(
         "p.id",
         paper_ids,
     )
-    verdicts: dict[str, float] = {}
+    verdicts: dict[str, VerdictSource] = {}
     for paper_id, rating, kept in rows:
         paper_id = str(paper_id)
         if paper_id in skip:
             continue
         signal = _rating_to_signal(float(rating))
         if signal < 0.0 or (signal > 0.0 and kept):
-            verdicts[paper_id] = signal
+            verdicts[paper_id] = VerdictSource(value=signal, kind="rating")
     return verdicts
 
 
@@ -341,7 +398,7 @@ def _legacy_verdicts(
     now: datetime,
     half_life_days: float,
     max_age_days: float,
-) -> dict[str, float]:
+) -> dict[str, VerdictSource]:
     """Step 3: the newest legacy recommendation action of a paper nothing else judged.
 
     Recommendation feedback from before feedback events lives in
@@ -355,7 +412,7 @@ def _legacy_verdicts(
     rows = _scoped_rows(
         db,
         f"""
-        SELECT r.paper_id, r.user_action, r.action_at
+        SELECT r.paper_id, r.user_action, r.action_at, r.id, r.lens_id, r.branch_id
         FROM recommendations r
         JOIN papers p ON p.id = r.paper_id
         WHERE COALESCE(TRIM(r.user_action), '') <> ''
@@ -365,9 +422,9 @@ def _legacy_verdicts(
         "r.paper_id",
         paper_ids,
     )
-    verdicts: dict[str, float] = {}
+    verdicts: dict[str, VerdictSource] = {}
     judged = set(skip)
-    for paper_id, action, action_at in rows:
+    for paper_id, action, action_at, rec_id, lens_id, branch_id in rows:
         paper_id = str(paper_id)
         signal = _action_to_signal(action)
         if paper_id in judged or signal == 0.0:
@@ -376,18 +433,32 @@ def _legacy_verdicts(
         age_days = _days_since(action_at, now)
         if age_days is not None and age_days > max_age_days:
             continue
-        verdicts[paper_id] = signal * age_decay(age_days, half_life_days=half_life_days)
+        # The row is the card itself: its lens and branch are where it was shown.
+        verdicts[paper_id] = VerdictSource(
+            value=signal * age_decay(age_days, half_life_days=half_life_days),
+            kind="legacy",
+            event_id=str(rec_id),
+            created_at=str(action_at) if action_at is not None else None,
+            lens_id=str(lens_id or "").strip() or None,
+            branch_id=str(branch_id or "").strip() or None,
+            recommendation_id=str(rec_id),
+        )
     return verdicts
 
 
 def _save_verdicts(
-    db: sqlite3.Connection, paper_ids: list[str] | None, *, saved: set[str], skip: set[str]
-) -> dict[str, float]:
+    db: sqlite3.Connection,
+    paper_ids: list[str] | None,
+    *,
+    saved: dict[str, VerdictSource],
+    skip: set[str],
+) -> dict[str, VerdictSource]:
     """Step 4: :data:`SAVE_VERDICT` for a paper whose only statement is membership.
 
     That is a paper with a Save event and nothing that states an opinion, or a
     Library paper at the 3 stars a plain Save stamps. Every earlier step wins
-    over it, and a paper you hid or removed teaches nothing positive (D3).
+    over it, and a paper you hid or removed teaches nothing positive (D3). The
+    source is the paper's newest Save event when it has one.
     """
     # A Library paper at 3 stars is in the Library, so it is not rejected.
     members = _scoped_rows(
@@ -403,7 +474,11 @@ def _save_verdicts(
         "p.id",
         sorted(saved),
     )
-    return {str(row[0]): SAVE_VERDICT for row in (*members, *savers) if str(row[0]) not in skip}
+    return {
+        str(row[0]): saved.get(str(row[0])) or VerdictSource(value=SAVE_VERDICT, kind="save")
+        for row in (*members, *savers)
+        if str(row[0]) not in skip
+    }
 
 
 def compute_paper_signal_map(
@@ -438,19 +513,53 @@ def compute_paper_signal_map(
     dict of str to float
         The signed verdict in [-1, 1] of every standalone paper that has one.
     """
-    verdicts = load_paper_verdicts(db, half_life_days=half_life_days, max_age_days=max_age_days)
-    if not verdicts:
-        return verdicts
+    sources = compute_paper_verdict_sources(
+        db, half_life_days=half_life_days, max_age_days=max_age_days
+    )
+    return {paper_id: source.value for paper_id, source in sources.items()}
+
+
+def compute_paper_verdict_sources(
+    db: sqlite3.Connection,
+    *,
+    half_life_days: float = _EVENT_HALF_LIFE_DAYS,
+    max_age_days: float = _EVENT_MAX_AGE_DAYS,
+) -> dict[str, VerdictSource]:
+    """Each standalone paper's current verdict with the statement that won it.
+
+    :func:`compute_paper_signal_map` with :func:`load_paper_verdict_sources`'
+    provenance: a Discovery branch reads it to learn only from the verdicts
+    whose winning statement was given on its own cards (D26).
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        The database to read.
+    half_life_days : float
+        Half-life of the time decay of event and legacy verdicts.
+    max_age_days : float
+        Age past which an event or legacy verdict has expired.
+
+    Returns
+    -------
+    dict of str to VerdictSource
+        Every standalone paper's verdict and its source.
+    """
+    sources = load_paper_verdict_sources(
+        db, half_life_days=half_life_days, max_age_days=max_age_days
+    )
+    if not sources:
+        return sources
     standalone_ids = {
         str(row[0])
         for row in _scoped_rows(
             db,
             f"SELECT p.id FROM papers p WHERE {standalone_paper_sql_for_db(db, 'p')}{{scope}}",
             "p.id",
-            list(verdicts),
+            list(sources),
         )
     }
-    return {paper_id: value for paper_id, value in verdicts.items() if paper_id in standalone_ids}
+    return {paper_id: source for paper_id, source in sources.items() if paper_id in standalone_ids}
 
 
 def load_projected_paper_signals(

@@ -5,8 +5,8 @@ them (:mod:`.branch_attribution`). This module gives every branch its own taste
 inputs, so a verdict given in one branch cannot tilt another:
 
 * :func:`verdict_branches` says which branch each verdict belongs to: the branch
-  of the Discovery card it was given on, else the branch whose seeds hold the
-  paper, else none (the lens-wide route).
+  of the Discovery card its winning statement was given on, else the branch
+  whose seeds hold the paper, else none (the lens-wide route).
 * :func:`branch_tastes` collects each branch's documents and verdicts.
 * :func:`branch_scoring_contexts` turns them into the scoring inputs of the
   branches that own candidates, through the same owners the lens uses
@@ -22,9 +22,8 @@ import sqlite3
 from dataclasses import dataclass, replace
 from typing import Any
 
-from alma.application.signal_projection import compute_paper_signal_map, is_visibility_action
-from alma.core.keywords import coerce_stored_value
-from alma.core.sql_helpers import POSITIVE_RATING
+from alma.application.signal_projection import VerdictSource, compute_paper_verdict_sources
+from alma.core.sql_helpers import IN_ID_LIST, POSITIVE_RATING, id_list
 
 from .citation_fabric import build_citation_fabric_maps, seed_support_counts
 from .offline_measure import build_profile_inputs
@@ -49,69 +48,84 @@ class BranchTaste:
 
 
 def verdict_branches(
-    db: sqlite3.Connection, lens_id: str, branches: list[dict]
+    db: sqlite3.Connection,
+    lens_id: str,
+    branches: list[dict],
+    sources: dict[str, VerdictSource],
 ) -> dict[str, str | None]:
-    """Which branch of this lens each paper's verdict belongs to.
+    """Which branch of this lens each current verdict belongs to.
 
-    1. A paper with Discovery actions in this lens (feedback events whose
-       context names the lens, or a recommendation row of the lens with an
-       action) belongs to the branch of those cards when exactly one branch
-       showed it; a card shown lens-wide or ambiguously (no branch id), or cards
-       of two branches, give no branch. A Dismiss is not a verdict (D6) and is
-       not counted.
-    2. Otherwise a seed belongs to the branch whose members hold it, so a Like
-       given in the Library or the Feed trains that branch.
-    3. Otherwise the paper belongs to no branch.
+    Only the statement that WON the verdict counts (``sources``, from the one
+    resolver), never an older exposure: a Dislike on an A card later replaced
+    by a Like in the Library or on a B card is not A's, and when a winning
+    event is undone the verdict follows whatever wins after it.
+
+    1. The winner was given on a card of THIS lens (its event or legacy row
+       names the lens, directly or through its recommendation): the card's
+       branch. A card shown lens-wide or ambiguously has no branch, so its
+       verdict trains none.
+    2. Otherwise (a Library or Feed action, a rating, membership, another
+       lens): the branch whose seeds hold the paper, when exactly one does.
+    3. Otherwise no branch.
 
     Parameters
     ----------
     db : sqlite3.Connection
-        The database to read.
+        The database to read (cards known only by their recommendation id).
     lens_id : str
         The lens.
     branches : list of dict
         The lens's branches, each with ``id`` and ``_seed_ids``.
+    sources : dict of str to VerdictSource
+        Each paper's current verdict and its winning statement
+        (``signal_projection.compute_paper_verdict_sources``).
 
     Returns
     -------
     dict of str to (str or None)
         Paper id to its branch id, or None for the lens-wide route, for every
-        paper with a Discovery action in this lens or a seed membership.
+        paper in ``sources``.
     """
-    shown_in: dict[str, set[str]] = {}
-    for paper_id, raw_value, branch_id in db.execute(
-        """
-        SELECT entity_id, value, json_extract(context_json, '$.branch_id')
-        FROM feedback_events
-        WHERE entity_type IN ('publication', 'paper')
-          AND json_valid(context_json)
-          AND json_extract(context_json, '$.lens_id') = ?
-        """,
-        (lens_id,),
-    ).fetchall():
-        value = coerce_stored_value(raw_value)
-        action = value.get("action") if isinstance(value, dict) else None
-        if not is_visibility_action(action):
-            shown_in.setdefault(str(paper_id), set()).add(str(branch_id or ""))
-    for paper_id, branch_id, action in db.execute(
-        """
-        SELECT paper_id, branch_id, user_action
-        FROM recommendations
-        WHERE lens_id = ? AND COALESCE(TRIM(user_action), '') <> ''
-        """,
-        (lens_id,),
-    ).fetchall():
-        if not is_visibility_action(action):
-            shown_in.setdefault(str(paper_id), set()).add(str(branch_id or ""))
-
-    owner: dict[str, str | None] = {
-        paper_id: next(iter(cards)) if len(cards) == 1 and "" not in cards else None
-        for paper_id, cards in shown_in.items()
-    }
+    holders: dict[str, set[str]] = {}
     for branch in branches:
         for seed_id in branch.get("_seed_ids") or []:
-            owner.setdefault(str(seed_id), str(branch["id"]))
+            holders.setdefault(str(seed_id), set()).add(str(branch["id"]))
+    cards = _cards_by_recommendation(db, sources)
+
+    owner: dict[str, str | None] = {}
+    for paper_id, source in sources.items():
+        card_lens, card_branch = (source.lens_id, source.branch_id)
+        if card_lens is None and source.recommendation_id in cards:
+            card_lens, card_branch = cards[source.recommendation_id]
+        if card_lens == lens_id:
+            owner[paper_id] = card_branch or None
+            continue
+        held_by = holders.get(paper_id, set())
+        owner[paper_id] = next(iter(held_by)) if len(held_by) == 1 else None
     return owner
+
+
+def _cards_by_recommendation(
+    db: sqlite3.Connection, sources: dict[str, VerdictSource]
+) -> dict[str, tuple[str | None, str | None]]:
+    """Lens and branch of the cards a winning event names only by recommendation id."""
+    rec_ids = sorted(
+        {
+            source.recommendation_id
+            for source in sources.values()
+            if source.lens_id is None and source.recommendation_id
+        }
+    )
+    if not rec_ids:
+        return {}
+    rows = db.execute(
+        f"SELECT id, lens_id, branch_id FROM recommendations WHERE id {IN_ID_LIST}",
+        (id_list(rec_ids),),
+    ).fetchall()
+    return {
+        str(rec_id): (str(lens or "").strip() or None, str(branch or "").strip() or None)
+        for rec_id, lens, branch in rows
+    }
 
 
 def branch_tastes(
@@ -144,8 +158,9 @@ def branch_tastes(
     dict of str to BranchTaste
         Branch id to its taste.
     """
-    verdicts = compute_paper_signal_map(db)
-    owner = verdict_branches(db, lens_id, branches)
+    sources = compute_paper_verdict_sources(db)
+    owner = verdict_branches(db, lens_id, branches, sources)
+    verdicts = {paper_id: source.value for paper_id, source in sources.items()}
     seed_by_id = {str(seed.get("id")): seed for seed in seeds if seed.get("id")}
     tastes: dict[str, BranchTaste] = {}
     for branch in branches:
