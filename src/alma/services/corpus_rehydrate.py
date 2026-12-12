@@ -2047,7 +2047,17 @@ def run_corpus_metadata_rehydration(
                         data=chain,
                     )
         except Exception as exc:
-            logger.debug("post-hydration chain skipped: %s", exc)
+            # A failed S2 wake or requester write is said in this sweep's log:
+            # the papers stay due and the drain tick wakes S2 for them later,
+            # without this sweep as their requester (audit 131 A3).
+            logger.warning("post-hydration chain of %s failed: %s", job_id, exc)
+            add_job_log(
+                job_id,
+                f"Post-hydration chain not scheduled ({type(exc).__name__}: {exc}); "
+                "the hydration drain wakes Semantic Scholar for these papers later",
+                level="WARNING",
+                step="chain_post_hydration_failed",
+            )
 
         # Late-arrival follow-up (onboarding race, 2026-07-04): papers inserted
         # WHILE this sweep ran (e.g. author backfills landing works after the
