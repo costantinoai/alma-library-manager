@@ -15,7 +15,6 @@ import os
 import shutil
 import sqlite3
 import tempfile
-import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -291,10 +290,6 @@ def create_backup(
     never runs while the user waits (golden rule 3). A second click joins the
     queued backup; the job's result holds ``backup_name`` and ``db_size``.
     """
-    from alma.api.scheduler import activity_envelope
-    from alma.core.job_envelope import start_or_join
-
-    operation_key = "library.backup"
 
     def _runner_factory(job_id: str):
         def _run() -> dict:
@@ -304,21 +299,12 @@ def create_backup(
 
         return _run
 
-    job_id, joined = start_or_join(
-        operation_key=operation_key,
+    return _launch_library_job(
+        operation_key="library.backup",
         job_id_prefix="library_backup",
-        trigger_source="user",
         queued_message="Queued database backup",
+        running_message="Backup already running",
         runner_factory=_runner_factory,
-        extra_status_fields={"started_at": utcnow().isoformat()},
-    )
-    if not job_id:
-        raise HTTPException(status_code=500, detail="Could not queue the backup: no scheduler")
-    return activity_envelope(
-        job_id,
-        status="already_running" if joined else "queued",
-        operation_key=operation_key,
-        message="Backup already running" if joined else "Queued database backup",
     )
 
 
@@ -350,6 +336,43 @@ def delete_backup(
         result={"deleted": deleted_name},
     )
     return {"success": True, "deleted": deleted_name}
+
+
+def _launch_library_job(
+    *,
+    operation_key: str,
+    job_id_prefix: str,
+    queued_message: str,
+    running_message: str,
+    runner_factory,
+    extra_status_fields: dict | None = None,
+) -> dict:
+    """Queue one library-management job, or join the one already running.
+
+    Finding a running job and publishing a new one is one step
+    (``job_envelope.start_or_join``), so two clicks at once start one job.
+    """
+    from alma.api.scheduler import activity_envelope
+    from alma.core.job_envelope import start_or_join
+
+    job_id, joined = start_or_join(
+        operation_key=operation_key,
+        job_id_prefix=job_id_prefix,
+        trigger_source="user",
+        queued_message=queued_message,
+        runner_factory=runner_factory,
+        extra_status_fields={"started_at": utcnow().isoformat(), **(extra_status_fields or {})},
+    )
+    if not job_id:
+        raise HTTPException(
+            status_code=500, detail=f"Could not queue {operation_key}: no scheduler"
+        )
+    return activity_envelope(
+        job_id,
+        status="already_running" if joined else "queued",
+        operation_key=operation_key,
+        message=running_message if joined else queued_message,
+    )
 
 
 _RESET_TABLES = (
@@ -527,65 +550,35 @@ def reset_embeddings(
 def reset_publications(
     user: dict = Depends(get_current_user),
 ):
-    """Schedule the library reset as a background Activity job."""
-    from alma.api.scheduler import (
-        activity_envelope,
-        find_active_job,
-        schedule_immediate,
-        set_job_status,
-    )
+    """Schedule the library reset as a background Activity job (a second click joins it)."""
+    from alma.api.scheduler import set_job_status
 
-    operation_key = "library.reset"
-    existing = find_active_job(operation_key)
-    if existing:
-        return activity_envelope(
-            str(existing.get("job_id") or ""),
-            status="already_running",
-            operation_key=operation_key,
-            message="Library reset is already running",
-        )
+    def _runner_factory(job_id: str):
+        def _run() -> dict:
+            try:
+                summary = _run_reset(job_id)
+            except Exception as exc:
+                logger.error("Library reset failed: %s", exc)
+                set_job_status(
+                    job_id,
+                    status="failed",
+                    finished_at=utcnow().isoformat(),
+                    message="Library reset failed",
+                    error=str(exc),
+                )
+                return {"success": False}
+            set_job_status(job_id, processed=3, total=3)
+            return {**summary, "message": "Library reset completed"}
 
-    job_id = f"library_reset_{uuid.uuid4().hex[:10]}"
-    set_job_status(
-        job_id,
-        status="queued",
-        operation_key=operation_key,
-        trigger_source="user",
-        started_at=utcnow().isoformat(),
-        processed=0,
-        total=3,
-        message="Queued library reset",
-    )
+        return _run
 
-    def _runner():
-        try:
-            summary = _run_reset(job_id)
-            set_job_status(
-                job_id,
-                status="completed",
-                finished_at=utcnow().isoformat(),
-                processed=3,
-                total=3,
-                message="Library reset completed",
-                result=summary,
-            )
-        except Exception as exc:  # pragma: no cover - runner crash path
-            logger.error("Library reset failed: %s", exc)
-            set_job_status(
-                job_id,
-                status="failed",
-                finished_at=utcnow().isoformat(),
-                message="Library reset failed",
-                error=str(exc),
-            )
-
-    schedule_immediate(job_id, _runner)
-    return activity_envelope(
-        job_id,
-        status="queued",
-        operation_key=operation_key,
-        message="Queued library reset",
-        total=3,
+    return _launch_library_job(
+        operation_key="library.reset",
+        job_id_prefix="library_reset",
+        queued_message="Queued library reset",
+        running_message="Library reset is already running",
+        runner_factory=_runner_factory,
+        extra_status_fields={"processed": 0, "total": 3},
     )
 
 
@@ -597,65 +590,25 @@ def reset_publications(
 def deduplicate_database(
     user: dict = Depends(get_current_user),
 ):
-    """Schedule a background deduplication + stable ID pass."""
-    from alma.api.scheduler import (
-        activity_envelope,
-        find_active_job,
-        schedule_immediate,
-        set_job_status,
-    )
+    """Schedule a background deduplication + stable ID pass (a second click joins it)."""
 
-    operation_key = "library.deduplicate"
-    existing = find_active_job(operation_key)
-    if existing:
-        return activity_envelope(
-            str(existing.get("job_id") or ""),
-            status="already_running",
-            operation_key=operation_key,
-            message="Deduplication already running",
-        )
+    def _runner_factory(job_id: str):
+        def _run() -> dict:
+            from alma.library.deduplication import run_deduplication
 
-    job_id = f"dedup_{uuid.uuid4().hex[:10]}"
-    set_job_status(
-        job_id,
-        status="queued",
-        operation_key=operation_key,
-        trigger_source="user",
-        started_at=utcnow().isoformat(),
-        message="Running database deduplication",
-    )
-
-    def _runner():
-        from alma.api.scheduler import set_job_status
-        from alma.library.deduplication import run_deduplication
-
-        try:
             conn = open_db_connection()
             try:
                 summary = run_deduplication(conn, job_id=job_id)
             finally:
                 conn.close()
-            set_job_status(
-                job_id,
-                status="completed",
-                finished_at=utcnow().isoformat(),
-                message="Database deduplication completed",
-                result=summary,
-            )
-        except Exception as exc:
-            logger.exception("Deduplication job %s failed: %s", job_id, exc)
-            set_job_status(
-                job_id,
-                status="failed",
-                finished_at=utcnow().isoformat(),
-                message="Database deduplication failed",
-                error=str(exc),
-            )
+            return {**summary, "message": "Database deduplication completed"}
 
-    schedule_immediate(job_id, _runner)
-    return activity_envelope(
-        job_id,
-        status="queued",
-        operation_key=operation_key,
-        message="Deduplication queued",
+        return _run
+
+    return _launch_library_job(
+        operation_key="library.deduplicate",
+        job_id_prefix="dedup",
+        queued_message="Deduplication queued",
+        running_message="Deduplication already running",
+        runner_factory=_runner_factory,
     )
