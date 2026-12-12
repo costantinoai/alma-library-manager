@@ -63,7 +63,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from alma.ai.embedding_sources import EMBEDDING_SOURCE_SEMANTIC_SCHOLAR
-from alma.core.db_write import write_section
+from alma.core.db_write import write_in_timed_sections, write_section
 from alma.core.paper_tiers import maintained_paper_sql
 from alma.core.time import utcnow
 from alma.core.utils import normalize_id_list
@@ -779,25 +779,31 @@ def run_slice(
         summary["requests"] += 1 if ids else 0
         outcomes: Counter[str] = Counter()
         by_parent: dict[str, Counter[str]] = {}
-        take_centroid_refresh_counts()  # count only this unit's refresh
-        with write_section(conn, label="s2_dispatch apply"):
-            for row in part:
-                outcome = _apply_answer(
-                    conn,
-                    row,
-                    lookup_ids=lookup_ids[str(row["id"])],
-                    fetched=fetched,
-                    terminal=terminal,
-                    retryable=retryable,
-                )
-                outcomes[outcome] += 1
-                parent = str(row["requested_by_job_id"] or "")
-                if parent:
-                    by_parent.setdefault(parent, Counter()).update({outcome: 1, "sent": 1})
-                    if outcome not in _ASKED_AGAIN_OUTCOMES:
-                        # A final answer ends the attribution; a deferred paper keeps
-                        # its parent for the request that answers it.
-                        _clear_requester(conn, str(row["id"]))
+        take_centroid_refresh_counts()  # count only this request's refreshes
+
+        def _apply_one(row: sqlite3.Row) -> None:
+            """Write S2's answer for one paper (local only: the request is done)."""
+            outcome = _apply_answer(
+                conn,
+                row,
+                lookup_ids=lookup_ids[str(row["id"])],
+                fetched=fetched,
+                terminal=terminal,
+                retryable=retryable,
+            )
+            outcomes[outcome] += 1
+            parent = str(row["requested_by_job_id"] or "")
+            if parent:
+                by_parent.setdefault(parent, Counter()).update({outcome: 1, "sent": 1})
+                if outcome not in _ASKED_AGAIN_OUTCOMES:
+                    # A final answer ends the attribution; a deferred paper keeps
+                    # its parent for the request that answers it.
+                    _clear_requester(conn, str(row["id"]))
+
+        # One answer holds up to a chunk of papers, each a paper merge, a vector
+        # and two ledger rows: written in sections cut by time, so no section
+        # holds the writer gate for the whole answer (audit 131 A2).
+        write_in_timed_sections(conn, part, _apply_one, label="s2_dispatch apply")
         outcomes["sent"] = len(part)
         summary.update(outcomes)
         summary.update(take_centroid_refresh_counts())
@@ -815,21 +821,26 @@ def run_slice(
             refusal = SemanticScholarBatchError(
                 f"not sent: Semantic Scholar refused the request ({stopped})"
             )
-            with write_section(conn, label="s2_dispatch stop"):
-                for row in rows[start + chunk :]:
-                    current = conn.execute(
-                        "SELECT semantic_scholar_id, doi FROM papers WHERE id = ?",
-                        (str(row["id"]),),
-                    ).fetchone()
-                    if current is None or _lookup_key_for_row(current) != _lookup_key_for_row(row):
-                        continue
-                    defer_s2_vector(
-                        conn,
-                        row=row,
-                        lookup_ids=lookup_ids[str(row["id"])],
-                        exc=refusal,
-                    )
-                    summary["deferred_unsent"] += 1
+
+            def _defer_one(row: sqlite3.Row) -> None:
+                """Give one unsent paper the refusal's clock, if its ids are unchanged."""
+                current = conn.execute(
+                    "SELECT semantic_scholar_id, doi FROM papers WHERE id = ?",
+                    (str(row["id"]),),
+                ).fetchone()
+                if current is None or _lookup_key_for_row(current) != _lookup_key_for_row(row):
+                    return
+                defer_s2_vector(
+                    conn,
+                    row=row,
+                    lookup_ids=lookup_ids[str(row["id"])],
+                    exc=refusal,
+                )
+                summary["deferred_unsent"] += 1
+
+            write_in_timed_sections(
+                conn, rows[start + chunk :], _defer_one, label="s2_dispatch stop"
+            )
             break
     return summary
 
