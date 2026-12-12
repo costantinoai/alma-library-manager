@@ -621,16 +621,18 @@ def _run_topic_normalize(job_id: str, cap: int, target_paper_ids=None, params=No
     pass (NFKD + acronym folding → canonical term + aliases). Safe + idempotent;
     fuzzy/AI merges stay manual."""
     from alma.core.db_write import write_section
-    from alma.library.topic_deduplication import build_canonical_topics
+    from alma.library.topic_deduplication import apply_canonical_topics, plan_canonical_topics
 
     with _maintenance_conn() as conn:
-        # build_canonical_topics is caller-owns-transaction (no commit inside);
+        # Gather first, outside the writer: the section below then holds it
+        # only for the rows that change (none on a run with nothing to do).
+        plan = plan_canonical_topics(conn)
+        # apply_canonical_topics is caller-owns-transaction (no commit inside);
         # without the gated section every link silently rolled back when this
         # connection closed — the job reported "completed" with 0 rows linked
-        # (2026-07-04 e2e). No network in the builder, so holding the writer
-        # gate for the one batched pass is safe.
+        # (2026-07-04 e2e). It writes only the rows the plan names.
         with write_section(conn, label="topic normalize sweep"):
-            return build_canonical_topics(conn)
+            return apply_canonical_topics(conn, plan)
 
 
 def _run_library_dedup(job_id: str, cap: int, target_paper_ids=None, params=None):
@@ -744,12 +746,6 @@ def _count_discovery_frontier(conn: sqlite3.Connection, params=None) -> int:
     return len(coupling_candidates(conn))
 
 
-def _count_paper_group_reconcile(conn: sqlite3.Connection, params=None) -> int:
-    from alma.services.paper_group_reconcile import count_paper_group_reconcile_candidates
-
-    return int(count_paper_group_reconcile_candidates(conn) or 0)
-
-
 def _count_topic_normalize(conn: sqlite3.Connection, params=None) -> int:
     """Topic terms not yet linked to a canonical `topics` row."""
     row = conn.execute(
@@ -829,6 +825,18 @@ def _count_merge_candidates(conn: sqlite3.Connection, params=None) -> int:
     from alma.application.author_merge import count_merge_candidates
 
     return count_merge_candidates(conn)
+
+
+def _count_s2_vector_due(conn: sqlite3.Connection, params=None) -> int:
+    """Papers Semantic Scholar is asked for a vector now: the dispatcher's due set.
+
+    Not the Health dimension: its count leaves out final answers and lists them
+    separately as ``exhausted``, so the dimension route subtracted them twice
+    and showed no pending work while papers were due (task 117 item 4, bug 2).
+    """
+    from alma.services.embedding_chain import _count_s2_fetch_candidates
+
+    return _count_s2_fetch_candidates(conn, due_only=True)
 
 
 def _count_preprint_twins(conn: sqlite3.Connection, params=None) -> int:
@@ -935,7 +943,8 @@ REGISTRY: dict[str, MaintenanceTask] = {
                 "papers that have a DOI / S2 id but no embedding."
             ),
             health_dimensions=("embeddings.s2_vector_missing",),
-            candidate_path="dim:embeddings.s2_vector_missing",
+            candidate_path="",
+            count_fn=_count_s2_vector_due,
             operation_key="ai.backfill_s2_vectors",
             job_id_prefix="maint_s2_vector",
             cost=COST_NETWORK,
@@ -1278,7 +1287,8 @@ REGISTRY: dict[str, MaintenanceTask] = {
             # dimension out of Health's "Observed — no automatic repair" section (where
             # it read as unfixable) onto this card, next to the button that fixes it.
             health_dimensions=("identity.paper_group_integrity",),
-            candidate_path="",
+            # The dimension's fixable part is the repair preview's count.
+            candidate_path="dim:identity.paper_group_integrity",
             operation_key="papers.reconcile_groups",
             job_id_prefix="maint_paper_groups",
             cost=COST_CHEAP,
@@ -1292,7 +1302,6 @@ REGISTRY: dict[str, MaintenanceTask] = {
             unit=MaintenanceUnit.PAPER,
             target_kind=TargetKind.NONE,
             supports_targets=False,
-            count_fn=_count_paper_group_reconcile,
             default_manual_limit=1_000,
             max_manual_limit=20_000,
             default_auto_daily_cap=1_000,
@@ -1889,9 +1898,9 @@ def _candidate_count(health_payload: dict[str, Any], candidate_path: str) -> int
                 count = int(dim["count"])
                 # ACTIONABLE work only: the exhausted floor (every remaining
                 # row already tried; upstream can't supply) is not pending
-                # work. Counting it kept `s2_vector` "pending" forever on
-                # papers S2 has no vector for — which blocked the dependent
-                # local-embedding stage for the whole corpus (2026-07-04 e2e).
+                # work. ``exhausted`` is a subset of ``count`` here (the
+                # `_dimension` contract); a dimension that lists it apart from
+                # its count gives its task a ``count_fn`` instead.
                 exhausted = int(dim.get("exhausted") or 0)
                 return max(0, count - exhausted)
     raise ValueError(f"Health snapshot has no measurement for {candidate_path}")
@@ -1907,21 +1916,52 @@ def default_params(task: MaintenanceTask) -> dict[str, Any]:
     return out
 
 
+#: One plan build's measured counts: ``(task key, params) -> count`` or the
+#: assessment failure, so each task is counted once however many cards read it.
+PendingCounts = dict[tuple[str, str], int | MaintenanceAssessmentError]
+
+
 def task_pending_count(
     conn: sqlite3.Connection,
     task: MaintenanceTask,
     health_payload: dict[str, Any],
     *,
     params: dict[str, Any] | None = None,
+    counts: PendingCounts | None = None,
 ) -> int:
     """Return measured pending work, or raise a typed assessment failure.
 
     Execution callers require a known count. Presentation callers may catch the
     typed failure to display an unknown count without hiding healthy siblings.
+    ``counts`` (one plan build's memo) returns a task already counted with the
+    same params, or re-raises its failure, instead of counting it again: a
+    task is read by its own card and by every card it is a prerequisite of.
     """
+    effective = params if params is not None else default_params(task)
+    if counts is None:
+        return _measure_pending_count(conn, task, health_payload, effective)
+    key = (task.key, repr(sorted(effective.items())))
+    if key not in counts:
+        try:
+            counts[key] = _measure_pending_count(conn, task, health_payload, effective)
+        except MaintenanceAssessmentError as exc:
+            counts[key] = exc
+    measured = counts[key]
+    if isinstance(measured, MaintenanceAssessmentError):
+        raise measured
+    return measured
+
+
+def _measure_pending_count(
+    conn: sqlite3.Connection,
+    task: MaintenanceTask,
+    health_payload: dict[str, Any],
+    params: dict[str, Any],
+) -> int:
+    """Count ``task``'s pending work once; a failure is a typed assessment error."""
     try:
         value = (
-            task.count_fn(conn, params if params is not None else default_params(task))
+            task.count_fn(conn, params)
             if task.count_fn is not None
             else _candidate_count(health_payload, task.candidate_path)
         )
@@ -2096,8 +2136,12 @@ def _task_budget(
     target_paper_ids: list[str] | None = None,
     limit: int | None = None,
     allow_unknown: bool = False,
+    counts: PendingCounts | None = None,
 ) -> dict[str, Any]:
-    """Canonical pending/ETA budget for maintenance UI and launches."""
+    """Canonical pending/ETA budget for maintenance UI and launches.
+
+    ``counts``: the plan build's memo (`task_pending_count`).
+    """
     from alma.services.eta import detect_auth, estimate_eta
 
     effective = {**default_params(task), **(params or {})}
@@ -2110,7 +2154,7 @@ def _task_budget(
         if payload is None:
             payload = planning_health_payload(conn)
         try:
-            pending = task_pending_count(conn, task, payload, params=effective)
+            pending = task_pending_count(conn, task, payload, params=effective, counts=counts)
         except MaintenanceAssessmentError as exc:
             if not allow_unknown:
                 raise
@@ -2267,20 +2311,29 @@ def _task_availability_blocker(
 
 
 def describe_task(
-    conn: sqlite3.Connection, task: MaintenanceTask, health_payload: dict[str, Any]
+    conn: sqlite3.Connection,
+    task: MaintenanceTask,
+    health_payload: dict[str, Any],
+    *,
+    counts: PendingCounts | None = None,
 ) -> dict[str, Any]:
-    """Full operations-status record for one task (the GET payload shape)."""
+    """Full operations-status record for one task (the GET payload shape).
+
+    ``counts``: the plan build's memo, shared by every card of one build so a
+    task is counted once (`task_pending_count`).
+    """
     budget = _task_budget(
         conn,
         task,
         health_payload=health_payload,
         limit=get_task_manual_limit(conn, task),
         allow_unknown=True,
+        counts=counts,
     )
     dependencies = []
     for dependency in prerequisite_tasks(task):
         try:
-            dep_pending = task_pending_count(conn, dependency, health_payload)
+            dep_pending = task_pending_count(conn, dependency, health_payload, counts=counts)
             dep_error = None
         except MaintenanceAssessmentError as exc:
             dep_pending = None
@@ -2570,7 +2623,10 @@ def list_operations(
     if payload is None:
         payload = planning_health_payload(conn)
     tasks = list(REGISTRY.values())
-    operations = [describe_task(conn, task, payload) for task in tasks]
+    # One memo for the build: each task is counted once, by its own card or
+    # by the first card that lists it as a prerequisite.
+    counts: PendingCounts = {}
+    operations = [describe_task(conn, task, payload, counts=counts) for task in tasks]
     recommended = finalize_operation_plan(operations)
 
     stages: list[dict[str, Any]] = []
