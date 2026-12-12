@@ -43,19 +43,21 @@ import os
 import re
 import threading
 import time
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 import requests
 from requests.structures import CaseInsensitiveDict
 
 from alma.config import get_openalex_api_key, get_openalex_email
+from alma.core.fetch_outcome import TRANSPORT_FAILURES
 from alma.core.http_sources import (
     RETRYABLE_STATUSES,
     SourceHttpClient,
     get_active_source_diagnostics,
     get_source_http_client,
     is_provider_answer,
+    provider_retry_after_seconds,
 )
 from alma.core.network_policy import ExternalAccessError
 from alma.core.provider_pacing import ProviderCoolingDownError
@@ -193,6 +195,41 @@ class OperationStats:
         if self.batch_requests:
             parts.append(f"batches={self.batch_requests}({self.batch_items} items)")
         return ", ".join(parts)
+
+
+#: What one single-work request got (see `WorkLookup`).
+WorkLookupOutcome = Literal[
+    "found", "not_found", "invalid_id", "refused", "throttled", "not_sent", "failed", "malformed"
+]
+
+
+@dataclasses.dataclass(frozen=True)
+class WorkLookup:
+    """The answer to one ``/works/<id>`` request, as exactly one outcome.
+
+    - ``found``: a 200 whose body is a JSON object, in ``work``.
+    - ``not_found``: 404, OpenAlex does not know the id.
+    - ``invalid_id``: 400 or 414, OpenAlex rejected the id itself.
+    - ``refused``: another status OpenAlex answered without a retry (401/403:
+      the key; 410 ...).
+    - ``throttled``: 429 after the transport's retries, or a cooldown that sent
+      nothing; ``retry_after_seconds`` is when OpenAlex said to ask again.
+    - ``not_sent``: ALMa did not send it (network switched off, quota reserve).
+    - ``failed``: 5xx after the retries, or no answer (transport error, timeout).
+    - ``malformed``: a 200 whose body is not a JSON object.
+
+    ``response`` is the HTTP answer when there was one, so a caller can seed
+    the cache under the work's other id. ``error`` is the exception that says
+    what went wrong, for every outcome but ``found`` and ``not_found``. Each
+    caller decides what each outcome means for it.
+    """
+
+    outcome: WorkLookupOutcome
+    work: dict[str, Any] | None = None
+    response: requests.Response | None = None
+    status_code: int | None = None
+    retry_after_seconds: float | None = None
+    error: BaseException | None = None
 
 
 def _note_answer(resp: requests.Response) -> None:
@@ -391,17 +428,65 @@ class OpenAlexClient:
     ) -> dict[str, Any] | None:
         """Fetch a single work by ID (0 credits).
 
-        Returns parsed JSON dict, or ``None`` on 404.
+        Returns parsed JSON dict, or ``None`` on 404; raises the error of any
+        other outcome of :meth:`lookup_work`.
+        """
+        lookup = self.lookup_work(work_id, select=select, timeout=timeout)
+        if lookup.outcome == "found":
+            return lookup.work
+        if lookup.outcome == "not_found":
+            return None
+        raise lookup.error
+
+    def lookup_work(
+        self,
+        work_id: str,
+        *,
+        select: str | None = None,
+        timeout: float = 20,
+    ) -> WorkLookup:
+        """THE single-work request (``/works/W…`` or ``/works/doi:…``, 0 credits), as a named outcome.
+
+        Never raises for a provider answer or a transport failure: each ends in
+        one `WorkLookup` outcome, so a caller cannot read an outage as a miss.
+        A fault in ALMa itself still raises.
         """
         path = f"/works/{work_id}"
-        params: dict[str, Any] = {}
-        if select:
-            params["select"] = select
-        resp = self.get(path, params=params, timeout=timeout)
-        if resp.status_code == 404:
-            return None
-        resp.raise_for_status()
-        return resp.json()
+        params: dict[str, Any] = {"select": select} if select else {}
+        try:
+            resp = self.get(path, params=params, timeout=timeout)
+        except ExternalAccessError as exc:
+            return WorkLookup("not_sent", error=exc)
+        except requests.exceptions.HTTPError as exc:
+            # A status left after the transport's retries (or its cooldown's stand-in 429).
+            answer = exc.response
+            status = getattr(answer, "status_code", None)
+            if status == 429:
+                retry = provider_retry_after_seconds("openalex", answer)
+                return WorkLookup(
+                    "throttled", status_code=429, retry_after_seconds=retry, error=exc
+                )
+            return WorkLookup("failed", status_code=status, error=exc)
+        except TRANSPORT_FAILURES as exc:
+            return WorkLookup("failed", error=exc)
+
+        status = resp.status_code
+        if status == 404:
+            return WorkLookup("not_found", response=resp, status_code=404)
+        if status != 200:
+            error = requests.exceptions.HTTPError(
+                f"OpenAlex returned {status} for {path}", response=resp
+            )
+            outcome: WorkLookupOutcome = "invalid_id" if status in (400, 414) else "refused"
+            return WorkLookup(outcome, response=resp, status_code=status, error=error)
+        try:
+            work = resp.json()
+        except ValueError as exc:
+            return WorkLookup("malformed", response=resp, status_code=200, error=exc)
+        if not isinstance(work, dict):
+            error = ValueError(f"OpenAlex answered {path} with a {type(work).__name__}, not a work")
+            return WorkLookup("malformed", response=resp, status_code=200, error=error)
+        return WorkLookup("found", work=work, response=resp, status_code=200)
 
     def download_content(
         self,

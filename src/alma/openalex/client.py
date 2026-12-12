@@ -1072,17 +1072,20 @@ def fetch_works_outcome(
     def singleton(keys: Iterable[str]) -> None:
         for key in keys:
             calls.append(1)
-            try:
-                work = client.get_singleton(path_of(key), select=_WORKS_SELECT_FIELDS, timeout=20)
-            except Exception as exc:  # 429, 5xx, transport: retry later, never a miss
-                logger.warning("OpenAlex singleton %s failed (left retryable): %s", path_of(key), exc)
-                failed.add(key)
-                continue
-            if work:
-                found[key] = work
+            lookup = client.lookup_work(path_of(key), select=_WORKS_SELECT_FIELDS, timeout=20)
+            if lookup.outcome == "found":
+                found[key] = lookup.work
                 missing.discard(key)
-            else:
+            elif lookup.outcome == "not_found":
                 missing.add(key)
+            else:  # every other outcome, a 400 included: retry later, never a miss
+                logger.warning(
+                    "OpenAlex singleton %s %s (left retryable): %s",
+                    path_of(key),
+                    lookup.outcome,
+                    lookup.error,
+                )
+                failed.add(key)
 
     keys = list(requested)
     if client.budget_drained(_SINGLETON_FALLBACK_RESERVE) or len(keys) <= 2:

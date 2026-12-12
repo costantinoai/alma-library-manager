@@ -12,6 +12,7 @@ from alma.application import paper_actions
 from alma.application.ingest import IngestItem, persist
 from alma.core.concurrency import bounded_thread_pool
 from alma.core.db_write import run_write_unit
+from alma.core.fetch_outcome import SourceRequestError
 from alma.core.resolution import arxiv_doi
 from alma.core.time import utcnow
 from alma.core.utils import (
@@ -132,6 +133,39 @@ def _seed_sibling_resolve_cache(work: dict, resp) -> None:
         logger.debug("Sibling resolve-cache seed failed: %s", exc)
 
 
+def _fetch_work(path_id: str) -> dict | None:
+    """One work for the manual resolve, by ``W…`` or ``doi:…``: the work, None, or a raised provider error.
+
+    The policy of this path per `WorkLookup` outcome: OpenAlex answering that
+    it has no such work (404), rejecting the id (400/414) or refusing the
+    request with another status gives None, and the caller goes on to its next
+    input; an untitled work is rejected the same way. A throttled, failed or
+    malformed answer raises `SourceRequestError` naming OpenAlex (with its retry
+    time), so the user is told "OpenAlex is busy" and no title search runs in
+    its place; a request ALMa did not send raises its `ExternalAccessError`.
+    """
+    lookup = get_client().lookup_work(path_id, select=_WORKS_SELECT_FIELDS, timeout=20)
+    if lookup.outcome in ("not_found", "invalid_id", "refused"):
+        # Loud-on-error: the status is information the user may want.
+        logger.warning("OpenAlex /works/%s returned HTTP %s", path_id, lookup.status_code)
+        return None
+    if lookup.outcome == "not_sent":
+        raise lookup.error
+    if lookup.outcome != "found":
+        raise SourceRequestError(
+            f"OpenAlex /works/{path_id}: {lookup.outcome} ({lookup.error})",
+            source="openalex",
+            # A malformed 200 carries no failing status: its cause names it.
+            status_code=None if lookup.outcome == "malformed" else lookup.status_code,
+            retry_after_seconds=lookup.retry_after_seconds,
+        ) from lookup.error
+    data = lookup.work
+    if not data.get("display_name"):
+        return None
+    _seed_sibling_resolve_cache(data, lookup.response)
+    return data
+
+
 def _fetch_work_by_openalex_id(openalex_work_id: str) -> dict | None:
     # Canonicalize to the bare `W…` form: callers hold the id in whatever
     # shape they learned it (the /lookup preview returns the full
@@ -141,48 +175,14 @@ def _fetch_work_by_openalex_id(openalex_work_id: str) -> dict | None:
     wid = normalize_openalex_work_id((openalex_work_id or "").strip()).upper()
     if not wid:
         return None
-    client = get_client()
-    resp = client.get(
-        f"/works/{wid}",
-        params={"select": _WORKS_SELECT_FIELDS},
-        timeout=20,
-    )
-    if resp.status_code != 200:
-        # Loud-on-error: a 404 means OpenAlex doesn't have this id, which
-        # is information the user wants. A 5xx / 429 means the API is
-        # struggling and "no result" would otherwise look indistinguishable
-        # from "no match".
-        logger.warning(
-            "OpenAlex /works/%s returned HTTP %s", wid, resp.status_code
-        )
-        return None
-    data = resp.json() or {}
-    if not data.get("display_name"):
-        return None
-    _seed_sibling_resolve_cache(data, resp)
-    return data
+    return _fetch_work(wid)
 
 
 def _fetch_work_by_doi(doi: str) -> dict | None:
     clean = normalize_doi(doi or "")
     if not clean:
         return None
-    client = get_client()
-    resp = client.get(
-        f"/works/doi:{clean}",
-        params={"select": _WORKS_SELECT_FIELDS},
-        timeout=20,
-    )
-    if resp.status_code != 200:
-        logger.warning(
-            "OpenAlex /works/doi:%s returned HTTP %s", clean, resp.status_code
-        )
-        return None
-    data = resp.json() or {}
-    if not data.get("display_name"):
-        return None
-    _seed_sibling_resolve_cache(data, resp)
-    return data
+    return _fetch_work(f"doi:{clean}")
 
 
 def search_authors_online(
