@@ -66,6 +66,195 @@ def local_reencode_due_sql(alias: str = "p") -> tuple[str, list[str]]:
     return sql, [S2_SPECTER2_MODEL, EMBEDDING_SOURCE_LOCAL, ENCODER]
 
 
+#: The scopes of a local run. ``missing`` and ``missing_stale``: no vector for
+#: the model (a paper with only another model's vector is missing too);
+#: ``stale``: another model's vector but none for this one; ``reencode``: a
+#: local vector an older encoder made; ``all``: every embeddable paper.
+LOCAL_EMBED_SCOPES = ("missing", "missing_stale", "stale", "reencode", "all")
+#: A paper whose local embedding failed this many times with the same title and
+#: abstract is not tried again until its text changes (ledger 121 step 4): a
+#: failing Library paper would otherwise be the first paper of every run.
+LOCAL_EMBED_MAX_ATTEMPTS = 2
+#: The reason a background fill on the CPU gives way to Semantic Scholar work.
+YIELD_S2_DISPATCH = "s2_dispatch_live"
+
+
+def _local_input_key_sql(alias: str = "p") -> str:
+    """SQL for the text a local attempt used, as stored with its failure record.
+
+    The raw title and abstract joined by a unit separator: any edit of either
+    gives another key, so a failed paper is tried again once its text changes.
+    :func:`_local_input_key` is the same value in Python.
+    """
+    return f"COALESCE({alias}.title, '') || char(31) || COALESCE({alias}.abstract, '')"
+
+
+def _local_input_key(title: str | None, abstract: str | None) -> str:
+    """The value of :func:`_local_input_key_sql` for one paper's stored text."""
+    return f"{title or ''}\x1f{abstract or ''}"
+
+
+def _local_embed_where(
+    scope: str,
+    *,
+    model: str,
+    target_paper_ids: list[str] | tuple[str, ...] | None,
+    queued_only: bool,
+    failed: bool,
+) -> tuple[str, list[object]]:
+    """``(sql, params)``: the WHERE predicate of :func:`local_embed_candidates` for papers ``p``.
+
+    A paper is embeddable here when it is maintained (no component, no twin,
+    no LIGHT paper: owner 2026-11-08), has a title and an abstract, and fits
+    ``scope``. ``failed`` turns the last condition around: the papers left out
+    because their embedding failed `LOCAL_EMBED_MAX_ATTEMPTS` times with their
+    current text, for the run's log and for Health.
+    """
+    if scope not in LOCAL_EMBED_SCOPES:
+        raise ValueError(
+            f"Unknown local embedding scope {scope!r}; expected one of {LOCAL_EMBED_SCOPES}"
+        )
+    # What the scope asks of the paper's stored vectors.
+    if scope in ("missing", "missing_stale"):
+        scope_sql = "NOT EXISTS (SELECT 1 FROM publication_embeddings pe WHERE pe.paper_id = p.id AND pe.model = ?)"
+        params: list[object] = [model]
+    elif scope == "stale":
+        scope_sql = (
+            "EXISTS (SELECT 1 FROM publication_embeddings pe WHERE pe.paper_id = p.id AND pe.model <> ?) "
+            "AND NOT EXISTS (SELECT 1 FROM publication_embeddings pe WHERE pe.paper_id = p.id AND pe.model = ?)"
+        )
+        params = [model, model]
+    elif scope == "reencode":
+        scope_sql, due_params = local_reencode_due_sql("p")
+        params = list(due_params)
+    else:
+        scope_sql, params = "1 = 1", []
+    clauses = [
+        scope_sql,
+        maintained_paper_sql("p"),
+        "COALESCE(NULLIF(TRIM(p.title), ''), '') != ''",
+        "COALESCE(NULLIF(TRIM(p.abstract), ''), '') != ''",
+    ]
+    # The run's own papers only, when it names them.
+    target_ids = normalize_id_list(target_paper_ids)
+    if target_ids:
+        clauses.append(f"p.id IN ({','.join('?' for _ in target_ids)})")
+        params.extend(target_ids)
+    # Health's "queued" split: enqueued and never attempted (41.3).
+    if queued_only:
+        from alma.services.corpus_rehydrate import queued_metadata_exists_sql
+
+        clauses.append(queued_metadata_exists_sql("p"))
+    # A paper that failed too often with its current text waits for a new text.
+    failed_sql = (
+        "EXISTS (SELECT 1 FROM publication_embedding_fetch_status lfs "
+        "WHERE lfs.paper_id = p.id AND lfs.model = ? AND lfs.source = ? "
+        f"AND lfs.attempts >= ? AND lfs.lookup_key = {_local_input_key_sql('p')})"
+    )
+    clauses.append(failed_sql if failed else f"NOT {failed_sql}")
+    params.extend([model, EMBEDDING_SOURCE_LOCAL, LOCAL_EMBED_MAX_ATTEMPTS])
+    return " AND ".join(f"({c})" for c in clauses), params
+
+
+def local_embed_candidates(
+    conn: sqlite3.Connection,
+    *,
+    scope: str,
+    model: str,
+    limit: int | None = None,
+    target_paper_ids: list[str] | tuple[str, ...] | None = None,
+) -> list[sqlite3.Row]:
+    """The papers a local run embeds, in the order of work. The one eligibility selector.
+
+    Every local fill reads it: the automatic one (the chain, the periodic
+    check) and the manual ones (Settings -> AI, the maintenance repair). Order
+    (owner, `work_priority`): Library, reading list and rated papers, then the
+    Feed's window, then the rest; the newest fetch first inside a tier. Rows
+    carry ``id``, ``title`` and ``abstract``.
+    """
+    from alma.services.work_priority import paper_priority_tier_sql, priority_tier_params
+
+    where, params = _local_embed_where(
+        scope, model=model, target_paper_ids=target_paper_ids, queued_only=False, failed=False
+    )
+    # SQLite reads LIMIT -1 as "no limit".
+    return conn.execute(
+        f"""
+        SELECT p.id, p.title, p.abstract
+        FROM papers p
+        WHERE {where}
+        ORDER BY {paper_priority_tier_sql('p')},
+                 COALESCE(p.fetched_at, p.updated_at, p.created_at, '') DESC, p.id ASC
+        LIMIT ?
+        """,
+        [*params, *priority_tier_params(), -1 if limit is None else max(1, int(limit))],
+    ).fetchall()
+
+
+def count_local_embed_candidates(
+    conn: sqlite3.Connection,
+    *,
+    scope: str,
+    model: str,
+    target_paper_ids: list[str] | tuple[str, ...] | None = None,
+    queued_only: bool = False,
+    failed: bool = False,
+) -> int:
+    """How many papers :func:`local_embed_candidates` selects (``failed``: how many it leaves out as failed)."""
+    where, params = _local_embed_where(
+        scope,
+        model=model,
+        target_paper_ids=target_paper_ids,
+        queued_only=queued_only,
+        failed=failed,
+    )
+    row = conn.execute(f"SELECT COUNT(*) FROM papers p WHERE {where}", params).fetchone()
+    return int(row[0] or 0)
+
+
+def _record_local_failure(
+    conn: sqlite3.Connection, *, paper_id: str, model: str, input_key: str, reason: str
+) -> int:
+    """Count one failed local attempt for the paper's current text; returns the attempts so far.
+
+    Kept in the per-source fetch ledger (`publication_embedding_fetch_status`,
+    source ``local``; its other readers ask for Semantic Scholar's rows only).
+    ``lookup_key`` holds the text the attempt used: an attempt on another text
+    starts the count again. Runs inside the caller's write section.
+    """
+    conn.execute(
+        """
+        INSERT INTO publication_embedding_fetch_status
+            (paper_id, model, source, status, reason, lookup_key, attempts, updated_at)
+        VALUES (?, ?, ?, 'failed', ?, ?, 1, ?)
+        ON CONFLICT(paper_id, model, source) DO UPDATE SET
+            attempts = CASE WHEN publication_embedding_fetch_status.lookup_key = excluded.lookup_key
+                            THEN publication_embedding_fetch_status.attempts + 1 ELSE 1 END,
+            status = excluded.status,
+            reason = excluded.reason,
+            lookup_key = excluded.lookup_key,
+            updated_at = excluded.updated_at
+        """,
+        (paper_id, model, EMBEDDING_SOURCE_LOCAL, reason, input_key, utcnow().isoformat()),
+    )
+    row = conn.execute(
+        "SELECT attempts FROM publication_embedding_fetch_status WHERE paper_id = ? AND model = ? AND source = ?",
+        (paper_id, model, EMBEDDING_SOURCE_LOCAL),
+    ).fetchone()
+    return int(row[0])
+
+
+def _s2_dispatch_busy() -> bool:
+    """A Semantic Scholar dispatch job is due or running, or a scoped S2 slice is in flight.
+
+    Read-only look at the dispatcher's own state (`s2_dispatch`): the live
+    automatic job (scheduled or running) and the one-slice-at-a-time lock.
+    """
+    from alma.services import s2_dispatch
+
+    return s2_dispatch._live_job_id is not None or s2_dispatch._slice_lock.locked()
+
+
 @dataclass
 class LocalStoreOutcome:
     """What one `store_local_vectors` call did, by paper id."""
@@ -107,7 +296,8 @@ def store_local_vectors(
     made it (``encoder``, `onnx_embedder.ENCODER`): a vector of an older
     encoder is computed again once (`embedding_chain.schedule_local_reencode`).
     The co-author centroid refresh is asked for the papers actually written,
-    never for a skipped one.
+    never for a skipped one; a written paper's failure record is removed
+    (`_record_local_failure`).
     """
     from alma.application import author_backfill
     from alma.core.vector_blob import VectorRefusedError, encode_vector
@@ -146,6 +336,11 @@ def store_local_vectors(
         else:
             outcome.kept_s2.append(pid)
     if outcome.written:
+        # A stored vector ends the paper's failure record (`_record_local_failure`).
+        conn.executemany(
+            "DELETE FROM publication_embedding_fetch_status WHERE paper_id = ? AND model = ? AND source = ?",
+            [(pid, model, EMBEDDING_SOURCE_LOCAL) for pid in outcome.written],
+        )
         # Co-author centroids follow after the section (118 row 21).
         author_backfill.refresh_centroids_after_write(conn, outcome.written, model=model)
     return outcome
@@ -252,136 +447,18 @@ def run_embedding_computation(
 
         model_hf_id = provider.model_name
         storage_model = model_hf_id
-        local_specter2_text_filter = """
-                AND COALESCE(NULLIF(TRIM(p.title), ''), '') != ''
-                AND COALESCE(NULLIF(TRIM(p.abstract), ''), '') != ''
-            """
-        # Never embed a subordinate row: a dedup twin (preprint merged upward)
-        # or a part-of component (figure / SI / dataset / peer-review) is an
-        # inert appendix, not a paper to vectorize. Nor a LIGHT paper: owner
-        # decision 2026-11-08, no local SPECTER2 for LIGHT ("vector
-        # unavailable" is a valid end state). One gate, every scope.
-        standalone_filter = "AND " + maintained_paper_sql("p")
         target_ids = normalize_id_list(target_paper_ids)
-        target_clause = ""
-        if target_ids:
-            target_clause = f"AND p.id IN ({','.join('?' for _ in target_ids)})"
-        # Order of work (owner): Library, reading list and rated papers, then the
-        # Feed's window, then the rest; inside a tier the newest fetch first.
-        from alma.services.work_priority import paper_priority_tier_sql, priority_tier_params
-
-        order_clause = (
-            f"ORDER BY {paper_priority_tier_sql('p')}, "
-            "COALESCE(p.fetched_at, p.updated_at, p.created_at, '') DESC, p.id ASC"
+        # The one selector: maintained papers with a title and an abstract that
+        # fit the scope, in the owner's order of work, minus the papers that
+        # failed too often with their current text (counted for the log).
+        rows = local_embed_candidates(
+            conn, scope=scope, model=storage_model, limit=limit, target_paper_ids=target_ids
         )
-        order_params: list[object] = list(priority_tier_params())
-        limit_clause = ""
-        limit_params: list[object] = []
-        if limit is not None:
-            limit_clause = "LIMIT ?"
-            limit_params.append(max(1, int(limit)))
-
-        if scope == "missing":
-            # "Missing" means "no row for the active model", not "no row at all".
-            # With the (paper_id, model) PK the paper may have a vector from
-            # a previous model yet still need one for the current model.
-            rows = conn.execute(
-                f"""
-                SELECT p.id, p.title, p.abstract
-                FROM papers p
-                LEFT JOIN publication_embeddings pe
-                  ON pe.paper_id = p.id AND pe.model = ?
-                WHERE pe.paper_id IS NULL
-                {standalone_filter}
-                {local_specter2_text_filter}
-                {target_clause}
-                {order_clause}
-                {limit_clause}
-                """,
-                [storage_model, *target_ids, *order_params, *limit_params],
-            ).fetchall()
-        elif scope == "stale":
-            # A paper is "stale" for the active model if it has vectors under
-            # some other model but no vector under the active one.
-            rows = conn.execute(
-                f"""
-                SELECT p.id, p.title, p.abstract
-                FROM papers p
-                WHERE EXISTS (
-                    SELECT 1 FROM publication_embeddings pe
-                    WHERE pe.paper_id = p.id AND pe.model <> ?
-                )
-                AND NOT EXISTS (
-                    SELECT 1 FROM publication_embeddings pe
-                    WHERE pe.paper_id = p.id AND pe.model = ?
-                )
-                {standalone_filter}
-                {local_specter2_text_filter}
-                {target_clause}
-                {order_clause}
-                {limit_clause}
-                """,
-                [storage_model, storage_model, *target_ids, *order_params, *limit_params],
-            ).fetchall()
-        elif scope == "reencode":
-            # A local vector an older encoder made: computed again once, in place.
-            due_sql, due_params = local_reencode_due_sql("p")
-            rows = conn.execute(
-                f"""
-                SELECT p.id, p.title, p.abstract
-                FROM papers p
-                WHERE {due_sql}
-                {standalone_filter}
-                {local_specter2_text_filter}
-                {target_clause}
-                {order_clause}
-                {limit_clause}
-                """,
-                [*due_params, *target_ids, *order_params, *limit_params],
-            ).fetchall()
-        elif scope == "all":
-            rows = conn.execute(
-                f"""
-                SELECT p.id, p.title, p.abstract
-                FROM papers p
-                WHERE 1 = 1
-                {standalone_filter}
-                {local_specter2_text_filter}
-                {target_clause}
-                {order_clause}
-                {limit_clause}
-                """,
-                [*target_ids, *order_params, *limit_params],
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                f"""
-                SELECT p.id, p.title, p.abstract
-                FROM papers p
-                LEFT JOIN publication_embeddings pe
-                  ON pe.paper_id = p.id AND pe.model = ?
-                WHERE pe.paper_id IS NULL
-                {standalone_filter}
-                {local_specter2_text_filter}
-                {target_clause}
-                {order_clause}
-                {limit_clause}
-                """,
-                [storage_model, *target_ids, *order_params, *limit_params],
-            ).fetchall()
+        failed_before = count_local_embed_candidates(
+            conn, scope=scope, model=storage_model, target_paper_ids=target_ids, failed=True
+        )
 
         total = len(rows)
-        if total == 0:
-            set_job_status(
-                job_id,
-                status="completed",
-                message=f"No papers matched embedding scope '{scope}'",
-                processed=0,
-                total=0,
-                finished_at=utcnow().isoformat(),
-            )
-            return
-
         try:
             local_fill_rows = conn.execute(
                 """
@@ -397,6 +474,22 @@ def run_embedding_computation(
             local_fill_counts = {str(row["status"]): int(row["c"] or 0) for row in local_fill_rows}
         except sqlite3.OperationalError:
             local_fill_counts = {}
+
+        # On the CPU a background fill gives way to Semantic Scholar work (owner
+        # 2026-11-30: slow local embedding never takes priority over S2); on a
+        # GPU it keeps its pace. A run the user started never gives way.
+        from time import monotonic
+
+        from alma.api.scheduler import (
+            get_job_trigger_source,
+            is_background_trigger,
+            make_background_cancel_check,
+        )
+
+        trigger_source = get_job_trigger_source(job_id)
+        gives_way_to_s2 = provider_runtime.get("device") != "cuda" and is_background_trigger(
+            trigger_source
+        )
         add_job_log(
             job_id,
             "Local SPECTER2 will compute again the vectors an older encoder made"
@@ -405,26 +498,37 @@ def run_embedding_computation(
             step="local_specter2_reencode" if scope == "reencode" else "local_specter2_fill",
             data={
                 "candidate_papers": total,
+                "failed_before": failed_before,
+                "max_attempts": LOCAL_EMBED_MAX_ATTEMPTS,
                 "s2_terminal_misses": local_fill_counts,
                 "requires_title_and_abstract": True,
-                "manual_user_action": True,
+                "gives_way_to_s2": gives_way_to_s2,
                 "target_paper_ids": target_ids,
                 "limit": limit,
             },
         )
+        if total == 0:
+            left_out = (
+                f"; {failed_before} left out after {LOCAL_EMBED_MAX_ATTEMPTS} failures with their current text"
+                if failed_before
+                else ""
+            )
+            set_job_status(
+                job_id,
+                status="completed",
+                message=f"No papers matched embedding scope '{scope}'{left_out}",
+                processed=0,
+                total=0,
+                finished_at=utcnow().isoformat(),
+            )
+            return
 
         processed = 0
         errors = 0
-        skipped_empty = 0
         error_types: dict[str, int] = {}
         error_details_logged = 0
         # One paper at a time, in slices, giving way to the user between papers
         # (ledger 121 step 4). A user-started run never yields; it is still sliced.
-        from time import monotonic
-
-        from alma.api.scheduler import get_job_trigger_source, make_background_cancel_check
-
-        batch_size = 1
         slice_started = monotonic()
         yield_sink: dict[str, str] = {}
         should_stop = make_background_cancel_check(
@@ -432,7 +536,7 @@ def run_embedding_computation(
             job_id,
             REENCODE_OPERATION_KEY if scope == "reencode" else _FILL_OPERATION_KEY,
             lambda _job: False,  # the user-cancel branch below keeps its own ending
-            trigger_source=get_job_trigger_source(job_id),
+            trigger_source=trigger_source,
             sink=yield_sink,
             budget_source=None,  # local work spends no provider quota
             min_interval_s=0.0,
@@ -446,6 +550,8 @@ def run_embedding_computation(
         # (paper id, reason) of each refused vector, logged in the summary: this
         # counter runs inside the write section, where no job log is written.
         refused_reasons: list[tuple[str, str]] = []
+        # Papers that reached `LOCAL_EMBED_MAX_ATTEMPTS` in this run: their final outcome.
+        failed_final: list[dict[str, str]] = []
 
         def _count_store(outcome: LocalStoreOutcome) -> None:
             nonlocal kept_s2, text_changed, refused
@@ -454,31 +560,44 @@ def run_embedding_computation(
             refused += len(outcome.refused)
             refused_reasons.extend(outcome.refused)
 
-        def _record_error(row: sqlite3.Row, exc: Exception, step: str = "embed_error") -> None:
+        def _record_error(row: sqlite3.Row, exc: Exception) -> None:
             nonlocal errors, error_details_logged
             errors += 1
             err_name = exc.__class__.__name__
             error_types[err_name] = error_types.get(err_name, 0) + 1
-            logger.warning(
-                "Failed to embed paper %s: %s",
-                row["id"],
-                exc,
-            )
+            logger.warning("Failed to embed paper %s: %s", row["id"], exc)
             if error_details_logged < 20:
                 add_job_log(
                     job_id,
                     f"{err_name} for paper {row['id']}: {exc}",
                     level="ERROR",
-                    step=step,
-                    data={
-                        "paper_id": row["id"],
-                        "title": row["title"],
-                    },
+                    step="embed_error",
+                    data={"paper_id": row["id"], "title": row["title"]},
                 )
                 error_details_logged += 1
 
-        i = 0
-        while i < total:
+        def _record_failure(row: sqlite3.Row, reason: str) -> None:
+            # Counted against the paper's current text; at the bound it is left
+            # out of every run until its title or abstract changes.
+            with write_section(conn, label="embeddings failure"):
+                attempts = _record_local_failure(
+                    conn,
+                    paper_id=str(row["id"]),
+                    model=storage_model,
+                    input_key=_local_input_key(row["title"], row["abstract"]),
+                    reason=reason,
+                )
+            if attempts >= LOCAL_EMBED_MAX_ATTEMPTS:
+                failed_final.append({"paper_id": str(row["id"]), "reason": reason})
+                add_job_log(
+                    job_id,
+                    f"Paper {row['id']} failed {attempts} times; not tried again until its title or abstract changes",
+                    level="WARNING",
+                    step="embed_failed_final",
+                    data={"paper_id": str(row["id"]), "attempts": attempts, "reason": reason},
+                )
+
+        for row in rows:
             if is_cancellation_requested(job_id):
                 add_job_log(job_id, "Cancellation requested; stopping embedding loop", step="cancelled")
                 set_job_status(
@@ -493,7 +612,6 @@ def run_embedding_computation(
                         "processed": processed,
                         "total": total,
                         "errors": errors,
-                        "skipped_empty": skipped_empty,
                         "cancelled": True,
                     },
                 )
@@ -501,68 +619,39 @@ def run_embedding_computation(
             if should_stop():
                 yielded = True
                 break
+            if gives_way_to_s2 and _s2_dispatch_busy():
+                yielded = True
+                yield_sink["reason"] = YIELD_S2_DISPATCH
+                yield_sink["message"] = (
+                    "Paused for a Semantic Scholar dispatch; resumes when it ends"
+                )
+                break
             if processed >= FILL_SLICE_PAPERS or monotonic() - slice_started >= FILL_SLICE_SECONDS:
                 sliced = True
                 break
 
-            chunk = rows[i:i + batch_size]
-            payload: list[tuple[sqlite3.Row, str]] = []
-            for row in chunk:
-                text = prepare_publication_embedding_text(row["title"] or "", row["abstract"] or "")
-                if not text:
-                    skipped_empty += 1
-                    processed += 1
-                    continue
-                payload.append((row, text))
-
-            if payload:
-                try:
-                    # Model inference stays OUTSIDE the write section — it
-                    # can take 100-500ms per batch and must not hold the
-                    # writer gate / SQLite write lock.
-                    embeddings = provider.embed([p[1] for p in payload])
-                    if len(embeddings) != len(payload):
-                        raise RuntimeError(
-                            f"Provider returned {len(embeddings)} embeddings for {len(payload)} inputs"
-                        )
-
-                    with write_section(conn, label="embeddings batch"):
-                        _count_store(
-                            store_local_vectors(
-                                conn,
-                                [(str(row["id"]), emb, text) for (row, text), emb in zip(payload, embeddings)],
-                                model=storage_model,
-                                source=source_for_provider_name(provider.name),
-                            )
-                        )
-                    processed += len(payload)
-                except Exception as batch_exc:
-                    add_job_log(
-                        job_id,
-                        f"Batch embed failed for chunk starting at {i + 1}: {batch_exc}. Falling back to per-item.",
-                        level="WARNING",
-                        step="batch_fallback",
+            text = prepare_publication_embedding_text(row["title"] or "", row["abstract"] or "")
+            failure: str | None = None
+            try:
+                # Model inference stays OUTSIDE the write section: it must not
+                # hold the writer gate / SQLite write lock.
+                vector = provider.embed([text])[0]
+                with write_section(conn, label="embeddings item"):
+                    outcome = store_local_vectors(
+                        conn,
+                        [(str(row["id"]), vector, text)],
+                        model=storage_model,
+                        source=source_for_provider_name(provider.name),
                     )
-                    for row, text in payload:
-                        try:
-                            # Inference outside the write section; each item
-                            # commits its own short transaction so the
-                            # writer lock is never held across the NEXT
-                            # item's inference.
-                            emb = provider.embed([text])[0]
-                            with write_section(conn, label="embeddings item"):
-                                _count_store(
-                                    store_local_vectors(
-                                        conn,
-                                        [(str(row["id"]), emb, text)],
-                                        model=storage_model,
-                                        source=source_for_provider_name(provider.name),
-                                    )
-                                )
-                        except Exception as exc:
-                            _record_error(row, exc)
-                        finally:
-                            processed += 1
+                _count_store(outcome)
+                if outcome.refused:
+                    failure = outcome.refused[0][1]
+            except Exception as exc:
+                _record_error(row, exc)
+                failure = f"{type(exc).__name__}: {exc}"
+            if failure is not None:
+                _record_failure(row, failure)
+            processed += 1
 
             if processed % 25 == 0 or processed == total:
                 set_job_status(
@@ -575,7 +664,7 @@ def run_embedding_computation(
                 )
                 add_job_log(
                     job_id,
-                    f"Progress {processed}/{total} (errors={errors}, skipped_empty={skipped_empty}, scope={scope})",
+                    f"Progress {processed}/{total} (errors={errors}, scope={scope})",
                     step="progress",
                     data={
                         "error_types": dict(error_types),
@@ -585,7 +674,6 @@ def run_embedding_computation(
                         "vector_refused": refused,
                     },
                 )
-            i += batch_size
 
         add_job_log(
             job_id,
@@ -595,13 +683,14 @@ def run_embedding_computation(
                 "processed": processed,
                 "total": total,
                 "errors": errors,
-                "skipped_empty": skipped_empty,
                 "kept_s2_vector": kept_s2,
                 "text_changed": text_changed,
                 "vector_refused": refused,
                 "vector_refused_reasons": [
                     {"paper_id": pid, "reason": why} for pid, why in refused_reasons
                 ],
+                "failed_final": failed_final,
+                "failed_before": failed_before,
                 "error_types": dict(error_types),
                 "scope": scope,
                 "target_paper_ids": target_ids,
@@ -615,18 +704,20 @@ def run_embedding_computation(
                 f"; {text_changed} not stored, the paper's text changed meanwhile"
                 f"; {refused} not stored, the model's vector was not usable"
             )
-        left = max(0, total - processed)
-        # An empty text was never encoded, so it is not an attempt.
-        result: dict = {
-            "batch": batch_outcome(
-                attempted=processed - skipped_empty, failed=errors + refused, noun="papers"
+        if failed_final or failed_before:
+            not_stored += (
+                f"; {len(failed_final) + failed_before} left out after {LOCAL_EMBED_MAX_ATTEMPTS} "
+                "failures until their text changes"
             )
+        left = max(0, total - processed)
+        result: dict = {
+            "batch": batch_outcome(attempted=processed, failed=errors + refused, noun="papers")
         }
         stopped_early = ""
         if yielded:
             result["yielded"] = True
             result["yield_reason"] = yield_sink.get("reason", "")
-            stopped_early = f"; paused for you with {left} left, resumes when the app is idle"
+            stopped_early = f"; paused with {left} left, resumes when the app is idle"
             add_job_log(
                 job_id,
                 yield_sink.get("message") or "Paused for user activity; resumes when idle",
@@ -643,8 +734,8 @@ def run_embedding_computation(
             total=total,
             errors=errors,
             message=(
-                f"Completed ({scope}): {processed - errors - skipped_empty}/{total} embeddings computed "
-                f"({errors} errors, {skipped_empty} empty texts skipped{not_stored}{stopped_early})"
+                f"Completed ({scope}): {processed - errors}/{total} embeddings computed "
+                f"({errors} errors{not_stored}{stopped_early})"
             ),
             result=result,
             finished_at=utcnow().isoformat(),

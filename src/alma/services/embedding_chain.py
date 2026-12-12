@@ -60,17 +60,6 @@ logger = logging.getLogger(__name__)
 _LOCAL_FILL_OPERATION_KEY = "embeddings.local_specter2_fill"
 
 
-def _queued_clause(queued_only: bool, alias: str = "p") -> str:
-    """`AND <queued predicate>` when restricting a candidate count to the
-    enqueued-but-never-attempted subset (41.3), else empty. Reuses the ONE shared
-    predicate so S2 / local / identity / metadata all agree on "queued"."""
-    if not queued_only:
-        return ""
-    from alma.services.corpus_rehydrate import queued_metadata_exists_sql
-
-    return f"AND {queued_metadata_exists_sql(alias)}"
-
-
 def _new_chain_id() -> str:
     return uuid.uuid4().hex[:10]
 
@@ -199,41 +188,21 @@ def _count_local_specter2_candidates(
     target_paper_ids: list[str] | tuple[str, ...] | None = None,
     queued_only: bool = False,
 ) -> int:
-    """Papers that local SPECTER2 *can* compute right now.
+    """Papers that local SPECTER2 *can* compute right now (`embeddings.local_embed_candidates`).
 
     ``queued_only`` (41.3) restricts to the enqueued-never-attempted subset for
     the Health "queued" split.
     """
-    try:
-        from alma.discovery.semantic_scholar import S2_SPECTER2_MODEL
+    from alma.discovery.semantic_scholar import S2_SPECTER2_MODEL
+    from alma.services.embeddings import count_local_embed_candidates
 
-        model = S2_SPECTER2_MODEL
-        target_ids = normalize_id_list(target_paper_ids)
-        target_clause = ""
-        params: list[Any] = [model]
-        if target_ids:
-            target_clause = f"AND p.id IN ({','.join('?' for _ in target_ids)})"
-            params.extend(target_ids)
-        queued_clause = _queued_clause(queued_only)
-        row = conn.execute(
-            f"""
-            SELECT COUNT(*) AS c
-            FROM papers p
-            WHERE NOT EXISTS (
-                SELECT 1 FROM publication_embeddings pe
-                WHERE pe.paper_id = p.id AND pe.model = ?
-            )
-            AND {maintained_paper_sql("p")}
-            {target_clause}
-            {queued_clause}
-            AND COALESCE(NULLIF(TRIM(p.title), ''), '') != ''
-            AND COALESCE(NULLIF(TRIM(p.abstract), ''), '') != ''
-            """,
-            params,
-        ).fetchone()
-        return int((row["c"] if row else 0) or 0)
-    except sqlite3.OperationalError:
-        return 0
+    return count_local_embed_candidates(
+        conn,
+        scope="missing",
+        model=S2_SPECTER2_MODEL,
+        target_paper_ids=target_paper_ids,
+        queued_only=queued_only,
+    )
 
 
 def _schedule_with_envelope(
@@ -369,35 +338,6 @@ def schedule_post_s2_chain(
     )
 
 
-def count_local_reencode_candidates(
-    conn: sqlite3.Connection,
-    *,
-    target_paper_ids: list[str] | tuple[str, ...] | None = None,
-) -> int:
-    """Papers whose local vector an older encoder made (`embeddings.local_reencode_due_sql`)."""
-    from alma.services.embeddings import local_reencode_due_sql
-
-    due_sql, params = local_reencode_due_sql("p")
-    target_ids = normalize_id_list(target_paper_ids)
-    target_clause = ""
-    if target_ids:
-        target_clause = f"AND p.id IN ({','.join('?' for _ in target_ids)})"
-        params = [*params, *target_ids]
-    row = conn.execute(
-        f"""
-        SELECT COUNT(*)
-        FROM papers p
-        WHERE {due_sql}
-        AND {maintained_paper_sql("p")}
-        {target_clause}
-        AND COALESCE(NULLIF(TRIM(p.title), ''), '') != ''
-        AND COALESCE(NULLIF(TRIM(p.abstract), ''), '') != ''
-        """,
-        params,
-    ).fetchone()
-    return int(row[0] or 0)
-
-
 def schedule_local_reencode(
     conn: sqlite3.Connection,
     *,
@@ -419,7 +359,8 @@ def schedule_local_reencode(
     parent, giving way to the owner. The local fill check starts it when the
     fill has nothing left (`scheduler.local_fill_check_periodic`).
     """
-    from alma.services.embeddings import REENCODE_OPERATION_KEY
+    from alma.discovery.semantic_scholar import S2_SPECTER2_MODEL
+    from alma.services.embeddings import REENCODE_OPERATION_KEY, count_local_embed_candidates
 
     target_ids = normalize_id_list(target_paper_ids)
     return _schedule_local_run(
@@ -429,7 +370,9 @@ def schedule_local_reencode(
         job_id_prefix="auto_local_reencode",
         chain_step="local_specter2_reencode",
         what="Re-embedding of vectors from an older encoder",
-        count=lambda: count_local_reencode_candidates(conn, target_paper_ids=target_ids or None),
+        count=lambda: count_local_embed_candidates(
+            conn, scope="reencode", model=S2_SPECTER2_MODEL, target_paper_ids=target_ids or None
+        ),
         chain_id=chain_id,
         trigger_reason=trigger_reason,
         parent_trigger_source=parent_trigger_source,
