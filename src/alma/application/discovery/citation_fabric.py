@@ -32,7 +32,7 @@ import sqlite3
 from collections import Counter, defaultdict
 from typing import Any
 
-from alma.core.sql_helpers import standalone_citer_sql
+from alma.core.sql_helpers import is_missing_table, standalone_citer_sql
 
 
 def _chunk(seq: list[str], size: int = 500) -> list[list[str]]:
@@ -172,8 +172,11 @@ def seed_support_counts(
     seeds = [p for p in dict.fromkeys(positive_ids) if p]
     try:
         seed_refs = _seed_reference_lists(db, _refs_by_paper(db, seeds)) if seeds else {}
-    except sqlite3.OperationalError:
-        return {}
+    except sqlite3.OperationalError as exc:
+        # No references table yet: support is unobservable. Any other failure raises.
+        if is_missing_table(exc):
+            return {}
+        raise
     if not seed_refs:
         return {}
     out: dict[str, int] = {}
@@ -204,7 +207,8 @@ def build_citation_fabric_maps(
     is the high-signal (loved / saved) paper-id set. ``title_lookup`` (paper id →
     title) resolves the best-matching partner's title for the evidence string —
     single-owner here, so the UI never has to look it up. Returns ``{}`` when
-    either side is empty or the references table is unavailable.
+    either side is empty or the references table does not exist; any other
+    read failure raises.
     """
     titles = title_lookup or {}
     if not candidate_paper_ids or not positive_ids:
@@ -240,8 +244,11 @@ def build_citation_fabric_maps(
         cand_citers = _citers_of(db, list(cand_work.values()))  # cand work → citers
 
         seed_refs = _seed_reference_lists(db, pos_refs)
-    except sqlite3.OperationalError:
-        return {}
+    except sqlite3.OperationalError as exc:
+        # No references table yet: no fabric. Any other failure raises.
+        if is_missing_table(exc):
+            return {}
+        raise
 
     # Per distinct candidate paper id → feature dict.
     per_pid: dict[str, dict[str, Any]] = {}
