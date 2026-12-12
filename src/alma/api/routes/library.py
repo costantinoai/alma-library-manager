@@ -56,36 +56,6 @@ def _require_library_paper(db: sqlite3.Connection, paper_id: str) -> str:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-def _ensure_topic_alias_table(db: sqlite3.Connection) -> None:
-    """Ensure topic tables exist with the new canonical schema."""
-    try:
-        from alma.library.topic_deduplication import _ensure_topic_tables
-        _ensure_topic_tables(db)
-    except Exception:
-        # Fallback: create minimal tables
-        db.execute(
-            """CREATE TABLE IF NOT EXISTS topics (
-                topic_id TEXT PRIMARY KEY,
-                canonical_name TEXT NOT NULL,
-                normalized_name TEXT NOT NULL UNIQUE,
-                source TEXT DEFAULT 'auto',
-                created_at TEXT DEFAULT (datetime('now'))
-            )"""
-        )
-        db.execute(
-            """CREATE TABLE IF NOT EXISTS topic_aliases (
-                alias_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                topic_id TEXT NOT NULL REFERENCES topics(topic_id),
-                raw_term TEXT NOT NULL,
-                normalized_term TEXT NOT NULL,
-                source TEXT DEFAULT 'auto',
-                confidence REAL DEFAULT 1.0,
-                created_at TEXT DEFAULT (datetime('now')),
-                UNIQUE(normalized_term)
-            )"""
-        )
-
-
 class TopicSummary(BaseModel):
     canonical: str
     paper_count: int = 0
@@ -733,7 +703,6 @@ def assign_tag(
 # ===================================================================
 
 def _list_topic_summaries(db: sqlite3.Connection) -> list[TopicSummary]:
-    _ensure_topic_alias_table(db)
     if not table_exists(db, "publication_topics"):
         return []
 
@@ -944,7 +913,6 @@ def create_topic(
     if not canonical:
         raise HTTPException(status_code=422, detail="Topic name cannot be empty")
 
-    _ensure_topic_alias_table(db)
 
     from alma.library.topic_deduplication import _topic_id_from_normalized, normalize_topic
 
@@ -1003,7 +971,6 @@ def create_topic_alias(
     if not alias or not canonical:
         raise HTTPException(status_code=422, detail="Alias and canonical must be non-empty")
 
-    _ensure_topic_alias_table(db)
 
     from alma.library.topic_deduplication import _topic_id_from_normalized, normalize_topic
 
@@ -1062,7 +1029,6 @@ def rename_topic(
                 return topic
         raise HTTPException(status_code=404, detail="Topic not found")
 
-    _ensure_topic_alias_table(db)
 
     from alma.library.topic_deduplication import _topic_id_from_normalized, normalize_topic
 
@@ -1123,7 +1089,6 @@ def group_topic(
     if not source or not target:
         raise HTTPException(status_code=422, detail="Source and target cannot be empty")
 
-    _ensure_topic_alias_table(db)
 
     from alma.library.topic_deduplication import (
         _topic_id_from_normalized,
@@ -1191,7 +1156,6 @@ def delete_topic(
     if not canonical:
         raise HTTPException(status_code=422, detail="Topic name cannot be empty")
 
-    _ensure_topic_alias_table(db)
 
     from alma.library.topic_deduplication import (
         _topic_id_from_normalized,
@@ -1269,7 +1233,6 @@ def delete_topic_alias(
     if not alias:
         raise HTTPException(status_code=422, detail="Alias name cannot be empty")
 
-    _ensure_topic_alias_table(db)
 
     from alma.library.topic_deduplication import normalize_topic
 
