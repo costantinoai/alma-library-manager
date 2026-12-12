@@ -35,8 +35,8 @@ from alma.application import library as library_app
 from alma.application import walkthroughs
 from alma.application.followed_authors import (
     apply_follow_state,
+    queue_follow_ons,
     resolve_canonical_author_id,
-    schedule_followed_author_historical_backfill,
 )
 from alma.core.db_write import run_write_unit
 from alma.core.settings_helpers import delete_discovery_settings, upsert_discovery_setting
@@ -450,7 +450,7 @@ def ingest_owner(
     """Follow the user's own author profile + schedule the full backfill.
 
     Reuses the canonical follow path (``apply_follow_state`` +
-    ``schedule_followed_author_historical_backfill``) so all three follow
+    ``queue_follow_ons``) so all three follow
     tables and the deep-refresh job behave exactly as a normal follow — then
     marks the row as the single owner. The owner's papers are promoted to the
     Library by ``/promote-owner-papers`` once the backfill has landed them.
@@ -489,21 +489,11 @@ def ingest_owner(
 
     # Post-commit: scheduler-connection writes can't contend with us now
     # (see apply_follow_state on the in-transaction self-deadlock).
-    if needs_hydration_sweep:
-        try:
-            from alma.services.author_hydrate import (
-                schedule_pending_author_hydration_sweep,
-            )
-
-            schedule_pending_author_hydration_sweep(
-                reason="author_follow",
-                target_author_ids=[canonical_id],
-            )
-        except Exception:
-            pass
-
-    envelope = schedule_followed_author_historical_backfill(
-        canonical_id, trigger="onboarding_owner"
+    envelope = queue_follow_ons(
+        db,
+        canonical_id,
+        needs_hydration_sweep=needs_hydration_sweep,
+        trigger="onboarding_owner",
     )
     job_id = str((envelope or {}).get("job_id") or "") or None
     return IngestOwnerResponse(

@@ -406,6 +406,49 @@ def schedule_followed_author_historical_backfill(
     )
 
 
+def queue_follow_ons(
+    db: sqlite3.Connection,
+    author_id: str,
+    *,
+    needs_hydration_sweep: bool,
+    trigger: str,
+) -> dict | None:
+    """Queue what a new follow starts, after its write unit has committed.
+
+    The one owner of "after a follow, queue its follow-ons" for the follow
+    routes: the author hydration sweep (only when ``apply_follow_state``
+    enqueued a hydration row) and the historical works backfill. Call it on
+    the request's ``db`` after the follow unit returns, never inside it
+    (scheduling inside the open transaction self-deadlocks, see
+    ``apply_follow_state``).
+
+    The follow itself has committed, so a failure to queue does not undo it;
+    it is never silent either: a WARNING and one failed Activity row through
+    the request's gated connection say the author's works were not fetched.
+    Returns the backfill's Activity envelope, or None when queuing failed.
+    """
+    from alma.core.operations.activity import record_foreground_action
+    from alma.services.author_hydrate import schedule_pending_author_hydration_sweep
+
+    try:
+        if needs_hydration_sweep:
+            schedule_pending_author_hydration_sweep(
+                reason="author_follow",
+                target_author_ids=[author_id],
+            )
+        return schedule_followed_author_historical_backfill(author_id, trigger=trigger)
+    except Exception as exc:
+        logger.warning("Could not queue the follow-ons of %s: %s", author_id, exc, exc_info=True)
+        record_foreground_action(
+            db,
+            operation_key="authors.follow_ons",
+            message=f"Followed {author_id}, but its works backfill was not queued: {exc}",
+            result={"author_id": author_id, "trigger": trigger, "error": str(exc)},
+            status="failed",
+        )
+        return None
+
+
 def get_followed_author_backfill_status(
     db: sqlite3.Connection,
     author_id: str,

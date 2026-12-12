@@ -27,8 +27,8 @@ from alma.application import paper_actions
 from alma.application.followed_authors import (
     apply_follow_state,
     ensure_followed_author_contract,
+    queue_follow_ons,
     resolve_canonical_author_id,
-    schedule_followed_author_historical_backfill,
 )
 from alma.core.db_write import run_write_unit
 from alma.core.operations.activity import record_foreground_action
@@ -1432,20 +1432,12 @@ def follow_author(
 
     # Post-commit side effects — the writer lock is released, so the job
     # envelope's scheduler-connection writes can't contend with us.
-    if needs_hydration_sweep:
-        try:
-            from alma.services.author_hydrate import schedule_pending_author_hydration_sweep
-
-            schedule_pending_author_hydration_sweep(
-                reason="author_follow",
-                target_author_ids=[canonical_author_id],
-            )
-        except Exception as exc:
-            logger.debug("author hydration sweep skipped for %s: %s", canonical_author_id, exc)
-    try:
-        schedule_followed_author_historical_backfill(canonical_author_id, trigger="library_follow")
-    except Exception as exc:
-        logger.debug("Could not queue historical backfill for %s: %s", canonical_author_id, exc)
+    queue_follow_ons(
+        db,
+        canonical_author_id,
+        needs_hydration_sweep=needs_hydration_sweep,
+        trigger="library_follow",
+    )
     # Resolve name (same unified DB)
     name = None
     try:
