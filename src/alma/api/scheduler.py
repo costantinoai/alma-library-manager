@@ -2530,6 +2530,9 @@ def refresh_author_suggestions_periodic() -> None:
             ctx=_PeriodicSuggestionCtx(),
             is_cancellation_requested=lambda: is_cancellation_requested(job_id),
         )
+        # Each source's summary carries its own batch; `set_job_status`
+        # combines them (`settle_batch_fields`), so a run where every seed
+        # failed ends failed and a partial one says so with the counts.
         set_job_status(
             job_id,
             status="completed",
@@ -2538,7 +2541,7 @@ def refresh_author_suggestions_periodic() -> None:
             processed=len(stale) + 1,
             total=len(stale) + 1,
             finished_at=utcnow().isoformat(),
-            message="Author suggestions refreshed",
+            message="Author suggestion refresh finished",
             result=results,
         )
         # The refreshed network caches move the rails' inputs: have the one

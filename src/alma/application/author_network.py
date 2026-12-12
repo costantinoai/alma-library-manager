@@ -42,6 +42,7 @@ from typing import Any
 
 from alma.application import paper_signal
 from alma.core.db_write import write_section
+from alma.core.operations.batch_outcome import batch_outcome
 from alma.core.rotation import RotationWindow, load_cursor, save_cursors, take_window
 from alma.core.scoring_math import redistributed_composite
 from alma.core.sql_helpers import standalone_paper_sql, taste_paper_sql
@@ -512,7 +513,11 @@ def refresh_openalex_related_network(
             with write_section(conn, label="author network: openalex empty cache"):
                 _write_cache(conn, SOURCE_OPENALEX_RELATED, [], 0, ttl)
             _log_step(ctx, "done", "No seed authors — cache written empty", 0, 0)
-            return {"seeds": 0, "candidates": 0}
+            return {
+                "seeds": 0,
+                "candidates": 0,
+                "batch": batch_outcome(attempted=0, failed=0, noun="seed authors"),
+            }
 
         _log_step(ctx, "openalex_fetch", f"Expanding {len(seeds)} seed authors", 0, len(seeds))
         # Precompute scoring primitives ONCE so every per-seed rescore is cheap.
@@ -586,6 +591,8 @@ def refresh_openalex_related_network(
             "candidates": len(per_candidate),
             "errors": errors,
             "rotation": window.record(),
+            # A seed whose works fetch failed added nothing: it is a failed item.
+            "batch": batch_outcome(attempted=len(seeds), failed=errors, noun="seed authors"),
         }
     finally:
         conn.close()
@@ -668,7 +675,11 @@ def refresh_s2_related_network(
             with write_section(conn, label="author network: s2 empty cache"):
                 _write_cache(conn, SOURCE_S2_RELATED, [], 0, ttl)
             _log_step(ctx, "done", "No seed DOIs — cache written empty", 0, 0)
-            return {"seeds": 0, "candidates": 0}
+            return {
+                "seeds": 0,
+                "candidates": 0,
+                "batch": batch_outcome(attempted=0, failed=0, noun="seed DOIs"),
+            }
 
         library_state = paper_signal.load_library_state(conn)
         library_topics = set(library_state.topic_weights)
@@ -682,6 +693,10 @@ def refresh_s2_related_network(
 
         per_candidate: dict[str, dict] = {}
         errors = 0
+        # For the batch: a seed whose recommendations failed achieved nothing;
+        # one whose OpenAlex hydration failed still landed S2's own authors.
+        failed_seeds = 0
+        unhydrated_seeds = 0
         completed: list[str] = []
         for idx, doi in enumerate(seeds, 1):
             errors_before = errors
@@ -693,6 +708,7 @@ def refresh_s2_related_network(
                 logger.warning("S2 recommend failed for %s: %s", doi, exc)
                 recs = []
                 errors += 1
+                failed_seeds += 1
             if recs:
                 # Preferred path: hydrate via OpenAlex so candidates get
                 # stable openalex_ids that dedup against the corpus.
@@ -714,6 +730,7 @@ def refresh_s2_related_network(
                     # OpenAlex's batch reader logs a non-200 and returns nothing.
                     if not oa_works:
                         errors += 1
+                        unhydrated_seeds += 1
                 if oa_works:
                     _accumulate_openalex_coauthors(
                         oa_works, seed_oid="", per_candidate=per_candidate, now=now_dt,
@@ -760,6 +777,12 @@ def refresh_s2_related_network(
             "candidates": len(per_candidate),
             "errors": errors,
             "rotation": window.record(),
+            "batch": batch_outcome(
+                attempted=len(seeds),
+                failed=failed_seeds,
+                incomplete=unhydrated_seeds,
+                noun="seed DOIs",
+            ),
         }
     finally:
         conn.close()
