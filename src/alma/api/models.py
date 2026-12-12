@@ -7,6 +7,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from alma.application.discovery.mode_policy import RecommendationMode
 from alma.discovery.defaults import DEFAULT_SIGNAL_WEIGHTS, MAX_LENS_BRANCHES
 from alma.discovery.semantic_scholar import S2_SPECTER2_MODEL
 
@@ -669,7 +670,8 @@ class DiscoverySettingsUpdate(BaseModel):
     branches: DiscoveryBranchSettings | None = None
     monitor_defaults: DiscoveryMonitorDefaults | None = None
     embedding_model: str | None = None
-    recommendation_mode: str | None = None
+    # A typo or a retired value is a 422, never a silent rewrite to the default.
+    recommendation_mode: RecommendationMode | None = None
 
 
 class SimilarityRequest(BaseModel):

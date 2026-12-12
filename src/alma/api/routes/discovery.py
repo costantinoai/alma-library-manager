@@ -305,9 +305,7 @@ def update_discovery_settings(
         if body.embedding_model is not None:
             upsert_discovery_setting(db, "embedding_model", body.embedding_model)
         if body.recommendation_mode is not None:
-            upsert_discovery_setting(
-                db, "recommendation_mode", normalize_mode(body.recommendation_mode)
-            )
+            upsert_discovery_setting(db, "recommendation_mode", body.recommendation_mode)
 
     def _handler(_ctx):
         # Apply every setting upsert in one gated, atomic write unit.

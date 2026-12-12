@@ -16,9 +16,13 @@ baseline, later learned per branch). Every reader goes through
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal, get_args
 
+#: A value the `recommendation_mode` setting may be written with (the Settings
+#: API refuses any other).
+RecommendationMode = Literal["exploit", "balanced", "explore"]
 #: The stored values of the `recommendation_mode` setting, narrowest first.
-RECOMMENDATION_MODES = ("exploit", "balanced", "explore")
+RECOMMENDATION_MODES: tuple[str, ...] = get_args(RecommendationMode)
 DEFAULT_RECOMMENDATION_MODE = "balanced"
 
 
@@ -57,8 +61,8 @@ MODE_POLICIES: dict[str, ModePolicy] = {
 def normalize_mode(raw: object) -> str:
     """Return the stored mode as one of :data:`RECOMMENDATION_MODES`.
 
-    A missing or unknown value reads as the default, as the Settings API has
-    always stored and served it.
+    For reads only: a missing or old stored value reads as the default. A
+    write is typed :data:`RecommendationMode`, so bad input is refused there.
     """
     mode = str(raw or "").strip().lower()
     return mode if mode in MODE_POLICIES else DEFAULT_RECOMMENDATION_MODE
