@@ -2490,6 +2490,11 @@ def refresh_author_suggestions_periodic() -> None:
         )
 
         class _PeriodicSuggestionCtx:
+            def __init__(self):
+                # The run's job id (`ingest.job_id_of`): the parent of the S2
+                # work the seeds hand to the dispatcher.
+                self.job_id = job_id
+
             def log_step(
                 self,
                 step,
