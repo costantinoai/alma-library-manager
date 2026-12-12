@@ -182,10 +182,9 @@ Auto-created on first run. The committed example is
 }
 ```
 
-The `database` key is deliberately omitted — the DB path is computed
-(`DB_PATH` env → explicit settings value → OS data dir), so a fresh
-install resolves to the platform data dir rather than a CWD-relative
-`./data`.
+The database location is not a setting — the DB path is computed
+(`DB_PATH` env → OS data dir), so a fresh install resolves to the
+platform data dir rather than a CWD-relative `./data`.
 
 `settings.json` only holds bootstrap values. Discovery weights, AI
 provider selection, and other UI-tuned product settings live in the

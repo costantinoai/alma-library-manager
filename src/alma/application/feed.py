@@ -1993,7 +1993,8 @@ def _monitor_search_plan(
     elif monitor_type == "preprint":
         settings["sources.openalex.enabled"] = "false"
         settings["sources.crossref.enabled"] = "false"
-        settings["sources.semantic_scholar.enabled"] = str((config or {}).get("semantic_scholar_enabled") or "false").lower()
+        # Semantic Scholar follows its global source switch
+        # (`sources.semantic_scholar.enabled`); a monitor has no own switch.
         settings["sources.arxiv.enabled"] = "true"
         settings["sources.biorxiv.enabled"] = "true"
         temperature = max(search_temperature, 0.32)
@@ -2001,7 +2002,9 @@ def _monitor_search_plan(
         branch_query = str((config or {}).get("query") or monitor_query).strip()
         branch_label = str((config or {}).get("branch_label") or monitor.get("label") or "").strip()
         search_query = f"{branch_query} {branch_label}".strip()
-        temperature = max(search_temperature, float((config or {}).get("temperature") or 0.34))
+        # A branch explores wider than the global search temperature, never
+        # narrower; the floor is a constant, not a per-monitor setting.
+        temperature = max(search_temperature, 0.34)
 
     return monitor_query, search_query, settings, temperature
 

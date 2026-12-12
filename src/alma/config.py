@@ -54,7 +54,7 @@ _PROJECT_ROOT_MARKERS = ("settings.json", "pyproject.toml", "docker-compose.yml"
 DEFAULT_SETTINGS: dict[str, Any] = {
     # Forward-only settings schema. Startup runs the matching migrator and
     # validator before any plugin can be consumed.
-    "settings_schema_version": 5,
+    "settings_schema_version": 6,
     "plugins.slack.enabled": False,
     # Paper-PDF sources (task 81). Off until the user switches them on; the
     # shadow libraries are a separate, explicit opt-in.
@@ -66,12 +66,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # One enforced switch for every outbound transport. Environment may force
     # this off with ALMA_DISABLE_NETWORK=1, but cannot force it on.
     "network_access_enabled": True,
-    # NOTE: `database` is deliberately NOT defaulted here. The DB location
-    # is a computed path (DB_PATH env → explicit settings value →
-    # get_data_dir()/scholar.db), so a fresh install resolves to the
-    # OS-standard data dir rather than a CWD-relative ./data. An explicit
-    # `database` value set by an existing install is still honoured.
-
+    # NOTE: the database location is not a setting. It is a computed path
+    # (DB_PATH env → get_data_dir()/scholar.db), so a fresh install resolves
+    # to the OS-standard data dir rather than a CWD-relative ./data.
     # OpenAlex is the primary source: open citation graph, polite-pool
     # rate limits, no scraping, no auth wall. The legacy "scholar"
     # backend (Google Scholar via the `scholarly` package) is kept as
@@ -431,8 +428,7 @@ def get_db_path() -> Path:
 
     Priority:
     1. DB_PATH environment variable
-    2. ``database`` setting from settings.json
-    3. Default: {data_dir}/scholar.db
+    2. Default: {data_dir}/scholar.db
 
     Returns:
         Path: Absolute path to scholar.db
@@ -441,11 +437,6 @@ def get_db_path() -> Path:
     env_path = os.getenv("DB_PATH")
     if env_path:
         return _resolve_path(env_path)
-
-    # New unified key
-    db_setting = get_setting("database")
-    if db_setting:
-        return _resolve_path(db_setting)
 
     # Default
     return get_data_dir() / "scholar.db"
@@ -466,22 +457,10 @@ def update_settings(updates: dict[str, Any]) -> None:
     """Update settings.json with new values.
 
     This is the ONLY function that should modify settings.json.
-    All paths in updates MUST be relative paths.
 
     Args:
         updates: Dictionary of settings to update
-
-    Raises:
-        ValueError: If any path value is absolute
     """
-    # Validate that all path values are relative
-    path_keys = ["database"]
-    for key in path_keys:
-        if key in updates:
-            value = updates[key]
-            if value and Path(value).is_absolute():
-                raise ValueError(f"Path for {key} must be relative, got: {value}")
-
     # Read, change and write as one step, so a Settings save and an add-on
     # switch landing together cannot lose each other's keys.
     with _SETTINGS_WRITE_LOCK:
@@ -533,7 +512,10 @@ def migrate_settings_schema() -> None:
     the branch ``feature/email-addon`` for a future add-on): its switch, its
     server fields and its stored password go, so no credential outlives the
     code that could show or delete it. Version 5 removes ``api_call_delay``, a
-    setting no code read.
+    setting no code read. Version 6 removes ``database``: ``DB_PATH`` is the one
+    override of the database location. A stored value naming the database ALMa
+    opens anyway is deleted; one naming another file stops startup with the
+    ``DB_PATH`` to set, so an upgrade never opens a different, empty database.
     """
     raw = get_all_settings()
     try:
@@ -614,6 +596,20 @@ def migrate_settings_schema() -> None:
     if version == 4:
         delete_settings_keys(["api_call_delay"])
         update_settings({"settings_schema_version": 5})
+        version = 5
+    if version == 5:
+        stored_db = raw.get("database")
+        if stored_db:
+            named = _resolve_path(str(stored_db), ensure_parent=False).resolve()
+            current = get_db_path().resolve()
+            if named != current:
+                raise RuntimeError(
+                    "settings schema 5->6 migration: settings.json names the database "
+                    f"{named}, but ALMa now opens {current}; the `database` setting is "
+                    f"gone. Set DB_PATH={named} (or move the file to {current}) and restart"
+                )
+        delete_settings_keys(["database"])
+        update_settings({"settings_schema_version": 6})
 
 
 def activation_setting_key(plugin_id: str) -> str:

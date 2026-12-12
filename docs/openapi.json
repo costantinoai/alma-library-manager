@@ -24065,18 +24065,6 @@
             "title": "From Year",
             "description": "Fetch from this year onward; ignored if fetch_full_history is true"
           },
-          "database": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Database",
-            "description": "Relative path to the unified scholar database"
-          },
           "openalex_api_key": {
             "anyOf": [
               {
