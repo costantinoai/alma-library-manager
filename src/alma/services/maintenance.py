@@ -744,12 +744,6 @@ def _count_discovery_frontier(conn: sqlite3.Connection, params=None) -> int:
     return len(coupling_candidates(conn))
 
 
-def _count_paper_group_reconcile(conn: sqlite3.Connection, params=None) -> int:
-    from alma.services.paper_group_reconcile import count_paper_group_reconcile_candidates
-
-    return int(count_paper_group_reconcile_candidates(conn) or 0)
-
-
 def _count_topic_normalize(conn: sqlite3.Connection, params=None) -> int:
     """Topic terms not yet linked to a canonical `topics` row."""
     row = conn.execute(
@@ -1291,7 +1285,8 @@ REGISTRY: dict[str, MaintenanceTask] = {
             # dimension out of Health's "Observed — no automatic repair" section (where
             # it read as unfixable) onto this card, next to the button that fixes it.
             health_dimensions=("identity.paper_group_integrity",),
-            candidate_path="",
+            # The dimension's fixable part is the repair preview's count.
+            candidate_path="dim:identity.paper_group_integrity",
             operation_key="papers.reconcile_groups",
             job_id_prefix="maint_paper_groups",
             cost=COST_CHEAP,
@@ -1305,7 +1300,6 @@ REGISTRY: dict[str, MaintenanceTask] = {
             unit=MaintenanceUnit.PAPER,
             target_kind=TargetKind.NONE,
             supports_targets=False,
-            count_fn=_count_paper_group_reconcile,
             default_manual_limit=1_000,
             max_manual_limit=20_000,
             default_auto_daily_cap=1_000,

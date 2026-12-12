@@ -89,7 +89,8 @@ def preview_paper_group_repairs(
     # ambiguity and the plan needs it to count merges. Building it twice means
     # scanning and re-normalizing every title in the corpus twice.
     index = build_preprint_title_index(conn)
-    integrity = dict(relationship_integrity_counts(conn, preprint_index=index))
+    integrity_counts = dict(relationship_integrity_counts(conn, preprint_index=index))
+    integrity = dict(integrity_counts)
     ambiguous_defects = int(integrity.pop("ambiguous_preprints", 0) or 0)
     orphans = int(integrity.get("orphan_components") or 0)
     linkable_orphans = count_linkable_orphan_components(conn) if orphans else 0
@@ -113,6 +114,8 @@ def preview_paper_group_repairs(
         "ambiguous": len(ambiguous),
         "terminal_orphans": max(0, orphans - linkable_orphans),
         "ambiguous_defect_rows": ambiguous_defects,
+        # Every defect class as found, terminal ones included: Health's breakdown.
+        "integrity_counts": integrity_counts,
         "limit": limit,
         "message": (
             f"Would repair {repairable} {'finding' if repairable == 1 else 'findings'}: "

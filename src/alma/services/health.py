@@ -978,29 +978,25 @@ def assess_corpus(conn: sqlite3.Connection) -> dict[str, Any]:
     local_computable, local_ok = _safe_assess(
         "local_specter2_candidates", lambda: _count_local_specter2_candidates(conn)
     )
-    from alma.core.paper_groups import relationship_integrity_counts
-
-    group_integrity, group_integrity_ok = _safe_assess(
-        "paper_group_integrity", lambda: relationship_integrity_counts(conn)
-    )
-    group_integrity = group_integrity or {}
-    group_defects = sum(max(0, int(value or 0)) for value in group_integrity.values())
+    # The paper-group check reads the repair's own preview, so the check, the
+    # operation's pending count and the run agree on one selector: relationship
+    # defects, components to classify and ready same-work merges are fixable.
     # Same "rank severity on the fixable remainder" rule the per-field gaps use
-    # below: an orphan component whose parent is not in the corpus is TERMINAL —
-    # `reconcile_paper_groups` purges its state and leaves it orphaned, because
-    # there is nothing to link it to. Counting those against severity pinned the
-    # dimension at `warning` forever while the repair op reported 0 pending, so
-    # Health showed a permanent card whose Run button could never move it.
-    from alma.core.components import count_linkable_orphan_components
+    # below: an orphan component whose parent is not in the corpus, and an
+    # ambiguous preprint match, are TERMINAL — no pass can repair them, so they
+    # are the ``exhausted`` slice, not pending work.
+    from alma.services.paper_group_reconcile import preview_paper_group_repairs
 
-    linkable_orphans, _ = _safe_assess(
-        "linkable_orphan_components", lambda: count_linkable_orphan_components(conn)
+    group_preview, group_ok = _safe_assess(
+        "paper_group_repairs", lambda: preview_paper_group_repairs(conn)
     )
-    group_terminal = max(
-        0, int(group_integrity.get("orphan_components") or 0) - int(linkable_orphans or 0)
+    group_preview = group_preview or {}
+    group_fixable = int(group_preview.get("repairable") or 0)
+    group_terminal = int(group_preview.get("terminal_orphans") or 0) + int(
+        group_preview.get("ambiguous_defect_rows") or 0
     )
-    group_terminal += int(group_integrity.get("ambiguous_preprints") or 0)
-    group_fixable = max(0, group_defects - group_terminal)
+    group_defects = group_fixable + group_terminal
+    group_integrity = group_preview.get("integrity_counts") or {}
     without_oa = int(enr.get("without_openalex_id") or 0)
     retryable_waiting = int(enr.get("retryable_waiting") or 0)
     # identity.unresolved now counts the population title_resolution ACTUALLY
@@ -1076,39 +1072,50 @@ def assess_corpus(conn: sqlite3.Connection) -> dict[str, Any]:
             repair_task="title_resolution",
         )
     )
-    if group_integrity_ok and group_defects:  # on assessor failure: skip (already loud in the log), don't claim 0
-        # Integrity tier: a single dangling pointer silently hides a paper, so any
-        # occurrence warns (≥2% of the corpus escalates to critical).
-        group_sev, _, group_reason = _assess_gap(group_fixable, papers_total, impact="integrity")
-        if group_terminal:
-            group_reason = (
-                f"{group_reason} {group_terminal} of {group_defects} findings need a parent "
-                "or an unambiguous match — terminal for automatic repair; inspect the breakdown."
-            )
-        dims.append(
-            _dimension(
-                key="identity.paper_group_integrity",
-                entity="identity",
-                label="Paper group integrity",
-                count=group_defects,
-                exhausted=group_terminal or None,
-                total=papers_total,
-                severity=group_sev,
-                severity_reason=group_reason,
-                impact_tier="integrity",
-                explanation=(
-                    # Deliberately "defects", not "papers": one paper can trip several
-                    # classes, and leftover-sidecar defects are counted in sidecar rows.
-                    f"{group_defects} paper-group defects across "
-                    f"{len(paper_group_breakdown(group_integrity))} kinds. Each one below says "
-                    "what is broken and what the repair does about it; the list underneath names "
-                    "the papers carrying them."
-                ),
-                impact="Broken paper-group pointers can hide papers or let child rows affect graphs, counts, and preferences.",
-                repair_task="paper_group_reconcile",
-                breakdown=paper_group_breakdown(group_integrity),
-            )
+    # Always emitted: the repair operation reads its pending count from this
+    # dimension, so "nothing to repair" is a measured 0 and a failed preview is
+    # an ``error`` record, never a missing row.
+    # Integrity tier: a single dangling pointer silently hides a paper, so any
+    # occurrence warns (≥2% of the corpus escalates to critical).
+    group_sev, group_state, group_reason = _gap_dim_args(
+        group_fixable, papers_total, impact="integrity", ok=group_ok, what="Paper-group repairs"
+    )
+    if group_ok and group_terminal:
+        group_reason = (
+            f"{group_reason} {group_terminal} of {group_defects} findings need a parent "
+            "or an unambiguous match — terminal for automatic repair; inspect the breakdown."
         )
+    group_merges = int(group_preview.get("title_matches_ready") or 0)
+    group_components = int(group_preview.get("components_to_classify") or 0)
+    dims.append(
+        _dimension(
+            key="identity.paper_group_integrity",
+            entity="identity",
+            label="Paper group integrity",
+            count=group_defects if group_ok else None,
+            exhausted=group_terminal or None,
+            total=papers_total,
+            state=group_state,
+            severity=group_sev,
+            severity_reason=group_reason,
+            impact_tier="integrity",
+            explanation=(
+                # Deliberately "defects", not "papers": one paper can trip several
+                # classes, and leftover-sidecar defects are counted in sidecar rows.
+                f"{group_defects} paper-group defects across "
+                f"{len(paper_group_breakdown(group_integrity))} kinds"
+                f" (with {group_merges} same-work merge(s) ready and "
+                f"{group_components} component(s) to classify). Each one below says "
+                "what is broken and what the repair does about it; the list underneath names "
+                "the papers carrying them."
+                if group_ok
+                else group_reason
+            ),
+            impact="Broken paper-group pointers can hide papers or let child rows affect graphs, counts, and preferences.",
+            repair_task="paper_group_reconcile",
+            breakdown=paper_group_breakdown(group_integrity),
+        )
+    )
 
     # --- Per-field metadata gaps ------------------------------------------
     for field, meta in _MISSING_FIELD_META.items():
@@ -1411,9 +1418,11 @@ def assess_corpus(conn: sqlite3.Connection) -> dict[str, Any]:
 # v15→v16: per-field metadata dims gained the queued split (ingest row 1).
 # v17→v18: S2 clocks and rechecks that have passed are part of the fingerprint
 # (ledger 120 step 2): a wait that ends changes no row.
+# v18→v19: the paper-group dimension reads the repair preview and is always
+# emitted (task 117 item 4, bug 3).
 _HEALTH_CORPUS_FINGERPRINT_SQL = f"""
     SELECT
-      'health-logic-v18',
+      'health-logic-v19',
       (SELECT COUNT(*) FROM papers p WHERE {maintained_paper_sql('p')}),
       (SELECT COALESCE(MAX(updated_at),'') FROM papers),
       (SELECT COUNT(*) FROM paper_enrichment_status),
