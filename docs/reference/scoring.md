@@ -284,16 +284,11 @@ independent implementation documented in the second half of this page.)
 
 ### Recommendation mode
 
-`recommendation_mode` (`balanced` / `explore` / `exploit`) multiplies family
-weights before normalisation, so the modes are zero-sum:
-
-| Mode | Multipliers |
-|---|---|
-| `explore` | recency ×1.5; citation, author, venue ×0.5 |
-| `exploit` | author, venue, preference ×1.5; recency ×0.5 |
-
-It also widens or narrows branch spread at seed time
-(`seed_profile._resolve_branch_temperature`).
+`recommendation_mode` (`balanced` / `explore` / `exploit`) never changes a
+family weight or a score (ranker v16). It sets the share of the deck given to
+edge cards and the branch spread at seed time (`mode_policy.MODE_POLICIES`,
+read by `exploration.build_slate` and
+`seed_profile._resolve_branch_temperature`); see the Discovery pipeline page.
 
 ### The prior is a prior
 

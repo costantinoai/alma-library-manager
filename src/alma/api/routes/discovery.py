@@ -29,6 +29,7 @@ from alma.api.models import (
     SimilarityResultItem,
 )
 from alma.application import discovery as discovery_app
+from alma.application.discovery.mode_policy import normalize_mode
 from alma.application.discovery.outcome_eval import (
     load_outcome_summary,
     request_outcome_eval_refresh,
@@ -107,7 +108,6 @@ def _read_settings(db: sqlite3.Connection) -> DiscoverySettingsResponse:
             ),
         ),
         branches=DiscoveryBranchSettings(
-            temperature=float(kv.get("branches.temperature", "0.28")),
             max_clusters=int(
                 kv.get("branches.max_clusters", DISCOVERY_SETTINGS_DEFAULTS["branches.max_clusters"])
             ),
@@ -124,11 +124,7 @@ def _read_settings(db: sqlite3.Connection) -> DiscoverySettingsResponse:
             semantic_scholar_bulk=kv.get("monitor_defaults.semantic_scholar_bulk", "true").lower() == "true",
         ),
         embedding_model=kv.get("embedding_model", DISCOVERY_SETTINGS_DEFAULTS["embedding_model"]),
-        recommendation_mode=(
-            kv.get("recommendation_mode", "balanced").strip().lower()
-            if kv.get("recommendation_mode", "balanced").strip().lower() in {"explore", "balanced", "exploit"}
-            else "balanced"
-        ),
+        recommendation_mode=normalize_mode(kv.get("recommendation_mode")),
     )
 
 
@@ -272,7 +268,6 @@ def update_discovery_settings(
             )
         if body.branches is not None:
             branches = body.branches
-            upsert_discovery_setting(db, "branches.temperature", str(branches.temperature))
             upsert_discovery_setting(db, "branches.max_clusters", str(branches.max_clusters))
             upsert_discovery_setting(
                 db, "branches.max_active_for_retrieval", str(branches.max_active_for_retrieval)
@@ -310,10 +305,9 @@ def update_discovery_settings(
         if body.embedding_model is not None:
             upsert_discovery_setting(db, "embedding_model", body.embedding_model)
         if body.recommendation_mode is not None:
-            mode = str(body.recommendation_mode or "balanced").strip().lower()
-            if mode not in {"explore", "balanced", "exploit"}:
-                mode = "balanced"
-            upsert_discovery_setting(db, "recommendation_mode", mode)
+            upsert_discovery_setting(
+                db, "recommendation_mode", normalize_mode(body.recommendation_mode)
+            )
 
     def _handler(_ctx):
         # Apply every setting upsert in one gated, atomic write unit.

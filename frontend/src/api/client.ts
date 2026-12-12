@@ -2081,7 +2081,6 @@ export interface DiscoverySources {
 }
 
 export interface DiscoveryBranchSettings {
-  temperature: number
   max_clusters: number
   max_active_for_retrieval: number
   query_core_variants: number

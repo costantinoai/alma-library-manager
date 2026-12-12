@@ -68,9 +68,9 @@ const SOURCE_LABELS: Array<{ key: keyof DiscoverySettings['sources']; label: str
 ]
 
 const RECOMMENDATION_MODES: Array<{ value: string; label: string; description: string }> = [
-  { value: 'explore', label: 'Explore', description: 'Reweights ranking towards recency and away from author, venue and citation; widens branch spread.' },
-  { value: 'balanced', label: 'Balanced', description: 'Uses your weights as set, with moderate branch spread.' },
-  { value: 'exploit', label: 'Exploit', description: 'Reweights ranking towards author, venue and learned preference, away from recency; narrows branch spread.' },
+  { value: 'explore', label: 'Explore', description: 'About 40% of the deck are edge papers: moderately close to a branch and tied to its seeds by citations. Widest branch spread.' },
+  { value: 'balanced', label: 'Balanced', description: 'About 18% edge papers, the rest core papers closest to each branch. Medium branch spread.' },
+  { value: 'exploit', label: 'Exploit', description: 'Core papers closest to each branch, with about 4% edge papers. Narrowest branch spread.' },
 ]
 
 // ---------------------------------------------------------------------------
@@ -113,7 +113,6 @@ const DEFAULT_DISCOVERY: DiscoverySettings = {
     europe_pmc: { enabled: true },
   },
   branches: {
-    temperature: 0.28,
     max_clusters: 6,
     max_active_for_retrieval: 4,
     query_core_variants: 2,
@@ -207,7 +206,6 @@ const discoverySchema = z.object({
     europe_pmc: sourcePolicy,
   }),
   branches: z.object({
-    temperature: z.number().min(0).max(1),
     max_clusters: z.number().int().min(2).max(6),
     max_active_for_retrieval: z.number().int().min(1).max(12),
     query_core_variants: z.number().int().min(1).max(4),
@@ -292,8 +290,8 @@ export function DiscoveryWeightsCard() {
     [setValue],
   )
 
-  // The sliders are RELATIVE: the ranker rescales them to sum to 1 and applies
-  // the recommendation mode's multipliers before any score is computed. This
+  // The sliders are RELATIVE: the ranker rescales them to sum to 1 before any
+  // score is computed; the recommendation mode does not change them. This
   // badge used to warn whenever the raw numbers did not add to 1 — a rule the
   // backend never had. It now shows the one number a reader needs to interpret
   // any score: what an all-average paper scores under the saved weights.
@@ -336,25 +334,6 @@ export function DiscoveryWeightsCard() {
           onSubmit={form.handleSubmit((data) => discSaveMutation.mutate(data))}
         >
           <SettingsSections>
-            {/* Recommendation mode */}
-            <SettingsSection title="Recommendation Mode" defaultOpen>
-              <RadioGroup
-                value={values.recommendation_mode}
-                onValueChange={(value) => form.setValue('recommendation_mode', value, { shouldDirty: true })}
-                className="grid gap-2 lg:grid-cols-3"
-              >
-                {RECOMMENDATION_MODES.map((option) => (
-                  <OptionCard
-                    key={option.value}
-                    value={option.value}
-                    selected={values.recommendation_mode === option.value}
-                    title={option.label}
-                    description={option.description}
-                  />
-                ))}
-              </RadioGroup>
-            </SettingsSection>
-
             {/* Signal weights — sliders so the 0-1 budget is visual */}
             <SettingsSection title="Signal Weights" trailing={headerStat}>
               <RankerOutcomeLine />
@@ -379,9 +358,8 @@ export function DiscoveryWeightsCard() {
                 ))}
               </div>
               <p className="mt-3 text-xs text-slate-500">
-                Weights are relative: the ranker rescales them to sum to 1, and the
-                Explore / Exploit modes multiply some of them on top. "Share" is what
-                each slider actually gets. Changes apply the next time a lens is
+                Weights are relative: the ranker rescales them to sum to 1. "Share"
+                is what each slider actually gets. Changes apply the next time a lens is
                 refreshed — already-ranked decks keep the scores they were given.
               </p>
               <p className="mt-2 text-xs text-slate-500">
@@ -430,15 +408,6 @@ export function DiscoveryWeightsCard() {
             <SettingsSection title="Branch Behavior" defaultOpen={false}>
               <div className="space-y-3">
                 <SettingsNumberField
-                  label="Temperature"
-                  description="Global default for branch exploration intensity."
-                  value={values.branches.temperature}
-                  min={0}
-                  max={1}
-                  step="0.01"
-                  onChange={(v) => form.setValue('branches.temperature', v, { shouldDirty: true })}
-                />
-                <SettingsNumberField
                   label="Max Branches"
                   description="How many clusters a rebuild keeps. Existing branches stay until the next rebuild."
                   value={values.branches.max_clusters}
@@ -477,6 +446,32 @@ export function DiscoveryWeightsCard() {
                   }
                 />
               </div>
+            </SettingsSection>
+
+            {/* Recommendation mode: how much of each deck goes to edge papers,
+                and how far branches spread. Advanced: Balanced is the default
+                and the weights do not depend on it. */}
+            <SettingsSection title="Recommendation Mode (Advanced)" defaultOpen={false}>
+              <RadioGroup
+                value={values.recommendation_mode}
+                onValueChange={(value) => form.setValue('recommendation_mode', value, { shouldDirty: true })}
+                className="grid gap-2 lg:grid-cols-3"
+              >
+                {RECOMMENDATION_MODES.map((option) => (
+                  <OptionCard
+                    key={option.value}
+                    value={option.value}
+                    selected={values.recommendation_mode === option.value}
+                    title={option.label}
+                    description={option.description}
+                  />
+                ))}
+              </RadioGroup>
+              <p className="mt-3 text-xs text-slate-500">
+                Edge papers are moderately close to a branch and cited by, citing
+                with or co-cited with its seeds. Core papers are the closest to
+                each branch. Papers far from every branch are never suggested.
+              </p>
             </SettingsSection>
 
             {/* Feed monitor defaults — apply to new monitors, not existing
@@ -677,7 +672,7 @@ function WeightSlider({
   value: number
   /** This slider's fraction of the current (unsaved) slider total. */
   share?: number
-  /** The fraction the ranker gives it under the SAVED settings, mode applied. */
+  /** The fraction the ranker gives it under the SAVED settings. */
   savedShare?: number
   onChange: (value: number) => void
 }) {

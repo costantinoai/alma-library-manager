@@ -83,8 +83,9 @@ the full outcome evaluation and each held-out paper's rank.
 The top-K overlap in the report compares works (OpenAlex id, else DOI, else
 normalised title), not row ids: a candidate the refresh adds from outside the
 corpus gets a new id in every copy. Two runs of the same settings still differ in
-about 4 of 50 places, the deck's random exploration slots (`EXPLORATION_SLOTS`),
-and recall can move by one paper between them for the same reason (ledger 109:
+a few of 50 places, the deck's random probe slots (`PROBE_SHARE_OF_EDGE` of
+the edge slots, 3 at Balanced), and recall can move by one paper between them
+for the same reason (ledger 109, then 4 random slots:
 46 of 50 shared by work, 18 and 19 of 202 references found).
 
 A lens refresh that raises is a result, not a crash: the report names the

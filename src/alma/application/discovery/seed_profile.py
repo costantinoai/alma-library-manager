@@ -53,6 +53,7 @@ from .lens_crud import (
     get_lens,
     read_settings,
 )
+from .mode_policy import resolve_mode_policy
 
 logger = logging.getLogger(__name__)
 
@@ -865,21 +866,10 @@ def _resolve_branch_temperature(
     settings: dict[str, str] | None = None,
     override: float | None = None,
 ) -> float:
+    """Branch spread: the lens's own Temperature, else the Recommendation Mode's."""
     if override is not None:
         return _clamp(float(override), 0.0, 1.0)
-    cfg = settings or {}
-    mode = str(cfg.get("recommendation_mode", "balanced") or "balanced").strip().lower()
-    default_by_mode = {
-        "exploit": 0.12,
-        "balanced": 0.28,
-        "explore": 0.55,
-    }
-    fallback = default_by_mode.get(mode, 0.28)
-    raw = cfg.get("branches.temperature")
-    try:
-        return _clamp(float(raw), 0.0, 1.0) if raw is not None else fallback
-    except (TypeError, ValueError):
-        return fallback
+    return resolve_mode_policy(settings).branch_temperature
 
 
 # Branch-clustering granularity: the lens's "Cluster detail" knob, passed to the

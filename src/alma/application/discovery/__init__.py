@@ -47,6 +47,7 @@ from .branch_identity import branch_structure_report, persist_branch_identities
 from .branch_taste import branch_scoring_contexts, branch_tastes
 from .calibration import ensure_calibration  # also registers the scoring:calibration view
 from .citation_fabric import build_citation_fabric_maps
+from .edge_band import assign_bands
 from .exploration import build_slate
 from .features import FEATURE_SCHEMA_VERSION
 
@@ -105,6 +106,7 @@ from .lens_crud import (
     update_lens,
     upsert_setting,
 )
+from .mode_policy import resolve_mode_policy
 from .observations import (
     insert_ranking_candidates,
     is_selected,
@@ -430,6 +432,8 @@ def _refresh_lens_recommendations(
     base_channel_weights = _normalize_channel_weights(weights)
 
     scoring_settings = load_scoring_settings(db)
+    # The Recommendation Mode's edge share and branch spread, resolved once.
+    mode_policy = resolve_mode_policy(scoring_settings)
     channel_weights = base_channel_weights
     # Every lens computes its taste (preference profile + the scoring
     # positive/negative documents) from its OWN context papers — exactly the way
@@ -1449,7 +1453,7 @@ def _refresh_lens_recommendations(
         graph_lane_counts[lane] = graph_lane_counts.get(lane, 0) + 1
     retrieval_summary = {
         "seed_count": len(seeds),
-        "recommendation_mode": external_summary.get("recommendation_mode", "balanced"),
+        "recommendation_mode": mode_policy.mode,
         "temperature": round(branch_plan.temperature, 3),
         "channels": {
             "lexical": len(lexical),
@@ -1656,16 +1660,43 @@ def _refresh_lens_recommendations(
             candidate["paper_id"] = paper_id
         eligible_candidates.append(candidate)
 
-    # Probing branches keep their own small budget; a muted one gets no card.
+    # Each card's band (core, edge, unknown, too far) from its measured closeness
+    # to its branch and seed-linked citations, never from the weights; the mode
+    # fixes how much of the deck goes to edge cards. Probing branches keep their
+    # own small budget; a muted one gets no card.
+    assign_bands(eligible_candidates, branched=bool(resolved_branches))
     slate, slate_summary = build_slate(
         eligible_candidates,
         limit=max(1, limit),
+        policy=mode_policy,
         random_seed=exploration_seed,
         floor_branch_ids=[
             str(branch["id"]) for branch in resolved_branches if branch.get("is_active")
         ],
     )
     diversity_summary.update(slate_summary)
+    _log(
+        "slate_bands",
+        f"Lens '{lens_name}': {slate_summary['edge_filled']} edge cards of "
+        f"{slate_summary['edge_requested']} requested ({mode_policy.mode}), "
+        f"{slate_summary['returned_to_core']} slots returned to core, "
+        f"{slate_summary['too_far_dropped']} too far",
+        data={
+            key: slate_summary[key]
+            for key in (
+                "mode",
+                "edge_share",
+                "band_counts",
+                "core_requested",
+                "core_filled",
+                "edge_requested",
+                "edge_filled",
+                "probe_filled",
+                "returned_to_core",
+                "too_far_dropped",
+            )
+        },
+    )
     for candidate in slate:
         if candidate["_selection"].get("branch_floor"):
             candidate["score_breakdown"].setdefault("provenance", {})["branch_floor"] = True

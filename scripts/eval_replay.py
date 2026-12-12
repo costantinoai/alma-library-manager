@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import dataclasses
 import functools
 import json
 import pickle
@@ -282,10 +283,13 @@ def run_policy(name: str, captured: dict) -> list[dict]:
                 exploration, "_mmr", functools.partial(exploration._mmr, diversity=0.0)
             )
         ],
-        "no_exploration": [mock.patch.object(exploration, "EXPLORATION_SLOTS", 0)],
+        "no_exploration": [],
     }[name]
     if name == "no_floor":
         kwargs["floor_branch_ids"] = ()
+    if name == "no_exploration":
+        # No edge slots: the whole deck is the core reservation.
+        kwargs["policy"] = dataclasses.replace(kwargs["policy"], edge_share=0.0)
     for patch in patches:
         patch.start()
     try:

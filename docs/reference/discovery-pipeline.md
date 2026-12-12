@@ -20,8 +20,8 @@ lane runs
   → bounded enrichment / frontier cache
   → immutable feature snapshot reward + exposure, versioned and timestamped
   → prior-centred score        exact linear contributions = the explanation
-  → MMR slate diversification
-  → known-probability exploration slots
+  → bands: core / edge / unknown / too far (measured, weight-free)
+  → core reservation + the mode's edge share, known-probability probe slots
   → persist candidates + recommendations
   → log actual item impressions + linked outcomes
 ```
@@ -283,11 +283,18 @@ it already surfaces — the central problem in
 
 Two mechanisms, both required:
 
-- **Reserved exploration positions.** After MMR diversification, four slate
-  positions are drawn uniformly without replacement from a declared eligible
-  tail, then randomly permuted across those positions. The pool size, RNG and
-  policy version, marginal inclusion probability, conditional position
-  probability, exploration flag and final position are all logged.
+- **Edge share and probe slots** (`tasks/132/edge_share_spec.md`). Each card
+  gets a band from its calibrated closeness to its branch and seed-linked
+  citations (`edge_band`): core, edge (moderately close and tied to the seeds),
+  unknown (missing evidence: it abstains and competes for core) or too far
+  (never shown). The Recommendation Mode reserves its edge share of the deck
+  (`mode_policy.MODE_POLICIES`) at evenly spread positions; the rest is a firm
+  core reservation. A quarter of the edge slots (`exploration.PROBE_SHARE_OF_EDGE`)
+  are drawn uniformly without replacement from a declared edge universe, the
+  rest are ranked by MMR; all edge cards are shuffled across the edge positions.
+  Band and reasons, allocation, draw rule, stratum size, requested and filled
+  slots, marginal inclusion probability, position probability, exploration flag
+  and position are logged on every ranked candidate.
 - **Branch floor.** Each active branch keeps its two best cards in the ranked
   part of the deck (`exploration.BRANCH_FLOOR_SLOTS`). The floor runs after
   ranking, moves no score, and puts these cards in the last ranked places. A

@@ -14,7 +14,7 @@ from alma.application.signal_projection import (
 )
 from alma.core.time import utcnow
 
-from .exploration import POLICY_VERSION
+from .exploration import POLICY_VERSION, SELECTION_LOG_FIELDS
 from .features import FEATURE_SCHEMA_VERSION
 from .ranker import RANKER_VERSION
 
@@ -54,14 +54,14 @@ def ranking_candidate_rows(
     for fused_rank, candidate in enumerate(candidates, start=1):
         selection = candidate.get("_selection") or {}
         exposure = dict(candidate.get("exposure_features") or {})
+        # The slate's own record of how the card was chosen (`build_slate`), with
+        # the same keys on every row; a card dropped before the slate has nulls.
         exposure["selection"] = {
             "selected": is_selected(candidate),
             "exploration": bool(selection.get("exploration")),
             "branch_floor": bool(selection.get("branch_floor")),
             "first_screen_lift": bool(selection.get("first_screen_lift")),
-            "inclusion_probability": selection.get("inclusion_probability"),
-            "position_probability": selection.get("position_probability"),
-            "final_position": selection.get("final_position"),
+            **{field: selection.get(field) for field in SELECTION_LOG_FIELDS},
             "policy_version": POLICY_VERSION,
         }
         rows.append(

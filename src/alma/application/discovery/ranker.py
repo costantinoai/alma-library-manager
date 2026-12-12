@@ -75,7 +75,10 @@ from .features import build_feature_snapshot
 # what the negative reading exceeds the family's reward reading, and an
 # unmeasured negative is read at the family prior (a branch with no passed-on
 # papers no longer escapes the penalty that a lens-wide candidate pays).
-RANKER_VERSION = "discovery-v15c-penalty-imputed"
+# v16: Recommendation Mode no longer multiplies family weights; it sets the
+# deck's edge share (`mode_policy`). Explore and Exploit scores of a v15 and a
+# v16 card are not comparable; Balanced scores are unchanged.
+RANKER_VERSION = "discovery-v16-mode-is-edge-share"
 
 # Bounded post-family penalty. Retraction is a verified lifecycle fact, not
 # missingness, so it sits outside the families where no signal can hide it.
@@ -318,16 +321,6 @@ FAMILY_SPECS: tuple[FamilySpec, ...] = (
 _SPEC_BY_KEY = {spec.key: spec for spec in FAMILY_SPECS}
 
 
-# Explore / exploit reweighting. Ported from the retired composite stage so the
-# Settings control keeps reweighting the ranking it claims to reweight. Applied
-# to family weights BEFORE renormalisation, so the modes stay zero-sum.
-_MODE_MULTIPLIERS: dict[str, dict[str, float]] = {
-    "explore": {"recency": 1.5, "citation": 0.5, "author": 0.5, "venue": 0.5},
-    "exploit": {"author": 1.5, "venue": 1.5, "preference": 1.5, "recency": 0.5},
-    "balanced": {},
-}
-
-
 def _clip(value: float, low: float = 0.0, high: float = 1.0) -> float:
     return max(low, min(high, float(value)))
 
@@ -568,7 +561,7 @@ def typical_prior_score(
     calibration: ScoringCalibration | None = None,
 ) -> float:
     """The score a paper at every family's corpus prior would get, under the
-    active weights and mode. THE reference point for reading a score.
+    active weights. THE reference point for reading a score.
 
     The scale runs 0..100, but a paper that is average on everything does not
     score 50 — it scores whatever the weighted priors sum to (about 58 at the
@@ -650,7 +643,7 @@ def apply_repaired_prior(
 def resolve_family_weights(
     settings: dict[str, str] | None,
 ) -> dict[str, float]:
-    """Map the user-visible weight sliders + mode onto family weights.
+    """Map the user-visible weight sliders onto family weights.
 
     Each family declares which setting drives it and what share of it it takes
     (``FamilySpec.weight_setting`` / ``weight_share``), so adding a family is a
@@ -666,13 +659,7 @@ def resolve_family_weights(
             raw = spec.weight_default
         return max(0.0, raw) * spec.weight_share
 
-    mode = str(settings.get("recommendation_mode", "balanced") or "balanced").strip().lower()
-    multipliers = _MODE_MULTIPLIERS.get(mode, {})
-
-    raw = {
-        spec.key: configured(spec) * multipliers.get(spec.key, 1.0)
-        for spec in FAMILY_SPECS
-    }
+    raw = {spec.key: configured(spec) for spec in FAMILY_SPECS}
     total = sum(raw.values())
     if total <= 0.0:
         raise ValueError("At least one Discovery ranking weight must be positive")

@@ -75,7 +75,6 @@ DISCOVERY_SETTINGS_DEFAULTS: dict[str, str] = {
     # is now a prerequisite completed before lane clocks begin. 60 s leaves
     # cold-start headroom while remaining a finite pathological-work backstop.
     "limits.lane_deadline_seconds": "180",
-    "branches.temperature": "0.28",
     "branches.max_clusters": str(MAX_LENS_BRANCHES),
     "branches.max_active_for_retrieval": "4",
     "branches.query_core_variants": "2",

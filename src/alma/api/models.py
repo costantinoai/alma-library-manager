@@ -618,7 +618,6 @@ class DiscoverySources(BaseModel):
 class DiscoveryBranchSettings(BaseModel):
     """Global branch-behavior defaults used by branch-aware retrieval."""
 
-    temperature: float = Field(0.28, ge=0.0, le=1.0)
     max_clusters: int = Field(MAX_LENS_BRANCHES, ge=2, le=MAX_LENS_BRANCHES)
     max_active_for_retrieval: int = Field(4, ge=1, le=12)
     query_core_variants: int = Field(2, ge=1, le=4)
@@ -649,8 +648,8 @@ class DiscoverySettingsResponse(BaseModel):
     embedding_model: str = S2_SPECTER2_MODEL
     recommendation_mode: str = "balanced"
     # What the ranker will ACTUALLY use, derived by the ranker itself: the
-    # sliders rescaled to sum to 1 with the recommendation mode's multipliers
-    # applied, keyed by ranking family (one slider can drive two). Read-only;
+    # sliders rescaled to sum to 1, keyed by ranking family (one slider can
+    # drive two). The recommendation mode does not change them. Read-only;
     # ignored on update. Published so the Settings card describes the weights
     # the score uses, not the raw numbers the user typed.
     effective_weights: dict[str, float] = Field(default_factory=dict)
