@@ -257,25 +257,15 @@ def _library_workflow_snapshot(db: sqlite3.Connection) -> dict[str, int]:
     ).fetchone()
     uncollected_count = 0
     if table_exists(db, "collection_items"):
-        try:
-            uncollected_count = int(
-                (
-                    db.execute(
-                        f"""
-                        SELECT COUNT(*) AS c
-                        FROM papers p
-                        WHERE p.status = 'library'
-                          AND {standalone_paper_sql("p")}
-                          AND NOT EXISTS (
-                            SELECT 1 FROM collection_items ci WHERE ci.paper_id = p.id
-                          )
-                        """
-                    ).fetchone()["c"]
-                )
-                or 0
-            )
-        except sqlite3.OperationalError:
-            uncollected_count = 0
+        uncollected_count = int((db.execute(f"""
+                    SELECT COUNT(*) AS c
+                    FROM papers p
+                    WHERE p.status = 'library'
+                      AND {standalone_paper_sql("p")}
+                      AND NOT EXISTS (
+                        SELECT 1 FROM collection_items ci WHERE ci.paper_id = p.id
+                      )
+                    """).fetchone()["c"]) or 0)
 
     return {
         "total_library": int((row["total_library"] if row else 0) or 0),
@@ -450,19 +440,16 @@ def _build_author_follow_trend(
     if not table_exists(db, "followed_authors"):
         return []
     since = (utcnow() - timedelta(days=max(1, days - 1))).date().isoformat()
-    try:
-        rows = db.execute(
-            """
-            SELECT substr(followed_at, 1, 10) AS day, COUNT(*) AS follows
-            FROM followed_authors
-            WHERE COALESCE(substr(followed_at, 1, 10), '') >= ?
-            GROUP BY substr(followed_at, 1, 10)
-            ORDER BY day ASC
-            """,
-            (since,),
-        ).fetchall()
-    except sqlite3.OperationalError:
-        return []
+    rows = db.execute(
+        """
+        SELECT substr(followed_at, 1, 10) AS day, COUNT(*) AS follows
+        FROM followed_authors
+        WHERE COALESCE(substr(followed_at, 1, 10), '') >= ?
+        GROUP BY substr(followed_at, 1, 10)
+        ORDER BY day ASC
+        """,
+        (since,),
+    ).fetchall()
     return [{"date": row["day"], "follows": int(row["follows"] or 0)} for row in rows if row["day"]]
 
 
@@ -474,24 +461,21 @@ def _build_feedback_trend(
     if not table_exists(db, "feedback_events"):
         return []
     since = (utcnow() - timedelta(days=max(1, days - 1))).isoformat()
-    try:
-        rows = db.execute(
-            """
-            SELECT
-                substr(created_at, 1, 10) AS day,
-                COUNT(*) AS interactions,
-                COALESCE(SUM(CASE WHEN event_type = 'feed_action' THEN 1 ELSE 0 END), 0) AS feed_actions,
-                COALESCE(SUM(CASE WHEN event_type = 'topic_pref' THEN 1 ELSE 0 END), 0) AS topic_tunes,
-                COALESCE(SUM(CASE WHEN event_type = 'rating' THEN 1 ELSE 0 END), 0) AS ratings
-            FROM feedback_events
-            WHERE COALESCE(created_at, '') >= ?
-            GROUP BY substr(created_at, 1, 10)
-            ORDER BY day ASC
-            """,
-            (since,),
-        ).fetchall()
-    except sqlite3.OperationalError:
-        return []
+    rows = db.execute(
+        """
+        SELECT
+            substr(created_at, 1, 10) AS day,
+            COUNT(*) AS interactions,
+            COALESCE(SUM(CASE WHEN event_type = 'feed_action' THEN 1 ELSE 0 END), 0) AS feed_actions,
+            COALESCE(SUM(CASE WHEN event_type = 'topic_pref' THEN 1 ELSE 0 END), 0) AS topic_tunes,
+            COALESCE(SUM(CASE WHEN event_type = 'rating' THEN 1 ELSE 0 END), 0) AS ratings
+        FROM feedback_events
+        WHERE COALESCE(created_at, '') >= ?
+        GROUP BY substr(created_at, 1, 10)
+        ORDER BY day ASC
+        """,
+        (since,),
+    ).fetchall()
     return [
         {
             "date": row["day"],
@@ -510,20 +494,17 @@ def _build_cold_start_topic_validation(
 ) -> dict[str, Any]:
     if not (table_exists(db, "suggestion_sets") and table_exists(db, "discovery_lenses")):
         return {"total_runs": 0, "validated_runs": 0, "state_counts": {}, "recent": []}
-    try:
-        rows = db.execute(
-            """
-            SELECT ss.created_at, ss.retrieval_summary, l.id AS lens_id, l.name AS lens_name
-            FROM suggestion_sets ss
-            JOIN discovery_lenses l ON l.id = ss.lens_id
-            WHERE l.context_type = 'topic_keyword'
-            ORDER BY ss.created_at DESC
-            LIMIT ?
-            """,
-            (max(1, int(limit or 12)),),
-        ).fetchall()
-    except sqlite3.OperationalError:
-        return {"total_runs": 0, "validated_runs": 0, "state_counts": {}, "recent": []}
+    rows = db.execute(
+        """
+        SELECT ss.created_at, ss.retrieval_summary, l.id AS lens_id, l.name AS lens_name
+        FROM suggestion_sets ss
+        JOIN discovery_lenses l ON l.id = ss.lens_id
+        WHERE l.context_type = 'topic_keyword'
+        ORDER BY ss.created_at DESC
+        LIMIT ?
+        """,
+        (max(1, int(limit or 12)),),
+    ).fetchall()
 
     state_counts: dict[str, int] = {}
     recent: list[dict[str, Any]] = []
@@ -615,42 +596,34 @@ def _build_authors_snapshot(
         if str(monitor.get("health_reason") or "") == "missing_openalex_id_for_scholar_monitor"
     )
     if table_exists(db, "followed_authors") and table_exists(db, "publication_authors"):
-        try:
-            row = db.execute(
-                """
-                SELECT COUNT(DISTINCT p.id) AS c
-                FROM papers p
-                JOIN publication_authors pa ON pa.paper_id = p.id
-                JOIN authors a ON lower(a.openalex_id) = lower(pa.openalex_id)
-                JOIN followed_authors fa ON fa.author_id = a.id
-                WHERE p.status <> 'library'
-                """
-            ).fetchone()
-            summary["background_corpus_papers"] = int((row["c"] if row else 0) or 0)
-        except sqlite3.OperationalError:
-            summary["background_corpus_papers"] = 0
+        row = db.execute("""
+            SELECT COUNT(DISTINCT p.id) AS c
+            FROM papers p
+            JOIN publication_authors pa ON pa.paper_id = p.id
+            JOIN authors a ON lower(a.openalex_id) = lower(pa.openalex_id)
+            JOIN followed_authors fa ON fa.author_id = a.id
+            WHERE p.status <> 'library'
+            """).fetchone()
+        summary["background_corpus_papers"] = int((row["c"] if row else 0) or 0)
     degraded = author_attention.monitor_attention_rows(author_monitors)[:12]
     summary["needs_attention"] = author_attention.needs_attention_counts(db)
     summary["identity_attention_count"] = author_attention.identity_attention_count(db)
     identity_attention = author_attention.identity_attention_rows(db, limit=12)
 
-    try:
-        from alma.application import authors as authors_app
+    from alma.application import authors as authors_app
 
-        raw_suggestions = authors_app.list_author_suggestions(db, limit=6)
-        suggestions = [
-            {
-                "key": item.get("key"),
-                "name": item.get("name"),
-                "suggestion_type": item.get("suggestion_type"),
-                "score": round(float(item.get("score") or 0.0), 3),
-                "shared_followed_count": int(item.get("shared_followed_count") or 0),
-                "negative_signal": round(float(item.get("negative_signal") or 0.0), 3),
-            }
-            for item in raw_suggestions
-        ]
-    except Exception:
-        suggestions = []
+    raw_suggestions = authors_app.list_author_suggestions(db, limit=6)
+    suggestions = [
+        {
+            "key": item.get("key"),
+            "name": item.get("name"),
+            "suggestion_type": item.get("suggestion_type"),
+            "score": round(float(item.get("score") or 0.0), 3),
+            "shared_followed_count": int(item.get("shared_followed_count") or 0),
+            "negative_signal": round(float(item.get("negative_signal") or 0.0), 3),
+        }
+        for item in raw_suggestions
+    ]
 
     corpus_counts, corpus_health = author_attention.corpus_backfill_rows(db)
     for state, key in (
@@ -685,36 +658,33 @@ def _build_feedback_snapshot(db: sqlite3.Connection) -> dict[str, Any]:
     top_authors: list[dict[str, Any]] = []
     next_actions: list[str] = []
 
-    try:
-        from alma.services.feedback_substrate import (
-            compute_signal_stats,
-            get_signal_results_summary,
-        )
+    from alma.services.feedback_substrate import (
+        compute_signal_stats,
+        get_signal_results_summary,
+    )
 
-        stats = compute_signal_stats(db)
-        results = get_signal_results_summary(db, days=14)
-        behavioral = stats.get("behavioral_metrics") or {}
-        outcomes = results.get("recommendation_outcomes") or {}
-        summary.update(
-            {
-                "total_interactions": int(stats.get("total_interactions") or 0),
-                "week_interactions": int(stats.get("week_interactions") or 0),
-                "topic_coverage": int(stats.get("topic_coverage") or 0),
-                "source_diversity_7d": int(behavioral.get("source_diversity_7d") or 0),
-                "recommendation_engagement_rate": round(
-                    float(outcomes.get("engagement_rate") or 0.0), 3
-                ),
-                "background_corpus_papers": int(stats.get("background_corpus_papers") or 0),
-                "background_corpus_authors": int(stats.get("background_corpus_authors") or 0),
-            }
-        )
-        top_topics = list(stats.get("top_topics") or [])[:5]
-        top_authors = list(stats.get("top_authors") or [])[:5]
-        next_actions = [
-            str(item) for item in (results.get("next_actions") or [])[:4] if str(item).strip()
-        ]
-    except Exception:
-        pass
+    stats = compute_signal_stats(db)
+    results = get_signal_results_summary(db, days=14)
+    behavioral = stats.get("behavioral_metrics") or {}
+    outcomes = results.get("recommendation_outcomes") or {}
+    summary.update(
+        {
+            "total_interactions": int(stats.get("total_interactions") or 0),
+            "week_interactions": int(stats.get("week_interactions") or 0),
+            "topic_coverage": int(stats.get("topic_coverage") or 0),
+            "source_diversity_7d": int(behavioral.get("source_diversity_7d") or 0),
+            "recommendation_engagement_rate": round(
+                float(outcomes.get("engagement_rate") or 0.0), 3
+            ),
+            "background_corpus_papers": int(stats.get("background_corpus_papers") or 0),
+            "background_corpus_authors": int(stats.get("background_corpus_authors") or 0),
+        }
+    )
+    top_topics = list(stats.get("top_topics") or [])[:5]
+    top_authors = list(stats.get("top_authors") or [])[:5]
+    next_actions = [
+        str(item) for item in (results.get("next_actions") or [])[:4] if str(item).strip()
+    ]
 
     return {
         "summary": summary,
@@ -760,111 +730,92 @@ def _build_ai_snapshot(
     recommendations: list[dict[str, Any]] = []
     capabilities: list[dict[str, Any]] = []
 
-    try:
-        from alma.ai.providers import get_active_provider
+    from alma.ai.providers import get_active_provider
 
-        provider = get_active_provider(db)
-        summary["embeddings_ready"] = provider is not None
-        if provider is not None:
-            summary["embedding_provider"] = str(
-                getattr(provider, "name", None) or provider.__class__.__name__
-            ).lower()
-    except Exception:
-        summary["embeddings_ready"] = False
+    provider = get_active_provider(db)
+    summary["embeddings_ready"] = provider is not None
+    if provider is not None:
+        summary["embedding_provider"] = str(
+            getattr(provider, "name", None) or provider.__class__.__name__
+        ).lower()
 
     total_papers = 0
     if table_exists(db, "papers"):
-        try:
-            # Standalone universe only: a dedup twin / part-of component is not a
-            # paper to embed, so it must be out of BOTH the total and the coverage
-            # numerator below or the AI snapshot's coverage % won't reconcile.
-            row = db.execute(
-                f"SELECT COUNT(*) AS c FROM papers p WHERE {standalone_paper_sql('p')}"
-            ).fetchone()
-            total_papers = int((row["c"] if row else 0) or 0)
-        except sqlite3.OperationalError:
-            total_papers = 0
+        # Standalone universe only: a dedup twin / part-of component is not a
+        # paper to embed, so it must be out of BOTH the total and the coverage
+        # numerator below or the AI snapshot's coverage % won't reconcile.
+        row = db.execute(
+            f"SELECT COUNT(*) AS c FROM papers p WHERE {standalone_paper_sql('p')}"
+        ).fetchone()
+        total_papers = int((row["c"] if row else 0) or 0)
     summary["total_papers"] = total_papers
 
     if total_papers > 0 and table_exists(db, "publication_embeddings"):
-        try:
-            row = db.execute(
-                f"""
-                SELECT
-                    SUM(CASE WHEN active_pe.paper_id IS NULL THEN 1 ELSE 0 END) AS missing_embeddings,
-                    SUM(
-                        CASE
-                            WHEN active_pe.paper_id IS NULL
-                             AND EXISTS (
-                                SELECT 1 FROM publication_embeddings other_pe
-                                WHERE other_pe.paper_id = p.id AND other_pe.model <> ?
-                             )
-                            THEN 1 ELSE 0
-                        END
-                    ) AS stale_embeddings,
-                    SUM(CASE WHEN active_pe.paper_id IS NOT NULL THEN 1 ELSE 0 END) AS up_to_date_embeddings
-                FROM papers p
-                LEFT JOIN publication_embeddings active_pe
-                  ON active_pe.paper_id = p.id AND active_pe.model = ?
-                WHERE {standalone_paper_sql("p")}
-                """,
-                (summary["embedding_model"], summary["embedding_model"]),
-            ).fetchone()
-            summary["missing_embeddings"] = int((row["missing_embeddings"] if row else 0) or 0)
-            summary["stale_embeddings"] = int((row["stale_embeddings"] if row else 0) or 0)
-            summary["up_to_date_embeddings"] = int(
-                (row["up_to_date_embeddings"] if row else 0) or 0
-            )
-            summary["embedding_coverage_pct"] = round(
-                (summary["up_to_date_embeddings"] / float(total_papers)) * 100.0,
-                1,
-            )
-            if summary["up_to_date_embeddings"] > 0:
-                summary["embeddings_ready"] = True
-        except sqlite3.OperationalError:
-            pass
-        try:
-            # I-24: vectors are stored float16 = 2 bytes/value (see
-            # core.vector_blob.STORAGE_DTYPE / _STORAGE_BYTES). The old LENGTH/4
-            # assumed float32 and reported a 768-d vector as 384. Divide by 2.
-            # Legacy float32 rows (4 bytes/value) surface here as a larger variant
-            # until vector_blob.migrate_blob_column_to_float16 rewrites them — that
-            # extra variant row is a useful "migration still pending" signal.
-            dim_rows = db.execute(
-                f"""
-                SELECT CAST(LENGTH(pe.embedding) / 2 AS INTEGER) AS embedding_dim, COUNT(*) AS count
-                FROM publication_embeddings pe
-                JOIN papers p ON p.id = pe.paper_id
-                WHERE pe.embedding IS NOT NULL
-                  AND pe.model = ?
-                  AND {standalone_paper_sql("p")}
-                GROUP BY CAST(LENGTH(pe.embedding) / 2 AS INTEGER)
-                ORDER BY count DESC, embedding_dim DESC
-                """,
-                (summary["embedding_model"],),
-            ).fetchall()
-            if dim_rows:
-                summary["dominant_embedding_dimension"] = int(dim_rows[0]["embedding_dim"] or 0)
-                summary["embedding_dimension_variants"] = len(dim_rows)
-        except sqlite3.OperationalError:
-            pass
+        row = db.execute(
+            f"""
+            SELECT
+                SUM(CASE WHEN active_pe.paper_id IS NULL THEN 1 ELSE 0 END) AS missing_embeddings,
+                SUM(
+                    CASE
+                        WHEN active_pe.paper_id IS NULL
+                         AND EXISTS (
+                            SELECT 1 FROM publication_embeddings other_pe
+                            WHERE other_pe.paper_id = p.id AND other_pe.model <> ?
+                         )
+                        THEN 1 ELSE 0
+                    END
+                ) AS stale_embeddings,
+                SUM(CASE WHEN active_pe.paper_id IS NOT NULL THEN 1 ELSE 0 END) AS up_to_date_embeddings
+            FROM papers p
+            LEFT JOIN publication_embeddings active_pe
+              ON active_pe.paper_id = p.id AND active_pe.model = ?
+            WHERE {standalone_paper_sql("p")}
+            """,
+            (summary["embedding_model"], summary["embedding_model"]),
+        ).fetchone()
+        summary["missing_embeddings"] = int((row["missing_embeddings"] if row else 0) or 0)
+        summary["stale_embeddings"] = int((row["stale_embeddings"] if row else 0) or 0)
+        summary["up_to_date_embeddings"] = int((row["up_to_date_embeddings"] if row else 0) or 0)
+        summary["embedding_coverage_pct"] = round(
+            (summary["up_to_date_embeddings"] / float(total_papers)) * 100.0,
+            1,
+        )
+        if summary["up_to_date_embeddings"] > 0:
+            summary["embeddings_ready"] = True
+        # I-24: vectors are stored float16 = 2 bytes/value (see
+        # core.vector_blob.STORAGE_DTYPE / _STORAGE_BYTES). The old LENGTH/4
+        # assumed float32 and reported a 768-d vector as 384. Divide by 2.
+        # Legacy float32 rows (4 bytes/value) surface here as a larger variant
+        # until vector_blob.migrate_blob_column_to_float16 rewrites them — that
+        # extra variant row is a useful "migration still pending" signal.
+        dim_rows = db.execute(
+            f"""
+            SELECT CAST(LENGTH(pe.embedding) / 2 AS INTEGER) AS embedding_dim, COUNT(*) AS count
+            FROM publication_embeddings pe
+            JOIN papers p ON p.id = pe.paper_id
+            WHERE pe.embedding IS NOT NULL
+              AND pe.model = ?
+              AND {standalone_paper_sql("p")}
+            GROUP BY CAST(LENGTH(pe.embedding) / 2 AS INTEGER)
+            ORDER BY count DESC, embedding_dim DESC
+            """,
+            (summary["embedding_model"],),
+        ).fetchall()
+        if dim_rows:
+            summary["dominant_embedding_dimension"] = int(dim_rows[0]["embedding_dim"] or 0)
+            summary["embedding_dimension_variants"] = len(dim_rows)
 
     if table_exists(db, "recommendations"):
-        try:
-            rows = db.execute(
-                f"""
-                SELECT r.score_breakdown
-                FROM recommendations r
-                JOIN papers p ON p.id = r.paper_id
-                WHERE r.score_breakdown IS NOT NULL
-                  AND COALESCE(r.score_breakdown, '') <> ''
-                  AND {standalone_paper_sql("p")}
-                ORDER BY r.created_at DESC
-                LIMIT 500
-                """
-            ).fetchall()
-        except sqlite3.OperationalError:
-            rows = []
+        rows = db.execute(f"""
+            SELECT r.score_breakdown
+            FROM recommendations r
+            JOIN papers p ON p.id = r.paper_id
+            WHERE r.score_breakdown IS NOT NULL
+              AND COALESCE(r.score_breakdown, '') <> ''
+              AND {standalone_paper_sql("p")}
+            ORDER BY r.created_at DESC
+            LIMIT 500
+            """).fetchall()
         text_values: list[float] = []
         semantic_raw_values: list[float] = []
         semantic_support_values: list[float] = []
@@ -889,30 +840,30 @@ def _build_ai_snapshot(
                 text_values.append(text_value)
                 if text_value < 0.24:
                     low_similarity += 1
-            except Exception:
+            except (TypeError, ValueError):
                 pass
             try:
                 semantic_raw = float(breakdown.get("semantic_similarity_raw") or 0.0)
                 semantic_raw_values.append(semantic_raw)
                 if semantic_raw > 0.0 and semantic_raw < 0.14:
                     compressed_similarity += 1
-            except Exception:
+            except (TypeError, ValueError):
                 pass
             try:
                 lexical_raw_values.append(float(breakdown.get("lexical_similarity_raw") or 0.0))
-            except Exception:
+            except (TypeError, ValueError):
                 pass
             try:
                 semantic_support_values.append(
                     float(breakdown.get("semantic_similarity_support_raw") or 0.0)
                 )
-            except Exception:
+            except (TypeError, ValueError):
                 pass
             try:
                 lexical_term_values.append(
                     float(breakdown.get("lexical_similarity_term_raw") or 0.0)
                 )
-            except Exception:
+            except (TypeError, ValueError):
                 pass
         analyzed = max(1, summary["recent_recommendations_analyzed"])
         summary["hybrid_text_rate"] = (
@@ -1058,24 +1009,18 @@ def _build_operational_snapshot(
 
     ai_summary = ai_snapshot.get("summary") or {}
     provider_present = False
-    try:
-        from alma.ai.providers import get_active_provider
+    from alma.ai.providers import get_active_provider
 
-        provider_present = get_active_provider(db) is not None
-    except Exception:
-        provider_present = False
+    provider_present = get_active_provider(db) is not None
     # Canonical embeddings readiness (task 24): a provider IS configured AND
     # coverage ≥ 80%. One definition, shared with Insights→AI and the Health
     # page — replaces the old bare provider-present boolean (inconsistency #1).
     coverage_ready = False
-    try:
-        from alma.services.health import HEALTH_CORPUS_VIEW_KEY
+    from alma.services.health import HEALTH_CORPUS_VIEW_KEY
 
-        _stored_health = mv.get_stored(db, HEALTH_CORPUS_VIEW_KEY) or {}
-        _health_totals = ((_stored_health.get("payload") or {}).get("totals")) or {}
-        coverage_ready = bool(_health_totals.get("embeddings_ready"))
-    except Exception:
-        pass
+    _stored_health = mv.get_stored(db, HEALTH_CORPUS_VIEW_KEY) or {}
+    _health_totals = ((_stored_health.get("payload") or {}).get("totals")) or {}
+    coverage_ready = bool(_health_totals.get("embeddings_ready"))
     embeddings_ready = provider_present and coverage_ready
 
     # A channel is HALF-CONFIGURED when it has credentials but a direction it
@@ -1087,39 +1032,34 @@ def _build_operational_snapshot(
     #
     # An entirely UNconfigured channel is not a fault — every channel is opt-in.
     misconfigured_channels = 0
-    try:
-        from alma.api.deps import get_plugin_registry
+    from alma.api.deps import get_plugin_registry
 
-        for entry in get_plugin_registry().describe_all(db):
-            capabilities = entry.get("capabilities") or []
-            if entry.get("kind") != "integration" or not entry.get("enabled"):
-                continue
-            half_configured = bool(entry["configured"]) and (
-                ("send" in capabilities and not entry["can_send"])
-                or ("receive" in capabilities and not entry["can_receive"])
-            )
-            if half_configured:
-                misconfigured_channels += 1
-            connection = connection_status.state_of(db, entry["id"]) or {}
-            plugins.append(
-                {
-                    "name": entry["id"],
-                    "display_name": entry["display_name"],
-                    "capabilities": capabilities,
-                    "is_configured": entry["configured"],
-                    "can_send": entry["can_send"],
-                    "can_receive": entry["can_receive"],
-                    "half_configured": half_configured,
-                    # Whether a configured channel actually WORKS is the last
-                    # check's verdict; no verdict stays None, never True.
-                    "is_healthy": {"working": True, "failing": False}.get(
-                        str(connection.get("state"))
-                    ),
-                    "connection_detail": connection.get("detail"),
-                }
-            )
-    except Exception:
-        plugins = []
+    for entry in get_plugin_registry().describe_all(db):
+        capabilities = entry.get("capabilities") or []
+        if entry.get("kind") != "integration" or not entry.get("enabled"):
+            continue
+        half_configured = bool(entry["configured"]) and (
+            ("send" in capabilities and not entry["can_send"])
+            or ("receive" in capabilities and not entry["can_receive"])
+        )
+        if half_configured:
+            misconfigured_channels += 1
+        connection = connection_status.state_of(db, entry["id"]) or {}
+        plugins.append(
+            {
+                "name": entry["id"],
+                "display_name": entry["display_name"],
+                "capabilities": capabilities,
+                "is_configured": entry["configured"],
+                "can_send": entry["can_send"],
+                "can_receive": entry["can_receive"],
+                "half_configured": half_configured,
+                # Whether a configured channel actually WORKS is the last
+                # check's verdict; no verdict stays None, never True.
+                "is_healthy": {"working": True, "failing": False}.get(str(connection.get("state"))),
+                "connection_detail": connection.get("detail"),
+            }
+        )
 
     recent_failed_operations_24h = 0
     failed_operations: list[dict[str, Any]] = []
@@ -1168,19 +1108,16 @@ def _build_operational_snapshot(
             ]
             if failed_operations and table_exists(db, "operation_logs"):
                 for op in failed_operations:
-                    try:
-                        tail = db.execute(
-                            """
-                            SELECT timestamp, level, step, message
-                            FROM operation_logs
-                            WHERE job_id = ?
-                            ORDER BY id DESC
-                            LIMIT 5
-                            """,
-                            (op["job_id"],),
-                        ).fetchall()
-                    except sqlite3.OperationalError:
-                        tail = []
+                    tail = db.execute(
+                        """
+                        SELECT timestamp, level, step, message
+                        FROM operation_logs
+                        WHERE job_id = ?
+                        ORDER BY id DESC
+                        LIMIT 5
+                        """,
+                        (op["job_id"],),
+                    ).fetchall()
                     op["log_tail"] = [
                         {
                             "timestamp": str(t["timestamp"] or "") or None,
@@ -1904,51 +1841,48 @@ def _build_insights_payload(db: sqlite3.Connection) -> dict[str, Any]:
         ).fetchall()
         publications_by_year = [dict(r) for r in rows]
 
-        try:
-            # Per-year citation lists, in Python: SQLite has no percentile
-            # function and library-scale row counts make a window CTE overkill.
-            by_year_cites: dict[int, list[int]] = {}
-            all_cites: list[int] = []
-            best_per_year: dict[int, tuple[int, str, str]] = {}
-            for r in db.execute(
-                f"SELECT year, id, title, COALESCE(cited_by_count, 0) AS c FROM papers "
-                f"WHERE {library_where} AND year IS NOT NULL"
-            ):
-                y = int(r["year"])
-                c = int(r["c"])
-                by_year_cites.setdefault(y, []).append(c)
-                all_cites.append(c)
-                if c > best_per_year.get(y, (-1, "", ""))[0]:
-                    best_per_year[y] = (c, str(r["id"]), r["title"] or "")
+        # Per-year citation lists, in Python: SQLite has no percentile
+        # function and library-scale row counts make a window CTE overkill.
+        by_year_cites: dict[int, list[int]] = {}
+        all_cites: list[int] = []
+        best_per_year: dict[int, tuple[int, str, str]] = {}
+        for r in db.execute(
+            f"SELECT year, id, title, COALESCE(cited_by_count, 0) AS c FROM papers "
+            f"WHERE {library_where} AND year IS NOT NULL"
+        ):
+            y = int(r["year"])
+            c = int(r["c"])
+            by_year_cites.setdefault(y, []).append(c)
+            all_cites.append(c)
+            if c > best_per_year.get(y, (-1, "", ""))[0]:
+                best_per_year[y] = (c, str(r["id"]), r["title"] or "")
 
-            # One library-wide threshold: the 90th percentile of citations, and
-            # a paper must EXCEED it, not merely equal it. On a flat library
-            # (say most papers at 1 citation) the p90 value IS 1, so a `>=`
-            # test would crown most of the library "seminal" — the marker has
-            # to mean "stands out here", which only strict `>` guarantees.
-            seminal_threshold = 0
-            if all_cites:
-                ordered = sorted(all_cites)
-                seminal_threshold = ordered[min(len(ordered) - 1, int(len(ordered) * 0.9))]
+        # One library-wide threshold: the 90th percentile of citations, and
+        # a paper must EXCEED it, not merely equal it. On a flat library
+        # (say most papers at 1 citation) the p90 value IS 1, so a `>=`
+        # test would crown most of the library "seminal" — the marker has
+        # to mean "stands out here", which only strict `>` guarantees.
+        seminal_threshold = 0
+        if all_cites:
+            ordered = sorted(all_cites)
+            seminal_threshold = ordered[min(len(ordered) - 1, int(len(ordered) * 0.9))]
 
-            for row in publications_by_year:
-                y = int(row["year"])
-                cites = sorted(by_year_cites.get(y, []))
-                if cites:
-                    mid = len(cites) // 2
-                    row["median_citations"] = float(
-                        cites[mid] if len(cites) % 2 else (cites[mid - 1] + cites[mid]) / 2
-                    )
-                else:
-                    row["median_citations"] = 0.0
-                row["seminal_count"] = sum(1 for c in cites if c > seminal_threshold and c > 0)
-                best = best_per_year.get(y)
-                if best and best[0] > 0:
-                    row["top_paper_citations"] = best[0]
-                    row["top_paper_id"] = best[1]
-                    row["top_paper_title"] = best[2]
-        except Exception:
-            logger.debug("timeline enrichment skipped", exc_info=True)
+        for row in publications_by_year:
+            y = int(row["year"])
+            cites = sorted(by_year_cites.get(y, []))
+            if cites:
+                mid = len(cites) // 2
+                row["median_citations"] = float(
+                    cites[mid] if len(cites) % 2 else (cites[mid - 1] + cites[mid]) / 2
+                )
+            else:
+                row["median_citations"] = 0.0
+            row["seminal_count"] = sum(1 for c in cites if c > seminal_threshold and c > 0)
+            best = best_per_year.get(y)
+            if best and best[0] > 0:
+                row["top_paper_citations"] = best[0]
+                row["top_paper_id"] = best[1]
+                row["top_paper_title"] = best[2]
 
         # ── Countries (Library-scoped) ──
         countries = []
@@ -2035,27 +1969,22 @@ def _build_insights_payload(db: sqlite3.Connection) -> dict[str, Any]:
         # the same word.
         cluster_topics: list[dict[str, Any]] = []
         if table_exists(db, "publication_clusters"):
-            try:
-                rows = db.execute(
-                    f"""
-                    SELECT pc.cluster_id,
-                           pc.label AS term,
-                           COUNT(DISTINCT pc.paper_id) AS count,
-                           ROUND(COALESCE(AVG(p.cited_by_count), 0), 1) AS avg_citations
-                    FROM publication_clusters pc
-                    JOIN papers p ON p.id = pc.paper_id
-                    WHERE pc.scope = 'corpus'
-                      AND pc.cluster_id >= 0
-                      AND TRIM(COALESCE(pc.label, '')) <> ''
-                      AND {library_where_p}
-                    GROUP BY pc.cluster_id, pc.label
-                    ORDER BY count DESC
-                    LIMIT 20
-                    """
-                ).fetchall()
-                cluster_topics = [dict(r) for r in rows]
-            except sqlite3.OperationalError:
-                cluster_topics = []
+            rows = db.execute(f"""
+                SELECT pc.cluster_id,
+                       pc.label AS term,
+                       COUNT(DISTINCT pc.paper_id) AS count,
+                       ROUND(COALESCE(AVG(p.cited_by_count), 0), 1) AS avg_citations
+                FROM publication_clusters pc
+                JOIN papers p ON p.id = pc.paper_id
+                WHERE pc.scope = 'corpus'
+                  AND pc.cluster_id >= 0
+                  AND TRIM(COALESCE(pc.label, '')) <> ''
+                  AND {library_where_p}
+                GROUP BY pc.cluster_id, pc.label
+                ORDER BY count DESC
+                LIMIT 20
+                """).fetchall()
+            cluster_topics = [dict(r) for r in rows]
 
         # ── Top journals (Library-scoped) ──
         rows = db.execute(
