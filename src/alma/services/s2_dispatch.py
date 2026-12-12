@@ -350,6 +350,16 @@ _slice_lock = threading.Lock()
 """One slice at a time, automatic or scoped: one S2 request in flight per process."""
 
 
+def dispatch_busy() -> bool:
+    """A dispatch job is scheduled or running in this process, or an S2 slice is in flight.
+
+    The one read-only look at the dispatcher's state for other work that gives
+    way to it (the local fill on the CPU, `embeddings`): the live automatic job
+    and the one-slice-at-a-time lock a scoped run holds too.
+    """
+    return _live_job_id is not None or _slice_lock.locked()
+
+
 def _due_order_sql(ledger_alias: str = "es", alias: str = "p") -> str:
     """Oldest due first: the clock that passed first, else the oldest answer, else the paper."""
     return (
