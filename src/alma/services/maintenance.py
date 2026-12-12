@@ -620,19 +620,13 @@ def _run_topic_normalize(job_id: str, cap: int, target_paper_ids=None, params=No
     """Topic normalization (step 10, derived): the deterministic canonical-topic
     pass (NFKD + acronym folding → canonical term + aliases). Safe + idempotent;
     fuzzy/AI merges stay manual."""
-    from alma.core.db_write import write_section
     from alma.library.topic_deduplication import apply_canonical_topics, plan_canonical_topics
 
     with _maintenance_conn() as conn:
-        # Gather first, outside the writer: the section below then holds it
-        # only for the rows that change (none on a run with nothing to do).
+        # Gather first, outside the writer; then write only the rows the plan
+        # names, in short timed sections (none on a run with nothing to do).
         plan = plan_canonical_topics(conn)
-        # apply_canonical_topics is caller-owns-transaction (no commit inside);
-        # without the gated section every link silently rolled back when this
-        # connection closed — the job reported "completed" with 0 rows linked
-        # (2026-07-04 e2e). It writes only the rows the plan names.
-        with write_section(conn, label="topic normalize sweep"):
-            return apply_canonical_topics(conn, plan)
+        return apply_canonical_topics(conn, plan)
 
 
 def _run_library_dedup(job_id: str, cap: int, target_paper_ids=None, params=None):
