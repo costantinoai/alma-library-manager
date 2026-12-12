@@ -99,6 +99,11 @@ class View:
     fingerprint_extra:
         Optional pure-read content digest appended to the SQL identity. Use
         when aggregate counts cannot identify the actual inputs faithfully.
+    settle_inputs:
+        Optional step a build runs before it takes the fingerprint: it brings
+        a derived cache the fingerprint reads (and the build reads) up to
+        date. Without it a build that fills such a cache stores a fingerprint
+        from before the fill, so the view is stale as soon as it is stored.
     """
 
     key: str
@@ -106,6 +111,7 @@ class View:
     build_fn: Callable[[sqlite3.Connection], dict]
     operation_key: str
     fingerprint_extra: Callable[[sqlite3.Connection], str] | None = None
+    settle_inputs: Callable[[sqlite3.Connection], None] | None = None
     # Refreshed in dependency order by the background worker before this view.
     dependencies: tuple[str, ...] = ()
 
@@ -324,10 +330,10 @@ def get(conn: sqlite3.Connection, view_key: str) -> dict[str, Any]:
 
     if row is None:
         # First time — build synchronously so the user sees data.
-        payload = _run_build(conn, view, fingerprint=current_fp)
+        payload, built_fp = _run_build(conn, view)
         return _envelope(
             payload=payload,
-            fingerprint=current_fp,
+            fingerprint=built_fp,
             computed_at=utcnow().isoformat(),
             stale=False,
             rebuilding=False,
@@ -353,10 +359,10 @@ def get(conn: sqlite3.Connection, view_key: str) -> dict[str, Any]:
     if cached_payload is None:
         # We had a row but couldn't decode the payload — fall back to a
         # synchronous rebuild so the user sees something usable.
-        payload = _run_build(conn, view, fingerprint=current_fp)
+        payload, built_fp = _run_build(conn, view)
         return _envelope(
             payload=payload,
-            fingerprint=current_fp,
+            fingerprint=built_fp,
             computed_at=utcnow().isoformat(),
             stale=False,
             rebuilding=False,
@@ -552,13 +558,13 @@ def rebuild(
         raise RuntimeError("Materialized-view computation must run outside a write unit")
     for dependency in _dependency_order(view_key)[:-1]:
         if not _is_current(conn, dependency):
-            upstream = get_view(dependency)
-            _run_build(conn, upstream, fingerprint=_compute_fingerprint(conn, upstream), require_persist=True)
-    view = get_view(view_key)
-    fp = _compute_fingerprint(conn, view)
+            _run_build(conn, get_view(dependency), require_persist=True)
     # Persisting IS the job here — a rebuild that couldn't store its payload has
     # not rebuilt anything, and must not report that it did.
-    return _run_build(conn, view, fingerprint=fp, build_fn=build_fn, require_persist=True)
+    payload, _fingerprint = _run_build(
+        conn, get_view(view_key), build_fn=build_fn, require_persist=True
+    )
+    return payload
 
 
 def request_refresh(conn: sqlite3.Connection, view_key: str, *, force: bool = False) -> str | None:
@@ -867,11 +873,20 @@ def _run_build(
     conn: sqlite3.Connection,
     view: View,
     *,
-    fingerprint: str,
     build_fn: Callable[[sqlite3.Connection], dict] | None = None,
     require_persist: bool = False,
-) -> dict:
-    """Run the build function and persist its result.
+) -> tuple[dict, str]:
+    """Run the build function and persist its result under its fingerprint.
+
+    Returns the payload and the fingerprint it was stored under. The
+    fingerprint is taken BEFORE the build, so an input that changes while
+    the build runs leaves the stored row stale (the next check rebuilds),
+    and AFTER ``view.settle_inputs``, so a derived cache the build would
+    fill is already in the fingerprint (bug 1 of task 117 item 4: the
+    Health authors view filled the suggestion rail during its build and
+    every rebuild stored an already-stale view). A failed settle step is
+    logged and left to the build, which reads the same input and reports
+    the failure in its own payload or raises.
 
     Build failures bubble up to the caller.
 
@@ -888,6 +903,13 @@ def _run_build(
     if conn.in_transaction or gate_held_by_current_thread():
         raise RuntimeError("Materialized-view computation must run outside a write unit")
     started = perf_counter()
+    if view.settle_inputs is not None:
+        try:
+            view.settle_inputs(conn)
+        except Exception as exc:
+            # The build reads the same input and reports the failure itself.
+            logger.warning("materialized_views: settling inputs of %s failed: %s", view.key, exc)
+    fingerprint = _compute_fingerprint(conn, view)
     payload = (build_fn or view.build_fn)(conn)
     if not isinstance(payload, dict):
         raise TypeError(
@@ -916,7 +938,7 @@ def _run_build(
         logger.exception("materialized_views: failed to persist payload for %s", view.key)
         if require_persist:
             raise
-    return payload
+    return payload, fingerprint
 
 
 def _enqueue_rebuild(conn: sqlite3.Connection, view: View) -> bool:

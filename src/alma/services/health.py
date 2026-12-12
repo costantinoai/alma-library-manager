@@ -1938,6 +1938,15 @@ def _authors_fingerprint_extra(conn: sqlite3.Connection) -> str:
     return author_suggestion_rail_stamp(conn, limit=SUGGESTION_REVIEW_WINDOW)
 
 
+def _settle_author_suggestion_rail(conn: sqlite3.Connection) -> None:
+    """Bring the suggestion rail up to date before the authors view takes its
+    fingerprint: ``assess_authors`` reads the rail, and filling it during the
+    build moved the rail stamp after the fingerprint was taken."""
+    from alma.application.authors import SUGGESTION_REVIEW_WINDOW, list_author_suggestions
+
+    list_author_suggestions(conn, limit=SUGGESTION_REVIEW_WINDOW)
+
+
 mv.register(
     mv.View(
         key=HEALTH_AUTHORS_VIEW_KEY,
@@ -1947,6 +1956,7 @@ mv.register(
         build_fn=assess_authors,
         operation_key="materialize.health.authors",
         fingerprint_extra=_authors_fingerprint_extra,
+        settle_inputs=_settle_author_suggestion_rail,
     )
 )
 
