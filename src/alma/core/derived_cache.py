@@ -13,18 +13,25 @@ each rebuilt them per request, sometimes two at the same time (task 100).
 - its **TTL** ends: a bound on staleness for the inputs a fingerprint does not
   cover (time decay, background enrichment).
 
-A caller may split off a **soft fingerprint**: inputs whose change can be
-served late (the taste caches use it for background corpus growth). When only
-the soft part moved and the caller passes a :class:`Revalidation`, the current
-value is returned at once (stale-while-revalidate): the cache records the key
-with its revalidation and wakes the background job, which calls
-:meth:`DerivedCache.rebuild_pending` on its own connection. That rebuilds
-exactly the values reads were served stale, inside :meth:`DerivedCache.strict`,
-where a soft change rebuilds like any other. The cache's record is the one list
-of what needs a rebuild: the job keeps no list of its own that could miss a
-value (release audit 7d, N1: PPR walks and suggestion rails at other limits
-were served stale for up to 6 h). Without a revalidation (no one to rebuild in
-the background) a soft change rebuilds in place.
+A caller that passes a :class:`Revalidation` (someone rebuilds in the
+background) gets **stale-while-revalidate**: once a value was built, a read
+returns it at once whatever moved, records the key with its revalidation and
+wakes the background job, which calls :meth:`DerivedCache.rebuild_pending` on
+its own connection. That rebuilds exactly the values reads were served stale,
+inside :meth:`DerivedCache.strict`, once per key however many reads asked. The
+cache's record is the one list of what needs a rebuild: the job keeps no list
+of its own that could miss a value. Only a value never built is built by the
+read itself. Without a revalidation, a read rebuilds in place.
+
+Three read modes:
+
+- the default, above: any value already built is served;
+- :meth:`DerivedCache.fresh`: for a caller that must see the latest taste (a
+  refresh that stores rankings): a change of the **fingerprint** or an ended
+  TTL rebuilds in the read; a change of the **soft fingerprint** alone (inputs
+  whose change can be served late, such as corpus growth) is still served
+  stale. Every build reads its own inputs this way;
+- :meth:`DerivedCache.strict`: any change rebuilds (the background job).
 
 Builds are **single-flight**: while one thread builds a key, every other caller
 of that key waits for that build and then takes its result, instead of
@@ -56,9 +63,9 @@ T = TypeVar("T")
 
 #: True inside :meth:`DerivedCache.strict`: no value is served stale.
 _STRICT: contextvars.ContextVar[bool] = contextvars.ContextVar("derived_cache_strict", default=False)
-#: True inside :meth:`DerivedCache.page_read`: any value already built is served,
-#: whatever moved, and its rebuild goes to the background job.
-_PAGE_READ: contextvars.ContextVar[bool] = contextvars.ContextVar("derived_cache_page_read", default=False)
+#: True inside :meth:`DerivedCache.fresh` and inside every build: a moved
+#: fingerprint or an ended TTL rebuilds; only a soft change is served stale.
+_FRESH: contextvars.ContextVar[bool] = contextvars.ContextVar("derived_cache_fresh", default=False)
 
 
 @dataclass(frozen=True)
@@ -143,33 +150,30 @@ class DerivedCache:
         ``fingerprint`` (and ``soft_fingerprint``) run on every call and must be
         cheap. ``build`` runs only on a miss, under the key's lock; a caller
         that waited on that lock re-checks and takes the value the other thread
-        just built. When only ``soft_fingerprint`` moved, ``revalidate`` is
-        given and this is not a :meth:`strict` read, the current value is
-        returned without waiting: the key is recorded with ``revalidate`` (what
-        :meth:`rebuild_pending` rebuilds) and ``revalidate.request()`` wakes the
-        background job. A value is served stale only with its rebuild recorded.
+        just built.
+
+        With ``revalidate`` and outside :meth:`strict`, a value already built is
+        returned without waiting when it is stale (any change; inside
+        :meth:`fresh`, only a soft change): the key is recorded with
+        ``revalidate`` (what :meth:`rebuild_pending` rebuilds) and
+        ``revalidate.request()`` wakes the background job. A value is served
+        stale only with its rebuild recorded.
         """
         current = fingerprint()
         soft = soft_fingerprint() if soft_fingerprint is not None else None
         entry = self._fresh(key, current, ttl_s)
-        if entry is None and revalidate is not None and _PAGE_READ.get() and not _STRICT.get():
-            # A page read takes the value already built, even after a taste change or
-            # its TTL: rebuilding it here kept the Authors page 1-5 min on a Pi (117
-            # run 3). The background job rebuilds it; only a first build waits.
+        if entry is not None and entry.soft == soft:
+            return entry.value
+        if revalidate is not None and not _STRICT.get():
+            # Serve the value already built and leave the rebuild to the background
+            # job. A fresh read takes it only when just the soft part moved; a value
+            # never built falls through and is built here.
             built = self._entries.get(key)
-            if built is not None:
+            if built is not None and (entry is not None or not _FRESH.get()):
                 with self._guard:
                     self._pending[key] = revalidate
                 revalidate.request()
                 return built.value
-        if entry is not None:
-            if entry.soft == soft:
-                return entry.value
-            if revalidate is not None and not _STRICT.get():
-                with self._guard:
-                    self._pending[key] = revalidate
-                revalidate.request()
-                return entry.value
         asked = time.monotonic()
         with self._lock_for(key):
             # Taste may have moved while this caller queued behind a slow
@@ -181,14 +185,14 @@ class DerivedCache:
                 return entry.value
             reason = self._why_build(key, current, soft, ttl_s)
             started = time.monotonic()
-            # A page read may take an old value only for what it reads itself:
-            # inside a build, nested reads rebuild what moved, or the new value
-            # would be built from stale inputs and stored as current.
-            page_token = _PAGE_READ.set(False)
+            # A read may take an old value only for what it reads itself: inside
+            # a build, nested reads are fresh, or the new value would be built
+            # from stale inputs and stored as current.
+            fresh_token = _FRESH.set(True)
             try:
                 value = build()
             finally:
-                _PAGE_READ.reset(page_token)
+                _FRESH.reset(fresh_token)
             self.builds += 1
             took = time.monotonic() - started
             if took > _SLOW_BUILD_LOG_S:
@@ -218,9 +222,10 @@ class DerivedCache:
         scheduler drops the wake-up such a read sends to a job that is still
         running (``max_instances=1``), so a second pass takes what arrived
         during the first (release audit 7d, n9). What arrives after that stays
-        recorded for the job's next run. A rebuild that raises stays recorded
-        too (retried on the next run, never served as current); the others
-        still run, then the first failure is raised so the job ends ``failed``.
+        recorded for the job's next run. A rebuild that raises is logged at
+        WARNING and stays recorded: its old value is still served, and the next
+        run retries it. The others still run, then the first failure is raised
+        so the job ends ``failed``.
         """
         database = database_key(conn)
         before = self.builds
@@ -241,6 +246,12 @@ class DerivedCache:
                     try:
                         revalidation.rebuild(conn)
                     except Exception as exc:  # noqa: BLE001 - re-raised after the others ran
+                        logger.warning(
+                            "cached value %s could not be rebuilt; its old value is served "
+                            "until a later run: %s",
+                            key[0] if isinstance(key, tuple) and key else key,
+                            exc,
+                        )
                         failed[key] = exc
                         with self._guard:
                             self._pending.setdefault(key, revalidation)
@@ -268,19 +279,19 @@ class DerivedCache:
 
     @staticmethod
     @contextlib.contextmanager
-    def page_read() -> Iterator[None]:
-        """Within this block a value already built is served whatever moved.
+    def fresh() -> Iterator[None]:
+        """Within this block a moved fingerprint or an ended TTL rebuilds in the read.
 
-        For page reads (the Authors page): a taste change or an expired TTL
-        asks the background job for the rebuild instead of building in the
-        request. Refreshes and scoring stay outside it, so your own action still
-        counts in the next refresh. Ignored inside :meth:`strict`.
+        For a caller that must see the latest taste, such as a refresh that
+        stores rankings: your own last action counts in it. Corpus growth (the
+        soft fingerprint) is still served stale and rebuilt in the background.
+        Also usable as a decorator. :meth:`strict` overrides it.
         """
-        token = _PAGE_READ.set(True)
+        token = _FRESH.set(True)
         try:
             yield
         finally:
-            _PAGE_READ.reset(token)
+            _FRESH.reset(token)
 
     def built_at(self, key: Hashable) -> float | None:
         """When the value under ``key`` was last built (monotonic), or None.

@@ -20,6 +20,7 @@ from alma.application.feed_query_language import (
 from alma.application.ingest import job_id_of
 from alma.core.concurrency import bounded_thread_pool
 from alma.core.db_write import commit_unless_gated, write_in_timed_sections, write_section
+from alma.core.derived_cache import DERIVED
 from alma.core.http_sources import (
     openalex_usage_delta,
     openalex_usage_snapshot,
@@ -1580,6 +1581,9 @@ def _feed_candidate(fr: dict, followed_ids: set[str]) -> dict:
     return candidate
 
 
+# Feed scores are stored: they read the taste values fresh, so your own last
+# action counts in them (a page read is served the last value instead).
+@DERIVED.fresh()
 def score_feed_items(
     db: sqlite3.Connection,
     *,

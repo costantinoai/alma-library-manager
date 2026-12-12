@@ -2396,7 +2396,7 @@ _last_taste_warm_request = 0.0
 
 
 def _request_taste_warm() -> None:
-    """A taste-cache read served a value older than the corpus: run the warm job now.
+    """A taste-cache read served a stale value: run the warm job now.
 
     Registered with ``core.sql_helpers.set_taste_warm_requester`` at start. It
     only moves the ``warm_taste_caches`` job's next run (in memory, no database
@@ -2423,7 +2423,7 @@ def _request_taste_warm() -> None:
     except JobLookupError:
         # Cadence off or the scheduler is down: the read keeps the value it
         # has, and the TTL bounds how stale it can get.
-        logger.info("A taste cache is older than the corpus, but the warm job is not scheduled")
+        logger.info("A taste cache was served stale, but the warm job is not scheduled")
 
 
 #: The limit the Authors page asks for (`AUTHOR_SUGGESTION_FETCH_COUNT`).
