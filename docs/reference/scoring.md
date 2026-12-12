@@ -191,8 +191,8 @@ artifact, `scoring:calibration` (`application/discovery/calibration.py`):
   vectors or a new day of writes, feedback by 10 events, the model, the build
   version — not on every save. A lens refresh checks it on the way in
   (`ensure_calibration`, first build synchronous), and a periodic job
-  (`scoring_calibration_refresh`, every `schedule.scoring_calibration_interval_hours`,
-  default 12) catches drift between refreshes.
+  (`scoring_calibration_refresh`, every 12 hours, a fixed cadence) catches
+  drift between refreshes.
 - **Until measured.** A fresh install with no Library or vectors scores
   *uncalibrated*: inputs read raw, families impute at their declared fallback
   priors, and the explanation says `calibration: null`. It never borrows a
