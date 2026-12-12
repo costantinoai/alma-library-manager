@@ -107,6 +107,22 @@ def clean_display_text(value: str | None) -> str:
     return repair_display_text(strip_html(value))
 
 
+#: A leading section label: "Abstract" followed by punctuation, or by a new
+#: sentence (a capital letter). "Abstract reasoning ..." and "Abstracts of ..."
+#: are text, not a label, and stay.
+_ABSTRACT_LABEL_RE = re.compile(r"^\s*(?i:abstract)(?:\s*[:.\-\u2013\u2014]+\s*|\s+(?=[A-Z]))(?=\S)")
+
+
+def clean_abstract(value: str | None) -> str:
+    """An abstract without its leading "Abstract" label (``"Abstract: The brain"`` -> ``"The brain"``).
+
+    The one rule for abstract text: the paper writer applies it at ingest
+    (`application.ingest`), and the one-time operation
+    (`services.abstract_cleanup`) applies it to stored abstracts.
+    """
+    return _ABSTRACT_LABEL_RE.sub("", value or "", count=1)
+
+
 _TITLE_KEY_NOISE_RE = re.compile(r"[^a-z0-9]+")
 
 

@@ -186,6 +186,15 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"Failed to queue the title index build: {e}")
 
+    # One-time strip of the "Abstract" label from stored abstracts (a background
+    # operation in Activity; the paper writer strips it at ingest after that).
+    try:
+        from alma.services.abstract_cleanup import schedule_if_needed
+
+        schedule_if_needed()
+    except Exception as e:
+        logger.warning(f"Failed to queue the abstract label strip: {e}")
+
     # One-time check of papers with stacked author rows (owner rule 6): queued
     # while any awaits a verdict, only when network work may start on its own.
     try:

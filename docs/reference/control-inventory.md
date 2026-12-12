@@ -217,11 +217,12 @@ Defaults for the per-task keys above. Every task starts with `auto_enabled` off.
 
 ### One-time operations
 
-Declared operations an operator runs once. Each runs as a background job with an Activity row; none is scheduled.
+Declared operations that run once. Each runs as a background job with an Activity row; none is periodic.
 
 | Control | Defined in | Default | Read by | Controls | Calibrate | Exposed | Status |
 |---|---|---|---|---|---|---|---|
 | `papers.tier.mark_background_light` | `src/alma/core/paper_tiers.py` | not run | `schedule_mark_background_works_light` | Marks background-only works (in the corpus only through a non-followed co-author, never shown, saved, rated or captured) LIGHT: no upkeep, not counted by Health. Idempotent; a LIGHT paper returns to FULL when it is followed, saved, captured or shown, and a Library or Inbox paper is never LIGHT. | `GET /api/v1/health/one-time/mark-background-light` (tier counts and how many it would mark); Job result: `marked_light`, counts before and after. | API only: `POST /api/v1/health/one-time/mark-background-light` | live |
+| `papers.abstract_label_strip` | `src/alma/services/abstract_cleanup.py` | queued at start while a stored abstract carries the label | `schedule_if_needed` | Strips the leading "Abstract" label (`core.utils.clean_abstract`, which the paper writer also applies at ingest) from stored abstracts, except an abstract edited by hand; marks each changed paper's local vector due and queues the local re-encode for those papers as a child job. A Semantic Scholar vector is never touched. Self-limiting: nothing is queued once no label is stored. | Job result: `stripped`, `local_vectors_due`, `reencode_jobs`. | not exposed (runs by itself) | live |
 
 ## Per-lens controls
 

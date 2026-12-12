@@ -389,6 +389,8 @@ SCHEDULING_MODULES: frozenset[str] = frozenset(
         "core/text_index.py",
         # The one-time LIGHT marking (namespace "papers", ledger 106 step 1b).
         "core/paper_tiers.py",
+        # The one-time strip of the "Abstract" label (namespace "papers").
+        "services/abstract_cleanup.py",
     }
 )
 

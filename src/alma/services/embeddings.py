@@ -51,7 +51,9 @@ def local_reencode_due_sql(alias: str = "p") -> tuple[str, list[str]]:
 
     The one definition of "computed again once" (`store_local_vectors` marks
     every vector it writes with `onnx_embedder.ENCODER`; a row with no mark or
-    another one is due). Semantic Scholar's rows are never due.
+    another one is due). A writer that changes a paper's text in place clears
+    the mark of its local vector to make it due
+    (`services.abstract_cleanup`). Semantic Scholar's rows are never due.
     """
     from alma.discovery.onnx_embedder import ENCODER
     from alma.discovery.semantic_scholar import S2_SPECTER2_MODEL

@@ -1272,7 +1272,7 @@ def _payload_year(work: Mapping[str, Any]) -> int | None:
 
 def _column_values(work: Mapping[str, Any]) -> dict[str, Any]:
     """The payload as ``papers`` column values; ``None`` = the payload says nothing."""
-    from alma.core.utils import clean_display_text
+    from alma.core.utils import clean_abstract, clean_display_text
     from alma.openalex.client import normalize_openalex_work_id
 
     def clean(value: Any) -> str:
@@ -1291,7 +1291,7 @@ def _column_values(work: Mapping[str, Any]) -> dict[str, Any]:
         "title": title,
         "authors": clean(work.get("authors")),
         "journal": clean(first("journal", "published_journal")),
-        "abstract": clean(work.get("abstract")),
+        "abstract": clean_abstract(clean(work.get("abstract"))),
         "url": url,
         "doi": doi or None,
         "openalex_id": normalize_openalex_work_id(_text_of(work.get("openalex_id"))) or None,
