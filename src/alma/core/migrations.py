@@ -2448,6 +2448,18 @@ def _m_0077_discovery_weight_state(conn: sqlite3.Connection) -> None:
     conn.execute(DISCOVERY_WEIGHT_STATE_DDL)
 
 
+def _m_0078_drop_branches_temperature(conn: sqlite3.Connection) -> None:
+    """Delete the stored global ``branches.temperature``; the Recommendation Mode sets it now.
+
+    The branch spread is the mode's (``mode_policy``), or a lens's own
+    Temperature. A Reset used to store the old default, so the row may exist,
+    and no code reads it.
+    """
+    if not table_exists(conn, "discovery_settings"):
+        return
+    conn.execute("DELETE FROM discovery_settings WHERE key = 'branches.temperature'")
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "papers_columns", _m_0001_papers_columns),
     (2, "papers_status_relabels", _m_0002_papers_status_relabels),
@@ -2526,6 +2538,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (75, "drop_s2_vector_request_batch_size", _m_0075_drop_s2_vector_request_batch_size),
     (76, "drop_health_snapshot_interval_setting", _m_0076_drop_health_snapshot_interval_setting),
     (77, "discovery_weight_state", _m_0077_discovery_weight_state),
+    (78, "drop_branches_temperature", _m_0078_drop_branches_temperature),
 ]
 
 #: The schema version a fully-migrated (or freshly-bootstrapped) DB carries.
