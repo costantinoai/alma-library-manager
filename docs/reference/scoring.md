@@ -80,11 +80,11 @@ the UI cannot describe a formula the scorer is not running.
 
 | Family | Default weight | Built from |
 |---|---|---|
-| `semantic` | 0.444 | max(library centroid, closest exemplar) − 0.5 · similarity to passed-on papers |
+| `semantic` | 0.444 | R = max(library centroid, closest exemplar); R − 0.5 · max(0, similarity to passed-on papers − R) |
 | `topic` | 0 | `topic_score` |
 | `retrieval` | 0.14 | 0.75 · max(RRF over the four channels) + 0.25 · (channels that agreed / 4) |
 | `author` | 0 | `author_affinity` |
-| `lexical` | 0.066 | 0.45 word + 0.35 char n-gram + 0.20 key term − 0.5 · overlap with passed-on papers |
+| `lexical` | 0.066 | R = 0.45 word + 0.35 char n-gram + 0.20 key term; R − 0.5 · max(0, overlap with passed-on papers − R) |
 | `recency` | 0.05 | `recency_boost` |
 | `citation` | 0.12 | 0.50 `citation_quality` + 0.10 log-ratio(`fwci`) + 0.20 noisy-OR(coupling, co-citation) + 0.20 max(PPR library, PPR loved) |
 | `feedback` | 0.09 | `feedback_adj` |
@@ -266,7 +266,11 @@ to 0.51. Weights are normalised to sum to 1 before scoring.
   winner. This is how correlated views of the same evidence avoid being
   double-paid: three similarity views of one embedding, two graph views of one
   citation neighbourhood, four retrieval channels ranking the same paper.
-* `penalty` — subtracts, and never makes a family "available" on its own.
+* `penalty` — subtracts `weight × max(0, value − R)`, with `R` the family's
+  reward reading in the same calibrated units: only a paper closer to what was
+  passed on than to what is kept pays. An unmeasured penalty (no passed-on
+  papers to compare against) is read at the family prior, so missing negatives
+  are never a bonus. A penalty never makes a family "available" on its own.
 
 **Negative preference** enters through the `penalty` atoms
 (`semantic_similarity_negative_raw`, `lexical_similarity_negative_penalty`) —

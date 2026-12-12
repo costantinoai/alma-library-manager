@@ -71,7 +71,11 @@ from .features import build_feature_snapshot
 # fabric, seed support, graph proximity); an ambiguous or lens-wide one against
 # the lens's. Calibration reads no verdict. A v14 and a v15 score of a branch
 # candidate are not comparable.
-RANKER_VERSION = "discovery-v15-branch-local-taste"
+# v15c: a penalty is contrastive and never a bonus when unknown. It costs only
+# what the negative reading exceeds the family's reward reading, and an
+# unmeasured negative is read at the family prior (a branch with no passed-on
+# papers no longer escapes the penalty that a lens-wide candidate pays).
+RANKER_VERSION = "discovery-v15c-penalty-imputed"
 
 # Bounded post-family penalty. Retraction is a verified lifecycle fact, not
 # missingness, so it sits outside the families where no signal can hide it.
@@ -89,8 +93,11 @@ class Atom:
       ``weight * max(member values)`` once.  Used where two views of the same
       evidence would otherwise be double-paid (three similarity views of one
       embedding, two graph views of one citation neighbourhood).
-    * ``penalty`` — subtracts ``weight * value``, and never makes a family
-      "available" on its own.
+    * ``penalty`` — subtracts ``weight * max(0, value - reward)``, where
+      ``reward`` is the family's reward reading: it costs only where the paper
+      is closer to what was passed on than to what is kept. An unmeasured
+      penalty is read at the family prior. It never makes a family "available"
+      on its own.
 
     ``curve`` says HOW the raw value is mapped into [0, 1], and ``scale`` is
     that curve's parameter:
@@ -356,22 +363,28 @@ def _family_reading(
     with no measured reward atom takes its calibrated prior, and inside a
     measured family an unmeasured atom (or a group with no measured member)
     is imputed at that same prior instead of adding 0, so a paper is never
-    ranked by how completely it happens to be measured. A measured penalty
-    always applies, also to a family imputed at its prior.
+    ranked by how completely it happens to be measured.
+
+    A penalty always applies and is contrastive: it subtracts
+    ``weight * max(0, n - R)``, with ``R`` the reward part (measured or
+    imputed, on [0, 1] because a family's reward weights sum to 1) and ``n``
+    the penalty's reading, in the same calibrated units. An unmeasured penalty
+    is read at the prior too, so having no negative evidence neither rewards
+    nor punishes a paper against one whose negatives were measured.
 
     Returns
     -------
     tuple[float, bool, list[dict]]
         The family value in [0, 1] (what the score uses), whether any reward
         atom was measured, and one explanation entry per atom (``imputed``
-        marks a reward atom filled at the prior).
+        marks an atom filled at the prior).
     """
 
     calibration = calibration or UNCALIBRATED
     prior = calibration.prior(spec.key, spec.prior_mean)
     atoms: list[dict] = []
     reward = 0.0
-    penalty = 0.0
+    penalties: list[tuple[float, float]] = []
     available = False
     # `max`-role atoms share a group; the group pays its weight ONCE, combined
     # by the family's declared policy (`FamilySpec.combine`) over its measured
@@ -392,7 +405,7 @@ def _family_reading(
                 "role": atom.role,
                 "group": atom.group or None,
                 "available": atom_available,
-                "imputed": atom.role != "penalty" and not atom_available,
+                "imputed": not atom_available,
                 # Filled in below for grouped atoms: did THIS atom's value reach
                 # the score? Published rather than left for the reader to infer,
                 # because the answer now depends on the group's combine policy
@@ -417,8 +430,8 @@ def _family_reading(
             if value > leader_value:
                 group_best[atom.group] = (atom.key, value)
         elif atom.role == "penalty":
-            if atom_available:
-                penalty += atom.weight * value
+            # Applied once the reward part is known; unknown is read at the prior.
+            penalties.append((atom.weight, value if atom_available else prior))
         else:
             reward += atom.weight * (value if atom_available else prior)
 
@@ -439,6 +452,10 @@ def _family_reading(
     # No reward atom measured: the whole reward part is the prior.
     if not available:
         reward = prior
+    # Each penalty costs only what its reading exceeds the reward reading: a paper
+    # closer to what was passed on than to what is kept. A constant closeness to
+    # the negatives (they sit near everything in one corpus) then costs nothing.
+    penalty = sum(weight * max(0.0, value - reward) for weight, value in penalties)
     return _clip(reward - penalty), available, atoms
 
 

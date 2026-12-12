@@ -82,7 +82,10 @@ function AtomRow({ atom }: { atom: ScoreAtom }) {
         {atom.label}
       </span>
       {atom.role === 'penalty' && (
-        <span className="shrink-0 font-mono text-2xs uppercase tracking-wide text-critical-600">
+        <span
+          className="shrink-0 font-mono text-2xs uppercase tracking-wide text-critical-600"
+          title="Costs this weight times how far the value exceeds the family's own reward reading: only a paper closer to what you passed on than to what you keep pays."
+        >
           −{atom.weight}×
         </span>
       )}

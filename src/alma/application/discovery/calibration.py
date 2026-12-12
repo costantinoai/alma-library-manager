@@ -76,7 +76,10 @@ CALIBRATION_VIEW_KEY = "scoring:calibration"
 #            membership, and a feedback event no longer moves the refit key. A
 #            verdict in one Discovery branch cannot move another branch's
 #            percentiles or priors.
-CALIBRATION_VERSION = "2026.12-4"
+# 2026.12-5: penalties are contrastive and an unmeasured one is read at the
+#            family prior (ranker v15c), so the Semantic and Lexical priors,
+#            measured through the same family reading, must be re-measured.
+CALIBRATION_VERSION = "2026.12-5"
 
 #: The quantile grid every CDF table is sampled on. Dense at the top because a
 #: Discovery deck is drawn from the top percent of the corpus.

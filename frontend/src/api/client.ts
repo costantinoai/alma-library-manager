@@ -1722,7 +1722,8 @@ export interface FeedMonitor {
  *
  *  `role` mirrors the backend combinator: `sum` adds its weighted value,
  *  `max` competes inside `group` (only the winner is paid), `penalty`
- *  subtracts. `available: false` means NOT MEASURED — never "measured zero". */
+ *  subtracts its weight times what its value exceeds the family's reward
+ *  reading. `available: false` means NOT MEASURED — never "measured zero". */
 export interface ScoreAtom {
   key: string
   label: string
