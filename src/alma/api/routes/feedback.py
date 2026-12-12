@@ -94,7 +94,6 @@ def track_interaction(
 
 _FEEDBACK_RESET_TABLES = (
     "feedback_events",
-    "lens_signals",
     "missing_author_feedback",
     "author_centroids",
     "author_suggestion_cache",
@@ -106,7 +105,7 @@ _FEEDBACK_RESET_TABLES = (
     summary="Reset learned feedback state",
     description=(
         "Wipes every table that encodes user-derived feedback signal — raw "
-        "feedback events, per-lens aggregates, author dismissals, author "
+        "feedback events, author dismissals, author "
         "centroids, and cached author suggestion buckets — and clears "
         "`recommendations.user_action` so past actions no longer count as "
         "evidence. Saved Library papers, followed authors, lenses, and the "

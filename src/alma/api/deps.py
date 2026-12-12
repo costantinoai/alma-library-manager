@@ -869,7 +869,6 @@ def init_db_schema() -> None:
                     paper_id TEXT REFERENCES papers(id) ON DELETE SET NULL,
                     fused_rank INTEGER NOT NULL,
                     prior_score REAL NOT NULL,
-                    shadow_score REAL,
                     reward_features TEXT NOT NULL DEFAULT '{}',
                     exposure_features TEXT NOT NULL DEFAULT '{}',
                     retrieval_hits TEXT NOT NULL DEFAULT '[]',
@@ -950,41 +949,6 @@ def init_db_schema() -> None:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_discovery_frontier_openalex ON discovery_frontier(openalex_id)"
             )
-            conn.execute(
-                """CREATE TABLE IF NOT EXISTS discovery_frontier_edges (
-                    id TEXT PRIMARY KEY,
-                    source_key TEXT NOT NULL,
-                    destination_key TEXT NOT NULL,
-                    relation TEXT NOT NULL,
-                    source_api TEXT,
-                    observed_at TEXT NOT NULL,
-                    metadata_json TEXT NOT NULL DEFAULT '{}',
-                    UNIQUE(source_key, destination_key, relation, source_api)
-                )"""
-            )
-            for idx_sql in [
-                "CREATE INDEX IF NOT EXISTS idx_frontier_edges_source ON discovery_frontier_edges(source_key, relation)",
-                "CREATE INDEX IF NOT EXISTS idx_frontier_edges_destination ON discovery_frontier_edges(destination_key, relation)",
-            ]:
-                conn.execute(idx_sql)
-
-            conn.execute(
-                """CREATE TABLE IF NOT EXISTS lens_signals (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    lens_id TEXT NOT NULL REFERENCES discovery_lenses(id) ON DELETE CASCADE,
-                    paper_id TEXT NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
-                    signal_value INTEGER NOT NULL,
-                    source TEXT NOT NULL DEFAULT 'user',
-                    created_at TEXT DEFAULT (datetime('now')),
-                    UNIQUE(lens_id, paper_id, source)
-                )"""
-            )
-            for idx_sql in [
-                "CREATE INDEX IF NOT EXISTS idx_lens_signals_lens ON lens_signals(lens_id)",
-                "CREATE INDEX IF NOT EXISTS idx_lens_signals_paper ON lens_signals(paper_id)",
-            ]:
-                conn.execute(idx_sql)
-
             # ==============================================================
             # LIBRARY: Collections + Tags
             # ==============================================================
@@ -1399,14 +1363,6 @@ def init_db_schema() -> None:
                     """,
                     (_default_env_type, _default_env_path),
                 )
-            conn.execute(
-                """CREATE TABLE IF NOT EXISTS graph_cache (
-                    graph_type TEXT PRIMARY KEY,
-                    data TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                )"""
-            )
-
             # Generalised cache for any expensive read view (Insights,
             # graphs, …). Lookup is keyed by the view name; the
             # `fingerprint` is a hash of the view's input state at the
@@ -1426,27 +1382,6 @@ def init_db_schema() -> None:
                     build_error    TEXT,
                     rebuild_job_id TEXT
                 )"""
-            )
-
-            # LLM-generated cluster labels, cached per cluster signature.
-            # Signature = hash of sorted member IDs, so a relabel triggers
-            # only when the cluster composition actually changes.
-            conn.execute(
-                """CREATE TABLE IF NOT EXISTS graph_cluster_labels (
-                    graph_type TEXT NOT NULL,
-                    scope TEXT NOT NULL,
-                    cluster_signature TEXT NOT NULL,
-                    label TEXT NOT NULL,
-                    description TEXT DEFAULT '',
-                    top_terms TEXT DEFAULT '[]',
-                    model TEXT DEFAULT '',
-                    updated_at TEXT NOT NULL,
-                    PRIMARY KEY (graph_type, scope, cluster_signature)
-                )"""
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_graph_cluster_labels_lookup "
-                "ON graph_cluster_labels(graph_type, scope)"
             )
 
             conn.execute(

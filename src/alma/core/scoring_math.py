@@ -359,57 +359,6 @@ def impact_for_age(
     return 0.5 + confidence * (score - 0.5)
 
 
-def rank_churn(
-    baseline: Mapping[str, float],
-    adjusted: Mapping[str, float],
-    *,
-    top_n: int,
-) -> dict[str, float | int]:
-    """How differently two scorings of the SAME pool order it.
-
-    ``baseline`` / ``adjusted`` map one candidate id to its score under each
-    scoring; they must cover the same ids. Returns
-
-    * ``mean_rank_displacement`` — mean absolute change in rank position,
-    * ``top_overlap`` — fraction of the baseline top-``top_n`` still in the
-      adjusted top-``top_n`` (``k = min(top_n, pool)``),
-    * ``entered_top`` — how many candidates joined that top-``k``,
-    * ``pool`` / ``top_n`` — the sizes those numbers are relative to.
-
-    One implementation for every "what would promoting this head DO" probe,
-    so two callers never report differently-defined displacements under one
-    label.
-    """
-
-    ids = list(baseline)
-    if set(ids) != set(adjusted):
-        raise ValueError("rank_churn: baseline and adjusted must score the same pool")
-    pool = len(ids)
-    k = min(int(top_n), pool)
-    if pool < 2:
-        return {
-            "pool": pool,
-            "top_n": k,
-            "mean_rank_displacement": 0.0,
-            "top_overlap": 1.0 if pool else 0.0,
-            "entered_top": 0,
-        }
-    # Ties break on id so two identical scorings always report zero churn.
-    base_order = sorted(ids, key=lambda cid: (-baseline[cid], cid))
-    adj_order = sorted(ids, key=lambda cid: (-adjusted[cid], cid))
-    base_rank = {cid: pos for pos, cid in enumerate(base_order)}
-    displacement = sum(abs(base_rank[cid] - pos) for pos, cid in enumerate(adj_order))
-    base_top = set(base_order[:k])
-    adj_top = set(adj_order[:k])
-    return {
-        "pool": pool,
-        "top_n": k,
-        "mean_rank_displacement": round(displacement / pool, 3),
-        "top_overlap": round(len(base_top & adj_top) / k, 3),
-        "entered_top": len(adj_top - base_top),
-    }
-
-
 # ── Calibration tables ─────────────────────────────────────────────────────
 #
 # A raw similarity or overlap has no useful absolute scale, so calibrated inputs

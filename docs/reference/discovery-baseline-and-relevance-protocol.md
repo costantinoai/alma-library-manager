@@ -23,7 +23,7 @@ depend on which data, settings or papers happened to be around.
 | Discovery helps as a whole | Native pools under a fixed attention budget | A single method's metric |
 
 Pool judgments state **relevance to an intent**. They are not preference labels.
-They never enter `feedback_events`, `lens_signals`, a profile or a fit.
+They never enter `feedback_events`, a profile or a fit.
 
 ## Frozen baseline manifest
 

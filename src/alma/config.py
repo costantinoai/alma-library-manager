@@ -54,7 +54,7 @@ _PROJECT_ROOT_MARKERS = ("settings.json", "pyproject.toml", "docker-compose.yml"
 DEFAULT_SETTINGS: dict[str, Any] = {
     # Forward-only settings schema. Startup runs the matching migrator and
     # validator before any plugin can be consumed.
-    "settings_schema_version": 4,
+    "settings_schema_version": 5,
     "plugins.slack.enabled": False,
     # Paper-PDF sources (task 81). Off until the user switches them on; the
     # shadow libraries are a separate, explicit opt-in.
@@ -71,7 +71,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # get_data_dir()/scholar.db), so a fresh install resolves to the
     # OS-standard data dir rather than a CWD-relative ./data. An explicit
     # `database` value set by an existing install is still honoured.
-    "api_call_delay": "1.0",
+
     # OpenAlex is the primary source: open citation graph, polite-pool
     # rate limits, no scraping, no auth wall. The legacy "scholar"
     # backend (Google Scholar via the `scholarly` package) is kept as
@@ -532,7 +532,8 @@ def migrate_settings_schema() -> None:
     an upgrade. Version 4 removes Email delivery, which left this line (kept on
     the branch ``feature/email-addon`` for a future add-on): its switch, its
     server fields and its stored password go, so no credential outlives the
-    code that could show or delete it.
+    code that could show or delete it. Version 5 removes ``api_call_delay``, a
+    setting no code read.
     """
     raw = get_all_settings()
     try:
@@ -609,6 +610,10 @@ def migrate_settings_schema() -> None:
                 "settings schema 3->4 migration: SMTP password is still in the secret store after deletion"
             )
         update_settings({"settings_schema_version": 4})
+        version = 4
+    if version == 4:
+        delete_settings_keys(["api_call_delay"])
+        update_settings({"settings_schema_version": 5})
 
 
 def activation_setting_key(plugin_id: str) -> str:

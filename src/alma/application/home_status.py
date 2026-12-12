@@ -33,6 +33,7 @@ from alma.application import connection_status
 from alma.core import addons
 from alma.core.sql_helpers import standalone_paper_sql, table_exists
 from alma.core.time import parse_utc
+from alma.services.health import EMBEDDINGS_READY_THRESHOLD
 
 logger = logging.getLogger(__name__)
 
@@ -43,9 +44,6 @@ logger = logging.getLogger(__name__)
 FEED_STALE_AFTER = timedelta(days=2)
 #: Lenses are refreshed deliberately, not nightly, so the bar is a week.
 LENS_STALE_AFTER = timedelta(days=7)
-#: Coverage below the readiness bar means Discovery is working with a partial
-#: corpus. Mirrors `services.health`'s own 80% readiness gate.
-EMBEDDING_READY_PCT = 80.0
 #: Papers with a vector but no place on the map, as a share of the embedded set,
 #: before the map is worth complaining about.
 MAP_GAP_TOLERANCE_PCT = 5.0
@@ -376,7 +374,8 @@ def _embeddings(db: sqlite3.Connection) -> dict[str, Any]:
             tier="always",
             href=SETTINGS_AI,
         )
-    if coverage < EMBEDDING_READY_PCT:
+    # Coverage below Health's readiness bar means Discovery works on a partial corpus.
+    if coverage < EMBEDDINGS_READY_THRESHOLD:
         return pill(
             key="embeddings",
             label=label,
@@ -384,7 +383,7 @@ def _embeddings(db: sqlite3.Connection) -> dict[str, Any]:
             metric=f"{coverage:g}% covered",
             detail=(
                 f"Only {coverage:g}% of your {papers:,} papers have a vector "
-                f"(readiness starts at {EMBEDDING_READY_PCT:g}%). Discovery "
+                f"(readiness starts at {EMBEDDINGS_READY_THRESHOLD:g}%). Discovery "
                 "similarity and the maps can only see the covered part."
             ),
             tier="always",

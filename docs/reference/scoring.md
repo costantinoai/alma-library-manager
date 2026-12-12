@@ -198,8 +198,8 @@ artifact, `scoring:calibration` (`application/discovery/calibration.py`):
   priors, and the explanation says `calibration: null`. It never borrows a
   curve tuned for someone else's corpus.
 
-`scripts/measure_ranking_priors.py` prints what the build derives for a given DB,
-for review. The `prior_mean` on each `FamilySpec` is only that fallback.
+`application/discovery/calibration.py` `build_scoring_calibration` derives the
+tables for a given DB. The `prior_mean` on each `FamilySpec` is only that fallback.
 
 **Leverage, not weight, is what moves a ranking.** A family's influence is its
 weight times how much its value actually varies across a deck. Before any of

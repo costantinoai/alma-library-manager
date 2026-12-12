@@ -3362,7 +3362,6 @@ _PAPER_IS_DISPOSABLE_SQL = """
     AND NOT EXISTS (SELECT 1 FROM collection_items x WHERE x.paper_id = p.id)
     AND NOT EXISTS (SELECT 1 FROM publication_tags x WHERE x.paper_id = p.id)
     AND NOT EXISTS (SELECT 1 FROM paper_pdfs x WHERE x.paper_id = p.id)
-    AND NOT EXISTS (SELECT 1 FROM lens_signals x WHERE x.paper_id = p.id)
     AND NOT EXISTS (SELECT 1 FROM inbox_messages x WHERE x.paper_id = p.id)
     AND NOT EXISTS (
         SELECT 1 FROM recommendations x

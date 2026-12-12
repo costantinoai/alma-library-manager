@@ -50,8 +50,6 @@ import sqlite3
 from dataclasses import dataclass
 from typing import Any
 
-from alma.core.scoring_math import rank_churn
-
 logger = logging.getLogger(__name__)
 
 # The reward signals a stored `score_breakdown` carries. Deliberately spelled
@@ -121,7 +119,7 @@ class SignalCoefficient:
 
 
 def signal_tuning(conn: sqlite3.Connection) -> dict[str, Any]:
-    """Partial coefficients, their drift over time, and shadow-vs-prior scoring.
+    """Partial coefficients and their drift over time.
 
     Pure read. Returns a payload that always carries its own sample context, so
     a caller cannot render the coefficients without the numbers that say how
@@ -132,7 +130,6 @@ def signal_tuning(conn: sqlite3.Connection) -> dict[str, Any]:
 
     overall = _fit(observations, priors)
     rolling = _rolling(observations, priors)
-    shadow = _shadow_vs_prior(conn)
 
     n_pos = sum(1 for o in observations if o.label == 1)
     n_neg = len(observations) - n_pos
@@ -155,7 +152,6 @@ def signal_tuning(conn: sqlite3.Connection) -> dict[str, Any]:
         "fitted": overall is not None,
         "coefficients": [c.as_dict() for c in (overall or [])],
         "rolling": rolling,
-        "shadow": shadow,
         "note": (
             "Partial coefficients hold the other signals fixed; the marginal "
             "differences in signal_impact do not. Where the two disagree, the "
@@ -320,64 +316,3 @@ def _rolling(
             }
         )
     return windows
-
-
-def _shadow_vs_prior(conn: sqlite3.Connection) -> dict[str, Any]:
-    """How differently the shadow ranker would have ordered the same decks.
-
-    Compared on the ranking rows themselves rather than on outcomes, because
-    that comparison is available immediately and for every candidate — you can
-    see what promoting the head WOULD do before there is enough feedback to say
-    whether it would be better.
-    """
-    rows = conn.execute(
-        """
-        SELECT suggestion_set_id, prior_score, shadow_score
-        FROM discovery_ranking_candidates
-        WHERE shadow_score IS NOT NULL
-        ORDER BY suggestion_set_id, prior_score DESC
-        """
-    ).fetchall()
-    if not rows:
-        return {
-            "available": False,
-            "reason": "no candidate has a shadow score yet",
-            "n_sets": 0,
-            "n_candidates": 0,
-        }
-
-    by_set: dict[str, list[tuple[float, float]]] = {}
-    for row in rows:
-        by_set.setdefault(str(row["suggestion_set_id"]), []).append(
-            (float(row["prior_score"]), float(row["shadow_score"]))
-        )
-
-    displacements: list[float] = []
-    top10_overlap: list[float] = []
-    for pairs in by_set.values():
-        if len(pairs) < 2:
-            continue
-        churn = rank_churn(
-            {str(i): prior for i, (prior, _) in enumerate(pairs)},
-            {str(i): shadow for i, (_, shadow) in enumerate(pairs)},
-            top_n=10,
-        )
-        displacements.append(float(churn["mean_rank_displacement"]))
-        top10_overlap.append(float(churn["top_overlap"]))
-
-    if not displacements:
-        return {
-            "available": False,
-            "reason": "no suggestion set has two or more shadow-scored candidates",
-            "n_sets": len(by_set),
-            "n_candidates": len(rows),
-        }
-
-    return {
-        "available": True,
-        "reason": None,
-        "n_sets": len(by_set),
-        "n_candidates": len(rows),
-        "mean_rank_displacement": round(sum(displacements) / len(displacements), 3),
-        "mean_top10_overlap": round(sum(top10_overlap) / len(top10_overlap), 3),
-    }

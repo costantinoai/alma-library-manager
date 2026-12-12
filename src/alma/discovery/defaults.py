@@ -48,6 +48,11 @@ DEFAULT_SIGNAL_WEIGHTS: dict[str, float] = {
 # (fitted: semantic 0.444, lexical 0.068).
 TEXT_SIMILARITY_SEMANTIC_SHARE = 0.87
 
+# The most branches a lens build keeps, and so the highest Max Branches value
+# the settings accept: more clusters than this split one Library into themes too
+# small to retrieve for.
+MAX_LENS_BRANCHES = 6
+
 DISCOVERY_SETTINGS_DEFAULTS: dict[str, str] = {
     **{f"weights.{key}": str(value) for key, value in DEFAULT_SIGNAL_WEIGHTS.items()},
     # Minimum recommendation score (0-100 scale, matching the emitted
@@ -71,7 +76,7 @@ DISCOVERY_SETTINGS_DEFAULTS: dict[str, str] = {
     # cold-start headroom while remaining a finite pathological-work backstop.
     "limits.lane_deadline_seconds": "180",
     "branches.temperature": "0.28",
-    "branches.max_clusters": "6",
+    "branches.max_clusters": str(MAX_LENS_BRANCHES),
     "branches.max_active_for_retrieval": "4",
     "branches.query_core_variants": "2",
     "branches.query_explore_variants": "2",

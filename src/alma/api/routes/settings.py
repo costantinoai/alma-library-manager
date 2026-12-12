@@ -226,7 +226,6 @@ class SettingsModel(BaseModel):
     from_year: int | None = Field(
         None, description="Fetch from this year onward; ignored if fetch_full_history is true"
     )
-    api_call_delay: str | None = Field("1.0", description="Legacy UI delay; kept for compatibility")
     # Paths (exposed for convenience; prefer env-vars in production)
     # IMPORTANT: All paths MUST be relative (e.g., ./data/scholar.db)
     database: str | None = Field(None, description="Relative path to the unified scholar database")
@@ -337,7 +336,6 @@ def get_settings():
         openalex_email=raw.get("openalex_email"),
         fetch_full_history=bool(raw.get("fetch_full_history", False)),
         from_year=raw.get("from_year"),
-        api_call_delay=str(raw.get("api_call_delay", "1.0")),
         database=raw.get("database"),
         openalex_api_key=openalex_api_key_masked,
         semantic_scholar_api_key=semantic_scholar_api_key_masked,

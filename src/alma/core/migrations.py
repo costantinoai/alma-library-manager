@@ -2296,6 +2296,40 @@ def _m_0069_drop_compute_profile_setting(conn: sqlite3.Connection) -> None:
         conn.execute("DELETE FROM discovery_settings WHERE key = 'compute.profile'")
 
 
+def _m_0070_max_branches_within_cap(conn: sqlite3.Connection) -> None:
+    """Bring a stored Max Branches above 6 down to 6, the cap every branch build keeps.
+
+    The setting accepted 2 to 12 while every branch build kept at most 6, so 7 to
+    12 behaved as 6. The settings model now accepts 2 to 6 and the build reads
+    the stored value as its ceiling; this keeps an older value valid and the
+    number of branches it produced unchanged.
+    """
+    if not table_exists(conn, "discovery_settings"):
+        return
+    conn.execute(
+        "UPDATE discovery_settings SET value = '6' "
+        "WHERE key = 'branches.max_clusters' AND CAST(value AS INTEGER) > 6"
+    )
+
+def _m_0071_drop_dead_tables(conn: sqlite3.Connection) -> None:
+    """Drop the tables and the column no code reads.
+
+    - ``graph_cache``, ``graph_cluster_labels``: caches of the paper map, which
+      is no longer built; ``materialized_views`` holds every cached view now.
+    - ``lens_signals``: per-lens feedback rows; no scorer ever read them and
+      their writers are gone. ``feedback_events`` keeps the record.
+    - ``discovery_frontier_edges``: citation edges that nothing writes or reads.
+    - ``discovery_ranking_candidates.shadow_score``: no shadow ranker writes it,
+      so every new row stored NULL.
+
+    Their indexes go with the tables. Each step is guarded, so a database that
+    never had one of them skips it.
+    """
+    for table in ("graph_cache", "graph_cluster_labels", "lens_signals", "discovery_frontier_edges"):
+        conn.execute(f"DROP TABLE IF EXISTS {table}")
+    if "shadow_score" in _table_columns(conn, "discovery_ranking_candidates"):
+        conn.execute("ALTER TABLE discovery_ranking_candidates DROP COLUMN shadow_score")
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "papers_columns", _m_0001_papers_columns),
     (2, "papers_status_relabels", _m_0002_papers_status_relabels),
@@ -2366,6 +2400,8 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (67, "s2_no_match_asked_again_once", _m_0067_s2_no_match_asked_again_once),
     (68, "local_vector_encoder", _m_0068_local_vector_encoder),
     (69, "drop_compute_profile_setting", _m_0069_drop_compute_profile_setting),
+    (70, "max_branches_within_cap", _m_0070_max_branches_within_cap),
+    (71, "drop_dead_tables", _m_0071_drop_dead_tables),
 ]
 
 #: The schema version a fully-migrated (or freshly-bootstrapped) DB carries.
