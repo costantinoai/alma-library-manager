@@ -1,4 +1,4 @@
-"""The stored dedup title key of ``papers`` (``title_key``).
+"""The stored dedup title key of ``papers`` (``title_key``) and the record of hand edits.
 
 Paper metadata merges (fill-only text, counters by max, OpenAlex-owned
 columns) belong to THE paper writer, `application.ingest.persist` and its
@@ -8,9 +8,11 @@ here is gone (guard: ``tests/test_ingest_persist_one_writer.py``).
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
+from typing import Any
 
 from alma.core.utils import normalize_title_key
 
@@ -132,3 +134,42 @@ def refill_missing_title_keys(conn: sqlite3.Connection, *, limit: int = TITLE_KE
     if keyed:
         logger.info("title keys: keyed %d papers", keyed)
     return keyed
+
+
+# ============================================================================
+# papers.edited_fields — the columns the user edited by hand
+# ============================================================================
+#
+# The Library edit dialog (`library.update_paper`, the one edit route) writes
+# title, authors and abstract. Each of these the user CHANGED is listed in
+# ``papers.edited_fields`` (a JSON list of column names; NULL = none), and no
+# source writes a listed column again: neither the paper writer's merge rule
+# (`ingest._merge_updates`) nor a twin merge (`paper_groups.merged_metadata`).
+# A column the dialog sends with its stored value is not an edit.
+
+#: Columns the user can edit by hand.
+HAND_EDITABLE_COLUMNS = ("title", "authors", "abstract")
+#: DDL of the column, shared by the bootstrap schema and its migration.
+EDITED_FIELDS_COLUMN_DDL = "TEXT"
+
+
+def hand_edited_columns(row: Mapping[str, Any] | sqlite3.Row) -> frozenset[str]:
+    """The columns of a stored ``papers`` row the user edited by hand (no source writes them)."""
+    text = row["edited_fields"] if "edited_fields" in row.keys() else None
+    return frozenset(json.loads(text)) if text else frozenset()
+
+
+def record_hand_edits(stored: Mapping[str, Any], changes: Mapping[str, Any]) -> str | None:
+    """The new ``edited_fields`` value after a hand edit, or None when no listed column changed.
+
+    ``stored`` is the row before the edit, ``changes`` the columns the edit writes.
+    """
+    known = hand_edited_columns(stored)
+    edited = {
+        column
+        for column in HAND_EDITABLE_COLUMNS
+        if column in changes and changes[column] != stored.get(column)
+    }
+    if edited <= known:
+        return None
+    return json.dumps(sorted(known | edited))

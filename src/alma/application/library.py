@@ -20,6 +20,7 @@ from alma.core.paper_groups import (
     resolve_paper_root_id,
 )
 from alma.core.paper_tiers import promote_to_full, schedule_hydration_after_promotion
+from alma.core.paper_updates import record_hand_edits
 from alma.core.sql_helpers import standalone_paper_sql, table_exists
 from alma.core.time import utcnow
 from alma.core.utils import (
@@ -614,7 +615,12 @@ def _schedule_pending_hydration(
 
 
 def update_paper(db: sqlite3.Connection, paper_id: str, **kwargs) -> bool:
-    """Update specific fields of a paper. Returns True if found."""
+    """Update specific fields of a paper by hand. Returns True if found.
+
+    Every hand-editable column whose value changes is recorded in
+    ``papers.edited_fields`` (`paper_updates.record_hand_edits`), so no source
+    writes it again.
+    """
     if not kwargs:
         return False
 
@@ -635,6 +641,9 @@ def update_paper(db: sqlite3.Connection, paper_id: str, **kwargs) -> bool:
     if _should_invalidate_embedding(existing, kwargs):
         _invalidate_embedding_artifacts(db, paper_id)
 
+    edited_fields = record_hand_edits(existing, kwargs)
+    if edited_fields is not None:
+        kwargs["edited_fields"] = edited_fields
     kwargs["updated_at"] = utcnow().isoformat()
     set_clause = ", ".join(f"{k} = ?" for k in kwargs.keys())
     cursor = db.execute(

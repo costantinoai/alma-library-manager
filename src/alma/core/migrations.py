@@ -2330,6 +2330,20 @@ def _m_0071_drop_dead_tables(conn: sqlite3.Connection) -> None:
     if "shadow_score" in _table_columns(conn, "discovery_ranking_candidates"):
         conn.execute("ALTER TABLE discovery_ranking_candidates DROP COLUMN shadow_score")
 
+
+def _m_0072_papers_edited_fields(conn: sqlite3.Connection) -> None:
+    """``papers.edited_fields``: the columns the user edited by hand (`core.paper_updates`).
+
+    No source writes a listed column again. Existing rows stay NULL (no edit
+    recorded): an edit made before this column existed is not known.
+    """
+    from alma.core.paper_updates import EDITED_FIELDS_COLUMN_DDL
+
+    if not table_exists(conn, "papers"):
+        return
+    _add_columns(conn, "papers", {"edited_fields": EDITED_FIELDS_COLUMN_DDL})
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "papers_columns", _m_0001_papers_columns),
     (2, "papers_status_relabels", _m_0002_papers_status_relabels),
@@ -2402,6 +2416,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (69, "drop_compute_profile_setting", _m_0069_drop_compute_profile_setting),
     (70, "max_branches_within_cap", _m_0070_max_branches_within_cap),
     (71, "drop_dead_tables", _m_0071_drop_dead_tables),
+    (72, "papers_edited_fields", _m_0072_papers_edited_fields),
 ]
 
 #: The schema version a fully-migrated (or freshly-bootstrapped) DB carries.

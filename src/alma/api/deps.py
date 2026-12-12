@@ -303,6 +303,7 @@ def init_db_schema() -> None:
             # CORE: Papers
             # ==============================================================
             from alma.core.paper_tiers import INGEST_TIER_COLUMN_DDL
+            from alma.core.paper_updates import EDITED_FIELDS_COLUMN_DDL
 
             conn.execute(
                 f"""CREATE TABLE IF NOT EXISTS papers (
@@ -398,6 +399,11 @@ def init_db_schema() -> None:
                     -- 'light' = fetched once, no upkeep, promoted on
                     -- follow / save / shown. Same DDL as migration 63.
                     ingest_tier {INGEST_TIER_COLUMN_DDL},
+
+                    -- Columns the user edited by hand, a JSON list (NULL: none);
+                    -- no source writes them (alma.core.paper_updates). Same DDL
+                    -- as migration 72.
+                    edited_fields {EDITED_FIELDS_COLUMN_DDL},
 
                     -- Resolution tracking (for imports)
                     openalex_resolution_status TEXT,

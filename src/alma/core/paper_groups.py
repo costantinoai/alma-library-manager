@@ -20,6 +20,7 @@ from typing import Any
 
 from alma.core import addons
 from alma.core.author_names import parse_author_names, same_person_name, surname
+from alma.core.paper_updates import hand_edited_columns
 from alma.core.time import utcnow
 from alma.core.utils import doi_version, doi_work_stem, normalize_title_key
 
@@ -790,7 +791,8 @@ _FILLED_FROM_TWIN = (
 def merged_metadata(
     live_root: Mapping[str, Any] | sqlite3.Row, loser: Mapping[str, Any] | sqlite3.Row
 ) -> dict[str, Any]:
-    """What a twin fills in on the root. The root's own values stand, year included."""
+    """What a twin fills in on the root. The root's own values stand, year included,
+    and a column the user edited by hand on the root is never written."""
     updates: dict[str, Any] = {}
     title = better_title(_value(live_root, "title"), _value(loser, "title"))
     if title != _value(live_root, "title"):
@@ -803,7 +805,8 @@ def merged_metadata(
         value = _value(loser, field)
         if value not in (None, "") and _value(live_root, field) in (None, ""):
             updates[field] = value
-    return updates
+    hand_edited = hand_edited_columns(live_root)
+    return {field: value for field, value in updates.items() if field not in hand_edited}
 
 
 def _upgrade_root_scalars(

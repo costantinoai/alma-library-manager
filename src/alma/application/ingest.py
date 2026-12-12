@@ -1366,14 +1366,20 @@ def _merge_updates(
     - OpenAlex-owned columns (open access, FWCI, percentiles, counts, keywords,
       SDGs, counts by year): an OpenAlex answer replaces, any other source fills;
     - retraction: a stated ``True`` sets it; a stated ``False`` clears it only
-      from OpenAlex; a missing value never touches it.
+      from OpenAlex; a missing value never touches it;
+    - a column the user edited by hand (`paper_updates.hand_edited_columns`) is
+      never written.
     """
     from alma.core.paper_groups import better_title
+    from alma.core.paper_updates import hand_edited_columns
 
     updates: dict[str, Any] = {}
     labels: list[str] = []
+    hand_edited = hand_edited_columns(current)
 
     def put(column: str, value: Any, label: str | None = None) -> None:
+        if column in hand_edited:
+            return
         updates[column] = value
         labels.append(label or column)
 
