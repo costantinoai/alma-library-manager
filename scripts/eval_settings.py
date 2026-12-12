@@ -936,6 +936,23 @@ def _outcome_headline(report: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def library_lens_id(conn: sqlite3.Connection) -> str:
+    """The id of the active Library lens, the one every evaluation refreshes.
+
+    Raises
+    ------
+    SystemExit
+        When the database has none.
+    """
+    row = conn.execute(
+        "SELECT id FROM discovery_lenses WHERE context_type = 'library_global' AND is_active = 1 "
+        "ORDER BY created_at LIMIT 1"
+    ).fetchone()
+    if row is None:
+        raise SystemExit("no active Library lens (context_type 'library_global') in this database")
+    return str(row[0])
+
+
 def run_child(spec: dict[str, Any]) -> None:
     """Runs inside the variant's own process: env is already set, the database is a fresh copy."""
     from alma.api.deps import init_db_schema, open_db_connection
@@ -1006,11 +1023,7 @@ def run_child(spec: dict[str, Any]) -> None:
         if spec["cut"]
         else None
     )
-    lens = conn.execute(
-        "SELECT id FROM discovery_lenses WHERE context_type = 'library_global' AND is_active = 1 ORDER BY created_at LIMIT 1"
-    ).fetchone()
-    if lens is None:
-        raise SystemExit("no active Library lens (context_type 'library_global') in this database")
+    lens_id = library_lens_id(conn)
     run_dir = Path(spec["result"]).parent
     # The masked inputs as the refresh will find them, for native baselines and replays.
     frozen = sqlite3.connect(run_dir / "pre_refresh.db")
@@ -1023,7 +1036,7 @@ def run_child(spec: dict[str, Any]) -> None:
         with capture_slate_input(run_dir / "slate_input.pkl"):
             refreshed = refresh_lens_recommendations(
                 conn,
-                lens["id"],
+                lens_id,
                 trigger_source="script",
                 limit=spec["k"],
                 rebuild_branches=True,
@@ -1041,7 +1054,7 @@ def run_child(spec: dict[str, Any]) -> None:
     latest = None
     if "lens_error" not in result:
         try:
-            latest = refreshed_deck(conn, lens["id"], refreshed)
+            latest = refreshed_deck(conn, lens_id, refreshed)
             # The replay reads this set and no other (the copy may hold older ones).
             result["suggestion_set_id"] = latest["id"]
         except LookupError as exc:  # recorded like a failed refresh: the fold is left out
@@ -1185,6 +1198,94 @@ def write_slate_candidates(
     return path
 
 
+def isolated_env(run_dir: Path, copy_path: Path, extra: dict[str, str]) -> dict[str, str]:
+    """The environment of one isolated child: its own copy and data folder, offline.
+
+    Every child of an evaluation tool (a settings variant, a simulated user)
+    runs ALMa on its own database copy with the network switched off, and
+    imports this checkout's package before any other copy.
+
+    Parameters
+    ----------
+    run_dir : Path
+        The child's own folder (data folder and settings file).
+    copy_path : Path
+        The child's database copy.
+    extra : dict[str, str]
+        Further variables (a variant's ``env``); none of :data:`RESERVED_ENV`.
+
+    Returns
+    -------
+    dict[str, str]
+        The full environment.
+
+    Raises
+    ------
+    SystemExit
+        When ``extra`` sets a variable the tool owns.
+    """
+    reserved = RESERVED_ENV & set(extra)
+    if reserved:
+        raise SystemExit(f"env {sorted(reserved)} is set by the tool")
+    return {
+        **os.environ,
+        **extra,
+        "DB_PATH": str(copy_path),
+        "DATA_DIR": str(run_dir),
+        "ALMA_SETTINGS_PATH": str(run_dir / "settings.json"),
+        "ALMA_DISABLE_NETWORK": "1",
+        "PYTHONPATH": os.pathsep.join(
+            filter(None, [str(REPO / "src"), os.environ.get("PYTHONPATH")])
+        ),
+    }
+
+
+def run_isolated(script: Path, spec_path: Path, env: dict[str, str], label: str) -> dict[str, Any]:
+    """Run ``script --child spec_path`` in its own process and measure its cost.
+
+    The child's output goes to ``child.log`` beside the spec.
+
+    Parameters
+    ----------
+    script : Path
+        The tool script; it runs its child part on ``--child <spec>``.
+    spec_path : Path
+        The child's spec file.
+    env : dict[str, str]
+        From :func:`isolated_env`.
+    label : str
+        What the child is, for the failure message.
+
+    Returns
+    -------
+    dict[str, Any]
+        ``wall_s``, ``cpu_s`` and ``peak_rss_mb`` of the child.
+
+    Raises
+    ------
+    SystemExit
+        When the child exits with a non-zero code.
+    """
+    log_path = spec_path.with_name("child.log")
+    started = time.perf_counter()
+    with open(log_path, "w", encoding="utf-8") as log:
+        proc = subprocess.Popen(
+            [sys.executable, str(script), "--child", str(spec_path)],
+            env=env,
+            stdout=log,
+            stderr=log,
+        )
+        _, status, usage = os.wait4(proc.pid, 0)
+    wall = round(time.perf_counter() - started, 1)
+    if os.waitstatus_to_exitcode(status) != 0:
+        raise SystemExit(f"{label} failed; see {log_path}")
+    return {
+        "wall_s": wall,
+        "cpu_s": round(usage.ru_utime + usage.ru_stime, 1),
+        "peak_rss_mb": round(usage.ru_maxrss / 1024),
+    }
+
+
 def _run_one(variant: Variant, fold: int, plan: dict[str, Any], args, work: Path) -> dict[str, Any]:
     """Run one variant on one fold in its own process on its own copy, and read its result back.
 
@@ -1227,35 +1328,14 @@ def _run_one(variant: Variant, fold: int, plan: dict[str, Any], args, work: Path
         "result": str(run_dir / "result.json"),
     }
     (run_dir / "spec.json").write_text(json.dumps(spec), encoding="utf-8")
-    env = {
-        **os.environ,
-        **variant.env,
-        "DB_PATH": str(copy_path),
-        "DATA_DIR": str(run_dir),
-        "ALMA_SETTINGS_PATH": str(run_dir / "settings.json"),
-        "ALMA_DISABLE_NETWORK": "1",
-        "PYTHONPATH": os.pathsep.join(
-            filter(None, [str(REPO / "src"), os.environ.get("PYTHONPATH")])
-        ),
-    }
-    started = time.perf_counter()
-    with open(run_dir / "child.log", "w", encoding="utf-8") as log:
-        proc = subprocess.Popen(
-            [sys.executable, __file__, "--child", str(run_dir / "spec.json")],
-            env=env,
-            stdout=log,
-            stderr=log,
-        )
-        _, status, usage = os.wait4(proc.pid, 0)
-    wall = round(time.perf_counter() - started, 1)
-    if os.waitstatus_to_exitcode(status) != 0:
-        raise SystemExit(f"variant {variant.name} fold {fold} failed; see {run_dir / 'child.log'}")
+    process = run_isolated(
+        Path(__file__),
+        run_dir / "spec.json",
+        isolated_env(run_dir, copy_path, variant.env),
+        f"variant {variant.name} fold {fold}",
+    )
     result = json.loads((run_dir / "result.json").read_text(encoding="utf-8"))
-    result["process"] = {
-        "wall_s": wall,
-        "cpu_s": round(usage.ru_utime + usage.ru_stime, 1),
-        "peak_rss_mb": round(usage.ru_maxrss / 1024),
-    }
+    result["process"] = process
     if result.get("lens_error"):
         print(
             f"    {variant.name} fold {fold}: lens refresh failed ({result['lens_error']}); copy kept at {copy_path}",

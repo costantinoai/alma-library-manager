@@ -57,7 +57,7 @@ from unittest import mock
 import numpy as np
 
 # The evaluator's one work identity; this script sits beside it, so its folder is on sys.path.
-from eval_settings import work_key
+from eval_settings import library_lens_id, work_key
 
 REPO = Path(__file__).resolve().parents[1]
 FIRST_SCREEN = 20
@@ -348,11 +348,25 @@ def slate_metrics(
 # ── 4. score ablations ──────────────────────────────────────────────────────
 
 
-def rescored_pool(pool: list[dict], zero_family: str | None) -> list[dict]:
-    """The pool rescored from its stored atoms with one family's weight at zero, best first.
+def rescored_pool(pool: list[dict], multipliers: dict[str, float]) -> list[dict]:
+    """The pool rescored from its stored atoms under scaled family weights, best first.
 
-    The other weights are renormalised to sum to 1, as ``resolve_family_weights``
-    does; ties keep the serving order (a stable sort).
+    Each family named in ``multipliers`` has its stored weight multiplied (0 is
+    the ablation); the weights are then renormalised to sum to 1, as
+    ``resolve_family_weights`` does. No multiplier keeps the stored weights
+    as they are. Ties keep the serving order (a stable sort).
+
+    Parameters
+    ----------
+    pool : list[dict]
+        Admitted candidates with ``reward_features`` and ``exposure_features``.
+    multipliers : dict[str, float]
+        Family key to the factor its stored weight is multiplied by.
+
+    Returns
+    -------
+    list[dict]
+        Copies of the candidates with their new ``score``, best first.
     """
     from alma.application.discovery.calibration import ScoringCalibration
     from alma.application.discovery.ranker import repaired_prior_score
@@ -361,8 +375,8 @@ def rescored_pool(pool: list[dict], zero_family: str | None) -> list[dict]:
     for candidate in pool:
         weights = candidate["exposure_features"]["ranking_weights"]
         families = dict(weights["families"])
-        if zero_family is not None:
-            families[zero_family] = 0.0
+        if multipliers:
+            families = {k: v * multipliers.get(k, 1.0) for k, v in families.items()}
             total = sum(families.values())
             families = {k: v / total for k, v in families.items()}
         score, _ = repaired_prior_score(
@@ -578,11 +592,7 @@ def native_baselines(pre_path: Path, k: int) -> dict[str, list[str]]:
     conn = sqlite3.connect(f"file:{pre_path}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     try:
-        lens_id = conn.execute(
-            "SELECT id FROM discovery_lenses WHERE context_type = 'library_global' AND is_active = 1 "
-            "ORDER BY created_at LIMIT 1"
-        ).fetchone()[0]
-        lens = get_lens(conn, lens_id)
+        lens = get_lens(conn, library_lens_id(conn))
         seeds = _load_seed_papers_for_lens(conn, lens)
         positive, _negative = split_preference_pubs(seeds)
         seed_ids = [str(s["id"]) for s in positive]
@@ -624,7 +634,7 @@ def replay_run(run: dict, *, baselines: bool) -> dict[str, Any]:
         ablated = {
             family: {
                 w
-                for w in map(candidate_work, rescored_pool(captured["pool"], family)[:limit])
+                for w in map(candidate_work, rescored_pool(captured["pool"], {family: 0.0})[:limit])
                 if w in targets
             }
             for family in FAMILIES
