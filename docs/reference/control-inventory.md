@@ -315,9 +315,6 @@ Names and purposes only. They live in the secret store and can also come from th
 | `ALMA_ALLOWED_ORIGINS` | `src/alma/api/origin_guard.py` | empty | `allowed_origins` | Addresses beyond localhost and IPs the app answers on. A malformed entry stops startup. | Refused-address message in the browser. | env; `.env` | live |
 | `FRONTEND_URL` | `src/alma/api/origin_guard.py` | unset | `allowed_origins` | One more allowed address. | Refused-address message. | env | live |
 | `API_KEY` | `src/alma/api/deps.py` | empty | `verify_api_key` | Requires a key on most routes. Secret. The web app sends no key, so setting it breaks the browser UI. | no measure | env; `.env` | live |
-| `API_HOST` | `src/alma/api/app.py` | `0.0.0.0` | `__main__` block | Bind address when run as a script. The image and dev script use uvicorn directly. | no measure | env | live |
-| `API_PORT` | `src/alma/api/app.py` | `8000` | `__main__` block | Port when run as a script. | no measure | env | live |
-| `DEBUG` | `src/alma/api/app.py` | `false` | `__main__` block | Reload when run as a script. | no measure | env | live |
 | `SCHEDULER_ENABLED` | `src/alma/api/scheduler.py` | `true` | `_scheduler_enabled` | Off registers no periodic job at all. | no measure | env | live |
 | `ALMA_SCHEDULER_WORKERS` | `src/alma/api/scheduler.py` | `5` | `_scheduler_max_workers`, clamped 1 to 16 | Background jobs running at once. | Writes failing with lock errors means lower; queues that never drain mean raise. | env | live |
 | `ALERT_CHECK_INTERVAL_HOURS` | `src/alma/addons/alerts/jobs.py` | `1` | `alert_check_interval_minutes` | Hours between alert evaluations. | Alert history lateness. | env | live |
@@ -371,7 +368,6 @@ Read by Docker Compose or the image build, not by Python.
 | `NUMBA_CACHE_DIR` | `Dockerfile` | `/app/data/.numba-cache` | numba | Cache folder on the data volume. | no measure | Dockerfile | live |
 | `PYTHONDONTWRITEBYTECODE` | `docker-compose.yml` | `1` | Python | No bytecode files on a read-only image. | no measure | compose; Dockerfile | live |
 | `PYTHONUNBUFFERED` | `docker-compose.yml` | `1` | Python | Unbuffered logs. | no measure | compose; Dockerfile | live |
-| `ENVIRONMENT` | `Dockerfile` | `production` | Nothing in `src/` | Set in the image, read by nobody. | no measure | Dockerfile | no-op |
 | `PYTHONHASHSEED` | `Dockerfile` | `random` | Python | Hash randomization. | no measure | Dockerfile | live |
 | `PYTHONPYCACHEPREFIX` | `Dockerfile` | `/tmp/pycache` | Python | Moves bytecode off the read-only image. | no measure | Dockerfile | live |
 | `PIP_DISABLE_PIP_VERSION_CHECK` | `Dockerfile` | `1` | pip, build stage | Quieter build. | no measure | Dockerfile | live |

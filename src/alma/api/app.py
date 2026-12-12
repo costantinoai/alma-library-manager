@@ -852,25 +852,3 @@ if os.path.exists(_frontend_dist):
         raise HTTPException(status_code=404, detail="Not found")
 
     logger.info("React frontend mounted from %s", _frontend_dist)
-
-
-# ============================================================================
-# Main Entry Point
-# ============================================================================
-
-if __name__ == "__main__":
-    import uvicorn
-
-    # Configure logging
-    logging.basicConfig(
-        level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
-    )
-
-    # Run server
-    uvicorn.run(
-        "app:app",
-        host=os.getenv("API_HOST", "0.0.0.0"),
-        port=int(os.getenv("API_PORT", 8000)),
-        reload=os.getenv("DEBUG", "false").lower() == "true",
-        log_level="info",
-    )
