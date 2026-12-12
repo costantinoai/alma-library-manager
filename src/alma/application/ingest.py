@@ -761,7 +761,7 @@ def resolve_identities(
        ``title_order="openalex_first"`` runs b before a (a user waiting on a
        run with credits to spare: OpenAlex answers in a fraction of S2's
        second); S2's title match then skips an intent OpenAlex found by title,
-       whose DOI reaches S2 by id in the hydration sweep's S2 phase.
+       whose DOI reaches S2 by id through the S2 dispatcher.
        ``want_s2_record`` is for a caller that needs the S2 record itself (the
        title-resolution sweep: its vector).
 
@@ -958,7 +958,7 @@ def resolve_identities(
             if res.records and not want_s2_record:
                 continue
             if ("openalex:title", "found") in res.steps:
-                continue  # its DOI reaches S2 by id in the hydration sweep's S2 phase
+                continue  # its DOI reaches S2 by id through the S2 dispatcher
             try:
                 row = match_paper_by_title(res.intent.title)
                 s2_state = "not_found"
@@ -1167,7 +1167,7 @@ def s2_work(row: Mapping[str, Any], *, projection: str | None = None) -> dict[st
     """A raw S2 paper row (``/paper/batch``, ``/paper/search/match``) in the persist vocabulary.
 
     The one reader for callers that hold a raw S2 answer and merge it into a
-    paper they own (the vector job, the hydration sweep's S2 phase). The
+    paper they own (the S2 dispatcher). The
     ``projection`` is the ``fields`` string asked (default: the full
     `discovery.semantic_scholar.FIELDS`).
     """

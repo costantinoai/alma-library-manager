@@ -2346,6 +2346,16 @@ def setup_scheduler() -> None:
     register_cadence_job(sched, "hydration_drain")
     register_cadence_job(sched, "local_fill_check")
 
+    # The S2 dispatcher's clocks live in its ledger, not in this process: start
+    # a run when S2 work is due now, else arm its alarm at the earliest clock
+    # (ledger 120 step 3).
+    try:
+        from alma.services.s2_dispatch import rearm_at_startup
+
+        rearm_at_startup()
+    except Exception as exc:
+        logger.warning("S2 dispatcher re-arm at startup skipped: %s", exc)
+
     # Resume self-rescheduling sweeps that the previous process orphaned
     # mid-run (the reaper above cancelled them but cannot re-arm their
     # continuation). Runs last, with the scheduler already started, so
@@ -3202,9 +3212,10 @@ def drain_pending_hydration_periodic() -> dict | None:
     `find_active_job`, so it never spawns a second dispatcher when one is live —
     whenever pending rows exist, guaranteeing one dispatcher resumes the durable
     queue. Cheap: two COUNT(*) reads, then at most two idempotent schedule calls.
+    It also wakes the S2 dispatcher when stored S2 work is due.
 
     The tick mixes network and local work, so it is not a `scheduled_network_job`
-    as a whole: its network branches (the two sweeps, the S2 re-arm) ask
+    as a whole: its network branches (the two sweeps, the S2 wake) ask
     `scheduled_network_refusal`, and the local-fill convergence runs regardless.
     """
     from alma.api.deps import open_db_connection
@@ -3305,58 +3316,30 @@ def drain_pending_hydration_periodic() -> dict | None:
             logger.exception("restart hydration drain (authors) failed to schedule")
             failures.append(f"author hydration sweep not scheduled: {type(exc).__name__}: {exc}")
 
-    # Re-arm a deferred post-hydration vector chain (41.2). A background metadata
-    # run that yielded on `paused_for_user` / `credit_limit` skips its S2-vector
-    # chain hook; the metadata sweep resumes off the durable ledger, but the S2
-    # chain has no durable pending rows and would otherwise never run. Fire it
-    # here — but only once idle admission passes, which naturally holds only
-    # after the metadata sweeps above have drained (an active sweep counts as
-    # activity), so S2 runs AFTER metadata, never in competition with it.
+    # Wake the Semantic Scholar dispatcher when stored S2 work is due (ledger 120
+    # step 3): a retry clock or a recheck interval that has passed, or work a
+    # yielded run left. Only once idle admission passes, which holds only after
+    # the metadata sweeps above have drained (an active sweep counts as
+    # activity), so S2 runs after metadata, never in competition with it.
     try:
-        from alma.core.db_write import run_write_unit
-        from alma.services.embedding_chain import (
-            _count_s2_fetch_candidates,
-            clear_post_hydration_chain_pending,
-            is_post_hydration_chain_pending,
-            schedule_post_hydration_chain,
-        )
+        from alma.services.s2_dispatch import has_due_papers, request_s2_dispatch
 
         conn2 = open_db_connection()
         try:
             ok, reason = may_background_run(conn2)
             if not ok:
-                note_periodic_skip(f"vector chain re-arm and local fill check deferred: {reason}")
-            else:
-                chain_pending = is_post_hydration_chain_pending(conn2)
-                # Stored due work starts the chain too (ledger 120 step 2): a retry
-                # clock or a recheck interval that has passed leaves no marker,
-                # and the retry job booked for a refused paper does not survive a
-                # restart. The stored clock does.
-                s2_due = not chain_pending and _count_s2_fetch_candidates(conn2, due_only=True) > 0
-                if not (chain_pending or s2_due):
-                    pass
-                elif network_refusal is not None:
-                    log_scheduled_refusal("S2 vector chain re-arm", network_refusal)
+                note_periodic_skip(f"S2 dispatch wake deferred: {reason}")
+            elif has_due_papers(conn2):
+                if network_refusal is not None:
+                    log_scheduled_refusal("S2 dispatch", network_refusal)
                 else:
-                    chain = schedule_post_hydration_chain(
-                        conn2, trigger_reason="chain_rearm" if chain_pending else "s2_due"
-                    )
-                    # Duty discharged when we armed the S2 fetch OR there is
-                    # nothing left to chain — clear the marker either way.
-                    if chain_pending and (
-                        chain.get("scheduled_jobs") or chain.get("skipped") == "no_candidates"
-                    ):
-                        run_write_unit(
-                            conn2,
-                            lambda: clear_post_hydration_chain_pending(conn2),
-                            label="clear post-hydration chain pending",
-                        )
+                    request_s2_dispatch(reason="s2_due")
             # The local-fill check has its own cadence: `local_fill_check_periodic`.
         finally:
             conn2.close()
     except Exception as exc:
-        logger.exception("post-hydration chain re-arm / coverage sweep failed")
-        failures.append(f"vector chain re-arm or local fill check failed: {type(exc).__name__}: {exc}")
+        logger.exception("S2 dispatch wake failed")
+        failures.append(f"S2 dispatch wake failed: {type(exc).__name__}: {exc}")
     if failures:
         return {"status": "failed", "message": "Pending hydration drain: " + "; ".join(failures)}
     return None

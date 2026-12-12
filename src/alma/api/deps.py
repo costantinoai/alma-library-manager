@@ -1214,6 +1214,7 @@ def init_db_schema() -> None:
                     last_attempt_at TEXT,
                     next_retry_at TEXT,
                     updated_at TEXT NOT NULL,
+                    requested_by_job_id TEXT,
                     PRIMARY KEY (paper_id, source, purpose)
                 )"""
             )

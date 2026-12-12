@@ -380,6 +380,8 @@ SCHEDULING_MODULES: frozenset[str] = frozenset(
         "application/discovery/__init__.py",
         "library/importer.py",
         "services/s2_vectors.py",
+        # The S2 dispatcher (namespace "papers", ledger 120 step 3).
+        "services/s2_dispatch.py",
         "services/title_resolution.py",
         "services/corpus_rehydrate.py",
         "services/author_hydrate.py",

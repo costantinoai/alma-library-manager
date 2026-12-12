@@ -815,7 +815,7 @@ CORE_CONNECTIONS: tuple[Connection, ...] = (
         read=_read_semantic_scholar,
         check=_check_semantic_scholar,
         operation_key="integrations.semantic_scholar.check",
-        job_prefixes=("ai.backfill_s2_vectors", "ai.title_resolution_sweep"),
+        job_prefixes=("papers.s2_dispatch", "ai.backfill_s2_vectors", "ai.title_resolution_sweep"),
         used_by=("Discovery", "Embeddings", "Identifier resolution"),
     ),
     Connection(

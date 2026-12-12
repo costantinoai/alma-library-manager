@@ -1,19 +1,20 @@
 """End-to-end coordinator for the hydration → vector chain.
 
-Three Activity jobs run in sequence on the unattended path (per-paper
-insert hooks, periodic scheduler sweeps):
+On the unattended path (per-paper insert hooks, periodic scheduler sweeps)
+three stages follow each other:
 
 1. `run_corpus_metadata_rehydration` — multi-source metadata fanout
-   (OpenAlex + Semantic Scholar + Crossref + title-resolution).
-2. `run_s2_vector_backfill` — pull S2-side SPECTER2 vectors.
+   (OpenAlex + Crossref + title-resolution).
+2. The Semantic Scholar dispatcher (`s2_dispatch`) — S2 metadata and
+   SPECTER2 vectors for every stored paper, in batches, on its own clocks.
 3. `run_embedding_computation(scope="missing")` — local SPECTER2 fill
    for residual papers with title + abstract.
 
-This module exposes the two tail-hooks each runner calls when it
-finishes successfully:
+This module exposes the two tail-hooks:
 
-- `schedule_post_hydration_chain` — after metadata hydration.
-- `schedule_post_s2_chain` — after S2 vector backfill.
+- `schedule_post_hydration_chain` — after metadata hydration: wakes the S2
+  dispatcher, or goes straight to the local fill when S2 has nothing due.
+- `schedule_post_s2_chain` — after the S2 dispatcher: the local fill.
 
 **The chain only fires on unattended runs.** Each parent runner
 checks its own ``trigger_source`` via
@@ -28,14 +29,14 @@ The user has separate Settings buttons for every step (Resolve
 Missing Identity / Fetch Missing S2 Vectors / AI Compute Missing) so
 manual control is always available without surprise side-effects.
 
-Each schedule call:
+Each local schedule call:
 
 - Imports the scheduler lazily so this module remains importable from
   CLI / test contexts where `alma.api.scheduler` isn't wired.
 - Skips when zero candidates remain (the next stage has nothing to do).
 - Uses `find_active_job` for idempotency — a sweep that already has
   the same operation_key in flight is reused, not duplicated.
-- Stamps `chain_id` (a uuid hex shared across the three child jobs)
+- Stamps `chain_id` (a uuid hex shared across the child jobs)
   into the Activity metadata so the UI can render the sequence as one
   block.
 """
@@ -54,27 +55,9 @@ from alma.core.utils import normalize_id_list
 
 logger = logging.getLogger(__name__)
 
-# Operation keys used for `find_active_job` deduplication. These must
-# match nothing else in the codebase that targets the same Activity
-# slot.
-_S2_FETCH_OPERATION_KEY = "embeddings.s2_vector_backfill"
+# Operation key used for `find_active_job` deduplication. It must match
+# nothing else in the codebase that targets the same Activity slot.
 _LOCAL_FILL_OPERATION_KEY = "embeddings.local_specter2_fill"
-
-# Default per-run cap on the auto-scheduled S2 fetch. Mirrors the
-# manual S2 fetch endpoint's upper bound (`s2_vectors.run_s2_vector_backfill`
-# clamps to 5000).
-_AUTO_S2_FETCH_LIMIT = 5000
-
-
-# Durable "the S2-vector chain is owed" marker (41.2). A background metadata
-# rehydration that yields on `paused_for_user` / `credit_limit` skips its
-# post-hydration chain hook (the sweep resumes via the durable enrichment
-# ledger, but the chain — which has no durable pending rows of its own — would be
-# lost). We record this KV flag on that yield; the idle drain re-arms the chain
-# once metadata has drained and the app is idle, then clears it. Lives in the
-# shared `discovery_settings` KV, like the governance knobs.
-_CHAIN_PENDING_KEY = "hydration.post_hydration_chain_pending"
-_TRUTHY = {"1", "true", "yes", "on"}
 
 
 def _queued_clause(queued_only: bool, alias: str = "p") -> str:
@@ -97,34 +80,6 @@ def _hop_trigger(reason: str, parent_trigger_source: str | None) -> str:
     from alma.api.scheduler import follow_on_trigger
 
     return follow_on_trigger(reason, parent_trigger_source=parent_trigger_source)
-
-
-def mark_post_hydration_chain_pending(conn: sqlite3.Connection) -> None:
-    """Remember that a background yield deferred the S2-vector chain (41.2).
-
-    Caller-owns-transaction: wrap in ``write_section`` / ``run_write_unit``.
-    """
-    from alma.application.discovery import lens_crud
-
-    lens_crud.upsert_setting(conn, _CHAIN_PENDING_KEY, "1")
-
-
-def clear_post_hydration_chain_pending(conn: sqlite3.Connection) -> None:
-    """Clear the deferred-chain marker once the drain has re-armed it (41.2).
-
-    Caller-owns-transaction: wrap in ``write_section`` / ``run_write_unit``.
-    """
-    from alma.application.discovery import lens_crud
-
-    lens_crud.upsert_setting(conn, _CHAIN_PENDING_KEY, "0")
-
-
-def is_post_hydration_chain_pending(conn: sqlite3.Connection) -> bool:
-    """True when a background yield left the S2-vector chain owed (41.2)."""
-    from alma.application.discovery import lens_crud
-
-    raw = lens_crud.read_settings(conn).get(_CHAIN_PENDING_KEY)
-    return str(raw or "").strip().lower() in _TRUTHY
 
 
 def _has_local_specter2_provider(conn: sqlite3.Connection) -> bool:
@@ -327,95 +282,51 @@ def schedule_post_hydration_chain(
     limit: int | None = None,
     target_paper_ids: list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
-    """After metadata hydration: queue the S2 vector backfill if useful.
+    """After metadata hydration: wake the S2 dispatcher, or start the local fill.
 
-    ``parent_trigger_source`` is the finishing run's trigger: the hop's trigger
-    comes from `scheduler.follow_on_trigger`, so a follow-on of a user's action
-    (or the onboarding kick) stays user-facing end-to-end. ``parent_job_id`` is
-    the finishing run's job id: the queued hop names it as its parent, so
-    Activity nests the chained job under the operation that started it.
+    S2 has work due for the run's papers (``target_paper_ids``, else any paper;
+    `s2_dispatch.has_due_papers`): the dispatcher is woken
+    (`s2_dispatch.request_s2_dispatch`) and starts the local fill when it ends.
+    Nothing due at S2: the local fill is queued now (`schedule_post_s2_chain`),
+    which runs only where the profile allows it. ``parent_trigger_source`` is
+    the finishing run's trigger, ``parent_job_id`` its job id: the local fill
+    names it as its parent in Activity.
 
-    Returns ``{"chain_id": str, "scheduled_jobs": list[str]}``.
+    Returns ``{"chain_id": str, "scheduled_jobs": list[str], ...}``.
     """
-    chain_id = chain_id or _new_chain_id()
-    scheduled: list[str] = []
-    target_ids = normalize_id_list(target_paper_ids)
-    s2_limit = (
-        _AUTO_S2_FETCH_LIMIT
-        if limit is None
-        else max(1, min(int(limit), _AUTO_S2_FETCH_LIMIT))
-    )
+    from alma.services.s2_dispatch import has_due_papers, request_s2_dispatch
 
-    candidates_text = _count_s2_fetch_candidates(
-        conn, target_paper_ids=target_ids or None, due_only=True
-    )
-    if candidates_text <= 0:
-        # Nothing left for S2: the hydration sweep's S2 phase already settled
-        # every vector S2 can give (ledger 106 step 3b). The papers S2 has no
-        # vector for go straight to the local fill, which runs only where the
-        # profile allows it (local SPECTER2 provider, not light, FULL papers).
-        logger.debug("post-hydration chain skipped S2 fetch: zero candidates")
-        local = schedule_post_s2_chain(
-            conn,
-            chain_id=chain_id,
-            trigger_reason=trigger_reason,
-            parent_trigger_source=parent_trigger_source,
-            parent_job_id=parent_job_id,
-            target_paper_ids=target_ids,
+    chain_id = chain_id or _new_chain_id()
+    target_ids = normalize_id_list(target_paper_ids)
+    if has_due_papers(conn, target_paper_ids=target_ids or None):
+        # The run's own papers are attributed to it: Activity shows a child row
+        # under it for each S2 request that carries them (ledger 120 step 5).
+        job_id = request_s2_dispatch(
+            reason=trigger_reason, parent_job_id=parent_job_id, paper_ids=target_ids or None
         )
         return {
             "chain_id": chain_id,
-            "scheduled_jobs": list(local.get("scheduled_jobs") or []),
-            "skipped": "no_candidates",
-            "local_fill": local,
+            "scheduled_jobs": [],
+            "s2_dispatch": job_id,
             "target_paper_ids": target_ids,
         }
-
-    def _runner_factory(job_id: str) -> Callable[[], Any]:
-        from alma.api.scheduler import (
-            add_job_log,
-            is_cancellation_requested,
-            set_job_status,
-        )
-        from alma.services.s2_vectors import run_s2_vector_backfill
-
-        def _run() -> Any:
-            return run_s2_vector_backfill(
-                job_id,
-                limit=s2_limit,
-                target_paper_ids=target_ids,
-                set_job_status=set_job_status,
-                add_job_log=add_job_log,
-                is_cancellation_requested=is_cancellation_requested,
-            )
-
-        return _run
-
-    job_id = _schedule_with_envelope(
-        operation_key=target_scoped_operation_key(_S2_FETCH_OPERATION_KEY, target_ids),
-        job_id_prefix="auto_s2_fetch",
+    # Nothing due at S2: the papers S2 has no vector for go straight to the
+    # local fill, which runs only where the profile allows it (local SPECTER2
+    # provider, not light, FULL papers).
+    local = schedule_post_s2_chain(
+        conn,
         chain_id=chain_id,
-        chain_step="s2_fetch",
-        trigger_source=_hop_trigger(trigger_reason, parent_trigger_source),
+        trigger_reason=trigger_reason,
+        parent_trigger_source=parent_trigger_source,
         parent_job_id=parent_job_id,
-        queued_message=(
-            f"S2 vector fetch auto-queued for up to {min(candidates_text, s2_limit)} "
-            f"of {candidates_text} candidate(s)"
-        ),
-        runner_factory=_runner_factory,
-        log_data={
-            "limit": s2_limit,
-            "target_paper_ids": target_ids,
-            "target_count": len(target_ids),
-            "candidate_count": candidates_text,
-        },
+        limit=limit,
+        target_paper_ids=target_ids,
     )
-    if job_id:
-        scheduled.append(job_id)
     return {
         "chain_id": chain_id,
-        "scheduled_jobs": scheduled,
-        "limit": s2_limit,
+        "scheduled_jobs": list(local.get("scheduled_jobs") or []),
+        "skipped": "no_candidates",
+        "local_fill": local,
         "target_paper_ids": target_ids,
     }
 
@@ -431,7 +342,7 @@ def schedule_post_s2_chain(
     target_paper_ids: list[str] | tuple[str, ...] | None = None,
     start_after: timedelta | None = None,
 ) -> dict[str, Any]:
-    """After S2 vector backfill: queue local SPECTER2 fill if useful.
+    """After the S2 dispatcher: queue local SPECTER2 fill if useful.
 
     Skips unless the active provider IS local SPECTER2. The previous
     decision (`CONTRACTS.md` Phase 3) explicitly forbids

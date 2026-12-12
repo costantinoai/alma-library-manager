@@ -488,9 +488,11 @@ def _select_s2_candidates(
 def count_corpus_metadata_candidates(conn: sqlite3.Connection) -> int:
     """Distinct papers eligible in ANY corpus-metadata phase (42.3).
 
-    OpenAlex, S2-metadata, Crossref-abstract, and abstract-recovery each have
-    INDEPENDENT eligibility — an insert hook can leave an S2/Crossref/recovery
-    row pending while the OpenAlex row is already ``enriched``. The maintenance
+    OpenAlex, Crossref-abstract, and abstract-recovery each have
+    INDEPENDENT eligibility — an insert hook can leave a Crossref/recovery
+    row pending while the OpenAlex row is already ``enriched``. Semantic Scholar
+    is not a phase of this runner: its dispatcher has its own due set
+    (`s2_dispatch.select_due_papers`, ledger 120 step 3). The maintenance
     op's pending / noop-gate must count the UNION; using OpenAlex ``eligible_now``
     alone made "Rehydrate metadata" noop while thousands of S2/Crossref/recovery
     candidates waited (measured: OpenAlex 0 · S2 2,851 · Crossref 12 · recovery
@@ -498,8 +500,6 @@ def count_corpus_metadata_candidates(conn: sqlite3.Connection) -> int:
     """
     ids: set[str] = set()
     for row in _select_openalex_candidates(conn, limit=None):
-        ids.add(str(row["id"]))
-    for row in _select_s2_candidates(conn, limit=None):
         ids.add(str(row["id"]))
     ids.update(str(i) for i in _select_crossref_abstract_candidates(conn, limit=None))
     ids.update(str(i) for i in _select_abstract_recovery_candidates(conn, limit=None))
@@ -675,310 +675,6 @@ def papers_the_s2_sweep_will_ask(
     if not ids:
         return set()
     return {str(row["id"]) for row in _select_s2_candidates(conn, limit=None, target_paper_ids=ids)}
-
-
-def _run_s2_batched_phase(
-    conn: sqlite3.Connection,
-    *,
-    limit: int | None,
-    target_paper_ids: list[str] | tuple[str, ...] | None = None,
-    job_id: str,
-    set_job_status: Callable[..., None],
-    add_job_log: Callable[..., None],
-    is_cancellation_requested: Callable[[str], bool],
-    base_processed: int,
-    base_total: int,
-    deferred: dict[str, timedelta] | None = None,
-) -> Counter[str]:
-    """Phase 1.5 — batched Semantic Scholar pass.
-
-    Runs after the OpenAlex Phase 1 batched loop. For every paper with
-    DOI or `semantic_scholar_id` whose S2 ledger row isn't already
-    `enriched`/`terminal_no_match`, calls `fetch_papers_batch` in
-    chunks of 100 and applies fill-only metadata via `_apply_s2_paper`
-    (which also persists `tldr` + `influential_citation_count`).
-    Writes an S2 ledger row per paper so reruns skip covered work.
-
-    A paper S2 did not answer for (a 429, a 5xx, a transport error) is deferred
-    through the vector owner (`s2_vectors.defer_s2_vector`): the same call
-    carries its metadata and its vector, so it gets the same clock
-    (`retry_policy.source_error_retry`; S2's rate-limit window after a 429). Its id and clock go
-    into ``deferred`` (first deferrals only) so the run can book the retry
-    (`s2_vectors.schedule_vector_retry`) once it has finished (118 row 18).
-    """
-    from alma.application.author_backfill import take_centroid_refresh_counts
-    from alma.discovery.semantic_scholar import SemanticScholarBatchError
-    from alma.services.s2_vectors import (
-        _fetch_lookup_ids_resilient,
-        _lookup_ids_for_row,
-        _lookup_key_for_row,
-        defer_s2_vector,
-        max_vector_chunk_papers,
-        store_s2_no_match,
-    )
-
-    summary: Counter[str] = Counter()
-    rows = _select_s2_candidates(conn, limit=limit, target_paper_ids=target_paper_ids)
-    summary["candidates"] = len(rows)
-    if not rows:
-        return summary
-
-    add_job_log(
-        job_id,
-        f"Phase 1.5: batched Semantic Scholar fill for {len(rows)} paper(s)",
-        step="s2_phase_prepare",
-        data={"papers": len(rows)},
-    )
-
-    paper_lookup_ids: dict[str, list[str]] = {
-        str(row["id"]): _lookup_ids_for_row(row) for row in rows
-    }
-
-    # Papers per S2 `/paper/batch` call come from the transport's own plan
-    # (`plan_paper_batch`: the id cap at 2 lookup ids per paper AND the response
-    # byte cap with the vector in the projection), the same chunk the vector job
-    # uses, so one call per chunk carries metadata and vector together.
-    chunk_size = max_vector_chunk_papers()
-    processed = 0
-    for start in range(0, len(rows), chunk_size):
-        if is_cancellation_requested(job_id):
-            break
-        chunk_rows = rows[start:start + chunk_size]
-        lookup_ids: list[str] = []
-        for row in chunk_rows:
-            lookup_ids.extend(paper_lookup_ids.get(str(row["id"]), []))
-        lookup_ids = list(dict.fromkeys(lookup_ids))
-        fetched, terminal_lookup_errors, retryable_lookup_errors, provider_stopped = _fetch_lookup_ids_resilient(
-            lookup_ids,
-            job_id=job_id,
-            add_job_log=add_job_log,
-            batch_label=f"s2_metadata:{start}",
-        )
-
-        # `fetched` is keyed by the id that was ASKED. An answer belongs to the
-        # paper that asked for it, whatever `paperId` or DOI S2 returns: S2
-        # answers a merged paper's old id under its new one, and often returns
-        # no DOI at all (ledger 120 step 3).
-        summary["remote_calls"] += 1 if lookup_ids else 0
-
-        # Network I/O for this chunk is done (_fetch_lookup_ids_resilient
-        # above) — the per-row writes below are local-only, so the whole
-        # window rides one writer-gated IMMEDIATE transaction (commit on
-        # exit). Job-status calls stay OUTSIDE the section: they write
-        # through a separate connection and would contend with our lock.
-        take_centroid_refresh_counts()  # count only this section's refresh
-        with write_section(conn, label="corpus_rehydrate s2 batch"):
-            for row in chunk_rows:
-                paper_id = str(row["id"])
-                lookup_key = _lookup_key_for_row(row)
-                # The request ran outside any write. A paper whose ids changed
-                # meanwhile (an edit, a merge, a resolution) is another question
-                # now: nothing is written for the old ids, and the next run asks
-                # with the new ones (no ledger row for them yet).
-                current = conn.execute(
-                    "SELECT semantic_scholar_id, doi FROM papers WHERE id = ?", (paper_id,)
-                ).fetchone()
-                if current is None or _lookup_key_for_row(current) != lookup_key:
-                    summary["identity_changed"] += 1
-                    processed += 1
-                    continue
-                row_lookup_ids = paper_lookup_ids.get(paper_id, [])
-                paper = next((fetched[item] for item in row_lookup_ids if item in fetched), None)
-                if paper is None:
-                    retry_errors = [
-                        retryable_lookup_errors[item]
-                        for item in row_lookup_ids
-                        if item in retryable_lookup_errors
-                    ]
-                    if retry_errors:
-                        # A rate limit on any of the paper's lookup ids gives the
-                        # short clock: S2 said "slow down", not "broken".
-                        retry_error = next(
-                            (err for err in retry_errors if err.rate_limited), retry_errors[0]
-                        )
-                        clock = defer_s2_vector(
-                            conn, row=row, lookup_ids=row_lookup_ids, exc=retry_error
-                        )
-                        # Only a FIRST deferral books a retry: a paper that was
-                        # already waiting on a clock keeps its new clock for the
-                        # background drain, so a sustained rate limit cannot
-                        # turn into a booked retry every ten minutes.
-                        if str(row["s2_status"] or "") == RETRYABLE_STATUS:
-                            summary["deferred_again"] += 1
-                        elif deferred is not None:
-                            deferred[paper_id] = clock
-                        summary["retryable_error"] += 1
-                        if retry_error.rate_limited:
-                            summary["rate_limited"] += 1
-                        processed += 1
-                        continue
-                    terminal_reason = next(
-                        (
-                            terminal_lookup_errors.get(item)
-                            for item in row_lookup_ids
-                            if terminal_lookup_errors.get(item)
-                        ),
-                        "",
-                    )
-                    write_ledger(
-                        conn,
-                        paper_id=paper_id,
-                        source=S2_SOURCE,
-                        lookup_key=lookup_key,
-                        status="terminal_no_match",
-                        reason=terminal_reason or "s2_no_match",
-                        fields_filled=[],
-                        fields_key=S2_FIELDS_KEY,
-                    )
-                    # The vector job would ask S2 the same question again.
-                    store_s2_no_match(
-                        conn,
-                        row=row,
-                        lookup_ids=row_lookup_ids,
-                        reason=f"Semantic Scholar has no paper for this lookup: {terminal_reason or 's2_no_match'}",
-                    )
-                    summary["terminal_no_match"] += 1
-                    processed += 1
-                    continue
-                try:
-                    fields_filled = _apply_s2_paper(
-                        conn, paper_id=paper_id, row=row, paper=paper
-                    )
-                except Exception as exc:
-                    logger.warning("S2 apply failed for %s: %s", paper_id, exc)
-                    write_ledger(
-                        conn,
-                        paper_id=paper_id,
-                        source=S2_SOURCE,
-                        lookup_key=lookup_key,
-                        status=RETRYABLE_STATUS,
-                        reason=str(exc),
-                        fields_filled=[],
-                        fields_key=S2_FIELDS_KEY,
-                        retry_after=TRANSIENT_RETRY_AFTER,
-                    )
-                    summary["retryable_error"] += 1
-                    processed += 1
-                    continue
-                # The vector at ingest (ledger 106 step 3b): this answer already
-                # carries `embedding.specter_v2`; `_apply_s2_paper` settles the
-                # vector, or S2's "no vector", through the vector owner, so the
-                # vector job has nothing left to ask S2 for these papers.
-
-                if fields_filled:
-                    status_value = "enriched"
-                    reason = f"filled:{len(fields_filled)}"
-                    summary["enriched"] += 1
-                    retry = None
-                    for field in fields_filled:
-                        summary[f"field.{field}"] += 1
-                else:
-                    status_value = "unchanged"
-                    reason = "no_local_improvements"
-                    summary["unchanged"] += 1
-                    retry = UNCHANGED_RETRY_AFTER
-                write_ledger(
-                    conn,
-                    paper_id=paper_id,
-                    source=S2_SOURCE,
-                    lookup_key=lookup_key,
-                    status=status_value,
-                    reason=reason,
-                    fields_filled=fields_filled,
-                    fields_key=S2_FIELDS_KEY,
-                    retry_after=retry,
-                )
-                processed += 1
-
-        # Co-author centroids of the stored vectors refreshed when the section
-        # committed, through the vector owner's hook
-        # (`author_backfill.refresh_centroids_after_write`, which logs on this job).
-        summary.update(take_centroid_refresh_counts())
-        set_job_status(
-            job_id,
-            status="running",
-            processed=base_processed,
-            total=base_total,
-            message=(
-                f"Phase 1.5 (S2 batched): {processed}/{len(rows)} paper(s), "
-                f"enriched={int(summary['enriched'])} unchanged={int(summary['unchanged'])} "
-                f"no_match={int(summary['terminal_no_match'])}"
-            ),
-        )
-        if provider_stopped:
-            # S2 refused the request itself (the key, or a field): the job log
-            # says why, once. The next chunk would be refused too, so the papers
-            # not sent yet get the same clock without a request.
-            summary["provider_stopped"] = 1
-            unsent = rows[start + chunk_size:]
-            refusal = SemanticScholarBatchError(
-                f"not sent: Semantic Scholar refused the request ({provider_stopped})"
-            )
-            for at in range(0, len(unsent), chunk_size):
-                with write_section(conn, label="corpus_rehydrate s2 stop"):
-                    for row in unsent[at:at + chunk_size]:
-                        current = conn.execute(
-                            "SELECT semantic_scholar_id, doi FROM papers WHERE id = ?", (str(row["id"]),)
-                        ).fetchone()
-                        if current is None or _lookup_key_for_row(current) != _lookup_key_for_row(row):
-                            continue
-                        defer_s2_vector(
-                            conn, row=row, lookup_ids=paper_lookup_ids.get(str(row["id"]), []), exc=refusal
-                        )
-                        summary["deferred_unsent"] += 1
-                        summary["retryable_error"] += 1
-            break
-
-    add_job_log(
-        job_id,
-        "Phase 1.5 batched S2 complete",
-        step="s2_phase_done",
-        data=dict(summary),
-    )
-    return summary
-
-
-def _book_s2_deferral_retry(
-    job_id: str,
-    deferred: dict[str, timedelta],
-    *,
-    add_job_log: Callable[..., None],
-) -> str | None:
-    """Book the retry of the papers this run's S2 phase deferred (118 row 18).
-
-    Their ledger rows carry the clock (`s2_vectors.defer_s2_vector`); without a
-    booked run only the unattended drain would ever look at them again. One
-    targeted sweep under this job (`s2_vectors.schedule_vector_retry`, the route
-    the vector deferral uses), when the longest clock is due. ``deferred`` holds
-    first deferrals only (`_run_s2_batched_phase`). Call it after the job's own
-    status is final, so the retry is not coalesced into this still-active job.
-    """
-    from alma.services.s2_vectors import schedule_vector_retry
-
-    paper_ids = sorted(deferred)
-    clock = max(deferred.values())
-    try:
-        retry_job = schedule_vector_retry(paper_ids, retry_after=clock, parent_job_id=job_id)
-    except Exception as exc:  # the deferrals are durable; the drain still finds them
-        logger.warning("S2 deferral retry not booked for %s: %s", job_id, exc)
-        retry_job = None
-    add_job_log(
-        job_id,
-        f"Semantic Scholar deferred {len(paper_ids)} paper(s); retry "
-        + (
-            f"{retry_job} booked in {int(clock.total_seconds() // 60)} min"
-            if retry_job
-            else "not booked (the hydration drain retries them)"
-        ),
-        level="WARNING" if not retry_job else "INFO",
-        step="s2_deferred",
-        data={
-            "paper_ids": paper_ids,
-            "retry_after_seconds": int(clock.total_seconds()),
-            "retry_job_id": retry_job,
-        },
-    )
-    return retry_job
 
 
 def _select_crossref_abstract_candidates(
@@ -2007,9 +1703,6 @@ def run_corpus_metadata_rehydration(
         # previously exposed OpenAlex's candidate count as the job total even
         # when S2/Crossref/landing-page phases had work; this log makes the
         # real multi-phase budget visible without changing runner semantics.
-        s2_preflight_rows = _select_s2_candidates(
-            conn, limit=limit, target_paper_ids=target_ids
-        )
         crossref_preflight_ids = _select_crossref_abstract_candidates(
             conn, limit=limit, seed_paper_ids=target_ids or None
         )
@@ -2020,21 +1713,16 @@ def run_corpus_metadata_rehydration(
             "title_resolution_attempted": int(summary["title_resolution_attempted"]),
             "title_resolution_resolved": int(summary["title_resolution_resolved"]),
             "openalex_candidates": total,
-            "s2_candidates": len(s2_preflight_rows),
             "crossref_candidates": len(crossref_preflight_ids),
             "abstract_recovery_candidates": len(abstract_preflight_ids),
             "total_phase_candidates": (
-                total
-                + len(s2_preflight_rows)
-                + len(crossref_preflight_ids)
-                + len(abstract_preflight_ids)
+                total + len(crossref_preflight_ids) + len(abstract_preflight_ids)
             ),
             "limit": limit,
             "force": force,
             "target_paper_ids": target_ids,
             "estimated_remote_calls": {
                 "openalex": (total + batch_size - 1) // batch_size,
-                "semantic_scholar": (len(s2_preflight_rows) + 249) // 250,
                 "crossref": 1 if crossref_preflight_ids else 0,
                 "abstract_recovery": len(abstract_preflight_ids),
             },
@@ -2247,51 +1935,15 @@ def run_corpus_metadata_rehydration(
                 },
             )
 
-        # Phase 1.5 — batched Semantic Scholar pass. Runs on every paper
-        # with DOI or s2_id whose S2 ledger isn't already
-        # `enriched`/`terminal_no_match`. Distinct from the existing
-        # `services/s2_vectors.run_s2_vector_backfill` job (which is
-        # vector-fetch-flow specific and skips papers that already have
-        # an S2 vector); this phase fills `tldr` +
-        # `influential_citation_count` + abstract-fallback for every
-        # eligible paper, since those S2-only fields drive the Discovery
-        # ranker (`citation_quality`) and PaperCard's TLDR display.
         # OpenAlex phase done — claim what it processed against the shared budget.
+        # Semantic Scholar is asked by its own dispatcher, woken when this run
+        # ends (`embedding_chain.schedule_post_hydration_chain`, ledger 120 step 3).
         claimed_units += processed
-
-        s2_summary: Counter[str] = Counter()
-        s2_deferred: dict[str, timedelta] = {}
-        if not is_cancellation_requested(job_id) and not _budget_exhausted():
-            try:
-                s2_summary = _run_s2_batched_phase(
-                    conn,
-                    limit=_phase_limit(),
-                    target_paper_ids=target_ids,
-                    job_id=job_id,
-                    set_job_status=set_job_status,
-                    add_job_log=add_job_log,
-                    is_cancellation_requested=is_cancellation_requested,
-                    base_processed=processed,
-                    base_total=total,
-                    deferred=s2_deferred,
-                )
-            except Exception as exc:
-                logger.warning("Phase 1.5 batched S2 failed: %s", exc)
-                add_job_log(
-                    job_id,
-                    f"Phase 1.5 batched S2 failed: {exc}",
-                    level="WARNING",
-                    step="s2_phase_error",
-                    data={"error": str(exc)},
-                )
 
         # Phase 2 — Crossref abstract fallback. This selector is not
         # gated on OpenAlex candidates: insert hooks can leave a pending
         # Crossref row when OpenAlex is already enriched, and the sweep
         # must still process it.
-        # S2 phase done — claim its attempted papers.
-        claimed_units += int(s2_summary.get("candidates", 0))
-
         fallback_summary: Counter[str] = Counter()
         if not is_cancellation_requested(job_id) and not _budget_exhausted():
             crossref_ids = _select_crossref_abstract_candidates(
@@ -2360,7 +2012,6 @@ def run_corpus_metadata_rehydration(
             "db_writes": int(summary["db_writes"]),
             "remote_calls": int(summary["remote_calls"]),
             "field_counts": dict(field_counts),
-            "s2_phase": dict(s2_summary),
             "fallback": dict(fallback_summary),
             "abstract_recovery": dict(abstract_recovery_summary),
             "force": force,
@@ -2369,10 +2020,6 @@ def run_corpus_metadata_rehydration(
                 "Corpus metadata rehydration complete: "
                 f"OA enriched={int(summary['enriched'])} unchanged={int(summary['unchanged'])} "
                 f"retry={int(summary['retryable_error'])}; "
-                f"S2 enriched={int(s2_summary.get('enriched', 0))} "
-                f"unchanged={int(s2_summary.get('unchanged', 0))} "
-                f"no_match={int(s2_summary.get('terminal_no_match', 0))} "
-                f"deferred={int(s2_summary.get('retryable_error', 0))}; "
                 f"Crossref abstracts_filled={int(fallback_summary.get('abstract_filled', 0))}; "
                 f"OA/landing abstracts_filled={int(abstract_recovery_summary.get('abstract_filled', 0))}"
             ),
@@ -2424,10 +2071,7 @@ def run_corpus_metadata_rehydration(
             )
             add_job_log(job_id, "OpenAlex metadata rehydration complete", step="done", data=result)
 
-        if s2_deferred:
-            _book_s2_deferral_retry(job_id, s2_deferred, add_job_log=add_job_log)
-
-        # Auto-chain to the S2 vector backfill only when this run was
+        # Wake the S2 dispatcher (and the local fill) only when this run was
         # *not* started by a manual Settings click. The per-button
         # contract there is "do exactly what the label says": clicking
         # "Rehydrate corpus" must not silently start an S2 vector
@@ -2451,21 +2095,8 @@ def run_corpus_metadata_rehydration(
                     step="chain_post_hydration_skipped",
                     data={"trigger_source": trigger_source, "abort_reason": _yield_sink.get("reason", "")},
                 )
-                # 41.2: a NON-user run that yielded still OWES the S2-vector chain.
-                # The metadata sweep resumes off the durable ledger, but the chain
-                # hook has no durable pending rows — record a marker so the idle
-                # drain re-arms it once metadata has drained. (A user run never
-                # yields and must never chain, so it is excluded.)
-                if _yield_sink and trigger_source != "user":
-                    try:
-                        from alma.services.embedding_chain import (
-                            mark_post_hydration_chain_pending,
-                        )
-
-                        with write_section(conn, label="mark post-hydration chain pending"):
-                            mark_post_hydration_chain_pending(conn)
-                    except Exception as mark_exc:
-                        logger.debug("chain-pending marker not set: %s", mark_exc)
+                # Nothing is owed on a yield: the S2 work is in its ledger, and the
+                # drain tick wakes the S2 dispatcher when the app is idle again.
             else:
                 chain = schedule_post_hydration_chain(
                     conn,
@@ -2490,12 +2121,15 @@ def run_corpus_metadata_rehydration(
                         )
                     add_job_log(
                         job_id,
-                        (
-                            "Chained local SPECTER2 fill auto-scheduled (S2 had nothing left to give)"
-                            if chain.get("local_fill")
-                            else "Chained S2 vector backfill auto-scheduled"
-                        ),
+                        "Chained local SPECTER2 fill auto-scheduled (S2 had nothing due)",
                         step="chain_post_hydration",
+                        data=chain,
+                    )
+                elif chain.get("s2_dispatch"):
+                    add_job_log(
+                        job_id,
+                        f"Semantic Scholar dispatcher woken ({chain['s2_dispatch']})",
+                        step="s2_dispatch_requested",
                         data=chain,
                     )
         except Exception as exc:
@@ -2597,28 +2231,6 @@ def _abstract_present(row: sqlite3.Row | None) -> bool:
     if row is None:
         return False
     return bool(str(row["abstract"] or "").strip())
-
-
-def _apply_s2_paper(
-    conn: sqlite3.Connection,
-    *,
-    paper_id: str,
-    row: sqlite3.Row,
-    paper: dict,
-) -> list[str]:
-    """Merge a Semantic Scholar paper answer into ``paper_id`` and settle its vector.
-
-    Through the S2 answer owner (`s2_vectors.apply_s2_answer`: THE paper
-    writer in merge mode, then the vector owner), the same route the vector
-    job takes, so the two cannot drift. Returns the filled fields, plus
-    ``specter2_vector`` when a vector was stored.
-    """
-    from alma.services.s2_vectors import apply_s2_answer
-
-    filled, vector = apply_s2_answer(conn, row=row, paper=paper, lookup_ids=[], path="rehydrate_s2")
-    if vector == "stored":
-        filled.append("specter2_vector")
-    return filled
 
 
 def _apply_crossref_candidate(
