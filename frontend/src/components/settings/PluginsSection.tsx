@@ -56,12 +56,12 @@ export function PluginsSection() {
   })
 
   if (pluginsQuery.isLoading) {
-    return <p className="text-sm text-slate-500">Loading plugins…</p>
+    return <p className="text-sm text-slate-500">Loading connections…</p>
   }
   if (pluginsQuery.isError) {
     return (
       <p className="text-sm text-critical-600">
-        Plugins could not be loaded: {getApiErrorMessage(pluginsQuery.error)}
+        Optional connections could not be loaded: {getApiErrorMessage(pluginsQuery.error)}
       </p>
     )
   }
@@ -71,11 +71,11 @@ export function PluginsSection() {
   return (
     <SettingsCard
       icon={PlugZap}
-      title="Plugins"
+      title="Optional connections"
       description={
-        `Everything ALMa can plug into. All of them ship switched off — an inactive plugin ` +
-        `reaches nothing and is never asked to. Switch one on to set it up; switching it ` +
-        `off again keeps what you typed.`
+        `Outside services ALMa can talk to. Each ships switched off — an inactive connection ` +
+        `reaches nothing and is never asked to. Switch one on to set it up; switching it off ` +
+        `again keeps what you typed.`
       }
     >
       <ul className="divide-y divide-divider">
@@ -103,7 +103,7 @@ function PluginRow({ plugin }: { plugin: PluginInfo }) {
         ['connections'],
       )
     },
-    onError: (error) => errorToast('Could not change plugin state', getApiErrorMessage(error)),
+    onError: (error) => errorToast('Could not switch the connection', getApiErrorMessage(error)),
   })
 
   return (
@@ -162,7 +162,7 @@ function PluginSetup({ plugin }: { plugin: PluginInfo }) {
       void checkAfterSave([plugin.id])
       toast({ title: `${plugin.display_name} settings saved` })
     },
-    onError: (error) => errorToast('Plugin settings were not saved', getApiErrorMessage(error)),
+    onError: (error) => errorToast('Connection settings were not saved', getApiErrorMessage(error)),
   })
 
   const captureMutation = useMutation({
@@ -228,7 +228,7 @@ function PluginSetup({ plugin }: { plugin: PluginInfo }) {
           onClick={() => saveMutation.mutate()}
           disabled={configQuery.isLoading || saveMutation.isPending}
         >
-          {saveMutation.isPending ? 'Saving…' : 'Save plugin settings'}
+          {saveMutation.isPending ? 'Saving…' : 'Save connection settings'}
         </Button>
         {plugin.actions.includes('capture') && (
           <Button

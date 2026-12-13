@@ -6,13 +6,12 @@ import { Search } from 'lucide-react'
 
 import type { Settings } from '@/api/client'
 import { ConnectionLine } from '@/components/settings/ConnectionStatus'
-import { SettingsCard, SettingsSaveBar, ToggleRow } from '@/components/settings/primitives'
+import { SettingsCard, ToggleRow } from '@/components/settings/primitives'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Form, FormControl, FormField, FormItem } from '@/components/ui/form'
 import { SubPanel } from '@/components/ui/sub-panel'
 
 const identifierSchema = z.object({
-  id_resolution_semantic_scholar_enabled: z.boolean(),
   id_resolution_scholar_scrape_auto_enabled: z.boolean(),
   id_resolution_scholar_scrape_manual_enabled: z.boolean(),
 })
@@ -20,12 +19,6 @@ const identifierSchema = z.object({
 type IdentifierForm = z.infer<typeof identifierSchema>
 
 interface IdentifierResolutionCardProps {
-  /** Shared save state from SettingsPage — ONE mutation, surfaced per card so
-   *  the button sits with the fields it persists. */
-  onSave?: () => void
-  saving?: boolean
-  saved?: boolean
-  saveError?: boolean
   formData: Settings
   onFormDataChange: (updater: (prev: Settings) => Settings) => void
 }
@@ -39,71 +32,48 @@ interface Toggle {
 
 const TOGGLES: Toggle[] = [
   {
-    name: 'id_resolution_semantic_scholar_enabled',
-    title: 'Semantic Scholar author id',
-    description:
-      "When an author's OpenAlex id is known, read their Semantic Scholar author id from their own papers (one Semantic Scholar request).",
-    tone: 'default',
-  },
-  {
     name: 'id_resolution_scholar_scrape_auto_enabled',
-    title: 'Auto Scholar scraping fallback',
-    description: 'When enabled, background resolution may use `scholarly` scraping.',
+    title: 'Scrape Google Scholar in the background',
+    description:
+      'When an author cannot be found on OpenAlex, Semantic Scholar or ORCID, background lookups may read their Google Scholar page.',
     tone: 'warning',
   },
   {
     name: 'id_resolution_scholar_scrape_manual_enabled',
-    title: 'Manual Scholar search in Authors page',
-    description:
-      'Expose "Search Google Scholar" button for explicit user-triggered scraping.',
+    title: 'Search Google Scholar from the Authors page',
+    description: 'Shows a "Search Google Scholar" button on an author, for a lookup you start yourself.',
     tone: 'default',
   },
 ]
 
-export function IdentifierResolutionCard({
-  formData,
-  onFormDataChange,
-  onSave,
-  saving,
-  saved,
-  saveError,
-}: IdentifierResolutionCardProps) {
+/**
+ * The two Google Scholar opt-ins (D14: both off by default), saved by the
+ * Connections section's one button. The Semantic Scholar author-id step of
+ * the identity lookup has no switch: it always runs (settings schema 8).
+ */
+export function IdentifierResolutionCard({ formData, onFormDataChange }: IdentifierResolutionCardProps) {
   const form = useForm<IdentifierForm>({
     resolver: zodResolver(identifierSchema),
     defaultValues: {
-      id_resolution_semantic_scholar_enabled: !!formData.id_resolution_semantic_scholar_enabled,
-      id_resolution_scholar_scrape_auto_enabled:
-        !!formData.id_resolution_scholar_scrape_auto_enabled,
-      id_resolution_scholar_scrape_manual_enabled:
-        !!formData.id_resolution_scholar_scrape_manual_enabled,
+      id_resolution_scholar_scrape_auto_enabled: !!formData.id_resolution_scholar_scrape_auto_enabled,
+      id_resolution_scholar_scrape_manual_enabled: !!formData.id_resolution_scholar_scrape_manual_enabled,
     },
   })
 
   useEffect(() => {
     form.reset({
-      id_resolution_semantic_scholar_enabled: !!formData.id_resolution_semantic_scholar_enabled,
-      id_resolution_scholar_scrape_auto_enabled:
-        !!formData.id_resolution_scholar_scrape_auto_enabled,
-      id_resolution_scholar_scrape_manual_enabled:
-        !!formData.id_resolution_scholar_scrape_manual_enabled,
+      id_resolution_scholar_scrape_auto_enabled: !!formData.id_resolution_scholar_scrape_auto_enabled,
+      id_resolution_scholar_scrape_manual_enabled: !!formData.id_resolution_scholar_scrape_manual_enabled,
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    formData.id_resolution_semantic_scholar_enabled,
-    formData.id_resolution_scholar_scrape_auto_enabled,
-    formData.id_resolution_scholar_scrape_manual_enabled,
-  ])
+  }, [formData.id_resolution_scholar_scrape_auto_enabled, formData.id_resolution_scholar_scrape_manual_enabled])
 
   useEffect(() => {
     const sub = form.watch((values) => {
       onFormDataChange((prev) => ({
         ...prev,
-        id_resolution_semantic_scholar_enabled:
-          !!values.id_resolution_semantic_scholar_enabled,
-        id_resolution_scholar_scrape_auto_enabled:
-          !!values.id_resolution_scholar_scrape_auto_enabled,
-        id_resolution_scholar_scrape_manual_enabled:
-          !!values.id_resolution_scholar_scrape_manual_enabled,
+        id_resolution_scholar_scrape_auto_enabled: !!values.id_resolution_scholar_scrape_auto_enabled,
+        id_resolution_scholar_scrape_manual_enabled: !!values.id_resolution_scholar_scrape_manual_enabled,
       }))
     })
     return () => sub.unsubscribe()
@@ -112,20 +82,8 @@ export function IdentifierResolutionCard({
   return (
     <SettingsCard
       icon={Search}
-      title="Identifier Resolution"
-      description="Configure how Scholar IDs are resolved: API-first by default, scraping only when enabled."
-      footer={
-        onSave ? (
-          <SettingsSaveBar
-            onSave={onSave}
-            pending={saving}
-            saved={saved}
-            error={saveError}
-            label="Save resolution settings"
-            hint="Saves which identifier sources ALMa may use."
-          />
-        ) : undefined
-      }
+      title="Google Scholar (opt-in)"
+      description="ALMa finds authors through OpenAlex, Semantic Scholar and ORCID. Google Scholar scraping is off unless you switch it on here."
     >
       <Form {...form}>
         <form className="space-y-3" onSubmit={(e) => e.preventDefault()}>
@@ -156,9 +114,8 @@ export function IdentifierResolutionCard({
 
           <ConnectionLine id="google_scholar" />
 
-          <SubPanel variant="flat" padded={false}  className="px-3 py-2 text-xs text-slate-600">
-            Default recommended strategy: OpenAlex + Semantic Scholar + ORCID automatically,
-            Google Scholar scraping only on manual action.
+          <SubPanel variant="flat" padded={false} className="px-3 py-2 text-xs text-slate-600">
+            By default ALMa never scrapes Google Scholar: both switches above start off.
           </SubPanel>
         </form>
       </Form>

@@ -23996,19 +23996,6 @@
             "title": "Semantic Scholar Api Key",
             "description": "Semantic Scholar API key (strongly recommended — avoids shared-pool 429s)"
           },
-          "id_resolution_semantic_scholar_enabled": {
-            "anyOf": [
-              {
-                "type": "boolean"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Id Resolution Semantic Scholar Enabled",
-            "description": "Use the Semantic Scholar author-id step of the identity lookup (one batch of the author's papers)",
-            "default": true
-          },
           "id_resolution_scholar_scrape_auto_enabled": {
             "anyOf": [
               {

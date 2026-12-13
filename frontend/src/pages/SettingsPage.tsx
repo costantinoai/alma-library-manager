@@ -6,7 +6,9 @@ import { PageIntro } from '@/components/ui/page-intro'
 import { api, getApiErrorMessage, resetOnboarding, type Settings } from '@/api/client'
 import { SectionStatus } from '@/components/settings/ConnectionStatus'
 import { useCheckAfterSave } from '@/components/settings/useConnections'
-import { AsyncButton, SettingsCard } from '@/components/settings/primitives'
+import { AsyncButton, SettingsCard, ToggleRow } from '@/components/settings/primitives'
+import { DisclosurePanel } from '@/components/ui/disclosure-panel'
+import { Switch } from '@/components/ui/switch'
 import { Button } from '@/components/ui/button'
 import { navigateTo, useHashRoute } from '@/lib/hashRoute'
 import { EyebrowLabel } from '@/components/ui/eyebrow-label'
@@ -57,9 +59,8 @@ import { SubPanel } from '@/components/ui/sub-panel'
 type SectionId = 'you' | 'connections' | 'addons' | 'plugins' | 'intelligence' | 'system'
 type AnchorId =
   | 'user-profile'
-  | 'backend'
   | 'external-apis'
-  | 'id-resolution'
+  | 'advanced-sources'
   | 'addons'
   | 'plugins'
   | 'discovery-weights'
@@ -81,18 +82,17 @@ const SECTIONS: { id: SectionId; label: string; caption: string; icon: typeof Ca
   { id: 'you', label: 'You', caption: 'Your name and author profile', icon: UserRound },
   { id: 'connections', label: 'Connections', caption: 'Upstream publication sources', icon: Cable },
   { id: 'addons', label: 'Add-ons', caption: 'Optional features you can switch on', icon: Puzzle },
-  { id: 'plugins', label: 'Plugins', caption: 'External app and channel integrations', icon: PlugZap },
+  { id: 'plugins', label: 'Optional connections', caption: 'Outside services you can switch on', icon: PlugZap },
   { id: 'intelligence', label: 'Intelligence', caption: 'Discovery weights, monitor terms, AI provider', icon: Sparkles },
   { id: 'system', label: 'Data & system', caption: 'Import/export, maintenance, about', icon: Database },
 ]
 
 const TOC: TocEntry[] = [
   { id: 'user-profile', label: 'Your profile', section: 'you' },
-  { id: 'backend', label: 'Backend', section: 'connections' },
   { id: 'external-apis', label: 'External APIs', section: 'connections' },
-  { id: 'id-resolution', label: 'Identifier resolution', section: 'connections' },
+  { id: 'advanced-sources', label: 'Advanced: sources', section: 'connections' },
   { id: 'addons', label: 'Add-ons', section: 'addons' },
-  { id: 'plugins', label: 'Integration plugins', section: 'plugins' },
+  { id: 'plugins', label: 'Optional connections', section: 'plugins' },
   { id: 'discovery-weights', label: 'Discovery weights', section: 'intelligence' },
   { id: 'feed-monitors', label: 'Feed monitors', section: 'intelligence' },
   { id: 'ai-config', label: 'AI provider', section: 'intelligence' },
@@ -123,13 +123,12 @@ export function SettingsPage() {
     openalex_email: '',
     openalex_api_key: '',
     semantic_scholar_api_key: '',
-    id_resolution_semantic_scholar_enabled: true,
     id_resolution_scholar_scrape_auto_enabled: false,
     id_resolution_scholar_scrape_manual_enabled: false,
   })
 
   const [saveSuccess, setSaveSuccess] = useState(false)
-  const [activeAnchor, setActiveAnchor] = useState<AnchorId>('backend')
+  const [activeAnchor, setActiveAnchor] = useState<AnchorId>('user-profile')
   const contentRef = useRef<HTMLDivElement | null>(null)
   const route = useHashRoute()
   const anchorParam = route.params.get('anchor')
@@ -281,39 +280,60 @@ export function SettingsPage() {
 
           {/* -- Connections -- */}
           <SettingsSection id="connections" title="Connections" caption="Upstream publication and identity sources.">
-            <Anchor id="backend">
-              <BackendCard
-                backend={formData.backend}
-                onBackendChange={(backend) => setFormData((prev) => ({ ...prev, backend }))}
-                fromYear={formData.from_year ?? null}
-                onFromYearChange={(from_year) => setFormData((prev) => ({ ...prev, from_year }))}
-              />
-            </Anchor>
             <Anchor id="external-apis">
-              <ExternalApisCard
-                formData={formData}
-                onFormDataChange={setFormData}
-                onSave={handleSave}
-                isSaving={saveMutation.isPending}
-                saveSuccess={saveSuccess}
-              />
+              <ExternalApisCard formData={formData} onFormDataChange={setFormData} />
             </Anchor>
-            <Anchor id="id-resolution">
-              <IdentifierResolutionCard
-                formData={formData}
-                onFormDataChange={setFormData}
-                onSave={handleSave}
-                saving={saveMutation.isPending}
-                saved={saveSuccess}
-                saveError={saveMutation.isError}
-              />
+            {/* What a new user has no reason to touch, in one closed fold:
+                network access (Health hosts the operational switch too), the
+                data backend, how far back author fetches go, and the Google
+                Scholar opt-ins (D14, off by default). */}
+            <Anchor id="advanced-sources">
+              <DisclosurePanel
+                title="Advanced: sources"
+                description="Network access, the data backend, how far back author fetches go, and the Google Scholar opt-ins."
+                meta={
+                  <span className="text-xs text-slate-500">
+                    {formData.network_access_enabled ? 'Network on' : 'Network off'} ·{' '}
+                    {formData.backend === 'openalex' ? 'OpenAlex' : 'Google Scholar'} ·{' '}
+                    {formData.from_year === 'all'
+                      ? 'All years'
+                      : typeof formData.from_year === 'number'
+                        ? `From ${formData.from_year}`
+                        : 'This year'}
+                  </span>
+                }
+              >
+                <div className="space-y-5">
+                  <ToggleRow
+                    title="External network access"
+                    description={
+                      formData.network_access_enabled
+                        ? 'On — ALMa may contact configured publication APIs and integration transports.'
+                        : 'Off — outbound API and Slack calls are blocked at their transports.'
+                    }
+                    control={
+                      <Switch
+                        checked={formData.network_access_enabled}
+                        onCheckedChange={(checked) =>
+                          setFormData((prev) => ({ ...prev, network_access_enabled: checked }))
+                        }
+                        aria-label="Allow external network access"
+                      />
+                    }
+                  />
+                  <BackendCard
+                    backend={formData.backend}
+                    onBackendChange={(backend) => setFormData((prev) => ({ ...prev, backend }))}
+                    fromYear={formData.from_year ?? null}
+                    onFromYearChange={(from_year) => setFormData((prev) => ({ ...prev, from_year }))}
+                  />
+                  <IdentifierResolutionCard formData={formData} onFormDataChange={setFormData} />
+                </div>
+              </DisclosurePanel>
             </Anchor>
-            {/* Connection-settings save footer.
-                The legacy global "Save Settings" button only ever persisted
-                the Backend / OpenAlex / Identifier Resolution form
-                state — the other cards (Discovery Weights, Feed Monitor
-                Terms, AI Config) already self-save. Scoping the button to
-                this section's footer makes the behaviour honest. */}
+            {/* The ONE save of the Connections section: it persists the
+                External APIs and Advanced: sources fields. The other cards
+                (Discovery, AI) self-save. */}
             <div className="flex flex-wrap items-center justify-end gap-3 pt-1">
               {saveSuccess && (
                 <span className="inline-flex items-center gap-1.5 text-sm text-success-600">
@@ -341,7 +361,7 @@ export function SettingsPage() {
             <Anchor id="addons"><AddonsSection /></Anchor>
           </SettingsSection>
 
-          <SettingsSection id="plugins" title="Integration plugins" caption="Connect Inbox capture, digest delivery and PDF finding to outside services through server-defined schemas. Deactivation keeps credentials and configuration.">
+          <SettingsSection id="plugins" title="Optional connections" caption="Outside services ALMa talks to once you switch them on: Inbox capture, digest delivery and PDF finding. Switching one off keeps its credentials and configuration.">
             <Anchor id="plugins"><PluginsSection /></Anchor>
           </SettingsSection>
 

@@ -1006,7 +1006,6 @@ export interface Settings {
   /** How far back author fetches go: null = the current year, a year = that
    *  year onward, 'all' = the full history (OpenAlex only). */
   from_year?: number | 'all' | null
-  id_resolution_semantic_scholar_enabled?: boolean
   id_resolution_scholar_scrape_auto_enabled?: boolean
   id_resolution_scholar_scrape_manual_enabled?: boolean
 }

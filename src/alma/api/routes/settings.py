@@ -238,10 +238,6 @@ class SettingsModel(BaseModel):
         description="Semantic Scholar API key (strongly recommended — avoids shared-pool 429s)",
     )
     # Identifier resolution strategy settings
-    id_resolution_semantic_scholar_enabled: bool | None = Field(
-        True,
-        description="Use the Semantic Scholar author-id step of the identity lookup (one batch of the author's papers)",
-    )
     id_resolution_scholar_scrape_auto_enabled: bool | None = Field(
         False,
         description="Allow automatic Google Scholar scraping fallback in pipelines",
@@ -330,9 +326,6 @@ def get_settings():
         from_year=raw.get("from_year"),
         openalex_api_key=openalex_api_key_masked,
         semantic_scholar_api_key=semantic_scholar_api_key_masked,
-        id_resolution_semantic_scholar_enabled=bool(
-            raw.get("id_resolution_semantic_scholar_enabled", True)
-        ),
         id_resolution_scholar_scrape_auto_enabled=bool(
             raw.get("id_resolution_scholar_scrape_auto_enabled", False)
         ),
