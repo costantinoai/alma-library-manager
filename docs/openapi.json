@@ -24471,6 +24471,11 @@
             "type": "string",
             "title": "Description"
           },
+          "notice": {
+            "type": "string",
+            "title": "Notice",
+            "default": ""
+          },
           "kind": {
             "type": "string",
             "const": "integration",
