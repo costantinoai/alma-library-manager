@@ -14,7 +14,9 @@ from alma.application.signal_projection import (
     load_paper_verdict_sources,
     normalize_feedback_event_value,
 )
+from alma.core.paper_groups import resolve_action_paper_id
 from alma.core.time import utcnow
+from alma.services.feedback_substrate import SKIP_EVENT, record_feedback
 
 from .exploration import POLICY_VERSION, SELECTION_LOG_FIELDS
 from .features import FEATURE_SCHEMA_VERSION
@@ -211,6 +213,82 @@ def record_impressions(
     }
 
 
+def record_deck_skips(db: sqlite3.Connection, lens_id: str) -> int:
+    """Record a skip for every seen card of the lens's deck that got no action.
+
+    Called by the refresh's swap, inside its write unit, just before it deletes
+    the deck's unresolved recommendation rows (Andrea, 2026-12-13). A card
+    counts when it has an impression (it was seen), its row is unresolved (no
+    Save, Read or Dismiss stamp) and its paper has no feedback event since the
+    deck was built other than an earlier skip: a Like, a rating or an opened
+    paper is an action. The skip is one ``SKIP_EVENT`` on the paper's group
+    root, with the card's context as a Discovery action stamps it, so the one
+    resolver reads it as its lowest rung after the row is gone.
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        The database, inside the caller's write unit.
+    lens_id : str
+        The lens whose deck is being replaced.
+
+    Returns
+    -------
+    int
+        The number of skips recorded.
+    """
+    cards = db.execute(
+        """
+        SELECT r.id, r.paper_id, r.suggestion_set_id, r.branch_id, r.created_at,
+               MIN(di.seen_at), MIN(di.ranking_candidate_id)
+        FROM recommendations r
+        JOIN discovery_impressions di ON di.recommendation_id = r.id
+        WHERE r.lens_id = ? AND r.user_action IS NULL
+        GROUP BY r.id
+        ORDER BY r.rank
+        """,
+        (lens_id,),
+    ).fetchall()
+    recorded = 0
+    for rec_id, paper_id, set_id, branch_id, deck_at, seen_at, candidate_id in cards:
+        root_id = resolve_action_paper_id(db, str(paper_id))
+        if root_id is None:
+            # A paper that is gone or an orphan component takes no verdict,
+            # as it takes no action (`resolve_action_paper_id`).
+            continue
+        # Any event on the paper since the deck was built, a skip excepted, is an action.
+        acted = db.execute(
+            """
+            SELECT 1 FROM feedback_events
+            WHERE entity_type IN ('publication', 'paper') AND entity_id IN (?, ?)
+              AND event_type <> ?
+              AND substr(replace(created_at, ' ', 'T'), 1, 19) >= ?
+            LIMIT 1
+            """,
+            (root_id, paper_id, SKIP_EVENT, _second(deck_at)),
+        ).fetchone()
+        if acted:
+            continue
+        record_feedback(
+            db,
+            SKIP_EVENT,
+            "publication",
+            root_id,
+            context={
+                "paper_id": root_id,
+                "recommendation_id": rec_id,
+                "lens_id": lens_id,
+                "suggestion_set_id": set_id,
+                "branch_id": branch_id or "",
+                "ranking_candidate_id": candidate_id or "",
+                "seen_at": seen_at,
+                "surface": "discovery",
+            },
+        )
+        recorded += 1
+    return recorded
+
+
 def load_ltr_observations(
     db: sqlite3.Connection,
     *,
@@ -372,7 +450,10 @@ def load_judged_cards(db: sqlite3.Connection, lens_id: str) -> list[JudgedCard]:
       so this card loses its label instead of being relabelled, and an undone
       event is gone, so whatever wins after it decides;
     * that statement has a valence and a provenance (a stored rating alone has
-      none), and it was given after the card was seen and scored.
+      none), and it was given after the card was seen and scored;
+    * it is explicit: a skip (a card seen and left, the resolver's lowest rung)
+      is no label, because the learner pairs explicit verdicts only
+      (``tasks/132/learner_spec.md`` section 2, rule 4).
 
     Parameters
     ----------
@@ -415,6 +496,7 @@ def load_judged_cards(db: sqlite3.Connection, lens_id: str) -> list[JudgedCard]:
             source is None
             or source.recommendation_id != recommendation_id
             or source.value == 0.0
+            or source.kind == "skip"
             or not source.created_at
         ):
             continue

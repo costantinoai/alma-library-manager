@@ -529,6 +529,7 @@ Registered in `setup_scheduler`. Network jobs also pass `scheduled_network_refus
 |---|---|---|---|---|---|---|---|
 | `_EVENT_HALF_LIFE_DAYS` | `src/alma/application/signal_projection.py` | `180.0` | `compute_paper_signal_map`, `load_projected_paper_signals` | Half-life of feedback. The real decay behind the two no-op decay settings. | Signal impact report `tuning` drift. | nowhere | live |
 | `_EVENT_MAX_AGE_DAYS` | `src/alma/application/signal_projection.py` | `730.0` | `compute_paper_signal_map`, `load_projected_paper_signals` | Oldest feedback counted. | Signal impact report. | nowhere | live |
+| `SKIP_VERDICT` | `src/alma/application/signal_projection.py` | `-0.1` | `load_paper_verdict_sources` (step 6) | Verdict of a paper whose only statement is a skip: a Discovery card seen and left with no action when its deck was replaced. The lowest rung: every other statement wins; time-decayed like an event; no label for the weight learner. | no measure | nowhere | live |
 | `_POSITION_WEIGHTS` | `src/alma/application/signal_projection.py` | `{'first': 1.25, 'last': 1.25, 'corresponding': 1.35}` | `_project_authors` | Extra credit to lead authors. | no measure | nowhere | live |
 | `ACTION_RATINGS` | `src/alma/application/paper_actions.py` | `{'add': 3, 'like': 4, 'love': 5, 'dislike': 1}` | `apply_valence` | Rating each action writes. | no measure | nowhere | live |
 | `_PAPER_DISMISS_SIGNAL_SOFT` | `src/alma/application/discovery/lens_crud.py` | `-0.38` | `_paper_dismissal_scores` | Suppression of one dismissal. | no measure | nowhere | live |

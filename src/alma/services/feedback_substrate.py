@@ -53,6 +53,13 @@ SOURCE_BUCKETS = tuple(SOURCE_BUCKET_WEIGHTS.keys())
 #: reading-list rung reads it instead (``signal_projection.READING_LIST_VERDICT``,
 #: ledger 117 item 13), so it is a verdict event for every fingerprint.
 READING_STATUS_EVENT = "reading_status"
+#: A Discovery card that was seen and got no action before its deck was
+#: replaced (Andrea, 2026-12-13). Written by the refresh's swap
+#: (``observations.record_deck_skips``) with the card's context and no value,
+#: so the verdict normaliser reads it as 0; the resolver's skip rung reads it
+#: instead (``signal_projection.SKIP_VERDICT``), so it is a verdict event for
+#: every fingerprint.
+SKIP_EVENT = "discovery_skip"
 #: Engagement event types, sent by the UI through ``POST /feedback/track``: the
 #: details popup opened, an external link (DOI, publisher, PDF) clicked, the
 #: inline abstract read. They record what the user did with a paper and when,

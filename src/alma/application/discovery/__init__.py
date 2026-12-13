@@ -113,6 +113,7 @@ from .observations import (
     insert_ranking_candidates,
     is_selected,
     ranking_candidate_rows,
+    record_deck_skips,
     record_impressions,
 )
 from .outcome_eval import request_outcome_eval_refresh_after_job  # registers scoring:outcome_eval
@@ -2076,6 +2077,9 @@ def _persist_refresh(
     persist_branch_identities(
         db, lens_id=lens_id, branches=resolved_branches, now=now, structure=branch_structure
     )
+    # The outgoing deck's seen cards that got no action are skips: recorded
+    # before the delete, while the rows still name the cards.
+    retrieval_summary["skips_recorded"] = record_deck_skips(db, lens_id)
     db.execute("DELETE FROM recommendations WHERE lens_id = ? AND user_action IS NULL", (lens_id,))
     db.execute(
         """
