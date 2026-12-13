@@ -47,6 +47,7 @@ from alma.core.records import (
     _field,
     _top_level,
 )
+from alma.core.sql_helpers import paper_row
 from alma.core.time import PartialDate, partial_date_from_text
 from alma.core.utils import (
     float_or_none,
@@ -1463,7 +1464,7 @@ def _merge_row(
     from alma.core.paper_updates import refresh_title_keys
     from alma.core.time import utcnow_iso
 
-    row = conn.execute("SELECT * FROM papers WHERE id = ?", (paper_id,)).fetchone()
+    row = paper_row(conn, paper_id)
     if row is None:
         return []
     updates, labels = _merge_updates(dict(row), values, authoritative=authoritative)

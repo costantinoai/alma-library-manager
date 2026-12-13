@@ -26,6 +26,7 @@ from alma.application.author_profile import apply_author_profile_update
 from alma.core.author_record import OPENALEX_AUTHOR_SELECT, AuthorInstitution, author_from_s2
 from alma.core.db_write import write_section
 from alma.core.fetch_outcome import SourceRequestError, request_json
+from alma.core.sql_helpers import author_row, row_value
 from alma.core.utils import (
     json_dumps_sorted,
     normalize_id_list,
@@ -209,15 +210,6 @@ def reconcile_author_ledger(conn: sqlite3.Connection) -> dict[str, int]:
     return {"retired_unserved": int(retired or 0), "rearmed_old_contract": rearmed}
 
 
-def _row_value(row: sqlite3.Row, key: str) -> Any:
-    """The row's ``key`` column, or None when the query did not select it."""
-
-    try:
-        return row[key]
-    except IndexError:  # sqlite3.Row raises IndexError for an unknown column name
-        return None
-
-
 #: The ``author_enrichment_status`` table and its two indexes: one outcome row
 #: per author, source and purpose. The schema bootstrap (``api/deps.py``) and
 #: :func:`ensure_author_hydration_tables` both run these statements.
@@ -266,13 +258,13 @@ def _fields_key(source: str) -> str:
 
 def _lookup_key(source: str, row: sqlite3.Row) -> str:
     if source == OPENALEX_SOURCE:
-        oid = normalize_openalex_id(str(_row_value(row, "openalex_id") or ""))
+        oid = normalize_openalex_id(str(row_value(row, "openalex_id") or ""))
         return f"openalex:{oid.lower()}" if oid else ""
     if source in {ORCID_SOURCE, CROSSREF_SOURCE}:
-        orcid = normalize_orcid(str(_row_value(row, "orcid") or ""))
+        orcid = normalize_orcid(str(row_value(row, "orcid") or ""))
         return f"orcid:{orcid.lower()}" if orcid else ""
     if source == S2_SOURCE:
-        sid = str(_row_value(row, "semantic_scholar_id") or "").strip()
+        sid = str(row_value(row, "semantic_scholar_id") or "").strip()
         return f"s2:{sid}" if sid else ""
     return ""
 
@@ -575,10 +567,6 @@ def _write_institution_evidence(
         ):
             written += 1
     return written
-
-
-def _author_row(conn: sqlite3.Connection, author_id: str) -> sqlite3.Row | None:
-    return conn.execute("SELECT * FROM authors WHERE id = ?", (author_id,)).fetchone()
 
 
 def _hydrate_openalex(conn: sqlite3.Connection, row: sqlite3.Row, purposes: tuple[str, ...]) -> dict[str, Any]:
@@ -1000,7 +988,7 @@ def hydrate_author_metadata(
     """
     ensure_author_hydration_tables(conn)
     author_key = str(author_id or "").strip()
-    row = _author_row(conn, author_key)
+    row = author_row(conn, author_key)
     if row is None:
         return {"author_id": author_key, "success": False, "message": "author_not_found"}
     if s2_outcome is None:
@@ -1100,7 +1088,7 @@ def enqueue_pending_author_hydration(
     if priority not in {"high", "low"}:
         raise ValueError("priority must be 'high' or 'low'")
     ensure_author_hydration_tables(conn)
-    row = _author_row(conn, author_id)
+    row = author_row(conn, author_id)
     if row is None:
         return False
     now = _utcnow_iso()
@@ -1544,7 +1532,7 @@ def schedule_pending_author_hydration_sweep(
 
 
 def list_author_affiliations(conn: sqlite3.Connection, author_id: str) -> dict[str, Any]:
-    row = _author_row(conn, author_id)
+    row = author_row(conn, author_id)
     if row is None:
         return {"author_id": author_id, "found": False, "items": []}
     items = score_affiliation_candidates(conn, author_id)

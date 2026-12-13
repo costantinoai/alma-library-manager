@@ -31,7 +31,7 @@ from alma.core.paper_groups import (
     remove_paper_split,
     resolve_action_paper_id,
 )
-from alma.core.sql_helpers import paper_date_sort_expr, standalone_paper_sql
+from alma.core.sql_helpers import paper_date_sort_expr, paper_row, standalone_paper_sql
 from alma.core.time import utcnow
 from alma.core.utils import normalize_doi
 from alma.plugins.registry import get_plugin_registry
@@ -375,7 +375,7 @@ def get_paper_details(
     OpenAlex attached to the work.
     """
     root_id = resolve_action_paper_id(db, paper_id)
-    row = db.execute("SELECT * FROM papers WHERE id = ?", (root_id,)).fetchone()
+    row = paper_row(db, root_id)
     if row is None:
         raise HTTPException(status_code=404, detail="Paper not found")
     paper = row_to_paper_response(row).model_dump()

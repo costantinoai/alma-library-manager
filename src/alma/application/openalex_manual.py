@@ -17,6 +17,7 @@ from alma.core.db_write import run_write_unit
 from alma.core.fetch_outcome import SourceRequestError
 from alma.core.network_policy import ExternalAccessError
 from alma.core.resolution import arxiv_doi, extract_arxiv_id
+from alma.core.sql_helpers import paper_row
 from alma.core.time import utcnow
 from alma.core.utils import (
     bare_openalex_work_id,
@@ -1344,7 +1345,7 @@ def save_online_search_result(
         db, _persist, label="online_search_save"
     )
 
-    row = db.execute("SELECT * FROM papers WHERE id = ?", (paper_id,)).fetchone()
+    row = paper_row(db, paper_id)
     if not row:
         raise RuntimeError("Paper was upserted but could not be loaded")
     out = dict(row)

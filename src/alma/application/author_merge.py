@@ -57,7 +57,7 @@ from alma.core.author_names import (
 )
 from alma.core.db_write import run_after_gate_release, write_section
 from alma.core.operations.batch_outcome import batch_outcome
-from alma.core.sql_helpers import is_missing_table
+from alma.core.sql_helpers import author_row, is_missing_table
 from alma.core.time import utcnow
 from alma.core.utils import normalize_openalex_id, normalize_orcid, ordered_pair
 
@@ -631,9 +631,7 @@ def merge_author_profiles(
         # column to draw from. SELECT * keeps this resilient to
         # future schema additions — `_merge_profile_fields` filters
         # to the known field set.
-        alt_row = db.execute(
-            "SELECT * FROM authors WHERE id = ?", (alt_id,),
-        ).fetchone()
+        alt_row = author_row(db, alt_id)
         if alt_row is None:
             summary["alts_skipped"] += 1
             continue
@@ -681,9 +679,7 @@ def merge_author_profiles(
         #    semantic_scholar_id) get persisted to
         #    `author_merge_conflicts` for needs-attention surfacing
         #    — the merge still proceeds (primary's value wins).
-        primary_row_full = db.execute(
-            "SELECT * FROM authors WHERE id = ?", (primary_id,),
-        ).fetchone()
+        primary_row_full = author_row(db, primary_id)
         if primary_row_full is not None:
             alt_choices = dict(
                 choices_by_alt.get(alt_id)
@@ -704,9 +700,7 @@ def merge_author_profiles(
             )
             if manual_updates:
                 summary["fields_unioned"][alt_oid] = list(manual_updates.keys())
-            primary_after_choices = db.execute(
-                "SELECT * FROM authors WHERE id = ?", (primary_id,),
-            ).fetchone()
+            primary_after_choices = author_row(db, primary_id)
             updates = _merge_profile_fields(
                 db,
                 primary_after_choices or primary_row_full,
@@ -717,9 +711,7 @@ def merge_author_profiles(
                 summary["fields_unioned"][alt_oid] = sorted(
                     set(summary["fields_unioned"].get(alt_oid, [])) | set(updates.keys())
                 )
-            conflict_base = db.execute(
-                "SELECT * FROM authors WHERE id = ?", (primary_id,),
-            ).fetchone()
+            conflict_base = author_row(db, primary_id)
             conflicts = _detect_conflicts(
                 db,
                 conflict_base or primary_after_choices or primary_row_full,

@@ -13,7 +13,8 @@ import functools
 import inspect
 import json
 import sqlite3
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
+from typing import Any
 
 #: Membership in a list of any length: `WHERE id {IN_ID_LIST}`, bound to `id_list(ids)`.
 IN_ID_LIST = "IN (SELECT value FROM json_each(?))"
@@ -42,6 +43,33 @@ def is_missing_table(exc: sqlite3.Error) -> bool:
     reading it as an empty result.
     """
     return "no such table" in str(exc).lower()
+
+
+def paper_row(conn: sqlite3.Connection, paper_id: str) -> sqlite3.Row | None:
+    """The full ``papers`` row with this id, or None when there is none.
+
+    The one read of a single paper by id; a read that adds a condition (a
+    membership, a status) writes its own query.
+    """
+    return conn.execute("SELECT * FROM papers WHERE id = ?", (paper_id,)).fetchone()
+
+
+def author_row(conn: sqlite3.Connection, author_id: str) -> sqlite3.Row | None:
+    """The full ``authors`` row with this id, or None when there is none."""
+    return conn.execute("SELECT * FROM authors WHERE id = ?", (author_id,)).fetchone()
+
+
+def row_value(row: Mapping[str, Any] | sqlite3.Row, key: str) -> Any:
+    """The row's ``key`` column, or None when the row does not hold it.
+
+    A query that did not select the column, or a dict without the key, reads as
+    None: ``sqlite3.Row`` raises IndexError for an unknown name and a dict
+    raises KeyError.
+    """
+    try:
+        return row[key]
+    except (KeyError, IndexError):
+        return None
 
 
 def id_list(ids: Iterable[str | int]) -> str:

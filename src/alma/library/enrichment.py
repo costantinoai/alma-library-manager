@@ -23,7 +23,7 @@ from alma.core.author_names import same_person_name
 from alma.core.db_write import write_section
 from alma.core.operations.batch_outcome import batch_outcome
 from alma.core.resolution import pick_same_person
-from alma.core.sql_helpers import is_missing_table
+from alma.core.sql_helpers import is_missing_table, paper_row
 from alma.core.time import utcnow, utcnow_iso
 from alma.core.utils import normalize_openalex_id
 from alma.openalex.client import (
@@ -160,10 +160,7 @@ def enrich_publication(
         ``{"enriched": True, "source": "openalex:doi", "topics_added": 3, ...}``
         or ``{"enriched": False, "reason": "retryable"}``.
     """
-    row = conn.execute(
-        "SELECT * FROM papers WHERE id = ?",
-        (paper_id,),
-    ).fetchone()
+    row = paper_row(conn, paper_id)
     if row is None:
         return {"enriched": False, "reason": "publication_not_found"}
 

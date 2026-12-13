@@ -21,7 +21,7 @@ from typing import Any
 from alma.core import addons
 from alma.core.author_names import parse_author_names, same_person_name, surname
 from alma.core.paper_updates import hand_edited_columns
-from alma.core.sql_helpers import is_missing_table, standalone_paper_sql
+from alma.core.sql_helpers import is_missing_table, paper_row, row_value, standalone_paper_sql
 from alma.core.time import utcnow
 from alma.core.utils import (
     bare_openalex_work_id,
@@ -159,13 +159,6 @@ class PaperGroupIntegrityError(ValueError):
     """A relationship cannot be followed safely (cycle/dangling/wrong root)."""
 
 
-def _value(row: Mapping[str, Any] | sqlite3.Row, key: str) -> Any:
-    try:
-        return row[key]
-    except (KeyError, IndexError):
-        return None
-
-
 def classify_preprint_source(
     doi: str | None,
     *,
@@ -199,20 +192,20 @@ def classify_preprint_source(
 def is_preprint_row(row: Mapping[str, Any] | sqlite3.Row) -> bool:
     return bool(
         classify_preprint_source(
-            _value(row, "doi"),
-            preprint_source=_value(row, "preprint_source"),
-            work_type=_value(row, "work_type"),
-            journal=_value(row, "journal"),
+            row_value(row, "doi"),
+            preprint_source=row_value(row, "preprint_source"),
+            work_type=row_value(row, "work_type"),
+            journal=row_value(row, "journal"),
         )
     )
 
 
 def is_repository_row(row: Mapping[str, Any] | sqlite3.Row) -> bool:
     """A deposited copy: real, but never the version a group should show."""
-    doi = str(_value(row, "doi") or "").strip().lower()
+    doi = str(row_value(row, "doi") or "").strip().lower()
     if any(doi.startswith(prefix) for prefix in PREPRINT_DOI_PREFIXES):
         return False
-    venue = str(_value(row, "journal") or "")
+    venue = str(row_value(row, "journal") or "")
     return (
         doi.startswith(_REPOSITORY_DOI_PREFIXES)
         or bool(_INSTITUTIONAL_DEPOSIT_DOI_RE.match(doi))
@@ -221,15 +214,15 @@ def is_repository_row(row: Mapping[str, Any] | sqlite3.Row) -> bool:
 
 
 def is_meeting_abstract_row(row: Mapping[str, Any] | sqlite3.Row) -> bool:
-    return str(_value(row, "doi") or "").strip().lower().startswith(_ABSTRACT_DOI_PREFIXES)
+    return str(row_value(row, "doi") or "").strip().lower().startswith(_ABSTRACT_DOI_PREFIXES)
 
 
 def is_component_row(row: Mapping[str, Any] | sqlite3.Row) -> bool:
-    if str(_value(row, "component_type") or "").strip():
+    if str(row_value(row, "component_type") or "").strip():
         return True
     if is_preprint_row(row):
         return False
-    return str(_value(row, "work_type") or "").strip().lower() in COMPONENT_WORK_TYPES
+    return str(row_value(row, "work_type") or "").strip().lower() in COMPONENT_WORK_TYPES
 
 
 #: Who shows for a work: a journal row, a meeting abstract, a preprint server, a deposit.
@@ -275,7 +268,7 @@ def better_title(current: str | None, other: str | None) -> str | None:
 
 def _version_rank(row: Mapping[str, Any] | sqlite3.Row) -> float:
     """Within one rank the newest version shows. An unnumbered eLife DOI is the record."""
-    doi = _value(row, "doi")
+    doi = row_value(row, "doi")
     versioned = doi_version(doi)
     if versioned:
         return float(versioned[1])
@@ -405,7 +398,7 @@ def choose_paper_group_root(
         ).strip()
         return (
             _root_rank(row),
-            int(not is_placeholder_title(_value(row, "title"))),
+            int(not is_placeholder_title(row_value(row, "title"))),
             _version_rank(row),
             1 if standalone else 0,
             1 if pid == preferred_id else 0,
@@ -770,32 +763,32 @@ def _carry_user_scalars(
     """
     updates: dict[str, Any] = {}
     for field in ("notes", "reading_status"):
-        root_value = _value(live_root, field)
-        loser_value = _value(loser, field)
+        root_value = row_value(live_root, field)
+        loser_value = row_value(loser, field)
         if (root_value is None or str(root_value).strip() == "") and loser_value not in (None, ""):
             updates[field] = loser_value
-    root_notes = str(_value(live_root, "notes") or "").strip()
-    loser_notes = str(_value(loser, "notes") or "").strip()
+    root_notes = str(row_value(live_root, "notes") or "").strip()
+    loser_notes = str(row_value(loser, "notes") or "").strip()
     if root_notes and loser_notes and loser_notes not in root_notes:
         updates["notes"] = root_notes + "\n\n" + loser_notes
-    updates["rating"] = max(int(_value(live_root, "rating") or 0), int(_value(loser, "rating") or 0))
+    updates["rating"] = max(int(row_value(live_root, "rating") or 0), int(row_value(loser, "rating") or 0))
 
-    root_status = str(_value(live_root, "status") or "")
-    loser_status = str(_value(loser, "status") or "")
+    root_status = str(row_value(live_root, "status") or "")
+    loser_status = str(row_value(loser, "status") or "")
     status = _strongest({root_status, loser_status}, _MEMBERSHIP_RANK)
     saved_earlier = (
         status == root_status == loser_status == "library"
-        and str(_value(loser, "added_at") or "9") < str(_value(live_root, "added_at") or "9")
+        and str(row_value(loser, "added_at") or "9") < str(row_value(live_root, "added_at") or "9")
     )
     if status != root_status:
         updates["status"] = status
     if status != root_status or saved_earlier:
         for field in ("added_at", "added_from"):
-            if _value(loser, field):
-                updates[field] = _value(loser, field)
+            if row_value(loser, field):
+                updates[field] = row_value(loser, field)
     # Ingest tier (ledger 106 step 1b, `core.paper_tiers`): FULL wins, so a group
     # never loses upkeep because a LIGHT row became its root.
-    if _value(loser, "ingest_tier") == "full" and _value(live_root, "ingest_tier") == "light":
+    if row_value(loser, "ingest_tier") == "full" and row_value(live_root, "ingest_tier") == "light":
         updates["ingest_tier"] = "full"
     return updates
 
@@ -811,16 +804,16 @@ def merged_metadata(
     """What a twin fills in on the root. The root's own values stand, year included,
     and a column the user edited by hand on the root is never written."""
     updates: dict[str, Any] = {}
-    title = better_title(_value(live_root, "title"), _value(loser, "title"))
-    if title != _value(live_root, "title"):
+    title = better_title(row_value(live_root, "title"), row_value(loser, "title"))
+    if title != row_value(live_root, "title"):
         updates["title"] = title
     same_standing = _root_rank(loser) == _root_rank(live_root)
     for field in _FILLED_FROM_TWIN:
         # A deposit's DOI or venue would make a journal paper read as the deposit.
         if field in ("doi", "journal") and not same_standing:
             continue
-        value = _value(loser, field)
-        if value not in (None, "") and _value(live_root, field) in (None, ""):
+        value = row_value(loser, field)
+        if value not in (None, "") and row_value(live_root, field) in (None, ""):
             updates[field] = value
     hand_edited = hand_edited_columns(live_root)
     return {field: value for field, value in updates.items() if field not in hand_edited}
@@ -831,18 +824,18 @@ def _upgrade_root_scalars(
 ) -> None:
     """Consolidate a child's user state, and a preprint's evidence, into the root."""
     root_id = str(root["id"])
-    live_root = conn.execute("SELECT * FROM papers WHERE id = ?", (root_id,)).fetchone() or root
+    live_root = paper_row(conn, root_id) or root
     updates: dict[str, Any] = {}
     if _is_duplicate_of_root(loser, root) or _absorbs_into_root(loser, root):
         updates.update(merged_metadata(live_root, loser))
     if _absorbs_into_root(loser, root):
         for field in ("added_at", "added_from"):
-            root_value = _value(live_root, field)
-            loser_value = _value(loser, field)
+            root_value = row_value(live_root, field)
+            loser_value = row_value(loser, field)
             if (root_value is None or str(root_value).strip() == "") and loser_value not in (None, ""):
                 updates[field] = loser_value
         for field in ("cited_by_count", "influential_citation_count"):
-            updates[field] = max(int(_value(live_root, field) or 0), int(_value(loser, field) or 0))
+            updates[field] = max(int(row_value(live_root, field) or 0), int(row_value(loser, field) or 0))
     elif not _is_duplicate_of_root(loser, root):
         return
     updates.update(_carry_user_scalars(live_root, loser))
@@ -936,10 +929,10 @@ def _group_is_normalized(
         if pid == root_id:
             continue
         subordinate_ids.append(pid)
-        if (str(_value(row, "status") or "") != "tracked"
-                or int(_value(row, "rating") or 0)
-                or str(_value(row, "reading_status") or "").strip()
-                or str(_value(row, "notes") or "").strip()):
+        if (str(row_value(row, "status") or "") != "tracked"
+                or int(row_value(row, "rating") or 0)
+                or str(row_value(row, "reading_status") or "").strip()
+                or str(row_value(row, "notes") or "").strip()):
             return False
         if is_component_row(row):
             if str(row["parent_paper_id"] or "").strip() != root_id:
@@ -1399,7 +1392,7 @@ def settle_new_paper_group(
     root_doi = str(doi or "").strip()
     if root_id != pid or not root_doi:
         row = conn.execute("SELECT doi FROM papers WHERE id = ?", (root_id,)).fetchone()
-        root_doi = str((_value(row, "doi") if row is not None else "") or "").strip()
+        root_doi = str((row_value(row, "doi") if row is not None else "") or "").strip()
     if root_doi:
         link_orphan_components(conn, parent_paper_id=root_id, parent_doi=root_doi)
     return root_id
@@ -1532,7 +1525,7 @@ EDITION_GAP_YEARS = 5
 
 def s2_edition_gap(first: Mapping[str, Any] | sqlite3.Row, second: Mapping[str, Any] | sqlite3.Row) -> bool:
     """Two published rows years apart: a person decides. Encyclopedias reissue entries."""
-    one, two = _value(first, "year"), _value(second, "year")
+    one, two = row_value(first, "year"), row_value(second, "year")
     return (
         bool(one) and bool(two) and abs(int(one) - int(two)) >= EDITION_GAP_YEARS
         and _root_rank(first) == RANK_PUBLISHED and _root_rank(second) == RANK_PUBLISHED
@@ -1864,7 +1857,7 @@ class PreprintTitleIndex:
                     "canonical_doi": j["doi"] if j is not None else None,
                     "preprint_source": classify_preprint_source(
                         p["doi"], preprint_source=p["preprint_source"], work_type=p["work_type"],
-                        journal=_value(p, "journal")),
+                        journal=row_value(p, "journal")),
                     "title": str(p["title"] or "")[:240],
                     "year": int(p["year"]),
                     "confidence": round(1 - abs(int(p["year"]) - int(j["year"])) * .05, 3)

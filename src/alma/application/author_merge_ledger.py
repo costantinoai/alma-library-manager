@@ -19,7 +19,7 @@ from typing import Any
 
 from alma.application.author_backfill import drop_author_centroid
 from alma.core.paper_groups import strongest_feed_status
-from alma.core.sql_helpers import is_missing_table
+from alma.core.sql_helpers import author_row, is_missing_table
 from alma.core.time import utcnow
 from alma.core.utils import ordered_pair
 
@@ -39,7 +39,7 @@ def snapshot_before_merge(
     alt_oid: str,
 ) -> dict[str, Any]:
     """Read everything the merge is about to change for this one profile."""
-    primary = db.execute("SELECT * FROM authors WHERE id = ?", (primary_id,)).fetchone()
+    primary = author_row(db, primary_id)
     colliding = db.execute(
         """
         SELECT * FROM publication_authors
@@ -184,9 +184,7 @@ def repoint_feed_rows(db: sqlite3.Connection, snapshot: dict[str, Any]) -> None:
 def write_ledger_row(db: sqlite3.Connection, snapshot: dict[str, Any]) -> str:
     """Record the merge once everything it moved is known."""
     merge_id = uuid.uuid4().hex
-    primary = db.execute(
-        "SELECT * FROM authors WHERE id = ?", (snapshot["primary_id"],)
-    ).fetchone()
+    primary = author_row(db, snapshot["primary_id"])
     snapshot["primary_after"] = {field: primary[field] for field in _PRIMARY_FIELDS}
     db.execute(
         """
@@ -232,7 +230,7 @@ def list_author_merges(db: sqlite3.Connection, author_id: str) -> list[dict]:
 def _restore_primary_fields(db: sqlite3.Connection, snapshot: dict[str, Any]) -> None:
     """Put back what the merge wrote, unless something changed that value since."""
     primary_id = snapshot["primary_id"]
-    current = db.execute("SELECT * FROM authors WHERE id = ?", (primary_id,)).fetchone()
+    current = author_row(db, primary_id)
     before, after = snapshot["primary_before"], snapshot["primary_after"]
     changed = [
         field for field in _PRIMARY_FIELDS
