@@ -1176,6 +1176,14 @@ def undo_feed_dismiss(db: sqlite3.Connection, feed_item_id: str) -> dict | None:
     dismissed feed row for the paper is restored to ``new`` so the card
     reappears in the chronological inbox.
 
+    A dismissed row is out of the stale rescore's reach
+    (:func:`stale_feed_scores` reads new rows), so it may come back with a
+    score of an older ranker or calibration, or one measured before its vector
+    was stored, after the last rescore left nothing stale; the rescore would
+    then skip it (:func:`request_stale_feed_rescore`). Such a row comes back
+    unscored instead (``signal_value = 0``), and the next Feed scoring pass
+    (:func:`score_feed_items`, run by every refresh) scores it.
+
     Returns ``None`` when the feed item no longer exists.
     """
     row = db.execute(
@@ -1188,6 +1196,19 @@ def undo_feed_dismiss(db: sqlite3.Connection, feed_item_id: str) -> dict | None:
     paper_id = row["paper_id"]
 
     def _persist() -> None:
+        # The dismissed rows whose stored score is not current (`_stale_score_sql`,
+        # the one staleness rule): they come back unscored, for the scoring pass.
+        versions = feed_score_versions(db)
+        stale_ids = [
+            str(stale["id"])
+            for stale in db.execute(
+                f"""SELECT fi.id FROM feed_items fi
+                    JOIN papers p ON p.id = fi.paper_id
+                    WHERE fi.paper_id = ? AND COALESCE(fi.status, 'new') = 'dismissed'
+                      AND fi.signal_value <> 0 AND {_stale_score_sql()}""",
+                (paper_id, *_stale_score_params(versions)),
+            ).fetchall()
+        ]
         # Restore visibility: every `dismissed` row for this paper goes back to
         # `new` (dismiss had overwritten all of them, so the prior per-row
         # status is unrecoverable — `new` is the honest untriaged default).
@@ -1200,6 +1221,11 @@ def undo_feed_dismiss(db: sqlite3.Connection, feed_item_id: str) -> dict | None:
             """,
             (paper_id,),
         )
+        if stale_ids:
+            db.execute(
+                f"UPDATE feed_items SET signal_value = 0 WHERE id IN ({','.join('?' for _ in stale_ids)})",
+                stale_ids,
+            )
 
     # Shared write helper: reachable standalone (its own route) AND nested inside
     # the canonical paper-action unit (`POST /papers/{id}/action` wraps
@@ -1366,10 +1392,12 @@ def request_stale_feed_rescore(
     refresh names itself as ``parent_job_id``.
 
     Capped: when the last completed rescore left exactly this stale set (same
-    versions, same counts per old version), scoring those items failed under
-    the same tables, and a new pass would fail the same way on every call.
-    Nothing is queued until the set changes (a version moves, an item is
-    rescored or leaves the view).
+    versions, same counts per old version), those items could not be scored
+    under the same tables (their measurement raised), and a new pass would
+    fail the same way on every call. Nothing is queued until the set changes
+    (a version moves, an item is rescored or leaves the view). A failure that
+    may pass (the items could not be read, a write failed) raises in the
+    scoring pass, so that rescore ends failed, not completed, and caps nothing.
 
     A vector's arrival is a change too: an item scored before its paper's
     vector was stored is stale once the vector is (:func:`_vector_arrived_sql`),
@@ -1591,16 +1619,12 @@ def score_feed_items(
     """
     import json as _json
 
-    try:
-        from alma.application.discovery.ranker import rank_candidate
-        from alma.discovery.scoring import (
-            compute_centroid_from_ids,
-            compute_preference_profile,
-            measure_candidate,
-        )
-    except Exception:
-        logger.debug("Could not import scoring module; skipping feed scoring")
-        return 0
+    from alma.application.discovery.ranker import rank_candidate
+    from alma.discovery.scoring import (
+        compute_centroid_from_ids,
+        compute_preference_profile,
+        measure_candidate,
+    )
 
     # Every caller (the two Feed refreshes, the stale rescore) writes only inside
     # writer-gated sections, so normally no implicit transaction is open here; a
@@ -1613,33 +1637,32 @@ def score_feed_items(
     # Unscored new rows, or with `stale` the scored new rows in view scored
     # under another ranker or calibration version (`_stale_score_sql`). The
     # `scored_*` columns only name what a stale row carried, for the Activity
-    # line below.
-    try:
-        versions = feed_score_versions(db)
-        feed_rows = db.execute(
-            f"""SELECT fi.id AS feed_item_id, fi.author_id, fi.monitor_type, fi.monitor_id, fi.monitor_label,
-                      p.id, p.title, p.authors, p.year, p.journal,
-                      p.abstract, p.doi, p.url, p.publication_date,
-                      p.cited_by_count, p.influential_citation_count,
-                      -- How many DISTINCT monitors surfaced this paper. Feed's
-                      -- analogue of Discovery's cross-channel agreement: two
-                      -- monitors independently matching one paper is the same
-                      -- kind of evidence as two retrieval channels doing so.
-                      (SELECT COUNT(DISTINCT sib.author_id) FROM feed_items sib
-                        WHERE sib.paper_id = fi.paper_id) AS monitor_match_count,
-                      fi.signal_value AS scored_signal,
-                      {_vector_arrived_sql()} AS scored_vector_arrived,
-                      {_SCORED_RANKER_SQL} AS scored_ranker_version,
-                      {_SCORED_CALIBRATION_SQL} AS scored_calibration_version
-               FROM feed_items fi
-               LEFT JOIN papers p ON p.id = fi.paper_id
-               WHERE {_SCORABLE_SQL}
-                 AND {f"fi.signal_value <> 0 AND {_stale_score_sql()}" if stale else "fi.signal_value = 0"}""",
-            (versions["embedding_model"], *(_stale_score_params(versions) if stale else ())),
-        ).fetchall()
-    except Exception:
-        logger.warning("Feed scoring could not read the items to score; nothing scored", exc_info=True)
-        return 0
+    # line below. A read that fails raises: it is a failure that may pass, so
+    # the rescore operation ends failed and is asked again, instead of
+    # completing with every item left as it was (which caps the next request,
+    # `request_stale_feed_rescore`).
+    versions = feed_score_versions(db)
+    feed_rows = db.execute(
+        f"""SELECT fi.id AS feed_item_id, fi.author_id, fi.monitor_type, fi.monitor_id, fi.monitor_label,
+                  p.id, p.title, p.authors, p.year, p.journal,
+                  p.abstract, p.doi, p.url, p.publication_date,
+                  p.cited_by_count, p.influential_citation_count,
+                  -- How many DISTINCT monitors surfaced this paper. Feed's
+                  -- analogue of Discovery's cross-channel agreement: two
+                  -- monitors independently matching one paper is the same
+                  -- kind of evidence as two retrieval channels doing so.
+                  (SELECT COUNT(DISTINCT sib.author_id) FROM feed_items sib
+                    WHERE sib.paper_id = fi.paper_id) AS monitor_match_count,
+                  fi.signal_value AS scored_signal,
+                  {_vector_arrived_sql()} AS scored_vector_arrived,
+                  {_SCORED_RANKER_SQL} AS scored_ranker_version,
+                  {_SCORED_CALIBRATION_SQL} AS scored_calibration_version
+           FROM feed_items fi
+           LEFT JOIN papers p ON p.id = fi.paper_id
+           WHERE {_SCORABLE_SQL}
+             AND {f"fi.signal_value <> 0 AND {_stale_score_sql()}" if stale else "fi.signal_value = 0"}""",
+        (versions["embedding_model"], *(_stale_score_params(versions) if stale else ())),
+    ).fetchall()
 
     if not feed_rows:
         # Nothing new or stale: skip the whole preamble (preference profile,
@@ -1877,8 +1900,8 @@ def score_feed_items(
 
 #: How far a monitor search trusts provider rank over title match when merging
 #: a query's results (`source_search._merge_candidates_from_sources`). A
-#: constant: no measure in ALMa sets it, and the per-type caps and floors below
-#: override it for every non-author monitor but topics.
+#: constant: no measure in ALMa sets it, and the per-type values below replace
+#: it for every non-author monitor but topics.
 MONITOR_SEARCH_TEMPERATURE = 0.22
 
 
@@ -1920,19 +1943,20 @@ def _monitor_search_plan(
         search_query = str((config or {}).get("query") or monitor.get("label") or monitor_query).strip()
     elif monitor_type == "query":
         search_query = keyword_retrieval_query(monitor_query)
-        temperature = min(MONITOR_SEARCH_TEMPERATURE, 0.12)
+        # A keyword query trusts title match more than the monitor search does.
+        temperature = 0.12
     elif monitor_type == "preprint":
         only_sources = PREPRINT_MONITOR_SOURCES
         # A preprint monitor asks the preprint servers whatever the switch says.
         settings["monitor_defaults.include_preprints"] = "true"
-        temperature = max(MONITOR_SEARCH_TEMPERATURE, 0.32)
+        temperature = 0.32
     elif monitor_type == "branch":
         branch_query = str((config or {}).get("query") or monitor_query).strip()
         branch_label = str((config or {}).get("branch_label") or monitor.get("label") or "").strip()
         search_query = f"{branch_query} {branch_label}".strip()
-        # A branch explores wider than the monitor search temperature, never
-        # narrower; the floor is a constant, not a per-monitor setting.
-        temperature = max(MONITOR_SEARCH_TEMPERATURE, 0.34)
+        # A branch explores wider than the monitor search temperature; a
+        # constant, not a per-monitor setting.
+        temperature = 0.34
 
     return MonitorSearchPlan(monitor_query, search_query, settings, temperature, only_sources)
 
