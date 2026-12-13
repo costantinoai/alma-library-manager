@@ -953,17 +953,37 @@ def _attach_signal_scores_to_seeds(db: sqlite3.Connection, seeds: list[dict]) ->
     return seeds
 
 
-def _fetch_seed_embedding_vectors(
+def fetch_seed_embedding_vectors(
     db: sqlite3.Connection,
     seeds: list[dict],
+    active_model: str,
 ) -> dict[str, np.ndarray]:
+    """Seed paper id to its unit-normalised vector, for the seeds that have one.
+
+    The one reader of seed vectors: branch clustering and dense retrieval both
+    use it. A seed whose stored blob is unreadable, or whose vector is zero,
+    is left out with a warning.
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        Open database connection.
+    seeds : list of dict
+        Seed papers, each with an ``id``.
+    active_model : str
+        The embedding model whose vectors are read.
+
+    Returns
+    -------
+    dict
+        Paper id to a unit vector (numpy array); empty without numpy or seeds.
+    """
     if not _NUMPY_AVAILABLE:
         return {}
     seed_ids = [str(seed.get("id") or "").strip() for seed in seeds]
     seed_ids = [sid for sid in seed_ids if sid]
     if not seed_ids:
         return {}
-    active_model = sim_module.get_active_embedding_model(db)
     try:
         rows = db.execute(
             f"""
@@ -1527,7 +1547,7 @@ def resolve_lens_branches(
     )
     built = lens.get("branch_structure")
     stored = load_stored_branches(db, lens_id=lens_id)
-    vectors = _fetch_seed_embedding_vectors(db, seeds)
+    vectors = fetch_seed_embedding_vectors(db, seeds, sim_module.get_active_embedding_model(db))
     assigned = _assign_seeds_to_stored_branches(seeds, vectors, stored)
     drift = _measure_drift(built, assigned, vectors)
     # With no member left there is nothing to join, so this starts over.

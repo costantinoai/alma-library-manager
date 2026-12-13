@@ -176,7 +176,8 @@ def _is_rating_event(raw_value: Any) -> bool:
     return isinstance(value, dict) and str(value.get("action") or "").strip().lower() == "rate"
 
 
-def _is_save_event(raw_value: Any) -> bool:
+def is_save_event(raw_value: Any) -> bool:
+    """Whether a stored feedback value (JSON text or a dict) is a Save action."""
     value = coerce_stored_value(raw_value)
     return isinstance(value, dict) and str(value.get("action") or "").strip().lower() in SAVE_ACTIONS
 
@@ -382,7 +383,7 @@ dict of str to VerdictSource, dict of str to VerdictSource)
         signal = normalize_feedback_event_value(row[1], row[2])
         # A no-valence event is skipped; a Save among them still ends an older negative.
         if signal == 0.0 and not _is_rating_event(row[2]):
-            if _is_save_event(row[2]) and paper_id not in saved_since:
+            if is_save_event(row[2]) and paper_id not in saved_since:
                 saved_since[paper_id] = _event_source(SAVE_VERDICT, "save", row[4], row[3], row[5])
             if row[1] == READING_STATUS_EVENT and paper_id not in listed:
                 state = (coerce_stored_value(row[2]) or {}).get("reading_status")

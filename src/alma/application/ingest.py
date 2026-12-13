@@ -49,6 +49,8 @@ from alma.core.records import (
 )
 from alma.core.time import PartialDate, partial_date_from_text
 from alma.core.utils import (
+    float_or_none,
+    int_or_none,
     normalize_doi,
     normalize_mag_id,
     normalize_openalex_id,
@@ -193,15 +195,15 @@ def paper_from_openalex(
     ``projection`` is the ``select`` list the request used: a field outside it
     is ``NOT_REQUESTED``, never "missing".
     """
+    from alma.core.utils import bare_openalex_work_id
     from alma.openalex.client import (
         AUTHORSHIPS_CAPPED_KEY,
         _decode_abstract,
-        normalize_openalex_work_id,
         openalex_external_ids,
     )
 
     asked = _top_level(projection)
-    work_id = normalize_openalex_work_id(str(raw.get("id") or ""))
+    work_id = bare_openalex_work_id(str(raw.get("id") or ""))
     prov = Provenance("openalex", work_id or str(raw.get("doi") or ""), observed_at)
     rec = PaperRecord(source="openalex", raw=raw)
     if work_id:
@@ -284,7 +286,7 @@ def paper_from_openalex(
     # References: an empty list is a real "none" only when the advertised count is 0.
     if "referenced_works" in asked:
         refs = tuple(
-            normalize_openalex_work_id(str(r)) for r in (raw.get("referenced_works") or []) if r
+            bare_openalex_work_id(str(r)) for r in (raw.get("referenced_works") or []) if r
         )
         advertised = raw.get("referenced_works_count")
         if refs:
@@ -1231,20 +1233,6 @@ def _text_of(value: Any) -> str:
     return str(value or "").strip() if not isinstance(value, (dict, list)) else ""
 
 
-def _int_of(value: Any) -> int | None:
-    try:
-        return int(value) if value is not None and str(value).strip() != "" else None
-    except (TypeError, ValueError):
-        return None
-
-
-def _float_of(value: Any) -> float | None:
-    try:
-        return float(value) if value is not None and str(value).strip() != "" else None
-    except (TypeError, ValueError):
-        return None
-
-
 def publication_day(work: Mapping[str, Any]) -> str | None:
     """The payload's publication day (``YYYY-MM-DD``), or ``None``: never a made-up 1 January.
 
@@ -1259,7 +1247,7 @@ def publication_day(work: Mapping[str, Any]) -> str | None:
 
 
 def _payload_year(work: Mapping[str, Any]) -> int | None:
-    year = _int_of(work.get("year"))
+    year = int_or_none(work.get("year"))
     if year is not None:
         return year
     for key in ("publication_date", "published_date", "date"):
@@ -1271,8 +1259,7 @@ def _payload_year(work: Mapping[str, Any]) -> int | None:
 
 def _column_values(work: Mapping[str, Any]) -> dict[str, Any]:
     """The payload as ``papers`` column values; ``None`` = the payload says nothing."""
-    from alma.core.utils import clean_abstract, clean_display_text
-    from alma.openalex.client import normalize_openalex_work_id
+    from alma.core.utils import bare_openalex_work_id, clean_abstract, clean_display_text
 
     def clean(value: Any) -> str:
         return clean_display_text(_text_of(value)).strip()
@@ -1293,7 +1280,7 @@ def _column_values(work: Mapping[str, Any]) -> dict[str, Any]:
         "abstract": clean_abstract(clean(work.get("abstract"))),
         "url": url,
         "doi": doi or None,
-        "openalex_id": normalize_openalex_work_id(_text_of(work.get("openalex_id"))) or None,
+        "openalex_id": bare_openalex_work_id(_text_of(work.get("openalex_id"))) or None,
         "semantic_scholar_id": _text_of(work.get("semantic_scholar_id")) or None,
         "semantic_scholar_corpus_id": _text_of(work.get("semantic_scholar_corpus_id")) or None,
         "pmid": normalize_pmid(_text_of(work.get("pmid"))),
@@ -1301,16 +1288,16 @@ def _column_values(work: Mapping[str, Any]) -> dict[str, Any]:
         "mag_id": normalize_mag_id(_text_of(work.get("mag_id"))),
         "year": _payload_year(work),
         "publication_date": publication_day(work),
-        "cited_by_count": _int_of(first("num_citations", "cited_by_count")),
-        "influential_citation_count": _int_of(work.get("influential_citation_count")),
+        "cited_by_count": int_or_none(first("num_citations", "cited_by_count")),
+        "influential_citation_count": int_or_none(work.get("influential_citation_count")),
         "work_type": _text_of(first("work_type", "type")) or None,
         "language": _text_of(work.get("language")) or None,
         "tldr": clean(work.get("tldr")),
         "source_id": doi or url or title or None,
-        "fwci": _float_of(work.get("fwci")),
-        "referenced_works_count": _int_of(work.get("referenced_works_count")),
-        "institutions_count": _int_of(work.get("institutions_distinct_count")),
-        "countries_count": _int_of(work.get("countries_distinct_count")),
+        "fwci": float_or_none(work.get("fwci")),
+        "referenced_works_count": int_or_none(work.get("referenced_works_count")),
+        "institutions_count": int_or_none(work.get("institutions_distinct_count")),
+        "countries_count": int_or_none(work.get("countries_distinct_count")),
         "is_retracted": work.get("is_retracted") if isinstance(work.get("is_retracted"), bool) else None,
         # A merge-mode caller that classified the row itself (Crossref's
         # supplement relation); persist's insert branch classifies on its own.
@@ -1324,8 +1311,8 @@ def _column_values(work: Mapping[str, Any]) -> dict[str, Any]:
         values["oa_url"] = _text_of(oa.get("oa_url")) or None
     pct = work.get("cited_by_percentile")
     if isinstance(pct, dict):
-        values["cited_by_percentile_min"] = _float_of(pct.get("min"))
-        values["cited_by_percentile_max"] = _float_of(pct.get("max"))
+        values["cited_by_percentile_min"] = float_or_none(pct.get("min"))
+        values["cited_by_percentile_max"] = float_or_none(pct.get("max"))
     biblio = work.get("biblio")
     if isinstance(biblio, dict):
         for name in ("volume", "issue", "first_page", "last_page"):
@@ -1920,15 +1907,15 @@ def _stamp_openalex_fetched(conn, paper_id: str, *, path: str) -> None:
 
 def _write_sidecars(conn, writer, paper_id: str, work: Mapping[str, Any], result: PersistResult) -> dict[str, int]:
     """The payload's sidecars through the one sidecar writer; filled ones join ``fields_filled``."""
-    from alma.openalex.client import normalize_openalex_work_id
+    from alma.openalex.client import bare_openalex_work_id
 
     payload = _sidecar_payload(work)
     _unchanged_sidecars(conn, paper_id, payload)
     summary = writer(
         conn,
         paper_id,
-        work_id=normalize_openalex_work_id(_text_of(work.get("openalex_id"))) or None,
-        referenced_works_count=_int_of(work.get("referenced_works_count")),
+        work_id=bare_openalex_work_id(_text_of(work.get("openalex_id"))) or None,
+        referenced_works_count=int_or_none(work.get("referenced_works_count")),
         **payload,
     )
     for name, count in summary.items():

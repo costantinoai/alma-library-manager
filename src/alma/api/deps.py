@@ -39,8 +39,6 @@ from alma.core.migrations import (
 from alma.core.sqlite_config import SQLITE_CONNECT_TIMEOUT_S, apply_busy_timeout
 from alma.core.time import utcnow_iso
 from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
-from alma.plugins.registry import PluginRegistry
-from alma.plugins.registry import get_plugin_registry as runtime_plugins
 
 logger = logging.getLogger(__name__)
 _schema_init_lock = threading.Lock()
@@ -1572,16 +1570,6 @@ def get_db() -> Generator[sqlite3.Connection, None, None]:
         raise
     finally:
         conn.close()
-
-
-# ============================================================================
-# Channel Registry Dependency
-# ============================================================================
-
-
-def get_plugin_registry() -> PluginRegistry:
-    """The runtime-plugin catalogue dependency."""
-    return runtime_plugins()
 
 
 # ============================================================================

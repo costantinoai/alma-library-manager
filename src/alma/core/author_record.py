@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from alma.core.records import Field, Presence, Provenance, _field, _top_level
-from alma.core.utils import normalize_openalex_id, normalize_orcid
+from alma.core.utils import int_or_none, normalize_openalex_id, normalize_orcid
 
 OPENALEX = "openalex"
 SEMANTIC_SCHOLAR = "semantic_scholar"
@@ -108,15 +108,8 @@ class AuthorRecord:
         return f.value if f.state is Presence.PRESENT else None
 
 
-def _int(value: Any) -> int | None:
-    try:
-        return int(value) if value is not None else None
-    except (TypeError, ValueError):
-        return None
-
-
 def _year(observed_at: str) -> int | None:
-    return _int(str(observed_at or "")[:4])
+    return int_or_none(str(observed_at or "")[:4])
 
 
 def _institution(
@@ -128,7 +121,7 @@ def _institution(
     name = str(raw.get("display_name") or "").strip()
     if not name:
         return None
-    seen = tuple(sorted({y for y in (_int(v) for v in years) if y is not None}, reverse=True))
+    seen = tuple(sorted({y for y in (int_or_none(v) for v in years) if y is not None}, reverse=True))
     latest = seen[0] if seen else None
     return AuthorInstitution(
         name=name,
@@ -191,12 +184,12 @@ def author_from_openalex(
     per_year = {
         y: int(c.get("cited_by_count") or 0)
         for c in (raw.get("counts_by_year") or [])
-        if isinstance(c, dict) and (y := _int(c.get("year"))) is not None
+        if isinstance(c, dict) and (y := int_or_none(c.get("year"))) is not None
     }
 
     def counter(name: str, value: Any) -> Field[int]:
         # A count is a real answer even when it is 0; only a missing one is "none".
-        return _field(name in asked, _int(value), prov)
+        return _field(name in asked, int_or_none(value), prov)
 
     return AuthorRecord(
         source=OPENALEX,
@@ -237,7 +230,7 @@ def author_from_s2(
     )
 
     def counter(name: str) -> Field[int]:
-        return _field(name in asked, _int(raw.get(name)), prov)
+        return _field(name in asked, int_or_none(raw.get(name)), prov)
 
     return AuthorRecord(
         source=SEMANTIC_SCHOLAR,

@@ -54,21 +54,12 @@ class OperationContext:
         """
         if self._db is None:
             return
-        from .activity import persist_operation_log, persist_operation_status, write_lifecycle
+        from .activity import persist_step
 
         self.message = message
-
-        def _write() -> None:
-            persist_operation_status(self._db, self, processed=processed, total=total)
-            persist_operation_log(
-                self._db,
-                operation_id=self.operation_id,
-                step=step,
-                message=message,
-                data=data,
-            )
-
-        write_lifecycle(self._db, _write, label="operation step")
+        persist_step(
+            self._db, self, step=step, message=message, data=data, processed=processed, total=total
+        )
 
     def to_envelope(self) -> dict[str, Any]:
         """Serialize operation state to a response envelope."""

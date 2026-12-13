@@ -761,7 +761,7 @@ def fill_frontier_vectors(
             or ((paper.get("embedding") or {}).get("model"))
             or semantic_scholar.S2_SPECTER2_MODEL
         ).strip()
-        bare = _strip_lookup_prefix(requested_id)
+        bare = semantic_scholar.strip_s2_lookup_prefix(requested_id)
         s2_id = str(paper.get("paperId") or "").strip()
         # A refused vector is not written: the lead stays without it (logged).
         blob = _frontier_vector_blob(bare, vector, model)
@@ -1326,7 +1326,3 @@ def _vector_failure_writes(
         (_FRONTIER_VECTOR_FAILURE_SQL, (observed_at if terminal else None, reason, observed_at, key))
         for key in frontier_keys
     ]
-
-
-def _strip_lookup_prefix(identifier: str) -> str:
-    return semantic_scholar.strip_s2_lookup_prefix(identifier)

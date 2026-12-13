@@ -44,15 +44,36 @@ def _read_raw(conn: sqlite3.Connection, key: str) -> str | None:
         raise
 
 
-def get_idle_wait_minutes(conn: sqlite3.Connection) -> int:
-    """Configured idle-wait in minutes (0 = run as soon as nothing else is active)."""
-    raw = _read_raw(conn, IDLE_WAIT_MINUTES_KEY)
+def _read_count(conn: sqlite3.Connection, key: str, default: int) -> int:
+    """A stored whole-number setting, at least 0.
+
+    Parameters
+    ----------
+    conn : sqlite3.Connection
+        Open database connection.
+    key : str
+        The ``discovery_settings`` key.
+    default : int
+        The shipped value, used when the key is missing or not a number.
+
+    Returns
+    -------
+    int
+        The stored value, truncated to a whole number and clamped at 0.
+    """
+    raw = _read_raw(conn, key)
     if raw is None:
-        return DEFAULT_IDLE_WAIT_MINUTES
+        return default
+    # A value typed as "2.5" or "3" is read through float, then truncated.
     try:
         return max(0, int(float(raw)))
     except (TypeError, ValueError):
-        return DEFAULT_IDLE_WAIT_MINUTES
+        return default
+
+
+def get_idle_wait_minutes(conn: sqlite3.Connection) -> int:
+    """Configured idle-wait in minutes (0 = run as soon as nothing else is active)."""
+    return _read_count(conn, IDLE_WAIT_MINUTES_KEY, DEFAULT_IDLE_WAIT_MINUTES)
 
 
 def get_idle_wait_seconds(conn: sqlite3.Connection) -> float:
@@ -62,10 +83,4 @@ def get_idle_wait_seconds(conn: sqlite3.Connection) -> float:
 
 def get_reserved_api_calls(conn: sqlite3.Connection) -> int:
     """Configured number of provider calls a BACKGROUND op leaves for the user."""
-    raw = _read_raw(conn, RESERVED_API_CALLS_KEY)
-    if raw is None:
-        return DEFAULT_RESERVED_API_CALLS
-    try:
-        return max(0, int(float(raw)))
-    except (TypeError, ValueError):
-        return DEFAULT_RESERVED_API_CALLS
+    return _read_count(conn, RESERVED_API_CALLS_KEY, DEFAULT_RESERVED_API_CALLS)

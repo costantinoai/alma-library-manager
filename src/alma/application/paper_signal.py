@@ -37,6 +37,7 @@ import threading
 from dataclasses import dataclass, field
 from datetime import datetime
 
+from alma.application.author_signal import library_centroid
 from alma.application.signal_projection import load_paper_verdicts
 from alma.core.scoring_math import age_decay, clamp, days_since, redistributed_composite
 from alma.core.sql_helpers import (
@@ -112,7 +113,9 @@ def load_library_state(db: sqlite3.Connection) -> LibraryState:
         logger.debug("active embedding model unavailable", exc_info=True)
         state.model = ""
 
-    state.centroid = _load_library_centroid(db, state.model)
+    # The Library's embedding direction has one owner, shared with the author signal.
+    centroid, _dim = library_centroid(db, state.model)
+    state.centroid = None if centroid is None else centroid.astype("float32")
     state.topic_weights = _load_library_topic_weights(db)
 
     if state.centroid is not None:
@@ -120,45 +123,6 @@ def load_library_state(db: sqlite3.Connection) -> LibraryState:
             db, state.model, state.centroid
         )
     return state
-
-
-def _load_library_centroid(db: sqlite3.Connection, model: str):
-    """Mean active-model SPECTER2 vector over Library papers."""
-
-    if not model:
-        return None
-    try:
-        import numpy as np
-    except ImportError:
-        return None
-    try:
-        rows = db.execute(
-            f"""
-            SELECT pe.embedding AS embedding
-            FROM publication_embeddings pe
-            JOIN papers p ON p.id = pe.paper_id
-            WHERE {taste_paper_sql('p')} AND pe.model = ?
-              AND {standalone_paper_sql('p')}
-            """,
-            (model,),
-        ).fetchall()
-    except sqlite3.OperationalError as exc:
-        if not is_missing_table(exc):
-            raise
-        return None
-    from alma.core.vector_blob import decode_vectors_uniform
-
-    # Use the uniform-dim decoder so any legacy float32 row gets
-    # auto-rescued at the byte-length boundary and any genuinely
-    # mismatched row is dropped instead of crashing the np.stack.
-    matrix, _ = decode_vectors_uniform(row["embedding"] for row in rows)
-    if matrix.size == 0:
-        return None
-    centroid = np.mean(matrix, axis=0)
-    norm = float(np.linalg.norm(centroid))
-    if norm <= 0.0:
-        return None
-    return (centroid / norm).astype(np.float32)
 
 
 def _load_library_topic_weights(db: sqlite3.Connection) -> dict[str, float]:

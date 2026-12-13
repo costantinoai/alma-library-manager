@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import re
 import sqlite3
@@ -34,6 +33,7 @@ from alma.core.redaction import redact_sensitive_data, redact_sensitive_text
 from alma.core.settings_helpers import upsert_discovery_setting
 from alma.core.sql_helpers import standalone_paper_sql, table_exists
 from alma.core.time import utcnow
+from alma.core.utils import json_loads
 from alma.discovery.defaults import bounded_int, read_discovery_setting, read_discovery_settings
 from alma.openalex.work_types import proposed_work_type_sql
 
@@ -162,20 +162,6 @@ def prune_feed_items_for_missing_monitors(db: sqlite3.Connection) -> int:
         """
     )
     return int(cursor.rowcount or 0)
-
-
-def _parse_json_dict(raw: object) -> dict:
-    if isinstance(raw, dict):
-        return raw
-    if isinstance(raw, str) and raw.strip():
-        try:
-            value = json.loads(raw)
-        except ValueError:
-            # A stored field that is not JSON reads as empty; say so once per read.
-            logger.warning("Feed JSON field unreadable, read as empty: %.80s", raw)
-            return {}
-        return value if isinstance(value, dict) else {}
-    return {}
 
 
 def _candidate_partial_dates(candidate: dict) -> list:
@@ -2896,7 +2882,7 @@ def _map_feed_row(
         "status": row["status"],
         "signal_value": int(row["signal_value"] or 0),
         "is_new": is_new,
-        "score_breakdown": _parse_json_dict(row["score_breakdown"]),
+        "score_breakdown": json_loads(row["score_breakdown"], dict_only=True),
         "paper": {
             "id": row["p_id"],
             "title": row["p_title"] or "",

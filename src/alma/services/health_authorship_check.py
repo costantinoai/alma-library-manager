@@ -47,7 +47,7 @@ from typing import Any
 from alma.core.author_names import same_person_name
 from alma.core.db_write import write_section
 from alma.core.paper_tiers import full_tier_sql
-from alma.openalex.client import normalize_openalex_work_id
+from alma.core.utils import bare_openalex_work_id
 from alma.openalex.http import get_client
 from alma.services.corpus_rehydrate import METADATA_PURPOSE, write_ledger
 
@@ -100,7 +100,7 @@ def _rows_key(
     counts, or finding the work id later, makes the paper a candidate again.
     """
     ids = sorted(str(a or "").strip().upper() for a in author_ids)
-    work = normalize_openalex_work_id(str(work_id or "")).strip().upper()
+    work = bare_openalex_work_id(str(work_id or "")).strip().upper()
     digest = hashlib.sha1(
         (work + "|" + _ID_SEP.join(ids)).encode("utf-8")
     ).hexdigest()[:16]
@@ -345,7 +345,7 @@ def _gather(conn: sqlite3.Connection, client: Any, row: dict[str, Any]) -> dict[
         [aid for aid, _ in stored],
         row["openalex_id"],
     )
-    work_id = normalize_openalex_work_id(str(row["openalex_id"] or ""))
+    work_id = bare_openalex_work_id(str(row["openalex_id"] or ""))
     if not work_id:
         return {**row, "key": key, "verdict": NO_OPENALEX, "strangers": 0,
                 "reason": f"{NO_OPENALEX}:no_work_id"}
@@ -353,7 +353,7 @@ def _gather(conn: sqlite3.Connection, client: Any, row: dict[str, Any]) -> dict[
     children: list[tuple[set[str], set[str]]] = []
     if truth is not None and (truth[0] or truth[1]):
         child_ids = [
-            normalize_openalex_work_id(str(r["openalex_id"] or ""))
+            bare_openalex_work_id(str(r["openalex_id"] or ""))
             for r in conn.execute(
                 "SELECT openalex_id FROM papers WHERE canonical_paper_id = ? AND id <> ?",
                 (row["paper_id"], row["paper_id"]),

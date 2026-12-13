@@ -28,35 +28,19 @@ from alma.core.paper_groups import (
 )
 from alma.core.scholar_access import ScholarIntent, scholarly_client
 from alma.core.utils import (
-    normalize_doi as _normalize_doi,
-)
-from alma.core.utils import (
+    bare_openalex_work_id,
     normalize_openalex_id,
     normalize_orcid,
     utcnow_iso,
+)
+from alma.core.utils import (
+    normalize_doi as _normalize_doi,
 )
 from alma.openalex.http import get_client
 from alma.openalex.work_types import keep_ingested_works, with_ingested_work_types
 
 logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
-
-
-def normalize_openalex_work_id(work_id: str) -> str:
-    """Normalize an OpenAlex work ID by stripping URL prefixes."""
-    if not work_id:
-        return work_id
-    wid = work_id.strip()
-    for prefix in (
-        "https://openalex.org/",
-        "http://openalex.org/",
-        "openalex.org/",
-    ):
-        if wid.lower().startswith(prefix.lower()):
-            return wid[len(prefix):].rstrip("/")
-    if wid.startswith("http"):
-        return wid.rstrip("/").split("/")[-1]
-    return wid
 
 
 def _work_id_to_int(work_id: str) -> int | None:
@@ -67,7 +51,7 @@ def _work_id_to_int(work_id: str) -> int | None:
     silently drop those rows rather than corrupting the references
     table with sentinel values.
     """
-    norm = normalize_openalex_work_id(work_id or "")
+    norm = bare_openalex_work_id(work_id or "")
     if not norm or len(norm) < 2 or norm[0] not in ("W", "w"):
         return None
     try:
@@ -405,11 +389,11 @@ def work_belongs_to_paper(conn: sqlite3.Connection, paper_id: str, work_id: str 
     and passes. Polluted author tables (one paper holding 200+ authors of other
     works) are what this stops from growing.
     """
-    want = normalize_openalex_work_id(str(work_id or "").strip()).upper()
+    want = bare_openalex_work_id(str(work_id or "").strip()).upper()
     if not want:
         return True
     row = conn.execute("SELECT openalex_id FROM papers WHERE id = ?", (paper_id,)).fetchone()
-    have = normalize_openalex_work_id(str((row[0] if row else "") or "").strip()).upper()
+    have = bare_openalex_work_id(str((row[0] if row else "") or "").strip()).upper()
     return not have or have == want
 
 
@@ -433,7 +417,7 @@ def _write_authorships(
         mark_authorships_incomplete,
     )
 
-    wid = normalize_openalex_work_id(str(work_id or "").strip()).lower()
+    wid = bare_openalex_work_id(str(work_id or "").strip()).lower()
     lookup_key = f"openalex:{wid}" if wid else ""
     if incomplete:
         stored = conn.execute(
@@ -552,7 +536,7 @@ def _stamp_no_references(conn: sqlite3.Connection, paper_id: str, work_id: str) 
         conn,
         paper_id=paper_id,
         source=_REFERENCES_SOURCE,
-        lookup_key=normalize_openalex_work_id(str(work_id)),
+        lookup_key=bare_openalex_work_id(str(work_id)),
         status="terminal_no_match",
         reason="no_references",
         fields_filled=[],
@@ -1047,7 +1031,7 @@ def fetch_works_outcome(
     def key_of(value: str) -> str:
         if by == "doi":
             return (_norm_doi(value) or "").lower()
-        return normalize_openalex_work_id(str(value or "")).upper()
+        return bare_openalex_work_id(str(value or "")).upper()
 
     requested: dict[str, str] = {}  # normalised key -> the caller's own string
     for raw in ids:
@@ -1194,7 +1178,7 @@ def batch_fetch_works_by_openalex_ids(
     outcome callers that record a "no match" must use.
     """
     outcome = fetch_works_outcome(work_ids, by="openalex_id", batch_size=batch_size, max_workers=max_workers)
-    return {normalize_openalex_work_id(k).upper(): w for k, w in outcome.rows_by_requested_id.items()}
+    return {bare_openalex_work_id(k).upper(): w for k, w in outcome.rows_by_requested_id.items()}
 
 
 def batch_fetch_referenced_works_for_openalex_ids(
@@ -1206,7 +1190,7 @@ def batch_fetch_referenced_works_for_openalex_ids(
     clean_ids: list[str] = []
     seen: set[str] = set()
     for wid in work_ids:
-        value = normalize_openalex_work_id(wid or "")
+        value = bare_openalex_work_id(wid or "")
         key = value.lower()
         if not value or key in seen:
             continue
@@ -1235,11 +1219,11 @@ def batch_fetch_referenced_works_for_openalex_ids(
             if resp.status_code == 200:
                 out: dict[str, list[str]] = {}
                 for work in (resp.json() or {}).get("results") or []:
-                    work_id = normalize_openalex_work_id(str(work.get("id") or ""))
+                    work_id = bare_openalex_work_id(str(work.get("id") or ""))
                     if not work_id:
                         continue
                     ref_ids = [
-                        normalize_openalex_work_id(str(ref_id or ""))
+                        bare_openalex_work_id(str(ref_id or ""))
                         for ref_id in (work.get("referenced_works") or [])
                     ]
                     out[work_id] = [ref_id for ref_id in ref_ids if ref_id]
@@ -1340,7 +1324,7 @@ def backfill_missing_publication_references(
 
     openalex_to_papers: dict[str, list[str]] = {}
     for row in rows:
-        openalex_id = normalize_openalex_work_id(str(row["openalex_id"] or ""))
+        openalex_id = bare_openalex_work_id(str(row["openalex_id"] or ""))
         paper_id = str(row["id"] or "").strip()
         if not openalex_id or not paper_id:
             continue
@@ -1565,7 +1549,7 @@ def complete_capped_authorships(works: list[dict]) -> list[dict]:
     still_capped = 0
     for index in capped:
         listed = works[index]
-        work_id = normalize_openalex_work_id(str(listed.get("id") or ""))
+        work_id = bare_openalex_work_id(str(listed.get("id") or ""))
         full: dict | None = None
         if work_id:
             try:
@@ -1607,7 +1591,7 @@ def fetch_citing_works_for_openalex_id(
     request (transport, timeout, other status, malformed answer) raises
     `SourceRequestError`; network-off and quota refusals propagate.
     """
-    normalized = normalize_openalex_work_id(work_id or "")
+    normalized = bare_openalex_work_id(work_id or "")
     if not normalized:
         return []
     bounded = max(1, min(int(limit or 30), 200))
@@ -1651,7 +1635,7 @@ def fetch_referenced_works_for_openalex_id(
     references. A failed request for the seed or any target raises
     `SourceRequestError`; network-off and quota refusals propagate.
     """
-    normalized = normalize_openalex_work_id(work_id or "")
+    normalized = bare_openalex_work_id(work_id or "")
     if not normalized:
         return []
     what = f"OpenAlex references of {normalized}"
@@ -1668,7 +1652,7 @@ def fetch_referenced_works_for_openalex_id(
     raw_refs = seed.get("referenced_works") if isinstance(seed, dict) else None
     if not isinstance(raw_refs, list):
         raise SourceRequestError(f"{what}: no referenced_works list", source="openalex")
-    ref_ids = [r for r in (normalize_openalex_work_id(str(ref or "")) for ref in raw_refs) if r]
+    ref_ids = [r for r in (bare_openalex_work_id(str(ref or "")) for ref in raw_refs) if r]
     if not ref_ids:
         return []
     bounded = max(1, min(int(limit or 30), 200))
@@ -1884,9 +1868,9 @@ def _normalize_work(w: dict) -> dict:
         "keywords": keywords,
         "referenced_works": (
             [
-                normalize_openalex_work_id(str(ref_id or ""))
+                bare_openalex_work_id(str(ref_id or ""))
                 for ref_id in ((w or {}).get("referenced_works") or [])
-                if normalize_openalex_work_id(str(ref_id or ""))
+                if bare_openalex_work_id(str(ref_id or ""))
             ]
             if "referenced_works" in (w or {})
             else None

@@ -303,6 +303,69 @@ def apply_canonical_topics(conn: sqlite3.Connection, plan: dict[str, list[tuple]
 # ============================================================================
 
 
+def ensure_topic(
+    conn: sqlite3.Connection, topic_id: str, canonical: str, normalized: str, now: str
+) -> None:
+    """Create a manual topic row unless one with this id exists. The caller owns the unit.
+
+    Parameters
+    ----------
+    conn : sqlite3.Connection
+        Open connection, inside the caller's write.
+    topic_id, canonical, normalized : str
+        The topic's id, display name and normalised name.
+    now : str
+        ISO timestamp stamped as ``created_at``.
+    """
+    conn.execute(
+        """INSERT OR IGNORE INTO topics (topic_id, canonical_name, normalized_name, source, created_at)
+           VALUES (?, ?, ?, 'manual', ?)""",
+        (topic_id, canonical, normalized, now),
+    )
+
+
+def add_topic_alias(
+    conn: sqlite3.Connection, topic_id: str, raw_term: str, normalized: str, now: str
+) -> None:
+    """Record a manual alias of a topic unless the term is already an alias. The caller owns the unit.
+
+    Parameters
+    ----------
+    conn : sqlite3.Connection
+        Open connection, inside the caller's write.
+    topic_id : str
+        The topic the alias names.
+    raw_term, normalized : str
+        The alias as typed and normalised.
+    now : str
+        ISO timestamp stamped as ``created_at``.
+    """
+    conn.execute(
+        """INSERT OR IGNORE INTO topic_aliases (topic_id, raw_term, normalized_term, source, confidence, created_at)
+           VALUES (?, ?, ?, 'manual', 1.0, ?)""",
+        (topic_id, raw_term, normalized, now),
+    )
+
+
+def link_unclaimed_terms(conn: sqlite3.Connection, topic_id: str, normalized: str) -> None:
+    """Point the paper terms no topic claims yet, spelled ``normalized``, at a topic.
+
+    Parameters
+    ----------
+    conn : sqlite3.Connection
+        Open connection, inside the caller's write.
+    topic_id : str
+        The topic that claims the terms.
+    normalized : str
+        The normalised term, compared with each stored term lower-cased and trimmed.
+    """
+    conn.execute(
+        "UPDATE publication_topics SET topic_id = ? WHERE topic_id IS NULL AND LOWER(TRIM(term)) = ?",
+        (topic_id, normalized),
+    )
+
+
+
 def merge_topics(
     conn: sqlite3.Connection,
     keep_topic_id: str,

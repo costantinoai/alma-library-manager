@@ -16,16 +16,17 @@ from alma.core.concurrency import bounded_thread_pool
 from alma.core.db_write import run_write_unit
 from alma.core.fetch_outcome import SourceRequestError
 from alma.core.network_policy import ExternalAccessError
-from alma.core.resolution import arxiv_doi
+from alma.core.resolution import arxiv_doi, extract_arxiv_id
 from alma.core.time import utcnow
 from alma.core.utils import (
+    bare_openalex_work_id,
     is_doi_shaped,
     normalize_doi,
 )
 from alma.discovery import similarity as sim_module
 from alma.discovery.defaults import read_discovery_settings
 from alma.discovery.engine import (
-    build_preference_profile,
+    compute_preference_profile,
     get_library_papers,
     get_rated_publications,
     publication_text,
@@ -40,7 +41,6 @@ from alma.openalex.client import (
     _ensure_schema,
     _normalize_work,
     author_works_filter,
-    normalize_openalex_work_id,
     search_authors,
 )
 from alma.openalex.http import get_client
@@ -50,7 +50,6 @@ logger = logging.getLogger(__name__)
 
 _OA_WORK_RE = re.compile(r"(?:https?://)?(?:www\.)?openalex\.org/(W\d+)", re.IGNORECASE)
 _DOI_RE = re.compile(r"(10\.\d{4,9}/[-._;()/:A-Z0-9]+)", re.IGNORECASE)
-_ARXIV_RE = re.compile(r"(?:arxiv(?:\.org)?(?:/abs|/pdf)?/?)?(\d{4}\.\d{4,5})(?:v\d+)?", re.IGNORECASE)
 
 
 def _extract_openalex_work_id(text: str) -> str | None:
@@ -100,19 +99,6 @@ def _extract_doi(text: str) -> str | None:
     if m:
         return normalize_doi(m.group(1))
     return None
-
-
-def _extract_arxiv_doi(text: str) -> str | None:
-    raw = (text or "").strip()
-    if not raw:
-        return None
-    m = _ARXIV_RE.search(raw)
-    if not m:
-        return None
-    arxiv_id = m.group(1)
-    if not arxiv_id:
-        return None
-    return arxiv_doi(arxiv_id)
 
 
 def _seed_sibling_resolve_cache(work: dict, resp) -> None:
@@ -179,7 +165,7 @@ def _fetch_work_by_openalex_id(openalex_work_id: str) -> dict | None:
     # `https://openalex.org/W…` URL), and the canonical path is also what
     # `_seed_sibling_resolve_cache` keys, so a preview-resolved work is a
     # guaranteed cache hit here.
-    wid = normalize_openalex_work_id((openalex_work_id or "").strip()).upper()
+    wid = bare_openalex_work_id((openalex_work_id or "").strip()).upper()
     if not wid:
         return None
     return _fetch_work(wid)
@@ -456,9 +442,10 @@ def _resolve_raw_work_for_query(query: str) -> tuple[dict | None, str]:
         if work:
             return work, "doi"
 
-    arxiv_doi = _extract_arxiv_doi(q)
-    if arxiv_doi:
-        work = _fetch_work_by_doi(arxiv_doi)
+    # An arXiv id in the text (the one extractor) names its DataCite DOI.
+    arxiv_id = extract_arxiv_id(q)
+    if arxiv_id:
+        work = _fetch_work_by_doi(arxiv_doi(arxiv_id))
         if work:
             return work, "arxiv"
 
@@ -489,7 +476,7 @@ def _build_personal_scorer(db: sqlite3.Connection):
         positive = get_library_papers(db)
         negative = []
 
-    preference_profile = build_preference_profile(
+    preference_profile = compute_preference_profile(
         db,
         positive,
         negative,

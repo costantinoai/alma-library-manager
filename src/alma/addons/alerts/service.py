@@ -13,6 +13,7 @@ from alma.core.db_write import write_section
 from alma.core.redaction import redact_sensitive_text
 from alma.core.sql_helpers import standalone_paper_sql, table_exists
 from alma.core.time import utcnow
+from alma.core.utils import json_loads
 
 logger = logging.getLogger(__name__)
 
@@ -248,7 +249,7 @@ def list_history(
     out: list[dict] = []
     for row in rows:
         rd = dict(row)
-        pubs = _loads(rd.get("publications"))
+        pubs = json_loads(rd.get("publications"))
         out.append(
             {
                 "id": rd["id"],
@@ -596,7 +597,7 @@ def _existing_rule_identities(db: sqlite3.Connection) -> set[tuple[str, str]]:
     """Identities of every stored rule, for filtering template suggestions."""
     identities: set[tuple[str, str]] = set()
     for row in db.execute("SELECT rule_type, rule_config FROM alert_rules").fetchall():
-        config = _loads(row["rule_config"])
+        config = json_loads(row["rule_config"])
         identity = _rule_identity(
             str(row["rule_type"] or ""), config if isinstance(config, dict) else {}
         )
@@ -891,7 +892,7 @@ def _gather_digest_matches(
     Dedup is per (alert, channel) — a paper delivered on one channel stays
     eligible for another until that channel actually receives it.
     """
-    channels = _loads(alert["channels"]) or []
+    channels = json_loads(alert["channels"]) or []
     rule_rows = _get_assigned_enabled_rules(alert["id"], db)
 
     # Cold-start watermark (D-AL-9): the alert "starts caring" from the
@@ -1035,7 +1036,7 @@ async def evaluate_digest(
         return None
 
     alert = dict(alert_row)
-    channels = _loads(alert["channels"]) or []
+    channels = json_loads(alert["channels"]) or []
     rule_rows, unique_papers, new_by_channel = _gather_digest_matches(db, alert)
 
     from alma.plugins.registry import get_plugin_registry
@@ -1095,7 +1096,7 @@ def dry_run_digest(db: sqlite3.Connection, digest_id: str) -> dict | None:
         return None
 
     alert = dict(alert_row)
-    channels = _loads(alert["channels"]) or []
+    channels = json_loads(alert["channels"]) or []
     rule_rows, unique_papers, new_by_channel = _gather_digest_matches(db, alert)
 
     # Union across channels, first-seen order — what at least one channel
@@ -1163,7 +1164,7 @@ def build_alert_response(
             str(alert_row["id"])
         )
     schedule = alert_row["schedule"]
-    schedule_config = _loads(alert_row.get("schedule_config"))
+    schedule_config = json_loads(alert_row.get("schedule_config"))
     upcoming = next_slot(
         schedule,
         schedule_config if isinstance(schedule_config, dict) else {},
@@ -1172,7 +1173,7 @@ def build_alert_response(
     return {
         "id": alert_row["id"],
         "name": alert_row["name"],
-        "channels": _loads(alert_row["channels"]) or [],
+        "channels": json_loads(alert_row["channels"]) or [],
         "schedule": schedule,
         "schedule_config": schedule_config,
         "format": alert_row.get("format", "grouped"),
@@ -1193,8 +1194,8 @@ def _to_rule_dict(row: sqlite3.Row | dict) -> dict:
         "id": data["id"],
         "name": data["name"],
         "rule_type": data["rule_type"],
-        "rule_config": _loads(data["rule_config"]) or {},
-        "channels": _loads(data["channels"]) or [],
+        "rule_config": json_loads(data["rule_config"]) or {},
+        "channels": json_loads(data["channels"]) or [],
         "enabled": bool(data["enabled"]),
         "created_at": data["created_at"],
     }
@@ -1326,7 +1327,7 @@ def _evaluate_rule(
     """
     rule_type = str(rule_row.get("rule_type") or "").strip()
     config = (
-        _loads(rule_row.get("rule_config"))
+        json_loads(rule_row.get("rule_config"))
         if isinstance(rule_row.get("rule_config"), str)
         else rule_row.get("rule_config")
     )
@@ -1627,13 +1628,3 @@ def _evaluate_rule(
     return []
 
 
-def _loads(value: str | None) -> object | None:
-    if not value:
-        return None
-    try:
-        return json.loads(value)
-    except ValueError:
-        # A stored JSON column that does not parse reads as unset; the warning
-        # names it so a corrupt row is visible instead of silently empty.
-        logger.warning("Alert JSON column does not parse; read as unset: %.80r", value)
-        return None

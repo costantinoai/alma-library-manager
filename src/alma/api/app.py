@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from alma.api.compression import MediaAwareGZipMiddleware
-from alma.api.deps import get_db, get_plugin_registry, open_db_connection, require_addon
+from alma.api.deps import get_db, open_db_connection, require_addon
 from alma.api.models import HealthResponse, StatisticsResponse, VersionResponse
 from alma.api.origin_guard import (
     OriginGuardMiddleware,
@@ -67,6 +67,7 @@ from alma.core.fetch_outcome import SourceRequestError
 from alma.core.logging import setup_logging
 from alma.core.network_policy import ExternalAccessError
 from alma.core.sql_helpers import standalone_paper_sql
+from alma.plugins.registry import get_plugin_registry
 from alma.version import get_app_version
 
 logger = logging.getLogger(__name__)

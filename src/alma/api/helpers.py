@@ -3,9 +3,11 @@
 Consolidates common utilities previously duplicated across route files.
 """
 
+import itertools
 import json
 import logging
 import sqlite3
+from collections.abc import Callable
 from typing import Any
 
 from fastapi import HTTPException, status
@@ -62,26 +64,6 @@ def row_to_paper_response(row: sqlite3.Row) -> PaperResponse:
         display_keywords = format_keywords_for_display(data.get("keywords"))
         data["keywords"] = display_keywords or None
     return PaperResponse(**data)
-
-
-def json_loads(value: Any) -> Any:
-    """Parse a stored JSON string; a string that does not parse reads as None.
-
-    The failure is logged as a warning naming the value, so a corrupt column
-    shows up in the log instead of reading silently as empty.
-    """
-
-    if value is None:
-        return None
-    if isinstance(value, (dict, list)):
-        return value
-    if not isinstance(value, str):
-        return None
-    try:
-        return json.loads(value)
-    except ValueError:
-        logger.warning("Stored JSON value does not parse; read as None: %.80r", value)
-        return None
 
 
 def normalize_topic_term(term: str) -> str:
@@ -154,3 +136,34 @@ class ActivityJobContext:
             payload["total"] = total
         set_job_status(self.job_id, **payload)
         add_job_log(self.job_id, message, level=level, step=step, data=data)
+
+
+def phase_progress(job_id: str, total: int) -> Callable[..., None]:
+    """A progress reporter for a job that runs ``total`` numbered phases.
+
+    Each call marks the next phase done: the job's status row shows
+    ``processed=phase`` of ``total`` with the message, and Activity gets one
+    log line with the step name and its data.
+
+    Parameters
+    ----------
+    job_id : str
+        The background job to report on.
+    total : int
+        How many phases the job runs.
+
+    Returns
+    -------
+    callable
+        ``report(step, message, data=None)``.
+    """
+    from alma.api.scheduler import add_job_log, set_job_status
+
+    phases = itertools.count(1)
+
+    def report(step: str, message: str, data: dict[str, Any] | None = None) -> None:
+        phase = next(phases)
+        set_job_status(job_id, status="running", processed=phase, total=total, message=message)
+        add_job_log(job_id, message, step=step, data=data)
+
+    return report

@@ -263,3 +263,46 @@ def persist_operation_log(
             json_dumps_safe(redact_sensitive_data(data or {})),
         ),
     )
+
+
+def persist_step(
+    db: sqlite3.Connection,
+    ctx: OperationContext,
+    *,
+    step: str,
+    message: str,
+    level: str = "INFO",
+    data: dict[str, Any] | None = None,
+    processed: int | None = None,
+    total: int | None = None,
+) -> None:
+    """Write an operation's status snapshot and one log line as one gated unit.
+
+    The one step write of a synchronous operation: its intermediate steps
+    (``OperationContext.log_step``) and its lifecycle edges
+    (``OperationRunner``) both go through it.
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        The request's own connection.
+    ctx : OperationContext
+        The operation whose status row is upserted.
+    step, message, level, data
+        The log line (``persist_operation_log``).
+    processed, total : int or None
+        Progress counts for the status row, when known.
+    """
+
+    def _write() -> None:
+        persist_operation_status(db, ctx, processed=processed, total=total)
+        persist_operation_log(
+            db,
+            operation_id=ctx.operation_id,
+            level=level,
+            step=step,
+            message=message,
+            data=data,
+        )
+
+    write_lifecycle(db, _write, label=f"operation {step}")
