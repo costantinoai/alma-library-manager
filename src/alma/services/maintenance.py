@@ -19,8 +19,9 @@ manual job already in flight.
 
 Pure orchestration + reads — no new tables. Per-task config lives in
 ``discovery_settings`` under three separated, validated keys:
-``maintenance.<key>.auto_enabled`` (idle-healer opt-in; never true for a
-destructive task), ``maintenance.<key>.auto_daily_cap`` (unattended units per
+``maintenance.<key>.auto_enabled`` (the task's override of the "Keep my data
+repaired" switch ``maintenance.auto_repair_enabled``; absent while the task
+follows it; never true for a destructive task), ``maintenance.<key>.auto_daily_cap`` (unattended units per
 UTC day) and ``maintenance.<key>.remembered_manual_limit`` (the visible Run-now
 default). The size of an upstream request is the task's own, not a setting.
 The ambiguous legacy ``enabled`` / ``daily_cap`` / ``batch_size`` keys are
@@ -1301,6 +1302,8 @@ REGISTRY: dict[str, MaintenanceTask] = {
             default_auto_daily_cap=1_000,
             auto_chunk_size=500,
             destructive=False,
+            # Merges paper rows: unattended only with its own override.
+            follows_auto_repair=False,
         ),
         MaintenanceTask(
             key="authorship_check",
@@ -1362,6 +1365,8 @@ REGISTRY: dict[str, MaintenanceTask] = {
             # An enrichment lookup, not a defect: its backlog is pipeline work.
             # Without this it read "2,550 structural issue(s)" (prod, 2026-11-01).
             routine=True,
+            # Its answers merge paper rows: unattended only with its own override.
+            follows_auto_repair=False,
         ),
         MaintenanceTask(
             key="collapse_duplicate_identity",
@@ -1723,13 +1728,51 @@ def pause_task_by_operation_key(
     return (task, set_task_user_pause(conn, task, hours=hours))
 
 
-def get_task_auto_enabled(conn: sqlite3.Connection, task: MaintenanceTask) -> bool:
+#: The "Keep my data repaired" switch: every safe repair may run while the app
+#: is idle. Off until the user (or onboarding) turns it on.
+AUTO_REPAIR_KEY = "maintenance.auto_repair_enabled"
+
+_TRUTHY = {"1", "true", "yes", "on"}
+
+
+def get_auto_repair_enabled(conn: sqlite3.Connection) -> bool:
+    """The master switch, ``False`` while unset."""
+    return str(_read_raw_setting(conn, AUTO_REPAIR_KEY) or "").strip().lower() in _TRUTHY
+
+
+def set_auto_repair_enabled(conn: sqlite3.Connection, enabled: bool) -> None:
+    """Turn "Keep my data repaired" on or off; per-task overrides stay."""
+    from alma.application.discovery import upsert_setting
+    from alma.core.db_write import run_write_unit
+
+    run_write_unit(
+        conn,
+        lambda: upsert_setting(conn, AUTO_REPAIR_KEY, "true" if enabled else "false"),
+        label="maintenance auto-repair switch",
+    )
+
+
+def get_task_auto_override(conn: sqlite3.Connection, task: MaintenanceTask) -> bool | None:
+    """The task's own on/off, or ``None`` when it follows the master switch."""
     raw = _read_raw_setting(conn, _setting_key(task.key, "auto_enabled"))
     if raw is None:
-        return task.default_auto_enabled
-    enabled = str(raw).strip().lower() in {"1", "true", "yes", "on"}
-    # Safety is structural even if a legacy/bad DB value says otherwise.
-    return enabled and not task.destructive
+        return None
+    return str(raw).strip().lower() in _TRUTHY
+
+
+def get_task_auto_enabled(conn: sqlite3.Connection, task: MaintenanceTask) -> bool:
+    """Whether the idle healer may run ``task`` on its own.
+
+    Precedence: a destructive task never runs on its own; else the task's
+    override decides when it has one; else a task that follows the master
+    switch does what the master says; a task that merges papers stays off.
+    """
+    if task.destructive:
+        return False
+    override = get_task_auto_override(conn, task)
+    if override is not None:
+        return override
+    return task.follows_auto_repair and get_auto_repair_enabled(conn)
 
 
 def _read_validated_int(
@@ -1776,15 +1819,23 @@ def set_task_config(
     conn: sqlite3.Connection,
     task: MaintenanceTask,
     *,
-    auto_enabled: bool | None = None,
+    auto_override: bool | None = None,
+    clear_auto_override: bool = False,
     auto_daily_cap: int | None = None,
     remembered_manual_limit: int | None = None,
 ) -> None:
-    """Persist only validated values; impossible intent is rejected, never clamped."""
+    """Persist only validated values; impossible intent is rejected, never clamped.
+
+    ``auto_override`` sets the task's own on/off over the master switch;
+    ``clear_auto_override`` removes it, so the task follows the master again.
+    """
     from alma.application.discovery import upsert_setting
     from alma.core.db_write import run_write_unit
+    from alma.core.settings_helpers import delete_discovery_settings
 
-    if auto_enabled and task.destructive:
+    if clear_auto_override and auto_override is not None:
+        raise MaintenanceValidationError("Set an override or clear it, not both")
+    if auto_override and task.destructive:
         raise MaintenanceValidationError(f"{task.key} is destructive and cannot be auto-enabled")
     if auto_daily_cap is not None:
         task.validate_auto_daily_cap(auto_daily_cap)
@@ -1795,12 +1846,14 @@ def set_task_config(
             raise MaintenanceValidationError(str(exc).replace("max_items", "manual_limit")) from exc
 
     def _persist() -> None:
-        if auto_enabled is not None:
+        if auto_override is not None:
             upsert_setting(
                 conn,
                 _setting_key(task.key, "auto_enabled"),
-                "true" if auto_enabled else "false",
+                "true" if auto_override else "false",
             )
+        if clear_auto_override:
+            delete_discovery_settings(conn, _setting_key(task.key, "auto_enabled"))
         if auto_daily_cap is not None:
             upsert_setting(conn, _setting_key(task.key, "auto_daily_cap"), str(auto_daily_cap))
         if remembered_manual_limit is not None:
@@ -1834,8 +1887,13 @@ def migrate_maintenance_config(conn: sqlite3.Connection) -> list[dict[str, Any]]
             "daily_cap": _read_raw_setting(conn, _setting_key(task.key, "daily_cap")),
         }
 
-        if _read_raw_setting(conn, _setting_key(task.key, "auto_enabled")) is None:
-            requested = str(legacy["enabled"] or "").strip().lower() in {"1", "true", "yes", "on"}
+        # A legacy opt-in becomes the task's override. Nothing is seeded
+        # otherwise: a task without an override follows the master switch.
+        if (
+            legacy["enabled"] is not None
+            and _read_raw_setting(conn, _setting_key(task.key, "auto_enabled")) is None
+        ):
+            requested = str(legacy["enabled"]).strip().lower() in _TRUTHY
             effective = requested and not task.destructive
             upsert_setting(conn, _setting_key(task.key, "auto_enabled"), "true" if effective else "false")
             if requested != effective:
@@ -2427,8 +2485,11 @@ def describe_task(
         # user changes scope or run limit.
         "eta": budget["eta"],
         "quota": budget["quota"],
+        # What the idle healer will do, and the task's own override (None:
+        # it follows "Keep my data repaired").
         "auto_enabled": get_task_auto_enabled(conn, task),
-        "default_auto_enabled": task.default_auto_enabled,
+        "auto_override": get_task_auto_override(conn, task),
+        "follows_auto_repair": task.follows_auto_repair and not task.destructive,
         # Set when the user manually stopped a background run: automation skips
         # this task until the stamp lapses, they press Resume, or they run it by
         # hand. `auto_enabled` stays as they configured it — the pause is a

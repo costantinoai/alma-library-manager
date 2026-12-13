@@ -111,8 +111,13 @@ dimensions. Each **RepairCard** shows:
   click, sent atomically with Run) and an **auto daily cap** (unattended units
   per UTC day). The size of each upstream request is the operation's own (the
   most the endpoint takes), not a setting. Invalid values are **rejected (422), never silently clamped**.
-  Destructive operations (dedup/merge, orphan GC, library dedup) have **no
-  Auto-repair toggle** and require an explicit confirmation before applying.
+  Destructive operations (dedup/merge, orphan GC, library dedup) **never run
+  on their own** and require an explicit confirmation before applying.
+- **Keep my data repaired**, one switch above the repair groups, lets every
+  safe repair run while you are idle. A repair's own choice, under
+  **Advanced** on its card (on, off, or follow the switch), beats it: turn one
+  off when it fails or is not needed. Repairs that merge papers do not follow
+  the switch; they run on their own only when turned on on their card.
 - A **cost** tag — *local* (your database), *network* (OpenAlex / Crossref /
   Semantic Scholar), or *compute* (local SPECTER2).
 
@@ -228,8 +233,8 @@ The card says so out loud: the auto-repair label reads **(paused)** and a
 lifts the hold immediately. Running the task yourself lifts it too — that is the
 natural "I want this again" gesture — and the stamp lapses on its own after 24 h.
 
-Your **Auto-repair** toggle is deliberately left alone. The cooldown is a
-temporary hold, not a change to the policy you configured, so the switch keeps
+Your auto-repair choice is deliberately left alone. The cooldown is a
+temporary hold, not a change to the policy you configured, so the card keeps
 showing what you chose and the pause line explains why nothing is running right
 now. A sweep the *app* paused to get out of your way writes no cooldown at all —
 that one resumes by itself on the next idle tick.
@@ -258,7 +263,8 @@ GET  /api/v1/insights/diagnostics/sections/operational         # system-componen
 GET  /api/v1/health/operations                                 # ordered stages + recommended_next + ops (status, ETA, config, last run)
 GET  /api/v1/health/operations/{key}/estimate?scope=&dry_run=&batch_size=  # scope/batch-aware count + ETA
 POST /api/v1/health/operations/{key}/run                       # run now — atomic spec { max_items?, target_ids?, scope?, dry_run?, confirmation_token?, plan_fingerprint? }
-POST /api/v1/health/operations/{key}/config                    # { auto_enabled?, auto_daily_cap?, remembered_manual_limit? } — invalid → 422
+POST /api/v1/health/auto-repair                                # { enabled } — the Keep my data repaired switch
+POST /api/v1/health/operations/{key}/config                    # { auto_override? (null: follow the switch), auto_daily_cap?, remembered_manual_limit? } — invalid → 422
 POST /api/v1/health/operations/{key}/resume                    # lift the 24h cooldown a manual stop left on this task
 GET  /api/v1/health/dimensions/{key}/items                     # affected papers (drilldown, paginated)
 ```

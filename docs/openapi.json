@@ -13268,13 +13268,76 @@
         }
       }
     },
+    "/api/v1/health/auto-repair": {
+      "post": {
+        "tags": [
+          "health"
+        ],
+        "summary": "Turn Keep my data repaired on or off",
+        "description": "The master switch of unattended repair. A task's own override still beats it in both directions.",
+        "operationId": "set_auto_repair_api_v1_health_auto_repair_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "x-api-key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AutoRepairRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/health/operations/{key}/config": {
       "post": {
         "tags": [
           "health"
         ],
         "summary": "Configure a maintenance task",
-        "description": "Set the auto-enable flag and/or the daily cap for one task.",
+        "description": "Set or clear the task's auto-repair override and/or its daily cap.",
         "operationId": "set_operation_config_api_v1_health_operations__key__config_post",
         "security": [
           {
@@ -20836,6 +20899,20 @@
         "title": "AuthorTopWorksRequest",
         "description": "Resolve the two most-cited papers for a set of OpenAlex author ids."
       },
+      "AutoRepairRequest": {
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled"
+          }
+        },
+        "type": "object",
+        "required": [
+          "enabled"
+        ],
+        "title": "AutoRepairRequest",
+        "description": "The \"Keep my data repaired\" switch."
+      },
       "BibtexTextImportRequest": {
         "properties": {
           "content": {
@@ -23166,7 +23243,7 @@
       },
       "MaintenanceConfigRequest": {
         "properties": {
-          "auto_enabled": {
+          "auto_override": {
             "anyOf": [
               {
                 "type": "boolean"
@@ -23175,8 +23252,8 @@
                 "type": "null"
               }
             ],
-            "title": "Auto Enabled",
-            "description": "Allow safe idle repair"
+            "title": "Auto Override",
+            "description": "The task's own on/off over 'Keep my data repaired'. Sent as null, it removes the override and the task follows the switch again."
           },
           "auto_daily_cap": {
             "anyOf": [

@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 
-import { getHealthOperations, listPlugins, setMaintenanceConfig, setPluginEnabled } from '@/api/client'
+import { listPlugins, setAutoRepair, setPluginEnabled } from '@/api/client'
 import { ToggleRow } from '@/components/settings/primitives'
 import { Switch } from '@/components/ui/switch'
 import { useAutoRefreshSchedule, AUTO_REFRESH_FALLBACK_HOURS } from '@/hooks/useAutoRefreshSchedule'
@@ -27,7 +27,6 @@ interface BackgroundChoice {
 export function StepBackground({ next, back }: StepContext) {
   const feed = useAutoRefreshSchedule('feed', { quiet: true })
   const discovery = useAutoRefreshSchedule('discovery', { quiet: true })
-  const operations = useQuery({ queryKey: ['onboarding', 'operations'], queryFn: getHealthOperations })
   const plugins = useQuery({ queryKey: ['plugins'], queryFn: listPlugins })
   const openAccessOn = plugins.data?.find((plugin) => plugin.id === 'open_access')?.enabled ?? true
   const [choice, setChoice] = useState<BackgroundChoice>({
@@ -37,10 +36,10 @@ export function StepBackground({ next, back }: StepContext) {
     openAccess: true,
   })
   const [saving, setSaving] = useState(false)
-  const ready = !!feed.schedule && !!discovery.schedule && !!operations.data && !!plugins.data
+  const ready = !!feed.schedule && !!discovery.schedule && !!plugins.data
 
   const apply = async () => {
-    if (!feed.schedule || !discovery.schedule || !operations.data) return
+    if (!feed.schedule || !discovery.schedule) return
     setSaving(true)
     try {
       await feed.saveAsync({
@@ -51,13 +50,10 @@ export function StepBackground({ next, back }: StepContext) {
         enabled: choice.discovery,
         intervalHours: discovery.schedule.intervalHours || AUTO_REFRESH_FALLBACK_HOURS,
       })
-      // One answer for every repair that may run unattended; a destructive
-      // repair never runs on its own, whatever is chosen here.
-      for (const op of operations.data.operations) {
-        if (!op.destructive && op.auto_enabled !== choice.repairs) {
-          await setMaintenanceConfig(op.key, { auto_enabled: choice.repairs })
-        }
-      }
+      // One answer for every repair: the "Keep my data repaired" switch. A
+      // repair's own override on the Health page still beats it, and a
+      // destructive repair never runs on its own.
+      await setAutoRepair(choice.repairs)
       if (openAccessOn !== choice.openAccess) await setPluginEnabled('open_access', choice.openAccess)
       next()
     } catch {
@@ -108,7 +104,7 @@ export function StepBackground({ next, back }: StepContext) {
         {row(
           'repairs',
           'Keep my library data repaired',
-          'Fills missing abstracts, identifiers and vectors while you are idle, within daily caps. Per repair on the Health page.',
+          'Fills missing abstracts, identifiers and vectors while you are idle, within daily caps. The same switch is on the Health page, where one repair can be turned on or off on its own.',
         )}
         {row(
           'openAccess',

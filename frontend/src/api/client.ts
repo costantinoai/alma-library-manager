@@ -510,8 +510,12 @@ export interface MaintenanceOperation {
   quota: ProviderQuotaForecast | null
   /** Run-time controls the card should render (scope select / dry-run preview). */
   params_spec: MaintenanceParamsSpec | null
+  /** Whether the idle healer will run it: its override, else the master switch. */
   auto_enabled: boolean
-  default_auto_enabled: boolean
+  /** The task's own on/off over "Keep my data repaired"; null while it follows it. */
+  auto_override: boolean | null
+  /** False for a destructive task and a task that merges papers: the master switch does not start them. */
+  follows_auto_repair: boolean
   /**
    * ISO timestamp until which automation skips this task because YOU stopped a
    * background run of it by hand — a cooldown, not a policy change, so
@@ -568,6 +572,8 @@ export interface HealthOperationsResponse {
   // verbatim with their labels — no hard-coded task-key grouping/order.
   stages: Array<{ key: string; label: string; order: number; operation_keys: string[] }>
   operations: MaintenanceOperation[]
+  /** "Keep my data repaired": every task without an override follows it. */
+  auto_repair_enabled: boolean
   // Task 37 B/C: live external-API budget + the last credit-limit abort (if any),
   // so the Health card can show remaining OpenAlex credits and report a
   // background sweep that stopped to preserve the user's reserve.
@@ -759,13 +765,21 @@ export function resumeMaintenanceTask(key: string): Promise<MaintenanceOperation
   )
 }
 
+/** A partial task config: only the named fields change. `auto_override: null` removes the override. */
+export interface MaintenanceConfigBody {
+  auto_override?: boolean | null
+  auto_daily_cap?: number
+  remembered_manual_limit?: number
+}
+
+/** Turn "Keep my data repaired" (the master switch of unattended repair) on or off. */
+export function setAutoRepair(enabled: boolean): Promise<{ enabled: boolean }> {
+  return api.post<{ enabled: boolean }>('/health/auto-repair', { enabled })
+}
+
 export function setMaintenanceConfig(
   key: string,
-  body: {
-    auto_enabled?: boolean
-    auto_daily_cap?: number
-    remembered_manual_limit?: number
-  },
+  body: MaintenanceConfigBody,
 ): Promise<MaintenanceOperation> {
   return api.post<MaintenanceOperation>(
     `/health/operations/${encodeURIComponent(key)}/config`,

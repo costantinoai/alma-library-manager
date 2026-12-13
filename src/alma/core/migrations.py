@@ -2666,6 +2666,42 @@ def _m_0089_drop_preprint_server_switches(conn: sqlite3.Connection) -> None:
     )
 
 
+def _m_0090_auto_repair_master(conn: sqlite3.Connection) -> None:
+    """Fold the per-task auto-repair switches into "Keep my data repaired".
+
+    ``maintenance.auto_repair_enabled`` starts on when any task was on. A task
+    whose stored ``maintenance.<key>.auto_enabled`` equals the master loses
+    the row and follows the master; one that differs keeps it as its
+    override, which beats the master.
+    """
+    if not table_exists(conn, "discovery_settings"):
+        return
+    rows = conn.execute(
+        "SELECT key, value FROM discovery_settings "
+        "WHERE key LIKE 'maintenance.%.auto_enabled'"
+    ).fetchall()
+    if not rows:
+        return
+    stored = {
+        str(key): str(value or "").strip().lower() in {"1", "true", "yes", "on"}
+        for key, value in rows
+    }
+    master = any(stored.values())
+    conn.execute(
+        """
+        INSERT INTO discovery_settings (key, value, updated_at)
+        VALUES ('maintenance.auto_repair_enabled', ?, datetime(?))
+        ON CONFLICT(key) DO UPDATE SET
+            value = excluded.value, updated_at = excluded.updated_at
+        """,
+        ("true" if master else "false", utcnow().isoformat()),
+    )
+    conn.executemany(
+        "DELETE FROM discovery_settings WHERE key = ?",
+        [(key,) for key, on in stored.items() if on == master],
+    )
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "papers_columns", _m_0001_papers_columns),
     (2, "papers_status_relabels", _m_0002_papers_status_relabels),
@@ -2756,6 +2792,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (87, "drop_core_source_switches", _m_0087_drop_core_source_switches),
     (88, "drop_ai_python_env", _m_0088_drop_ai_python_env),
     (89, "drop_preprint_server_switches", _m_0089_drop_preprint_server_switches),
+    (90, "auto_repair_master", _m_0090_auto_repair_master),
 ]
 
 #: The schema version a fully-migrated (or freshly-bootstrapped) DB carries.

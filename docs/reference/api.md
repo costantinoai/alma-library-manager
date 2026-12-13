@@ -332,7 +332,8 @@ task keys are listed by `GET /health/operations`; among them `s2_vector`
 | `GET` | `/health/operations` | Every task by stage: pending count, readiness, config, last run |
 | `GET` | `/health/operations/{key}/estimate` | Pending count and ETA for chosen controls; starts nothing |
 | `POST` | `/health/operations/{key}/run` | Run one task now as an Activity job |
-| `POST` | `/health/operations/{key}/config` | Set the task's auto-repair and limits |
+| `POST` | `/health/auto-repair` | Turn Keep my data repaired (the master switch of unattended repair) on or off |
+| `POST` | `/health/operations/{key}/config` | Set or clear the task's auto-repair override, and its limits |
 | `POST` | `/health/operations/{key}/resume` | Lift the cooldown a manual stop put on the task |
 
 ### Activity & operations
