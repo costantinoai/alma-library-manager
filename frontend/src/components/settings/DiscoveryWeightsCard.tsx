@@ -60,9 +60,9 @@ const SOURCE_LABELS: Array<{ key: keyof DiscoverySettings['sources']; label: str
 ]
 
 const RECOMMENDATION_MODES: Array<{ value: string; label: string; description: string }> = [
-  { value: 'explore', label: 'Explore', description: 'About 40% of the deck are edge papers: moderately close to a branch and tied to its seeds by citations. Widest branch spread.' },
-  { value: 'balanced', label: 'Balanced', description: 'About 18% edge papers, the rest core papers closest to each branch. Medium branch spread.' },
-  { value: 'exploit', label: 'Exploit', description: 'Core papers closest to each branch, with about 4% edge papers. Narrowest branch spread.' },
+  { value: 'explore', label: 'Explore', description: 'Widest branch spread: branch searches reach furthest into adjacent areas.' },
+  { value: 'balanced', label: 'Balanced', description: 'Medium branch spread.' },
+  { value: 'exploit', label: 'Exploit', description: 'Narrowest branch spread: branch searches stay closest to their seeds.' },
 ]
 
 // Zod schema — tight enough to validate numeric bounds, loose enough to
@@ -303,9 +303,8 @@ function DiscoverySettingsForm({ saved }: { saved: DiscoverySettings }) {
               </p>
             </SettingsSection>
 
-            {/* Recommendation mode: how much of each deck goes to edge papers,
-                and how far branches spread. Advanced: Balanced is the default
-                and the weights do not depend on it. */}
+            {/* Recommendation mode: how far branches spread. Advanced: Balanced
+                is the default and the weights do not depend on it. */}
             <SettingsSection title="Recommendation Mode (Advanced)" defaultOpen={false}>
               <RadioGroup
                 value={values.recommendation_mode}
@@ -323,9 +322,9 @@ function DiscoverySettingsForm({ saved }: { saved: DiscoverySettings }) {
                 ))}
               </RadioGroup>
               <p className="mt-3 text-xs text-slate-500">
-                Edge papers are moderately close to a branch and cited by, citing
-                with or co-cited with its seeds. Core papers are the closest to
-                each branch. Papers far from every branch are never suggested.
+                The mode sets how far each branch's searches spread; the deck is
+                the ranked papers either way. Papers far from the lens's seeds
+                are never suggested.
               </p>
             </SettingsSection>
 

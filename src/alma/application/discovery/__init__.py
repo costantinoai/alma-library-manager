@@ -48,7 +48,6 @@ from .branch_attribution import attribute_candidate, branch_coverage
 from .branch_identity import branch_structure_report, persist_branch_identities
 from .calibration import ensure_calibration  # also registers the scoring:calibration view
 from .citation_fabric import build_citation_fabric_maps
-from .edge_band import assign_bands
 from .exploration import build_slate
 from .features import FEATURE_SCHEMA_VERSION
 
@@ -337,14 +336,8 @@ def refresh_lens_recommendations(
     limit: int = 50,
     ctx=None,
     rebuild_branches: bool = False,
-    exploration_seed: int | None = None,
 ) -> dict | None:
-    """Queue concurrent lens refreshes behind one local-retrieval work slot.
-
-    ``exploration_seed`` fixes the seeded shuffle that places the deck's edge
-    cards (an evaluation compares settings on the same shuffle); None draws a
-    fresh one.
-    """
+    """Queue concurrent lens refreshes behind one local-retrieval work slot."""
     waiting_since = perf_counter()
     with _LENS_REFRESH_GATE:
         waited_ms = int(round((perf_counter() - waiting_since) * 1000))
@@ -366,7 +359,6 @@ def refresh_lens_recommendations(
             limit=limit,
             ctx=ctx,
             rebuild_branches=rebuild_branches,
-            exploration_seed=exploration_seed,
         )
 
 
@@ -378,7 +370,6 @@ def _refresh_lens_recommendations(
     limit: int = 50,
     ctx=None,
     rebuild_branches: bool = False,
-    exploration_seed: int | None = None,
 ) -> dict | None:
     """Generate per-lens recommendations using 4 retrieval channels."""
     overall_start = perf_counter()
@@ -439,7 +430,7 @@ def _refresh_lens_recommendations(
     base_channel_weights = _normalize_channel_weights(weights)
 
     scoring_settings = read_discovery_settings(db)
-    # The Recommendation Mode's edge share and branch spread, resolved once.
+    # The Recommendation Mode's branch spread, resolved once.
     mode_policy = resolve_mode_policy(scoring_settings)
     channel_weights = base_channel_weights
     # Every lens computes its taste (preference profile + the scoring
@@ -1582,16 +1573,11 @@ def _refresh_lens_recommendations(
             candidate["paper_id"] = paper_id
         eligible_candidates.append(candidate)
 
-    # Each card's band (core, edge, unknown, too far) from its measured closeness
-    # to its branch and seed-linked citations, never from the weights; the mode
-    # fixes how much of the deck goes to edge cards. Probing branches keep their
-    # own small budget; a muted one gets no card.
-    assign_bands(eligible_candidates)
+    # The deck: the ranked cards above the relevance floor, by MMR. Active
+    # branches keep their floor cards; a muted one gets no card.
     slate, slate_summary = build_slate(
         eligible_candidates,
         limit=max(1, limit),
-        policy=mode_policy,
-        random_seed=exploration_seed,
         floor_branch_ids=[
             str(branch["id"]) for branch in resolved_branches if branch.get("is_active")
         ],
@@ -1599,23 +1585,18 @@ def _refresh_lens_recommendations(
     diversity_summary.update(slate_summary)
     log_job_step(
         ctx,
-        "slate_bands",
-        f"Lens '{lens_name}': {slate_summary['edge_filled']} edge cards of "
-        f"{slate_summary['edge_requested']} requested ({mode_policy.mode}), "
-        f"{slate_summary['returned_to_core']} slots returned to core, "
-        f"{slate_summary['too_far_dropped']} too far",
+        "slate_composition",
+        f"Lens '{lens_name}': {slate_summary['ranked_filled']} ranked and "
+        f"{slate_summary['branch_floor_count']} branch-floor cards of "
+        f"{slate_summary['requested_slate_size']} requested, "
+        f"{slate_summary['below_floor_dropped']} below the relevance floor",
         data={
             key: slate_summary[key]
             for key in (
-                "mode",
-                "edge_share",
-                "band_counts",
-                "core_requested",
-                "core_filled",
-                "edge_requested",
-                "edge_filled",
-                "returned_to_core",
-                "too_far_dropped",
+                "requested_slate_size",
+                "ranked_filled",
+                "branch_floor_count",
+                "below_floor_dropped",
             )
         },
     )

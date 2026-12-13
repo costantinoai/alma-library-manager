@@ -287,9 +287,8 @@ independent implementation documented in the second half of this page.)
 ### Recommendation mode
 
 `recommendation_mode` (`balanced` / `explore` / `exploit`) never changes a
-family weight or a score (ranker v16). It sets the share of the deck given to
-edge cards and the branch spread at seed time (`mode_policy.MODE_POLICIES`,
-read by `exploration.build_slate` and
+family weight or a score (ranker v16), nor the deck's composition. It sets the
+branch spread at seed time (`mode_policy.MODE_POLICIES`, read by
 `seed_profile._resolve_branch_temperature`); see the Discovery pipeline page.
 
 ### The prior is a prior

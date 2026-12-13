@@ -82,8 +82,8 @@ the full outcome evaluation and each held-out paper's rank.
 
 The top-K overlap in the report compares works (OpenAlex id, else DOI, else
 normalised title), not row ids: a candidate the refresh adds from outside the
-corpus gets a new id in every copy. The deck draws no card at random: the seed
-per fold only places the edge cards among the edge positions.
+corpus gets a new id in every copy. The deck has no random step, so two variants
+of a fold differ only by their setting.
 
 A lens refresh that raises is a result, not a crash: the report names the
 variant, the fold and the error, keeps that run's database copy for diagnosis,

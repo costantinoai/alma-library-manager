@@ -18,7 +18,7 @@ inputs before it (``pre_refresh.db``) and the exact input of the slate call
    slate or the score lost it (paired replays below).
 3. **Slate policies** on the same captured pool through the real slate
    functions: current, relevance-only (serving order, first K), no branch
-   floors, no safety caps, no MMR diversity, no exploration.
+   floors, no safety caps, no MMR diversity.
 4. **Score ablations:** each family's weight set to zero in turn (the others
    renormalised as the ranker does), relevance-only top K.
 5. **Native baselines** on ``pre_refresh.db`` with the lens's own seeds and the
@@ -43,7 +43,6 @@ from __future__ import annotations
 
 import argparse
 import copy
-import dataclasses
 import functools
 import json
 import pickle
@@ -280,13 +279,9 @@ def run_policy(name: str, captured: dict) -> list[dict]:
                 exploration, "_mmr", functools.partial(exploration._mmr, diversity=0.0)
             )
         ],
-        "no_exploration": [],
     }[name]
     if name == "no_floor":
         kwargs["floor_branch_ids"] = ()
-    if name == "no_exploration":
-        # No edge slots: the whole deck is the core reservation.
-        kwargs["policy"] = dataclasses.replace(kwargs["policy"], edge_share=0.0)
     for patch in patches:
         patch.start()
     try:
@@ -297,7 +292,7 @@ def run_policy(name: str, captured: dict) -> list[dict]:
     return slate
 
 
-POLICIES = ("current", "relevance_only", "no_floor", "no_caps", "no_mmr", "no_exploration")
+POLICIES = ("current", "relevance_only", "no_floor", "no_caps", "no_mmr")
 
 
 def slate_metrics(
