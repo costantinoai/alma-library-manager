@@ -1,7 +1,6 @@
 {
   "backend": "openalex",
   "openalex_email": null,
-  "fetch_full_history": false,
   "from_year": null,
   "slack_channel": null,
   "slack_inbox_channel": null,

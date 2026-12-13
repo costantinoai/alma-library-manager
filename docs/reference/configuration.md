@@ -173,7 +173,6 @@ Auto-created on first run. The committed example is
 {
   "backend": "openalex",
   "openalex_email": null,
-  "fetch_full_history": false,
   "from_year": null,
   "slack_channel": null,
   "id_resolution_semantic_scholar_enabled": true,

@@ -30,9 +30,10 @@ import os
 import re
 import sqlite3
 from datetime import datetime, timezone
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from alma.api.deps import get_current_user, get_db
 from alma.api.helpers import raise_internal
@@ -219,11 +220,12 @@ class SettingsModel(BaseModel):
     openalex_email: str | None = Field(
         None, description="Optional contact email sent with OpenAlex requests"
     )
-    fetch_full_history: bool | None = Field(
-        False, description="Fetch full author history (OpenAlex)"
-    )
-    from_year: int | None = Field(
-        None, description="Fetch from this year onward; ignored if fetch_full_history is true"
+    from_year: StrictInt | Literal["all"] | None = Field(
+        None,
+        description=(
+            "How far back author fetches go: null = the current year, a year = that "
+            'year onward, "all" = the full history (OpenAlex backend only)'
+        ),
     )
     # OpenAlex API key — REQUIRED since 2026-02-13 (the email "polite pool"
     # was discontinued; keyless requests get 100 credits/day then HTTP 409).
@@ -280,10 +282,14 @@ def _read_settings() -> dict:
     return settings
 
 
-def _write_settings(data: dict) -> None:
-    """Write settings using centralized config module."""
+def _write_settings(data: dict, *, nullable: set[str] = frozenset()) -> None:
+    """Write settings using centralized config module.
+
+    ``nullable`` names the keys whose None is a value to store (``from_year``:
+    the current year), not "leave unchanged".
+    """
     # Filter out None values to avoid overwriting with empty data
-    updates = {k: v for k, v in data.items() if v is not None}
+    updates = {k: v for k, v in data.items() if v is not None or k in nullable}
     config_update_settings(updates)
     logger.info("Settings updated via centralized config: %s", list(updates.keys()))
 
@@ -322,7 +328,6 @@ def get_settings():
         backend=raw.get("backend", "openalex"),
         network_access_enabled=bool(raw.get("network_access_enabled", True)),
         openalex_email=raw.get("openalex_email"),
-        fetch_full_history=bool(raw.get("fetch_full_history", False)),
         from_year=raw.get("from_year"),
         openalex_api_key=openalex_api_key_masked,
         semantic_scholar_api_key=semantic_scholar_api_key_masked,
@@ -408,7 +413,6 @@ def update_settings(payload: SettingsModel):
     Notes:
     - `backend` must be either `scholar` or `openalex`
     - `openalex_email` is optional and sent as a contact parameter for OpenAlex requests
-    - All paths MUST be relative (e.g., ./data/scholar.db)
     - No external APIs are called as part of this endpoint
     """
     email = (payload.openalex_email or "").strip()
@@ -447,8 +451,9 @@ def update_settings(payload: SettingsModel):
             # reads `get_semantic_scholar_api_key()` fresh on every request,
             # and the in-process env was just updated.
 
-        # Write settings first
-        _write_settings(data)
+        # Write settings first. A null `from_year` the request names is the
+        # current-year choice; a request that leaves it out keeps it.
+        _write_settings(data, nullable={"from_year"} & payload.model_fields_set)
         # Ensure plaintext credential keys are absent from settings.json.
         config_delete_settings_keys(
             ["slack_token", "openalex_api_key", "semantic_scholar_api_key"]

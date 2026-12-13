@@ -24040,30 +24040,21 @@
             "title": "Openalex Email",
             "description": "Optional contact email sent with OpenAlex requests"
           },
-          "fetch_full_history": {
-            "anyOf": [
-              {
-                "type": "boolean"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Fetch Full History",
-            "description": "Fetch full author history (OpenAlex)",
-            "default": false
-          },
           "from_year": {
             "anyOf": [
               {
                 "type": "integer"
               },
               {
+                "type": "string",
+                "const": "all"
+              },
+              {
                 "type": "null"
               }
             ],
             "title": "From Year",
-            "description": "Fetch from this year onward; ignored if fetch_full_history is true"
+            "description": "How far back author fetches go: null = the current year, a year = that year onward, \"all\" = the full history (OpenAlex backend only)"
           },
           "openalex_api_key": {
             "anyOf": [

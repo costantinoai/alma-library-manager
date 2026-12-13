@@ -51,10 +51,13 @@ _SETTINGS_WRITE_LOCK = threading.RLock()
 _PROJECT_ROOT: Path | None = None
 _PROJECT_ROOT_MARKERS = ("settings.json", "pyproject.toml", "docker-compose.yml", ".git")
 
+#: ``from_year`` value for "every year": the full history (OpenAlex backend).
+FROM_YEAR_ALL = "all"
+
 DEFAULT_SETTINGS: dict[str, Any] = {
     # Forward-only settings schema. Startup runs the matching migrator and
     # validator before any plugin can be consumed.
-    "settings_schema_version": 6,
+    "settings_schema_version": 7,
     "plugins.slack.enabled": False,
     # Paper-PDF sources (task 81). Off until the user switches them on; the
     # shadow libraries are a separate, explicit opt-in.
@@ -77,7 +80,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # testing release.
     "backend": "openalex",
     "openalex_email": None,
-    "fetch_full_history": False,
+    # How far back author fetches go: None = the current year, an int = that
+    # year onward, FROM_YEAR_ALL = the full history (OpenAlex backend only).
     "from_year": None,
     "slack_channel": None,
     # Inbound capture channel for the Inbox (D13). None = capture OFF.
@@ -516,6 +520,8 @@ def migrate_settings_schema() -> None:
     override of the database location. A stored value naming the database ALMa
     opens anyway is deleted; one naming another file stops startup with the
     ``DB_PATH`` to set, so an upgrade never opens a different, empty database.
+    Version 7 folds ``fetch_full_history`` into ``from_year``: a stored ``true``
+    becomes ``from_year: "all"``, and the key is deleted.
     """
     raw = get_all_settings()
     try:
@@ -610,6 +616,25 @@ def migrate_settings_schema() -> None:
                 )
         delete_settings_keys(["database"])
         update_settings({"settings_schema_version": 6})
+        version = 6
+    if version == 6:
+        if raw.get("fetch_full_history") is True:
+            update_settings({"from_year": FROM_YEAR_ALL})
+        else:
+            # The old reader took int(value) and read anything else as the
+            # current year (None); the stored value becomes what it read.
+            stored_year = raw.get("from_year")
+            try:
+                read_year = None if stored_year is None else int(stored_year)
+            except (TypeError, ValueError):
+                logger.warning(
+                    "settings v7: from_year %r was read as the current year", stored_year
+                )
+                read_year = None
+            if read_year != stored_year or isinstance(stored_year, bool):
+                update_settings({"from_year": read_year})
+        delete_settings_keys(["fetch_full_history"])
+        update_settings({"settings_schema_version": 7})
 
 
 def activation_setting_key(plugin_id: str) -> str:
@@ -646,6 +671,16 @@ def validate_settings_schema() -> None:
             raise RuntimeError(f"settings.json key {key!r} must be boolean")
     if not isinstance(raw.get("network_access_enabled"), bool):
         raise RuntimeError("settings.json key 'network_access_enabled' must be boolean")
+    from_year = raw.get("from_year")
+    if not (
+        from_year is None
+        or from_year == FROM_YEAR_ALL
+        or (isinstance(from_year, int) and not isinstance(from_year, bool))
+    ):
+        raise RuntimeError(
+            f"settings.json key 'from_year' must be null, a year or {FROM_YEAR_ALL!r}, "
+            f"got {from_year!r}"
+        )
 
 
 def get_backend() -> str:
@@ -657,53 +692,22 @@ def get_backend() -> str:
     return get_setting("backend", "openalex").lower()
 
 
-def get_from_year() -> int | None:
-    """Get the configured from_year for publication filtering.
-
-    Returns:
-        int or None: Year to filter from, or None for full history
-    """
-    year = get_setting("from_year")
-    if year is None:
-        return None
-    try:
-        return int(year)
-    except (ValueError, TypeError):
-        logger.warning(f"Invalid from_year value: {year}, returning None")
-        return None
-
-
-def get_fetch_full_history() -> bool:
-    """Get whether to fetch full publication history.
-
-    Returns:
-        bool: True if full history should be fetched
-    """
-    return bool(get_setting("fetch_full_history", False))
-
-
 def get_fetch_year() -> int | None:
-    """Compute the effective from_year for publication fetching.
+    """The first publication year author fetches ask for; None for the full history.
 
-    Combines backend, fetch_full_history, and from_year settings into a single
-    resolved value. This replaces the ~7 duplicated blocks across the codebase:
-
-        cfg = _fb_settings()
-        backend = (cfg.get("backend") or "scholar").lower()
-        if backend == "openalex" and cfg.get("fetch_full_history", False):
-            from_year = None
-        else:
-            from_year = cfg.get("from_year") or datetime.now().year
+    The one reader of ``from_year`` (validated by ``validate_settings_schema``):
+    None is the current year, an int is that year, and ``FROM_YEAR_ALL`` is the
+    full history on the OpenAlex backend. The Scholar backend has no full
+    history fetch, so there it is the current year.
 
     Returns:
         int: Year to fetch from (inclusive), or None for full history.
     """
     from datetime import datetime
 
-    backend = get_backend()
-    if backend == "openalex" and get_fetch_full_history():
-        return None
-    year = get_from_year()
+    year = get_setting("from_year")
+    if year == FROM_YEAR_ALL:
+        return None if get_backend() == "openalex" else datetime.now().year
     return year if year is not None else datetime.now().year
 
 
