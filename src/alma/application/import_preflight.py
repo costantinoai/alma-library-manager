@@ -34,15 +34,8 @@ class ParsedImportRecords:
 
 def parse_bibtex_records(content: str) -> ParsedImportRecords:
     """Parse BibTeX into the same normalized shape used by `import_bibtex`."""
-    import bibtexparser
-
     try:
-        if hasattr(bibtexparser, "parse"):
-            library = bibtexparser.parse(content)
-            entries = library.entries
-        else:
-            library = bibtexparser.loads(content)
-            entries = library.entries
+        entries = importer.parse_bibtex_entries(content)
     except Exception as exc:
         return ParsedImportRecords([], [f"BibTeX parse error: {exc}"])
 
