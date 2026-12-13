@@ -2752,22 +2752,6 @@ def _m_0094_drop_discovery_weight_state(conn: sqlite3.Connection) -> None:
     conn.execute("DROP TABLE IF EXISTS discovery_weight_state")
 
 
-def _m_0095_drop_new_year_dates(conn: sqlite3.Connection) -> None:
-    """Clear every stored ``YYYY-01-01`` publication day; the year stays in ``year``.
-
-    Older writers rounded a year-only date up to 1 January, and a stored
-    ``YYYY-01-01`` cannot tell that guess from a real 1 January. The current
-    shape keeps a year-only date as ``year`` with no day, and the paper writer
-    now keeps a stored day as a fact (`ingest._merge_updates`). So each of
-    these days is cleared, its year kept when the row had none, and a source
-    that states the day (1 January included) fills it in again.
-    """
-    conn.execute(
-        "UPDATE papers SET year = COALESCE(year, CAST(substr(publication_date, 1, 4) AS INTEGER)), "
-        "publication_date = NULL "
-        "WHERE publication_date GLOB '[0-9][0-9][0-9][0-9]-01-01'"
-    )
-
 
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "papers_columns", _m_0001_papers_columns),
@@ -2864,7 +2848,6 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (92, "drop_topic_author_weights", _m_0092_drop_topic_author_weights),
     (93, "drop_ranking_exploration_flag", _m_0093_drop_ranking_exploration_flag),
     (94, "drop_discovery_weight_state", _m_0094_drop_discovery_weight_state),
-    (95, "drop_new_year_dates", _m_0095_drop_new_year_dates),
 ]
 
 #: The schema version a fully-migrated (or freshly-bootstrapped) DB carries.
