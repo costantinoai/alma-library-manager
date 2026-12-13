@@ -289,8 +289,6 @@ def update_discovery_settings(
                 "monitor_defaults.semantic_scholar_bulk",
                 str(monitor_defaults.semantic_scholar_bulk).lower(),
             )
-        if body.embedding_model is not None:
-            upsert_discovery_setting(db, "embedding_model", body.embedding_model)
         if body.recommendation_mode is not None:
             upsert_discovery_setting(db, "recommendation_mode", body.recommendation_mode)
 

@@ -682,7 +682,8 @@ class DiscoverySettingsUpdate(BaseModel):
     sources: DiscoverySources | None = None
     branches: DiscoveryBranchSettings | None = None
     monitor_defaults: DiscoveryMonitorDefaults | None = None
-    embedding_model: str | None = None
+    # No `embedding_model`: it follows the AI provider
+    # (`ai.providers.sync_embedding_model`); a value sent here is ignored.
     # A typo or a retired value is a 422, never a silent rewrite to the default.
     recommendation_mode: RecommendationMode | None = None
 

@@ -253,9 +253,18 @@ def upsert_setting(db: sqlite3.Connection, key: str, value: str) -> None:
 
 
 def reset_settings_to_defaults(db: sqlite3.Connection) -> None:
-    """Reset all settings keys to built-in defaults."""
+    """Reset all settings keys to built-in defaults.
+
+    ``embedding_model`` is not a Discovery choice: it follows the AI provider,
+    so it is re-derived from it instead of reset to the Semantic Scholar model.
+    """
+
+    from alma.ai.providers import sync_embedding_model
+
     for key, value in DISCOVERY_SETTINGS_DEFAULTS.items():
-        upsert_setting(db, key, value)
+        if key != "embedding_model":
+            upsert_setting(db, key, value)
+    sync_embedding_model(db)
 
 
 def undo_recommendation_dismiss(db: sqlite3.Connection, rec_id: str) -> dict | None:
