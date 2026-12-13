@@ -68,7 +68,7 @@ Stored as text in the SQLite table `discovery_settings`, seeded from `DISCOVERY_
 <!-- inventory: discovery -->
 | Control | Defined in | Default | Read by | Controls | Calibrate | Exposed | Status |
 |---|---|---|---|---|---|---|---|
-| `limits.min_score` | `src/alma/discovery/defaults.py` | `0` | `_refresh_lens_recommendations` | Drops candidates scoring below it before the slate is built, so a deck can come out shorter. | Refresh summary: raise if the tail of a deck is off-topic. 0 keeps everything. | Settings: Discovery Settings, Limits | live |
+| `limits.min_score` | `src/alma/discovery/defaults.py` | `0` | `_refresh_lens_recommendations` | Drops candidates scoring below it before the slate is built, so a deck can come out shorter. | Refresh summary: raise if the tail of a deck is off-topic. 0 keeps everything. | Settings: Discovery Settings, Limits (Advanced) | live |
 | `limits.lane_deadline_seconds` | `src/alma/discovery/defaults.py` | `180` | `_refresh_lens_recommendations`, clamped to 5 to 300 | Seconds one retrieval lane may run before the refresh builds the deck without it. | Refresh summary: raise if lanes are logged as cut. It is a backstop, it should never fire. | nowhere | live |
 
 ### Branches
@@ -95,10 +95,10 @@ Read on every refresh, so they apply to existing monitors as well as new ones.
 <!-- inventory: discovery -->
 | Control | Defined in | Default | Read by | Controls | Calibrate | Exposed | Status |
 |---|---|---|---|---|---|---|---|
-| `monitor_defaults.author_per_refresh` | `src/alma/discovery/defaults.py` | `20` | `feed._read_monitor_refresh_settings` | Recent papers pulled per author monitor per refresh. | Feed refresh result: raise if a prolific author's new papers fall outside it. | Settings: Discovery Settings, Feed Monitor Defaults | live |
-| `monitor_defaults.search_limit` | `src/alma/discovery/defaults.py` | `15` | `feed._read_monitor_refresh_settings` | Candidates per topic, keyword, venue, preprint or branch monitor. | Feed refresh result: `raw_candidates` against `accepted_candidates`. | Settings: Discovery Settings, Feed Monitor Defaults | live |
-| `monitor_defaults.recency_years` | `src/alma/discovery/defaults.py` | `2` | `feed._resolve_feed_from_year` | The Feed's age window: a monitor keeps papers from the last N years. The one owner of that window; `from_year` does not narrow it. | Feed refresh result `rejected_recency`. | Settings: Discovery Settings, Feed Monitor Defaults | live |
-| `monitor_defaults.include_preprints` | `src/alma/discovery/defaults.py` | `true` | `feed._read_monitor_refresh_settings` | Off forces arXiv and bioRxiv off for monitor search. | Feed refresh result by source. | Settings: Discovery Settings, Feed Monitor Defaults | live |
+| `monitor_defaults.author_per_refresh` | `src/alma/discovery/defaults.py` | `20` | `feed._read_monitor_refresh_settings` | Recent papers pulled per author monitor per refresh. | Feed refresh result: raise if a prolific author's new papers fall outside it. | Settings: Discovery Settings, Feed Refresh Limits (Advanced) | live |
+| `monitor_defaults.search_limit` | `src/alma/discovery/defaults.py` | `15` | `feed._read_monitor_refresh_settings` | Candidates per topic, keyword, venue, preprint or branch monitor. | Feed refresh result: `raw_candidates` against `accepted_candidates`. | Settings: Discovery Settings, Feed Refresh Limits (Advanced) | live |
+| `monitor_defaults.recency_years` | `src/alma/discovery/defaults.py` | `2` | `feed._resolve_feed_from_year` | The Feed's age window: a monitor keeps papers from the last N years. The one owner of that window; `from_year` does not narrow it. | Feed refresh result `rejected_recency`. | Feed page, Tune monitors, What the Feed shows | live |
+| `monitor_defaults.include_preprints` | `src/alma/discovery/defaults.py` | `true` | `feed._read_monitor_refresh_settings` | Off forces arXiv and bioRxiv off for monitor search. | Feed refresh result by source. | Feed page, Tune monitors, What the Feed shows | live |
 
 ### Schedule, cache and embedding model
 

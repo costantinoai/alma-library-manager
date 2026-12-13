@@ -67,6 +67,7 @@ import { Toggle } from '@/components/ui/toggle'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { SubPanel } from '@/components/ui/sub-panel'
 
+const FeedWindowSettings = lazy(() => import('@/components/settings/FeedWindowSettings').then(m => ({ default: m.FeedWindowSettings })))
 const FeedMonitorTermsCard = lazy(() => import('@/components/settings/FeedMonitorTermsCard').then(m => ({ default: m.FeedMonitorTermsCard })))
 
 type FeedFilter = 'all' | 'new'
@@ -745,7 +746,7 @@ export function FeedPage() {
       <DisclosurePanel
         data-tour="feed-monitors"
         title="Tune monitors"
-        description="Choose sources and check delivery details."
+        description="How far back the Feed goes, preprints, and the sources it watches."
         icon={Settings2}
         open={tuneOpen}
         onOpenChange={(open) => { setTuneOpen(open); if (open) setTuneOpened(true) }}
@@ -755,7 +756,7 @@ export function FeedPage() {
         </span>}
       >
         {tuneOpened && <Suspense fallback={<p>Loading monitor controls…</p>}>
-          <div className="space-y-6"><FeedMonitorTermsCard /></div>
+          <div className="space-y-6"><FeedWindowSettings /><FeedMonitorTermsCard /></div>
         </Suspense>}
       </DisclosurePanel>
 

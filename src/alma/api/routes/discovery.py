@@ -222,21 +222,14 @@ def update_discovery_settings(
                 db, "sources.europe_pmc.enabled", str(sources.europe_pmc.enabled).lower()
             )
         if body.monitor_defaults is not None:
+            # Only the fields the request names: the Feed page writes the
+            # window and preprints, the Settings card the refresh limits, and
+            # neither may reset what the other holds.
             monitor_defaults = body.monitor_defaults
-            upsert_discovery_setting(
-                db, "monitor_defaults.author_per_refresh", str(monitor_defaults.author_per_refresh)
-            )
-            upsert_discovery_setting(
-                db, "monitor_defaults.search_limit", str(monitor_defaults.search_limit)
-            )
-            upsert_discovery_setting(
-                db, "monitor_defaults.recency_years", str(monitor_defaults.recency_years)
-            )
-            upsert_discovery_setting(
-                db,
-                "monitor_defaults.include_preprints",
-                str(monitor_defaults.include_preprints).lower(),
-            )
+            for name in sorted(monitor_defaults.model_fields_set):
+                value = getattr(monitor_defaults, name)
+                stored = str(value).lower() if isinstance(value, bool) else str(value)
+                upsert_discovery_setting(db, f"monitor_defaults.{name}", stored)
         if body.recommendation_mode is not None:
             upsert_discovery_setting(db, "recommendation_mode", body.recommendation_mode)
 

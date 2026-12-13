@@ -3280,8 +3280,11 @@ export interface DiscoverySettingsUpdate extends DiscoverySettings {
 
 /** A partial update: only the sections named are written. */
 export type DiscoverySettingsPatch = Partial<
-  Pick<DiscoverySettings, 'weights' | 'limits' | 'schedule' | 'sources' | 'monitor_defaults' | 'recommendation_mode'>
->
+  Pick<DiscoverySettings, 'weights' | 'limits' | 'schedule' | 'sources' | 'recommendation_mode'>
+> & {
+  /** Field-level: the server writes only the monitor fields named. */
+  monitor_defaults?: Partial<DiscoveryMonitorDefaults>
+}
 
 export function updateDiscoverySettings(body: DiscoverySettingsPatch): Promise<DiscoverySettingsUpdate> {
   return api.put<DiscoverySettingsUpdate>('/discovery/settings', body)

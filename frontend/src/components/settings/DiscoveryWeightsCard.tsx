@@ -18,7 +18,6 @@ import {
   SettingsSection,
   SettingsSections,
   OptionCard,
-  ToggleRow,
 } from '@/components/settings/primitives'
 import { RANKER_OUTCOME_KEY, RankerOutcomeLine } from '@/components/settings/RankerOutcomeLine'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -98,8 +97,6 @@ const discoverySchema = z.object({
   monitor_defaults: z.object({
     author_per_refresh: z.number().int().min(1).max(100),
     search_limit: z.number().int().min(1).max(50),
-    recency_years: z.number().int().min(0).max(10),
-    include_preprints: z.boolean(),
   }),
   embedding_model: z.string(),
   recommendation_mode: z.string(),
@@ -358,24 +355,6 @@ function DiscoverySettingsForm({ saved }: { saved: DiscoverySettings }) {
                   max={50}
                   onChange={(v) =>
                     form.setValue('monitor_defaults.search_limit', v, { shouldDirty: true })
-                  }
-                />
-                <SettingsNumberField
-                  label="Feed Recency Window (Years)"
-                  description="Maximum paper age for Feed monitor refreshes. Feed stays recent even if full-history fetching is enabled elsewhere."
-                  value={values.monitor_defaults.recency_years}
-                  min={0}
-                  max={10}
-                  onChange={(v) =>
-                    form.setValue('monitor_defaults.recency_years', v, { shouldDirty: true })
-                  }
-                />
-                <ToggleRow
-                  title="Include Preprints"
-                  description="Allow arXiv and bioRxiv in topic and keyword monitor refreshes."
-                  checked={!!values.monitor_defaults.include_preprints}
-                  onCheckedChange={(value) =>
-                    form.setValue('monitor_defaults.include_preprints', value, { shouldDirty: true })
                   }
                 />
               </div>
