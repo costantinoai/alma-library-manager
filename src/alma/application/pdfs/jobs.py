@@ -60,24 +60,14 @@ def _queue(
     """Schedule ``body`` as an Activity job and return its envelope.
 
     If the same operation is already running, return ITS envelope with status
-    ``already_running`` (and let the caller drop what it staged).
+    ``already_running`` (and let the caller drop what it staged). Finding and
+    publishing are one step (``job_envelope.start_or_join``): of two asks at
+    once, one starts the job and the other joins it.
     """
     from alma.api.deps import open_db_connection
     from alma.api.helpers import ActivityJobContext
-    from alma.api.scheduler import activity_envelope, find_active_job
-    from alma.core.job_envelope import schedule_with_envelope
-
-    existing = find_active_job(operation_key)
-    if existing:
-        if on_already_running is not None:
-            on_already_running()
-        return activity_envelope(
-            str(existing.get("job_id") or ""),
-            status="already_running",
-            operation_key=operation_key,
-            message=f"{queued_message} — already running",
-            **(extra or {}),
-        )
+    from alma.api.scheduler import activity_envelope
+    from alma.core.job_envelope import start_or_join
 
     def runner_factory(job_id: str) -> Callable[[], dict | None]:
         def _run() -> dict | None:
@@ -99,7 +89,7 @@ def _queue(
 
         return _run
 
-    job_id = schedule_with_envelope(
+    job_id, joined = start_or_join(
         operation_key=operation_key,
         job_id_prefix=job_id_prefix,
         trigger_source="user",
@@ -107,6 +97,17 @@ def _queue(
         runner_factory=runner_factory,
         log_message=queued_message,
     )
+    if joined:
+        # The job in flight does the work; what this ask staged is dropped.
+        if on_already_running is not None:
+            on_already_running()
+        return activity_envelope(
+            job_id,
+            status="already_running",
+            operation_key=operation_key,
+            message=f"{queued_message} — already running",
+            **(extra or {}),
+        )
     return activity_envelope(
         job_id or "",
         status="queued",
