@@ -31,7 +31,7 @@ from alma.core.operations.activity import last_completed_result
 from alma.core.paper_tiers import promote_to_full
 from alma.core.redaction import redact_sensitive_data, redact_sensitive_text
 from alma.core.settings_helpers import upsert_discovery_setting
-from alma.core.sql_helpers import standalone_paper_sql, table_exists
+from alma.core.sql_helpers import is_missing_table, standalone_paper_sql, table_exists
 from alma.core.time import utcnow
 from alma.discovery.defaults import bounded_int, read_discovery_settings
 from alma.openalex.work_types import proposed_work_type_sql
@@ -169,9 +169,11 @@ def _parse_json_dict(raw: object) -> dict:
     if isinstance(raw, str) and raw.strip():
         try:
             value = json.loads(raw)
-            return value if isinstance(value, dict) else {}
-        except Exception:
+        except ValueError:
+            # A stored field that is not JSON reads as empty; say so once per read.
+            logger.warning("Feed JSON field unreadable, read as empty: %.80s", raw)
             return {}
+        return value if isinstance(value, dict) else {}
     return {}
 
 
@@ -727,7 +729,9 @@ def latest_feed_fetch_window(db: sqlite3.Connection) -> tuple[str | None, str | 
             LIMIT 1
             """
         ).fetchone()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return None, None
     if not row:
         return None, None
@@ -768,7 +772,9 @@ def get_feed_last_seen(db: sqlite3.Connection) -> str | None:
         row = db.execute(
             "SELECT value FROM discovery_settings WHERE key = ?", (FEED_LAST_SEEN_KEY,)
         ).fetchone()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return None
     value = str((row["value"] if row else "") or "").strip()
     return value or None
@@ -1749,21 +1755,17 @@ def score_feed_items(
 
     pos_ids = [p["id"] for p in positive_pubs if p.get("id")]
     neg_ids = [p["id"] for p in negative_pubs if p.get("id")]
-    try:
-        positive_centroid = compute_centroid_from_ids(db, pos_ids)
-    except Exception:
-        positive_centroid = None
-    try:
-        # Each negative counts by its weight (`seed_profile.load_negative_documents`).
-        negative_centroid = (
-            compute_centroid_from_ids(
-                db, neg_ids, weights={p["id"]: sim_module.document_weight(p) for p in negative_pubs}
-            )
-            if neg_ids
-            else None
+    # None when no paper has a vector; a store that cannot answer raises, and the
+    # refresh records "new items stay unscored" (score_refreshed_feed).
+    positive_centroid = compute_centroid_from_ids(db, pos_ids)
+    # Each negative counts by its weight (`seed_profile.load_negative_documents`).
+    negative_centroid = (
+        compute_centroid_from_ids(
+            db, neg_ids, weights={p["id"]: sim_module.document_weight(p) for p in negative_pubs}
         )
-    except Exception:
-        negative_centroid = None
+        if neg_ids
+        else None
+    )
 
     # ── Texts for lexical fallback, and their profile built once ──
     positive_texts = [sim_module.build_similarity_text(p, conn=db) for p in positive_pubs]
@@ -2258,7 +2260,10 @@ def refresh_feed_inbox(db: sqlite3.Connection, *, ctx=None) -> dict:
                     for raw_work in works:
                         try:
                             work = _normalize_work(raw_work)
-                        except Exception:
+                        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+                            # A malformed OpenAlex work is counted as a drop; the monitor's
+                            # health reads the count.
+                            logger.warning("Feed monitor %s: unparseable work skipped: %s", oa_author_id, exc)
                             candidate_outcomes["unparseable_work"] = candidate_outcomes.get("unparseable_work", 0) + 1
                             continue
                         candidates.append(_normalize_author_work_to_candidate(work))
@@ -2390,6 +2395,10 @@ def refresh_feed_inbox(db: sqlite3.Connection, *, ctx=None) -> dict:
                     try:
                         plan_by_monitor[mid] = future.result()
                     except Exception as exc:  # defensive; _plan_and_search already guards
+                        # The monitor is marked failed with this reason in phase B.
+                        logger.warning(
+                            "Feed monitor %s planning failed: %s", mid, redact_sensitive_text(str(exc)), exc_info=True
+                        )
                         plan_by_monitor[mid] = {"error_reason": redact_sensitive_text(str(exc))}
 
         # Phase B — sequential DB writes, original monitor order preserved so
@@ -2681,7 +2690,10 @@ def refresh_feed_monitor(
             for raw_work in works:
                 try:
                     work = _normalize_work(raw_work)
-                except Exception:
+                except (AttributeError, KeyError, TypeError, ValueError) as exc:
+                    # A malformed OpenAlex work is counted as a drop; the monitor's
+                    # health reads the count.
+                    logger.warning("Feed monitor %s: unparseable work skipped: %s", monitor["id"], exc)
                     candidate_outcomes["unparseable_work"] = candidate_outcomes.get("unparseable_work", 0) + 1
                     continue
                 candidates.append(_normalize_author_work_to_candidate(work))
