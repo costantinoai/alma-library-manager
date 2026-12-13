@@ -57,6 +57,35 @@ class LexicalProfile:
     char_negative_matrix: Any = None
     positive_terms: Counter = field(default_factory=Counter)
     negative_terms: Counter = field(default_factory=Counter)
+    #: Each negative text's weight (:func:`document_weight`), in text order.
+    negative_weights: list[float] = field(default_factory=list)
+
+
+def document_weight(pub: dict) -> float:
+    """How much one taste document counts: its ``taste_weight``, else 1.
+
+    Negative documents carry the weight their verdict earned
+    (``seed_profile.load_negative_documents``); every other document counts 1.
+    """
+    return float(pub.get("taste_weight", 1.0))
+
+
+def taste_texts(pubs: list[dict], conn: sqlite3.Connection) -> tuple[list[str], list[float]]:
+    """Each document's similarity text with its weight, empty texts dropped.
+
+    The pair :func:`build_lexical_profile` takes, so a text and its weight
+    never fall out of step.
+    """
+    pairs = [(build_similarity_text(pub, conn=conn), document_weight(pub)) for pub in pubs]
+    kept = [(text, weight) for text, weight in pairs if text]
+    return [text for text, _ in kept], [weight for _, weight in kept]
+
+
+def _weighted_negative_max(similarities: Any, weights: list[float]) -> float:
+    """The strongest weighted similarity to a negative: ``max_i w_i * sim_i``."""
+    return float(
+        (numpy.asarray(similarities, dtype=numpy.float64).ravel() * numpy.asarray(weights)).max()
+    )
 
 try:
     from sklearn.feature_extraction.text import TfidfVectorizer
@@ -177,18 +206,39 @@ def _extract_weighted_terms(text: str) -> Counter:
 def build_lexical_profile(
     positive_texts: list[str],
     negative_texts: list[str] | None = None,
+    negative_weights: list[float] | None = None,
 ) -> LexicalProfile | None:
-    """Precompute lexical scorers once for a full candidate-scoring pass."""
+    """Precompute lexical scorers once for a full candidate-scoring pass.
+
+    ``negative_weights`` gives each negative text its weight (in the same
+    order; :func:`taste_texts` builds both); without it every negative counts 1.
+    A negative counts by its weight in the term overlap and in the nearest-
+    negative similarity.
+    """
     positives = [str(text or "").strip() for text in positive_texts if str(text or "").strip()]
-    negatives = [str(text or "").strip() for text in (negative_texts or []) if str(text or "").strip()]
+    raw_negatives = list(negative_texts or [])
+    weights = list(negative_weights) if negative_weights is not None else [1.0] * len(raw_negatives)
+    assert len(weights) == len(raw_negatives), "one weight per negative text"
+    kept = [
+        (str(text or "").strip(), w)
+        for text, w in zip(raw_negatives, weights)
+        if str(text or "").strip()
+    ]
+    negatives = [text for text, _ in kept]
     if not positives:
         return None
 
-    profile = LexicalProfile(positive_texts=positives, negative_texts=negatives)
+    profile = LexicalProfile(
+        positive_texts=positives,
+        negative_texts=negatives,
+        negative_weights=[float(w) for _, w in kept],
+    )
     for text in positives:
         profile.positive_terms.update(_extract_weighted_terms(text))
-    for text in negatives:
-        profile.negative_terms.update(_extract_weighted_terms(text))
+    for text, weight in kept:
+        profile.negative_terms.update(
+            {term: count * float(weight) for term, count in _extract_weighted_terms(text).items()}
+        )
 
     if not _SKLEARN_AVAILABLE:
         return profile
@@ -842,7 +892,9 @@ def compute_embedding_centroid(
     """Compute the average embedding of a list of publications.
 
     Each publication dict should contain at least ``id`` (paper_id),
-    ``title``, and optionally ``abstract``.
+    ``title``, and optionally ``abstract``. Each vector counts by its
+    document's weight (:func:`document_weight`), so the result is a weighted
+    mean; documents without a weight count once.
 
     Args:
         pubs: List of publication dicts.
@@ -856,10 +908,12 @@ def compute_embedding_centroid(
         return None
 
     embeddings: list[numpy.ndarray] = []
+    weights: list[float] = []
     for pub in pubs:
         embedding = get_cached_embedding(pub["id"], conn)
         if embedding is not None:
             embeddings.append(embedding)
+            weights.append(document_weight(pub))
 
     if not embeddings:
         return None
@@ -870,10 +924,10 @@ def compute_embedding_centroid(
     from collections import Counter
     dims = Counter(int(v.shape[0]) for v in embeddings)
     target_dim = dims.most_common(1)[0][0]
-    aligned = [v for v in embeddings if int(v.shape[0]) == target_dim]
+    aligned = [(v, w) for v, w in zip(embeddings, weights) if int(v.shape[0]) == target_dim]
     if not aligned:
         return None
-    return np.mean(np.stack(aligned), axis=0)
+    return np.average(np.stack([v for v, _ in aligned]), axis=0, weights=[w for _, w in aligned])
 
 
 # Rows of N similarities held in memory at once by `select_representatives`.
@@ -945,6 +999,12 @@ def load_publication_example_embeddings(
     between the themes. Now the exemplars are chosen to cover the seed set
     (:func:`select_representatives`), from every publication in the list.
     One rule, used by lens scoring and by the calibration build alike.
+
+    Each exemplar is its unit vector times its document's weight
+    (:func:`document_weight`): a weighted negative covers, and later counts, in
+    proportion to its weight (:func:`compute_semantic_similarity_details`
+    reads a negative exemplar's length as its weight). Unweighted documents
+    give unit vectors.
     """
     if not _NUMPY_AVAILABLE:
         return []
@@ -958,7 +1018,7 @@ def load_publication_example_embeddings(
         seen.add(paper_id)
         normalized = _normalize_embedding_vector(get_cached_embedding(paper_id, conn))
         if normalized is not None:
-            pool.append(normalized)
+            pool.append((normalized * document_weight(pub)).astype(np.float32))
     return select_representatives(pool, max(1, int(limit or 12)))
 
 
@@ -1052,16 +1112,20 @@ def compute_semantic_similarity_details(
         for normalized in (_normalize_embedding_vector(vec) for vec in (positive_examples or []))
         if normalized is not None
     ]
+    # A negative exemplar's length is its weight (`load_publication_example_embeddings`).
     negative_exemplars = [
-        normalized
-        for normalized in (_normalize_embedding_vector(vec) for vec in (negative_examples or []))
+        (normalized, float(np.linalg.norm(vec)))
+        for vec, normalized in ((vec, _normalize_embedding_vector(vec)) for vec in (negative_examples or []))
         if normalized is not None
     ]
 
     centroid_raw = _cosine_similarity_np(normalized_candidate, pos_centroid) if pos_centroid is not None else 0.0
     exemplar_raw = max((_cosine_similarity_np(normalized_candidate, vec) for vec in positive_exemplars), default=0.0)
     neg_centroid_raw = _cosine_similarity_np(normalized_candidate, neg_centroid) if neg_centroid is not None else 0.0
-    neg_exemplar_raw = max((_cosine_similarity_np(normalized_candidate, vec) for vec in negative_exemplars), default=0.0)
+    neg_exemplar_raw = max(
+        (_cosine_similarity_np(normalized_candidate, vec) * weight for vec, weight in negative_exemplars),
+        default=0.0,
+    )
 
     positive_signal = max(exemplar_raw, (centroid_raw * 0.35) + (exemplar_raw * 0.65))
     positive_support = min(centroid_raw, exemplar_raw)
@@ -1119,7 +1183,9 @@ def compute_lexical_similarity_details(
             if profile.word_positive_matrix.shape[0] > 0:
                 word_raw = float(cosine_similarity(cand_word, profile.word_positive_matrix).max())
             if profile.word_negative_matrix is not None and profile.word_negative_matrix.shape[0] > 0:
-                word_neg = float(cosine_similarity(cand_word, profile.word_negative_matrix).max())
+                word_neg = _weighted_negative_max(
+                    cosine_similarity(cand_word, profile.word_negative_matrix), profile.negative_weights
+                )
         except Exception as exc:
             logger.debug("Word lexical similarity failed: %s", exc)
 
@@ -1129,7 +1195,9 @@ def compute_lexical_similarity_details(
             if profile.char_positive_matrix.shape[0] > 0:
                 char_raw = float(cosine_similarity(cand_char, profile.char_positive_matrix).max())
             if profile.char_negative_matrix is not None and profile.char_negative_matrix.shape[0] > 0:
-                char_neg = float(cosine_similarity(cand_char, profile.char_negative_matrix).max())
+                char_neg = _weighted_negative_max(
+                    cosine_similarity(cand_char, profile.char_negative_matrix), profile.negative_weights
+                )
         except Exception as exc:
             logger.debug("Character lexical similarity failed: %s", exc)
 
@@ -1200,7 +1268,7 @@ def batch_compute_lexical_similarity(
             if profile.word_negative_matrix is not None and profile.word_negative_matrix.shape[0] > 0:
                 neg_matrix = cosine_similarity(cand_word_matrix, profile.word_negative_matrix)
                 for i in range(n):
-                    word_negs[i] = float(neg_matrix[i].max())
+                    word_negs[i] = _weighted_negative_max(neg_matrix[i], profile.negative_weights)
         except Exception as exc:
             logger.debug("Batch word lexical similarity failed: %s", exc)
 
@@ -1217,7 +1285,7 @@ def batch_compute_lexical_similarity(
             if profile.char_negative_matrix is not None and profile.char_negative_matrix.shape[0] > 0:
                 neg_matrix = cosine_similarity(cand_char_matrix, profile.char_negative_matrix)
                 for i in range(n):
-                    char_negs[i] = float(neg_matrix[i].max())
+                    char_negs[i] = _weighted_negative_max(neg_matrix[i], profile.negative_weights)
         except Exception as exc:
             logger.debug("Batch char lexical similarity failed: %s", exc)
 

@@ -29,7 +29,7 @@ from .citation_fabric import build_citation_fabric_maps, seed_support_counts
 from .offline_measure import build_profile_inputs
 from .ppr import compute_seed_set_walks
 from .scoring_loop import ScoringContext
-from .seed_profile import load_taste_documents, split_preference_pubs
+from .seed_profile import load_negative_documents, split_preference_pubs
 
 
 @dataclass(frozen=True)
@@ -173,13 +173,11 @@ def branch_tastes(
         positive_pubs, negative_seeds = split_preference_pubs(members)
         own = {pid: verdicts[pid] for pid, b in owner.items() if b == branch_id and pid in verdicts}
         negative_seed_ids = {str(pub["id"]) for pub in negative_seeds}
-        negative_ids = [
-            pid for pid, value in own.items() if value < 0.0 and pid not in negative_seed_ids
-        ]
+        own_negatives = {pid: value for pid, value in own.items() if pid not in negative_seed_ids}
         tastes[branch_id] = BranchTaste(
             branch_id=branch_id,
             positive_pubs=positive_pubs,
-            negative_pubs=[*negative_seeds, *load_taste_documents(db, negative_ids)],
+            negative_pubs=[*negative_seeds, *load_negative_documents(db, own_negatives)],
             verdicts=own,
             paper_ids=frozenset({str(seed["id"]) for seed in members} | set(own)),
         )

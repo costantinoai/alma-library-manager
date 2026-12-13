@@ -1815,6 +1815,8 @@ def score_feed_items(
     calibration = ensure_calibration(db)
 
     # ── Embedding centroids ──
+    from alma.discovery import similarity as sim_module
+
     pos_ids = [p["id"] for p in positive_pubs if p.get("id")]
     neg_ids = [p["id"] for p in negative_pubs if p.get("id")]
     try:
@@ -1822,17 +1824,27 @@ def score_feed_items(
     except Exception:
         positive_centroid = None
     try:
-        negative_centroid = compute_centroid_from_ids(db, neg_ids) if neg_ids else None
+        # Each negative counts by its weight (`seed_profile.load_negative_documents`).
+        negative_centroid = (
+            compute_centroid_from_ids(
+                db, neg_ids, weights={p["id"]: sim_module.document_weight(p) for p in negative_pubs}
+            )
+            if neg_ids
+            else None
+        )
     except Exception:
         negative_centroid = None
 
-    # ── Texts for lexical fallback ──
-    from alma.discovery import similarity as sim_module
-
+    # ── Texts for lexical fallback, and their profile built once ──
     positive_texts = [sim_module.build_similarity_text(p, conn=db) for p in positive_pubs]
     positive_texts = [text for text in positive_texts if text] or None
-    negative_texts = [sim_module.build_similarity_text(p, conn=db) for p in negative_pubs]
-    negative_texts = [text for text in negative_texts if text] or None
+    negative_texts, negative_text_weights = sim_module.taste_texts(negative_pubs, db)
+    lexical_profile = (
+        sim_module.build_lexical_profile(positive_texts, negative_texts, negative_text_weights)
+        if positive_texts
+        else None
+    )
+    negative_texts = negative_texts or None
 
     # ── Pre-load followed author IDs for source_relevance ──
     # Pure read of the followed set for source_relevance. Legacy-row
@@ -1910,6 +1922,7 @@ def score_feed_items(
                     settings=settings,
                     candidate_embedding=candidate_embeddings.get(str(fr["id"])),
                     calibration=calibration,
+                    lexical_profile=lexical_profile,
                 )
                 score, breakdown = rank_candidate(
                     candidate,

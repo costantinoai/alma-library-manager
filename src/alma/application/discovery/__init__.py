@@ -203,6 +203,8 @@ def _library_fingerprint(
     model: str,
     positive_ids: list[str],
     negative_ids: list[str],
+    *,
+    negative_weights: dict[str, float],
 ) -> str:
     """A stable hash of the seed papers and of their vectors' generation.
 
@@ -220,6 +222,10 @@ def _library_fingerprint(
         The active embedding model.
     positive_ids, negative_ids : list[str]
         The positive and negative seed paper ids.
+    negative_weights : dict of str to float
+        Each negative's weight (``seed_profile.negative_document_weight``),
+        so the caches move when a negative strengthens or fades; rounded to
+        two decimals, so an aging verdict does not miss the cache every time.
 
     Returns
     -------
@@ -231,7 +237,7 @@ def _library_fingerprint(
     payload = (
         "|".join(sorted(positive_ids))
         + "||"
-        + "|".join(sorted(negative_ids))
+        + "|".join(f"{pid}@{negative_weights.get(pid, 1.0):.2f}" for pid in sorted(negative_ids))
         + "||"
         + "|".join(str(value) for value in tuple(generation))
     )
@@ -868,7 +874,13 @@ def _refresh_lens_recommendations(
     positive_ids = [str(p.get("id") or "") for p in positive_pubs if p.get("id")]
     negative_ids = [str(p.get("id") or "") for p in negative_pubs if p.get("id")]
     active_embedding_model = sim_module.get_active_embedding_model(db)
-    lib_fp = f"{active_embedding_model}:{_library_fingerprint(db, active_embedding_model, positive_ids, negative_ids)}"
+    negative_weights = {
+        str(p["id"]): sim_module.document_weight(p) for p in negative_pubs if p.get("id")
+    }
+    lib_fp = (
+        f"{active_embedding_model}:"
+        f"{_library_fingerprint(db, active_embedding_model, positive_ids, negative_ids, negative_weights=negative_weights)}"
+    )
 
     # Compute/cache embedding centroids for text similarity
     phase_started = perf_counter()
@@ -876,9 +888,12 @@ def _refresh_lens_recommendations(
     negative_centroid = None
     positive_texts = [sim_module.build_similarity_text(p, conn=db) for p in positive_pubs]
     positive_texts = [t for t in positive_texts if t]
-    negative_texts = [sim_module.build_similarity_text(p, conn=db) for p in negative_pubs]
-    negative_texts = [t for t in negative_texts if t]
-    lexical_profile = sim_module.build_lexical_profile(positive_texts, negative_texts) if positive_texts else None
+    negative_texts, negative_text_weights = sim_module.taste_texts(negative_pubs, db)
+    lexical_profile = (
+        sim_module.build_lexical_profile(positive_texts, negative_texts, negative_text_weights)
+        if positive_texts
+        else None
+    )
     timings_ms["lexical_profile"] = int(round((perf_counter() - phase_started) * 1000))
 
     phase_started = perf_counter()
