@@ -333,15 +333,14 @@ def compute_preference_profile(
         logger.debug("tags/publication_tags tables not available")
 
     # -- Followed-author background corpus priors --
-    # Followed authors contribute a weak, non-library prior. This expands
-    # ranking context without conflating the curated Library with the full
-    # monitored corpus. A collection-scoped lens deliberately skips it: the
-    # whole point of the collection scope is to keep the taste narrow, and a
-    # Library-wide monitored-corpus prior would reintroduce off-collection
-    # topics (exactly the contamination the scope is meant to remove).
-    try:
-        # A collection-scoped lens skips this Library-wide prior entirely.
-        if scope_paper_ids is None:
+    # Followed authors contribute a weak, non-library prior to the topic and
+    # venue weights. This expands ranking context without conflating the
+    # curated Library with the full monitored corpus. A collection-scoped lens
+    # skips both: the point of the scope is a narrow taste, and a Library-wide
+    # monitored-corpus prior would bring back off-collection topics and venues
+    # (exactly the contamination the scope is meant to remove).
+    if scope_paper_ids is None:
+        try:
             # Note: the join condition is `lower(...)` only, NOT `lower(trim(...))`.
             # The redundant `trim()` defeats the expression index
             # `idx_publication_authors_openalex_norm` and turned this query into a
@@ -370,34 +369,34 @@ def compute_preference_profile(
                 papers = int(row["papers"] or 0)
                 if term and max_bg_topic > 0:
                     topic_weights[term] = topic_weights.get(term, 0.0) + (0.22 * (papers / max_bg_topic))
-    except sqlite3.OperationalError:
-        logger.debug("followed-author background topic priors unavailable")
-
-    try:
-        bg_venue_rows = conn.execute(
-            f"""
-            SELECT p.journal, COUNT(DISTINCT p.id) AS papers
-            FROM papers p
-            JOIN publication_authors pa ON pa.paper_id = p.id
-            JOIN authors a ON lower(a.openalex_id) = lower(pa.openalex_id)
-            JOIN followed_authors fa ON fa.author_id = a.id
-            WHERE p.status <> 'library'
-              AND {preference_evidence_sql('p')}
-              AND {standalone_paper_sql('p')}
-              AND COALESCE(TRIM(p.journal), '') <> ''
-            GROUP BY lower(trim(p.journal)), p.journal
-            ORDER BY papers DESC, p.journal ASC
-            LIMIT 16
-            """
-        ).fetchall()
-        max_bg_venue = max((int(row["papers"] or 0) for row in bg_venue_rows), default=0)
-        for row in bg_venue_rows:
-            journal = str(row["journal"] or "").strip().lower()
-            papers = int(row["papers"] or 0)
-            if journal and max_bg_venue > 0:
-                journal_affinity[journal] = journal_affinity.get(journal, 0.0) + (0.18 * (papers / max_bg_venue))
-    except sqlite3.OperationalError:
-        logger.debug("followed-author background venue priors unavailable")
+            bg_venue_rows = conn.execute(
+                f"""
+                SELECT p.journal, COUNT(DISTINCT p.id) AS papers
+                FROM papers p
+                JOIN publication_authors pa ON pa.paper_id = p.id
+                JOIN authors a ON lower(a.openalex_id) = lower(pa.openalex_id)
+                JOIN followed_authors fa ON fa.author_id = a.id
+                WHERE p.status <> 'library'
+                  AND {preference_evidence_sql('p')}
+                  AND {standalone_paper_sql('p')}
+                  AND COALESCE(TRIM(p.journal), '') <> ''
+                GROUP BY lower(trim(p.journal)), p.journal
+                ORDER BY papers DESC, p.journal ASC
+                LIMIT 16
+                """
+            ).fetchall()
+            max_bg_venue = max((int(row["papers"] or 0) for row in bg_venue_rows), default=0)
+            for row in bg_venue_rows:
+                journal = str(row["journal"] or "").strip().lower()
+                papers = int(row["papers"] or 0)
+                if journal and max_bg_venue > 0:
+                    journal_affinity[journal] = journal_affinity.get(journal, 0.0) + (0.18 * (papers / max_bg_venue))
+        except sqlite3.OperationalError as exc:
+            # A store without the topic or author tables has no prior; any
+            # other store error must reach the refresh, not read as "no prior".
+            if not is_missing_table(exc):
+                raise
+            logger.warning("Followed-author background priors skipped: %s", exc)
 
     # -- Normalize accumulated weights to [0, 1] --
     # All three preference dictionaries (topic, author, journal) now go
