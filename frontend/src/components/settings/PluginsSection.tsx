@@ -73,9 +73,9 @@ export function PluginsSection() {
       icon={PlugZap}
       title="Optional connections"
       description={
-        `Outside services ALMa can talk to. Each ships switched off — an inactive connection ` +
-        `reaches nothing and is never asked to. Switch one on to set it up; switching it off ` +
-        `again keeps what you typed.`
+        `Outside services ALMa can talk to. Each ships switched off apart from open-access PDF ` +
+        `finding, which uses free, legal sources — an inactive connection reaches nothing and ` +
+        `is never asked to. Switch one on to set it up; switching it off again keeps what you typed.`
       }
     >
       <ul className="divide-y divide-divider">
