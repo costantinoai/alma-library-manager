@@ -20,7 +20,7 @@ try {
     : route.continue())
   await page.goto(`${base}/#/discovery`, { waitUntil: 'domcontentloaded' })
   const performance = page.locator('[data-tour="discovery-performance"]')
-  const tuning = page.locator('details').filter({ has: page.locator('summary', { hasText: 'Tune this lens' }) })
+  const tuning = page.locator('details').filter({ has: page.locator('summary', { has: page.getByText('Advanced', { exact: true }) }) })
   await performance.locator('summary').waitFor({ timeout: 60000 })
   await page.waitForTimeout(1500)
   assert.deepEqual(requests, [], 'closed diagnostics make no detail requests')

@@ -57,6 +57,8 @@ try {
   const header = card.getByText(/^Typical paper scores \d+$/)
   await header.waitFor({ timeout: 30_000 })
   await card.scrollIntoViewIfNeeded()
+  // Signal Weights is an Advanced override, closed by default: open it first.
+  await card.getByRole('button', { name: /^Signal Weights \(Advanced\)/ }).click()
 
   const headerNumber = async () => Number((await header.innerText()).match(/\d+/)[0])
 
