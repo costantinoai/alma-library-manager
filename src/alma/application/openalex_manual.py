@@ -7,12 +7,15 @@ import re
 import sqlite3
 from urllib.parse import parse_qs, urlparse
 
+import requests
+
 from alma.application import library as library_app
 from alma.application import paper_actions
 from alma.application.ingest import IngestItem, persist
 from alma.core.concurrency import bounded_thread_pool
 from alma.core.db_write import run_write_unit
 from alma.core.fetch_outcome import SourceRequestError
+from alma.core.network_policy import ExternalAccessError
 from alma.core.resolution import arxiv_doi
 from alma.core.time import utcnow
 from alma.core.utils import (
@@ -70,7 +73,9 @@ def _extract_doi(text: str) -> str | None:
     parsed = None
     try:
         parsed = urlparse(raw)
-    except Exception:
+    except ValueError:
+        # Text that is not a URL (urlparse refuses e.g. a bad IPv6 host) is
+        # searched for a bare DOI below instead.
         parsed = None
 
     # Every branch gates on `is_doi_shaped`: `normalize_doi` is a cleaner,
@@ -349,7 +354,9 @@ def fetch_top_cited_titles_by_author(
                 if len(titles) >= n:
                     break
             return author_oid.lower(), titles
-        except Exception:
+        except (requests.RequestException, ExternalAccessError, ValueError) as exc:
+            # Best-effort (see the docstring): this author shows no titles.
+            logger.warning("OpenAlex top titles for %s failed: %s", author_oid, exc)
             return author_oid.lower(), []
 
     out: dict[str, list[str]] = {}
@@ -463,10 +470,11 @@ def _resolve_raw_work_for_query(query: str) -> tuple[dict | None, str]:
     # saves) or report not-found honestly.
     try:
         parsed = urlparse(q)
-        if parsed.scheme in ("http", "https") and parsed.netloc:
-            return None, "not_found"
-    except Exception:
-        pass
+    except ValueError:
+        # Not a URL (urlparse refuses e.g. a bad IPv6 host): searched as text below.
+        parsed = None
+    if parsed is not None and parsed.scheme in ("http", "https") and parsed.netloc:
+        return None, "not_found"
 
     results = _search_works_raw(q, limit=1)
     if results:
@@ -493,26 +501,18 @@ def _build_personal_scorer(db: sqlite3.Connection):
     positive_centroid = None
     negative_centroid = None
     if sim_module.has_active_embeddings(db):
+        # None when no paper has a vector; a store that cannot answer raises.
         if positive:
-            try:
-                positive_centroid = sim_module.compute_embedding_centroid(positive, db)
-            except Exception:
-                positive_centroid = None
+            positive_centroid = sim_module.compute_embedding_centroid(positive, db)
         if negative:
-            try:
-                negative_centroid = sim_module.compute_embedding_centroid(negative, db)
-            except Exception:
-                negative_centroid = None
+            negative_centroid = sim_module.compute_embedding_centroid(negative, db)
 
     # Build the TF-IDF lexical profile ONCE per request — building it
     # per-candidate runs two `fit_transform` over the entire library on
     # every score call, which dominates request latency for users with
     # large libraries.
-    lexical_profile = None
-    try:
-        lexical_profile = sim_module.build_lexical_profile(positive_texts, negative_texts)
-    except Exception:
-        lexical_profile = None
+    # build_lexical_profile logs and skips a vectorizer that cannot fit itself.
+    lexical_profile = sim_module.build_lexical_profile(positive_texts, negative_texts)
 
     return (
         settings,
@@ -597,7 +597,13 @@ def _score_search_result(
             scoring_settings=settings,
             calibration=calibration,
         )
-    except Exception:
+    except Exception as exc:
+        # Best-effort per result: one result the scorer cannot read is listed
+        # unscored instead of failing the whole search.
+        logger.warning(
+            "Manual search: scoring %s failed, listed unscored: %s",
+            candidate.get("id") or candidate.get("title"), exc, exc_info=True,
+        )
         return 0.0, {}
 
 
@@ -878,12 +884,10 @@ def _personal_fit(
 
     lexical_details_by_idx: dict[str, dict] = {}
     if lexical_profile is not None and candidate_texts:
-        try:
-            lexical_details_by_idx = sim_module.batch_compute_lexical_similarity(
-                candidate_texts, lexical_profile
-            )
-        except Exception:
-            lexical_details_by_idx = {}
+        # batch_compute_lexical_similarity logs and skips a channel it cannot compute.
+        lexical_details_by_idx = sim_module.batch_compute_lexical_similarity(
+            candidate_texts, lexical_profile
+        )
 
     scored: list[dict] = []
     total = max(1, len(ranked))

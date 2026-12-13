@@ -39,7 +39,13 @@ from datetime import datetime, timezone
 
 from alma.application.signal_projection import load_paper_verdicts
 from alma.core.scoring_math import age_decay, redistributed_composite
-from alma.core.sql_helpers import IN_ID_LIST, id_list, standalone_paper_sql, taste_paper_sql
+from alma.core.sql_helpers import (
+    IN_ID_LIST,
+    id_list,
+    is_missing_table,
+    standalone_paper_sql,
+    taste_paper_sql,
+)
 from alma.core.time import utcnow_aware
 
 logger = logging.getLogger(__name__)
@@ -136,7 +142,9 @@ def _load_library_centroid(db: sqlite3.Connection, model: str):
             """,
             (model,),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return None
     from alma.core.vector_blob import decode_vectors_uniform
 
@@ -167,7 +175,9 @@ def _load_library_topic_weights(db: sqlite3.Connection) -> dict[str, float]:
             GROUP BY pt.term
             """
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return {}
     raw: dict[str, float] = {}
     total = 0.0
@@ -208,7 +218,9 @@ def _load_author_centroid_similarities(
             """,
             (model,),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return {}
     from alma.core.vector_blob import decode_vector
 
@@ -227,7 +239,9 @@ def _load_author_centroid_similarities(
             continue
         try:
             vec = decode_vector(blob, expected_dim=expected_dim)
-        except Exception:
+        except ValueError as exc:
+            # A blob of a length no vector has: this author has no centroid signal.
+            logger.warning("Author %s: stored centroid unreadable, skipped: %s", oid, exc)
             continue
         if vec.shape[0] != expected_dim:
             logger.debug(
@@ -290,7 +304,9 @@ def score_papers_batch(
             """,
             (ids_param,),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return {}
     paper_meta: dict[str, dict] = {}
     for row in rows:
@@ -315,7 +331,9 @@ def score_papers_batch(
                 """,
                 (state.model, ids_param),
             ).fetchall()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
             emb_rows = []
         from alma.core.vector_blob import decode_vector
         for row in emb_rows:
@@ -342,7 +360,9 @@ def score_papers_batch(
                 """,
                 (ids_param,),
             ).fetchall()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
             topic_rows = []
         by_paper: dict[str, list[tuple[str, float]]] = {}
         for row in topic_rows:
@@ -381,7 +401,9 @@ def score_papers_batch(
                 """,
                 (ids_param,),
             ).fetchall()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
             pa_rows = []
         for row in pa_rows:
             pid = str(row["paper_id"])

@@ -21,7 +21,7 @@ from datetime import timedelta
 from typing import Any
 
 from alma.application import diagnostics_stats as stats
-from alma.core.sql_helpers import standalone_paper_sql, table_exists
+from alma.core.sql_helpers import is_missing_table, standalone_paper_sql, table_exists
 from alma.core.time import utcnow
 
 logger = logging.getLogger(__name__)
@@ -62,7 +62,9 @@ def _count_papers_rated_since(conn: sqlite3.Connection, since_iso: str) -> int:
                WHERE entity_type IN ('publication', 'paper') AND created_at >= ?""",
             (since_iso,),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return 0
     rated: set[str] = set()
     for row in rows:
@@ -278,7 +280,9 @@ def _library_papers_in_years(conn: sqlite3.Connection, y0: int, y1: int) -> int:
             (y0, y1),
         ).fetchone()
         return int((row["c"] if row else 0) or 0)
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return 0
 
 

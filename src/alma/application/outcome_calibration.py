@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 
 from alma.core.scoring_math import age_decay, clamp
 from alma.core.scoring_math import days_since as _days_since
+from alma.core.sql_helpers import is_missing_table
 from alma.core.time import utcnow_aware
 
 # Bayesian priors. α=β means the prior peaks at 0.5 (no opinion); a
@@ -99,7 +100,9 @@ def compute_author_bucket_calibration(
             WHERE COALESCE(TRIM(suggestion_bucket), '') <> ''
             """
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         rows = []
     for row in rows:
         bucket = str(row["bucket"] or "").strip().lower()
@@ -120,7 +123,9 @@ def compute_author_bucket_calibration(
             WHERE COALESCE(TRIM(suggestion_bucket), '') <> ''
             """
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         rows = []
     for row in rows:
         bucket = str(row["bucket"] or "").strip().lower()
@@ -155,7 +160,9 @@ def compute_author_bucket_calibration(
             GROUP BY bucket
             """
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         impression_rows = []
     for row in impression_rows:
         bucket = str(row["bucket"] or "").strip().lower()
