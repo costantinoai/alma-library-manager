@@ -35,7 +35,7 @@ vi.mock('@/components/shared', async (importOriginal) => ({
 }))
 
 vi.mock('@/components/onboarding', () => ({ PageTour: () => null, DISCOVERY_TOUR: [] }))
-vi.mock('@/hooks/useDiscoveryImpressions', () => ({ useDiscoveryImpressions: () => () => undefined }))
+vi.mock('@/hooks/useImpressions', () => ({ useImpressions: () => () => undefined }))
 
 const lenses = [
   { id: 'one', name: 'Lens One', context_type: 'library_global', last_refreshed_at: '2026-09-01T12:00:00Z' },

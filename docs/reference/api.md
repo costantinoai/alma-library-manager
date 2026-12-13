@@ -193,7 +193,9 @@ rest.
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/feed` | Inbox items |
-| `GET` | `/feed/status` | Refresh status plus latest-fetch `new_count` |
+| `GET` | `/feed/status` | Refresh status plus `new_count` (papers whose card has not been seen) |
+| `POST` | `/feed/impressions` | Record Feed cards seen on screen; their papers leave New |
+| `POST` | `/feed/seen` | Start a Feed visit: decide the skips of papers seen earlier |
 | `POST` | `/feed/refresh` | Trigger a refresh (Activity) |
 | `POST` | `/feed/bulk-action` | Bulk save / dislike |
 | — | *(single-item actions)* | Use `POST /papers/{id}/action` with `surface=feed`, `scope_ref=<feed item id>`. |

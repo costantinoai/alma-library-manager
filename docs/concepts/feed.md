@@ -112,29 +112,32 @@ aren't awaiting a decision either.
 ## Landing view and New markers
 
 Feed opens on **Show all**: the complete chronological 60-day record is the
-default, while **New** is an optional time/fetch lens.
+default, while **New** shows the papers you have not seen yet.
 
-A paper is **New** when any monitor fetched it:
-
-* during the **latest completed Feed refresh**, or
-* during the rolling **last 24 hours**.
-
-These windows are a union. The latest refresh remains represented even when it
-is more than 24 hours old, while papers from other manual or scheduled runs in
-the last day are included too.
+A paper is **New** until its card has been on screen: at least half of the card
+visible for half a second (the same rule as a Discovery impression,
+`POST /feed/impressions`). No timer, refresh window or later Feed refresh clears
+New, and nothing else does either.
 
 The check is **per-paper**, not per-row. A paper credited to multiple monitors
-may have several `feed_items` rows; if any row matches either window, its single
-Feed card is New. Save, Like, Love, Dislike, or adding the paper to the reading
-list does not change this factual recency marker. Only **Dismiss** hides it.
+may have several `feed_items` rows; they share one card, so seeing the card
+marks every row seen, and a later monitor match does not make the paper New
+again. Save, Like, Love, Dislike, or adding the paper to the reading list does
+not change New. Only **Dismiss** hides the paper.
 
-The New filter, card and journal-group pills, status endpoint, and sidebar badge
-all use that same predicate, so their paper counts cannot drift. Opening Feed
-does not clear New; papers age out naturally when they are no longer in the
-latest refresh and exceed 24 hours.
+The New filter, card and journal-group pills, status endpoint, sidebar badge and
+Home's carryover all use that same predicate (`feed.new_feed_paper_sql`), so
+their paper counts cannot drift. The New badge on a card stays until the list
+is loaded again.
 
-`POST /feed/seen` remains an owner-review stamp for Home's older carryover
-summary. It does not control Feed's New markers.
+## Seen and left: a skip
+
+A paper whose card you saw and left without any action counts as **skipped**,
+a weak negative verdict (the lowest rung of the verdict ladder; any action you
+take on the paper later replaces it). It is decided at the start of your next
+Feed visit (`POST /feed/seen`), so you can still act on it during the same look.
+Any action counts: Save, Like, Love, Dislike, Dismiss, a rating, a reading-list
+change, or opening the paper.
 
 ## Journal (venue) monitors
 

@@ -1,34 +1,27 @@
 import { useCallback, useEffect, useRef } from 'react'
 
-import {
-  recordDiscoveryImpressions,
-  type DiscoveryImpression,
-} from '@/api/client'
-
 const VISIBILITY_THRESHOLD = 0.5
 const VISIBILITY_DWELL_MS = 500
 const BATCH_DELAY_MS = 250
 
-type ImpressionSurface = DiscoveryImpression['surface']
-
-interface TargetMetadata {
-  recommendation_id: string
-  position: number
-  surface: ImpressionSurface
-  sort_mode: DiscoveryImpression['sort_mode']
-}
-
-/** Record first real viewport visibility; no render/view inference. */
-export function useDiscoveryImpressions(
-  surface: ImpressionSurface,
-  sortMode: DiscoveryImpression['sort_mode'],
-) {
+/**
+ * The one owner of "a card was seen", for every surface (Discovery, Feed).
+ *
+ * A card counts once it has been at least half visible for 500 ms; nothing is
+ * inferred from rendering. Each card is recorded once, in batches, and a
+ * failed batch is retried. `record` sends a batch to the surface's endpoint;
+ * the returned callback is a card's ref: `(element, itemId, item)`, where
+ * `item` is the payload that surface records for it.
+ */
+export function useImpressions<T>(record: (items: T[]) => Promise<unknown>) {
+  const recordRef = useRef(record)
+  recordRef.current = record
   const observerRef = useRef<IntersectionObserver | null>(null)
-  const metadataRef = useRef(new WeakMap<Element, TargetMetadata>())
+  const metadataRef = useRef(new WeakMap<Element, { itemId: string; item: T }>())
   const elementsByIdRef = useRef(new Map<string, Element>())
   const dwellTimersRef = useRef(new Map<Element, number>())
   const observedIdsRef = useRef(new Set<string>())
-  const pendingRef = useRef(new Map<string, DiscoveryImpression>())
+  const pendingRef = useRef(new Map<string, T>())
   const flushTimerRef = useRef<number | null>(null)
   const flushRef = useRef<() => void>(() => undefined)
   const activeRef = useRef(true)
@@ -38,11 +31,11 @@ export function useDiscoveryImpressions(
       window.clearTimeout(flushTimerRef.current)
       flushTimerRef.current = null
     }
-    const items = Array.from(pendingRef.current.values())
-    if (items.length === 0) return
+    const batch = Array.from(pendingRef.current.entries())
+    if (batch.length === 0) return
     pendingRef.current.clear()
-    void recordDiscoveryImpressions(items).catch(() => {
-      items.forEach((item) => pendingRef.current.set(item.recommendation_id, item))
+    void recordRef.current(batch.map(([, item]) => item)).catch(() => {
+      batch.forEach(([itemId, item]) => pendingRef.current.set(itemId, item))
       if (activeRef.current && flushTimerRef.current == null) {
         flushTimerRef.current = window.setTimeout(
           () => flushRef.current(),
@@ -53,10 +46,10 @@ export function useDiscoveryImpressions(
   }, [])
   flushRef.current = flush
 
-  const enqueue = useCallback((item: DiscoveryImpression) => {
-    if (observedIdsRef.current.has(item.recommendation_id)) return
-    observedIdsRef.current.add(item.recommendation_id)
-    pendingRef.current.set(item.recommendation_id, item)
+  const enqueue = useCallback((itemId: string, item: T) => {
+    if (observedIdsRef.current.has(itemId)) return
+    observedIdsRef.current.add(itemId)
+    pendingRef.current.set(itemId, item)
     if (flushTimerRef.current == null) {
       flushTimerRef.current = window.setTimeout(flush, BATCH_DELAY_MS)
     }
@@ -74,7 +67,8 @@ export function useDiscoveryImpressions(
             if (dwellTimers.has(entry.target)) return
             const timer = window.setTimeout(() => {
               dwellTimers.delete(entry.target)
-              enqueue(metadataRef.current.get(entry.target) ?? metadata)
+              const current = metadataRef.current.get(entry.target) ?? metadata
+              enqueue(current.itemId, current.item)
               observer.unobserve(entry.target)
             }, VISIBILITY_DWELL_MS)
             dwellTimers.set(entry.target, timer)
@@ -97,29 +91,21 @@ export function useDiscoveryImpressions(
       dwellTimers.clear()
       flush()
     }
-  }, [enqueue, flush, surface])
+  }, [enqueue, flush])
 
-  return useCallback(
-    (element: Element | null, recommendationId: string, position: number) => {
-      const previous = elementsByIdRef.current.get(recommendationId)
-      if (previous && previous !== element) {
-        observerRef.current?.unobserve(previous)
-        const timer = dwellTimersRef.current.get(previous)
-        if (timer != null) window.clearTimeout(timer)
-        dwellTimersRef.current.delete(previous)
-        metadataRef.current.delete(previous)
-        elementsByIdRef.current.delete(recommendationId)
-      }
-      if (!element || observedIdsRef.current.has(recommendationId)) return
-      elementsByIdRef.current.set(recommendationId, element)
-      metadataRef.current.set(element, {
-        recommendation_id: recommendationId,
-        position,
-        surface,
-        sort_mode: sortMode,
-      })
-      observerRef.current?.observe(element)
-    },
-    [sortMode, surface],
-  )
+  return useCallback((element: Element | null, itemId: string, item: T) => {
+    const previous = elementsByIdRef.current.get(itemId)
+    if (previous && previous !== element) {
+      observerRef.current?.unobserve(previous)
+      const timer = dwellTimersRef.current.get(previous)
+      if (timer != null) window.clearTimeout(timer)
+      dwellTimersRef.current.delete(previous)
+      metadataRef.current.delete(previous)
+      elementsByIdRef.current.delete(itemId)
+    }
+    if (!element || observedIdsRef.current.has(itemId)) return
+    elementsByIdRef.current.set(itemId, element)
+    metadataRef.current.set(element, { itemId, item })
+    observerRef.current?.observe(element)
+  }, [])
 }

@@ -27,6 +27,7 @@ import {
   listFeedMonitors,
   listFeedInbox,
   markFeedSeen,
+  recordFeedImpressions,
   refreshFeedInbox,
   removeFromLibrary,
   type FeedAction,
@@ -49,6 +50,7 @@ import { SkeletonList } from '@/components/shared'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { MetaLine, PageIntro } from '@/components/ui/page-intro'
 import { useToast, errorToast} from '@/hooks/useToast'
+import { useImpressions } from '@/hooks/useImpressions'
 import { usePaperAuthorFollow } from '@/hooks/usePaperAuthorFollow'
 import { usePaperVenueFollow } from '@/hooks/usePaperVenueFollow'
 import { useOfferUndo, usePaperUndo, useReadingListToggle } from '@/hooks/usePaperUndo'
@@ -341,14 +343,14 @@ export function FeedPage() {
     staleTime: 30_000,
   })
 
-  // Mark the Feed owner page reviewed ONCE per visit, after the inbox renders.
-  // This clears older Feed carryover on Home; Feed's own New markers remain
-  // purely latest-refresh-or-24-hours. The ref guards React 18 double-invoke.
+  // Start the Feed visit ONCE, after the inbox renders: the backend decides the
+  // skips of papers seen during earlier visits (seen and left with no action).
+  // It does not clear New; only a card on screen does (`observeFeedCard`).
+  // The ref guards React 18 double-invoke.
   const feedSeenStamped = useRef(false)
   const markSeenMutation = useMutation({
     mutationFn: markFeedSeen,
     onSuccess: () => {
-      // Home carryover changes, while the time-based Feed badge remains stable.
       void invalidateQueries(queryClient, ['bootstrap'], ['feed-status'])
     },
   })
@@ -358,6 +360,10 @@ export function FeedPage() {
     markSeenMutation.mutate()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [feedQuery.data])
+
+  // A Feed card counts as seen once it was half visible for 500 ms: its paper
+  // leaves New. The badge on screen stays until the next load of the list.
+  const observeFeedCard = useImpressions(recordFeedImpressions)
 
   const monitorQueryState = useQuery({
     queryKey: ['feed-monitors', 'settings'],
@@ -965,17 +971,17 @@ export function FeedPage() {
               journalMonitorCount === 0
                 ? 'Follow a journal from any paper’s venue, or add one under Settings → Feed Monitor Controls. New papers from that journal will collect here, out of your main inbox.'
                 : filter === 'new'
-                  ? 'No journal papers were fetched in the latest refresh or during the last 24 hours. Switch to Show all for the full 60-day window, or run Refresh Inbox.'
+                  ? 'Every journal paper here has been on screen. Switch to Show all for the full 60-day window, or run Refresh Inbox.'
                   : 'No papers from your followed journals in the last 60 days. Add a keyword filter to a busy journal here, or run Refresh Inbox.'
             }
           />
         ) : (
           <EmptyState
             icon={Search}
-            title={filter === 'new' ? 'Nothing new from the latest fetch or last 24 hours' : 'No papers published in the last 60 days'}
+            title={filter === 'new' ? 'Nothing new: you have seen every paper here' : 'No papers published in the last 60 days'}
             description={
               filter === 'new'
-                ? 'No papers were fetched in either New window. Switch to Show all for your full 60-day inbox, or run Refresh Inbox.'
+                ? 'A paper stays New until its card has been on screen. Switch to Show all for your full 60-day inbox, or run Refresh Inbox.'
                 : 'The Feed only shows papers from the last 60 days by publication date. Run Refresh Inbox to pull new papers, or follow more authors and add monitors on this page.'
             }
           />
@@ -1063,6 +1069,13 @@ export function FeedPage() {
             return (
               <RevealItem key={item.id} index={i}>
               <div
+                ref={(element) =>
+                  observeFeedCard(element, item.id, {
+                    feed_item_id: item.id,
+                    position: i + 1,
+                    surface: 'feed_card',
+                  })
+                }
                 className="relative rounded-control"
                 data-tour={i === 0 ? 'feed-card' : undefined}
               >

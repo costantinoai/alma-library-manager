@@ -11,6 +11,8 @@ from pydantic import BaseModel, Field
 from alma.api.deps import get_current_user, get_db, open_db_connection
 from alma.api.helpers import ActivityJobContext, raise_internal
 from alma.api.models import (
+    DiscoveryImpressionBatchResponse,
+    FeedImpressionBatch,
     FeedItemResponse,
     FeedMonitorCreateRequest,
     FeedMonitorResponse,
@@ -20,6 +22,7 @@ from alma.api.models import (
 from alma.application import feed as feed_app
 from alma.application import feed_monitors as monitor_app
 from alma.application.discovery import lens_crud
+from alma.application.discovery.observations import record_impressions
 from alma.core.db_write import run_write_unit
 from alma.core.operations.activity import record_foreground_action
 from alma.core.time import utcnow
@@ -252,8 +255,7 @@ def get_feed_status(
 
     ``last_refresh_at`` is the latest ``finished_at`` across completed full
     inbox or per-monitor feed refreshes in ``operation_status``. ``new_count``
-    counts distinct visible papers fetched during that latest refresh OR
-    during the rolling last 24 hours.
+    counts the distinct visible papers whose card has not been on screen yet.
     """
     try:
         _, last = feed_app.latest_feed_fetch_window(db)
@@ -268,24 +270,49 @@ def get_feed_status(
 
 @router.post(
     "/seen",
-    summary="Mark the Feed as seen",
-    description="Stamps owner review state for Home carryover; Feed New remains time-based.",
+    summary="Start a Feed visit",
+    description=(
+        "Stamps the visit and decides the skips of papers seen during earlier visits. "
+        "Feed New is cleared only by a card being seen (POST /feed/impressions)."
+    ),
 )
 def post_feed_seen(
     db: sqlite3.Connection = Depends(get_db),
     user: dict = Depends(get_current_user),
 ):
-    """Record that the Feed owner page has now been reviewed.
+    """Start a Feed visit: decide earlier visits' skips, then stamp this one.
 
     Separate from the GET on purpose: reading the Feed remains a pure read.
-    The stamp clears older Feed carryover on Home; it does not change Feed's
-    latest-refresh-or-24-hours New markers.
+    It does not change Feed New, which only a seen card clears.
     """
     try:
         stamp = run_write_unit(db, lambda: feed_app.mark_feed_seen(db))
     except Exception as exc:
         raise_internal("Failed to mark the feed as seen", exc)
     return {"last_seen_at": stamp}
+
+
+@router.post(
+    "/impressions",
+    response_model=DiscoveryImpressionBatchResponse,
+    summary="Record visible Feed cards",
+)
+def record_feed_impressions(
+    body: FeedImpressionBatch,
+    db: sqlite3.Connection = Depends(get_db),
+):
+    """Mark the papers of the Feed cards actually seen; they leave Feed New."""
+    try:
+        result = run_write_unit(
+            db,
+            lambda: record_impressions(db, [item.model_dump() for item in body.items]),
+            label="feed_impressions",
+        )
+        return DiscoveryImpressionBatchResponse(**result)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise_internal("Failed to record Feed impressions", exc)
 
 
 @router.get(

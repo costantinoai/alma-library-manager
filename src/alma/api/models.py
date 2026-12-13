@@ -481,6 +481,20 @@ class DiscoveryImpressionBatch(BaseModel):
     items: list[DiscoveryImpressionItem] = Field(..., min_length=1, max_length=200)
 
 
+class FeedImpressionItem(BaseModel):
+    """One Feed card that was actually visible (its paper leaves Feed New)."""
+
+    feed_item_id: str = Field(..., min_length=1)
+    position: int = Field(..., ge=1)
+    surface: Literal["feed_card"]
+
+
+class FeedImpressionBatch(BaseModel):
+    """Idempotent batch of first-visibility observations of Feed cards."""
+
+    items: list[FeedImpressionItem] = Field(..., min_length=1, max_length=200)
+
+
 class DiscoveryImpressionBatchResponse(BaseModel):
     received: int
     inserted: int

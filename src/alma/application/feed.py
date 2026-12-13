@@ -727,8 +727,8 @@ def latest_feed_fetch_window(db: sqlite3.Connection) -> tuple[str | None, str | 
     """Return window for latest successful Feed fetch, including no-op runs.
 
     Every way a Feed refresh runs counts: the Refresh button, one monitor, and
-    the scheduled run. ``started_at`` bounds Feed's New list, so each run must
-    own its row (see `refresh_feed_inbox_periodic`).
+    the scheduled run. Each run owns its row (see `refresh_feed_inbox_periodic`),
+    so "last refreshed" names this run's window.
     """
     try:
         row = db.execute(
@@ -753,66 +753,24 @@ def latest_feed_fetch_window(db: sqlite3.Connection) -> tuple[str | None, str | 
     return str(row["started_at"] or "").strip() or None, str(row["finished_at"] or "").strip() or None
 
 
-FEED_NEW_LOOKBACK_HOURS = 24
+def new_feed_paper_sql(item_alias: str) -> str:
+    """SQL condition: the row's paper is New in the Feed (Andrea, 2026-12-13).
 
-
-def feed_new_window(
-    db: sqlite3.Connection,
-    *,
-    now: datetime | None = None,
-) -> tuple[str, str, str]:
-    """Return the two windows whose union defines Feed ``New``.
-
-    A paper is new when any of its Feed rows was fetched either:
-
-    * during the latest completed/no-op Feed refresh; or
-    * within the rolling last 24 hours.
-
-    The latest refresh may be older than 24 hours, so it remains a separate
-    bounded interval rather than being folded into one overly broad cutoff.
+    The one owner of Feed New. A paper is New until its card has been on
+    screen (``observations.record_impressions`` marks every row of the paper
+    seen). No timer, refresh window or later monitor match changes that, and
+    actions do not either; Dismiss hides the paper by its own filter.
     """
-    recent_cutoff = (
-        (now or utcnow())
-        - timedelta(hours=FEED_NEW_LOOKBACK_HOURS)
-    ).isoformat()
-    latest_start, latest_finish = latest_feed_fetch_window(db)
-    return recent_cutoff, latest_start or "", latest_finish or ""
+    return (
+        "NOT EXISTS (SELECT 1 FROM feed_items seen "
+        f"WHERE seen.paper_id = {item_alias}.paper_id AND seen.seen_at IS NOT NULL)"
+    )
 
 
-def _new_feed_time_predicate(alias: str) -> str:
-    """SQL predicate shared by the New list, card pills, and nav count."""
-    return f"""(
-        {alias}.fetched_at >= ?
-        OR (
-            ? <> ''
-            AND {alias}.fetched_at >= ?
-            AND {alias}.fetched_at <= ?
-        )
-    )"""
-
-
-def _new_feed_window_params(
-    db: sqlite3.Connection,
-    *,
-    now: datetime | None = None,
-) -> tuple[str, str, str, str]:
-    recent_cutoff, latest_start, latest_finish = feed_new_window(db, now=now)
-    return recent_cutoff, latest_start, latest_start, latest_finish
-
-
-def _new_feed_paper_ids(
-    db: sqlite3.Connection,
-    *,
-    now: datetime | None = None,
-) -> set[str]:
-    """Distinct paper ids matching the canonical New time predicate."""
+def _new_feed_paper_ids(db: sqlite3.Connection) -> set[str]:
+    """Distinct paper ids that are New (:func:`new_feed_paper_sql`)."""
     rows = db.execute(
-        f"""
-        SELECT DISTINCT fi.paper_id
-        FROM feed_items fi
-        WHERE {_new_feed_time_predicate("fi")}
-        """,
-        _new_feed_window_params(db, now=now),
+        f"SELECT DISTINCT fi.paper_id FROM feed_items fi WHERE {new_feed_paper_sql('fi')}"
     ).fetchall()
     return {str(row["paper_id"]) for row in rows if row["paper_id"]}
 
@@ -824,7 +782,7 @@ FEED_LAST_SEEN_KEY = "feed.last_seen_at"
 
 
 def get_feed_last_seen(db: sqlite3.Connection) -> str | None:
-    """When the user last opened the Feed, or None if they never have."""
+    """When the user last opened the Feed (the latest visit), or None if never."""
     try:
         row = db.execute(
             "SELECT value FROM discovery_settings WHERE key = ?", (FEED_LAST_SEEN_KEY,)
@@ -841,11 +799,11 @@ def count_new_feed_items(
     since_days: int = FEED_INBOX_DAYS,
     now: datetime | None = None,
 ) -> int:
-    """Count distinct visible papers in the canonical New time windows.
+    """Count the distinct visible New papers (:func:`new_feed_paper_sql`).
 
-    Action state does not change recency: saving, liking, or queueing a paper
-    leaves it New until it ages out of both windows. Dismiss remains the sole
-    action that hides a Feed paper.
+    Actions do not change New: a saved, liked or queued paper stays New until
+    its card has been seen. Dismiss remains the sole action that hides a Feed
+    paper. ``now`` sets the end of the ``since_days`` view.
     """
     inbox_cutoff = (
         (now or utcnow())
@@ -859,10 +817,6 @@ def count_new_feed_items(
                     fi.paper_id,
                     MIN(fi.fetched_at) AS earliest,
                     MAX(
-                        CASE WHEN {_new_feed_time_predicate("fi")}
-                        THEN 1 ELSE 0 END
-                    ) AS is_new,
-                    MAX(
                         CASE WHEN COALESCE(fi.status, 'new') <> 'dismissed'
                         THEN 1 ELSE 0 END
                     ) AS is_visible
@@ -872,12 +826,12 @@ def count_new_feed_items(
             SELECT COUNT(*) AS c
             FROM per_paper pp
             LEFT JOIN papers p ON p.id = pp.paper_id
-            WHERE pp.is_new = 1
+            WHERE {new_feed_paper_sql("pp")}
               AND pp.is_visible = 1
               AND COALESCE(NULLIF(p.publication_date, ''), pp.earliest) >= ?
               AND {standalone_paper_sql("p")}
             """,
-            (*_new_feed_window_params(db, now=now), inbox_cutoff),
+            (inbox_cutoff,),
         ).fetchone()
     except sqlite3.OperationalError:
         return 0
@@ -885,8 +839,17 @@ def count_new_feed_items(
 
 
 def mark_feed_seen(db: sqlite3.Connection, *, when: str | None = None) -> str:
-    """Stamp "the user has now looked at the Feed". Caller owns the write unit."""
+    """Start a Feed visit: decide the earlier visits' skips, then stamp it.
+
+    A paper seen during an earlier visit and left without an action is a skip
+    (``observations.record_feed_skips``); one seen during this visit is decided
+    at the next, so the user can still act on it now. The stamp is the visit's
+    time. Caller owns the write unit.
+    """
+    from alma.application.discovery.observations import record_feed_skips
+
     stamp = when or utcnow().isoformat()
+    record_feed_skips(db, before=stamp)
     upsert_discovery_setting(db, FEED_LAST_SEEN_KEY, stamp)
     return stamp
 
@@ -902,13 +865,10 @@ def home_feed_snapshot(
 
     ``today`` is historical activity: one count per standalone paper keyed on
     the paper's *first* Feed surfacing, so a second monitor cannot inflate it.
-    ``carryover`` is different from Feed's time-based New marker on purpose:
-    it represents still-untriaged papers first seen after the Feed owner's
-    review stamp and before today. Home only reads that stamp;
-    :func:`mark_feed_seen` remains the sole owner of clearing the carryover.
+    ``carryover`` is the New papers (:func:`new_feed_paper_sql`: card not yet
+    on screen) that first reached the Feed after ``recent_start`` and before
+    today; seeing a card is what clears it.
     """
-    last_seen = get_feed_last_seen(db) or recent_start
-    carryover_start = max(last_seen, recent_start)
 
     stats = db.execute(
         f"""
@@ -916,7 +876,6 @@ def home_feed_snapshot(
             SELECT
                 fi.paper_id,
                 MIN(fi.fetched_at) AS first_seen,
-                MAX(CASE WHEN fi.status = 'new' THEN 1 ELSE 0 END) AS has_new,
                 MAX(CASE WHEN COALESCE(fi.monitor_type, fm.monitor_type) = 'author' THEN 1 ELSE 0 END) AS via_author,
                 MAX(CASE WHEN COALESCE(fi.monitor_type, fm.monitor_type) = 'venue' THEN 1 ELSE 0 END) AS via_venue
             FROM feed_items fi
@@ -929,7 +888,7 @@ def home_feed_snapshot(
             COUNT(DISTINCT CASE WHEN pp.first_seen >= ? AND pp.via_author = 0 AND pp.via_venue = 1 THEN pp.paper_id END) AS journals,
             COUNT(DISTINCT CASE WHEN pp.first_seen >= ? AND pp.via_author = 0 AND pp.via_venue = 0 THEN pp.paper_id END) AS other,
             COUNT(DISTINCT CASE
-                WHEN pp.first_seen > ? AND pp.first_seen < ? AND pp.has_new = 1
+                WHEN pp.first_seen > ? AND pp.first_seen < ? AND {new_feed_paper_sql("pp")}
                 THEN pp.paper_id
             END) AS carryover
         FROM per_paper pp
@@ -942,7 +901,7 @@ def home_feed_snapshot(
             day_start,
             day_start,
             day_start,
-            carryover_start,
+            recent_start,
             day_start,
             inbox_cutoff,
         ),
@@ -1028,16 +987,10 @@ def list_feed_items(
         if requested_status not in VALID_FEED_STATUSES:
             raise ValueError(f"Invalid feed status: {requested_status}")
         if requested_status == "new":
-            # New is the union of the latest refresh and the rolling last 24h.
-            # The subquery is deliberately paper-global: if any monitor fetched
-            # the paper in either window, every Feed view renders the same New
-            # state. Save / Like / Queue do not alter recency; only Dismiss is
-            # hidden by the global filter above.
-            where.append(
-                "fi.paper_id IN (SELECT paper_id FROM feed_items "
-                f"WHERE {_new_feed_time_predicate('feed_items')})"
-            )
-            params.extend(_new_feed_window_params(db))
+            # New is paper-global: the paper's card has not been on screen.
+            # Save / Like / Queue do not change it; only Dismiss is hidden by
+            # the global filter above.
+            where.append(new_feed_paper_sql("fi"))
         else:
             where.append("fi.status = ?")
             params.append(requested_status)
