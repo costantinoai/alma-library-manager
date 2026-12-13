@@ -553,10 +553,9 @@ def _compute_ai_status(db: sqlite3.Connection) -> dict:
         f"SELECT COUNT(*) FROM papers p WHERE {standalone_paper_sql('p')}"
     ).fetchone()[0]
 
-    configured_embedding_model = get_active_embedding_model(db)
-    expected_embedding_model = (
-        active_provider.model_name if active_provider is not None else configured_embedding_model
-    )
+    # The one answer to "which model": the stored setting, kept in step with the
+    # provider by `sync_embedding_model`.
+    expected_embedding_model = get_active_embedding_model(db)
 
     # Headline coverage comes from the canonical definition shared with the
     # Health snapshot (assess_corpus), so the two surfaces can never report a
@@ -745,7 +744,7 @@ def _compute_ai_status(db: sqlite3.Connection) -> dict:
         "total": embedding_count,
         "coverage_pct": coverage_pct,
         "model": expected_embedding_model,
-        "configured_model": configured_embedding_model,
+        "configured_model": expected_embedding_model,
         "up_to_date": up_to_date_embeddings,
         "up_to_date_pct": up_to_date_pct,
         "missing": missing_embeddings,

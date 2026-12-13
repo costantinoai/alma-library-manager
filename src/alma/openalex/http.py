@@ -39,7 +39,6 @@ import contextlib
 import dataclasses
 import json
 import logging
-import os
 import re
 import threading
 import time
@@ -267,7 +266,7 @@ class OpenAlexClient:
         api_key: str | None | object = _UNSET,
         mailto: str | None = None,
     ) -> None:
-        self._api_key = _resolve_api_key() if api_key is _UNSET else api_key
+        self._api_key = get_openalex_api_key() if api_key is _UNSET else api_key
         self._mailto = mailto or get_openalex_email()
 
         # Guards the counters below against lost updates when several fetch
@@ -894,20 +893,3 @@ def reset_client() -> None:
         _client = None
     logger.debug("OpenAlexClient singleton reset")
 
-
-# ----------------------------------------------------------------------
-# Internal helpers
-# ----------------------------------------------------------------------
-
-
-def _resolve_api_key() -> str | None:
-    """Read the OpenAlex API key from environment or settings.
-
-    Priority:
-    1. ``OPENALEX_API_KEY`` environment variable
-    2. OpenAlex key from the unified secret store
-    """
-    env_key = os.getenv("OPENALEX_API_KEY")
-    if env_key:
-        return env_key
-    return get_openalex_api_key()

@@ -35,10 +35,11 @@ import logging
 import sqlite3
 import threading
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime
 
+from alma.application.author_signal import library_centroid
 from alma.application.signal_projection import load_paper_verdicts
-from alma.core.scoring_math import age_decay, clamp, redistributed_composite
+from alma.core.scoring_math import age_decay, clamp, days_since, redistributed_composite
 from alma.core.sql_helpers import (
     IN_ID_LIST,
     id_list,
@@ -112,7 +113,9 @@ def load_library_state(db: sqlite3.Connection) -> LibraryState:
         logger.debug("active embedding model unavailable", exc_info=True)
         state.model = ""
 
-    state.centroid = _load_library_centroid(db, state.model)
+    # The Library's embedding direction has one owner, shared with the author signal.
+    centroid, _dim = library_centroid(db, state.model)
+    state.centroid = None if centroid is None else centroid.astype("float32")
     state.topic_weights = _load_library_topic_weights(db)
 
     if state.centroid is not None:
@@ -120,45 +123,6 @@ def load_library_state(db: sqlite3.Connection) -> LibraryState:
             db, state.model, state.centroid
         )
     return state
-
-
-def _load_library_centroid(db: sqlite3.Connection, model: str):
-    """Mean active-model SPECTER2 vector over Library papers."""
-
-    if not model:
-        return None
-    try:
-        import numpy as np
-    except ImportError:
-        return None
-    try:
-        rows = db.execute(
-            f"""
-            SELECT pe.embedding AS embedding
-            FROM publication_embeddings pe
-            JOIN papers p ON p.id = pe.paper_id
-            WHERE {taste_paper_sql('p')} AND pe.model = ?
-              AND {standalone_paper_sql('p')}
-            """,
-            (model,),
-        ).fetchall()
-    except sqlite3.OperationalError as exc:
-        if not is_missing_table(exc):
-            raise
-        return None
-    from alma.core.vector_blob import decode_vectors_uniform
-
-    # Use the uniform-dim decoder so any legacy float32 row gets
-    # auto-rescued at the byte-length boundary and any genuinely
-    # mismatched row is dropped instead of crashing the np.stack.
-    matrix, _ = decode_vectors_uniform(row["embedding"] for row in rows)
-    if matrix.size == 0:
-        return None
-    centroid = np.mean(matrix, axis=0)
-    norm = float(np.linalg.norm(centroid))
-    if norm <= 0.0:
-        return None
-    return (centroid / norm).astype(np.float32)
 
 
 def _load_library_topic_weights(db: sqlite3.Connection) -> dict[str, float]:
@@ -443,8 +407,9 @@ def score_papers_batch(
             present["feedback_events"] = True
 
         if meta["publication_date"]:
-            age = _days_since(meta["publication_date"], now)
-            if age is not None and age >= 0:
+            # A publication date in the future reads as age 0 (just published).
+            age = days_since(meta["publication_date"], now)
+            if age is not None:
                 components["recency"] = age_decay(age, half_life_days=_RECENCY_HALF_LIFE_DAYS)
                 present["recency"] = True
 
@@ -454,36 +419,6 @@ def score_papers_batch(
         results[pid] = redistributed_composite(components, present, weights, _COMPONENT_NAMES)
 
     return results
-
-
-# -- helpers ----------------------------------------------------------
-
-def _days_since(ts: str | None, now: datetime) -> float | None:
-    """Return days between `ts` (ISO-ish) and `now`; None if unparseable."""
-
-    if not ts:
-        return None
-    raw = str(ts).strip()
-    if not raw:
-        return None
-    for fmt in ("%Y-%m-%dT%H:%M:%S.%f%z", "%Y-%m-%dT%H:%M:%S%z",
-                "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
-        try:
-            parsed = datetime.strptime(raw, fmt)
-            break
-        except ValueError:
-            continue
-    else:
-        # SQLite's default "YYYY-MM-DD HH:MM:SS" may miss tz; fall back
-        # to fromisoformat which is permissive in Py 3.11+.
-        try:
-            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        except ValueError:
-            return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    delta = now - parsed
-    return delta.total_seconds() / 86400.0
 
 
 def recompute_library_signal_scores(

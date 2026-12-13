@@ -17,7 +17,6 @@ from alma.application.author_signal import (
     compute_author_signal,
 )
 from alma.application.followed_authors import (
-    get_followed_author_backfill_status,
     get_followed_author_backfill_status_map,
 )
 from alma.application.signal_projection import (
@@ -263,12 +262,9 @@ def _enrich_followed_author_corpus_fields(db: sqlite3.Connection, data: dict) ->
     author_id = str(data.get("id") or "").strip()
     if not author_id or str(data.get("author_type") or "") != "followed":
         return
-    works_count = data.get("works_count")
-    backfill = get_followed_author_backfill_status(
-        db,
-        author_id,
-        works_count=int(works_count) if works_count is not None else None,
-    )
+    backfill = get_followed_author_backfill_status_map(
+        db, [{"id": author_id, "works_count": data.get("works_count")}]
+    )[author_id]
     _apply_followed_author_corpus_fields(data, backfill)
 
 
@@ -928,11 +924,9 @@ def get_author_detail(db: sqlite3.Connection, author_id: str) -> dict | None:
 
     backfill = None
     if str(author.get("author_type") or "") == "followed":
-        backfill = get_followed_author_backfill_status(
-            db,
-            author_id,
-            works_count=int(author.get("works_count") or 0) if author.get("works_count") is not None else None,
-        )
+        backfill = get_followed_author_backfill_status_map(
+            db, [{"id": author_id, "works_count": author.get("works_count")}]
+        )[author_id]
 
     return {
         "author": author,
@@ -1636,18 +1630,6 @@ def _dismissal_overlap_penalty(
     return min(_DISMISSAL_PENALTY_CAP, penalty)
 
 
-def _build_prevalence_weights(counts: dict[str, float]) -> dict[str, float]:
-    """Map raw library topic/venue counts to log-normalized weights ∈ (0, 1].
-
-    Thin wrapper around `alma.core.scoring_math.log_prevalence_weights`,
-    kept for legacy call sites in this module. The shared helper is
-    sign-preserving (so paper-Discovery signed weights work on the same
-    code path); for the all-positive counts the author rail produces,
-    output is identical to the prior local implementation.
-    """
-    return log_prevalence_weights(counts)
-
-
 def _weighted_overlap_score(
     shared_terms: list[str],
     weights: dict[str, float],
@@ -1660,7 +1642,7 @@ def _weighted_overlap_score(
     `shared_terms` is the list of overlap terms returned by
     `_shared_topics_for_candidate` / `_shared_venues_for_candidate`
     (original-case strings). `weights` is the lowercased prevalence
-    dict from `_build_prevalence_weights`. Terms not in `weights`
+    dict from `log_prevalence_weights`. Terms not in `weights`
     fall back to `fallback` so a future helper that doesn't share
     casing conventions still contributes a reasonable signal
     instead of zero.
@@ -2571,8 +2553,8 @@ def _compute_author_suggestions(
     # is kept because the existing helpers
     # (`_shared_topics_for_candidate`, `_sample_titles_...`) take a
     # set whitelist; the weights dict drives the scoring formula.
-    library_topic_weights = _build_prevalence_weights(_top_topics_for_library(db, limit=12))
-    library_venue_weights = _build_prevalence_weights(_top_venues_for_library(db, limit=8))
+    library_topic_weights = log_prevalence_weights(_top_topics_for_library(db, limit=12))
+    library_venue_weights = log_prevalence_weights(_top_venues_for_library(db, limit=8))
     library_topics = set(library_topic_weights.keys())
     library_venues = set(library_venue_weights.keys())
     # Author ranking uses the structured feedback profile. Paper-to-paper
@@ -2714,7 +2696,7 @@ def _compute_author_suggestions(
         # points, sharing your #30 gets ~2. Multipliers were 5/4 for
         # equal-weight counting; bumped to 8/6 so a top-topic match
         # is materially MORE valuable than under the old scheme, not
-        # just a redistribution. See `_build_prevalence_weights`.
+        # just a redistribution. See `log_prevalence_weights`.
         score = min(
             _MAX_SUGGESTION_SCORE,
             (weighted_contribution * 24.0)

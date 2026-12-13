@@ -429,7 +429,7 @@ def apply_paper_action(
             raise LookupError("Feed item not found")
 
     elif surface == "discovery":
-        from alma.application.discovery import (
+        from alma.application.discovery.lens_crud import (
             mark_recommendation_action,
             undo_recommendation_dismiss,
         )

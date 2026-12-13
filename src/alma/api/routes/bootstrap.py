@@ -6,8 +6,8 @@ import sqlite3
 from fastapi import APIRouter, Depends
 
 from alma.api.deps import get_current_user, get_db
-from alma.application import discovery as discovery_app
 from alma.application import feed as feed_app
+from alma.application.discovery import lens_crud
 from alma.core import addons
 from alma.core.sql_helpers import standalone_paper_sql
 from alma.version import get_app_version
@@ -67,7 +67,7 @@ def get_bootstrap(
         WHERE r.user_action IS NULL
           AND {standalone_paper_sql('p')}
         """).fetchone()["c"]
-    new_recs = discovery_app.count_new_discovery_recommendations(db)
+    new_recs = lens_crud.count_new_discovery_recommendations(db)
 
     has_owner = (
         db.execute("SELECT COUNT(*) AS c FROM followed_authors WHERE is_owner = 1").fetchone()["c"]

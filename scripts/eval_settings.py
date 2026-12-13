@@ -48,14 +48,13 @@ import sqlite3
 import subprocess
 import sys
 import time
+import tomllib
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-
-import tomllib
 
 REPO = Path(__file__).resolve().parents[1]
 HEAVY_MODULES = ("onnxruntime", "umap", "numba")
@@ -817,7 +816,7 @@ def check_consumed_state(conn: sqlite3.Connection, started: datetime) -> dict[st
     from alma.application.discovery.calibration import CALIBRATION_VIEW_KEY
 
     def as_utc(moment: datetime) -> datetime:
-        return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+        return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
 
     rows = conn.execute("SELECT COUNT(*) FROM preference_profiles").fetchone()[0]
     if rows:
@@ -930,9 +929,9 @@ def run_child(spec: dict[str, Any]) -> None:
     """Runs inside the variant's own process: env is already set, the database is a fresh copy."""
     from alma.api.deps import init_db_schema, open_db_connection
     from alma.application.discovery import refresh_lens_recommendations
-    from alma.application.discovery.lens_crud import upsert_setting
     from alma.application.discovery.outcome_eval import evaluate_ranker_outcomes
     from alma.core.db_write import run_write_unit
+    from alma.core.settings_helpers import upsert_discovery_setting
     from alma.core.time import utcnow
     from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
     from alma.discovery.similarity import get_active_embedding_model
@@ -957,7 +956,7 @@ def run_child(spec: dict[str, Any]) -> None:
 
     def _prepare() -> dict[str, Any]:
         for key, value in spec["settings"].items():
-            upsert_setting(conn, key, value)
+            upsert_discovery_setting(conn, key, value)
         return {name: TRANSFORMS[name](conn) for name in spec["transforms"]}
 
     transforms = run_write_unit(conn, _prepare, label="eval_settings.prepare")

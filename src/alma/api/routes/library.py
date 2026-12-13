@@ -35,6 +35,7 @@ from alma.core.paper_groups import resolve_action_paper_id
 from alma.core.scoring_math import safe_div
 from alma.core.sql_helpers import paper_date_sort_expr, standalone_paper_sql, table_exists
 from alma.core.time import utcnow
+from alma.library.topic_deduplication import add_topic_alias, ensure_topic, link_unclaimed_terms
 from alma.services import health as health_service
 
 logger = logging.getLogger(__name__)
@@ -965,16 +966,8 @@ def create_topic(
     now = utcnow().isoformat()
 
     def _persist() -> None:
-        db.execute(
-            """INSERT OR IGNORE INTO topics (topic_id, canonical_name, normalized_name, source, created_at)
-               VALUES (?, ?, ?, 'manual', ?)""",
-            (topic_id, canonical, normalized, now),
-        )
-        db.execute(
-            """INSERT OR IGNORE INTO topic_aliases (topic_id, raw_term, normalized_term, source, confidence, created_at)
-               VALUES (?, ?, ?, 'manual', 1.0, ?)""",
-            (topic_id, canonical, normalized, now),
-        )
+        ensure_topic(db, topic_id, canonical, normalized, now)
+        add_topic_alias(db, topic_id, canonical, normalized, now)
 
     run_write_unit(db, _persist, label="topic_create")
 
@@ -1009,11 +1002,7 @@ def create_topic_alias(
 
     def _persist() -> None:
         # Ensure canonical topic exists
-        db.execute(
-            """INSERT OR IGNORE INTO topics (topic_id, canonical_name, normalized_name, source, created_at)
-               VALUES (?, ?, ?, 'manual', ?)""",
-            (topic_id, canonical, canon_normalized, now),
-        )
+        ensure_topic(db, topic_id, canonical, canon_normalized, now)
         # Insert the alias
         db.execute(
             """INSERT INTO topic_aliases (topic_id, raw_term, normalized_term, source, confidence, created_at)
@@ -1024,10 +1013,7 @@ def create_topic_alias(
             (topic_id, alias, alias_normalized, now),
         )
         # Link matching publication_topics
-        db.execute(
-            "UPDATE publication_topics SET topic_id = ? WHERE topic_id IS NULL AND LOWER(TRIM(term)) = ?",
-            (topic_id, alias_normalized),
-        )
+        link_unclaimed_terms(db, topic_id, alias_normalized)
 
     run_write_unit(db, _persist, label="topic_create_alias")
 
@@ -1112,11 +1098,7 @@ def rename_topic(
             (topic_id, old_name),
         )
         # Ensure old name is an alias
-        db.execute(
-            """INSERT OR IGNORE INTO topic_aliases (topic_id, raw_term, normalized_term, source, confidence, created_at)
-               VALUES (?, ?, ?, 'manual', 1.0, ?)""",
-            (topic_id, old_name, old_normalized, now),
-        )
+        add_topic_alias(db, topic_id, old_name, old_normalized, now)
 
     run_write_unit(db, _persist, label="topic_rename")
     record_foreground_action(
@@ -1160,11 +1142,7 @@ def group_topic(
 
     def _persist() -> None:
         # Ensure target topic exists
-        db.execute(
-            """INSERT OR IGNORE INTO topics (topic_id, canonical_name, normalized_name, source, created_at)
-               VALUES (?, ?, ?, 'manual', ?)""",
-            (target_topic_id, target, target_normalized, now),
-        )
+        ensure_topic(db, target_topic_id, target, target_normalized, now)
 
         if source_topic_id != target_topic_id:
             # If source topic exists, merge it (merge_topics no longer
@@ -1176,16 +1154,9 @@ def group_topic(
                 merge_topics(db, keep_topic_id=target_topic_id, merge_topic_id=source_topic_id)
             else:
                 # Just add the source as an alias
-                db.execute(
-                    """INSERT OR IGNORE INTO topic_aliases (topic_id, raw_term, normalized_term, source, confidence, created_at)
-                       VALUES (?, ?, ?, 'manual', 1.0, ?)""",
-                    (target_topic_id, source, source_normalized, now),
-                )
+                add_topic_alias(db, target_topic_id, source, source_normalized, now)
                 # Link publication_topics
-                db.execute(
-                    "UPDATE publication_topics SET topic_id = ? WHERE topic_id IS NULL AND LOWER(TRIM(term)) = ?",
-                    (target_topic_id, source_normalized),
-                )
+                link_unclaimed_terms(db, target_topic_id, source_normalized)
 
     run_write_unit(db, _persist, label="topic_group")
     record_foreground_action(
@@ -1253,11 +1224,7 @@ def delete_topic(
     def _persist() -> None:
         if replacement:
             # Ensure replacement topic exists
-            db.execute(
-                """INSERT OR IGNORE INTO topics (topic_id, canonical_name, normalized_name, source, created_at)
-                   VALUES (?, ?, ?, 'manual', ?)""",
-                (repl_topic_id, replacement_term, repl_normalized, now),
-            )
+            ensure_topic(db, repl_topic_id, replacement_term, repl_normalized, now)
             if topic_row:
                 # Merge old topic into replacement (merge_topics runs inside
                 # this unit; it no longer commits).

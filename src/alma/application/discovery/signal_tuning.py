@@ -245,6 +245,7 @@ def _fit(
 
     import numpy as np
     from sklearn.linear_model import LogisticRegression
+    from sklearn.preprocessing import StandardScaler
 
     matrix = np.asarray(
         [[o.values[s] for s in TUNABLE_SIGNALS] for o in observations],
@@ -252,12 +253,10 @@ def _fit(
     )
     y = np.asarray(labels, dtype=np.int64)
 
-    centre = matrix.mean(axis=0)
-    spread = matrix.std(axis=0)
-    # A constant column carries no information; leaving its spread at 0 would
-    # divide by zero, and imputing one would invent variance that is not there.
-    spread[spread < 1e-9] = 1.0
-    standardised = (matrix - centre) / spread
+    # Centre each signal and divide by its population standard deviation. A
+    # constant column carries no information: StandardScaler leaves its scale
+    # at 1 instead of dividing by zero, so it stays a column of zeros.
+    standardised = StandardScaler().fit_transform(matrix)
 
     try:
         model = LogisticRegression(

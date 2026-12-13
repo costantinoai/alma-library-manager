@@ -26,6 +26,7 @@ from alma.core.paper_tiers import maintained_paper_sql
 from alma.core.sql_helpers import is_missing_table
 from alma.core.time import utcnow_sql
 from alma.core.utils import (
+    bare_openalex_work_id,
     json_dumps_sorted,
     normalize_doi,
     normalize_id_list,
@@ -41,7 +42,6 @@ from alma.openalex.client import (
     _WORKS_SELECT_FIELDS,
     _normalize_work,
     complete_capped_authorships,
-    normalize_openalex_work_id,
 )
 from alma.openalex.http import get_client
 from alma.services.retry_policy import (
@@ -89,12 +89,8 @@ _ABSTRACT_FETCH_WORKERS = 6
 _ABSTRACT_WRITE_BATCH = 25
 
 
-def _openalex_work_id(raw: str) -> str:
-    return normalize_openalex_work_id(str(raw or "").strip()).strip()
-
-
 def openalex_lookup_key(raw: str) -> str:
-    work_id = _openalex_work_id(raw)
+    work_id = bare_openalex_work_id(raw)
     return f"openalex:{work_id.lower()}" if work_id else ""
 
 
@@ -518,7 +514,7 @@ def _fetch_openalex_chunk(chunk_ids: list[str]) -> tuple[dict[str, dict], dict[s
     clean_ids = []
     seen: set[str] = set()
     for raw in chunk_ids:
-        work_id = _openalex_work_id(raw)
+        work_id = bare_openalex_work_id(raw)
         key = work_id.lower()
         if not work_id or key in seen:
             continue
@@ -554,7 +550,7 @@ def _fetch_openalex_chunk(chunk_ids: list[str]) -> tuple[dict[str, dict], dict[s
             # not repaired here: the merge fills authorships only when none are
             # stored.
             for work in complete_capped_authorships((resp.json() or {}).get("results") or []):
-                work_id = _openalex_work_id(str(work.get("id") or ""))
+                work_id = bare_openalex_work_id(str(work.get("id") or ""))
                 if work_id:
                     out[work_id.lower()] = work
             return out, {}, 1
@@ -1701,7 +1697,7 @@ def run_corpus_metadata_rehydration(
                 }
 
             batch_rows = rows[start:start + batch_size]
-            batch_ids = [_openalex_work_id(str(row["openalex_id"] or "")) for row in batch_rows]
+            batch_ids = [bare_openalex_work_id(str(row["openalex_id"] or "")) for row in batch_rows]
             batch_ids = [work_id for work_id in batch_ids if work_id]
             works_by_id, retryable_errors, remote_calls = _fetch_openalex_chunk(batch_ids)
             summary["remote_calls"] += remote_calls
@@ -1718,7 +1714,7 @@ def run_corpus_metadata_rehydration(
             with write_section(conn, label="corpus_rehydrate openalex batch"):
                 for row in batch_rows:
                     paper_id = str(row["id"])
-                    work_id = _openalex_work_id(str(row["openalex_id"] or ""))
+                    work_id = bare_openalex_work_id(str(row["openalex_id"] or ""))
                     lookup_key = openalex_lookup_key(work_id)
                     key = work_id.lower()
                     if not work_id:

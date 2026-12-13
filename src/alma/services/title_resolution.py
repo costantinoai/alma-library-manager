@@ -72,10 +72,10 @@ from alma.core.fetch_pipeline import (
 )
 from alma.core.paper_tiers import maintained_paper_sql
 from alma.core.time import utcnow, utcnow_sql
+from alma.core.utils import bare_openalex_work_id
 from alma.core.utils import title_tokens as _title_tokens
 from alma.core.utils import utcnow_iso as _utcnow_iso
 from alma.discovery import semantic_scholar
-from alma.openalex.client import normalize_openalex_work_id
 from alma.services.retry_policy import TRANSIENT_RETRY_AFTER
 
 logger = logging.getLogger(__name__)
@@ -491,7 +491,7 @@ def _apply_resolution(
         return None
 
     oa = res.record("openalex")
-    oa_id = normalize_openalex_work_id(str(oa.ids.get("openalex") or "")) if oa is not None else ""
+    oa_id = bare_openalex_work_id(str(oa.ids.get("openalex") or "")) if oa is not None else ""
     if oa_id:
         owner = conn.execute(
             "SELECT id FROM papers WHERE openalex_id = ? AND id <> ?", (oa_id, paper_id)
@@ -522,7 +522,7 @@ def _apply_resolution(
         "SELECT id, doi, openalex_id, semantic_scholar_id FROM papers WHERE id = ?", (paper_id,)
     ).fetchone()
     vector = store_resolved_s2_vector(conn, paper_row=after, resolution=res)
-    if oa_id and normalize_openalex_work_id(str(after["openalex_id"] or "")) == oa_id:
+    if oa_id and bare_openalex_work_id(str(after["openalex_id"] or "")) == oa_id:
         # The record is the full works projection: the sweep's OpenAlex phase
         # has nothing left to ask for this work.
         _upsert_enrichment_status(

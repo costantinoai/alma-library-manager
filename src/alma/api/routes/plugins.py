@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from alma.api.deps import get_current_user, get_db
 from alma.api.models import ErrorResponse, PluginConfigResponse, PluginInfo
 from alma.core.redaction import redact_sensitive_text
+from alma.plugins.registry import get_plugin_registry
 
 logger = logging.getLogger(__name__)
 
@@ -29,20 +30,13 @@ router = APIRouter(
 )
 
 
-def _get_registry():
-    # Call-time resolution keeps the dependency replaceable in contract tests.
-    from alma.api.deps import get_plugin_registry
-
-    return get_plugin_registry()
-
-
 def _to_plugin_info(described: dict) -> PluginInfo:
     return PluginInfo.model_validate(described)
 
 
 def _manifest_or_404(plugin_id: str):
     try:
-        return _get_registry().get(plugin_id)
+        return get_plugin_registry().get(plugin_id)
     except KeyError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -64,7 +58,7 @@ def list_plugins(
     _user: dict = Depends(get_current_user),
 ) -> list[PluginInfo]:
     try:
-        return [_to_plugin_info(entry) for entry in _get_registry().describe_all(db)]
+        return [_to_plugin_info(entry) for entry in get_plugin_registry().describe_all(db)]
     except Exception as exc:
         logger.error(
             "Error listing integrations: %s",

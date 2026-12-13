@@ -6,6 +6,7 @@ the codebase, particularly for text normalization and data transformations.
 
 import html
 import json
+import logging
 import re
 import sqlite3
 import unicodedata
@@ -17,6 +18,8 @@ from typing import TypeVar
 from alma.core.sql_helpers import is_missing_table
 from alma.core.time import utcnow as utcnow
 from alma.core.time import utcnow_iso as utcnow_iso
+
+logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
@@ -178,6 +181,45 @@ def candidate_paper_id(item: dict) -> str:
     return str(item.get("paper_id") or item.get("id") or "").strip()
 
 
+def json_loads(value: object, *, dict_only: bool = False) -> object:
+    """Parse a stored JSON column; a value that does not parse reads as empty.
+
+    The one reader of a stored JSON column. A dict or list passes through
+    unchanged (the column was already decoded); ``None``, a blank string or
+    any other type reads as empty. A string that does not parse is logged as
+    a warning naming the value, so a corrupt row shows up in the log instead
+    of reading silently as empty.
+
+    Parameters
+    ----------
+    value : object
+        The stored value: JSON text, an already decoded dict or list, or None.
+    dict_only : bool
+        When True, empty is ``{}`` and any parsed value that is not a dict
+        reads as ``{}``; when False (default), empty is ``None``.
+
+    Returns
+    -------
+    object
+        The parsed value, or the empty value described above.
+    """
+    empty: object = {} if dict_only else None
+    if isinstance(value, (dict, list)):
+        parsed: object = value
+    elif isinstance(value, str) and value.strip():
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            logger.warning("Stored JSON value does not parse; read as empty: %.80r", value)
+            return empty
+    else:
+        return empty
+    # A caller that needs a mapping gets one, whatever the column held.
+    if dict_only and not isinstance(parsed, dict):
+        return empty
+    return parsed
+
+
 def json_dumps_safe(value: object) -> str:
     """JSON text of *value* (non-JSON types as ``str``); the ``str`` of it as JSON if that fails."""
     try:
@@ -190,6 +232,18 @@ def json_dumps_safe(value: object) -> str:
 def json_dumps_sorted(value: object) -> str:
     """JSON text with sorted keys, so equal payloads compare equal as text."""
     return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+
+
+def int_or_none(value: object) -> int | None:
+    """``int(value)``, or None when it cannot be read as a whole number.
+
+    A blank string, None, or text such as ``"3.5"`` reads as None; a float is
+    truncated as ``int`` does.
+    """
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
 
 
 def float_or_none(value: object) -> float | None:

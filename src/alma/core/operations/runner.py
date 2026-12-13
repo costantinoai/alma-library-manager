@@ -11,7 +11,7 @@ from alma.core.call_log import job_scope
 from alma.core.db_write import run_write_unit
 from alma.core.time import utcnow_iso
 
-from .activity import persist_operation_log, persist_operation_status, write_lifecycle
+from .activity import persist_step
 from .models import OperationContext, OperationOutcome
 
 OperationCallable = Callable[[OperationContext], dict[str, Any] | OperationOutcome | None]
@@ -111,19 +111,7 @@ class OperationRunner:
         data: dict[str, Any] | None = None,
     ) -> None:
         """Write one lifecycle snapshot and its log line as one gated unit."""
-
-        def _write() -> None:
-            persist_operation_status(self._db, ctx)
-            persist_operation_log(
-                self._db,
-                operation_id=ctx.operation_id,
-                level=level,
-                step=step,
-                message=message,
-                data=data,
-            )
-
-        write_lifecycle(self._db, _write, label=f"operation {step}")
+        persist_step(self._db, ctx, step=step, message=message, level=level, data=data)
 
     @staticmethod
     def _default_terminal_message(status: str) -> str:

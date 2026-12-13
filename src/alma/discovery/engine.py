@@ -105,16 +105,6 @@ def get_rated_publications(conn: sqlite3.Connection) -> tuple[list[dict], list[d
     return positive, negative
 
 
-def build_preference_profile(
-    conn: sqlite3.Connection,
-    positive_pubs: list[dict],
-    negative_pubs: list[dict],
-    settings: dict[str, str] | None = None,
-) -> dict[str, Any]:
-    """Build the discovery preference profile via scoring.py."""
-    return compute_preference_profile(conn, positive_pubs, negative_pubs, settings)
-
-
 def score_discovery_candidate(
     candidate: dict,
     preference_profile: dict[str, Any],
@@ -721,7 +711,7 @@ def _discover_similar_with_meta_and_conn(
         logger.info("discover_similar: no candidates found (network + corpus)")
         return [], meta
 
-    preference_profile = build_preference_profile(
+    preference_profile = compute_preference_profile(
         conn,
         positive_pubs=seed_papers,
         negative_pubs=[],

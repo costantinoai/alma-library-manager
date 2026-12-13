@@ -454,10 +454,7 @@ def enrich_all_unenriched(
     return summary
 
 
-def resolve_imported_authors(
-    conn: sqlite3.Connection,
-    authors_conn: sqlite3.Connection | None = None,
-) -> dict:
+def resolve_imported_authors(conn: sqlite3.Connection) -> dict:
     """Re-assign imported publications to tracked authors when possible.
 
     Finds publications where ``author_id = 'import'``, parses the
@@ -466,19 +463,12 @@ def resolve_imported_authors(
     If a match is found, updates the publication's ``author_id`` to the
     matched author's ``id``.
 
-    With the unified scholar.db, both tables live in the same database, so
-    ``authors_conn`` is no longer needed (it defaults to ``conn``).
-
     Args:
         conn: SQLite connection to the unified scholar database.
-        authors_conn: Deprecated -- ignored; kept for call-site compat.
 
     Returns:
         Summary dict, e.g. ``{"total": 5, "resolved": 3, "unresolved": 2}``.
     """
-    # Use the same connection for both tables (unified DB)
-    authors_conn = conn
-
     materialized_summary = materialize_imported_authors(conn)
 
     imports = conn.execute(
@@ -489,7 +479,7 @@ def resolve_imported_authors(
         """
     ).fetchall()
 
-    tracked_authors = authors_conn.execute(
+    tracked_authors = conn.execute(
         """
         SELECT id, name, openalex_id
         FROM authors

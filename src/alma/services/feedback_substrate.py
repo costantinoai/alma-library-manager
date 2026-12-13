@@ -28,6 +28,7 @@ from alma.core.author_names import parse_author_names
 from alma.core.paper_groups import resolve_action_paper_id
 from alma.core.sql_helpers import is_missing_table, standalone_paper_sql
 from alma.core.time import utcnow
+from alma.core.utils import json_loads
 
 logger = logging.getLogger(__name__)
 
@@ -199,7 +200,10 @@ def record_feedback(
 
     # A Save replaces the Dislikes before it, in the profile as in the verdict.
     # Read before the insert: this Save must not stop its own walk.
-    if entity_type == "publication" and paper_target_id and _is_save_value(value):
+    # Lazy import: `signal_projection` sits in `application`, which imports this module.
+    from alma.application.signal_projection import is_save_event
+
+    if entity_type == "publication" and paper_target_id and is_save_event(value):
         _shift_open_dislikes(conn, paper_target_id, _open_dislikes(conn, paper_target_id), -1.0)
 
     conn.execute(
@@ -643,14 +647,6 @@ def _apply_decay(
         return weight
 
 
-def _is_save_value(value: dict[str, Any] | None) -> bool:
-    # Lazy import: `signal_projection` sits in `application`, which imports this module.
-    from alma.application.signal_projection import SAVE_ACTIONS
-
-    action = str((value or {}).get("action") or "").strip().lower()
-    return action in SAVE_ACTIONS
-
-
 def _open_dislikes(
     conn: sqlite3.Connection, paper_id: str, *, under_last_save: bool = False
 ) -> list[sqlite3.Row]:
@@ -661,6 +657,9 @@ def _open_dislikes(
     Save instead, finding the Dislikes that Save ended; with no Save on top
     there are none, because those Dislikes are still in force.
     """
+    # Lazy import: `signal_projection` sits in `application`, which imports this module.
+    from alma.application.signal_projection import is_save_event
+
     rows = conn.execute(
         """
         SELECT event_type, value, context_json, created_at
@@ -671,21 +670,21 @@ def _open_dislikes(
         """,
         (paper_id,),
     ).fetchall()
-    events = [(row, _safe_json_loads(row["value"])) for row in rows]
+    events = [(row, json_loads(row["value"], dict_only=True)) for row in rows]
     if under_last_save:
         verdict_events = [
             pair
             for pair in events
-            if _is_save_value(pair[1]) or str(pair[1].get("action") or "").lower() == "dislike"
+            if is_save_event(pair[1]) or str(pair[1].get("action") or "").lower() == "dislike"
         ]
-        if not verdict_events or not _is_save_value(verdict_events[0][1]):
+        if not verdict_events or not is_save_event(verdict_events[0][1]):
             return []
-        while verdict_events and _is_save_value(verdict_events[0][1]):
+        while verdict_events and is_save_event(verdict_events[0][1]):
             verdict_events.pop(0)
         events = verdict_events
     dislikes: list[sqlite3.Row] = []
     for row, value in events:
-        if _is_save_value(value):
+        if is_save_event(value):
             break
         if row["event_type"] == "feed_action" and str(value.get("action") or "").lower() == "dislike":
             dislikes.append(row)
@@ -702,7 +701,7 @@ def _shift_open_dislikes(
     """
     for row in dislikes:
         delta = _affinity_delta(
-            row["event_type"], _safe_json_loads(row["value"]), _safe_json_loads(row["context_json"])
+            row["event_type"], json_loads(row["value"], dict_only=True), json_loads(row["context_json"], dict_only=True)
         )
         shift = sign * _apply_decay(delta, str(row["created_at"] or ""))
         if shift:
@@ -1116,19 +1115,6 @@ def _parse_event_datetime(raw: Any) -> datetime | None:
     return None
 
 
-def _safe_json_loads(raw: Any) -> dict[str, Any]:
-    if raw is None:
-        return {}
-    try:
-        parsed = json.loads(raw)
-    except ValueError:
-        # Rows are written with json.dumps: one that does not parse is
-        # corrupt, read as empty and named in the log.
-        logger.warning("Feedback event JSON does not parse; read as empty: %.80r", raw)
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
-
-
 def _iter_feedback_events(conn: sqlite3.Connection) -> list[dict]:
     """Load the user's feedback events (skips excluded) with parsed payloads."""
     try:
@@ -1147,8 +1133,8 @@ def _iter_feedback_events(conn: sqlite3.Connection) -> list[dict]:
 
     events: list[dict] = []
     for row in rows:
-        value = _safe_json_loads(row["value"])
-        context = _safe_json_loads(row["context_json"])
+        value = json_loads(row["value"], dict_only=True)
+        context = json_loads(row["context_json"], dict_only=True)
         events.append(
             {
                 "event_type": row["event_type"],

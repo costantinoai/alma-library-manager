@@ -115,19 +115,20 @@ def configured_provider_name(conn: sqlite3.Connection) -> str:
     return read_discovery_setting(conn, "ai.provider", "none").strip().lower() or "none"
 
 
-def expected_embedding_model(conn: sqlite3.Connection) -> str:
-    """The model readers filter by: the local model's, or SPECTER2 with no provider."""
+def sync_embedding_model(conn: sqlite3.Connection) -> None:
+    """Make the stored ``embedding_model`` follow the provider. The caller owns the unit.
+
+    The stored setting is the one answer to "which model": every reader goes
+    through ``similarity.get_active_embedding_model``. This writer keeps it in
+    step: the local model's id with the local provider, SPECTER2 without one.
+    """
     from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
 
+    model = DISCOVERY_SETTINGS_DEFAULTS["embedding_model"]
     if configured_provider_name(conn) == "local":
         model_key = read_discovery_setting(conn, "ai.local_model", DEFAULT_LOCAL_MODEL)
-        return (LOCAL_MODELS.get(model_key) or LOCAL_MODELS[DEFAULT_LOCAL_MODEL]).hf_id
-    return DISCOVERY_SETTINGS_DEFAULTS["embedding_model"]
-
-
-def sync_embedding_model(conn: sqlite3.Connection) -> None:
-    """Make ``embedding_model`` follow the provider. The caller owns the unit."""
-    upsert_discovery_setting(conn, "embedding_model", expected_embedding_model(conn))
+        model = (LOCAL_MODELS.get(model_key) or LOCAL_MODELS[DEFAULT_LOCAL_MODEL]).hf_id
+    upsert_discovery_setting(conn, "embedding_model", model)
 
 
 def get_active_provider(conn: sqlite3.Connection) -> LocalEmbeddingProvider | None:

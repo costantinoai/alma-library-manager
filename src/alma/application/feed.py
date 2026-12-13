@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import re
 import sqlite3
@@ -34,6 +33,7 @@ from alma.core.redaction import redact_sensitive_data, redact_sensitive_text
 from alma.core.settings_helpers import upsert_discovery_setting
 from alma.core.sql_helpers import standalone_paper_sql, table_exists
 from alma.core.time import utcnow
+from alma.core.utils import json_loads
 from alma.discovery.defaults import bounded_int, read_discovery_setting, read_discovery_settings
 from alma.openalex.work_types import proposed_work_type_sql
 
@@ -162,20 +162,6 @@ def prune_feed_items_for_missing_monitors(db: sqlite3.Connection) -> int:
         """
     )
     return int(cursor.rowcount or 0)
-
-
-def _parse_json_dict(raw: object) -> dict:
-    if isinstance(raw, dict):
-        return raw
-    if isinstance(raw, str) and raw.strip():
-        try:
-            value = json.loads(raw)
-        except ValueError:
-            # A stored field that is not JSON reads as empty; say so once per read.
-            logger.warning("Feed JSON field unreadable, read as empty: %.80s", raw)
-            return {}
-        return value if isinstance(value, dict) else {}
-    return {}
 
 
 def _candidate_partial_dates(candidate: dict) -> list:
@@ -1176,13 +1162,8 @@ def undo_feed_dismiss(db: sqlite3.Connection, feed_item_id: str) -> dict | None:
     dismissed feed row for the paper is restored to ``new`` so the card
     reappears in the chronological inbox.
 
-    A dismissed row is out of the stale rescore's reach
-    (:func:`stale_feed_scores` reads new rows), so it may come back with a
-    score of an older ranker or calibration, or one measured before its vector
-    was stored, after the last rescore left nothing stale; the rescore would
-    then skip it (:func:`request_stale_feed_rescore`). Such a row comes back
-    unscored instead (``signal_value = 0``), and the next Feed scoring pass
-    (:func:`score_feed_items`, run by every refresh) scores it.
+    A restored row whose stored score is not current comes back unscored
+    (:func:`unscore_stale_feed_rows`).
 
     Returns ``None`` when the feed item no longer exists.
     """
@@ -1196,19 +1177,6 @@ def undo_feed_dismiss(db: sqlite3.Connection, feed_item_id: str) -> dict | None:
     paper_id = row["paper_id"]
 
     def _persist() -> None:
-        # The dismissed rows whose stored score is not current (`_stale_score_sql`,
-        # the one staleness rule): they come back unscored, for the scoring pass.
-        versions = feed_score_versions(db)
-        stale_ids = [
-            str(stale["id"])
-            for stale in db.execute(
-                f"""SELECT fi.id FROM feed_items fi
-                    JOIN papers p ON p.id = fi.paper_id
-                    WHERE fi.paper_id = ? AND COALESCE(fi.status, 'new') = 'dismissed'
-                      AND fi.signal_value <> 0 AND {_stale_score_sql()}""",
-                (paper_id, *_stale_score_params(versions)),
-            ).fetchall()
-        ]
         # Restore visibility: every `dismissed` row for this paper goes back to
         # `new` (dismiss had overwritten all of them, so the prior per-row
         # status is unrecoverable — `new` is the honest untriaged default).
@@ -1221,11 +1189,8 @@ def undo_feed_dismiss(db: sqlite3.Connection, feed_item_id: str) -> dict | None:
             """,
             (paper_id,),
         )
-        if stale_ids:
-            db.execute(
-                f"UPDATE feed_items SET signal_value = 0 WHERE id IN ({','.join('?' for _ in stale_ids)})",
-                stale_ids,
-            )
+        # A restored row may carry the score of an older ranker or calibration.
+        unscore_stale_feed_rows(db, paper_id)
 
     # Shared write helper: reachable standalone (its own route) AND nested inside
     # the canonical paper-action unit (`POST /papers/{id}/action` wraps
@@ -1239,6 +1204,41 @@ def undo_feed_dismiss(db: sqlite3.Connection, feed_item_id: str) -> dict | None:
         "paper_id": paper_id,
         "action": "undo_dismiss",
     }
+
+
+def unscore_stale_feed_rows(db: sqlite3.Connection, paper_id: str) -> None:
+    """Unscore a paper's new Feed rows whose stored score is not current.
+
+    Every writer that returns Feed rows to ``new`` calls this after its status
+    write: Undo of a Dismiss, a withdrawn or undone verdict, a paper leaving
+    the Library, a twin merge. A row outside ``new`` (dismissed, liked, saved)
+    is out of the stale rescore's reach (:func:`stale_feed_scores` reads new
+    rows), so it may come back with the score of an older ranker or
+    calibration, or one measured before its vector was stored, after the last
+    rescore left nothing stale; the rescore would then skip it
+    (:func:`request_stale_feed_rescore`). Such a row is unscored instead
+    (``signal_value = 0``), and the next Feed scoring pass
+    (:func:`score_feed_items`, run by every refresh) scores it. Staleness is
+    the one rule, :func:`_stale_score_sql`. The caller owns the transaction.
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        Open connection, inside the caller's write.
+    paper_id : str
+        The paper whose Feed rows were just returned to ``new``.
+    """
+    versions = feed_score_versions(db)
+    db.execute(
+        f"""UPDATE feed_items SET signal_value = 0
+            WHERE id IN (
+                SELECT fi.id FROM feed_items fi
+                JOIN papers p ON p.id = fi.paper_id
+                WHERE fi.paper_id = ? AND fi.status = 'new'
+                  AND fi.signal_value <> 0 AND {_stale_score_sql()}
+            )""",
+        (paper_id, *_stale_score_params(versions)),
+    )
 
 
 #: The rows the Feed scoring pass owns: new Feed rows of a known paper.
@@ -2882,7 +2882,7 @@ def _map_feed_row(
         "status": row["status"],
         "signal_value": int(row["signal_value"] or 0),
         "is_new": is_new,
-        "score_breakdown": _parse_json_dict(row["score_breakdown"]),
+        "score_breakdown": json_loads(row["score_breakdown"], dict_only=True),
         "paper": {
             "id": row["p_id"],
             "title": row["p_title"] or "",

@@ -28,8 +28,7 @@ from alma.core.network_policy import ExternalAccessError
 from alma.core.operations.batch_outcome import batch_outcome
 from alma.core.resolution import arxiv_doi, extract_arxiv_id
 from alma.core.time import utcnow
-from alma.core.utils import canonical_lookup_doi, is_doi_shaped
-from alma.openalex.client import normalize_openalex_work_id
+from alma.core.utils import bare_openalex_work_id, canonical_lookup_doi, is_doi_shaped
 
 logger = logging.getLogger(__name__)
 
@@ -131,7 +130,7 @@ def _read_identifier(text: str) -> tuple[str | None, str, str]:
         return "doi", doi, ""
     # An OpenAlex work id, bare or as an openalex.org link (no other site's path).
     if _OPENALEX_WORK_RE.match(body.upper()) or "openalex.org/" in body.lower():
-        work_id = normalize_openalex_work_id(body).upper()
+        work_id = bare_openalex_work_id(body).upper()
         if _OPENALEX_WORK_RE.match(work_id):
             return "openalex", work_id, ""
     # An arXiv id, bare or named as arXiv: kept as the DOI arXiv registers for it.

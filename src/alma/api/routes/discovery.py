@@ -4,7 +4,6 @@ import hashlib
 import json
 import logging
 import sqlite3
-from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
@@ -27,7 +26,7 @@ from alma.api.models import (
     SimilarityResponse,
     SimilarityResultItem,
 )
-from alma.application import discovery as discovery_app
+from alma.application.discovery import lens_crud, observations
 from alma.application.discovery.mode_policy import normalize_mode
 from alma.application.discovery.outcome_eval import (
     load_outcome_summary,
@@ -110,19 +109,6 @@ def _parse_breakdown(raw: str | None) -> dict | None:
         return json.loads(raw)
     except (json.JSONDecodeError, TypeError):
         return None
-
-
-def _build_explain_breakdown(raw: str | None) -> dict[str, Any] | None:
-    """Parse the stored JSON score breakdown and return it verbatim.
-
-    The breakdown is self-describing: ``explanation.families`` carries each
-    family's label and description straight from ``ranker.FAMILY_SPECS``, so
-    this route no longer keeps a parallel copy of the vocabulary that could
-    drift from the scorer. Everything else in the payload (raw atoms, mode
-    strings, retrieval provenance) is diagnostic and passed through untouched.
-    """
-
-    return _parse_breakdown(raw)
 
 
 # ===================================================================
@@ -276,7 +262,7 @@ def reset_discovery_settings(
         # Gated, atomic restore of every default setting.
         run_write_unit(
             db,
-            lambda: discovery_app.reset_settings_to_defaults(db),
+            lambda: lens_crud.reset_settings_to_defaults(db),
             label="discovery_settings_reset",
         )
         return OperationOutcome(status="completed", message="Discovery settings reset to defaults")
@@ -574,7 +560,7 @@ def record_discovery_impressions(
     try:
         result = run_write_unit(
             db,
-            lambda: discovery_app.record_impressions(
+            lambda: observations.record_impressions(
                 db,
                 [item.model_dump() for item in body.items],
             ),
@@ -621,7 +607,9 @@ def explain_recommendation(
         raise HTTPException(status_code=404, detail="Recommendation not found")
     row_data = dict(row)
 
-    breakdown_response = _build_explain_breakdown(row_data.get("score_breakdown"))
+    # The stored breakdown is self-describing (``explanation.families`` carries
+    # each family's label from ``ranker.FAMILY_SPECS``): it is returned verbatim.
+    breakdown_response = _parse_breakdown(row_data.get("score_breakdown"))
 
     return RecommendationExplainResponse(
         id=str(row_data.get("id") or rec_id),

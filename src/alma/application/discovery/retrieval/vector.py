@@ -37,6 +37,7 @@ from alma.discovery import similarity as sim_module
 
 from ..branch_attribution import branch_can_retrieve
 from ..frontier import load_frontier_vectors
+from ..seed_profile import fetch_seed_embedding_vectors
 from ._common import FAMILY_SEMANTIC, attach_hits
 
 logger = logging.getLogger(__name__)
@@ -106,7 +107,7 @@ def _retrieve_vector_channel(
         return []
 
     active_model = sim_module.get_active_embedding_model(db)
-    seed_vectors = _load_seed_vectors(db, seeds, active_model)
+    seed_vectors = fetch_seed_embedding_vectors(db, seeds, active_model)
     if not seed_vectors:
         return []
 
@@ -166,42 +167,6 @@ def _retrieve_vector_channel(
 
     ranked = sorted(merged.values(), key=lambda c: float(c.get("score") or 0.0), reverse=True)
     return ranked[: max(1, limit)]
-
-
-def _load_seed_vectors(
-    db: sqlite3.Connection, seeds: list[dict], active_model: str
-) -> dict[str, Any]:
-    """Seed paper id → unit-normalised vector, for seeds that have one."""
-    seed_ids = [str(seed.get("id") or "").strip() for seed in seeds]
-    seed_ids = [sid for sid in seed_ids if sid]
-    if not seed_ids:
-        return {}
-
-    from alma.core.vector_blob import decode_vector
-
-    rows = db.execute(
-        f"""
-        SELECT pe.paper_id, pe.embedding
-        FROM publication_embeddings pe
-        JOIN papers p ON p.id = pe.paper_id
-        WHERE pe.model = ? AND pe.paper_id {IN_ID_LIST}
-          AND {standalone_paper_sql('p')}
-        """,
-        [active_model, id_list(seed_ids)],
-    ).fetchall()
-
-    out: dict[str, Any] = {}
-    for row in rows:
-        try:
-            vec = decode_vector(row["embedding"])
-        except ValueError as exc:
-            # A blob of a length no vector has: this seed joins no vector branch.
-            logger.warning("Seed %s: stored embedding unreadable, skipped: %s", row["paper_id"], exc)
-            continue
-        norm = float(np.linalg.norm(vec))
-        if norm > 0.0:
-            out[str(row["paper_id"])] = vec / norm
-    return out
 
 
 def _branch_centroids(

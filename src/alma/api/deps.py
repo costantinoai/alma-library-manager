@@ -39,8 +39,6 @@ from alma.core.migrations import (
 from alma.core.sqlite_config import SQLITE_CONNECT_TIMEOUT_S, apply_busy_timeout
 from alma.core.time import utcnow_iso
 from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
-from alma.plugins.registry import PluginRegistry
-from alma.plugins.registry import get_plugin_registry as runtime_plugins
 
 logger = logging.getLogger(__name__)
 _schema_init_lock = threading.Lock()
@@ -619,28 +617,11 @@ def init_db_schema() -> None:
 
             for statement in AUTHOR_ENRICHMENT_STATUS_DDL:
                 conn.execute(statement)
-            conn.execute(
-                """CREATE TABLE IF NOT EXISTS author_affiliation_evidence (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    author_id TEXT NOT NULL REFERENCES authors(id) ON DELETE CASCADE,
-                    source TEXT NOT NULL,
-                    institution_openalex_id TEXT,
-                    institution_ror TEXT,
-                    institution_name TEXT NOT NULL,
-                    role TEXT,
-                    start_date TEXT NOT NULL DEFAULT '',
-                    end_date TEXT,
-                    is_current INTEGER DEFAULT 0,
-                    evidence_url TEXT,
-                    confidence REAL,
-                    observed_at TEXT NOT NULL,
-                    UNIQUE (author_id, source, institution_name, role, start_date)
-                )"""
+            from alma.application.author_affiliation import (
+                ensure_author_affiliation_evidence_table,
             )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_author_affiliation_evidence_author "
-                "ON author_affiliation_evidence(author_id, is_current DESC, observed_at DESC)"
-            )
+
+            ensure_author_affiliation_evidence_table(conn)
             # Durable merge-conflict state (a merge that kept a conflicting hard
             # identifier). Bootstrapped here — not only lazily in author_merge —
             # so the health:authors fingerprint can safely COUNT it (H-3) on a
@@ -1006,7 +987,7 @@ def init_db_schema() -> None:
             )
             # The PK (paper_id, openalex_id) covers paper-side lookups, but the
             # author-corpus joins key on openalex_id ALONE and case-folded:
-            # get_followed_author_backfill_status and the author-suggestion
+            # get_followed_author_backfill_status_map and the author-suggestion
             # candidate fan-out both join
             #   papers ⋈ publication_authors ⋈ authors
             #     ON lower(a.openalex_id) = lower(pa.openalex_id)
@@ -1572,16 +1553,6 @@ def get_db() -> Generator[sqlite3.Connection, None, None]:
         raise
     finally:
         conn.close()
-
-
-# ============================================================================
-# Channel Registry Dependency
-# ============================================================================
-
-
-def get_plugin_registry() -> PluginRegistry:
-    """The runtime-plugin catalogue dependency."""
-    return runtime_plugins()
 
 
 # ============================================================================

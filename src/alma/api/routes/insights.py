@@ -12,7 +12,6 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from alma.ai.graph_versions import INSIGHTS_LOGIC_VERSION, with_version
 from alma.api.deps import get_current_user, get_db
 from alma.api.helpers import (
-    json_loads,
     raise_internal,
     row_to_paper_response,
 )
@@ -27,6 +26,7 @@ from alma.core import addons
 from alma.core.scoring_math import safe_div
 from alma.core.sql_helpers import standalone_paper_sql, table_exists
 from alma.core.time import utcnow
+from alma.core.utils import json_loads
 from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
 from alma.discovery.source_search import PREPRINT_SOURCE_KEYS
 from alma.services import health as health_service
@@ -1034,7 +1034,7 @@ def _build_operational_snapshot(
     #
     # An entirely UNconfigured channel is not a fault — every channel is opt-in.
     misconfigured_channels = 0
-    from alma.api.deps import get_plugin_registry
+    from alma.plugins.registry import get_plugin_registry
 
     for entry in get_plugin_registry().describe_all(db):
         capabilities = entry.get("capabilities") or []

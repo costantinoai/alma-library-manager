@@ -101,7 +101,7 @@ def mark_lens_seen(
 ) -> str:
     """Stamp one rendered lens. Caller owns the gated write unit."""
     stamp = when or utcnow().isoformat()
-    upsert_setting(db, f"{DISCOVERY_LENS_SEEN_PREFIX}{lens_id}", stamp)
+    upsert_discovery_setting(db, f"{DISCOVERY_LENS_SEEN_PREFIX}{lens_id}", stamp)
     return stamp
 
 
@@ -211,15 +211,6 @@ DEFAULT_BRANCH_CONTROLS: dict[str, Any] = {
 }
 
 
-def upsert_setting(db: sqlite3.Connection, key: str, value: str) -> None:
-    """Insert or update one discovery setting row. The caller owns the write unit.
-
-    The application-layer name for the one writer,
-    :func:`alma.core.settings_helpers.upsert_discovery_setting`.
-    """
-    upsert_discovery_setting(db, key, value)
-
-
 def reset_settings_to_defaults(db: sqlite3.Connection) -> None:
     """Reset all settings keys to built-in defaults.
 
@@ -231,7 +222,7 @@ def reset_settings_to_defaults(db: sqlite3.Connection) -> None:
 
     for key, value in DISCOVERY_SETTINGS_DEFAULTS.items():
         if key != "embedding_model":
-            upsert_setting(db, key, value)
+            upsert_discovery_setting(db, key, value)
     sync_embedding_model(db)
 
 

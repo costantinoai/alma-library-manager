@@ -102,7 +102,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 from unittest import mock
@@ -1053,8 +1053,8 @@ def react(conn: sqlite3.Connection, decisions: list[tuple[str, int, str]]) -> No
     as the page posts them), the verdicts through the Discovery action owner.
     The caller owns the write unit (one per round, as one request would be).
     """
-    from alma.application.discovery import record_impressions
     from alma.application.discovery.lens_crud import mark_recommendation_action
+    from alma.application.discovery.observations import record_impressions
 
     record_impressions(
         conn,
@@ -1922,7 +1922,7 @@ def _arguments() -> argparse.Namespace:
     start = (
         datetime.fromisoformat(args.start)
         if args.start
-        else datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
+        else datetime.now(UTC).replace(tzinfo=None, microsecond=0)
     )
     args.start = start.isoformat()
     return args

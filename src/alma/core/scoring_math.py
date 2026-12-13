@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Set
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from alma.core.utils import normalize_text
 
@@ -269,9 +269,8 @@ def log_prevalence_weights(counts: Mapping[str, float]) -> dict[str, float]:
 def days_since(raw, now: datetime) -> float | None:
     """Whole-day age of an ISO timestamp ``raw`` relative to ``now`` (made
     UTC-aware), clamped to >= 0; ``None`` when missing/unparseable. Uses
-    ``datetime.fromisoformat`` (+ trailing-Z handling). The more permissive
-    strptime-loop variant in ``application/paper_signal`` accepts a wider set of
-    SQLite timestamp formats and is intentionally kept separate."""
+    ``datetime.fromisoformat`` (+ trailing-Z handling), which reads every
+    SQLite and ISO timestamp ALMa stores. A future timestamp reads as age 0."""
     if not raw:
         return None
     text = str(raw).strip()
@@ -284,12 +283,12 @@ def days_since(raw, now: datetime) -> float | None:
     except ValueError:
         return None
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
+        dt = dt.replace(tzinfo=UTC)
     # `core.time.utcnow()` is naive UTC (ALMa's storage contract): read a naive
     # `now` as UTC too, rather than failing on the subtraction.
     if now.tzinfo is None:
-        now = now.replace(tzinfo=timezone.utc)
-    return max(0.0, (now - dt.astimezone(timezone.utc)).total_seconds() / 86400.0)
+        now = now.replace(tzinfo=UTC)
+    return max(0.0, (now - dt.astimezone(UTC)).total_seconds() / 86400.0)
 
 
 # -- Citations for a paper's age (ledger 109) ---------------------------------

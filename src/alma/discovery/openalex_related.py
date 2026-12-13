@@ -11,12 +11,13 @@ import logging
 
 from alma.core.fetch_outcome import SourceRequestError, request_json
 from alma.core.scoring_math import rank_score
-from alma.core.utils import normalize_doi
+from alma.core.utils import bare_openalex_work_id, normalize_doi
 from alma.openalex.client import (
     _WORKS_SELECT_FIELDS,
     _normalize_work,
     batch_fetch_works_by_openalex_ids,
     complete_capped_authorships,
+    fetch_citing_works_for_openalex_id,
 )
 from alma.openalex.http import get_client
 from alma.openalex.work_types import is_ingested_work, keep_ingested_works, with_ingested_work_types
@@ -355,11 +356,12 @@ def fetch_citing_works(
     *,
     resolved_id: str | None = None,
 ) -> list[dict]:
-    """Fetch works that cite a given publication from OpenAlex.
+    """Fetch works that cite a given publication from OpenAlex, as Discovery candidates.
 
-    Uses the OpenAlex filter ``cites:{work_id}`` to find papers that reference
-    the given work.  This is the reverse of ``related_works`` -- it finds
-    papers that build on the user's favorites.
+    The reverse of ``related_works``: it finds papers that build on the user's
+    favourites. The listing itself is ``fetch_citing_works_for_openalex_id``
+    (the one ``cites:`` request, with the shared works projection); this
+    function only resolves a DOI to its OpenAlex work id and ranks the answer.
 
     Args:
         doi_or_openalex_id: DOI (bare or URL) or OpenAlex Work ID.
@@ -370,73 +372,38 @@ def fetch_citing_works(
 
     Returns:
         List of dicts with keys: title, authors, url, doi, score, year.
-        Score is position-based (1st = 1.0, decays). Empty list on failure.
+        Score is position-based (1st = 1.0, decays). Empty when OpenAlex does
+        not know the work or nothing cites it. A failed request raises
+        `SourceRequestError`, so the caller reads it as "no answer", never as
+        "no citing works".
     """
     if not doi_or_openalex_id or not doi_or_openalex_id.strip():
         return []
 
+    # Step 1: resolve to an OpenAlex work id (W...) only when the caller has none.
     work_id = _normalize_id(doi_or_openalex_id)
-    client = get_client()
-
-    # Step 1: Resolve to an OpenAlex work ID (e.g. W1234567890) only when needed.
     openalex_id = (resolved_id or "").strip() or work_id
     if not openalex_id.upper().startswith("W"):
-        try:
-            resp = client.get(
-                f"/works/{work_id}",
-                params={"select": "id"},
-                timeout=20,
-            )
-            if resp.status_code != 200:
-                logger.debug(
-                    "OpenAlex work lookup failed for '%s': HTTP %d",
-                    doi_or_openalex_id,
-                    resp.status_code,
-                )
-                return []
-
-            openalex_id = ((resp.json() or {}).get("id") or "").rstrip("/").split("/")[-1]
-            if not openalex_id:
-                logger.debug("Could not resolve OpenAlex ID for '%s'", doi_or_openalex_id)
-                return []
-        except Exception as exc:
-            logger.warning("OpenAlex work resolve failed for '%s': %s", doi_or_openalex_id, exc)
-            return []
-
-    # Step 2: Fetch works that cite the resolved work
-    try:
-        resp = client.get(
-            "/works",
-            params={
-                "filter": with_ingested_work_types(f"cites:{openalex_id}"),
-                "sort": "cited_by_count:desc",
-                "per-page": min(limit, 100),
-                "select": "id,doi,display_name,authorships,primary_location,publication_year,publication_date,cited_by_count",
-            },
-            timeout=30,
+        payload = request_json(
+            get_client(),
+            f"/works/{work_id}",
+            source="openalex",
+            what=f"OpenAlex work lookup {work_id}",
+            params={"select": "id"},
+            timeout=20,
         )
-        if resp.status_code != 200:
-            logger.debug(
-                "OpenAlex citing works fetch returned HTTP %d",
-                resp.status_code,
-            )
+        # A 404 (None) is OpenAlex's answer that it has no such work.
+        openalex_id = bare_openalex_work_id((payload or {}).get("id"))
+        if not openalex_id:
             return []
 
-        works = keep_ingested_works((resp.json() or {}).get("results"))
-        results: list[dict] = []
-
-        for i, w in enumerate(works):
-            mapped = _work_to_result(w, rank_score(i, len(works)))
-            if mapped:
-                results.append(mapped)
-
-        # Sort by score descending
-        results.sort(key=lambda x: x["score"], reverse=True)
-
-    except Exception as exc:
-        logger.warning("OpenAlex citing works fetch failed: %s", exc)
-        return []
-
+    # Step 2: the citing works, most cited first, ranked by position.
+    works = fetch_citing_works_for_openalex_id(openalex_id, limit=limit)
+    results: list[dict] = []
+    for i, w in enumerate(works):
+        mapped = _work_to_result(w, rank_score(i, len(works)))
+        if mapped:
+            results.append(mapped)
     return results
 
 

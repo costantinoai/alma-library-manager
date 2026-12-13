@@ -8,7 +8,6 @@ import logging
 import sqlite3
 import uuid
 from collections import defaultdict
-from datetime import datetime
 from threading import Event, Lock
 from time import perf_counter
 from typing import Any
@@ -21,8 +20,6 @@ from alma.core.operations.models import log_job_step
 from alma.core.paper_groups import is_component_row, resolve_paper_root_id
 from alma.core.paper_tiers import promote_to_full
 from alma.core.sql_helpers import (
-    IN_ID_LIST,
-    id_list,
     is_admissible_candidate,
     is_missing_table,
     standalone_paper_sql,
@@ -32,13 +29,11 @@ from alma.core.utils import chunked
 from alma.core.vector_blob import vector_generation
 from alma.discovery import similarity as sim_module
 from alma.discovery.defaults import (
-    DISCOVERY_SETTINGS_DEFAULTS,
     MAX_LENS_BRANCHES,
     bounded_float,
     read_discovery_settings,
 )
 from alma.discovery.scoring import compute_preference_profile
-from alma.discovery.semantic_scholar import S2_SPECTER2_MODEL
 from alma.openalex.work_types import is_proposed_work_type
 from alma.services.s2_vectors import store_candidate_s2_vector
 
@@ -53,56 +48,11 @@ from .features import FEATURE_SCHEMA_VERSION
 
 # --- D-9: re-exported from .lens_crud (moved out of this god-module) ---
 from .lens_crud import (
-    _AUTO_WEIGHT_CEIL,
-    _AUTO_WEIGHT_FLOOR,
-    _AUTO_WEIGHT_HALF_LIFE_DAYS,
-    _AUTO_WEIGHT_MUTE_THRESHOLD,
-    _AUTO_WEIGHT_PRIOR_STRENGTH,
-    _AUTO_WEIGHT_ROTATE_THRESHOLD,
-    _PAPER_DISMISS_DECAY_HALF_LIFE_DAYS,
-    _PAPER_DISMISS_HARD_HALF_LIFE_DAYS,
-    _PAPER_DISMISS_HARD_THRESHOLD,
-    _PAPER_DISMISS_SIGNAL_HARD,
-    _PAPER_DISMISS_SIGNAL_SOFT,
     _PAPER_DISMISS_SUPPRESSION_THRESHOLD,
-    DEFAULT_BRANCH_CONTROLS,
-    DEFAULT_CHANNEL_WEIGHTS,
-    VALID_CONTEXT_TYPES,
-    VALID_RECOMMENDATION_ACTIONS,
-    _aggregate_branch_outcomes,
-    _apply_branch_auto_lifecycle,
-    _apply_branch_controls,
-    _branch_control_state,
-    _compute_branch_auto_weight,
-    _decay_factor,
-    _enrich_branches_with_outcomes,
-    _json_dump,
-    _json_load,
-    _load_branch_outcome_map,
-    _make_branch_id,
-    _map_lens_row,
-    _normalize_branch_controls,
     _normalize_channel_weights,
-    _normalize_recommendation,
     _paper_dismissal_scores,
-    _parse_action_datetime,
-    _resolve_lens_branch_controls,
-    count_new_discovery_recommendations,
-    create_lens,
     default_channel_weights,
-    delete_lens,
     get_lens,
-    home_discovery_snapshot,
-    latest_discovery_refresh_window,
-    list_lens_recommendations,
-    list_lenses,
-    mark_lens_seen,
-    mark_recommendation_action,
-    reorder_lenses,
-    reset_settings_to_defaults,
-    undo_recommendation_dismiss,
-    update_lens,
-    upsert_setting,
 )
 from .mode_policy import resolve_mode_policy
 from .observations import (
@@ -110,16 +60,12 @@ from .observations import (
     is_selected,
     ranking_candidate_rows,
     record_deck_skips,
-    record_impressions,
 )
 from .outcome_eval import request_outcome_eval_refresh_after_job  # registers scoring:outcome_eval
 from .ranker import RANKER_VERSION, apply_repaired_prior
 
 # --- D-9: re-exported from .retrieval (moved out of this god-module) ---
 from .retrieval import (
-    _candidate_author_keys,
-    _candidate_topic_keys,
-    _candidate_venue_key,
     _merge_channel_candidates,
     _recommendation_mix_summary,
     _retrieve_external_channel,
@@ -133,29 +79,10 @@ from .scoring_loop import SIGNAL_NAMES, ScoringContext, score_candidates
 
 # --- D-9: re-exported from .seed_profile (moved out of this god-module) ---
 from .seed_profile import (
-    _KEYWORD_STOP_WORDS,
     _attach_signal_scores_to_seeds,
-    _build_recent_win_queries,
     _build_topic_keyword_cold_start_summary,
-    _candidate_negative_preference_penalty,
-    _cluster_seed_papers_lexical,
-    _cluster_seed_papers_vector,
-    _extract_keywords,
-    _fetch_seed_embedding_vectors,
     _load_seed_papers_for_lens,
-    _negative_preference_context,
-    _plan_branch_queries_deterministic,
-    _planner_sanitize_queries,
-    _recent_positive_publications,
-    _resolve_branch_resolution,
-    _resolve_branch_temperature,
-    _seed_strength,
-    _seed_token_set,
-    _tokenize_for_keywords,
-    _top_preferred_authors,
-    _top_profile_terms,
     load_library_preference_inputs,
-    preview_lens_branches,
     resolve_lens_branches,
     split_preference_pubs,
 )

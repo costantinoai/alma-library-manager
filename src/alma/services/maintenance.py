@@ -493,7 +493,7 @@ def _run_corpus_backfill_stale(job_id: str, cap: int, target_paper_ids=None, par
     Each author's deep refresh runs INLINE and sequentially, stamped as a
     child operation row under the canonical ``authors.deep_refresh:{id}`` key —
     the SAME key the per-author action path uses — so
-    ``get_followed_author_backfill_status`` recognizes the success and the
+    ``get_followed_author_backfill_status_map`` recognizes the success and the
     author actually leaves the stale pool. One opaque parent-only job would
     leave every author permanently stale.
     """
@@ -1742,13 +1742,13 @@ def set_task_user_pause(
     conn: sqlite3.Connection, task: MaintenanceTask, *, hours: int = USER_PAUSE_HOURS
 ) -> datetime:
     """Hold the automation off ``task`` for ``hours``; returns the expiry."""
-    from alma.application.discovery import upsert_setting
     from alma.core.db_write import run_write_unit
+    from alma.core.settings_helpers import upsert_discovery_setting
 
     until = utcnow() + timedelta(hours=max(1, int(hours)))
     run_write_unit(
         conn,
-        lambda: upsert_setting(
+        lambda: upsert_discovery_setting(
             conn, _setting_key(task.key, "paused_by_user_until"), until.isoformat()
         ),
         label=f"maintenance user pause {task.key}",
@@ -1758,14 +1758,14 @@ def set_task_user_pause(
 
 def clear_task_user_pause(conn: sqlite3.Connection, task: MaintenanceTask) -> None:
     """Re-arm the automation for ``task`` (explicit Resume, or a manual run)."""
-    from alma.application.discovery import upsert_setting
     from alma.core.db_write import run_write_unit
+    from alma.core.settings_helpers import upsert_discovery_setting
 
     if read_discovery_setting(conn, _setting_key(task.key, "paused_by_user_until")) is None:
         return  # never paused — don't write a row just to say "not paused"
     run_write_unit(
         conn,
-        lambda: upsert_setting(conn, _setting_key(task.key, "paused_by_user_until"), ""),
+        lambda: upsert_discovery_setting(conn, _setting_key(task.key, "paused_by_user_until"), ""),
         label=f"maintenance user resume {task.key}",
     )
 
@@ -1805,12 +1805,12 @@ def get_auto_repair_enabled(conn: sqlite3.Connection) -> bool:
 
 def set_auto_repair_enabled(conn: sqlite3.Connection, enabled: bool) -> None:
     """Turn "Keep my data repaired" on or off; per-task overrides stay."""
-    from alma.application.discovery import upsert_setting
     from alma.core.db_write import run_write_unit
+    from alma.core.settings_helpers import upsert_discovery_setting
 
     run_write_unit(
         conn,
-        lambda: upsert_setting(conn, AUTO_REPAIR_KEY, "true" if enabled else "false"),
+        lambda: upsert_discovery_setting(conn, AUTO_REPAIR_KEY, "true" if enabled else "false"),
         label="maintenance auto-repair switch",
     )
 
@@ -1892,9 +1892,8 @@ def set_task_config(
     ``auto_override`` sets the task's own on/off over the master switch;
     ``clear_auto_override`` removes it, so the task follows the master again.
     """
-    from alma.application.discovery import upsert_setting
     from alma.core.db_write import run_write_unit
-    from alma.core.settings_helpers import delete_discovery_settings
+    from alma.core.settings_helpers import delete_discovery_settings, upsert_discovery_setting
 
     if clear_auto_override and auto_override is not None:
         raise MaintenanceValidationError("Set an override or clear it, not both")
@@ -1910,7 +1909,7 @@ def set_task_config(
 
     def _persist() -> None:
         if auto_override is not None:
-            upsert_setting(
+            upsert_discovery_setting(
                 conn,
                 _setting_key(task.key, "auto_enabled"),
                 "true" if auto_override else "false",
@@ -1918,9 +1917,9 @@ def set_task_config(
         if clear_auto_override:
             delete_discovery_settings(conn, _setting_key(task.key, "auto_enabled"))
         if auto_daily_cap is not None:
-            upsert_setting(conn, _setting_key(task.key, "auto_daily_cap"), str(auto_daily_cap))
+            upsert_discovery_setting(conn, _setting_key(task.key, "auto_daily_cap"), str(auto_daily_cap))
         if remembered_manual_limit is not None:
-            upsert_setting(
+            upsert_discovery_setting(
                 conn,
                 _setting_key(task.key, "remembered_manual_limit"),
                 str(remembered_manual_limit),
@@ -1940,8 +1939,7 @@ def migrate_maintenance_config(conn: sqlite3.Connection) -> list[dict[str, Any]]
     a frozen, versioned migration would stop seeding a task added later. Its
     writes go through the one ``discovery_settings`` writer.
     """
-    from alma.application.discovery import upsert_setting
-    from alma.core.settings_helpers import delete_discovery_settings
+    from alma.core.settings_helpers import delete_discovery_settings, upsert_discovery_setting
 
     corrections: list[dict[str, Any]] = []
     for task in REGISTRY.values():
@@ -1958,7 +1956,7 @@ def migrate_maintenance_config(conn: sqlite3.Connection) -> list[dict[str, Any]]
         ):
             requested = str(legacy["enabled"]).strip().lower() in _TRUTHY
             effective = requested and not task.destructive
-            upsert_setting(conn, _setting_key(task.key, "auto_enabled"), "true" if effective else "false")
+            upsert_discovery_setting(conn, _setting_key(task.key, "auto_enabled"), "true" if effective else "false")
             if requested != effective:
                 corrections.append({"task": task.key, "field": "auto_enabled", "from": requested, "to": effective})
 
@@ -1971,10 +1969,10 @@ def migrate_maintenance_config(conn: sqlite3.Connection) -> list[dict[str, Any]]
 
         if read_discovery_setting(conn, _setting_key(task.key, "auto_daily_cap")) is None:
             value = _legacy_int(legacy["daily_cap"], task.default_auto_daily_cap, task.max_auto_daily_cap)
-            upsert_setting(conn, _setting_key(task.key, "auto_daily_cap"), str(value))
+            upsert_discovery_setting(conn, _setting_key(task.key, "auto_daily_cap"), str(value))
         if read_discovery_setting(conn, _setting_key(task.key, "remembered_manual_limit")) is None:
             value = _legacy_int(legacy["daily_cap"], task.default_manual_limit, task.max_manual_limit)
-            upsert_setting(conn, _setting_key(task.key, "remembered_manual_limit"), str(value))
+            upsert_discovery_setting(conn, _setting_key(task.key, "remembered_manual_limit"), str(value))
 
         delete_discovery_settings(
             conn,

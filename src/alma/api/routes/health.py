@@ -150,11 +150,11 @@ def update_governance_settings(
 ):
     """Persist the two knobs (one gated write unit; SQLite write discipline). The
     gate reads them live per check, so no restart/reschedule is needed."""
-    from alma.application.discovery import lens_crud
+    from alma.core.settings_helpers import upsert_discovery_setting
 
     def _apply() -> None:
-        lens_crud.upsert_setting(db, IDLE_WAIT_MINUTES_KEY, str(body.idle_wait_minutes))
-        lens_crud.upsert_setting(db, RESERVED_API_CALLS_KEY, str(body.reserved_api_calls))
+        upsert_discovery_setting(db, IDLE_WAIT_MINUTES_KEY, str(body.idle_wait_minutes))
+        upsert_discovery_setting(db, RESERVED_API_CALLS_KEY, str(body.reserved_api_calls))
 
     run_write_unit(db, _apply, label="background_governance_update")
     return body
