@@ -20,6 +20,8 @@ import sqlite3
 from dataclasses import dataclass
 from typing import Literal
 
+from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
+
 logger = logging.getLogger(__name__)
 
 
@@ -76,7 +78,9 @@ CADENCES: dict[str, Cadence] = {
     "scoring_calibration_refresh": Cadence(unit="hours", default=12),
     # Reference backfill, frontier coupling and S2 vectors (network + DB).
     "maintain_citation_graph": Cadence(
-        unit="hours", default=24, setting="schedule.graph_maintenance_interval_hours",
+        unit="hours",
+        default=int(DISCOVERY_SETTINGS_DEFAULTS["schedule.graph_maintenance_interval_hours"]),
+        setting="schedule.graph_maintenance_interval_hours",
     ),
     # Rebuilds the cached author and feedback signals after your library, ratings or the corpus changed, so a lens
     # refresh does not build them cold (78.6 s on a Pi). A read-only check when nothing changed.

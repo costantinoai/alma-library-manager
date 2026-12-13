@@ -543,10 +543,9 @@ def _discover_similar_with_meta_and_conn(
         }
     """
     settings = load_settings(conn)
-    per_strategy = int(settings.get("limits.max_candidates_per_strategy", "20"))
-    s2_source_enabled = (
-        settings.get("sources.semantic_scholar.enabled", "true").lower() == "true"
-    )
+    # `load_settings` merges the defaults table, so every key is present.
+    per_strategy = int(settings["limits.max_candidates_per_strategy"])
+    s2_source_enabled = settings["sources.semantic_scholar.enabled"].lower() == "true"
 
     seed_papers: list[dict] = []
     for paper_id in paper_ids:

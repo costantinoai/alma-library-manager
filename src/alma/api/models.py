@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 
 from alma.application.discovery.mode_policy import RecommendationMode
 from alma.discovery.defaults import DEFAULT_SIGNAL_WEIGHTS, MAX_LENS_BRANCHES
-from alma.discovery.semantic_scholar import S2_SPECTER2_MODEL
+from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS as _DEFAULTS
 
 # ============================================================================
 # Author Models
@@ -564,9 +564,11 @@ class DiscoveryWeights(BaseModel):
 class DiscoveryLimits(BaseModel):
     """Numeric limits for the discovery engine."""
 
-    min_score: float = Field(0.0, ge=0.0, le=100.0)
-    max_candidates_per_strategy: int = Field(20, ge=5, le=50)
-    recency_window_years: int = Field(10, ge=1, le=20)
+    min_score: float = Field(float(_DEFAULTS["limits.min_score"]), ge=0.0, le=100.0)
+    max_candidates_per_strategy: int = Field(
+        int(_DEFAULTS["limits.max_candidates_per_strategy"]), ge=5, le=50
+    )
+    recency_window_years: int = Field(int(_DEFAULTS["limits.recency_window_years"]), ge=1, le=20)
 
 
 class DiscoverySchedule(BaseModel):
@@ -578,62 +580,73 @@ class DiscoverySchedule(BaseModel):
     Settings.
     """
 
-    refresh_enabled: bool = False
-    refresh_interval_hours: int = Field(6, ge=0, le=168)
-    graph_maintenance_interval_hours: int = Field(24, ge=0, le=168)
+    refresh_enabled: bool = _DEFAULTS["schedule.refresh_enabled"] == "true"
+    refresh_interval_hours: int = Field(
+        int(_DEFAULTS["schedule.refresh_interval_hours"]), ge=0, le=168
+    )
+    graph_maintenance_interval_hours: int = Field(
+        int(_DEFAULTS["schedule.graph_maintenance_interval_hours"]), ge=0, le=168
+    )
 
 
 class DiscoveryCache(BaseModel):
     """Cache settings for similarity searches."""
 
-    similarity_ttl_hours: int = Field(24, ge=1, le=168)
+    similarity_ttl_hours: int = Field(int(_DEFAULTS["cache.similarity_ttl_hours"]), ge=1, le=168)
 
 
 class DiscoverySourcePolicy(BaseModel):
     """One external source toggle."""
 
-    enabled: bool = True
+    enabled: bool
+
+
+def _source_default(name: str) -> Any:
+    """A source switch defaulting to its ``sources.<name>.enabled`` entry."""
+    return Field(
+        default_factory=lambda: DiscoverySourcePolicy(
+            enabled=_DEFAULTS[f"sources.{name}.enabled"] == "true"
+        )
+    )
 
 
 class DiscoverySources(BaseModel):
     """Source control plane for external discovery retrieval."""
 
-    openalex: DiscoverySourcePolicy = Field(default_factory=DiscoverySourcePolicy)
-    semantic_scholar: DiscoverySourcePolicy = Field(
-        default_factory=DiscoverySourcePolicy
-    )
-    crossref: DiscoverySourcePolicy = Field(
-        default_factory=DiscoverySourcePolicy
-    )
-    arxiv: DiscoverySourcePolicy = Field(
-        default_factory=DiscoverySourcePolicy
-    )
-    biorxiv: DiscoverySourcePolicy = Field(
-        default_factory=DiscoverySourcePolicy
-    )
-    europe_pmc: DiscoverySourcePolicy = Field(
-        default_factory=DiscoverySourcePolicy
-    )
+    openalex: DiscoverySourcePolicy = _source_default("openalex")
+    semantic_scholar: DiscoverySourcePolicy = _source_default("semantic_scholar")
+    crossref: DiscoverySourcePolicy = _source_default("crossref")
+    arxiv: DiscoverySourcePolicy = _source_default("arxiv")
+    biorxiv: DiscoverySourcePolicy = _source_default("biorxiv")
+    europe_pmc: DiscoverySourcePolicy = _source_default("europe_pmc")
 
 
 class DiscoveryBranchSettings(BaseModel):
     """Global branch-behavior defaults used by branch-aware retrieval."""
 
-    max_clusters: int = Field(MAX_LENS_BRANCHES, ge=2, le=MAX_LENS_BRANCHES)
-    max_active_for_retrieval: int = Field(4, ge=1, le=12)
-    query_core_variants: int = Field(2, ge=1, le=4)
-    query_explore_variants: int = Field(2, ge=1, le=4)
+    max_clusters: int = Field(int(_DEFAULTS["branches.max_clusters"]), ge=2, le=MAX_LENS_BRANCHES)
+    max_active_for_retrieval: int = Field(
+        int(_DEFAULTS["branches.max_active_for_retrieval"]), ge=1, le=12
+    )
+    query_core_variants: int = Field(int(_DEFAULTS["branches.query_core_variants"]), ge=1, le=4)
+    query_explore_variants: int = Field(
+        int(_DEFAULTS["branches.query_explore_variants"]), ge=1, le=4
+    )
 
 
 class DiscoveryMonitorDefaults(BaseModel):
     """Default retrieval behavior for Feed monitors."""
 
-    author_per_refresh: int = Field(20, ge=1, le=100)
-    search_limit: int = Field(15, ge=1, le=50)
-    search_temperature: float = Field(0.22, ge=0.0, le=1.0)
-    recency_years: int = Field(2, ge=0, le=10)
-    include_preprints: bool = True
-    semantic_scholar_bulk: bool = True
+    author_per_refresh: int = Field(
+        int(_DEFAULTS["monitor_defaults.author_per_refresh"]), ge=1, le=100
+    )
+    search_limit: int = Field(int(_DEFAULTS["monitor_defaults.search_limit"]), ge=1, le=50)
+    search_temperature: float = Field(
+        float(_DEFAULTS["monitor_defaults.search_temperature"]), ge=0.0, le=1.0
+    )
+    recency_years: int = Field(int(_DEFAULTS["monitor_defaults.recency_years"]), ge=0, le=10)
+    include_preprints: bool = _DEFAULTS["monitor_defaults.include_preprints"] == "true"
+    semantic_scholar_bulk: bool = _DEFAULTS["monitor_defaults.semantic_scholar_bulk"] == "true"
 
 
 class DiscoverySettingsResponse(BaseModel):
@@ -646,8 +659,8 @@ class DiscoverySettingsResponse(BaseModel):
     sources: DiscoverySources = Field(default_factory=DiscoverySources)
     branches: DiscoveryBranchSettings = Field(default_factory=DiscoveryBranchSettings)
     monitor_defaults: DiscoveryMonitorDefaults = Field(default_factory=DiscoveryMonitorDefaults)
-    embedding_model: str = S2_SPECTER2_MODEL
-    recommendation_mode: str = "balanced"
+    embedding_model: str = _DEFAULTS["embedding_model"]
+    recommendation_mode: str = _DEFAULTS["recommendation_mode"]
     # What the ranker will ACTUALLY use, derived by the ranker itself: the
     # sliders rescaled to sum to 1, keyed by ranking family (one slider can
     # drive two). The recommendation mode does not change them. Read-only;

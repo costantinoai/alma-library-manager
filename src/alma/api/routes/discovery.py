@@ -41,7 +41,7 @@ from alma.core.redaction import redact_sensitive_text
 from alma.core.settings_helpers import upsert_discovery_setting
 from alma.core.sql_helpers import standalone_paper_sql
 from alma.core.time import utcnow
-from alma.discovery.defaults import DEFAULT_SIGNAL_WEIGHTS, DISCOVERY_SETTINGS_DEFAULTS
+from alma.discovery.defaults import DEFAULT_SIGNAL_WEIGHTS
 
 logger = logging.getLogger(__name__)
 
@@ -71,59 +71,46 @@ def _read_settings(db: sqlite3.Connection) -> DiscoverySettingsResponse:
     return DiscoverySettingsResponse(
         effective_weights={k: round(v, 4) for k, v in resolve_family_weights(kv).items()},
         reference_score=round(typical_prior_score(kv, load_calibration(db)), 1),
-        # `read_settings` merges the defaults table, so every weight key is
-        # present: read them off the one owner instead of a second fallback map.
-        weights=DiscoveryWeights(**{name: float(kv[f"weights.{name}"]) for name in DEFAULT_SIGNAL_WEIGHTS}),
+        # `read_settings` merges the defaults table, so every key is present:
+        # each value is read as stored or as its one default, never a second
+        # fallback typed here.
+        weights=DiscoveryWeights(
+            **{name: float(kv[f"weights.{name}"]) for name in DEFAULT_SIGNAL_WEIGHTS}
+        ),
         limits=DiscoveryLimits(
-            min_score=float(kv.get("limits.min_score", "0")),
-            max_candidates_per_strategy=int(kv.get("limits.max_candidates_per_strategy", "20")),
-            recency_window_years=int(kv.get("limits.recency_window_years", "10")),
+            min_score=float(kv["limits.min_score"]),
+            max_candidates_per_strategy=int(kv["limits.max_candidates_per_strategy"]),
+            recency_window_years=int(kv["limits.recency_window_years"]),
         ),
         schedule=DiscoverySchedule(
-            refresh_enabled=kv.get("schedule.refresh_enabled", "false").lower() == "true",
-            refresh_interval_hours=int(kv.get("schedule.refresh_interval_hours", "6")),
-            graph_maintenance_interval_hours=int(kv.get("schedule.graph_maintenance_interval_hours", "24")),
+            refresh_enabled=kv["schedule.refresh_enabled"].lower() == "true",
+            refresh_interval_hours=int(kv["schedule.refresh_interval_hours"]),
+            graph_maintenance_interval_hours=int(kv["schedule.graph_maintenance_interval_hours"]),
         ),
         cache=DiscoveryCache(
-            similarity_ttl_hours=int(kv.get("cache.similarity_ttl_hours", "24")),
+            similarity_ttl_hours=int(kv["cache.similarity_ttl_hours"]),
         ),
         sources=DiscoverySources(
-            openalex=DiscoverySourcePolicy(
-                enabled=kv.get("sources.openalex.enabled", "true").lower() == "true",
-            ),
-            semantic_scholar=DiscoverySourcePolicy(
-                enabled=kv.get("sources.semantic_scholar.enabled", "true").lower() == "true",
-            ),
-            crossref=DiscoverySourcePolicy(
-                enabled=kv.get("sources.crossref.enabled", "true").lower() == "true",
-            ),
-            arxiv=DiscoverySourcePolicy(
-                enabled=kv.get("sources.arxiv.enabled", "true").lower() == "true",
-            ),
-            biorxiv=DiscoverySourcePolicy(
-                enabled=kv.get("sources.biorxiv.enabled", "true").lower() == "true",
-            ),
-            europe_pmc=DiscoverySourcePolicy(
-                enabled=kv.get("sources.europe_pmc.enabled", "true").lower() == "true",
-            ),
+            **{
+                name: DiscoverySourcePolicy(enabled=kv[f"sources.{name}.enabled"].lower() == "true")
+                for name in DiscoverySources.model_fields
+            }
         ),
         branches=DiscoveryBranchSettings(
-            max_clusters=int(
-                kv.get("branches.max_clusters", DISCOVERY_SETTINGS_DEFAULTS["branches.max_clusters"])
-            ),
-            max_active_for_retrieval=int(kv.get("branches.max_active_for_retrieval", "4")),
-            query_core_variants=int(kv.get("branches.query_core_variants", "2")),
-            query_explore_variants=int(kv.get("branches.query_explore_variants", "2")),
+            max_clusters=int(kv["branches.max_clusters"]),
+            max_active_for_retrieval=int(kv["branches.max_active_for_retrieval"]),
+            query_core_variants=int(kv["branches.query_core_variants"]),
+            query_explore_variants=int(kv["branches.query_explore_variants"]),
         ),
         monitor_defaults=DiscoveryMonitorDefaults(
-            author_per_refresh=int(kv.get("monitor_defaults.author_per_refresh", "20")),
-            search_limit=int(kv.get("monitor_defaults.search_limit", "15")),
-            search_temperature=float(kv.get("monitor_defaults.search_temperature", "0.22")),
-            recency_years=int(kv.get("monitor_defaults.recency_years", "2")),
-            include_preprints=kv.get("monitor_defaults.include_preprints", "true").lower() == "true",
-            semantic_scholar_bulk=kv.get("monitor_defaults.semantic_scholar_bulk", "true").lower() == "true",
+            author_per_refresh=int(kv["monitor_defaults.author_per_refresh"]),
+            search_limit=int(kv["monitor_defaults.search_limit"]),
+            search_temperature=float(kv["monitor_defaults.search_temperature"]),
+            recency_years=int(kv["monitor_defaults.recency_years"]),
+            include_preprints=kv["monitor_defaults.include_preprints"].lower() == "true",
+            semantic_scholar_bulk=kv["monitor_defaults.semantic_scholar_bulk"].lower() == "true",
         ),
-        embedding_model=kv.get("embedding_model", DISCOVERY_SETTINGS_DEFAULTS["embedding_model"]),
+        embedding_model=kv["embedding_model"],
         recommendation_mode=normalize_mode(kv.get("recommendation_mode")),
     )
 
@@ -324,20 +311,14 @@ def update_discovery_settings(
                 reschedule_citation_graph_maintenance,
                 reschedule_discovery_refresh,
             )
-            enabled_row = db.execute(
-                "SELECT value FROM discovery_settings WHERE key = 'schedule.refresh_enabled'"
-            ).fetchone()
-            interval_row = db.execute(
-                "SELECT value FROM discovery_settings WHERE key = 'schedule.refresh_interval_hours'"
-            ).fetchone()
-            if interval_row:
-                refresh_enabled = bool(enabled_row) and str(enabled_row["value"]).strip().lower() == "true"
-                reschedule_discovery_refresh(refresh_enabled, int(interval_row["value"]))
-            graph_interval_row = db.execute(
-                "SELECT value FROM discovery_settings WHERE key = 'schedule.graph_maintenance_interval_hours'"
-            ).fetchone()
-            if graph_interval_row:
-                reschedule_citation_graph_maintenance(int(graph_interval_row["value"]))
+            kv = discovery_app.read_settings(db)
+            reschedule_discovery_refresh(
+                kv["schedule.refresh_enabled"].strip().lower() == "true",
+                int(kv["schedule.refresh_interval_hours"]),
+            )
+            reschedule_citation_graph_maintenance(
+                int(kv["schedule.graph_maintenance_interval_hours"])
+            )
         except Exception as e:
             logger.debug("Could not reschedule discovery maintenance jobs: %s", e)
         if body.weights is not None:
@@ -433,10 +414,7 @@ def _write_similarity_cache(
     """Persist similarity results into the cache with settings-driven TTL."""
     try:
         from datetime import timedelta
-        ttl_row = db.execute(
-            "SELECT value FROM discovery_settings WHERE key = 'cache.similarity_ttl_hours'"
-        ).fetchone()
-        ttl_hours = int(ttl_row["value"]) if ttl_row else 24
+        ttl_hours = int(discovery_app.read_settings(db)["cache.similarity_ttl_hours"])
         now = utcnow()
         expires_at = now + timedelta(hours=ttl_hours)
         cache_data = [item.model_dump() for item in items]

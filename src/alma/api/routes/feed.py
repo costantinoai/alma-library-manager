@@ -23,6 +23,7 @@ from alma.application.discovery import lens_crud
 from alma.core.db_write import run_write_unit
 from alma.core.operations.activity import record_foreground_action
 from alma.core.time import utcnow
+from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
 
 logger = logging.getLogger(__name__)
 
@@ -46,8 +47,12 @@ class FeedSettings(BaseModel):
     periodic job registers only when enabled AND interval > 0.
     """
 
-    auto_refresh_enabled: bool = False
-    refresh_interval_hours: int = Field(6, ge=0, le=168)
+    auto_refresh_enabled: bool = (
+        DISCOVERY_SETTINGS_DEFAULTS["schedule.feed_refresh_enabled"] == "true"
+    )
+    refresh_interval_hours: int = Field(
+        int(DISCOVERY_SETTINGS_DEFAULTS["schedule.feed_refresh_interval_hours"]), ge=0, le=168
+    )
 
 
 class FeedSettingsUpdateResponse(FeedSettings):
@@ -61,8 +66,8 @@ def get_feed_settings(db: sqlite3.Connection = Depends(get_db)):
     """Return the feed inbox auto-refresh opt-in + interval."""
     kv = lens_crud.read_settings(db)
     return FeedSettings(
-        auto_refresh_enabled=str(kv.get("schedule.feed_refresh_enabled", "false")).lower() == "true",
-        refresh_interval_hours=int(kv.get("schedule.feed_refresh_interval_hours", "6")),
+        auto_refresh_enabled=kv["schedule.feed_refresh_enabled"].lower() == "true",
+        refresh_interval_hours=int(kv["schedule.feed_refresh_interval_hours"]),
     )
 
 

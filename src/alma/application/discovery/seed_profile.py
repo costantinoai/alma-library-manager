@@ -29,7 +29,7 @@ from alma.core.sql_helpers import (
 )
 from alma.core.time import utcnow
 from alma.discovery import similarity as sim_module
-from alma.discovery.defaults import MAX_LENS_BRANCHES
+from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
 
 from .branch_identity import (
     FIT_FLOOR_QUANTILE,
@@ -1536,7 +1536,9 @@ def lens_branch_cap(settings: dict[str, str]) -> int:
     The stored setting is the ceiling: the settings model bounds it by
     ``MAX_LENS_BRANCHES`` and migration 70 brought older values within it.
     """
-    return int(settings.get("branches.max_clusters", str(MAX_LENS_BRANCHES)))
+    return int(
+        settings.get("branches.max_clusters", DISCOVERY_SETTINGS_DEFAULTS["branches.max_clusters"])
+    )
 
 
 def resolve_lens_branches(

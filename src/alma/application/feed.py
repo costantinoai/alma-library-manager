@@ -41,6 +41,7 @@ from alma.core.settings_helpers import (
 from alma.core.settings_helpers import upsert_discovery_setting
 from alma.core.sql_helpers import standalone_paper_sql, table_exists
 from alma.core.time import utcnow
+from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
 from alma.openalex.work_types import proposed_work_type_sql
 
 from . import feed_monitors as monitor_app
@@ -483,7 +484,13 @@ def _resolve_feed_from_year(settings: dict[str, str]) -> int:
     from alma.config import get_fetch_year
 
     current_year = utcnow().year
-    recency_years = _setting_int(settings, "monitor_defaults.recency_years", 2, 0, 10)
+    recency_years = _setting_int(
+        settings,
+        "monitor_defaults.recency_years",
+        int(DISCOVERY_SETTINGS_DEFAULTS["monitor_defaults.recency_years"]),
+        0,
+        10,
+    )
     recent_floor = current_year - recency_years
     global_fetch_year = get_fetch_year()
     if global_fetch_year is None:
@@ -2080,11 +2087,39 @@ def _read_monitor_refresh_settings(discovery_settings: dict):
     """Resolve the monitor-defaults config shared by the full-inbox and
     single-monitor feed refresh paths (was copy-pasted verbatim). Returns a
     6-tuple unpacked into the legacy local names."""
-    author_per_refresh = _setting_int(discovery_settings, "monitor_defaults.author_per_refresh", 20, 1, 100)
-    search_limit = _setting_int(discovery_settings, "monitor_defaults.search_limit", 15, 1, 50)
-    search_temperature = _setting_float(discovery_settings, "monitor_defaults.search_temperature", 0.22, 0.0, 1.0)
-    include_preprints = _setting_bool(discovery_settings, "monitor_defaults.include_preprints", True)
-    semantic_scholar_bulk = _setting_bool(discovery_settings, "monitor_defaults.semantic_scholar_bulk", True)
+    # An unset key takes its default from the one Discovery defaults table.
+    defaults = DISCOVERY_SETTINGS_DEFAULTS
+    author_per_refresh = _setting_int(
+        discovery_settings,
+        "monitor_defaults.author_per_refresh",
+        int(defaults["monitor_defaults.author_per_refresh"]),
+        1,
+        100,
+    )
+    search_limit = _setting_int(
+        discovery_settings,
+        "monitor_defaults.search_limit",
+        int(defaults["monitor_defaults.search_limit"]),
+        1,
+        50,
+    )
+    search_temperature = _setting_float(
+        discovery_settings,
+        "monitor_defaults.search_temperature",
+        float(defaults["monitor_defaults.search_temperature"]),
+        0.0,
+        1.0,
+    )
+    include_preprints = _setting_bool(
+        discovery_settings,
+        "monitor_defaults.include_preprints",
+        defaults["monitor_defaults.include_preprints"] == "true",
+    )
+    semantic_scholar_bulk = _setting_bool(
+        discovery_settings,
+        "monitor_defaults.semantic_scholar_bulk",
+        defaults["monitor_defaults.semantic_scholar_bulk"] == "true",
+    )
     monitor_search_settings = dict(discovery_settings)
     if not include_preprints:
         monitor_search_settings["sources.arxiv.enabled"] = "false"

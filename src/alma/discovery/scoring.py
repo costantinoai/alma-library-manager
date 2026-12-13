@@ -626,7 +626,12 @@ def measure_candidate(
 
     now = utcnow()
     current_year = now.year
-    recency_window = int(settings.get("limits.recency_window_years", "10"))
+    recency_window = int(
+        settings.get(
+            "limits.recency_window_years",
+            DISCOVERY_SETTINGS_DEFAULTS["limits.recency_window_years"],
+        )
+    )
 
     # -- 1. Source relevance --
     source_relevance = float(candidate.get("source_relevance", candidate.get("score", 0.5)))

@@ -29,6 +29,7 @@ from alma.core.sql_helpers import (
 from alma.core.time import utcnow
 from alma.core.vector_blob import vector_generation
 from alma.discovery import similarity as sim_module
+from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
 from alma.discovery.scoring import (
     compute_preference_profile,
     resolve_candidate_topics,
@@ -673,7 +674,11 @@ def _refresh_lens_recommendations(
     # binding constraint on the external lane. Read through the canonical
     # settings reader; there is exactly one of those.
     lane_deadline_s = setting_float(
-        scoring_settings, "limits.lane_deadline_seconds", 180.0, 5.0, 300.0
+        scoring_settings,
+        "limits.lane_deadline_seconds",
+        float(DISCOVERY_SETTINGS_DEFAULTS["limits.lane_deadline_seconds"]),
+        5.0,
+        300.0,
     )
 
     lost_lanes: list[dict[str, str]] = []
@@ -1621,10 +1626,14 @@ def _refresh_lens_recommendations(
     # Relevance floor (0-100). Recommendations below it are dropped so the feed
     # doesn't pad with weak, off-topic matches once real neighbours run out.
     # 0 = keep everything (default). See limits.min_score in discovery settings.
-    try:
-        min_score = max(0.0, float(scoring_settings.get("limits.min_score", "0") or 0))
-    except (TypeError, ValueError):
-        min_score = 0.0
+    min_score = max(
+        0.0,
+        setting_float(
+            scoring_settings,
+            "limits.min_score",
+            float(DISCOVERY_SETTINGS_DEFAULTS["limits.min_score"]),
+        ),
+    )
     for idx, candidate, paper_id in staged_candidates:
         # A figure, SI file or peer review is hidden on every read, so a slot
         # given to one is a card the deck never shows. A candidate not yet in

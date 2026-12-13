@@ -8,6 +8,7 @@ from itertools import chain, islice, zip_longest
 from typing import Any
 
 from alma.core.settings_helpers import setting_int
+from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
 
 from ..frontier import (
     build_lean_frontier_index,
@@ -199,9 +200,27 @@ def _retrieve_external_channel(
     # Branch Studio's knobs are user-facing sliders persisted through
     # `PUT /discovery/settings`. Hard-coding their default values here made the
     # sliders inert — the UI claimed control it did not have.
-    max_active = setting_int(settings, "branches.max_active_for_retrieval", 4, 1, 12)
-    core_variants = setting_int(settings, "branches.query_core_variants", 2, 1, 4)
-    explore_variants = setting_int(settings, "branches.query_explore_variants", 2, 1, 4)
+    max_active = setting_int(
+        settings,
+        "branches.max_active_for_retrieval",
+        int(DISCOVERY_SETTINGS_DEFAULTS["branches.max_active_for_retrieval"]),
+        1,
+        12,
+    )
+    core_variants = setting_int(
+        settings,
+        "branches.query_core_variants",
+        int(DISCOVERY_SETTINGS_DEFAULTS["branches.query_core_variants"]),
+        1,
+        4,
+    )
+    explore_variants = setting_int(
+        settings,
+        "branches.query_explore_variants",
+        int(DISCOVERY_SETTINGS_DEFAULTS["branches.query_explore_variants"]),
+        1,
+        4,
+    )
 
     active_branches = [item for item in branches if item.get("is_active")]
     # Probing branches sit outside the cap: behind four active ones they would

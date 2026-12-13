@@ -895,7 +895,11 @@ def _scheduler_enabled() -> bool:
     return os.getenv("SCHEDULER_ENABLED", "true").lower() not in ("false", "0", "no")
 
 
-def _discovery_schedule_interval_hours(key: str, default: int = 0) -> int:
+def _discovery_schedule_interval_hours(key: str) -> int:
+    """Read a schedule interval (hours) from discovery_settings, else its one default."""
+    from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
+
+    default = int(DISCOVERY_SETTINGS_DEFAULTS[key])
     try:
         from alma.api.deps import open_db_connection
 
@@ -914,13 +918,17 @@ def _discovery_schedule_interval_hours(key: str, default: int = 0) -> int:
         return default
 
 
-def _schedule_flag_enabled(key: str, default: bool = False) -> bool:
+def _schedule_flag_enabled(key: str) -> bool:
     """Read a boolean opt-in flag from the discovery_settings KV store.
 
     Mirrors `_discovery_schedule_interval_hours` for the `*_enabled` toggles
     that gate the opt-in auto-refresh jobs. Values are stored as the strings
-    "true"/"false"; anything else falls back to `default`.
+    "true"/"false"; an unset flag takes its default from
+    ``DISCOVERY_SETTINGS_DEFAULTS``.
     """
+    from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
+
+    default = DISCOVERY_SETTINGS_DEFAULTS[key] == "true"
     try:
         from alma.api.deps import open_db_connection
 
@@ -2307,7 +2315,7 @@ def setup_scheduler() -> None:
     # -- Discovery recommendation refresh (interval, opt-in) --------------
     # Runs only when the page/Settings toggle (schedule.refresh_enabled) is on
     # AND the interval is > 0. Default OFF.
-    refresh_hours = _discovery_schedule_interval_hours("schedule.refresh_interval_hours", 6)
+    refresh_hours = _discovery_schedule_interval_hours("schedule.refresh_interval_hours")
     register_interval_job(
         sched,
         job_id="refresh_recommendations",
@@ -2321,9 +2329,7 @@ def setup_scheduler() -> None:
     # -- Feed inbox refresh (interval, opt-in) ----------------------------
     # Symmetric to discovery: gated on schedule.feed_refresh_enabled +
     # schedule.feed_refresh_interval_hours. Default OFF.
-    feed_refresh_hours = _discovery_schedule_interval_hours(
-        "schedule.feed_refresh_interval_hours", 6
-    )
+    feed_refresh_hours = _discovery_schedule_interval_hours("schedule.feed_refresh_interval_hours")
     reschedule_feed_refresh(
         _schedule_flag_enabled("schedule.feed_refresh_enabled"), feed_refresh_hours
     )

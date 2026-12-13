@@ -18,12 +18,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal, get_args
 
+from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
+
 #: A value the `recommendation_mode` setting may be written with (the Settings
 #: API refuses any other).
 RecommendationMode = Literal["exploit", "balanced", "explore"]
 #: The stored values of the `recommendation_mode` setting, narrowest first.
 RECOMMENDATION_MODES: tuple[str, ...] = get_args(RecommendationMode)
-DEFAULT_RECOMMENDATION_MODE = "balanced"
+#: The mode an unset or unknown stored value reads as: its one default.
+DEFAULT_RECOMMENDATION_MODE = DISCOVERY_SETTINGS_DEFAULTS["recommendation_mode"]
 
 
 @dataclass(frozen=True)
