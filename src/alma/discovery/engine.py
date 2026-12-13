@@ -25,7 +25,7 @@ from alma.core.http_sources import provider_lookup
 from alma.core.paper_groups import (
     resolve_paper_root_id,
 )
-from alma.core.sql_helpers import standalone_paper_sql, unjudged_candidate_sql
+from alma.core.sql_helpers import is_missing_table, standalone_paper_sql, unjudged_candidate_sql
 from alma.core.sqlite_config import SQLITE_CONNECT_TIMEOUT_S, apply_busy_timeout
 from alma.core.time import utcnow
 from alma.core.utils import candidate_dedup_key
@@ -282,7 +282,9 @@ def get_existing_recommendation_titles(conn: sqlite3.Connection) -> set[str]:
                WHERE {standalone_paper_sql('p')}"""
         ).fetchall()
         return {(r["title"] or "").strip().lower() for r in rows}
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return set()
 
 
@@ -314,7 +316,9 @@ def get_existing_recommendation_keys(conn: sqlite3.Connection) -> set[str]:
             )
             for r in rows
         }
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return set()
 
 
@@ -330,7 +334,9 @@ def get_local_titles(conn: sqlite3.Connection) -> set[str]:
     try:
         rows = conn.execute("SELECT title FROM papers").fetchall()
         return {(r["title"] or "").strip().lower() for r in rows}
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return set()
 
 
@@ -352,7 +358,9 @@ def get_local_keys(conn: sqlite3.Connection) -> set[str]:
             )
             for r in rows
         }
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return set()
 
 
@@ -473,7 +481,9 @@ def _corpus_neighbour_candidates(
         try:
             from alma.core.vector_blob import decode_vector
             vec = decode_vector(row["embedding"])
-        except Exception:
+        except ValueError as exc:
+            # Not a whole float16 vector: this neighbour is skipped, and named.
+            logger.warning("Paper %s has an unreadable stored vector; skipped: %s", paper_id, exc)
             continue
         vec_norm = float(norm(vec))
         if vec_norm == 0.0:
@@ -768,4 +778,3 @@ def discover_similar_with_meta(
         }
     finally:
         conn.close()
-

@@ -257,13 +257,7 @@ def _upsert_topics(conn: sqlite3.Connection, paper_id: str, topics: list[dict]) 
             (paper_id,),
         )
 
-        # Lazy-import resolve helper; graceful fallback if not available yet.
-        _resolve = None
-        try:
-            from alma.library.topic_deduplication import resolve_topic_id
-            _resolve = resolve_topic_id
-        except Exception:
-            pass
+        from alma.library.topic_deduplication import resolve_topic_id
 
         for t in topics:
             term = (t.get("term") or "").strip() if isinstance(t, dict) else str(t)
@@ -274,12 +268,7 @@ def _upsert_topics(conn: sqlite3.Connection, paper_id: str, topics: list[dict]) 
             field = (t.get("field") or "").strip() if isinstance(t, dict) else ""
             subfield = (t.get("subfield") or "").strip() if isinstance(t, dict) else ""
 
-            topic_id = None
-            if _resolve:
-                try:
-                    topic_id = _resolve(conn, term)
-                except Exception:
-                    pass
+            topic_id = resolve_topic_id(conn, term)
 
             conn.execute(
                 "INSERT OR REPLACE INTO publication_topics "
@@ -1137,7 +1126,7 @@ def fetch_works_outcome(
                 return {k: ("retryable", None) for k in chunk}
             try:
                 results = (resp.json() or {}).get("results")
-            except Exception:
+            except ValueError:  # not JSON: the malformed-answer branch below
                 results = None
             if not isinstance(results, list):
                 logger.warning("OpenAlex batch (%s, %d ids): malformed answer, left retryable", by, len(chunk))

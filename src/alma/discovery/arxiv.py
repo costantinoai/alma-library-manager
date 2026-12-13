@@ -25,10 +25,10 @@ def _extract_year(published: str) -> int | None:
         return None
     try:
         return datetime.fromisoformat(published.replace("Z", "+00:00")).year
-    except Exception:
+    except ValueError:
         try:
             return int((published or "")[:4])
-        except Exception:
+        except ValueError:  # no year in the date text: unknown, not guessed
             return None
 
 
