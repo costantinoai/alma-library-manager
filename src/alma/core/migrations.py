@@ -2608,6 +2608,20 @@ def _m_0087_drop_core_source_switches(conn: sqlite3.Connection) -> None:
     )
 
 
+def _m_0088_drop_ai_python_env(conn: sqlite3.Connection) -> None:
+    """Delete the stored ``ai.python_env_type`` and ``ai.python_env_path``.
+
+    The AI imports come from the backend's own Python (owner decision
+    2026-12-13, ASK-6): the selector that put another interpreter's
+    site-packages on ``sys.path`` is gone, and no code reads the two keys.
+    """
+    if not table_exists(conn, "discovery_settings"):
+        return
+    conn.execute(
+        "DELETE FROM discovery_settings WHERE key IN ('ai.python_env_type', 'ai.python_env_path')"
+    )
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "papers_columns", _m_0001_papers_columns),
     (2, "papers_status_relabels", _m_0002_papers_status_relabels),
@@ -2695,6 +2709,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (85, "drop_lens_preference_profile", _m_0085_drop_lens_preference_profile),
     (86, "drop_settings_made_constant", _m_0086_drop_settings_made_constant),
     (87, "drop_core_source_switches", _m_0087_drop_core_source_switches),
+    (88, "drop_ai_python_env", _m_0088_drop_ai_python_env),
 ]
 
 #: The schema version a fully-migrated (or freshly-bootstrapped) DB carries.

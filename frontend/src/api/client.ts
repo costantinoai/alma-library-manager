@@ -3318,34 +3318,16 @@ export function refreshRankerOutcome(force = false): Promise<{ job_id: string | 
   return api.post(`/discovery/outcome-evaluation/refresh?force=${force}`)
 }
 
+/** Whether the backend's own Python can import a package, and its version. */
 export interface AIDependency {
   installed: boolean
   version: string | null
-  selected_installed?: boolean
-  selected_version?: string | null
-  runtime_importable?: boolean
-  runtime_version?: string | null
-  runtime_matches_selected?: boolean
 }
 
-export interface AIDependencyEnvironment {
-  type: 'system' | 'venv' | 'uv' | 'conda' | 'miniconda' | 'miniforge' | string
-  path: string
-  valid: boolean
-  message?: string | null
-  detected_type?: string | null
-  resolved_path?: string | null
-  selected_python_executable?: string | null
-  selected_python_version?: string | null
-  using_fallback?: boolean
-  fallback_reason?: string | null
-  effective_python_executable?: string | null
-  effective_python_version?: string | null
-  backend_python_executable?: string | null
-  backend_python_version?: string | null
-  selected_site_packages?: string[]
-  active_site_packages?: string[]
-  python_version_match?: boolean
+/** The interpreter the backend runs in (the AI imports come from it alone). */
+export interface AIRuntimePython {
+  python_executable: string
+  python_version: string
 }
 
 export interface AIFeatureStatus {
@@ -3439,16 +3421,13 @@ export interface AIStatus {
   }
   local_model: string
   dependencies: Record<string, AIDependency>
-  dependency_environment: AIDependencyEnvironment
-  dependency_check_warning?: string | null
+  dependency_environment: AIRuntimePython
   dependency_setup_suggestions?: string[]
 }
 
 export interface AIConfig {
   provider?: string
   local_model?: string
-  python_env_type?: 'system' | 'venv' | 'uv' | 'conda' | 'miniconda' | 'miniforge' | string
-  python_env_path?: string
 }
 
 // ── Graph types ──

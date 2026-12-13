@@ -117,20 +117,13 @@ was already cleared (e.g. papers that predate enabling the local provider) — s
 coverage climbs to the S2+local ceiling and stays there. Papers with no
 abstract can't be embedded and are the honest, reported floor.
 
-## Dependency environment
+## Dependencies
 
-The Settings card can point ALMa at a dedicated Python environment for
-AI dependencies. This matters mainly for non-Docker installs where you
-want the backend in a lean env and the embedding stack in a heavier one.
-
-The card persists:
-
-* `ai.provider`
-* `ai.local_model`
-* `ai.python_env_path`
-
-and probes the selected environment for `numpy`, `scikit-learn`,
-`umap-learn`, `onnxruntime`, `tokenizers`, and related packages.
+AI packages are imported from the backend's own Python (the one `.venv`,
+or the image's environment); the environment selector was retired on
+2026-12-13. The card persists `ai.provider` and shows, read-only, whether
+the backend can import `numpy`, `scikit-learn`, `umap-learn`,
+`onnxruntime`, `tokenizers` and related packages.
 
 ## Heavy work runs in the background
 

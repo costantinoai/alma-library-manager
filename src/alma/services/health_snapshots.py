@@ -131,8 +131,7 @@ mv.register(
                   WHERE key LIKE 'maintenance.%'
                      OR key IN ('background.idle_wait_minutes',
                                 'background.reserved_api_calls',
-                                'ai.provider', 'ai.local_model',
-                                'ai.python_env_type', 'ai.python_env_path')
+                                'ai.provider', 'ai.local_model')
                   ORDER BY key
                 )
               ), '')

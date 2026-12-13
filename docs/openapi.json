@@ -18284,30 +18284,6 @@
             ],
             "title": "Local Model",
             "description": "Local embedding model key (specter2-base)"
-          },
-          "python_env_type": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Python Env Type",
-            "description": "Dependency environment type (system, venv, uv, conda, miniconda, miniforge)"
-          },
-          "python_env_path": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Python Env Path",
-            "description": "Path to dependency environment folder or python executable"
           }
         },
         "type": "object",

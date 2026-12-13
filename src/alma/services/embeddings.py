@@ -353,7 +353,7 @@ def run_embedding_computation(
     is_cancellation_requested: Callable[[str], bool],
 ) -> None:
     """Compute embeddings for missing/stale publication vectors."""
-    from alma.ai.environment import get_dependency_environment
+    from alma.ai.environment import runtime_python
     from alma.ai.providers import get_active_provider
     from alma.api.deps import open_db_connection
 
@@ -370,19 +370,11 @@ def run_embedding_computation(
             )
             return
 
-        dep_env = get_dependency_environment(conn)
         add_job_log(
             job_id,
-            "Dependency environment resolved",
+            "AI packages are read from the backend's own Python",
             step="environment",
-            data={
-                "configured_type": dep_env.configured_type,
-                "configured_path": dep_env.configured_path,
-                "valid": dep_env.valid,
-                "effective_python_executable": dep_env.effective_python_executable,
-                "effective_python_version": dep_env.effective_python_version,
-                "selected_python_executable": dep_env.selected_python_executable,
-            },
+            data=runtime_python(),
         )
 
         provider_runtime = {"provider": provider.name, "model": provider.model_name}
@@ -413,7 +405,7 @@ def run_embedding_computation(
                 user_msg = (
                     "Embedding provider preflight failed due to binary dependency mismatch "
                     "(numpy/scipy/sklearn/onnxruntime were built against incompatible versions). "
-                    "Reinstall these packages in the SAME selected dependency environment and retry."
+                    "Reinstall these packages in the backend's own environment and retry."
                 )
             add_job_log(
                 job_id,
@@ -423,8 +415,7 @@ def run_embedding_computation(
                 data={
                     "raw_error": raw_msg,
                     "provider": provider.name,
-                    "effective_python_executable": dep_env.effective_python_executable,
-                    "effective_python_version": dep_env.effective_python_version,
+                    **runtime_python(),
                 },
             )
             set_job_status(

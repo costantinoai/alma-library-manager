@@ -52,7 +52,7 @@ and Node environments.
 ### AI
 
 Local SPECTER2 is configured through **Settings → Intelligence → AI
-provider**, including the dependency environment path.
+provider**. Its packages come from the backend's own Python.
 
 ### Slack
 
@@ -194,7 +194,7 @@ Settings page.
 | UI surface | Storage |
 |---|---|
 | Settings → External APIs | `.env`, `settings.json` (`openalex_email`), and the secret store |
-| Settings → Intelligence → AI provider | `discovery_settings` keys (`ai.provider`, `ai.local_model`, `ai.python_env_path`, …) |
+| Settings → Intelligence → AI provider | `discovery_settings` keys (`ai.provider`, `ai.local_model`, …) |
 | Settings → Discovery weights | `discovery_settings` (`weights.*`, `limits.*`, `sources.*`, `schedule.refresh_*`, `recommendation_mode`) |
 | Settings → Discovery weights → Branch behaviour | `discovery_settings` (`branches.*`) |
 | Settings → Discovery weights → Feed monitor defaults | `discovery_settings` (`monitor_defaults.*`) |

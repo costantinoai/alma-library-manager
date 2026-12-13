@@ -23,7 +23,7 @@ is an example file.
 
 ```toml
 [common]                       # applies to every variant first
-settings = { "ai.provider" = "local", "ai.python_env_type" = "system" }
+settings = { "ai.provider" = "local" }
 
 [[variant]]
 name = "stored"                # the baseline
