@@ -344,17 +344,15 @@ Read by Docker Compose or the image build, not by Python.
 | `PIP_DISABLE_PIP_VERSION_CHECK` | `Dockerfile` | `1` | pip, build stage | Quieter build. | no measure | Dockerfile | live |
 | `PIP_NO_CACHE_DIR` | `Dockerfile` | `1` | pip, build stage | Smaller image. | no measure | Dockerfile | live |
 
-### Platform and test
+### Platform
 
-Set by the platform or the test runner. Nobody tunes these.
+Set by the platform. Nobody tunes these.
 
 <!-- inventory: env -->
 | Control | Defined in | Default | Read by | Controls | Calibrate | Exposed | Status |
 |---|---|---|---|---|---|---|---|
 | `PATH` | `src/alma/application/pdfs/sandbox.py` | platform | `_environment` | Passed to the PDF sandbox, which gets a minimal environment. | no measure | env | live |
 | `SYSTEMROOT` | `src/alma/application/pdfs/sandbox.py` | platform | `_environment` | The same on Windows. | no measure | env | live |
-| `PYTEST_CURRENT_TEST` | `src/alma/api/scheduler.py` | set by pytest | `schedule_immediate`, `library`, `fetcher` | Runs immediate jobs inline under pytest. | no measure | test runner | live |
-| `ALMA_TEST_DEFER_JOBS` | `src/alma/api/scheduler.py` | unset | `schedule_immediate` | Leaves jobs queued under pytest. | no measure | test runner | live |
 
 ## Scheduled jobs
 
