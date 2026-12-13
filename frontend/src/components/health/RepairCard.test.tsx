@@ -110,4 +110,19 @@ describe('unknown maintenance assessments', () => {
     expect(screen.getByRole('button', { name: 'Run now' })).toBeDisabled()
     expect(screen.getByRole('switch')).toBeDisabled()
   })
+
+  it('keeps Run limit and Auto daily cap behind a closed Limits fold', () => {
+    const client = new QueryClient()
+    render(
+      <QueryClientProvider client={client}>
+        <RepairCard op={operation} dims={[]} onRun={vi.fn()} onConfig={vi.fn()}
+          onResume={vi.fn()} onOpenDim={vi.fn()} running={false} />
+      </QueryClientProvider>,
+    )
+    const fold = screen.getByText('Limits').closest('details')
+    expect(fold).not.toBeNull()
+    expect(fold).not.toHaveAttribute('open')
+    expect(fold).toHaveTextContent('Run limit')
+    expect(fold).toHaveTextContent('Auto daily cap')
+  })
 })

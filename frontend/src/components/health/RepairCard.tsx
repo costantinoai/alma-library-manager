@@ -23,6 +23,7 @@ import { useEffect, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { AlertTriangle, Eye, History, Loader2, Play } from 'lucide-react'
 
+import { DisclosurePanel } from '@/components/ui/disclosure-panel'
 import { StatusBadge } from '@/components/ui/status-badge'
 import { Switch } from '@/components/ui/switch'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
@@ -350,32 +351,6 @@ export function RepairCard({
             </label>
           ) : null}
 
-          <SettingsNumberField
-            label={<span className="inline-flex items-center gap-1">Run limit<JargonHint title="Run limit" description={`Maximum ${op.unit.replace(/_/g, ' ')} units for this manual run. This exact visible value is sent atomically with Run.`} /></span>}
-            value={manualLimit}
-            min={1}
-            max={op.max_manual_limit}
-            onChange={setManualLimit}
-            onBlur={() => {
-              if (manualLimit !== op.manual_limit) onConfig(op.key, { remembered_manual_limit: manualLimit })
-            }}
-            className="min-w-0"
-          />
-
-          {!op.destructive ? (
-            <SettingsNumberField
-              label={<span className="inline-flex items-center gap-1">Auto daily cap<JargonHint title="Auto daily cap" description="Maximum units unattended repair may process per UTC day. It does not change the manual Run limit." /></span>}
-              value={autoCap}
-              min={1}
-              max={op.max_auto_daily_cap}
-              onChange={setAutoCap}
-              onBlur={() => {
-                if (autoCap !== op.auto_daily_cap) onConfig(op.key, { auto_daily_cap: autoCap })
-              }}
-              className="min-w-0"
-            />
-          ) : null}
-
           {hasDryRun ? (
             <AsyncButton
               size="sm"
@@ -406,6 +381,46 @@ export function RepairCard({
           </AsyncButton>
         </div>
       </div>
+
+      {/* The two numbers a power user tunes sit behind one fold: the
+          remembered Run limit (sent with Run now) and the unattended daily cap. */}
+      <DisclosurePanel
+        title="Limits"
+        description="How many units one Run now processes, and how many unattended repair may process a day."
+        meta={
+          <span className="text-xs tabular-nums text-slate-500">
+            Run limit {manualLimit}
+            {!op.destructive ? ` · daily cap ${autoCap}` : ''}
+          </span>
+        }
+        contentClassName="flex flex-wrap items-end gap-3 p-3"
+      >
+            <SettingsNumberField
+              label={<span className="inline-flex items-center gap-1">Run limit<JargonHint title="Run limit" description={`Maximum ${op.unit.replace(/_/g, ' ')} units for this manual run. This exact visible value is sent atomically with Run.`} /></span>}
+              value={manualLimit}
+              min={1}
+              max={op.max_manual_limit}
+              onChange={setManualLimit}
+              onBlur={() => {
+                if (manualLimit !== op.manual_limit) onConfig(op.key, { remembered_manual_limit: manualLimit })
+              }}
+              className="min-w-0"
+            />
+
+            {!op.destructive ? (
+              <SettingsNumberField
+                label={<span className="inline-flex items-center gap-1">Auto daily cap<JargonHint title="Auto daily cap" description="Maximum units unattended repair may process per UTC day. It does not change the manual Run limit." /></span>}
+                value={autoCap}
+                min={1}
+                max={op.max_auto_daily_cap}
+                onChange={setAutoCap}
+                onBlur={() => {
+                  if (autoCap !== op.auto_daily_cap) onConfig(op.key, { auto_daily_cap: autoCap })
+                }}
+                className="min-w-0"
+              />
+            ) : null}
+      </DisclosurePanel>
 
       {op.destructive ? (
         <RepairConfirmDialog
