@@ -2752,6 +2752,7 @@ def _m_0094_drop_discovery_weight_state(conn: sqlite3.Connection) -> None:
     conn.execute("DROP TABLE IF EXISTS discovery_weight_state")
 
 
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "papers_columns", _m_0001_papers_columns),
     (2, "papers_status_relabels", _m_0002_papers_status_relabels),

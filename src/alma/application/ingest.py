@@ -1347,8 +1347,9 @@ def _merge_updates(
     - doi, openalex_id and the fill columns: filled when blank, never replaced;
     - year, component, parent, source key: set while NULL;
     - citation counters: the larger value;
-    - publication date: a real day fills a blank and replaces a stored year-only
-      or 1 January fallback; an incoming 1 January only fills a blank;
+    - publication date: a real day fills a blank and replaces a stored
+      year-only date; a stored day (1 January included) is kept; an incoming
+      1 January only fills a blank;
     - OpenAlex-owned columns (open access, FWCI, percentiles, counts, keywords,
       SDGs, counts by year): an OpenAlex answer replaces, any other source fills;
     - retraction: a stated ``True`` sets it; a stated ``False`` clears it only
@@ -1391,8 +1392,10 @@ def _merge_updates(
     day = values.get("publication_date")
     if day:
         stored = _text_of(current.get("publication_date"))
-        stored_is_fallback = len(stored) == 4 or stored.endswith("-01-01")
-        if not stored or (stored_is_fallback and not day.endswith("-01-01") and stored != day):
+        # A stored day is a fact, 1 January included (`core.time.PartialDate`);
+        # only a year-only date gives way to a real day.
+        stored_is_year_only = len(stored) == 4
+        if not stored or (stored_is_year_only and not day.endswith("-01-01")):
             put("publication_date", day)
     for column in _OPENALEX_OWNED:
         value = values.get(column)

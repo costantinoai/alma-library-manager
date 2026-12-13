@@ -474,7 +474,7 @@ def schedule_followed_author_historical_backfill(
         return None
 
     from alma.api.deps import open_db_connection
-    from alma.api.scheduler import activity_envelope, add_job_log
+    from alma.api.scheduler import activity_envelope, add_job_log, settle_stray_write
     from alma.core.job_envelope import start_or_join
 
     def _runner(job_id: str) -> dict:
@@ -501,7 +501,9 @@ def schedule_followed_author_historical_backfill(
                 step="history_backfill_done",
                 data=result,
             )
-            conn.commit()
+            # The refresh commits its own write sections; anything it left
+            # unsaved is saved here and reported in the job's log.
+            settle_stray_write(conn, job_id, after="the author refresh")
             return result
         finally:
             conn.close()

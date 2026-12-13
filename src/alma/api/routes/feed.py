@@ -23,6 +23,7 @@ from alma.api.models import (
 from alma.application import feed as feed_app
 from alma.application import feed_monitors as monitor_app
 from alma.application.discovery.observations import record_impressions
+from alma.application.feed_rows import FEED_INBOX_DAYS
 from alma.core.db_write import run_write_unit
 from alma.core.operations.activity import record_foreground_action
 from alma.core.settings_helpers import upsert_discovery_setting
@@ -208,12 +209,12 @@ def list_feed_items(
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     since_days: int = Query(
-        default=feed_app.FEED_INBOX_DAYS,
+        default=FEED_INBOX_DAYS,
         ge=1,
         le=3650,
         description=(
             "Restrict to items published (or fetched) within the last N days. "
-            f"Defaults to {feed_app.FEED_INBOX_DAYS}."
+            f"Defaults to {FEED_INBOX_DAYS}."
         ),
     ),
     hide_library: bool = Query(

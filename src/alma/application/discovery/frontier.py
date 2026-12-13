@@ -22,7 +22,7 @@ from alma.core.http_sources import provider_lookup
 from alma.core.rotation import RotationWindow, load_cursor, save_cursors, take_window
 from alma.core.sql_helpers import standalone_paper_sql, taste_paper_sql, taste_papers_cte
 from alma.core.time import utcnow
-from alma.core.utils import candidate_dedup_key
+from alma.core.utils import bare_openalex_work_id, candidate_dedup_key
 from alma.core.vector_blob import VectorRefusedError, decode_vector, encode_vector
 from alma.discovery import semantic_scholar
 from alma.discovery.defaults import read_discovery_settings
@@ -573,8 +573,8 @@ def upsert_frontier_candidates(
         title = str(candidate.get("title") or "").strip()
         if not title:
             continue
-        candidate["openalex_id"] = _canonical_openalex_work_id(
-            candidate.get("openalex_id")
+        candidate["openalex_id"] = bare_openalex_work_id(
+            candidate.get("openalex_id"), keep_other_ids=True
         )
         frontier_key = candidate_dedup_key(candidate)
         if frontier_key in {"url:", "title:"}:
@@ -1271,18 +1271,10 @@ def _frontier_metadata(normalized: dict[str, Any]) -> dict[str, Any]:
     metadata["semantic_scholar_id"] = str(
         metadata.get("semantic_scholar_id") or ""
     )
-    metadata["openalex_id"] = _canonical_openalex_work_id(
-        metadata.get("openalex_id")
+    metadata["openalex_id"] = bare_openalex_work_id(
+        metadata.get("openalex_id"), keep_other_ids=True
     )
     return metadata
-
-
-def _canonical_openalex_work_id(value: object) -> str:
-    text = str(value or "").strip().rstrip("/")
-    if not text:
-        return ""
-    bare = text.rsplit("/", 1)[-1]
-    return bare if bare.upper().startswith("W") else text
 
 
 #: One frontier lead gets its S2 vector (by primary key).

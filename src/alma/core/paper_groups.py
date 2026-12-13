@@ -639,7 +639,7 @@ def _repoint_user_state(
 
     Feed rows that end up ``new`` on the root may carry a score measured for
     the loser or under an older ranker; the stale ones are unscored for the
-    next Feed scoring pass (`feed.unscore_stale_feed_rows`).
+    next Feed scoring pass (`feed_rows.unscore_stale_feed_rows`).
     """
     if table == "feed_items":
         _settle_feed_status_before_repoint(conn, loser_id, root_id)
@@ -647,8 +647,8 @@ def _repoint_user_state(
         _carry_recommendation_actions(conn, loser_id, root_id)
     moved = _repoint_table(conn, table, loser_id, root_id)
     if table == "feed_items":
-        # Local import: application.feed imports core modules at load time.
-        from alma.application.feed import unscore_stale_feed_rows
+        # Local import: application.feed_rows imports core modules at load time.
+        from alma.application.feed_rows import unscore_stale_feed_rows
 
         unscore_stale_feed_rows(conn, root_id)
     return moved

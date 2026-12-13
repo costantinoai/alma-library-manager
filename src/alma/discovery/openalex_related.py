@@ -167,7 +167,8 @@ def fetch_related_works(
             params={
                 "filter": with_ingested_work_types(f"related_to:{resolved_work_id}"),
                 "per-page": min(limit, 100),
-                "select": "id,doi,display_name,authorships,primary_location,publication_year,publication_date,cited_by_count",
+                # Every field `_work_to_result` reads, as on the fallback path below.
+                "select": _WORKS_SELECT_FIELDS,
             },
             timeout=20,
         )
