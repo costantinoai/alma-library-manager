@@ -17,6 +17,7 @@ from dataclasses import replace as replace_fields
 from datetime import datetime
 from typing import Any
 
+from alma.application.paper_actions import LISTED_READING_STATUSES
 from alma.core.keywords import coerce_stored_value, parse_keywords
 from alma.core.scoring_math import age_decay
 from alma.core.scoring_math import clamp as _clamp
@@ -33,6 +34,7 @@ from alma.core.sql_helpers import (
 from alma.core.time import utcnow_aware
 from alma.core.topics import DEFAULT_TOPIC_SCORE, topic_relevance
 from alma.core.utils import float_or_none
+from alma.services.feedback_substrate import READING_STATUS_EVENT
 
 _POSITIVE_ACTIONS = {
     "add",
@@ -93,7 +95,8 @@ class VerdictSource:
 
     ``kind`` names the resolver step that stated it: ``event`` (a feedback
     event), ``rating`` (the stored stars), ``legacy`` (a recommendation row's
-    action) or ``save`` (membership alone). The provenance fields name the
+    action), ``save`` (membership alone) or ``reading_list`` (a recorded
+    reading-list add). The provenance fields name the
     winning record when it carries them: the event's or row's id and time, and
     the Discovery card it was given on (lens, branch, recommendation). A
     verdict given outside Discovery, or one from a rating or membership, has
@@ -225,7 +228,7 @@ def load_paper_verdict_sources(
 ) -> dict[str, VerdictSource]:
     """One current verdict per paper, from the first source that states one.
 
-    The single owner of "how does the user feel about this paper". Four
+    The single owner of "how does the user feel about this paper". Five
     sources are read in order and the first that states a verdict wins; a later
     source is never added, because one action is often stored in all three
     places (a Love writes an event, sets 5 stars and, from Discovery, may leave
@@ -235,6 +238,8 @@ def load_paper_verdict_sources(
     2. Else the stored rating (:func:`_rating_verdicts`), with no time decay.
     3. Else a legacy ``recommendations.user_action`` (:func:`_legacy_verdicts`).
     4. Else membership alone (:func:`_save_verdicts`): :data:`SAVE_VERDICT`.
+    5. Else a recorded reading-list add (:func:`_reading_list_verdicts`):
+       :data:`READING_LIST_VERDICT`.
 
     Parameters
     ----------
@@ -258,7 +263,7 @@ def load_paper_verdict_sources(
         deleted, so the winner is then whatever stood before it.
     """
     now = utcnow_aware()
-    verdicts, settled, saved = _event_verdicts(
+    verdicts, settled, saved, listed = _event_verdicts(
         db, paper_ids, now=now, half_life_days=half_life_days, max_age_days=max_age_days
     )
     rated = _rating_verdicts(db, paper_ids, skip=settled)
@@ -275,6 +280,7 @@ def load_paper_verdict_sources(
         )
     )
     verdicts.update(_save_verdicts(db, paper_ids, saved=saved, skip=settled | set(verdicts)))
+    verdicts.update(_reading_list_verdicts(db, listed=listed, skip=settled | set(verdicts)))
     return verdicts
 
 
@@ -307,7 +313,7 @@ def _event_verdicts(
     now: datetime,
     half_life_days: float,
     max_age_days: float,
-) -> tuple[dict[str, VerdictSource], set[str], dict[str, VerdictSource]]:
+) -> tuple[dict[str, VerdictSource], set[str], dict[str, VerdictSource], dict[str, VerdictSource]]:
     """Step 1: the newest feedback event that states a verdict, time-decayed.
 
     Rows are read newest first, so a repeated Like is one label and a changed
@@ -319,16 +325,20 @@ def _event_verdicts(
     so it is the newest statement and gives no verdict. A Save does end a
     negative verdict older than it: Dislike then Save means the paper stands,
     with no verdict. It leaves a positive verdict alone. A verdict past
-    ``max_age_days`` still stands as the newest, it has simply expired.
+    ``max_age_days`` still stands as the newest, it has simply expired. A
+    reading-list change has no valence either; the newest one of each paper is
+    kept for step 5.
 
     Returns
     -------
-    tuple of (dict of str to VerdictSource, set of str, dict of str to VerdictSource)
+    tuple of (dict of str to VerdictSource, set of str, dict of str to VerdictSource, \
+dict of str to VerdictSource)
         The verdicts; every paper whose events settled the question (a
         verdict, a neutral rating, a negative ended by a Save, or an expired
-        verdict), for which no later source may speak; and every unsettled
-        paper with a Save event, with its newest Save, whose membership step
-        4 reads.
+        verdict), for which no later source may speak; every unsettled paper
+        with a Save event, with its newest Save, whose membership step 4
+        reads; and every unsettled paper whose newest reading-list change put
+        it on the list, with that change, which step 5 reads.
     """
     rows = _scoped_rows(
         db,
@@ -344,6 +354,8 @@ def _event_verdicts(
     verdicts: dict[str, VerdictSource] = {}
     settled: set[str] = set()
     saved_since: dict[str, VerdictSource] = {}
+    # Each paper's newest reading-list change: on the list, or None when it left it.
+    listed: dict[str, VerdictSource | None] = {}
     for row in rows:
         paper_id = str(row[0] or "").strip()
         if not paper_id or paper_id in settled:
@@ -353,6 +365,13 @@ def _event_verdicts(
         if signal == 0.0 and not _is_rating_event(row[2]):
             if _is_save_event(row[2]) and paper_id not in saved_since:
                 saved_since[paper_id] = _event_source(SAVE_VERDICT, "save", row[4], row[3], row[5])
+            if row[1] == READING_STATUS_EVENT and paper_id not in listed:
+                state = (coerce_stored_value(row[2]) or {}).get("reading_status")
+                listed[paper_id] = (
+                    _event_source(READING_LIST_VERDICT, "reading_list", row[4], row[3], row[5])
+                    if state in LISTED_READING_STATUSES
+                    else None
+                )
             continue
         settled.add(paper_id)
         if signal == 0.0 or (signal < 0.0 and paper_id in saved_since):
@@ -362,7 +381,12 @@ def _event_verdicts(
             continue
         value = signal * age_decay(age_days, half_life_days=half_life_days)
         verdicts[paper_id] = _event_source(value, "event", row[4], row[3], row[5])
-    return verdicts, settled, {pid: save for pid, save in saved_since.items() if pid not in settled}
+    return (
+        verdicts,
+        settled,
+        {pid: save for pid, save in saved_since.items() if pid not in settled},
+        {pid: add for pid, add in listed.items() if add is not None and pid not in settled},
+    )
 
 
 def _rating_verdicts(
@@ -485,6 +509,26 @@ def _save_verdicts(
         for row in (*members, *savers)
         if str(row[0]) not in skip
     }
+
+
+def _reading_list_verdicts(
+    db: sqlite3.Connection, *, listed: dict[str, VerdictSource], skip: set[str]
+) -> dict[str, VerdictSource]:
+    """Step 5: :data:`READING_LIST_VERDICT` for a paper put on the reading list.
+
+    Only a paper whose newest recorded reading-list change put it on the list
+    ('reading' or 'done'); the column alone, without an event, states nothing
+    (Andrea, 2026-12-12). Every earlier step wins over it, and a paper you hid
+    or removed teaches nothing positive (D3). The source is that change.
+    """
+    # The events were already read within the scope; only rejection is checked.
+    kept = _scoped_rows(
+        db,
+        f"SELECT p.id FROM papers p WHERE {not_rejected_sql('p')}{{scope}}",
+        "p.id",
+        sorted(listed),
+    )
+    return {str(row[0]): listed[str(row[0])] for row in kept if str(row[0]) not in skip}
 
 
 def compute_paper_signal_map(
@@ -1371,6 +1415,9 @@ def _project_author_institutions(
 #: Library paper at the 3 stars a plain Save stamps): below 4 stars' 0.5,
 #: above nothing.
 SAVE_VERDICT = 0.25
+#: The verdict of a paper whose only statement is a recorded reading-list add
+#: ('reading' or 'done'): the Save rung until it is measured (ledger 117 item 13).
+READING_LIST_VERDICT = 0.25
 
 
 def _rating_to_signal(rating: float) -> float:

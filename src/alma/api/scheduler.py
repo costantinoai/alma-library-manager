@@ -4081,14 +4081,20 @@ def schedule_immediate(job_id: str, func, *args, **kwargs) -> bool:
             has_batch = isinstance(result, dict) and "batch" in result
             if not done_message and not has_batch:
                 done_message = f"Completed: {job_id}"
+            # A runner that found nothing to change says so as the periodic
+            # envelope reads it (`{"status": "noop", ...}`): its row ends
+            # `noop`, which Activity folds, and older ones are pruned.
+            idle = isinstance(result, dict) and result.get("status") == "noop"
             payload = {
-                "status": "completed",
+                "status": "noop" if idle else "completed",
                 "finished_at": utcnow().isoformat(),
                 "message": done_message,
             }
             if isinstance(result, dict):
                 payload["result"] = result
             set_job_status(job_id, **payload)
+            if idle and st_after.get("operation_key"):
+                prune_noop_rows(str(st_after["operation_key"]))
 
     if os.getenv("PYTEST_CURRENT_TEST"):
         # Tests normally run immediate jobs inline so a single call can exercise

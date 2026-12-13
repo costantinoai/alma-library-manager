@@ -275,7 +275,7 @@ def _taste_fingerprint_queries() -> tuple[str, ...]:
     """The reads of :func:`taste_state_fingerprint`, built once.
 
     Feedback events count only when they are verdicts: an engagement event
-    (a paper opened, a reading-list change) feeds no taste-derived value, so it
+    (a paper opened, a link clicked) feeds no taste-derived value, so it
     must not invalidate one. The verdict predicate lives with the event
     vocabulary in ``services.feedback_substrate``, which imports this module,
     so it is read here at first use.
