@@ -3586,7 +3586,6 @@ def seed_thin_suggestion_authors(
     window: int = SUGGESTION_REVIEW_WINDOW,
     max_seeds: int | None = None,
     ctx: object | None = None,
-    is_cancellation_requested: Callable[[], bool] | None = None,
 ) -> dict:
     """Give every under-covered suggested author enough corpus to be visible.
 
@@ -3613,9 +3612,11 @@ def seed_thin_suggestion_authors(
     `SUGGESTION_REVIEW_WINDOW`, matching the Health counter); `max_seeds` bounds
     how many under-covered authors are actually fetched for in one run. Keeping
     them separate is what lets a small auto chunk converge — see
-    `SUGGESTION_REVIEW_WINDOW`.
+    `SUGGESTION_REVIEW_WINDOW`. When ``ctx`` names a job, a cancel of that job
+    lands between authors.
     """
     from alma.api.deps import open_db_connection
+    from alma.api.scheduler import is_cancellation_requested
     from alma.application.author_backfill import (
         SEED_TARGET_PAPERS,
         count_local_papers_for_author,
@@ -3666,10 +3667,12 @@ def seed_thin_suggestion_authors(
         )
 
         attempted = 0
+        # The run's Activity job, if any: its cancel flag is read between authors.
+        job_id = job_id_of(ctx)
         for index, (openalex_id, name) in enumerate(thin, start=1):
             # Each author costs an OpenAlex works page,
             # so Cancel must land between authors rather than after the batch.
-            if is_cancellation_requested is not None and is_cancellation_requested():
+            if job_id and is_cancellation_requested(job_id):
                 summary["cancelled"] = True
                 summary["deferred"] += len(thin) - index + 1
                 log_job_step(ctx, "seed_cancelled", f"Cancelled after {index - 1} of {len(thin)} authors")

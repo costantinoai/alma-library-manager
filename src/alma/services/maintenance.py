@@ -31,6 +31,7 @@ forward code reads only the three current keys.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import logging
@@ -134,16 +135,12 @@ def _maintenance_conn():
 
 
 def _run_corpus_metadata(job_id: str, cap: int, target_paper_ids=None, params=None) -> None:
-    from alma.api.scheduler import add_job_log, is_cancellation_requested, set_job_status
     from alma.services.corpus_rehydrate import run_corpus_metadata_rehydration
 
     run_corpus_metadata_rehydration(
         job_id,
         limit=cap,
         target_paper_ids=target_paper_ids,
-        set_job_status=set_job_status,
-        add_job_log=add_job_log,
-        is_cancellation_requested=is_cancellation_requested,
     )
 
 
@@ -155,21 +152,16 @@ def _run_s2_vector(job_id: str, cap: int, target_paper_ids=None, params=None) ->
     automatic run. Stop ends it after the request under way; nothing follows it.
     The request size is the transport's (`s2_vectors.max_vector_chunk_papers`).
     """
-    from alma.api.scheduler import add_job_log, is_cancellation_requested, set_job_status
     from alma.services.s2_dispatch import run_dispatch
 
     return run_dispatch(
         job_id,
         target_paper_ids=target_paper_ids,
         cap=cap,
-        set_job_status=set_job_status,
-        add_job_log=add_job_log,
-        is_cancellation_requested=is_cancellation_requested,
     )
 
 
 def _run_embedding(job_id: str, cap: int, target_paper_ids=None, params=None) -> None:
-    from alma.api.scheduler import add_job_log, is_cancellation_requested, set_job_status
     from alma.services.embeddings import run_embedding_computation
 
     # scope="missing_stale" keeps history under the same operation_key as the
@@ -179,25 +171,15 @@ def _run_embedding(job_id: str, cap: int, target_paper_ids=None, params=None) ->
         scope="missing_stale",
         limit=cap,
         target_paper_ids=target_paper_ids,
-        set_job_status=set_job_status,
-        add_job_log=add_job_log,
-        is_cancellation_requested=is_cancellation_requested,
     )
 
 
 def _run_title_resolution(job_id: str, cap: int, target_paper_ids=None, params=None) -> None:
     # The title-resolution sweep scans title-only papers globally; it has no
     # target_paper_ids parameter, so per-paper targeting is a no-op (bulk run).
-    from alma.api.scheduler import add_job_log, is_cancellation_requested, set_job_status
     from alma.services.title_resolution import run_title_resolution_sweep
 
-    run_title_resolution_sweep(
-        job_id,
-        limit=cap,
-        set_job_status=set_job_status,
-        add_job_log=add_job_log,
-        is_cancellation_requested=is_cancellation_requested,
-    )
+    run_title_resolution_sweep(job_id, limit=cap)
 
 
 # --- Author / dedup jobs folded in from the old Corpus-maintenance card ------
@@ -209,16 +191,12 @@ def _run_title_resolution(job_id: str, cap: int, target_paper_ids=None, params=N
 
 
 def _run_author_metadata(job_id: str, cap: int, target_paper_ids=None, params=None) -> None:
-    from alma.api.scheduler import add_job_log, is_cancellation_requested, set_job_status
     from alma.services.author_hydrate import run_author_metadata_rehydration
 
     run_author_metadata_rehydration(
         job_id,
         limit=cap,
         force=bool((params or {}).get("force", False)),
-        set_job_status=set_job_status,
-        add_job_log=add_job_log,
-        is_cancellation_requested=is_cancellation_requested,
     )
 
 
@@ -373,17 +351,17 @@ class _ProgressCtx:
     ``job_id`` is public: work the service hands on names this job as its
     parent (`ingest.job_id_of`)."""
 
-    def __init__(self, job_id: str, set_job_status: Callable[..., Any], add_job_log: Callable[..., Any]):
+    def __init__(self, job_id: str):
         self.job_id = job_id
-        self._set = set_job_status
-        self._log = add_job_log
 
     def log_step(self, step: str, *, message: str | None = None, processed=None, total=None, **_: Any) -> None:
+        from alma.api.scheduler import add_job_log, set_job_status
+
         fields = {k: v for k, v in {"processed": processed, "total": total}.items() if v is not None}
         if fields:
-            self._set(self.job_id, **fields)
+            set_job_status(self.job_id, **fields)
         if message:
-            self._log(self.job_id, message, step=step)
+            add_job_log(self.job_id, message, step=step)
 
 
 def _run_author_works(job_id: str, cap: int, target_paper_ids=None, params=None):
@@ -392,16 +370,9 @@ def _run_author_works(job_id: str, cap: int, target_paper_ids=None, params=None)
     dispatcher). Bounded by `cap` authors. Distinct from `author_metadata` (identity/profile fill) and
     `author_centroids` (centroid-only recompute)."""
     from alma.api.deps import _db_path
-    from alma.api.scheduler import add_job_log, is_cancellation_requested, set_job_status
     from alma.application.author_backfill import backfill_all_resolved_authors
 
-    ctx = _ProgressCtx(job_id, set_job_status, add_job_log)
-    return backfill_all_resolved_authors(
-        _db_path(),
-        ctx=ctx,
-        limit=cap,
-        is_cancellation_requested=lambda: is_cancellation_requested(job_id),
-    )
+    return backfill_all_resolved_authors(_db_path(), ctx=_ProgressCtx(job_id), limit=cap)
 
 
 def _run_author_seed_thin(job_id: str, cap: int, target_paper_ids=None, params=None):
@@ -413,10 +384,8 @@ def _run_author_seed_thin(job_id: str, cap: int, target_paper_ids=None, params=N
     a map position, sample titles, and a score.
     """
     from alma.api.deps import _db_path
-    from alma.api.scheduler import add_job_log, is_cancellation_requested, set_job_status
     from alma.application.authors import seed_thin_suggestion_authors
 
-    ctx = _ProgressCtx(job_id, set_job_status, add_job_log)
     # `cap` bounds the number of authors SEEDED, never the window inspected —
     # the window is always the same one `count_thin_suggested_authors` counts,
     # so a small auto chunk drains it across runs instead of re-reading the same
@@ -424,8 +393,7 @@ def _run_author_seed_thin(job_id: str, cap: int, target_paper_ids=None, params=N
     return seed_thin_suggestion_authors(
         _db_path(),
         max_seeds=max(1, cap),
-        ctx=ctx,
-        is_cancellation_requested=lambda: is_cancellation_requested(job_id),
+        ctx=_ProgressCtx(job_id),
     )
 
 
@@ -641,18 +609,10 @@ def _run_corpus_backfill_stale(job_id: str, cap: int, target_paper_ids=None, par
 def _run_author_centroids(job_id: str, cap: int, target_paper_ids=None, params=None):
     """Centroid recompute (step 9): refresh stale/missing author centroids from
     EXISTING local embeddings only — no network, no works re-pagination."""
-    from alma.api.scheduler import add_job_log, is_cancellation_requested, set_job_status
     from alma.application.author_backfill import recompute_author_centroids
 
     with _maintenance_conn() as conn:
-        return recompute_author_centroids(
-            conn,
-            limit=cap,
-            job_id=job_id,
-            set_job_status=set_job_status,
-            add_job_log=add_job_log,
-            is_cancellation_requested=is_cancellation_requested,
-        )
+        return recompute_author_centroids(conn, limit=cap, job_id=job_id)
 
 
 def _run_reference_graph(job_id: str, cap: int, target_paper_ids=None, params=None):
@@ -3336,13 +3296,7 @@ def _converge_related_active(conn: sqlite3.Connection, own_job_id: str) -> list[
     return active
 
 
-def run_onboarding_convergence(
-    job_id: str,
-    *,
-    set_job_status: Callable[..., None],
-    add_job_log: Callable[..., None],
-    is_cancellation_requested: Callable[[str], bool],
-) -> None:
+def run_onboarding_convergence(job_id: str) -> None:
     """Run the full maintenance pipeline to convergence after onboarding.
 
     Loop: wait for all related jobs (backfills, hydration sweeps, chain hops,
@@ -3358,7 +3312,12 @@ def run_onboarding_convergence(
     at every poll.
     """
     from alma.api.deps import open_db_connection
-    from alma.api.scheduler import ONBOARDING_KICK_TRIGGER
+    from alma.api.scheduler import (
+        ONBOARDING_KICK_TRIGGER,
+        add_job_log,
+        is_cancellation_requested,
+        set_job_status,
+    )
 
     conn = open_db_connection()
     steps: list[dict[str, Any]] = []
@@ -3489,7 +3448,7 @@ def run_onboarding_convergence(
             # MANDATORY chain finishes without the default-OFF idle healer.
             # Terminates: a converged retry ends "converged" and books nothing.
             try:
-                _schedule_converge_retry_after_quota_reset(add_job_log, job_id, sorted(stalled))
+                _schedule_converge_retry_after_quota_reset(job_id, sorted(stalled))
             except Exception:
                 logger.debug("converge quota-reset retry not booked", exc_info=True)
         result = {"steps": steps, "stop_reason": stop_reason, "stalled": sorted(stalled)}
@@ -3524,9 +3483,7 @@ def run_onboarding_convergence(
             logger.warning("maintenance: closing a run's connection failed: %s", exc)
 
 
-def _schedule_converge_retry_after_quota_reset(
-    add_job_log: Callable[..., None], job_id: str, stalled: list[str]
-) -> None:
+def _schedule_converge_retry_after_quota_reset(job_id: str, stalled: list[str]) -> None:
     """Book ONE delayed coordinator relaunch just after the next 00:00 UTC
     OpenAlex quota reset. `replace_existing` keeps repeated stalls idempotent;
     the relaunch itself goes through the coordinator's operation-key envelope."""
@@ -3534,7 +3491,7 @@ def _schedule_converge_retry_after_quota_reset(
 
     from apscheduler.triggers.date import DateTrigger
 
-    from alma.api.scheduler import get_scheduler
+    from alma.api.scheduler import add_job_log, get_scheduler
 
     now = utcnow_aware()
     run_at = (now + timedelta(days=1)).replace(hour=0, minute=5, second=0, microsecond=0)
@@ -3559,26 +3516,12 @@ def schedule_onboarding_convergence() -> str | None:
     from alma.api.scheduler import ONBOARDING_KICK_TRIGGER
     from alma.core.job_envelope import schedule_with_envelope
 
-    def _factory(jid: str) -> Callable[[], None]:
-        from alma.api.scheduler import (
-            add_job_log,
-            is_cancellation_requested,
-            set_job_status,
-        )
-
-        return lambda: run_onboarding_convergence(
-            jid,
-            set_job_status=set_job_status,
-            add_job_log=add_job_log,
-            is_cancellation_requested=is_cancellation_requested,
-        )
-
     return schedule_with_envelope(
         operation_key=ONBOARDING_CONVERGE_OPERATION_KEY,
         job_id_prefix="onboarding_converge",
         trigger_source=ONBOARDING_KICK_TRIGGER,
         queued_message="Converging your new library to healthy (full enrichment chain)",
-        runner_factory=_factory,
+        runner_factory=lambda jid: functools.partial(run_onboarding_convergence, jid),
         log_message="Onboarding convergence chain queued",
     )
 

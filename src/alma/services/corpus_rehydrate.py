@@ -625,13 +625,16 @@ def _run_crossref_abstract_phase(
     *,
     paper_ids: list[str],
     job_id: str,
-    set_job_status: Callable[..., None],
-    add_job_log: Callable[..., None],
     is_cancellation_requested: Callable[[str], bool],
     base_processed: int,
     base_total: int,
 ) -> Counter[str]:
-    """Phase 2 — batched Crossref abstract fallback."""
+    """Phase 2 — batched Crossref abstract fallback.
+
+    ``is_cancellation_requested`` is the run's own cancel check (it also yields
+    a background run to the user), called with ``job_id``.
+    """
+    from alma.api.scheduler import add_job_log, set_job_status
 
     fallback_summary: Counter[str] = Counter()
     paper_ids = list(dict.fromkeys(pid for pid in paper_ids if pid))
@@ -787,7 +790,6 @@ def _run_crossref_abstract_phase(
         paper_ids=datacite_candidates,
         paper_to_doi=paper_to_doi,
         job_id=job_id,
-        add_job_log=add_job_log,
         summary=fallback_summary,
     )
     add_job_log(
@@ -854,7 +856,6 @@ def _link_datacite_components(
     paper_ids: list[str],
     paper_to_doi: dict[str, str],
     job_id: str,
-    add_job_log: Callable[..., None],
     summary: Counter[str],
 ) -> None:
     """Ask DataCite whether a DOI Crossref does not have is a supplement.
@@ -869,6 +870,7 @@ def _link_datacite_components(
     """
     if not paper_ids:
         return
+    from alma.api.scheduler import add_job_log
     from alma.discovery.datacite import fetch_parent_dois
 
     candidates = list(dict.fromkeys(paper_to_doi[pid] for pid in paper_ids if pid in paper_to_doi))
@@ -1072,12 +1074,17 @@ def _run_abstract_recovery_phase(
     limit: int | None,
     target_paper_ids: list[str] | tuple[str, ...] | None = None,
     job_id: str,
-    set_job_status: Callable[..., None],
-    add_job_log: Callable[..., None],
     is_cancellation_requested: Callable[[str], bool],
     base_processed: int,
     base_total: int,
 ) -> Counter[str]:
+    """Phase 3 — OA and landing-page abstract recovery.
+
+    ``is_cancellation_requested`` is the run's own cancel check (it also yields
+    a background run to the user), called with ``job_id``.
+    """
+    from alma.api.scheduler import add_job_log, set_job_status
+
     summary: Counter[str] = Counter()
     paper_ids = _select_abstract_recovery_candidates(
         conn, limit=limit, target_paper_ids=target_paper_ids
@@ -1403,7 +1410,6 @@ def _run_title_resolution_phase(
     job_id: str,
     limit: int | None,
     target_paper_ids: list[str] | tuple[str, ...] | None = None,
-    add_job_log: Callable[..., None],
     is_cancellation_requested: Callable[[str], bool],
 ) -> dict[str, int]:
     """Identity resolution by title for the unresolved papers (Phase 0).
@@ -1416,7 +1422,10 @@ def _run_title_resolution_phase(
     the standalone sweep (papers and wall clock): the drain queues every
     unresolved paper, and the next sweep takes the rest. Returns a small
     summary the parent runner attaches to its own job result.
+    ``is_cancellation_requested`` is the run's own cancel check (it also yields
+    a background run to the user), called with ``job_id``.
     """
+    from alma.api.scheduler import add_job_log
     from alma.core.fetch_pipeline import make_deadline
     from alma.services.title_resolution import (
         _PER_RUN_SECONDS,
@@ -1475,12 +1484,10 @@ def run_corpus_metadata_rehydration(
     limit: int | None = None,
     force: bool = False,
     target_paper_ids: list[str] | tuple[str, ...] | None = None,
-    set_job_status: Callable[..., None],
-    add_job_log: Callable[..., None],
-    is_cancellation_requested: Callable[[str], bool],
 ) -> dict[str, Any]:
     """Rehydrate missing paper metadata from batched OpenAlex work-ID fetches."""
     from alma.api.deps import open_db_connection
+    from alma.api.scheduler import add_job_log, is_cancellation_requested, set_job_status
 
     conn = open_db_connection()
     if limit is not None:
@@ -1517,7 +1524,7 @@ def run_corpus_metadata_rehydration(
         return budget_total is not None and claimed_units >= budget_total
 
     try:
-        # Background governance (task 37 A/C): wrap the injected cancel probe ONCE
+        # Background governance (task 37 A/C): wrap the scheduler's cancel probe ONCE
         # with the shared, throttled background-yield tripwire, so every phase
         # guard + pipeline `is_cancelled` below honours "yield to the user" (pause)
         # and the OpenAlex credit reserve (credit_limit) with NO per-phase edits.
@@ -1542,9 +1549,6 @@ def run_corpus_metadata_rehydration(
         )
 
         _yield_sink: dict[str, str] = {}
-        # The caller's own check, kept for a resumed run (`defer_job`): the wrap
-        # below shadows the name.
-        _caller_is_cancellation_requested = is_cancellation_requested
         _self_op_key = str((_get_job_status(job_id) or {}).get("operation_key") or "")
         _bg_check = make_background_cancel_check(
             conn,
@@ -1573,7 +1577,6 @@ def run_corpus_metadata_rehydration(
             job_id=job_id,
             limit=_phase_limit(),
             target_paper_ids=target_ids,
-            add_job_log=add_job_log,
             is_cancellation_requested=is_cancellation_requested,
         )
         summary["title_resolution_attempted"] = title_resolution_summary["attempted"]
@@ -1845,8 +1848,6 @@ def run_corpus_metadata_rehydration(
                     conn,
                     paper_ids=crossref_ids,
                     job_id=job_id,
-                    set_job_status=set_job_status,
-                    add_job_log=add_job_log,
                     is_cancellation_requested=is_cancellation_requested,
                     base_processed=processed,
                     base_total=total,
@@ -1873,8 +1874,6 @@ def run_corpus_metadata_rehydration(
                     limit=_phase_limit(),
                     target_paper_ids=target_ids,
                     job_id=job_id,
-                    set_job_status=set_job_status,
-                    add_job_log=add_job_log,
                     is_cancellation_requested=is_cancellation_requested,
                     base_processed=processed,
                     base_total=total,
@@ -1942,9 +1941,6 @@ def run_corpus_metadata_rehydration(
                     limit=limit,
                     force=force,
                     target_paper_ids=target_ids,
-                    set_job_status=set_job_status,
-                    add_job_log=add_job_log,
-                    is_cancellation_requested=_caller_is_cancellation_requested,
                 ),
                 reason=_BG_PAUSED_FOR_USER,
                 message=result["message"],
@@ -2003,8 +1999,6 @@ def run_corpus_metadata_rehydration(
                         # Stamp the starter so /api/v1/activity exposes chain
                         # membership on this row too — Activity UI groups
                         # every job sharing a chain_id under one envelope.
-                        from alma.api.scheduler import set_job_status
-
                         set_job_status(
                             job_id,
                             chain_id=chain_id,
@@ -2480,26 +2474,6 @@ def schedule_pending_hydration_sweep(
     else:
         queued_message = "OpenAlex metadata rehydration auto-queued for all eligible papers"
 
-    def _runner_factory(job_id: str) -> Callable[[], dict[str, Any]]:
-        from alma.api.scheduler import (
-            add_job_log,
-            is_cancellation_requested,
-            set_job_status,
-        )
-
-        def _runner() -> dict[str, Any]:
-            return run_corpus_metadata_rehydration(
-                job_id,
-                limit=bounded_limit,
-                force=False,
-                target_paper_ids=target_ids,
-                set_job_status=set_job_status,
-                add_job_log=add_job_log,
-                is_cancellation_requested=is_cancellation_requested,
-            )
-
-        return _runner
-
     return schedule_with_envelope(
         operation_key=target_scoped_operation_key(
             "papers.rehydrate_metadata:openalex:metadata",
@@ -2508,7 +2482,13 @@ def schedule_pending_hydration_sweep(
         job_id_prefix="paper_metadata_rehydrate",
         trigger_source=follow_on_trigger(reason, parent_job_id=parent_job_id),
         queued_message=queued_message,
-        runner_factory=_runner_factory,
+        runner_factory=lambda job_id: functools.partial(
+            run_corpus_metadata_rehydration,
+            job_id,
+            limit=bounded_limit,
+            force=False,
+            target_paper_ids=target_ids,
+        ),
         parent_job_id=parent_job_id,
         log_message="Auto-queued by paper-insert hook",
         log_data={

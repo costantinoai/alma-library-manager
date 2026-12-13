@@ -697,9 +697,6 @@ def run_title_resolution_sweep(
     job_id: str,
     *,
     limit: int = 500,
-    set_job_status: Callable[..., None],
-    add_job_log: Callable[..., None],
-    is_cancellation_requested: Callable[[str], bool],
     continuation_depth: int = 0,
 ) -> None:
     """Resolve the identity of the papers `identity_unresolved_sql` holds, by title.
@@ -711,6 +708,7 @@ def run_title_resolution_sweep(
     more remain (see the module docstring).
     """
     from alma.api.deps import open_db_connection
+    from alma.api.scheduler import add_job_log, is_cancellation_requested, set_job_status
 
     conn = open_db_connection()
     model = semantic_scholar.S2_SPECTER2_MODEL
@@ -933,16 +931,10 @@ def run_title_resolution_sweep(
         if will_continue:
             from uuid import uuid4
 
-            # Lazy import the route wrapper to avoid the routes ↔
-            # services cycle (routes/ai.py imports this module).
-            from alma.api.routes.ai import _run_title_resolution_sweep
             from alma.api.scheduler import (
                 get_job_status,
                 get_job_trigger_source,
                 schedule_immediate,
-            )
-            from alma.api.scheduler import (
-                set_job_status as _set_job_status,
             )
 
             parent_source = get_job_trigger_source(job_id) or "auto:continuation"
@@ -963,13 +955,13 @@ def run_title_resolution_sweep(
             if parent_chain_id:
                 status_kwargs["chain_id"] = parent_chain_id
                 status_kwargs["chain_step"] = parent_chain_step or "title_resolution"
-            _set_job_status(new_job_id, **status_kwargs)
+            set_job_status(new_job_id, **status_kwargs)
             schedule_immediate(
                 new_job_id,
-                _run_title_resolution_sweep,
+                run_title_resolution_sweep,
                 new_job_id,
-                remaining_session,
-                continuation_depth + 1,
+                limit=remaining_session,
+                continuation_depth=continuation_depth + 1,
             )
             result_data["continuation_job_id"] = new_job_id
             add_job_log(

@@ -2541,9 +2541,7 @@ def refresh_author_suggestions_periodic() -> None:
             message="Seeding under-covered suggested authors",
         )
         results["suggestion_seed"] = seed_thin_suggestion_authors(
-            str(_db_path()),
-            ctx=_PeriodicSuggestionCtx(),
-            is_cancellation_requested=lambda: is_cancellation_requested(job_id),
+            str(_db_path()), ctx=_PeriodicSuggestionCtx()
         )
         # Each source's summary carries its own batch; `set_job_status`
         # combines them (`settle_batch_fields`), so a run where every seed
