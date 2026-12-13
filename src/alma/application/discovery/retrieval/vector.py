@@ -21,6 +21,7 @@ never seen.
 
 from __future__ import annotations
 
+import logging
 import math
 import sqlite3
 from dataclasses import dataclass
@@ -38,11 +39,13 @@ from ..branch_attribution import branch_can_retrieve
 from ..frontier import load_frontier_vectors
 from ._common import FAMILY_SEMANTIC, attach_hits
 
+logger = logging.getLogger(__name__)
+
 try:
     import numpy as np
 
     _NUMPY_AVAILABLE = True
-except Exception:
+except ImportError:
     np = None  # type: ignore[assignment]
     _NUMPY_AVAILABLE = False
 
@@ -191,11 +194,13 @@ def _load_seed_vectors(
     for row in rows:
         try:
             vec = decode_vector(row["embedding"])
-            norm = float(np.linalg.norm(vec))
-            if norm > 0.0:
-                out[str(row["paper_id"])] = vec / norm
-        except Exception:
+        except ValueError as exc:
+            # A blob of a length no vector has: this seed joins no vector branch.
+            logger.warning("Seed %s: stored embedding unreadable, skipped: %s", row["paper_id"], exc)
             continue
+        norm = float(np.linalg.norm(vec))
+        if norm > 0.0:
+            out[str(row["paper_id"])] = vec / norm
     return out
 
 

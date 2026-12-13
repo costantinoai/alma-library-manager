@@ -312,12 +312,12 @@ def score_candidates(
         try:
             if float((breakdown.get("text_similarity") or {}).get("value") or 0.0) < 0.24:
                 low_similarity_count += 1
-        except Exception:
+        except (TypeError, ValueError):
             pass
         try:
             if float(breakdown.get("semantic_similarity_raw") or 0.0) > 0.0 and float(breakdown.get("semantic_similarity_raw") or 0.0) < 0.14:
                 compressed_similarity_count += 1
-        except Exception:
+        except (TypeError, ValueError):
             pass
         for signal_name in signal_names:
             signal_detail = breakdown.get(signal_name) or {}

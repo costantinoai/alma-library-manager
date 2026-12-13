@@ -26,6 +26,7 @@ from alma.core.sql_helpers import (
     IN_ID_LIST,
     POSITIVE_RATING,
     id_list,
+    is_missing_table,
     preference_evidence_sql,
     standalone_paper_sql,
     taste_paper_sql,
@@ -67,7 +68,7 @@ try:
     import numpy as np
 
     _NUMPY_AVAILABLE = True
-except Exception:
+except ImportError:
     np = None  # type: ignore[assignment]
     _NUMPY_AVAILABLE = False
 
@@ -579,7 +580,9 @@ def _scoped_top_authors(
                 """,
                 chunk,
             ).fetchall()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
             return []
         for row in rows:
             display_name = str(row["display_name"] or "").strip()
@@ -644,7 +647,9 @@ def resolve_author_openalex_ids(db: sqlite3.Connection, names: list[str]) -> dic
             """,
             list(wanted),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return {}
 
     out: dict[str, str] = {}
@@ -712,8 +717,9 @@ def _top_preferred_authors(
                     continue
                 share = float(row["n"] or 0) / float(library_size)
                 library_author_share[key] = max(library_author_share.get(key, 0.0), share)
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
 
     try:
         rows = db.execute(
@@ -737,8 +743,9 @@ def _top_preferred_authors(
             if score > current:
                 scores[key] = score
                 display_names[key] = display_name
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
 
     try:
         rows = db.execute(
@@ -758,8 +765,9 @@ def _top_preferred_authors(
                 continue
             scores[key] = max(scores.get(key, 0.0), 0.7)
             display_names[key] = display_name
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
 
     # Drop dominant authors from the explicit-query list. Keep them
     # available as scoring boosts (handled elsewhere) but don't fan
@@ -796,8 +804,9 @@ def _recent_positive_publications(
         recent = [dict(r) for r in rows if str(r["title"] or "").strip()]
         if recent:
             return recent
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
     return list(fallback[:limit])
 
 
@@ -861,8 +870,9 @@ def _negative_preference_context(
                 0.2,
                 float(row["confidence"] or 0.0),
             )
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
     return {
         "topics": negative_topics,
         "authors": negative_authors,
@@ -1026,7 +1036,9 @@ def _fetch_seed_embedding_vectors(
             """,
             [active_model, id_list(seed_ids)],
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return {}
     from alma.core.vector_blob import decode_vector
 
@@ -1037,12 +1049,14 @@ def _fetch_seed_embedding_vectors(
             continue
         try:
             vec = decode_vector(row["embedding"])
-            norm = float(np.linalg.norm(vec))
-            if norm <= 0.0:
-                continue
-            out[paper_id] = vec / norm
-        except Exception:
+        except ValueError as exc:
+            # A blob of a length no vector has: this seed is clustered without a vector.
+            logger.warning("Seed %s: stored embedding unreadable, skipped: %s", paper_id, exc)
             continue
+        norm = float(np.linalg.norm(vec))
+        if norm <= 0.0:
+            continue
+        out[paper_id] = vec / norm
     return out
 
 
