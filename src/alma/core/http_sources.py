@@ -989,6 +989,26 @@ _POLICIES: dict[str, SourcePolicy] = {
         default_headers=(("Accept", "application/json"),),
         auth_header_factory=_orcid_headers,
     ),
+    # Google Scholar pages, read for the opt-in Scholar backend and identity
+    # lookups (`core.scholar_access` hands every page `scholarly` asks for to
+    # this client). Scholar has no API and documents no limit; it answers a
+    # burst with a captcha page or a block, which `scholar_access` reports.
+    "google_scholar": SourcePolicy(
+        name="google_scholar",
+        base_url="https://scholar.google.com",
+        # No provider figure; ALMa choice: one page every 2 s, one at a time,
+        # the upper end of the 1-2 s pause `scholarly` kept before each page.
+        min_interval_seconds=2.0,
+        max_concurrency=1,
+        max_retries=2,
+        # No provider figure; ALMa choice: 10 minutes after a rate limit.
+        rate_limit_retry_window_seconds=600.0,
+        # English pages: `scholarly`'s parsers read English labels.
+        default_headers=(
+            ("Accept", "text/html,application/xhtml+xml,application/xml"),
+            ("Accept-Language", "en-US,en"),
+        ),
+    ),
 }
 
 

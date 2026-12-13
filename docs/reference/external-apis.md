@@ -385,7 +385,9 @@ fetches.
   You can leave `scholarly` uninstalled and most flows still work.
 * **Stability warning**: Scholar has no public API. The library
   scrapes; expect occasional rate-limiting / breakage when Google
-  changes the page. Set `SCHOLAR_RETRY_DELAYS` to tune backoff.
+  changes the page. Every page goes through the shared transport
+  (source `google_scholar`: one page every 2 s, two retries); a page
+  Scholar refuses (HTTP 403 or a captcha) stops the run with an error.
 
 ## Slack
 

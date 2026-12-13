@@ -10,72 +10,35 @@ Do not add hardcoded paths here.
 import logging
 import os
 import sqlite3
-import time
-from concurrent.futures import as_completed
 
-from tqdm import tqdm
-
+from alma.config import get_data_dir
 from alma.core.author_identity import canonical_author_oid
-from alma.core.concurrency import bounded_thread_pool
 from alma.core.database import (
     clean_pubs,
     ensure_output_folder,
 )
+from alma.core.sql_helpers import is_missing_table
 from alma.core.sqlite_config import SQLITE_CONNECT_TIMEOUT_S, apply_busy_timeout
 from alma.core.time import utcnow
 
 logger = logging.getLogger(__name__)
 
-def _parse_retry_delays(env_value: str):
-    try:
-        parts = [int(p.strip()) for p in env_value.split(",") if p.strip()]
-        return [p for p in parts if p >= 0]
-    except ValueError:
-        logger.warning(
-            "SCHOLAR_RETRY_DELAYS=%r is not a list of seconds; using the defaults", env_value
-        )
-        return None
-
-# Allow overriding retry delays via environment variable, e.g. "15,30,60"
-_env_delays = _parse_retry_delays(os.getenv("SCHOLAR_RETRY_DELAYS", ""))
-DELAYS = _env_delays if _env_delays else [20, 40, 60]
-MAX_RETRIES = max(1, len(DELAYS))
 DB_NAME = "scholar.db"
 
-# Default directories - use centralized config
-def _get_default_db_dir():
-    """Get default database directory from centralized config."""
-    try:
-        from alma.config import get_data_dir
-        return str(get_data_dir())
-    except ImportError:
-        # Fallback for tests or before config is available
-        return "./data"
+# Default directory of the cache database: the data dir of the centralized config.
+DEFAULT_DB_DIR = str(get_data_dir())
 
-DEFAULT_DB_DIR = _get_default_db_dir()
 
 def get_scholarly_client():
     """Return the one :mod:`scholarly` client (``core.scholar_access``).
 
     Raises when the network switch is off or the client cannot be used, so a
     Scholar refresh fails loudly instead of returning nothing. Every page it
-    fetches is a row in the outgoing-call ledger.
+    reads goes through the shared transport (pacing, retries, call ledger).
     """
     from alma.core.scholar_access import scholarly_for_publications
 
     return scholarly_for_publications()
-
-
-def reset_scholarly_session() -> None:
-    """Replace the client's connections after Google Scholar closed one.
-
-    When Google Scholar throttles requests, the underlying HTTP client may be
-    closed, causing subsequent requests to fail. The new sessions come from the
-    same logged factory (``scholar_access.new_scholar_session``).
-    """
-    from alma.core.scholar_access import new_scholar_session
-
-    new_scholar_session()
 
 
 def _init_db(db_path: str) -> sqlite3.Connection:
@@ -109,95 +72,37 @@ def _init_db(db_path: str) -> sqlite3.Connection:
 def fetch_publication_details(pub):
     """Populate a publication dictionary with details from Google Scholar.
 
-    The scholarly library occasionally closes its internal HTTP session when
-    hitting rate limits. If that happens we recreate the session and retry the
-    request to avoid losing data mid-run.
+    The pages are read by the shared transport, which owns pacing and retries
+    (``core.scholar_access``). A failure is not retried here and not swallowed:
+    it raises (``ScholarBlockedError`` when Scholar refused the page,
+    ``SourceRequestError`` for any other failed request).
 
     Args:
         pub: The publication skeleton returned by :mod:`scholarly`.
 
     Returns:
-        dict | None: The enriched publication dictionary, or ``None`` if all
-        retries fail.
+        dict: The enriched publication dictionary.
     """
-
-    # Log fetching details only when logging level allows for debug information
-    title = pub["bib"]["title"]
-    logger.debug("Fetching details for publication %s.", title)
-
-    for retry in range(MAX_RETRIES):
-        try:
-            # Attempt to fetch publication details with the thread's session
-            client = get_scholarly_client()
-            return client.fill(pub)
-        except RuntimeError as err:
-            # When the HTTP client has been closed, reset the session and retry
-            if "client has been closed" in str(err) and retry < MAX_RETRIES - 1:
-                logger.warning(
-                    "Scholarly session closed while fetching '%s'. Resetting session.",
-                    title,
-                )
-                reset_scholarly_session()
-                if not _in_pytest():
-                    time.sleep(DELAYS[retry])
-                continue
-            logger.error("Runtime error fetching '%s': %s", title, err)
-            return None
-        except Exception as err:
-            logger.error("Error fetching publication '%s': %s", title, err)
-            if retry < MAX_RETRIES - 1:
-                if not _in_pytest():
-                    time.sleep(DELAYS[retry])
-                continue
-            return None
-
-    logger.error("Max retries exceeded for publication '%s'.", title)
-    return None
+    logger.debug("Fetching details for publication %s.", pub["bib"]["title"])
+    return get_scholarly_client().fill(pub)
 
 
 def fetch_author_details(author_id):
-    """Retrieve publications for a given author ID.
+    """Retrieve the publications of a Google Scholar profile.
 
-    Google Scholar may abruptly close connections which propagates as
-    ``RuntimeError`` from the :mod:`scholarly` library. To keep the workflow
-    resilient we recreate the session and retry.
+    Like :func:`fetch_publication_details`, a failed request raises: a
+    profile that could not be read is a failed refresh, never an author with
+    no publications.
 
     Args:
         author_id: Google Scholar identifier of the author.
 
     Returns:
-        list: Publications associated with the author. An empty list is
-        returned if the author cannot be fetched.
+        list: Publications listed on the author's profile.
     """
-
-    for retry in range(MAX_RETRIES):
-        try:
-            client = get_scholarly_client()
-            author = client.search_author_id(author_id)
-            author = client.fill(author)
-            return author["publications"]
-        except RuntimeError as err:
-            if "client has been closed" in str(err) and retry < MAX_RETRIES - 1:
-                logger.warning(
-                    "Scholarly session closed while fetching author %s. Resetting session.",
-                    author_id,
-                )
-                reset_scholarly_session()
-                if not _in_pytest():
-                    time.sleep(DELAYS[retry])
-                continue
-            logger.error("Runtime error fetching author %s: %s", author_id, err)
-            return []
-        except Exception as err:
-            logger.error("Error fetching author details for ID %s. %s", author_id, err)
-            if retry < MAX_RETRIES - 1:
-                if not _in_pytest():
-                    time.sleep(DELAYS[retry])
-                continue
-            return []
-
-    logger.error("Max retries exceeded for author %s.", author_id)
-    return []
+    client = get_scholarly_client()
+    author = client.fill(client.search_author_id(author_id))
+    return author["publications"]
 
 
 def load_cache(author_id, output_folder=DEFAULT_DB_DIR):
@@ -231,8 +136,11 @@ def load_cache(author_id, output_folder=DEFAULT_DB_DIR):
             for title, year, abstract, url, cited_by_count in rows
         ]
         return cached
-    except Exception as e:
-        logger.warning(f"Error loading cache for author {author_id}. {e}")
+    except sqlite3.OperationalError as exc:
+        # A database the refresh never wrote to has no author links yet: an
+        # empty cache. Any other database error is not hidden.
+        if not is_missing_table(exc):
+            raise
         return []
     finally:
         conn.close()
@@ -292,43 +200,21 @@ def get_pubs_to_fetch(author_pubs, cached_pubs, from_year, args):
 
 
 def fetch_selected_pubs(pubs_to_fetch):
-    """Fetch selected publications concurrently.
+    """Fetch the details of the selected publications, one after another.
 
-    The workers share the one :mod:`scholarly` client (its sessions are
-    process-wide; an httpx client is thread-safe), and a closed session is
-    replaced by ``reset_scholarly_session``. The amount of parallelism is
-    intentionally limited to avoid overwhelming Google Scholar.
+    The transport sends one Scholar page at a time at its own pace, so the
+    pages are asked for in order; the first failure raises and ends the run.
 
     Args:
         pubs_to_fetch: Publications to enrich.
 
     Returns:
-        list: Successfully fetched publications.
+        list: The fetched publications.
     """
-
     if not pubs_to_fetch:
         logger.debug("No new publications. Skipping..")
         return []
-
-    fetched_pubs = []
-    max_workers = min(4, len(pubs_to_fetch))
-    with bounded_thread_pool(max_workers) as executor:
-        futures = [
-            executor.submit(fetch_publication_details, pub) for pub in pubs_to_fetch
-        ]
-        iterator = as_completed(futures)
-        if logger.getEffectiveLevel() == logging.INFO:
-            iterator = tqdm(iterator, total=len(futures), desc="Fetching publications")
-        for future in iterator:
-            try:
-                result = future.result()
-            except Exception as err:
-                logger.error("Unhandled error fetching publication: %s", err)
-                continue
-            if result is not None:
-                fetched_pubs.append(result)
-
-    return fetched_pubs
+    return [fetch_publication_details(pub) for pub in pubs_to_fetch]
 
 
 def save_updated_cache(
@@ -441,8 +327,9 @@ def fetch_publications_by_id(
     - list: A list of publications, filtered and processed based on given parameters.
 
     Raises:
-    - FileNotFoundError: If the specified output folder doesn't exist.
-    - Exception: For unexpected errors during the fetch process.
+    - ScholarBlockedError: Google Scholar refused a page (HTTP 403 or a captcha).
+    - SourceRequestError: Any other failed Scholar request.
+    - NetworkAccessDisabledError: Outbound network is switched off.
 
     How it works:
     1. Check if the output folder exists. If not, it creates it.
@@ -454,8 +341,10 @@ def fetch_publications_by_id(
     7. Process the fetched list based on parameters (e.g., year, citations).
 
     Note:
-    - This function uses the 'scholarly' library to interact with Google Scholar.
-    - Fetching too many papers in a short time might lead to a temporary block by Google Scholar.
+    - The 'scholarly' library parses the pages; the shared transport reads them
+      (``core.scholar_access``), paced and retried there.
+    - Google Scholar may refuse pages after many requests; the run then raises
+      ``ScholarBlockedError`` and stores nothing.
     """
     # Ensure the cache directory exists
     ensure_output_folder(output_folder)
@@ -463,16 +352,16 @@ def fetch_publications_by_id(
     # Load cached publications first
     cached_pubs = load_cache(author_id, output_folder)
 
-    # Fetch author details - in tests this will be mocked
+    # Read the author's profile; a page Scholar refused raises (ScholarBlockedError)
     author_pubs = fetch_author_details(author_id)
 
     # Determine which publications need to be fetched
     pubs_to_fetch = get_pubs_to_fetch(author_pubs, cached_pubs, from_year, args)
 
-    # Fetch the selected publications - in tests this will be mocked
+    # Fetch the details of the publications not cached yet, one page at a time
     fetched_pubs = fetch_selected_pubs(pubs_to_fetch)
 
-    # Save to cache unless we're in test mode
+    # Save to the cache unless this is a preview run (`test_fetching`)
     test_fetching = getattr(args, "test_fetching", False)
     if not test_fetching:
         save_updated_cache(fetched_pubs, cached_pubs, author_id, output_folder, args)
@@ -480,7 +369,3 @@ def fetch_publications_by_id(
     # Clean and return the publications
     return clean_pubs(fetched_pubs, from_year, exclude_not_cited_papers)
 
-
-def _in_pytest() -> bool:
-    # Heuristic: pytest sets PYTEST_CURRENT_TEST
-    return bool(os.getenv("PYTEST_CURRENT_TEST"))
