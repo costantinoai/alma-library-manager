@@ -390,9 +390,7 @@ def rescored_pool(pool: list[dict], multipliers: dict[str, float]) -> list[dict]
 
 FAMILIES = (
     "semantic",
-    "topic",
     "retrieval",
-    "author",
     "lexical",
     "recency",
     "citation",

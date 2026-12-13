@@ -574,9 +574,7 @@ class DiscoveryWeights(BaseModel):
     """
 
     source_relevance: float = discovery_setting_field("weights.source_relevance", float)
-    topic_score: float = discovery_setting_field("weights.topic_score", float)
     text_similarity: float = discovery_setting_field("weights.text_similarity", float)
-    author_affinity: float = discovery_setting_field("weights.author_affinity", float)
     journal_affinity: float = discovery_setting_field("weights.journal_affinity", float)
     recency_boost: float = discovery_setting_field("weights.recency_boost", float)
     citation_quality: float = discovery_setting_field("weights.citation_quality", float)

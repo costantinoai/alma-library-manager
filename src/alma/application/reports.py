@@ -409,9 +409,8 @@ def signal_impact(conn: sqlite3.Connection) -> dict[str, Any]:
     reported so the user can judge how much to trust each row.
     """
     signal_keys = [
-        "source_relevance", "topic_score", "text_similarity",
-        "author_affinity", "journal_affinity", "recency_boost",
-        "citation_quality", "feedback_adj", "preference_affinity",
+        "source_relevance", "text_similarity", "journal_affinity",
+        "recency_boost", "citation_quality", "feedback_adj", "preference_affinity",
     ]
 
     liked_signals: dict[str, list[float]] = {k: [] for k in signal_keys}

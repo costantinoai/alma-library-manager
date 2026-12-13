@@ -1839,9 +1839,7 @@ export interface ScoreBreakdown {
   final_score?: number
   ranker_version?: string
   source_relevance?: ScoreSignalDetail
-  topic_score?: ScoreSignalDetail
   text_similarity?: ScoreSignalDetail
-  author_affinity?: ScoreSignalDetail
   journal_affinity?: ScoreSignalDetail
   recency_boost?: ScoreSignalDetail
   citation_quality?: ScoreSignalDetail
@@ -1852,7 +1850,6 @@ export interface ScoreBreakdown {
   text_similarity_mode?: 'none' | 'semantic' | 'lexical' | 'hybrid'
   semantic_similarity_raw?: number
   lexical_similarity_raw?: number
-  topic_match_mode?: 'none' | 'semantic' | 'keyword'
   /** Retrieval evidence — why the paper surfaced, not what it scored. */
   provenance?: {
     specter_cosine?: number | null
@@ -2059,9 +2056,7 @@ export interface LensBranchPreview {
 
 export interface DiscoveryWeights {
   source_relevance: number
-  topic_score: number
   text_similarity: number
-  author_affinity: number
   journal_affinity: number
   recency_boost: number
   citation_quality: number

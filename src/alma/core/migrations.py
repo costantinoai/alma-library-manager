@@ -2712,6 +2712,21 @@ def _m_0091_drop_lane_deadline_setting(conn: sqlite3.Connection) -> None:
     conn.execute("DELETE FROM discovery_settings WHERE key = 'limits.lane_deadline_seconds'")
 
 
+def _m_0092_drop_topic_author_weights(conn: sqlite3.Connection) -> None:
+    """Delete the stored Topic and Author weights; the ranker has no such families.
+
+    Both families sat at weight 0 by default and were removed from Discovery
+    ranking (ranker v17), so a stored ``weights.topic_score`` or
+    ``weights.author_affinity`` is a value no code reads.
+    """
+    if not table_exists(conn, "discovery_settings"):
+        return
+    conn.execute(
+        "DELETE FROM discovery_settings "
+        "WHERE key IN ('weights.topic_score', 'weights.author_affinity')"
+    )
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "papers_columns", _m_0001_papers_columns),
     (2, "papers_status_relabels", _m_0002_papers_status_relabels),
@@ -2804,6 +2819,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (89, "drop_preprint_server_switches", _m_0089_drop_preprint_server_switches),
     (90, "auto_repair_master", _m_0090_auto_repair_master),
     (91, "drop_lane_deadline_setting", _m_0091_drop_lane_deadline_setting),
+    (92, "drop_topic_author_weights", _m_0092_drop_topic_author_weights),
 ]
 
 #: The schema version a fully-migrated (or freshly-bootstrapped) DB carries.

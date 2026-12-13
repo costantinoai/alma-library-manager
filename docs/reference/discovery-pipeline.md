@@ -216,12 +216,11 @@ have ranked pipeline artifacts, self-reinforcingly.
 
 ## 4. Ranking
 
-Nine weighted signals feed the production score:
+Seven weighted signals feed the production score:
 
 ```
-source_relevance · topic_score · text_similarity · author_affinity
-journal_affinity · recency_boost · citation_quality · feedback_adj
-preference_affinity
+source_relevance · text_similarity · journal_affinity · recency_boost
+citation_quality · feedback_adj · preference_affinity
 ```
 
 ### Why not a bigger model, yet

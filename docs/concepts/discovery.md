@@ -176,19 +176,13 @@ The hybrid scorer combines (default weights configurable):
 
 * **Source relevance** — how strong was the signal that produced the
   candidate (high for related-works, lower for broad topic search).
-* **Topic score** — overlap between the candidate's topics and your
-  preferred topics.
 * **Text similarity** — semantic (SPECTER2 cosine if available) +
   lexical fallback (TF-IDF + character n-grams + scholarly term
   overlap).
-* **Author affinity** — has the candidate's author appeared in your
-  Library or follow list? Affinity weights use **log-prevalence**
-  (`log(1 + count) / max_log`) for authors, topics, and journals
-  alike, so a single dominant author can't crowd the long tail down
-  to noise. Co-authors that appear on a handful of saved papers
-  still register as "this is someone you've worked with."
 * **Journal affinity** — does the candidate's venue appear often in
-  your Library?
+  your Library? Venue weights use **log-prevalence**
+  (`log(1 + count) / max_log`), so a single dominant venue can't crowd
+  the long tail down to noise.
 * **Recency boost** — newer papers get a small boost. The boost
   reads `year` first, then falls back to parsing `publication_date`
   so corpus-rehydrated papers (where `publication_date` was filled
@@ -212,10 +206,10 @@ The hybrid scorer combines (default weights configurable):
 * **Preference affinity** — how much the candidate's topics and authors
   carry your verdicts on the papers you judged, each paper counted once.
 
-The ten families the ranker weighs are assembled from these measurements —
+The eight families the ranker weighs are assembled from these measurements —
 `semantic` and `lexical` split the text similarity, `citation` folds in the
 citation-fabric strengths below, and `retrieval` folds in multi-source
-agreement. See [scoring formulas](../reference/scoring.md#one-ranker-ten-families).
+agreement. See [scoring formulas](../reference/scoring.md#one-ranker-eight-families).
 
 The **citation-fabric** signals reward candidates that share citation structure
 with the papers you've saved or loved:

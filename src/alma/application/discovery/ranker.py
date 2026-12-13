@@ -82,7 +82,10 @@ if TYPE_CHECKING:
 # v16: Recommendation Mode no longer multiplies family weights; it sets the
 # deck's edge share (`mode_policy`). Explore and Exploit scores of a v15 and a
 # v16 card are not comparable; Balanced scores are unchanged.
-RANKER_VERSION = "discovery-v16-mode-is-edge-share"
+# v17: the Topic and Author families are gone. Both sat at weight 0 by default,
+# so a default score is unchanged; a v16 score with either slider raised is not
+# comparable with a v17 one.
+RANKER_VERSION = "discovery-v17-no-topic-author"
 
 # Bounded post-family penalty. Retraction is a verified lifecycle fact, not
 # missingness, so it sits outside the families where no signal can hide it.
@@ -176,7 +179,7 @@ class FamilySpec:
     #:   [0, 1] and monotone, so it still cannot exceed the group's weight.
     combine: dict[str, str] = field(default_factory=dict)
 
-# The ten families, in default-weight order. Every number that reaches a score
+# The eight families, in default-weight order. Every number that reaches a score
 # is declared here — there is no second place to look.
 #
 # `prior_mean` values were measured 2026-09-06 on 800 RANDOM corpus papers
@@ -209,15 +212,6 @@ FAMILY_SPECS: tuple[FamilySpec, ...] = (
         ),
     ),
     FamilySpec(
-        key="topic",
-        label="Topic",
-        description="Overlap with the topics your rated papers cluster on.",
-        weight_setting="weights.topic_score",
-        weight_default=DEFAULT_SIGNAL_WEIGHTS["topic_score"],
-        prior_mean=0.688,
-        atoms=(Atom("topic_score", "Topic overlap", 1.0),),
-    ),
-    FamilySpec(
         key="retrieval",
         label="Retrieval",
         description="How strongly the search channels surfaced it, and how many agreed.",
@@ -231,15 +225,6 @@ FAMILY_SPECS: tuple[FamilySpec, ...] = (
             Atom("retrieval_rrf_taste", "Taste channel rank", 0.75, "max", "rrf"),
             Atom("retrieval_family_count", "Channels that agreed", 0.25, "sum", scale=4.0),
         ),
-    ),
-    FamilySpec(
-        key="author",
-        label="Author",
-        description="Authors you follow or repeatedly save.",
-        weight_setting="weights.author_affinity",
-        weight_default=DEFAULT_SIGNAL_WEIGHTS["author_affinity"],
-        prior_mean=0.588,
-        atoms=(Atom("author_affinity", "Author affinity", 1.0),),
     ),
     FamilySpec(
         key="lexical",

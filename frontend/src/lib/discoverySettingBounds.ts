@@ -7,9 +7,7 @@
  */
 export const DISCOVERY_SETTING_BOUNDS = {
   'weights.source_relevance': { min: 0, max: 1 },
-  'weights.topic_score': { min: 0, max: 1 },
   'weights.text_similarity': { min: 0, max: 1 },
-  'weights.author_affinity': { min: 0, max: 1 },
   'weights.journal_affinity': { min: 0, max: 1 },
   'weights.recency_boost': { min: 0, max: 1 },
   'weights.citation_quality': { min: 0, max: 1 },

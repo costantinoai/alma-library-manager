@@ -17,12 +17,8 @@ from pathlib import Path
 from typing import Any
 
 FEATURES: dict[str, tuple[str, ...]] = {
-    "author": (
-        "author_affinity", "author_affinity_max", "author_affinity_mean",
-        "author_affinity_first", "author_affinity_last", "author_affinity_followed",
-        "projection_author_raw", "projection_author_name_raw",
-    ),
-    "topic": ("topic_score", "projection_topic_raw"),
+    "author": ("projection_author_raw", "projection_author_name_raw"),
+    "topic": ("projection_topic_raw",),
     "venue": ("journal_affinity", "projection_venue_raw"),
     "keyword": ("projection_keyword_raw",),
     "tag": ("projection_tag_raw",),

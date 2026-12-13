@@ -6,16 +6,14 @@ every weight that reaches a score lives in
 :mod:`alma.application.discovery.ranker`, which is the one owner of importance.
 Callers turn a measurement into a score with ``ranker.rank_candidate``.
 
-Nine measured signals:
+Seven measured signals:
   1. source_relevance  — retrieval confidence from the channel that found the paper
-  2. topic_score       — overlap between paper topics and user preference profile
-  3. text_similarity   — semantic (embedding) or lexical (TF-IDF) text match
-  4. author_affinity   — overlap between paper authors and preferred authors
-  5. journal_affinity  — overlap between paper journal and preferred journals
-  6. recency_boost     — preference for recent publications
-  7. citation_quality  — citations for the paper's age (`core.scoring_math.impact_for_age`)
-  8. feedback_adj      — adjustment from explicit paper preference history
-  9. preference_affinity — your verdicts carried to the paper's topics and authors
+  2. text_similarity   — semantic (embedding) or lexical (TF-IDF) text match
+  3. journal_affinity  — overlap between paper journal and preferred journals
+  4. recency_boost     — preference for recent publications
+  5. citation_quality  — citations for the paper's age (`core.scoring_math.impact_for_age`)
+  6. feedback_adj      — adjustment from explicit paper preference history
+  7. preference_affinity — your verdicts carried to the paper's topics and authors
 
 plus the finer-grained atoms the ranker's families are actually built from
 (the three semantic similarity views, the three lexical views, citation-fabric
@@ -69,13 +67,6 @@ logger = logging.getLogger(__name__)
 # of "resembles what you rated up" are averaged (embedding view vs entity view).
 _PROJECTED_FEEDBACK_CAP = 0.6
 _FEEDBACK_SEMANTIC_SHARE = 0.6
-
-
-# Sentinel for `measure_candidate(topic_provider=...)`: distinguishes "caller
-# did not pass a provider → resolve lazily" from "caller explicitly passed
-# None → no provider available". Lets the hot loop hoist the subprocess-backed
-# `get_active_provider` out of the per-candidate path.
-_PROVIDER_UNSET = object()
 
 def author_affinity_keys(name: str) -> set[str]:
     """Return robust match keys for author affinity matching."""
@@ -168,7 +159,7 @@ TITLE_FALLBACK_TOPIC_SCORE = 0.3
 """Weight given to a word plucked out of a title when nothing better exists."""
 
 TITLE_FALLBACK_MIN_WORD_LENGTH = 4
-"""Shorter tokens are function words; embedding them buys noise."""
+"""Shorter tokens are function words."""
 
 _TOPIC_TOKEN_STRIP = ".,;:!?()[]{}\"'"
 
@@ -177,30 +168,17 @@ def resolve_candidate_topics(
     candidate: dict,
     conn: sqlite3.Connection | None = None,
 ) -> list[dict]:
-    """THE topic terms a candidate will be SCORED on, in priority order.
+    """THE topic terms of a candidate, in priority order.
 
-    One owner, two callers, and that is the whole point. The scorer resolves
-    topics through three fallbacks — the candidate's own list, the stored
-    `publication_topics` rows, then tokens off the title/abstract — while the
-    refresh separately pre-warms the topic-embedding cache so the semantic
-    overlap does not pay one SPECTER2 forward per term.
-
-    Those two pieces of code used to derive the term list independently, and
-    they disagreed: the warm-up read only `candidate["topics"]`, so a candidate
-    with no curated topics fell through to ~80 title tokens that had never been
-    warmed, and `compute_topic_overlap` embedded each of them ONE AT A TIME.
-    Measured 2026-07-27: ~2.6 s per candidate, ~480 s to score a 185-candidate
-    deck. Task 19 F1 had already fixed this once for the curated-topic path; the
-    fallback path silently reintroduced it because the knowledge lived in two
-    places.
-
-    So the resolution lives here and both callers ask for it. A future fallback
-    can only be added in one place, and the warm-up gets it for free.
+    Three fallbacks: the candidate's own list, the stored
+    `publication_topics` rows, then tokens off the title/abstract. The
+    measurement reads them for the candidate's similarity text and for the
+    topic axis of the projected feedback, and the corpus measurement asks the
+    same owner, so the two cannot drift.
 
     Args:
         candidate: The merged candidate dict.
         conn: Open connection, when the stored-topics lookup should be tried.
-            Omit it in the warm-up pass, which works from candidate dicts only.
 
     Returns:
         ``[{"term": str, "score": float}, ...]``, possibly empty.
@@ -441,14 +419,9 @@ def compute_preference_profile(
     topic_weights = log_prevalence_weights(topic_weights)
     journal_affinity = log_prevalence_weights(journal_affinity)
 
-    # Author affinity is the canonical author signal (one definition, shared
-    # with the Authors page, suggestions, and rankings — see
-    # `alma.application.author_signal`). We take its STABLE preference
-    # (library + rating + embedding similarity + neighborhood); the volatile
-    # interaction component keeps flowing through `_projected_feedback_adjustment`
-    # / `_dismissal_cluster_penalty` below, so the two never double-count the
-    # same feedback. This replaces the old name-prevalence count and gives the
-    # ranker embedding-similarity-aware author affinity for free.
+    # The canonical author signal (`alma.application.author_signal`), keyed by
+    # name. No score reads it: the Discovery card's "shares authors with your
+    # library" evidence (`scoring_loop`) names the authors it holds.
     # A profile scoped to its own verdicts reads its authors from its own papers;
     # the canonical author signal is built from the whole Library and every rating.
     author_affinity = (
@@ -456,21 +429,6 @@ def compute_preference_profile(
         if verdicts is None
         else log_prevalence_weights(author_counts)
     )
-    followed_author_ids: set[str] = set()
-    followed_author_names: set[str] = set()
-    for row in conn.execute(
-        """
-        SELECT a.openalex_id, a.name
-        FROM followed_authors fa
-        JOIN authors a ON a.id = fa.author_id
-        """
-    ).fetchall():
-        author_id = str(row["openalex_id"] or "").strip().lower()
-        author_name = " ".join(str(row["name"] or "").lower().split())
-        if author_id:
-            followed_author_ids.add(author_id)
-        if author_name:
-            followed_author_names.add(author_name)
 
     # -- Feedback centroid from the papers you rated up --
     # Structured per-author / per-topic / per-venue / per-keyword / per-tag
@@ -490,8 +448,6 @@ def compute_preference_profile(
     return {
         "topic_weights": topic_weights,
         "author_affinity": author_affinity,
-        "followed_author_ids": followed_author_ids,
-        "followed_author_names": followed_author_names,
         "journal_affinity": journal_affinity,
         "feedback_positive_centroid": feedback_pos_centroid,
         "feedback_negative_centroid": feedback_neg_centroid,
@@ -581,9 +537,7 @@ def measure_candidate(
     positive_example_embeddings=None,
     negative_example_embeddings=None,
     precomputed_lexical_details: dict[str, float] | None = None,
-    user_topic_embeddings: dict[str, Any] | None = None,
     preloaded_preference_profile: dict[str, Any] | None = None,
-    topic_provider: Any = _PROVIDER_UNSET,
     citation_fabric: dict[str, Any] | None = None,
     calibration: Any = None,
 ) -> dict[str, Any]:
@@ -594,28 +548,12 @@ def measure_candidate(
     the two apart is what stops a second, competing formula from growing here:
     a caller that wants a number has to go through the ranker to get one.
 
-    ``topic_provider`` lets a hot-loop caller (the lens-refresh scoring
-    loop) pass the embedding provider it already resolved once, so we
-    don't re-run ``get_active_provider`` (a subprocess env-probe) per
-    candidate. Defaults to the sentinel ``_PROVIDER_UNSET`` → resolve
-    lazily, preserving the legacy behaviour for ad-hoc / test callers.
-
     Returns:
-        The breakdown dict: nine ``{"value": …}`` signal entries plus the
+        The breakdown dict: seven ``{"value": …}`` signal entries plus the
         raw atoms and provenance the ranker and the UI read.
     """
     if settings is None:
         settings = read_discovery_settings(conn)
-
-    # Resolve the provider once for this call (or reuse the hoisted one).
-    if topic_provider is _PROVIDER_UNSET:
-        try:
-            from alma.ai.providers import get_active_provider
-            _scoring_provider = get_active_provider(conn)
-        except Exception:
-            _scoring_provider = None
-    else:
-        _scoring_provider = topic_provider
 
     now = utcnow()
     current_year = now.year
@@ -633,38 +571,11 @@ def measure_candidate(
 
     _calibration = calibration if calibration is not None else UNCALIBRATED
 
-    # -- 2. Topic score --
+    # The paper's topic terms: part of its similarity text, and the topic axis
+    # of the projected feedback.
     paper_topics = resolve_candidate_topics(candidate, conn)
 
-    topic_score = (
-        sim_module.compute_topic_overlap(
-            preference_profile.get("topic_weights", {}), paper_topics,
-            conn=conn,
-            user_topic_embeddings=user_topic_embeddings,
-            provider=_scoring_provider,
-        )
-        if paper_topics
-        else 0.0
-    )
-    topic_score = (topic_score + 1.0) / 2.0  # Normalize [-1,1] → [0,1]
-
-    topic_match_mode = "none"
-    if paper_topics:
-        try:
-            topic_match_mode = "semantic" if _scoring_provider is not None else "keyword"
-        except Exception as exc:
-            # Loud-on-degrade: a failed provider lookup silently dropped
-            # the user from semantic to keyword matching. The score
-            # downgrade is invisible without this log; users wondering
-            # why their semantic discovery quality dropped can find the
-            # cause in the backend logs instead of guessing.
-            logger.warning(
-                "Topic-match provider lookup failed; falling back to keyword-only mode: %s",
-                exc,
-            )
-            topic_match_mode = "keyword"
-
-    # -- 3. Text similarity --
+    # -- 2. Text similarity --
     text_similarity = 0.0
     text_similarity_mode = "none"
     semantic_similarity_raw = 0.0
@@ -786,39 +697,15 @@ def measure_candidate(
         text_similarity = lexical_similarity
         text_similarity_mode = "lexical"
 
-    # -- 4. Author affinity --
-    author_score = 0.0
-    author_affinity_values: list[float] = []
+    # The author string, for the author axes of the projected feedback.
     authors_str = (candidate.get("authors") or "").strip()
-    affinity = preference_profile.get("author_affinity", {})
-    if authors_str:
-        parts = parse_author_names(authors_str)
-        for name in parts:
-            value = 0.0
-            for key in author_affinity_keys(name):
-                if key in affinity:
-                    value = float(affinity[key])
-                    break
-            author_affinity_values.append(value)
-            author_score += value
-        if parts:
-            author_score = min(1.0, max(0.0, author_score / max(len(parts), 1)))
-    candidate_author_ids = set(_candidate_author_ids(candidate))
-    candidate_author_names = {
-        " ".join(name.lower().split()) for name in parse_author_names(authors_str)
-    }
-    followed_author_match = bool(
-        candidate_author_ids & set(preference_profile.get("followed_author_ids") or ())
-        or candidate_author_names
-        & set(preference_profile.get("followed_author_names") or ())
-    )
 
-    # -- 5. Journal affinity --
+    # -- 3. Journal affinity --
     journal = (candidate.get("journal") or "").strip().lower()
     j_affinity = preference_profile.get("journal_affinity", {})
     journal_score = min(1.0, max(0.0, j_affinity.get(journal, 0))) if journal else 0.0
 
-    # -- 6. Recency boost --
+    # -- 4. Recency boost --
     # Resolve the candidate's year. External-lane candidates often
     # arrive with `year=None` because the merge step drops the int but
     # keeps the ISO `publication_date` — fall back to the date string
@@ -850,7 +737,7 @@ def measure_candidate(
     else:
         recency = 0.0
 
-    # -- 7. Citation quality --
+    # -- 5. Citation quality --
     cited_by_count = candidate.get("cited_by_count", 0) or 0
     try:
         cited_by_count = int(cited_by_count)
@@ -873,7 +760,7 @@ def measure_candidate(
         paper_age_years(year_value, candidate.get("publication_date"), now),
     )
 
-    # -- 8. Feedback adjustment --
+    # -- 6. Feedback adjustment --
     # Two complementary inputs:
     #   1. Semantic centroid similarity — cosine of the candidate's
     #      embedding against the average liked paper centroid. Explicit
@@ -937,7 +824,7 @@ def measure_candidate(
     feedback_adj = max(-1.0, min(1.0, feedback_adj))
     feedback_adj_norm = (feedback_adj + 1.0) / 2.0  # Shift to [0, 1]
 
-    # -- 9. Preference affinity --
+    # -- 7. Preference affinity --
     pref_affinity_raw = 0.0
     try:
         # The scoring loop passes its preload, so no candidate reads the
@@ -957,15 +844,13 @@ def measure_candidate(
     coupling_strength = max(0.0, min(1.0, float(cf.get("coupling_strength") or 0.0)))
     cocitation_strength = max(0.0, min(1.0, float(cf.get("cocitation_strength") or 0.0)))
 
-    # -- The nine measured signals. Values only: this function MEASURES, it does
+    # -- The seven measured signals. Values only: this function MEASURES, it does
     # not combine. `alma.application.discovery.ranker` owns every weight that
     # reaches a score, so there is exactly one place where importance is
     # decided. --
     values = {
         "source_relevance": source_relevance,
-        "topic_score": topic_score,
         "text_similarity": text_similarity,
-        "author_affinity": author_score,
         "journal_affinity": journal_score,
         "recency_boost": recency,
         "citation_quality": citation_quality,
@@ -1016,25 +901,10 @@ def measure_candidate(
     )
     breakdown["lexical_available"] = lexical_measured
     breakdown["lexical_negative_available"] = lexical_measured and bool(negative_texts)
-    breakdown["topic_match_mode"] = topic_match_mode
     breakdown["projected_feedback_raw"] = round(float(projected_adj or 0.0), 4)
     breakdown["projected_feedback_axes_raw"] = {
         key: round(float(value), 6)
         for key, value in projected_axes.items()
-    }
-    breakdown["author_affinity_atoms"] = {
-        "max": round(max(author_affinity_values, default=0.0), 6),
-        "mean": round(
-            sum(author_affinity_values) / max(1, len(author_affinity_values)), 6
-        ),
-        "first": round(author_affinity_values[0], 6)
-        if author_affinity_values
-        else 0.0,
-        "last": round(author_affinity_values[-1], 6)
-        if author_affinity_values
-        else 0.0,
-        "followed": 1.0 if followed_author_match else 0.0,
-        "evidence_count": len(author_affinity_values),
     }
     # Citation-fabric provenance (task 47 §7): the two [0,1] strengths and —
     # when a channel fired — the raw count + the single best-matching

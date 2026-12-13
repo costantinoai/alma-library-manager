@@ -1179,93 +1179,6 @@ def _refresh_lens_recommendations(
             logger.warning("Batch lexical similarity failed, falling back to per-candidate: %s", exc)
     timings_ms["batch_lexical"] = int(round((perf_counter() - phase_started) * 1000))
 
-    # D-AUDIT-10 (2026-04-24): pre-embed every user-topic term ONCE per
-    # refresh. Inside `compute_topic_overlap`, the semantic fallback
-    # previously re-embedded every user_topic for every candidate
-    # (nested loop: O(candidates × unmatched_paper_topics ×
-    # user_topics)), even though the module-level LRU cache absorbed
-    # repeated calls. That nested call graph was the prime suspect for
-    # the 27-min / 31-rec baseline: with e.g. 500 candidates × 5
-    # unmatched topics × 50 user topics = 125 000 `_get_topic_embedding`
-    # lookups per refresh, the per-call overhead dominates even with a
-    # warm cache. Hoisting the `user_topic_embeddings` dict one level
-    # up collapses that to `O(user_topics)` provider calls + a cheap
-    # dict lookup inside the hot loop. Returns `None` when no
-    # embedding provider is configured — the semantic fallback bails
-    # out via its existing `provider is None` guard.
-    phase_started = perf_counter()
-    user_topic_embeddings: dict[str, Any] | None = None
-    user_topic_weights = profile.get("topic_weights") or {}
-    # Topic remains an explicit lexical/ontology family in online scoring.
-    # Do not invoke an embedding provider here: cold local SPECTER2
-    # inference took minutes and duplicated the candidate-level semantic
-    # family already computed from stored exact-model vectors.
-    _topic_provider = None
-    if user_topic_weights and _topic_provider is not None:
-        user_topic_embeddings = {}
-        for ut in user_topic_weights:
-            try:
-                user_topic_embeddings[ut] = sim_module._get_topic_embedding(
-                    _topic_provider, ut,
-                )
-            except Exception:
-                user_topic_embeddings[ut] = None
-    timings_ms["user_topic_embeddings"] = int(round((perf_counter() - phase_started) * 1000))
-
-    # D-AUDIT-10 follow-up (2026-04-24): batch-embed every candidate
-    # topic term ONCE up front so `_get_topic_embedding` inside the
-    # scoring loop hits the module cache every time. Before this, the
-    # semantic fallback inside `compute_topic_overlap` called
-    # `provider.embed([term])` one term at a time for every unmatched
-    # paper topic — at 500 candidates × ~5 unmatched topics each that's
-    # ~2500 sequential provider round-trips, which even a local
-    # SPECTER2 model takes tens of seconds to satisfy. Doing one big
-    # `provider.embed(all_terms)` call warms the cache in ~O(1) network
-    # round-trip, after which the per-term lookup is a dict hit.
-    #
-    # The term list comes from `resolve_candidate_topics` — the same owner the
-    # SCORER asks. This loop used to read `candidate["topics"]` directly, which
-    # meant it never warmed the title-token fallback, and every candidate with
-    # no curated topics paid ~80 single-term forwards after all (2026-07-27).
-    phase_started = perf_counter()
-    if user_topic_embeddings is not None and _topic_provider is not None:
-        candidate_topic_terms: set[str] = set()
-        for candidate in merged.values():
-            for t in resolve_candidate_topics(candidate, db):
-                term = (t.get("term") or "").strip().lower()
-                if term and term not in sim_module._topic_embedding_cache:
-                    candidate_topic_terms.add(term)
-        if candidate_topic_terms:
-            # Bound the batch size so the embedding provider's own
-            # request budget isn't exceeded on huge refreshes. 256 is
-            # a safe default for SPECTER2; bump later if we
-            # see throughput headroom.
-            terms = sorted(candidate_topic_terms)
-            for chunk_start in range(0, len(terms), 256):
-                chunk = terms[chunk_start:chunk_start + 256]
-                try:
-                    embeddings = _topic_provider.embed(chunk)
-                except Exception:
-                    embeddings = []
-                if not embeddings:
-                    # Provider refused — mark the chunk as "attempted"
-                    # so we don't retry inside the hot loop.
-                    for term in chunk:
-                        sim_module._topic_embedding_cache[term] = None
-                    continue
-                import numpy as np
-                for term, vec in zip(chunk, embeddings):
-                    if vec:
-                        try:
-                            sim_module._topic_embedding_cache[term] = np.array(
-                                vec, dtype=np.float32,
-                            )
-                        except Exception:
-                            sim_module._topic_embedding_cache[term] = None
-                    else:
-                        sim_module._topic_embedding_cache[term] = None
-    timings_ms["candidate_topic_embeddings"] = int(round((perf_counter() - phase_started) * 1000))
-
     # Preload the verdict topic and author maps and the candidate authors once
     # per refresh, so `get_preference_affinity_signal` inside `score_candidate`
     # reads dicts instead of the database for every candidate.
@@ -1313,9 +1226,7 @@ def _refresh_lens_recommendations(
         citation_fabric_map=citation_fabric_map,
         lexical_profile=lexical_profile,
         precomputed_lexical_map=precomputed_lexical_map,
-        user_topic_embeddings=user_topic_embeddings,
         preloaded_preference_profile=preloaded_preference_profile,
-        topic_provider=_topic_provider,
     )
     # D26: a candidate attributed to a branch is measured against that branch's
     # own seeds and verdicts; ambiguous and lens-wide ones against the lens's.
@@ -1370,7 +1281,6 @@ def _refresh_lens_recommendations(
     timings_ms["scoring"] = int(round((perf_counter() - phase_started) * 1000))
     signal_value_sums = _scoring_aggregates.signal_value_sums
     text_mode_counts = _scoring_aggregates.text_mode_counts
-    topic_mode_counts = _scoring_aggregates.topic_mode_counts
     raw_semantic_scores = _scoring_aggregates.raw_semantic_scores
     raw_semantic_exemplar_scores = _scoring_aggregates.raw_semantic_exemplar_scores
     raw_semantic_support_scores = _scoring_aggregates.raw_semantic_support_scores
@@ -1424,7 +1334,6 @@ def _refresh_lens_recommendations(
             "avg_signal_values": avg_signal_values,
             "avg_family_points": avg_family_points,
             "text_similarity_modes": text_mode_counts,
-            "topic_match_modes": topic_mode_counts,
             "candidate_embeddings_used": embedding_ready_count,
             "raw_similarity": {
                 "semantic_avg": round(sum(raw_semantic_scores) / max(1, len(raw_semantic_scores)), 4) if raw_semantic_scores else 0.0,

@@ -46,10 +46,10 @@ logger = logging.getLogger(__name__)
 #: Fixed before any data (adopted plan: a small set first; more directions only
 #: after a fresh-seed gain and measured within-branch variation).
 GROUPS: dict[str, tuple[str, ...]] = {
-    "content": ("semantic", "lexical", "topic"),
+    "content": ("semantic", "lexical"),
     "graph": ("citation", "retrieval"),
     "verdicts": ("feedback", "preference"),
-    "context": ("recency", "venue", "author"),
+    "context": ("recency", "venue"),
 }
 _FAMILY_ORDER = tuple(spec.key for spec in FAMILY_SPECS)
 if sorted(family for members in GROUPS.values() for family in members) != sorted(_FAMILY_ORDER):

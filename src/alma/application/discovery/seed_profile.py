@@ -557,7 +557,7 @@ def _scoped_top_authors(
     so a collection / topic / tag / author lens fans its explicit author
     queries at its OWN authors instead of the global Library's. Authors on more
     than ``dominance_cap`` of the scoped set are dropped from the explicit-query
-    list (still picked up by author_affinity scoring on retrieved candidates).
+    list.
     """
     ids = [pid for pid in scope_paper_ids if pid]
     if not ids:
@@ -667,10 +667,9 @@ def _top_preferred_authors(
     out to. Excludes authors who appear on more than
     `library_dominance_cap` of the library — sending an explicit
     `"<dominant author>"` query to OpenAlex/S2 just amplifies the same
-    author and starves the secondary tail. The dominant author is
-    still picked up by author_affinity scoring on candidates pulled
-    via topic / keyword / journal lanes; we just don't make him the
-    explicit search query.
+    author and starves the secondary tail. The dominant author's papers
+    still arrive through the topic / keyword / journal lanes; he is just
+    not made the explicit search query.
 
     ``scope_paper_ids`` confines the author queries to a specific lens context
     (collection / topic / tag / author lens) instead of the whole Library, so
