@@ -888,10 +888,10 @@ def run_weight_update(
     (:data:`CHANGE_DECISIONS`) and ``noop`` otherwise; both carry the counts
     and reasons. A failure raises, so its row ends ``failed``.
     """
-    from alma.discovery.scoring import load_settings
+    from alma.discovery.defaults import read_discovery_settings
 
     decisions = update_lens_weights(
-        db, lens_id, settings=load_settings(db), now=now or utcnow_aware()
+        db, lens_id, settings=read_discovery_settings(db), now=now or utcnow_aware()
     )
     for item in decisions:
         if ctx is not None:

@@ -215,16 +215,13 @@ def _load_observations(conn: sqlite3.Connection) -> list[Observation]:
 
 def _configured_weights(conn: sqlite3.Connection) -> dict[str, float]:
     """The weights actually in force, so the fit can be read against them."""
-    from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
+    from alma.discovery.defaults import read_discovery_settings
 
-    stored = {
-        str(row["key"]): str(row["value"])
-        for row in conn.execute("SELECT key, value FROM discovery_settings").fetchall()
-    }
+    stored = read_discovery_settings(conn)
     out: dict[str, float] = {}
     for signal in TUNABLE_SIGNALS:
         key = f"weights.{signal}"
-        raw = stored.get(key, DISCOVERY_SETTINGS_DEFAULTS.get(key, "0"))
+        raw = stored[key]
         try:
             out[signal] = float(raw)
         except (TypeError, ValueError):

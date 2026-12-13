@@ -262,11 +262,11 @@ def preview_lens_branches(
 def read_lens_adaptation(lens_id: str, db: sqlite3.Connection = Depends(get_db)):
     """The lens note: every branch whose ranking weights moved with its verdicts. Pure read."""
     from alma.application.discovery.adaptive_weights import lens_adaptation
-    from alma.discovery.scoring import load_settings
+    from alma.discovery.defaults import read_discovery_settings
 
     if discovery_app.get_lens(db, lens_id) is None:
         raise HTTPException(status_code=404, detail="Lens not found")
-    return lens_adaptation(db, lens_id, load_settings(db))
+    return lens_adaptation(db, lens_id, read_discovery_settings(db))
 
 
 @router.post(

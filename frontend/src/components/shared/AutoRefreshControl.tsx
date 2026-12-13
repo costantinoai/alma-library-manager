@@ -4,6 +4,7 @@ import { JargonHint } from '@/components/shared/JargonHint'
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 import { useAutoRefreshSchedule, type AutoRefreshKind } from '@/hooks/useAutoRefreshSchedule'
+import { DISCOVERY_SETTING_BOUNDS } from '@/lib/discoverySettingBounds'
 
 const HINT: Record<AutoRefreshKind, string> = {
   feed: 'Checks your monitors in the background on this interval, so new papers arrive without a click. Off by default.',
@@ -18,6 +19,12 @@ const HINT: Record<AutoRefreshKind, string> = {
  */
 export function AutoRefreshControl({ kind }: { kind: AutoRefreshKind }) {
   const { schedule, save, isPending } = useAutoRefreshSchedule(kind)
+  // At least 1 h while the switch is on (0 is the backend's "off"); the ceiling
+  // is the setting's own bound.
+  const maxHours =
+    DISCOVERY_SETTING_BOUNDS[
+      kind === 'feed' ? 'schedule.feed_refresh_interval_hours' : 'schedule.refresh_interval_hours'
+    ].max
   // The typed interval while it is edited; null shows the saved one.
   const [draft, setDraft] = useState<string | null>(null)
 
@@ -26,7 +33,7 @@ export function AutoRefreshControl({ kind }: { kind: AutoRefreshKind }) {
     const hours = Number.parseInt(draft, 10)
     setDraft(null)
     // Out of range or not a number: the saved interval stays.
-    if (!Number.isFinite(hours) || hours < 1 || hours > 168) return
+    if (!Number.isFinite(hours) || hours < 1 || hours > maxHours) return
     if (hours !== schedule.intervalHours) save({ enabled: schedule.enabled, intervalHours: hours })
   }
 
@@ -47,7 +54,7 @@ export function AutoRefreshControl({ kind }: { kind: AutoRefreshKind }) {
             type="number"
             className="h-7 w-16 px-2 text-xs"
             min={1}
-            max={168}
+            max={maxHours}
             value={draft ?? String(schedule.intervalHours)}
             disabled={isPending}
             onChange={(event) => setDraft(event.target.value)}

@@ -12,7 +12,10 @@ import { Input } from '@/components/ui/input'
 import { PageSection } from '@/components/ui/page-section'
 import { Switch } from '@/components/ui/switch'
 import { errorToast, useToast } from '@/hooks/useToast'
+import { DISCOVERY_SETTING_BOUNDS } from '@/lib/discoverySettingBounds'
 import { invalidateQueries } from '@/lib/queryHelpers'
+
+const YEARS = DISCOVERY_SETTING_BOUNDS['monitor_defaults.recency_years']
 
 /**
  * What the Feed shows: how far back its papers go and whether topic and
@@ -55,7 +58,7 @@ export function FeedWindowSettings() {
     const value = Number.parseInt(years, 10)
     setYears(null)
     // Out of range or not a number: the saved window stays.
-    if (!Number.isFinite(value) || value < 0 || value > 10) return
+    if (!Number.isFinite(value) || value < YEARS.min || value > YEARS.max) return
     if (value !== saved.recency_years) mutation.mutate({ recency_years: value })
   }
 
@@ -77,8 +80,8 @@ export function FeedWindowSettings() {
             aria-label="Years of papers the Feed shows"
             type="number"
             className="w-20"
-            min={0}
-            max={10}
+            min={YEARS.min}
+            max={YEARS.max}
             value={years ?? (saved ? String(saved.recency_years) : '')}
             disabled={!saved || mutation.isPending}
             onChange={(event) => setYears(event.target.value)}

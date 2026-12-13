@@ -33,13 +33,14 @@ from alma.core.redaction import redact_sensitive_data, redact_sensitive_text
 from alma.core.settings_helpers import (
     setting_bool as _setting_bool,
 )
-from alma.core.settings_helpers import (
-    setting_int as _setting_int,
-)
 from alma.core.settings_helpers import upsert_discovery_setting
 from alma.core.sql_helpers import standalone_paper_sql, table_exists
 from alma.core.time import utcnow
-from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
+from alma.discovery.defaults import (
+    DISCOVERY_SETTINGS_DEFAULTS,
+    bounded_int,
+    read_discovery_settings,
+)
 from alma.openalex.work_types import proposed_work_type_sql
 
 from . import feed_monitors as monitor_app
@@ -485,14 +486,7 @@ def _resolve_feed_from_year(settings: dict[str, str]) -> int:
     window. ``from_year`` says how far back author fetches go and does not
     narrow the Feed (owner decision 2026-12-13, ASK-1).
     """
-    recency_years = _setting_int(
-        settings,
-        "monitor_defaults.recency_years",
-        int(DISCOVERY_SETTINGS_DEFAULTS["monitor_defaults.recency_years"]),
-        0,
-        10,
-    )
-    return utcnow().year - recency_years
+    return utcnow().year - bounded_int(settings, "monitor_defaults.recency_years")
 
 
 def _fetch_monitor_works(
@@ -1652,9 +1646,6 @@ def score_feed_items(
             compute_preference_profile,
             measure_candidate,
         )
-        from alma.discovery.scoring import (
-            load_settings as load_scoring_settings,
-        )
     except Exception:
         logger.debug("Could not import scoring module; skipping feed scoring")
         return 0
@@ -1740,7 +1731,7 @@ def score_feed_items(
                 data={"from": origins, **versions},
             )
 
-    settings = load_scoring_settings(db)
+    settings = read_discovery_settings(db)
 
     # ── Gather positive / negative library papers ──
     # The one Library taste rule: a paper is an endorsement unless rated down.
@@ -2075,20 +2066,8 @@ def _read_monitor_refresh_settings(discovery_settings: dict):
     and the search settings with preprint sources off unless included."""
     # An unset key takes its default from the one Discovery defaults table.
     defaults = DISCOVERY_SETTINGS_DEFAULTS
-    author_per_refresh = _setting_int(
-        discovery_settings,
-        "monitor_defaults.author_per_refresh",
-        int(defaults["monitor_defaults.author_per_refresh"]),
-        1,
-        100,
-    )
-    search_limit = _setting_int(
-        discovery_settings,
-        "monitor_defaults.search_limit",
-        int(defaults["monitor_defaults.search_limit"]),
-        1,
-        50,
-    )
+    author_per_refresh = bounded_int(discovery_settings, "monitor_defaults.author_per_refresh")
+    search_limit = bounded_int(discovery_settings, "monitor_defaults.search_limit")
     include_preprints = _setting_bool(
         discovery_settings,
         "monitor_defaults.include_preprints",
@@ -2155,7 +2134,6 @@ def refresh_feed_inbox(db: sqlite3.Connection, *, ctx=None) -> dict:
     gathered, so no network call or phase runs with the SQLite write lock
     held. This is an outermost writer: it must not run inside a write unit.
     """
-    from alma.application.discovery import read_settings as read_discovery_settings
     from alma.openalex.client import _normalize_work
     from alma.openalex.http import get_client as get_openalex_client
 
@@ -2606,7 +2584,6 @@ def refresh_feed_monitor(
     ctx=None,
 ) -> dict | None:
     """Refresh one feed monitor and return a monitor-scoped summary."""
-    from alma.application.discovery import read_settings as read_discovery_settings
     from alma.openalex.client import _normalize_work
 
     def _log(step: str, message: str, **kwargs) -> None:

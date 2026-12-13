@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Mapping
 
+from alma.core.settings_helpers import setting_float, setting_int
 from alma.discovery.semantic_scholar import S2_SPECTER2_MODEL
 
 # THE default signal weights — one owner. The ranker's family specs, the API
@@ -96,6 +98,35 @@ DISCOVERY_SETTINGS_DEFAULTS: dict[str, str] = {
 }
 
 
+# The allowed range of each numeric setting, ``key -> (lowest, highest)``. The
+# API models refuse a value outside it, the runtime readers clamp a stored one
+# into it (:func:`bounded_int`, :func:`bounded_float`), and the Settings screens
+# read a copy (``frontend/src/lib/discoverySettingBounds.ts``) that a test
+# compares with this table.
+DISCOVERY_SETTING_BOUNDS: dict[str, tuple[float, float]] = {
+    **{f"weights.{key}": (0.0, 1.0) for key in DEFAULT_SIGNAL_WEIGHTS},
+    "limits.min_score": (0, 100),
+    "limits.lane_deadline_seconds": (5, 300),
+    "schedule.refresh_interval_hours": (0, 168),
+    "schedule.feed_refresh_interval_hours": (0, 168),
+    "monitor_defaults.author_per_refresh": (1, 100),
+    "monitor_defaults.search_limit": (1, 50),
+    "monitor_defaults.recency_years": (0, 10),
+}
+
+
+def bounded_int(settings: Mapping[str, str], key: str) -> int:
+    """An integer setting as stored, else its default, clamped into its bounds."""
+    lo, hi = DISCOVERY_SETTING_BOUNDS[key]
+    return setting_int(settings, key, int(DISCOVERY_SETTINGS_DEFAULTS[key]), int(lo), int(hi))
+
+
+def bounded_float(settings: Mapping[str, str], key: str) -> float:
+    """A number setting as stored, else its default, clamped into its bounds."""
+    lo, hi = DISCOVERY_SETTING_BOUNDS[key]
+    return setting_float(settings, key, float(DISCOVERY_SETTINGS_DEFAULTS[key]), lo, hi)
+
+
 def merge_discovery_defaults(values: Mapping[str, str] | None = None) -> dict[str, str]:
     """Return discovery settings merged with canonical defaults."""
     merged = dict(DISCOVERY_SETTINGS_DEFAULTS)
@@ -103,3 +134,15 @@ def merge_discovery_defaults(values: Mapping[str, str] | None = None) -> dict[st
         for key, value in values.items():
             merged[key] = value
     return merged
+
+
+def read_discovery_settings(conn: sqlite3.Connection) -> dict[str, str]:
+    """Every ``discovery_settings`` row as text, over the defaults table.
+
+    The one reader of the store: every key of :data:`DISCOVERY_SETTINGS_DEFAULTS`
+    is present, as stored or as its default, and rows the table does not know
+    (add-on schema versions, cursors) pass through. The table is part of the
+    core schema, so a store without it is an error, never the defaults.
+    """
+    rows = conn.execute("SELECT key, value FROM discovery_settings").fetchall()
+    return merge_discovery_defaults({str(row[0]): row[1] for row in rows})

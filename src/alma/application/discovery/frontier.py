@@ -25,6 +25,7 @@ from alma.core.time import utcnow
 from alma.core.utils import candidate_dedup_key
 from alma.core.vector_blob import VectorRefusedError, decode_vector, encode_vector
 from alma.discovery import semantic_scholar
+from alma.discovery.defaults import read_discovery_settings
 from alma.openalex.client import (
     _normalize_work,
     batch_fetch_works_by_openalex_ids,
@@ -322,10 +323,7 @@ def build_discovery_frontier(
 
     from alma.discovery import source_search
 
-    settings = {
-        str(row["key"]): str(row["value"])
-        for row in db.execute("SELECT key, value FROM discovery_settings").fetchall()
-    }
+    settings = read_discovery_settings(db)
     query_rows = db.execute(
         f"""
         SELECT pt.term, SUM(COALESCE(pt.score, 0.0)) AS strength

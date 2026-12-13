@@ -31,10 +31,7 @@ from alma.core.scoring_math import age_decay, clamp, safe_div
 from alma.core.settings_helpers import upsert_discovery_setting
 from alma.core.sql_helpers import not_rejected_sql, standalone_paper_sql, table_exists
 from alma.core.time import utcnow
-from alma.discovery.defaults import (
-    DISCOVERY_SETTINGS_DEFAULTS,
-    merge_discovery_defaults,
-)
+from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
 
 _clamp = clamp  # D-3: canonical clamp under the legacy local name
 
@@ -222,15 +219,6 @@ DEFAULT_BRANCH_CONTROLS: dict[str, Any] = {
     "pinned": [],
     "muted": [],
 }
-
-
-def read_settings(db: sqlite3.Connection) -> dict[str, str]:
-    """Read discovery settings as key/value strings merged with defaults."""
-    try:
-        rows = db.execute("SELECT key, value FROM discovery_settings").fetchall()
-    except sqlite3.OperationalError:
-        rows = []
-    return merge_discovery_defaults({r["key"]: r["value"] for r in rows})
 
 
 def upsert_setting(db: sqlite3.Connection, key: str, value: str) -> None:
