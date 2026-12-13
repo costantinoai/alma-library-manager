@@ -79,17 +79,14 @@ Stored as text in the SQLite table `discovery_settings`, seeded from `DISCOVERY_
 
 ### Sources
 
-The switches apply wherever `resolve_source_policy` is used: the frontier build, Feed topic and keyword monitors, and online search. Author and venue monitors do not go through it.
+The switches apply wherever `resolve_source_policy` is used: the frontier build, Feed topic and keyword monitors, and online search. Author and venue monitors do not go through it. OpenAlex, Semantic Scholar and Crossref have no switch since 2026-12-13 (`source_search.CORE_SOURCE_KEYS`, D27 amendment rule 3; migration 87 deleted the stored switches): only External network access stops them, and a preprint monitor narrows its own search to Semantic Scholar and the preprint sources (`feed.PREPRINT_MONITOR_SOURCES`).
 
 <!-- inventory: discovery -->
 | Control | Defined in | Default | Read by | Controls | Calibrate | Exposed | Status |
 |---|---|---|---|---|---|---|---|
-| `sources.openalex.enabled` | `src/alma/discovery/defaults.py` | `true` | `source_search.resolve_source_policy` | OpenAlex in free-text search. Off means fewer frontier and monitor candidates and no OpenAlex spend there. | Quota readout; turn off if credits run out and other sources suffice. | Settings: Discovery Settings, Source Control | dynamic |
-| `sources.semantic_scholar.enabled` | `src/alma/discovery/defaults.py` | `true` | `source_search.resolve_source_policy`, `engine._discover_similar_with_meta_and_conn` | Semantic Scholar in search (preprint monitors included), and in Discover Similar. | Job result of a Feed refresh or frontier pass: timeouts and 429s. | Settings: Discovery Settings, Source Control | dynamic |
-| `sources.crossref.enabled` | `src/alma/discovery/defaults.py` | `true` | `source_search.resolve_source_policy` | Crossref in search. | Feed refresh result by source. | Settings: Discovery Settings, Source Control | dynamic |
-| `sources.arxiv.enabled` | `src/alma/discovery/defaults.py` | `true` | `source_search.resolve_source_policy`, `feed._read_monitor_refresh_settings` | arXiv in search. Preprint monitors force it on. | Feed refresh result by source. | Settings: Discovery Settings, Source Control | dynamic |
-| `sources.biorxiv.enabled` | `src/alma/discovery/defaults.py` | `true` | `source_search.resolve_source_policy`, `feed._read_monitor_refresh_settings` | bioRxiv in search. Preprint monitors force it on. | Feed refresh result by source. | Settings: Discovery Settings, Source Control | dynamic |
-| `sources.europe_pmc.enabled` | `src/alma/discovery/defaults.py` | `true` | `source_search.resolve_source_policy` | Europe PMC in search. | Feed refresh result by source. | Settings: Discovery Settings, Source Control | dynamic |
+| `sources.arxiv.enabled` | `src/alma/discovery/defaults.py` | `true` | `source_search.resolve_source_policy`, `feed._read_monitor_refresh_settings` | arXiv in search. Preprint monitors force it on. | Feed refresh result by source. | Settings: Discovery Settings, Sources (Advanced) | dynamic |
+| `sources.biorxiv.enabled` | `src/alma/discovery/defaults.py` | `true` | `source_search.resolve_source_policy`, `feed._read_monitor_refresh_settings` | bioRxiv in search. Preprint monitors force it on. | Feed refresh result by source. | Settings: Discovery Settings, Sources (Advanced) | dynamic |
+| `sources.europe_pmc.enabled` | `src/alma/discovery/defaults.py` | `true` | `source_search.resolve_source_policy` | Europe PMC in search. | Feed refresh result by source. | Settings: Discovery Settings, Sources (Advanced) | dynamic |
 
 ### Feed monitor defaults
 

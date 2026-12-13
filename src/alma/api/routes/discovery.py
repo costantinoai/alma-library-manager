@@ -213,17 +213,6 @@ def update_discovery_settings(
         if body.sources is not None:
             sources = body.sources
             upsert_discovery_setting(
-                db, "sources.openalex.enabled", str(sources.openalex.enabled).lower()
-            )
-            upsert_discovery_setting(
-                db,
-                "sources.semantic_scholar.enabled",
-                str(sources.semantic_scholar.enabled).lower(),
-            )
-            upsert_discovery_setting(
-                db, "sources.crossref.enabled", str(sources.crossref.enabled).lower()
-            )
-            upsert_discovery_setting(
                 db, "sources.arxiv.enabled", str(sources.arxiv.enabled).lower()
             )
             upsert_discovery_setting(

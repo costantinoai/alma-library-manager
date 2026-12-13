@@ -20916,15 +20916,6 @@
       },
       "DiscoverySources": {
         "properties": {
-          "openalex": {
-            "$ref": "#/components/schemas/DiscoverySourcePolicy"
-          },
-          "semantic_scholar": {
-            "$ref": "#/components/schemas/DiscoverySourcePolicy"
-          },
-          "crossref": {
-            "$ref": "#/components/schemas/DiscoverySourcePolicy"
-          },
           "arxiv": {
             "$ref": "#/components/schemas/DiscoverySourcePolicy"
           },
@@ -20937,7 +20928,7 @@
         },
         "type": "object",
         "title": "DiscoverySources",
-        "description": "Source control plane for external discovery retrieval."
+        "description": "The switchable search sources. OpenAlex, Semantic Scholar and Crossref\nare always on and have no switch (D27 amendment rule 3)."
       },
       "DiscoveryWeights": {
         "properties": {

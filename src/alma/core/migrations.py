@@ -2591,6 +2591,23 @@ def _m_0086_drop_settings_made_constant(conn: sqlite3.Connection) -> None:
     )
 
 
+def _m_0087_drop_core_source_switches(conn: sqlite3.Connection) -> None:
+    """Delete the stored OpenAlex, Semantic Scholar and Crossref switches; they are always on.
+
+    Owner decision 2026-12-13 (ASK-5), D27 amendment rule 3: the core sources
+    have no on/off switch. External network access still stops every source.
+    """
+    if not table_exists(conn, "discovery_settings"):
+        return
+    conn.execute(
+        """DELETE FROM discovery_settings WHERE key IN (
+               'sources.openalex.enabled',
+               'sources.semantic_scholar.enabled',
+               'sources.crossref.enabled'
+           )"""
+    )
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "papers_columns", _m_0001_papers_columns),
     (2, "papers_status_relabels", _m_0002_papers_status_relabels),
@@ -2677,6 +2694,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (84, "drop_custom_directions", _m_0084_drop_custom_directions),
     (85, "drop_lens_preference_profile", _m_0085_drop_lens_preference_profile),
     (86, "drop_settings_made_constant", _m_0086_drop_settings_made_constant),
+    (87, "drop_core_source_switches", _m_0087_drop_core_source_switches),
 ]
 
 #: The schema version a fully-migrated (or freshly-bootstrapped) DB carries.

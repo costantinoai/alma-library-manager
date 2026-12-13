@@ -2061,9 +2061,6 @@ export interface DiscoverySourcePolicy {
 }
 
 export interface DiscoverySources {
-  openalex: DiscoverySourcePolicy
-  semantic_scholar: DiscoverySourcePolicy
-  crossref: DiscoverySourcePolicy
   arxiv: DiscoverySourcePolicy
   biorxiv: DiscoverySourcePolicy
   europe_pmc: DiscoverySourcePolicy

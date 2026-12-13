@@ -58,9 +58,6 @@ const WEIGHT_LABELS: {
 ]
 
 const SOURCE_LABELS: Array<{ key: keyof DiscoverySettings['sources']; label: string; description: string }> = [
-  { key: 'openalex', label: 'OpenAlex', description: 'Primary scholarly metadata and graph source.' },
-  { key: 'semantic_scholar', label: 'Semantic Scholar', description: 'Alternative discovery index and metadata enrichment.' },
-  { key: 'crossref', label: 'Crossref', description: 'Broad DOI-oriented metadata fallback.' },
   { key: 'arxiv', label: 'arXiv', description: 'Preprint lane for arXiv.' },
   { key: 'biorxiv', label: 'bioRxiv', description: 'Preprint lane for bioRxiv and medRxiv-style freshness.' },
   { key: 'europe_pmc', label: 'Europe PMC', description: 'Biomedical articles, preprints, and full abstracts.' },
@@ -98,9 +95,6 @@ const discoverySchema = z.object({
     refresh_interval_hours: z.number().int().min(0).max(168),
   }),
   sources: z.object({
-    openalex: sourcePolicy,
-    semantic_scholar: sourcePolicy,
-    crossref: sourcePolicy,
     arxiv: sourcePolicy,
     biorxiv: sourcePolicy,
     europe_pmc: sourcePolicy,
@@ -235,8 +229,13 @@ function DiscoverySettingsForm({ saved }: { saved: DiscoverySettings }) {
           onSubmit={form.handleSubmit((data) => discSaveMutation.mutate(data))}
         >
           <SettingsSections>
-            {/* Source control: few users should switch a source off. */}
-            <SettingsSection title="Sources (Advanced)" defaultOpen={false}>
+            {/* Source control: few users should switch a source off. OpenAlex,
+                Semantic Scholar and Crossref are always on (D27). */}
+            <SettingsSection
+              title="Sources (Advanced)"
+              defaultOpen={false}
+              description="OpenAlex, Semantic Scholar and Crossref are always on. These extra sources can be switched off for Discovery search."
+            >
               <div className="grid gap-3">
                 {SOURCE_LABELS.map((source) => (
                   <div key={source.key} className="">

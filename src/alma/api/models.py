@@ -597,11 +597,9 @@ def _source_default(name: str) -> Any:
 
 
 class DiscoverySources(BaseModel):
-    """Source control plane for external discovery retrieval."""
+    """The switchable search sources. OpenAlex, Semantic Scholar and Crossref
+    are always on and have no switch (D27 amendment rule 3)."""
 
-    openalex: DiscoverySourcePolicy = _source_default("openalex")
-    semantic_scholar: DiscoverySourcePolicy = _source_default("semantic_scholar")
-    crossref: DiscoverySourcePolicy = _source_default("crossref")
     arxiv: DiscoverySourcePolicy = _source_default("arxiv")
     biorxiv: DiscoverySourcePolicy = _source_default("biorxiv")
     europe_pmc: DiscoverySourcePolicy = _source_default("europe_pmc")

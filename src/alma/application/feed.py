@@ -11,6 +11,7 @@ from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import as_completed
 from datetime import datetime, timedelta
+from typing import NamedTuple
 
 from alma.application.feed_query_language import (
     FeedQuerySyntaxError,
@@ -1977,17 +1978,35 @@ def score_feed_items(
 MONITOR_SEARCH_TEMPERATURE = 0.22
 
 
+class MonitorSearchPlan(NamedTuple):
+    """How one monitor searches: its query, the settings and spread of the
+    search, and the sources it may ask (None = every enabled source)."""
+
+    monitor_query: str
+    search_query: str
+    settings: dict[str, str]
+    temperature: float
+    only_sources: frozenset[str] | None
+
+
+#: A preprint monitor asks the preprint sources and Semantic Scholar, never
+#: OpenAlex or Crossref (it narrows its own search; no user switch turns a
+#: core source off).
+PREPRINT_MONITOR_SOURCES = frozenset({"semantic_scholar", "arxiv", "biorxiv", "europe_pmc"})
+
+
 def _monitor_search_plan(
     monitor: dict,
     *,
     base_settings: dict[str, str],
-) -> tuple[str, str, dict[str, str], float]:
+) -> MonitorSearchPlan:
     monitor_type = str(monitor.get("monitor_type") or "").strip().lower()
     config = monitor.get("config") if isinstance(monitor.get("config"), dict) else {}
     monitor_query = monitor_app.get_monitor_query(monitor)
     search_query = monitor_query
     settings = dict(base_settings)
     temperature = MONITOR_SEARCH_TEMPERATURE
+    only_sources: frozenset[str] | None = None
 
     if monitor_type == "venue":
         # Venue monitors do NOT fan out across free-text sources; they fetch by
@@ -1999,10 +2018,7 @@ def _monitor_search_plan(
         search_query = keyword_retrieval_query(monitor_query)
         temperature = min(MONITOR_SEARCH_TEMPERATURE, 0.12)
     elif monitor_type == "preprint":
-        settings["sources.openalex.enabled"] = "false"
-        settings["sources.crossref.enabled"] = "false"
-        # Semantic Scholar follows its global source switch
-        # (`sources.semantic_scholar.enabled`); a monitor has no own switch.
+        only_sources = PREPRINT_MONITOR_SOURCES
         settings["sources.arxiv.enabled"] = "true"
         settings["sources.biorxiv.enabled"] = "true"
         temperature = max(MONITOR_SEARCH_TEMPERATURE, 0.32)
@@ -2014,7 +2030,7 @@ def _monitor_search_plan(
         # narrower; the floor is a constant, not a per-monitor setting.
         temperature = max(MONITOR_SEARCH_TEMPERATURE, 0.34)
 
-    return monitor_query, search_query, settings, temperature
+    return MonitorSearchPlan(monitor_query, search_query, settings, temperature, only_sources)
 
 
 def _run_monitor_source_search(
@@ -2025,6 +2041,7 @@ def _run_monitor_source_search(
     settings: dict[str, str],
     temperature: float,
     search_limit: int,
+    only_sources: frozenset[str] | None = None,
     diagnostics: dict | None = None,
 ) -> list[dict]:
     """Fetch raw candidates for one monitor.
@@ -2065,6 +2082,7 @@ def _run_monitor_source_search(
         limit=search_limit,
         from_year=from_year,
         settings=settings,
+        only_sources=only_sources,
         mode="core",
         temperature=temperature,
         # Bulk is the only Semantic Scholar mode with field filters.
@@ -2388,10 +2406,8 @@ def refresh_feed_inbox(db: sqlite3.Connection, *, ctx=None) -> dict:
             must touch neither ``db`` nor shared mutable state. Returns a result
             dict (or ``{'error_reason': ...}``) drained sequentially below."""
             try:
-                monitor_query, search_query, search_settings, monitor_temperature = _monitor_search_plan(
-                    monitor,
-                    base_settings=monitor_search_settings,
-                )
+                plan = _monitor_search_plan(monitor, base_settings=monitor_search_settings)
+                monitor_query, search_query = plan.monitor_query, plan.search_query
             except FeedQuerySyntaxError as exc:
                 return {"error_reason": redact_sensitive_text(str(exc))}
             if not monitor_query or not search_query:
@@ -2403,8 +2419,9 @@ def refresh_feed_inbox(db: sqlite3.Connection, *, ctx=None) -> dict:
                     monitor,
                     search_query,
                     from_year=from_year,
-                    settings=search_settings,
-                    temperature=monitor_temperature,
+                    settings=plan.settings,
+                    temperature=plan.temperature,
+                    only_sources=plan.only_sources,
                     search_limit=search_limit_for_monitor,
                     diagnostics=search_diagnostics,
                 )
@@ -2767,10 +2784,8 @@ def refresh_feed_monitor(
             }
         else:
             try:
-                monitor_query, search_query, search_settings, monitor_temperature = _monitor_search_plan(
-                    monitor,
-                    base_settings=monitor_search_settings,
-                )
+                plan = _monitor_search_plan(monitor, base_settings=monitor_search_settings)
+                monitor_query, search_query = plan.monitor_query, plan.search_query
             except FeedQuerySyntaxError as exc:
                 error_text = redact_sensitive_text(str(exc))
                 diag = {
@@ -2822,8 +2837,9 @@ def refresh_feed_monitor(
                     monitor,
                     search_query,
                     from_year=from_year,
-                    settings=search_settings,
-                    temperature=monitor_temperature,
+                    settings=plan.settings,
+                    temperature=plan.temperature,
+                    only_sources=plan.only_sources,
                     search_limit=search_limit_for_monitor,
                     diagnostics=search_diagnostics,
                 )

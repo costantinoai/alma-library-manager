@@ -1300,7 +1300,7 @@ _FEEDBACK_FINGERPRINT_SQL = """
 
 _OPERATIONAL_FINGERPRINT_SQL = """
     SELECT
-      'op-logic-v5',  -- logic-version token: bump when the states-list logic changes
+      'op-logic-v6',  -- logic-version token: bump when the states-list logic changes
                       -- (data fingerprints can't see code changes — task 24 de-dupe).
                       -- The hour bucket is `_hour_bucket` (fingerprint_extra).
       COALESCE((SELECT fingerprint FROM materialized_views WHERE view_key = 'insights:diag:feed'), ''),
@@ -1308,9 +1308,6 @@ _OPERATIONAL_FINGERPRINT_SQL = """
       COALESCE((SELECT fingerprint FROM materialized_views WHERE view_key = 'insights:diag:authors'), ''),
       COALESCE((SELECT MAX(COALESCE(finished_at, updated_at, started_at))
                 FROM operation_status WHERE status = 'failed'), ''),
-      COALESCE((SELECT value FROM discovery_settings WHERE key = 'sources.openalex.enabled'), ''),
-      COALESCE((SELECT value FROM discovery_settings WHERE key = 'sources.semantic_scholar.enabled'), ''),
-      COALESCE((SELECT value FROM discovery_settings WHERE key = 'sources.crossref.enabled'), ''),
       COALESCE((SELECT value FROM discovery_settings WHERE key = 'sources.arxiv.enabled'), ''),
       COALESCE((SELECT value FROM discovery_settings WHERE key = 'sources.biorxiv.enabled'), ''),
       COALESCE((SELECT value FROM discovery_settings WHERE key = 'ai.provider'), '')
