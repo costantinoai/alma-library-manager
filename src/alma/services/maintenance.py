@@ -2708,19 +2708,21 @@ def _schedule_task(
     params: dict[str, Any] | None = None,
     health_payload: dict[str, Any] | None = None,
     plan_fingerprint: str | None = None,
-) -> str | None:
+) -> tuple[str | None, bool]:
     """Schedule one bounded run of ``task`` (shared by run-now + the healer).
 
-    Idempotent: ``schedule_with_envelope`` returns the in-flight job_id if a job
-    with the same operation_key is already running (manual, healer, or chain).
-    ``params`` carries run-time controls (scope / dry_run) to the runner.
+    Returns ``(job_id, joined)``. Idempotent: ``start_or_join`` finds and
+    publishes in one step, so a job with the same operation_key already in
+    flight (manual, healer, or chain) is joined: its id and ``True``.
+    ``(None, False)`` when nothing was scheduled. ``params`` carries run-time
+    controls (scope / dry_run) to the runner.
     """
-    from alma.core.job_envelope import schedule_with_envelope
+    from alma.core.job_envelope import start_or_join
 
     blocker = _task_availability_blocker(conn, task)
     if blocker:
         logger.warning("maintenance task %s not scheduled: %s", task.key, blocker["message"])
-        return None
+        return None, False
 
     runner = task.runner
 
@@ -2739,7 +2741,7 @@ def _schedule_task(
     def _factory(job_id: str) -> Callable[[], None]:
         return lambda: runner(job_id, limit, target_paper_ids, run_params)
 
-    return schedule_with_envelope(
+    return start_or_join(
         operation_key=task.operation_key,
         job_id_prefix=task.job_id_prefix,
         trigger_source=trigger_source,
@@ -2818,16 +2820,6 @@ def run_task_now(
             message=str(availability_blocker["message"]),
         )
 
-    from alma.api.scheduler import find_active_job
-
-    existing = find_active_job(task.operation_key)
-    if existing:
-        return MaintenanceLaunch(
-            status="already_running",
-            job_id=str(existing.get("job_id") or "") or None,
-            plan=plan,
-        )
-
     # Don't schedule a network op that will only churn against an exhausted daily
     # quota — stop up front with a clear message the UI can show.
     cap_message = _provider_daily_cap_block(plan)
@@ -2860,7 +2852,8 @@ def run_task_now(
     if effective:
         bits.append(", ".join(f"{k}={v}" for k, v in effective.items()))
     scope = " · ".join(bits)
-    job_id = _schedule_task(
+    # A run already in flight is joined, never started twice.
+    job_id, joined = _schedule_task(
         conn,
         task,
         limit=plan.spec.max_items,
@@ -2871,6 +2864,8 @@ def run_task_now(
         params=effective or None,
         plan_fingerprint=plan.fingerprint,
     )
+    if joined:
+        return MaintenanceLaunch(status="already_running", job_id=job_id, plan=plan)
     return MaintenanceLaunch(status="queued" if job_id else "noop", job_id=job_id, plan=plan)
 
 
@@ -2914,7 +2909,7 @@ def schedule_authorship_check_if_needed() -> str | None:
             )
             return None
         message = f"{task.label}: {pending} papers await a verdict (once after upgrade)"
-        return _schedule_task(
+        job_id, _joined = _schedule_task(
             conn,
             task,
             limit=pending,
@@ -2922,6 +2917,7 @@ def schedule_authorship_check_if_needed() -> str | None:
             queued_message=message,
             log_message=f"{message}; queued at start",
         )
+        return job_id
     finally:
         conn.close()
 
@@ -3158,7 +3154,7 @@ def maintenance_repair_periodic() -> None:
         rank, remaining, task = candidates[0]
         batch = min(remaining, task.auto_chunk_size, HEALER_PER_TICK_LIMIT)
 
-        job_id = _schedule_task(
+        job_id, _joined = _schedule_task(
             conn,
             task,
             limit=batch,
@@ -3352,7 +3348,7 @@ def run_onboarding_convergence(
                 continue  # count moved since the ops read — re-evaluate
 
             session_limit = max(1, min(pending, _RESUME_SESSION_CAP))
-            step_job = _schedule_task(
+            step_job, _joined = _schedule_task(
                 conn,
                 task,
                 limit=session_limit,
@@ -3620,7 +3616,7 @@ def resume_orphaned_sweeps() -> int:
                 if orphan_trigger == ONBOARDING_KICK_TRIGGER
                 else "auto:resume"
             )
-            job_id = _schedule_task(
+            job_id, _joined = _schedule_task(
                 conn,
                 task,
                 limit=session_limit,
