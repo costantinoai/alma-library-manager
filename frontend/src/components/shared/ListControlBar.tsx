@@ -5,7 +5,7 @@ import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { Button } from '@/components/ui/button'
 import { SubPanel } from '@/components/ui/sub-panel'
 
-export interface ListViewOption {
+interface ListViewOption {
   value: string
   label: string
   icon: LucideIcon
@@ -13,7 +13,7 @@ export interface ListViewOption {
 }
 
 /** Always-one-active segmented control. */
-export interface ListSegment {
+interface ListSegment {
   value: string
   ariaLabel: string
   options: ListViewOption[]
@@ -21,7 +21,7 @@ export interface ListSegment {
 }
 
 /** Two-way sort pill. The page owns the label/state; the bar owns the look. */
-export interface ListSortToggle {
+interface ListSortToggle {
   label: string
   title: string
   ariaLabel: string

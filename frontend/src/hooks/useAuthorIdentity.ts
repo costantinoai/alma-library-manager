@@ -29,7 +29,7 @@ import {
 import { authorSuggestionsQueryOptions } from '@/components/authors/authorSuggestionQueries'
 
 /** Fold any author identifier to its comparison key. */
-export function authorKey(value: string | null | undefined): string {
+function authorKey(value: string | null | undefined): string {
   return (value ?? '').trim().toLowerCase()
 }
 

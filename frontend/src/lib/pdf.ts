@@ -7,7 +7,7 @@ import type { SignalKind } from '@/components/shared/signalKinds'
 import { formatBytes } from '@/lib/format'
 
 /** Plain words for a source's latest outcome (mirrors the backend's). */
-export const PDF_OUTCOME_LABELS: Record<string, string> = {
+const PDF_OUTCOME_LABELS: Record<string, string> = {
   found: 'found',
   no_candidate: 'no copy listed',
   not_pdf: 'not a PDF',

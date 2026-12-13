@@ -1,6 +1,6 @@
 import { api } from '@/api/client'
 
-export interface TagSuggestion {
+interface TagSuggestion {
   paper_id: string
   tag: string
   tag_id?: string

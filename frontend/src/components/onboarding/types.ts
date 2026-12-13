@@ -9,7 +9,7 @@ import type * as React from 'react'
  * suggestions, recommendations) is read live via React Query in each step.
  */
 
-export interface OwnerInfo {
+interface OwnerInfo {
   /** Canonical local authors.id once ingested. */
   author_id: string
   openalex_id: string
@@ -60,10 +60,3 @@ export interface StepContext {
 }
 
 export type StepComponent = (ctx: StepContext) => React.ReactElement
-
-export interface StepDef {
-  id: string
-  /** Eyebrow shown in the persistent header (e.g. "YOUR IDENTITY"). */
-  eyebrow: string
-  Component: StepComponent
-}

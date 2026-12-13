@@ -2,7 +2,7 @@ import type { AuthorSuggestion } from '@/api/client'
 import { signalLabel, type SignalKind } from '@/components/shared/signalKinds'
 
 /** Human-readable provenance bucket shared by the rail and both map drilldowns. */
-export function authorSuggestionSourceLabel(kind: string): string {
+function authorSuggestionSourceLabel(kind: string): string {
   if (kind === 'library_core') return 'Library-heavy'
   if (kind === 'collaborator') return 'Coauthor network'
   if (kind === 'cited_by_high_signal') return 'Cited by your ★4+ papers'
@@ -14,7 +14,7 @@ export function authorSuggestionSourceLabel(kind: string): string {
 }
 
 /** The provenance bucket in a word, for the card's chip. */
-export function authorSuggestionSourceShort(kind: string): string {
+function authorSuggestionSourceShort(kind: string): string {
   if (kind === 'library_core') return 'Library'
   if (kind === 'collaborator') return 'Coauthors'
   if (kind === 'cited_by_high_signal') return 'Cited'

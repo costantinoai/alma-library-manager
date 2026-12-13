@@ -1,7 +1,6 @@
 export { OnboardingGate } from './OnboardingGate'
-export { OnboardingFlow } from './OnboardingFlow'
-export { OnboardingTour, PageTour, type TourStep } from './OnboardingTour'
-export { useWalkthrough, useWalkthroughs, WALKTHROUGHS_QUERY_KEY } from './useWalkthrough'
+export { PageTour } from './OnboardingTour'
+export { WALKTHROUGHS_QUERY_KEY } from './useWalkthrough'
 export {
   HOME_TOUR,
   FEED_TOUR,

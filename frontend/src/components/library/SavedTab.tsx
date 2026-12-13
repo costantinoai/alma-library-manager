@@ -81,7 +81,7 @@ type CompactSortKey =
   | 'rating'
   // paper_signal composite — "how relevant is this paper to my taste
   // right now". Distinct from `rating`, which is the user's 0-5 star
-  // curation. See `SavedSortOption` docs.
+  // curation.
   | 'signal'
   | 'cited_by_count'
   | 'added_at'

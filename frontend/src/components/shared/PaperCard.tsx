@@ -72,7 +72,7 @@ export interface PaperCardPaper {
  *   popup or author-detail publications
  *   when the reader is zoomed in on a single work).
  */
-export type PaperCardSize = 'compact' | 'default' | 'detailed'
+type PaperCardSize = 'compact' | 'default' | 'detailed'
 
 interface PaperCardProps {
   paper: PaperCardPaper
