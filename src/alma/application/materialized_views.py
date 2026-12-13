@@ -564,21 +564,19 @@ def request_refresh(conn: sqlite3.Connection, view_key: str, *, force: bool = Fa
 
     GET callers use get_stored. Computation and publication stay with the
     existing background worker; a scheduling failure must reach the caller.
+    A stale (or forced) view is handed to :func:`enqueue_rebuild`, which finds
+    and publishes in one step and names the job it started or joined.
     """
     from alma.api.scheduler import find_active_job
 
     view = get_view(view_key)
-    active = find_active_job(view.operation_key)
-    if active:
-        return active["job_id"]
     if not force and all(_is_current(conn, key) for key in _dependency_order(view_key)):
-        return None
+        # Fresh: name a rebuild still in flight, else there is nothing to do.
+        active = find_active_job(view.operation_key)
+        return active["job_id"] if active else None
     job_id = enqueue_rebuild(view_key)
     if job_id:
         return job_id
-    active = find_active_job(view.operation_key)
-    if active:
-        return active["job_id"]
     raise RuntimeError(f"Could not schedule {view_key} refresh")
 
 
@@ -611,8 +609,8 @@ def request_refresh_after_write(conn: sqlite3.Connection, view_key: str, *, labe
 def enqueue_rebuild(view_key: str) -> str | None:
     """Schedule a rebuild of ``view_key`` to run in the background.
 
-    Returns the scheduled ``job_id``, or ``None`` if a rebuild is
-    already in flight (deduped by ``operation_key``).
+    Returns the ``job_id`` of the rebuild it started or joined (deduped by
+    ``operation_key``), or ``None`` when it could not be scheduled.
     """
     view = get_view(view_key)
     # Tiny throwaway connection just for the dedup query / status row.
@@ -935,7 +933,7 @@ def _run_build(
 
 def _enqueue_rebuild(conn: sqlite3.Connection, view: View) -> bool:
     """Enqueue a background rebuild. Returns True if a rebuild is in flight."""
-    return _enqueue_rebuild_internal(conn, view) is not None or _has_active_job(view)
+    return _enqueue_rebuild_internal(conn, view) is not None
 
 
 def _has_active_job(view: View) -> bool:
@@ -950,8 +948,8 @@ def _enqueue_rebuild_internal(
 ) -> str | None:
     """Schedule the rebuild via APScheduler with operation_key dedup.
 
-    Returns the new job_id, or ``None`` if a rebuild is already running
-    for this view. Finding and publishing are one step
+    Returns the job_id of the rebuild it started or joined, or ``None`` when
+    it could not be scheduled. Finding and publishing are one step
     (:func:`alma.core.job_envelope.start_or_join`): of two callers at once,
     one starts the rebuild.
     """
@@ -993,7 +991,7 @@ def _enqueue_rebuild_internal(
     # scheduler can still close its row.
     minted: list[str] = []
     try:
-        job_id, joined = start_or_join(
+        job_id, _joined = start_or_join(
             operation_key=view.operation_key,
             job_id_prefix=f"materialize_{view.key.replace(':', '_')}",
             trigger_source="auto",
@@ -1009,7 +1007,5 @@ def _enqueue_rebuild_internal(
                 minted[0], status="failed", message=f"Could not schedule {view.key} refresh"
             )
         _set_rebuild_job_id(conn, view.key, None)
-        return None
-    if joined:
         return None
     return job_id

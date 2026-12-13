@@ -2404,7 +2404,6 @@ def _m_0075_drop_s2_vector_request_batch_size(conn: sqlite3.Connection) -> None:
     )
 
 
-
 def _m_0076_drop_health_snapshot_interval_setting(conn: sqlite3.Connection) -> None:
     """Delete the stored ``schedule.health_snapshot_interval_minutes``; no control sets it now.
 
@@ -2418,9 +2417,27 @@ def _m_0076_drop_health_snapshot_interval_setting(conn: sqlite3.Connection) -> N
         "DELETE FROM discovery_settings WHERE key = 'schedule.health_snapshot_interval_minutes'"
     )
 
+
+def _m_0077_drop_monitor_search_knobs(conn: sqlite3.Connection) -> None:
+    """Delete two per-monitor search knobs that only the API could set.
+
+    A branch monitor's ``temperature`` and a preprint monitor's
+    ``semantic_scholar_enabled`` had no control; the Feed search now uses the
+    global ``monitor_defaults.search_temperature`` (with the branch floor) and
+    ``sources.semantic_scholar.enabled``. Stored configs lose the two keys.
+    """
+    if not table_exists(conn, "feed_monitors"):
+        return
+    conn.execute("""UPDATE feed_monitors
+           SET config_json = json_remove(config_json, '$.temperature', '$.semantic_scholar_enabled')
+           WHERE json_valid(config_json)
+             AND (json_type(config_json, '$.temperature') IS NOT NULL
+                  OR json_type(config_json, '$.semantic_scholar_enabled') IS NOT NULL)""")
+
+
 #: The learned ranking weights of each Discovery unit (ledger 132): one row per
 #: lens and unit ('' = the lens's lens-wide cards). The bootstrap DDL in
-#: `api/deps.py` and migration 76 create it from this one statement.
+#: `api/deps.py` and migration 78 create it from this one statement.
 DISCOVERY_WEIGHT_STATE_DDL = """CREATE TABLE IF NOT EXISTS discovery_weight_state (
     lens_id TEXT NOT NULL REFERENCES discovery_lenses(id) ON DELETE CASCADE,
     unit TEXT NOT NULL,
@@ -2439,7 +2456,7 @@ DISCOVERY_WEIGHT_STATE_DDL = """CREATE TABLE IF NOT EXISTS discovery_weight_stat
 )"""
 
 
-def _m_0077_discovery_weight_state(conn: sqlite3.Connection) -> None:
+def _m_0078_discovery_weight_state(conn: sqlite3.Connection) -> None:
     """Add the durable state of the adaptive family-weight learner (ledger 132).
 
     A new table and nothing else: every unit starts with no row, which is the
@@ -2448,7 +2465,7 @@ def _m_0077_discovery_weight_state(conn: sqlite3.Connection) -> None:
     conn.execute(DISCOVERY_WEIGHT_STATE_DDL)
 
 
-def _m_0078_drop_branches_temperature(conn: sqlite3.Connection) -> None:
+def _m_0079_drop_branches_temperature(conn: sqlite3.Connection) -> None:
     """Delete the stored global ``branches.temperature``; the Recommendation Mode sets it now.
 
     The branch spread is the mode's (``mode_policy``), or a lens's own
@@ -2460,7 +2477,7 @@ def _m_0078_drop_branches_temperature(conn: sqlite3.Connection) -> None:
     conn.execute("DELETE FROM discovery_settings WHERE key = 'branches.temperature'")
 
 
-def _m_0079_drop_branch_query_variants(conn: sqlite3.Connection) -> None:
+def _m_0080_drop_branch_query_variants(conn: sqlite3.Connection) -> None:
     """Delete the stored ``branches.query_core_variants`` and ``query_explore_variants``.
 
     How many queries a branch writes is now the planner's own constant
@@ -2552,9 +2569,10 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (74, "s2_requested_by_job_id", _m_0074_s2_requested_by_job_id),
     (75, "drop_s2_vector_request_batch_size", _m_0075_drop_s2_vector_request_batch_size),
     (76, "drop_health_snapshot_interval_setting", _m_0076_drop_health_snapshot_interval_setting),
-    (77, "discovery_weight_state", _m_0077_discovery_weight_state),
-    (78, "drop_branches_temperature", _m_0078_drop_branches_temperature),
-    (79, "drop_branch_query_variants", _m_0079_drop_branch_query_variants),
+    (77, "drop_monitor_search_knobs", _m_0077_drop_monitor_search_knobs),
+    (78, "discovery_weight_state", _m_0078_discovery_weight_state),
+    (79, "drop_branches_temperature", _m_0079_drop_branches_temperature),
+    (80, "drop_branch_query_variants", _m_0080_drop_branch_query_variants),
 ]
 
 #: The schema version a fully-migrated (or freshly-bootstrapped) DB carries.

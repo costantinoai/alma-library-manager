@@ -847,40 +847,39 @@ def count_new_feed_items(
     leaves it New until it ages out of both windows. Dismiss remains the sole
     action that hides a Feed paper.
     """
+
     inbox_cutoff = (
         (now or utcnow())
         - timedelta(days=int(since_days))
     ).isoformat()
-    try:
-        row = db.execute(
-            f"""
-            WITH per_paper AS (
-                SELECT
-                    fi.paper_id,
-                    MIN(fi.fetched_at) AS earliest,
-                    MAX(
-                        CASE WHEN {_new_feed_time_predicate("fi")}
-                        THEN 1 ELSE 0 END
-                    ) AS is_new,
-                    MAX(
-                        CASE WHEN COALESCE(fi.status, 'new') <> 'dismissed'
-                        THEN 1 ELSE 0 END
-                    ) AS is_visible
-                FROM feed_items fi
-                GROUP BY fi.paper_id
-            )
-            SELECT COUNT(*) AS c
-            FROM per_paper pp
-            LEFT JOIN papers p ON p.id = pp.paper_id
-            WHERE pp.is_new = 1
-              AND pp.is_visible = 1
-              AND COALESCE(NULLIF(p.publication_date, ''), pp.earliest) >= ?
-              AND {standalone_paper_sql("p")}
-            """,
-            (*_new_feed_window_params(db, now=now), inbox_cutoff),
-        ).fetchone()
-    except sqlite3.OperationalError:
-        return 0
+    # A failed read raises: the caller answers a failed request, never "0 new".
+    row = db.execute(
+        f"""
+        WITH per_paper AS (
+            SELECT
+                fi.paper_id,
+                MIN(fi.fetched_at) AS earliest,
+                MAX(
+                    CASE WHEN {_new_feed_time_predicate("fi")}
+                    THEN 1 ELSE 0 END
+                ) AS is_new,
+                MAX(
+                    CASE WHEN COALESCE(fi.status, 'new') <> 'dismissed'
+                    THEN 1 ELSE 0 END
+                ) AS is_visible
+            FROM feed_items fi
+            GROUP BY fi.paper_id
+        )
+        SELECT COUNT(*) AS c
+        FROM per_paper pp
+        LEFT JOIN papers p ON p.id = pp.paper_id
+        WHERE pp.is_new = 1
+          AND pp.is_visible = 1
+          AND COALESCE(NULLIF(p.publication_date, ''), pp.earliest) >= ?
+          AND {standalone_paper_sql("p")}
+        """,
+        (*_new_feed_window_params(db, now=now), inbox_cutoff),
+    ).fetchone()
     return int((row["c"] if row else 0) or 0)
 
 
@@ -2002,7 +2001,8 @@ def _monitor_search_plan(
     elif monitor_type == "preprint":
         settings["sources.openalex.enabled"] = "false"
         settings["sources.crossref.enabled"] = "false"
-        settings["sources.semantic_scholar.enabled"] = str((config or {}).get("semantic_scholar_enabled") or "false").lower()
+        # Semantic Scholar follows its global source switch
+        # (`sources.semantic_scholar.enabled`); a monitor has no own switch.
         settings["sources.arxiv.enabled"] = "true"
         settings["sources.biorxiv.enabled"] = "true"
         temperature = max(search_temperature, 0.32)
@@ -2010,7 +2010,9 @@ def _monitor_search_plan(
         branch_query = str((config or {}).get("query") or monitor_query).strip()
         branch_label = str((config or {}).get("branch_label") or monitor.get("label") or "").strip()
         search_query = f"{branch_query} {branch_label}".strip()
-        temperature = max(search_temperature, float((config or {}).get("temperature") or 0.34))
+        # A branch explores wider than the global search temperature, never
+        # narrower; the floor is a constant, not a per-monitor setting.
+        temperature = max(search_temperature, 0.34)
 
     return monitor_query, search_query, settings, temperature
 

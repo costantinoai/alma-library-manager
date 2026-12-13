@@ -261,19 +261,65 @@ def _content_sha1(content: str) -> str:
     return hashlib.sha1(content.encode("utf-8", errors="replace")).hexdigest()
 
 
+def _import_outcome(result) -> tuple[str, str, int, dict]:
+    """Terminal status, message, entry count and result of a finished import (an ``ImportResult``)."""
+    payload = result.to_dict()
+    total = int(payload.get("total") or 0)
+    imported = int(payload.get("imported") or 0)
+    staged = int(payload.get("staged") or 0)
+    skipped = int(payload.get("skipped") or 0)
+    failed = int(payload.get("failed") or 0)
+    errors = list(payload.get("errors") or [])
+    summary = {
+        "total": total,
+        "imported": imported,
+        "staged": staged,
+        "skipped": skipped,
+        "failed": failed,
+        "errors": errors[:20],
+        "error_count": len(errors),
+    }
+    final_status = (
+        "noop" if (imported == 0 and staged == 0 and failed == 0 and total == 0) else "completed"
+    )
+    final_message = (
+        f"Import finished: imported {imported}, staged {staged}, skipped {skipped}, "
+        f"failed {failed} of {total} entries"
+    )
+    return final_status, final_message, total, summary
+
+
+def _preflight_outcome(preview: dict) -> tuple[str, str, int, dict]:
+    """Terminal status, message, entry count and result of a finished import preview.
+
+    The result is the whole preview (``summarize_records``): the dialog reads
+    it from the job as it read it from the old synchronous answer.
+    """
+    message = (
+        f"Preview finished: {preview['valid_entries']} of {preview['total_entries']} "
+        f"entries ready, {preview['dedup']['existing_matches']} already in the database"
+    )
+    return "completed", message, int(preview["total_entries"]), preview
+
+
 def _queue_import_background(
     *,
     operation_key: str,
     queued_message: str,
     running_message: str,
     import_callable,
+    outcome=_import_outcome,
+    label: str = "Import",
     secrets: list[str] | None = None,
 ) -> dict:
-    """Enqueue an importer as a background Activity job.
+    """Enqueue an importer (or an import preview) as a background Activity job.
 
     ``import_callable`` takes a single ``sqlite3.Connection`` argument (opened
-    fresh on the worker thread) and returns an ``ImportResult``. The response
-    is an Activity envelope the frontend can poll via ``activity_url``.
+    fresh on the worker thread); ``outcome`` turns what it returns into the
+    job's terminal status, message, entry count and result (``_import_outcome`` for an
+    ``ImportResult``, ``_preflight_outcome`` for a preview). ``label`` names
+    the work in the failure message. The response is an Activity envelope the
+    frontend can poll via ``activity_url``.
     """
     from alma.api.scheduler import activity_envelope, add_job_log, set_job_status
     from alma.core.job_envelope import start_or_join
@@ -290,28 +336,7 @@ def _queue_import_background(
                 operation_key=operation_key,
                 trigger_source="user",
             )
-            result = import_callable(conn)
-            payload = result.to_dict()
-            total = int(payload.get("total") or 0)
-            imported = int(payload.get("imported") or 0)
-            staged = int(payload.get("staged") or 0)
-            skipped = int(payload.get("skipped") or 0)
-            failed = int(payload.get("failed") or 0)
-            errors = list(payload.get("errors") or [])
-            summary = {
-                "total": total,
-                "imported": imported,
-                "staged": staged,
-                "skipped": skipped,
-                "failed": failed,
-                "errors": errors[:20],
-                "error_count": len(errors),
-            }
-            final_status = "noop" if (imported == 0 and staged == 0 and failed == 0 and total == 0) else "completed"
-            final_message = (
-                f"Import finished: imported {imported}, staged {staged}, skipped {skipped}, "
-                f"failed {failed} of {total} entries"
-            )
+            final_status, final_message, total, summary = outcome(import_callable(conn))
             add_job_log(job_id, final_message, step="summary", data=summary)
             set_job_status(
                 job_id,
@@ -328,7 +353,7 @@ def _queue_import_background(
             safe_msg = _redact_exception_message(exc, safe_secrets)
             add_job_log(
                 job_id,
-                f"Import failed: {safe_msg}",
+                f"{label} failed: {safe_msg}",
                 level="ERROR",
                 step="failed",
             )
@@ -336,7 +361,7 @@ def _queue_import_background(
                 job_id,
                 status="failed",
                 finished_at=utcnow().isoformat(),
-                message=f"Import failed: {safe_msg}",
+                message=f"{label} failed: {safe_msg}",
                 error=safe_msg,
                 operation_key=operation_key,
                 trigger_source="user",
@@ -450,26 +475,52 @@ async def preflight_zotero_rdf_file_endpoint(
 
 @router.post(
     "/import/preflight/zotero",
-    response_model=ImportPreflightResponse,
+    response_model=None,
     summary="Preview enrichment cost for a Zotero library import",
 )
-def preflight_zotero_endpoint(
-    req: ZoteroImportRequest,
-    db: sqlite3.Connection = Depends(get_db),
-):
-    """Fetch Zotero metadata without writing rows and forecast enrichment cost."""
+def preflight_zotero_endpoint(req: ZoteroImportRequest):
+    """Fetch Zotero metadata without writing rows and forecast enrichment cost.
+
+    Paging through a whole Zotero library is network work, so it runs as a
+    background Activity job. The response is its queued envelope; the job's
+    result is the preview (``ImportPreflightResponse``), and a library that
+    did not answer fails the job with an error naming Zotero.
+    """
     api_key = _resolve_zotero_api_key(req.api_key)
-    parsed = import_preflight.fetch_zotero_records(
-        req.library_id,
-        api_key,
-        library_type=req.library_type,
-        collection_key=req.collection_key,
+    operation_key = _import_operation_key(
+        f"imports.zotero.preflight:{req.library_type}",
+        source={
+            "library_id": req.library_id,
+            "library_type": req.library_type,
+            "collection_key": req.collection_key,
+        },
+        collection_name=None,
     )
-    return import_preflight.summarize_records(
-        db,
-        parsed.records,
-        source="zotero",
-        errors=parsed.errors,
+
+    def _preview(conn: sqlite3.Connection) -> dict:
+        parsed = import_preflight.fetch_zotero_records(
+            req.library_id,
+            api_key,
+            library_type=req.library_type,
+            collection_key=req.collection_key,
+        )
+        return import_preflight.summarize_records(
+            conn, parsed.records, source="zotero", errors=parsed.errors
+        )
+
+    queued_message = (
+        f"Queued Zotero import preview (library={req.library_id}, type={req.library_type}"
+        + (f", collection={req.collection_key}" if req.collection_key else "")
+        + ")"
+    )
+    return _queue_import_background(
+        operation_key=operation_key,
+        queued_message=queued_message,
+        running_message="Fetching items from Zotero for the preview",
+        import_callable=_preview,
+        outcome=_preflight_outcome,
+        label="Import preview",
+        secrets=[api_key],
     )
 
 

@@ -29,10 +29,10 @@ import logging
 import os
 import re
 import sqlite3
-from pathlib import Path
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from alma.api.deps import get_current_user, get_db
 from alma.api.helpers import raise_internal
@@ -65,7 +65,6 @@ from alma.core.secrets import (
     set_secret,
 )
 from alma.core.sql_helpers import table_exists
-from alma.core.sqlite_config import SQLITE_CONNECT_TIMEOUT_S, apply_busy_timeout
 from alma.core.time import utcnow, utcnow_aware
 from alma.openalex.http import get_client as get_openalex_client
 from alma.openalex.http import reset_client as reset_openalex_client
@@ -220,15 +219,13 @@ class SettingsModel(BaseModel):
     openalex_email: str | None = Field(
         None, description="Optional contact email sent with OpenAlex requests"
     )
-    fetch_full_history: bool | None = Field(
-        False, description="Fetch full author history (OpenAlex)"
+    from_year: StrictInt | Literal["all"] | None = Field(
+        None,
+        description=(
+            "How far back author fetches go: null = the current year, a year = that "
+            'year onward, "all" = the full history (OpenAlex backend only)'
+        ),
     )
-    from_year: int | None = Field(
-        None, description="Fetch from this year onward; ignored if fetch_full_history is true"
-    )
-    # Paths (exposed for convenience; prefer env-vars in production)
-    # IMPORTANT: All paths MUST be relative (e.g., ./data/scholar.db)
-    database: str | None = Field(None, description="Relative path to the unified scholar database")
     # OpenAlex API key — REQUIRED since 2026-02-13 (the email "polite pool"
     # was discontinued; keyless requests get 100 credits/day then HTTP 409).
     openalex_api_key: str | None = Field(
@@ -253,14 +250,6 @@ class SettingsModel(BaseModel):
         False,
         description="Allow manual Google Scholar scraping from the Authors UI (opt-in, off by default — D14)",
     )
-
-    @field_validator("database")
-    @classmethod
-    def validate_relative_path(cls, v: str | None) -> str | None:
-        """Ensure paths are relative, not absolute."""
-        if v is not None and Path(v).is_absolute():
-            raise ValueError(f"Path must be relative, got absolute path: {v}")
-        return v
 
 
 class NetworkPolicyUpdate(BaseModel):
@@ -292,10 +281,14 @@ def _read_settings() -> dict:
     return settings
 
 
-def _write_settings(data: dict) -> None:
-    """Write settings using centralized config module."""
+def _write_settings(data: dict, *, nullable: set[str] = frozenset()) -> None:
+    """Write settings using centralized config module.
+
+    ``nullable`` names the keys whose None is a value to store (``from_year``:
+    the current year), not "leave unchanged".
+    """
     # Filter out None values to avoid overwriting with empty data
-    updates = {k: v for k, v in data.items() if v is not None}
+    updates = {k: v for k, v in data.items() if v is not None or k in nullable}
     config_update_settings(updates)
     logger.info("Settings updated via centralized config: %s", list(updates.keys()))
 
@@ -334,9 +327,7 @@ def get_settings():
         backend=raw.get("backend", "openalex"),
         network_access_enabled=bool(raw.get("network_access_enabled", True)),
         openalex_email=raw.get("openalex_email"),
-        fetch_full_history=bool(raw.get("fetch_full_history", False)),
         from_year=raw.get("from_year"),
-        database=raw.get("database"),
         openalex_api_key=openalex_api_key_masked,
         semantic_scholar_api_key=semantic_scholar_api_key_masked,
         id_resolution_semantic_scholar_enabled=bool(
@@ -421,7 +412,6 @@ def update_settings(payload: SettingsModel):
     Notes:
     - `backend` must be either `scholar` or `openalex`
     - `openalex_email` is optional and sent as a contact parameter for OpenAlex requests
-    - All paths MUST be relative (e.g., ./data/scholar.db)
     - No external APIs are called as part of this endpoint
     """
     email = (payload.openalex_email or "").strip()
@@ -460,30 +450,13 @@ def update_settings(payload: SettingsModel):
             # reads `get_semantic_scholar_api_key()` fresh on every request,
             # and the in-process env was just updated.
 
-        # Write settings first (this validates that paths are relative)
-        _write_settings(data)
+        # Write settings first. A null `from_year` the request names is the
+        # current-year choice; a request that leaves it out keeps it.
+        _write_settings(data, nullable={"from_year"} & payload.model_fields_set)
         # Ensure plaintext credential keys are absent from settings.json.
         config_delete_settings_keys(
             ["slack_token", "openalex_api_key", "semantic_scholar_api_key"]
         )
-
-        # Validate DB path can be accessed using the resolved absolute path
-        from alma.config import get_db_path
-
-        def _ensure_db(resolved_path: Path):
-            try:
-                resolved_path.parent.mkdir(parents=True, exist_ok=True)
-                conn = sqlite3.connect(str(resolved_path), timeout=SQLITE_CONNECT_TIMEOUT_S)
-                try:
-                    apply_busy_timeout(conn)
-                    conn.execute("SELECT 1").fetchone()
-                finally:
-                    conn.close()
-            except Exception as e:
-                logger.warning("Invalid database path: %s", redact_sensitive_text(str(e)))
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid database path"
-                )
 
         # Reload settings to get updated paths
         reload_settings()
@@ -492,16 +465,13 @@ def update_settings(payload: SettingsModel):
         if incoming_openalex_key is not None or "openalex_email" in data:
             reset_openalex_client()
 
-        if data.get("database"):
-            _ensure_db(get_db_path())
-
         # Return masked values from canonical GET representation.
         return get_settings()
     except HTTPException:
         # Preserve intended status codes from validation helpers
         raise
     except ValueError as e:
-        # Path validation errors from pydantic
+        # A value the update helpers refused
         logger.warning("Invalid settings payload: %s", redact_sensitive_text(str(e)))
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid settings payload"

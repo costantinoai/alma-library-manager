@@ -1003,9 +1003,9 @@ export interface Settings {
   openalex_email?: string
   openalex_api_key?: string
   semantic_scholar_api_key?: string
-  fetch_full_history?: boolean
-  from_year?: number
-  database?: string
+  /** How far back author fetches go: null = the current year, a year = that
+   *  year onward, 'all' = the full history (OpenAlex only). */
+  from_year?: number | 'all' | null
   id_resolution_semantic_scholar_enabled?: boolean
   id_resolution_scholar_scrape_auto_enabled?: boolean
   id_resolution_scholar_scrape_manual_enabled?: boolean
@@ -4299,15 +4299,21 @@ export async function preflightZoteroRdfFile(file: File): Promise<ImportPrefligh
   return response.json()
 }
 
-/** Preview a Zotero Web API import without writing rows. */
-export function preflightZotero(params: {
+/**
+ * Preview a Zotero Web API import without writing rows.
+ *
+ * Paging through the Zotero library runs as an Activity job; this waits for
+ * it and returns the job's result, the preview.
+ */
+export async function preflightZotero(params: {
   library_id: string
   api_key?: string
   library_type?: string
   collection_key?: string | null
   collection_name?: string
 }): Promise<ImportPreflight> {
-  return api.post<ImportPreflight>('/library/import/preflight/zotero', params)
+  const envelope = await api.post<JobEnvelope>('/library/import/preflight/zotero', params)
+  return waitForJob<ImportPreflight>(envelope.job_id, { timeoutMs: 300_000 })
 }
 
 /**
