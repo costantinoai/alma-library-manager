@@ -969,6 +969,14 @@ def _resolve_work_from_inputs(
     return None, "not_found"
 
 
+class WorkNotResolvedError(ValueError):
+    """No provider knows the work asked for, and no candidate was given to fall back on.
+
+    A ``ValueError`` like every other refusal of the save owner, so its callers
+    keep working; a batch tells it apart to report the identifier as not resolved.
+    """
+
+
 #: The match source of a work OpenAlex returned for the asked ``doi`` argument, and only that.
 ASKED_DOI_SOURCE = "doi"
 
@@ -1133,6 +1141,10 @@ def save_online_search_result(
 
     The DOI asked for is kept as an alias of the stored paper when OpenAlex
     answered it with another work (``IngestItem.alias_dois``).
+
+    Returns the saved paper row with ``match_source``, ``action``, ``rating``
+    and ``was_in_library`` (the paper was in the Library before this save).
+    Raises `WorkNotResolvedError` when nothing resolved the work.
     """
     action = (action or "add").strip().lower()
     if action not in _ONLINE_SEARCH_ACTION_RATINGS and action != TRACK_ACTION:
@@ -1208,7 +1220,7 @@ def save_online_search_result(
                     or "multi_source"
                 )
             if not pid:
-                raise ValueError(
+                raise WorkNotResolvedError(
                     "Could not resolve the paper — missing OpenAlex match and "
                     "no candidate metadata to fall back on."
                 )
@@ -1226,6 +1238,8 @@ def save_online_search_result(
                 "is not in ALMa: nothing was saved. Save the paper itself (its own DOI or title)."
             )
 
+        # Read before any verdict: was this paper in the Library before this save?
+        was_in_library = paper_actions.state_before_action(db, pid)["status"] == "library"
         now = utcnow().isoformat()
 
         def _stamp_resolved() -> None:
@@ -1252,7 +1266,7 @@ def save_online_search_result(
                     paper_actions.set_reading_status(db, pid, default_reading_status)
             _stamp_resolved()
             row = db.execute("SELECT rating FROM papers WHERE id = ?", (pid,)).fetchone()
-            return pid, ms, int((row["rating"] if row else 0) or 0)
+            return pid, ms, int((row["rating"] if row else 0) or 0), was_in_library
 
         target_rating = _ONLINE_SEARCH_ACTION_RATINGS[action]
         previous = paper_actions.state_before_action(db, pid)
@@ -1319,9 +1333,9 @@ def save_online_search_result(
             action=action,
             source_surface=added_from,
         )
-        return pid, ms, eff
+        return pid, ms, eff, was_in_library
 
-    paper_id, match_source, effective_rating = run_write_unit(
+    paper_id, match_source, effective_rating, was_in_library = run_write_unit(
         db, _persist, label="online_search_save"
     )
 
@@ -1332,4 +1346,5 @@ def save_online_search_result(
     out["match_source"] = match_source
     out["action"] = action
     out["rating"] = effective_rating
+    out["was_in_library"] = was_in_library
     return out
