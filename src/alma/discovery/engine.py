@@ -444,58 +444,68 @@ def _corpus_neighbour_candidates(
     rule the network channels follow).
     """
     import numpy as np
-    from numpy.linalg import norm
+
+    from alma.application.discovery.retrieval.vector import (
+        _score_pool,
+        _top_hits,
+        _unit,
+        _VectorPool,
+    )
+    from alma.core.vector_blob import corpus_vector_buffer
 
     if not sim_module.has_active_embeddings(conn):
         return []
-    centroid = sim_module.compute_embedding_centroid(seed_papers, conn)
+    centroid = _unit(sim_module.compute_embedding_centroid(seed_papers, conn))
     if centroid is None:
-        return []
-
-    centroid_norm = float(norm(centroid))
-    if centroid_norm == 0.0:
         return []
 
     seed_ids = {str(p.get("id") or "") for p in seed_papers}
     model = sim_module.get_active_embedding_model(conn)
-    rows = conn.execute(
-        f"""
-        SELECT p.id, p.title, p.authors, p.year, p.doi, p.url, p.abstract,
-               p.journal, p.cited_by_count, pe.embedding
-        FROM publication_embeddings pe
-        JOIN papers p ON pe.paper_id = p.id
-        WHERE pe.model = ?
-          AND {unjudged_candidate_sql('p')}
-          AND {standalone_paper_sql('p')}
-        """,
-        (model,),
-    ).fetchall()
+    # The papers Discovery may still propose, by their fields only: the
+    # vectors come from the shared float16 buffer of the model (one per vector
+    # generation), not decoded row by row on every request.
+    papers = {
+        str(row["id"]): dict(row)
+        for row in conn.execute(
+            f"""
+            SELECT p.id, p.title, p.authors, p.year, p.doi, p.url, p.abstract,
+                   p.journal, p.cited_by_count
+            FROM publication_embeddings pe
+            JOIN papers p ON pe.paper_id = p.id
+            WHERE pe.model = ?
+              AND {unjudged_candidate_sql('p')}
+              AND {standalone_paper_sql('p')}
+            """,
+            (model,),
+        ).fetchall()
+        if row["id"] and str(row["id"]) not in seed_ids and (row["title"] or "").strip()
+    }
+    buffer = corpus_vector_buffer(conn, model)
+    # Buffer rows of those papers, in buffer order (a zero vector is not in the buffer).
+    index = np.asarray(
+        [position for position, paper_id in enumerate(buffer.keys) if paper_id in papers],
+        dtype=np.int64,
+    )
+    if not len(index):
+        return []
+    pool = _VectorPool(
+        buffer=buffer,
+        rows=index,
+        keys=tuple(buffer.keys[position] for position in index),
+        frontier=None,
+        frontier_metadata=(),
+    )
+    # Cosine of every candidate with the seeds' centroid, the best `limit` first
+    # (equal scores by paper id), as the vector lane scores its pool.
+    [scores] = _score_pool(pool, [centroid])
+    ranked = [
+        (float(scores[position]), papers[paper_id])
+        for paper_id, position in _top_hits(pool, scores, limit)
+    ]
 
-    ranked: list[tuple[float, dict]] = []
-    for row in rows:
-        paper_id = str(row["id"] or "")
-        if not paper_id or paper_id in seed_ids:
-            continue
-        row_dict = dict(row)
-        if not (row_dict.get("title") or "").strip():
-            continue
-        try:
-            from alma.core.vector_blob import decode_vector
-            vec = decode_vector(row["embedding"])
-        except ValueError as exc:
-            # Not a whole float16 vector: this neighbour is skipped, and named.
-            logger.warning("Paper %s has an unreadable stored vector; skipped: %s", paper_id, exc)
-            continue
-        vec_norm = float(norm(vec))
-        if vec_norm == 0.0:
-            continue
-        score = float(np.dot(centroid, vec) / (centroid_norm * vec_norm))
-        ranked.append((score, row_dict))
-
-    ranked.sort(key=lambda pair: pair[0], reverse=True)
     now = utcnow().isoformat()
     out: list[dict] = []
-    for score, row_dict in ranked[:limit]:
+    for score, row_dict in ranked:
         real_paper_id = str(row_dict.get("id") or "").strip()
         out.append(
             {

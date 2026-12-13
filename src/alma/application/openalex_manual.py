@@ -1146,21 +1146,35 @@ def save_online_search_result(
     The DOI asked for is kept as an alias of the stored paper when OpenAlex
     answered it with another work (``IngestItem.alias_dois``).
 
-    Returns the saved paper row with ``match_source``, ``action``, ``rating``
-    and ``was_in_library`` (the paper was in the Library before this save).
-    Raises `WorkNotResolvedError` when nothing resolved the work.
+    Returns the saved paper row with ``match_source``, ``action``, ``rating``,
+    ``was_in_library`` (the paper was in the Library before this save) and
+    ``openalex_error`` (the OpenAlex failure the candidate fallback covered, or
+    None). Raises `WorkNotResolvedError` when nothing resolved the work, and
+    `SourceRequestError` when OpenAlex failed and there is no candidate.
     """
     action = (action or "add").strip().lower()
     if action not in _ONLINE_SEARCH_ACTION_RATINGS and action != TRACK_ACTION:
         raise ValueError(f"Invalid action: {action!r}")
 
-    raw_work, match_source = _resolve_work_from_inputs(
-        openalex_id=openalex_id,
-        doi=doi,
-        link=link,
-        title=title,
-        query=query,
-    )
+    # An OpenAlex failure (a refused key, a rate limit, a 5xx, a malformed
+    # answer) is not "no such work", so without a candidate it still raises.
+    # A save that carries its own metadata (``candidate``) does not need
+    # OpenAlex: it falls back on the candidate, the failure is logged, and the
+    # outcome names it (``openalex_error``).
+    openalex_error: str | None = None
+    try:
+        raw_work, match_source = _resolve_work_from_inputs(
+            openalex_id=openalex_id,
+            doi=doi,
+            link=link,
+            title=title,
+            query=query,
+        )
+    except SourceRequestError as exc:
+        if not candidate:
+            raise
+        logger.warning("OpenAlex failed on a save; saving the candidate's own metadata: %s", exc)
+        raw_work, match_source, openalex_error = None, "not_found", str(exc)
     # Normalization is pure CPU (no network) — fine to do before the unit.
     normalized: dict = _normalize_work(raw_work) if raw_work is not None else {}
 
@@ -1351,4 +1365,5 @@ def save_online_search_result(
     out["action"] = action
     out["rating"] = effective_rating
     out["was_in_library"] = was_in_library
+    out["openalex_error"] = openalex_error
     return out

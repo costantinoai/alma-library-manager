@@ -606,8 +606,9 @@ def health_check(response: Response):
 
     Docker and the deploy script act on the status code. It is 503 for a
     local failure (database, scheduler) and when ALMa cannot reach out at all:
-    the newest outgoing calls, to any provider, all failed to connect (an
-    egress proxy that is stopped, no route, no DNS). That comes from
+    the newest outgoing calls to its built-in providers all failed to connect
+    (an egress proxy that is stopped, no route, no DNS); a plugin's calls are
+    not counted. That comes from
     the outgoing-call ledger (`core.call_log.egress_down`), never from a call
     made here, and one answer from any provider, even a 429 or a 503, keeps it
     200: a provider that is down or slow does not mark ALMa unhealthy.

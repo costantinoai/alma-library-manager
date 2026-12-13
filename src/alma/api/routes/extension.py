@@ -379,6 +379,8 @@ def save_from_extension(
         "reading_status": row.get("reading_status"),
         "destination": destination,
         "match_source": row.get("match_source"),
+        # The OpenAlex failure the page's own metadata covered, or None.
+        "openalex_error": row.get("openalex_error"),
         "added_from": row.get("added_from"),
         "title": row.get("title"),
         # Token the connector echoes back to /undo to reverse this save.

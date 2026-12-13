@@ -631,19 +631,22 @@ def import_upload(
     from alma.application.openalex_manual import resolve_work_for_ingest, save_online_search_result
 
     for hint in hints:
+        lookup_failed = False
         try:
             work, source = resolve_work_for_ingest(
                 openalex_id=hint.openalex_id, doi=hint.doi, title=hint.title
             )
-        except Exception as exc:  # upstream down: try the next hint, report at the end
+        except Exception as exc:  # upstream down: the arXiv record may still name it
             log("resolve", f"Lookup failed for {hint.describe()}: {exc}", level="WARNING")
-            continue
+            work, source, lookup_failed = None, "", True
         # OpenAlex often folds an arXiv preprint into its venue version and has
-        # no record under the arXiv DOI; the arXiv record itself is then the
-        # multi-source candidate the online-save path falls back on.
+        # no record under the arXiv DOI, or it failed above; the arXiv record
+        # itself is then the multi-source candidate the online-save path falls
+        # back on.
         candidate = _arxiv_candidate(hint) if not work else None
         if not work and candidate is None:
-            log("resolve", f"No record found for {hint.describe()}")
+            if not lookup_failed:
+                log("resolve", f"No record found for {hint.describe()}")
             continue
         record = work or candidate
         work_title = str(record.get("title") or "")

@@ -30,6 +30,7 @@ from alma.config import (
     get_semantic_scholar_api_key,
 )
 from alma.core.call_log import (
+    REFUSAL_CAUSES,
     HeldAttempt,
     connection_failure_cause,
     record_attempt,
@@ -270,7 +271,12 @@ def _route_session(session: Any, proxy: str | None) -> None:
     None: the session connects directly. Either way the environment proxy
     variables are never read (``trust_env`` off), so every source leaves the
     same way and a stale ``HTTPS_PROXY`` cannot block some sources while
-    others go straight out.
+    others go straight out. For ``requests``, ``trust_env`` off also skips
+    ``REQUESTS_CA_BUNDLE``, ``CURL_CA_BUNDLE`` and ``.netrc``: ALMa sets and
+    reads none of them (certificates come from the default bundle, keys ride
+    each source's own headers or parameters), so nothing is lost. A setup
+    behind a TLS-intercepting proxy with its own CA would need it passed here
+    explicitly.
 
     ``requests`` follows ``proxies``. libcurl reads the proxy variables itself
     whatever curl_cffi's ``trust_env`` says, and curl_cffi applies a session's
@@ -986,6 +992,11 @@ _POLICIES: dict[str, SourcePolicy] = {
 }
 
 
+#: The names of the built-in sources, the providers ALMa itself calls. A
+#: plugin's source has its own policy outside this table (`client_for_policy`).
+BUILT_IN_SOURCES: frozenset[str] = frozenset(_POLICIES)
+
+
 def seconds_to_next_utc_midnight(now: float | None = None) -> float:
     """Seconds from ``now`` (``time.time()``) to the next 00:00 UTC: where daily quotas reset."""
     current = time.time() if now is None else float(now)
@@ -1117,16 +1128,16 @@ def is_connection_refusal(exc: BaseException) -> bool:
     """Whether ``exc`` says the connection was refused, by a proxy or the host.
 
     A refusal is answered at once by a closed port (an egress proxy that is
-    stopped, a host with nothing listening), so an attempt a second later meets
-    the same closed port: unlike a 503, a reset or a timeout, it is not worth a
-    retry. ``ProxyError`` is any failure to go through the proxy; otherwise the
-    error text is read by :func:`core.call_log.connection_failure_cause`, the
-    one reader of connection-failure texts (``requests``: ``[Errno 111]
-    Connection refused``; curl: ``(7) Failed to connect ... Connection refused``).
+    stopped, a host with nothing listening) or by a proxy rule that denies the
+    host (its CONNECT answered 403), so an attempt a second later meets the
+    same answer: unlike a 503, a reset or a timeout, it is not worth a retry.
+    Every other connection failure (a proxy that could not reach the host, a
+    name that did not resolve, no route to the host) may pass and goes through
+    the retries. The error text is read by
+    :func:`core.call_log.connection_failure_cause`, the one reader of
+    connection-failure texts; its ``REFUSAL_CAUSES`` are the refusals.
     """
-    if isinstance(exc, requests.exceptions.ProxyError):
-        return True
-    return connection_failure_cause(str(exc)) in {"proxy refused", "connection refused"}
+    return connection_failure_cause(str(exc)) in REFUSAL_CAUSES
 
 
 class SourceHttpClient:

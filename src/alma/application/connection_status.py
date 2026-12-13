@@ -31,7 +31,7 @@ server did not answer the question, so they read `cannot_check`, never
 runs at the other end, on no schedule of ours, so all ALMa knows is when it last
 delivered. Those rows are `passive` and read `last_used` or `not_seen`.
 
-**No way out is failing.** When the newest outgoing calls, to any provider,
+**No way out is failing.** When the newest outgoing calls to the built-in providers
 all failed to connect (`core.call_log.egress_down`: the egress proxy stopped,
 no route, no DNS), every provider ALMa asks reads `failing` with that cause:
 nothing it asks can answer, and an old `working` verdict must not stay green
