@@ -17,6 +17,7 @@ import { StepWelcome } from './steps/StepWelcome'
 import { StepVision } from './steps/StepVision'
 import { StepName } from './steps/StepName'
 import { StepConnect } from './steps/StepConnect'
+import { StepBackground } from './steps/StepBackground'
 import { StepIdentity } from './steps/StepIdentity'
 import { StepFollow } from './steps/StepFollow'
 import { StepReact } from './steps/StepReact'
@@ -32,6 +33,7 @@ const STEPS: StepComponent[] = [
   StepVision,
   StepName,
   StepConnect,
+  StepBackground,
   StepIdentity,
   StepFollow,
   StepReact,

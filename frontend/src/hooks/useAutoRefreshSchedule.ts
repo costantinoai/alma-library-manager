@@ -29,11 +29,15 @@ const LABEL: Record<AutoRefreshKind, string> = { feed: 'Feed', discovery: 'Disco
  *
  * Each schedule has one home on its page (Feed header, Discovery header) and
  * onboarding asks about both once; all three go through this hook, so the
- * endpoint, the 6 h fallback and the toast exist once. The Discovery write is
+ * endpoint, the 6 h fallback and the toast exist once (`quiet` drops the
+ * success toast for a caller that reports several saves itself). The Discovery write is
  * a partial update that names only `schedule`, so toggling it never resends
  * the ranking weights.
  */
-export function useAutoRefreshSchedule(kind: AutoRefreshKind) {
+export function useAutoRefreshSchedule(
+  kind: AutoRefreshKind,
+  { quiet = false }: { quiet?: boolean } = {},
+) {
   const queryClient = useQueryClient()
   const queryKey = kind === 'feed' ? ['feed-settings'] : ['discovery-settings']
 
@@ -85,6 +89,8 @@ export function useAutoRefreshSchedule(kind: AutoRefreshKind) {
         errorToast('Saved, but the schedule did not change', saved.rescheduleError)
         return
       }
+      // Onboarding saves several choices at once and says so itself.
+      if (quiet) return
       toast({
         title: saved.enabled ? `${LABEL[kind]} auto-refresh on` : `${LABEL[kind]} auto-refresh off`,
         description: saved.enabled
