@@ -29,7 +29,7 @@ from .retrieval._common import (
 
 #: Bump when the composition or a band threshold (`edge_band`) changes.
 #: v2: every edge slot is ranked; no edge card is drawn at random.
-POLICY_VERSION = "edge-share-fixed-v2"
+POLICY_VERSION = "edge-share-fixed-v3"
 #: What every ranked candidate's `_selection` records, shown or not, in this
 #: order (`observations.ranking_candidate_rows` logs exactly these).
 SELECTION_LOG_FIELDS = (

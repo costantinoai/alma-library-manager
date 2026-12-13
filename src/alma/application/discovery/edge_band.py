@@ -99,18 +99,16 @@ def _graph_relations(candidate: dict) -> tuple[dict[str, int] | None, list[str]]
     return counts, relations
 
 
-def assign_band(candidate: dict, *, branched: bool) -> None:
+def assign_band(candidate: dict) -> None:
     """Stamp ``candidate["edge_band"]`` with its band, reasons and readings.
 
     Parameters
     ----------
     candidate : dict
         A ranked candidate (``score_breakdown.explanation`` and
-        ``exposure_features`` written by the ranker).
-    branched : bool
-        Whether the lens has branches. Without branches the lens is the one unit
-        every card is tied to; with branches a card is tied only when retrieval
-        attributed it to exactly one branch.
+        ``exposure_features`` written by the ranker). Every card is read against
+        the lens's one taste, so a card needs no tie to a single branch to be an
+        edge card.
     """
     semantic, unknown_semantic = _semantic_closeness(candidate)
     graph, relations = _graph_relations(candidate)
@@ -130,17 +128,15 @@ def assign_band(candidate: dict, *, branched: bool) -> None:
         stamp("core", ["semantic_core"])
     elif semantic < SEMANTIC_FLOOR:
         stamp("too_far", ["below_relevance_floor"])
-    elif branched and candidate.get("branch_attribution") != "retrieval_evidence":
-        stamp("unknown", ["no_branch_tie"])
     elif graph is None:
         stamp("unknown", ["graph_unmeasured"])
     elif not relations:
         stamp("unknown", ["no_adjacency"])
     else:
-        stamp("edge", ["semantic_moderate", "branch_tie", *relations])
+        stamp("edge", ["semantic_moderate", *relations])
 
 
-def assign_bands(candidates: Iterable[dict], *, branched: bool) -> None:
+def assign_bands(candidates: Iterable[dict]) -> None:
     """:func:`assign_band` for every candidate of one refresh."""
     for candidate in candidates:
-        assign_band(candidate, branched=branched)
+        assign_band(candidate)

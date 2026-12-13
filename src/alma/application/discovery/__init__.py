@@ -1589,7 +1589,7 @@ def _refresh_lens_recommendations(
     # to its branch and seed-linked citations, never from the weights; the mode
     # fixes how much of the deck goes to edge cards. Probing branches keep their
     # own small budget; a muted one gets no card.
-    assign_bands(eligible_candidates, branched=bool(resolved_branches))
+    assign_bands(eligible_candidates)
     slate, slate_summary = build_slate(
         eligible_candidates,
         limit=max(1, limit),
