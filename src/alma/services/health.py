@@ -1587,6 +1587,23 @@ def assess_authors(conn: sqlite3.Connection) -> dict[str, Any]:
 
     stacked, stacked_ok = _safe_assess("stacked_authorships", _count_stacked_authorships)
 
+    def _count_library_not_kept_current() -> int:
+        # Library authors the upkeep sweep leaves out: one owner, shared with
+        # the sweep's Activity log.
+        from alma.application.followed_authors import count_library_authors_not_kept_current
+
+        return count_library_authors_not_kept_current(conn)
+
+    not_kept, not_kept_ok = _safe_assess(
+        "library_not_kept_current", _count_library_not_kept_current
+    )
+    if not_kept_ok:
+        from alma.application.followed_authors import library_not_kept_current_text
+
+        not_kept_text = library_not_kept_current_text(not_kept)
+    else:
+        not_kept_text = unmeasured_reason(not_kept_ok, what="Library authors not kept current")
+
     # H-7: author buckets use ABSOLUTE-count severity, not a fraction of all
     # authors — "total authors" is dominated by co-authors, so any proportion
     # rounds to ~0% and would mask a real problem. Thresholds reflect meaning:
@@ -1779,6 +1796,21 @@ def assess_authors(conn: sqlite3.Connection) -> dict[str, Any]:
             extra_actions=_AUTHOR_REVIEW_ACTION,
         ),
         _stacked_authorship_dimension(stacked, stacked_ok),
+        _dimension(
+            key="authors.library_not_kept_current",
+            entity="author",
+            label="Library authors not kept current",
+            # A scope the owner chose, not a fault: the whole number is the
+            # known slice (`exhausted`), and nothing is outstanding.
+            count=0 if not_kept_ok else None,
+            total=total,
+            state=DIM_MEASURED if not_kept_ok else DIM_ERROR,
+            severity="ok" if not_kept_ok else "warning",
+            severity_reason=not_kept_text,
+            exhausted=(not_kept or None) if not_kept_ok else None,
+            explanation=not_kept_text,
+            impact="Their saved papers stay; their other works are not pulled.",
+        ),
     ]
 
     by_severity = {s: 0 for s in ("ok", "info", "warning", "critical")}
@@ -1967,7 +1999,9 @@ _HEALTH_AUTHORS_FINGERPRINT_SQL = """
 # 2026.11-3: `authors.needing_papers` counts thin suggestions as the known
 #             slice, not as issues; the view's fingerprint carries the
 #             suggestion rail's build stamp (118 row 17).
-_AUTHOR_HEALTH_LOGIC_VERSION = "2026.11-3"
+# 2026.12-1: `authors.library_not_kept_current` names the Library authors the
+#             upkeep sweep leaves out.
+_AUTHOR_HEALTH_LOGIC_VERSION = "2026.12-1"
 
 
 def _authors_fingerprint_extra(conn: sqlite3.Connection) -> str:

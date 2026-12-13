@@ -28,7 +28,8 @@ Dimensions:
     place monitor health is computed — so this module never re-derives it.
 
 ``corpus``
-    Followed-author historical-backfill states. ``stale`` / ``thin`` /
+    Followed-author historical-backfill states (Health's upkeep sweep also
+    reads the kept-current Library authors through the same builder). ``stale`` / ``thin`` /
     ``failed`` / ``unverified`` are actionable (a Backfill fixes them);
     ``pending`` / ``running`` are informational — queued work is not a
     problem to fix and must never grow a button.
@@ -42,7 +43,12 @@ import sqlite3
 from typing import Any
 
 from alma.application.feed_monitors import author_monitor_can_fetch
-from alma.application.followed_authors import get_followed_author_backfill_status
+from alma.application.followed_authors import (
+    UPKEEP_FOLLOWED,
+    UPKEEP_LIBRARY,
+    get_followed_author_backfill_status,
+    library_upkeep_identities_sql,
+)
 from alma.core.sql_helpers import table_exists
 from alma.core.utils import ordered_pair
 from alma.services import health as health_service
@@ -128,20 +134,67 @@ def monitor_attention_rows(monitors: list[dict[str, Any]]) -> list[dict[str, Any
 # ── corpus backfills ────────────────────────────────────────────────────────
 
 
+def _upkeep_members_sql(include_library: bool) -> str:
+    """SELECT of the authors whose historical corpus is kept current.
+
+    Each row is ``(id, name, works_count, scope)``. Followed authors with an
+    OpenAlex id are always members. With ``include_library``, the kept-current
+    Library authors are members too (``library_upkeep_identities_sql``: not
+    followed, named on enough saved papers): one ``authors`` row per OpenAlex
+    identity (the lowest id), not removed. An author with no OpenAlex id is
+    left out: no backfill can run for them, and their identity row owns the fix.
+    """
+    followed = f"""
+        SELECT a.id, a.name, COALESCE(a.works_count, 0) AS works_count, '{UPKEEP_FOLLOWED}' AS scope
+        FROM authors a
+        JOIN followed_authors fa ON fa.author_id = a.id
+        WHERE COALESCE(TRIM(a.openalex_id), '') <> ''
+    """
+    if not include_library:
+        return followed
+    # SQLite takes the bare columns name and works_count from the row that
+    # gives MIN(a.id), so each identity is read from one author row.
+    library = f"""
+        SELECT MIN(a.id) AS id, a.name, COALESCE(a.works_count, 0) AS works_count, '{UPKEEP_LIBRARY}' AS scope
+        FROM authors a
+        WHERE COALESCE(TRIM(a.openalex_id), '') <> ''
+          AND COALESCE(a.status, '') <> 'removed'
+          AND lower(trim(a.openalex_id)) IN (
+              SELECT author_oid FROM ({library_upkeep_identities_sql()})
+          )
+        GROUP BY lower(trim(a.openalex_id))
+    """
+    return f"{followed} UNION ALL {library}"
+
+
 def corpus_backfill_rows(
     db: sqlite3.Connection,
+    *,
+    include_library: bool = False,
 ) -> tuple[dict[str, int], list[dict[str, Any]]]:
-    """Classify every followed author's historical-backfill state.
+    """Classify the historical-backfill state of every kept-current author.
 
-    Returns ``(state_counts, rows)`` where ``state_counts`` tallies ALL
-    states (fresh/running/pending/stale/thin/failed/unverified — the
-    uncapped truth for summary counters) and ``rows`` lists the authors in
-    a non-fresh state (actionable + informational), shaped as the
-    diagnostics ``corpus_health`` entries.
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        Open database connection.
+    include_library : bool
+        False (the Authors page and Health's followed-author summary): followed
+        authors only. True (Health's upkeep sweep and its pending count): the
+        kept-current Library authors who have a row are added, each row marked
+        with ``scope`` so callers count the two kinds apart.
 
-    An author with no OpenAlex id is left out: no backfill can run for them, and
-    their identity row owns the fix.
+    Returns
+    -------
+    tuple of (dict, list)
+        ``state_counts`` tallies ALL states (fresh/running/pending/stale/thin/
+        failed/unverified — the uncapped truth for summary counters) and
+        ``rows`` lists the authors in a non-fresh state (actionable +
+        informational), shaped as the diagnostics ``corpus_health`` entries
+        plus their ``scope``.
 
+    Notes
+    -----
     Background-publication counts are pre-computed in one grouped query —
     the per-author helper would otherwise re-issue the same heavy 3-way
     JOIN per author (an N+1 that ran the diagnostics tab into ~60 s on a
@@ -157,43 +210,36 @@ def corpus_backfill_rows(
         "unverified": 0,
     }
     rows: list[dict[str, Any]] = []
-    followed_rows = db.execute(
-        """
-        SELECT a.id, a.name, COALESCE(a.works_count, 0) AS works_count
-        FROM authors a
-        JOIN followed_authors fa ON fa.author_id = a.id
-        WHERE COALESCE(TRIM(a.openalex_id), '') <> ''
-        ORDER BY a.name
-        """
-    ).fetchall()
+    members_sql = _upkeep_members_sql(include_library)
+    member_rows = db.execute(f"SELECT * FROM ({members_sql}) ORDER BY name").fetchall()
 
     bg_counts: dict[str, int] = {}
     library_counts: dict[str, int] = {}
-    if followed_rows:
+    if member_rows:
         bg_rows = db.execute(
-            """
-            SELECT a.id AS author_id, p.status = 'library' AS in_library, COUNT(DISTINCT p.id) AS c
-            FROM authors a
-            JOIN followed_authors fa ON fa.author_id = a.id
+            f"""
+            SELECT m.id AS author_id, p.status = 'library' AS in_library, COUNT(DISTINCT p.id) AS c
+            FROM ({members_sql}) m
+            JOIN authors a ON a.id = m.id
             JOIN publication_authors pa
               ON lower(a.openalex_id) = lower(pa.openalex_id)
-             AND a.openalex_id IS NOT NULL
-             AND TRIM(a.openalex_id) <> ''
             JOIN papers p ON p.id = pa.paper_id
-            GROUP BY a.id, in_library
+            GROUP BY m.id, in_library
             """
         ).fetchall()
         for r in bg_rows:
             target = library_counts if r["in_library"] else bg_counts
             target[str(r["author_id"])] = int(r["c"] or 0)
 
-    for row in followed_rows:
+    for row in member_rows:
         author_id = str(row["id"] or "").strip()
         if not author_id:
             continue
+        scope = str(row["scope"])
         status = get_followed_author_backfill_status(
             db,
             author_id,
+            scope=scope,
             works_count=int(row["works_count"] or 0),
             background_publications=bg_counts.get(author_id, 0),
             library_publications=library_counts.get(author_id, 0),
@@ -206,6 +252,7 @@ def corpus_backfill_rows(
                 {
                     "author_id": author_id,
                     "author_name": str(row["name"] or "").strip() or author_id,
+                    "scope": scope,
                     "state": state,
                     "detail": str(status.get("detail") or "").strip() or None,
                     "background_publications": int(status.get("background_publications") or 0),
