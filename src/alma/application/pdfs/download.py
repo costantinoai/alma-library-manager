@@ -48,8 +48,6 @@ from alma.core.http_sources import describe_transport_error, iter_body
 from alma.core.redaction import redact_sensitive_text
 from alma.core.url_safety import (
     MAX_URL_CHARS,
-    AddressUnresolvedError,
-    UnsafeUrlError,
     clean_remote_text,
     safe_charset,
 )
@@ -165,13 +163,11 @@ def _open(candidate: PdfCandidate):
             timeout=DOWNLOAD_TIMEOUT,
             max_retries=1,
         )
-    except AddressUnresolvedError as exc:
-        # The name did not resolve: down, or a DNS that blocks it. Nothing was
-        # refused and no bot check was seen, so it is unreachable.
-        return DownloadResult(Outcome.ERROR, detail=describe_transport_error(exc), final_url=candidate.url)
-    except UnsafeUrlError as exc:
-        return DownloadResult(Outcome.BLOCKED, detail=str(exc), final_url=candidate.url)
     except Exception as exc:  # noqa: BLE001 — transport failure is an outcome
+        # No bot check was seen, so this is never BLOCKED. A name that does not
+        # resolve, an address ALMa's check refused (private, an unusual port)
+        # and a dropped connection each get their own words from
+        # describe_transport_error.
         return DownloadResult(Outcome.ERROR, detail=describe_transport_error(exc), final_url=candidate.url)
     return response, str(response.url or candidate.url)
 

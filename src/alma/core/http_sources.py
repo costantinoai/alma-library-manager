@@ -1854,7 +1854,15 @@ def describe_transport_error(exc: BaseException) -> str:
     line, a stored attempt), so every source reports the same failure the same
     way instead of leaking a raw curl / urllib3 message.
     """
+    from alma.core.url_safety import AddressUnresolvedError, UnsafeUrlError
+
     raw = redact_sensitive_text(str(exc)).strip()
+    if isinstance(exc, UnsafeUrlError) and not isinstance(exc, AddressUnresolvedError):
+        # ALMa's own address check refused the request before anything was
+        # sent (a private address, an unusual port, a malformed URL). Its
+        # message is ALMa's own words, never the URL, so the reason is kept.
+        reason = raw.removeprefix("Refused:").strip()
+        return f"refused — the address is private or not allowed ({reason})"
     lowered = f"{type(exc).__name__} {raw}".lower()
     for needles, words in _TRANSPORT_FAILURES:
         if any(needle in lowered for needle in needles):
