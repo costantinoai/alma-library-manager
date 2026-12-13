@@ -420,6 +420,7 @@ def signal_impact(conn: sqlite3.Connection) -> dict[str, Any]:
 
     # A failed outcome read raises: the route answers it as an error, never as
     # an empty report.
+    from alma.application.discovery import signal_tuning
     from alma.application.recommendation_outcomes import build_recommendation_outcomes
 
     for rec in build_recommendation_outcomes(conn):
@@ -521,16 +522,7 @@ def signal_impact(conn: sqlite3.Connection) -> dict[str, Any]:
         # rather than behind a second route because the pair is the point: a
         # signal whose marginal and partial coefficients disagree is reading a
         # confound, and that is only visible when both are on screen together.
-        "tuning": _signal_tuning_or_none(conn),
+        # A sample too small to fit reads as `fitted: false` inside the payload;
+        # a store that cannot be read raises, like the outcome read above.
+        "tuning": signal_tuning.signal_tuning(conn),
     }
-
-
-def _signal_tuning_or_none(conn: sqlite3.Connection) -> dict[str, Any] | None:
-    """Attach the multivariate fit, but never let it take the report down."""
-    from alma.application.discovery.signal_tuning import signal_tuning
-
-    try:
-        return signal_tuning(conn)
-    except Exception as exc:  # noqa: BLE001 — the marginal report stands alone
-        logger.warning("Failed to compute signal tuning: %s", exc)
-        return None
