@@ -69,7 +69,6 @@ OPENALEX_WORKS_FIELDS_KEY = (
     "openalex_works:"
     + hashlib.sha1(_WORKS_SELECT_FIELDS.encode("utf-8")).hexdigest()[:12]
 )
-TERMINAL_STATUSES = {"enriched", "unchanged", "terminal_no_match"}
 RETRYABLE_STATUS = "retryable_error"
 # The S2 row's `fields_key`: a row written for another field set is asked again.
 S2_FIELDS_KEY = "s2_paper_v1"

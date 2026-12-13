@@ -171,7 +171,7 @@ Declared operations that run once. Each runs as a background job with an Activit
 
 ## Per-lens controls
 
-Stored on each row of `discovery_lenses`. Written by `PUT /api/v1/lenses/{id}` and, for pin and mute, by `apply_branch_control_action`. Boost merged into Pin on 2026-12-13 (migration 83 turned stored boosts into pins).
+Stored on each row of `discovery_lenses`. Written by `PUT /api/v1/lenses/{id}`, pin and mute included. Boost merged into Pin on 2026-12-13 (migration 83 turned stored boosts into pins).
 
 <!-- inventory: lens -->
 | Control | Defined in | Default | Read by | Controls | Calibrate | Exposed | Status |
@@ -612,7 +612,6 @@ Registered in `setup_scheduler`. Network jobs also pass `scheduled_network_refus
 | `FEED_STALE_AFTER` | `src/alma/application/home_status.py` | `timedelta(days=2)` | `_feed` | Age at which the Feed pill warns. | Home pill. | nowhere | live |
 | `LENS_STALE_AFTER` | `src/alma/application/home_status.py` | `timedelta(days=7)` | `_discovery` | Age at which the Discovery pill warns. | Home pill. | nowhere | live |
 | `EMBEDDINGS_READY_THRESHOLD` | `src/alma/services/health.py` | `80.0` | `assess_corpus`, `embedding_coverage`, `home_status._embeddings` | Coverage at which Health calls embeddings ready and Home's pill is calm. | Health embedding coverage. | nowhere | live |
-| `MAP_GAP_TOLERANCE_PCT` | `src/alma/application/home_status.py` | `5.0` | Nothing | Leftover from the map. | no measure | nowhere | no-op |
 | `_QUEUED_STATE_THRESHOLD` | `src/alma/services/health.py` | `0.9` | `assess_corpus` | Share of a gap never attempted for it to read as queued instead of warning. | Health page. | nowhere | live |
 | `LOW_CONFIDENCE_IMPORT_TITLE_THRESHOLD` | `src/alma/library/importer.py` | `0.7` | `_should_stage_import` | Title confidence below which an import stays staged. | Imports staged for review. | nowhere | live |
 | `DEFAULT_LIBRARY_RATING` | `src/alma/application/library.py` | `3` | `add_to_library` | Rating of a plain save. | no measure | nowhere | live |

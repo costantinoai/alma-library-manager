@@ -418,7 +418,7 @@ def compute_preference_profile(
 
     # -- Feedback centroid from the papers you rated up --
     # Structured per-author / per-topic / per-venue / per-keyword / per-tag
-    # signal flows through `load_projected_paper_signals` instead — the
+    # signal flows through `cached_projected_paper_signals` instead — the
     # `_incorporate_feedback` now produces only the positive embedding
     # centroid. Explicit negative preference stays in the structured
     # projection; visibility-only dismissals never enter either path.
@@ -469,7 +469,7 @@ def _incorporate_feedback(
     `measure_candidate`'s `feedback_adj` via cosine similarity.
 
     Explicit negative preference flows through the structured projection
-    (`load_projected_paper_signals`) and the negative taste documents; a
+    (`cached_projected_paper_signals`) and the negative taste documents; a
     visibility-only dismiss must never become a global negative centroid, so
     the second value is always None.
 

@@ -89,7 +89,6 @@ from .lens_crud import (
     _paper_dismissal_scores,
     _parse_action_datetime,
     _resolve_lens_branch_controls,
-    apply_branch_control_action,
     count_new_discovery_recommendations,
     create_lens,
     default_channel_weights,
