@@ -353,7 +353,11 @@ def _read_taste_fingerprint(conn: sqlite3.Connection, queries: tuple[str, ...]) 
     for sql in queries:
         try:
             parts.append(tuple(conn.execute(sql).fetchone() or ()))
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            # A table that does not exist yet fingerprints as None; any other
+            # store error raises, so no cache is kept on a read that failed.
+            if not is_missing_table(exc):
+                raise
             parts.append(None)
     return tuple(parts)
 
@@ -381,7 +385,11 @@ def corpus_growth_fingerprint(conn: sqlite3.Connection) -> tuple:
     for table in _CORPUS_GROWTH_TABLES:
         try:
             parts.append(conn.execute(f"SELECT MAX(rowid) FROM {table}").fetchone()[0])
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            # A table that does not exist yet fingerprints as None; any other
+            # store error raises, so no cache is kept on a read that failed.
+            if not is_missing_table(exc):
+                raise
             parts.append(None)
     return tuple(parts)
 
@@ -651,10 +659,9 @@ def standalone_paper_sql_for_db(
     minimal ``papers`` tables; in those contexts there is no child axis to
     filter, so every row is treated as standalone.
     """
-    try:
-        columns = {str(row[1]) for row in conn.execute(f"PRAGMA table_info({table})")}
-    except sqlite3.OperationalError:
-        columns = set()
+    # PRAGMA table_info lists no columns for a table that does not exist, so
+    # the only error left is a store that cannot answer, and that raises.
+    columns = {str(row[1]) for row in conn.execute(f"PRAGMA table_info({table})")}
     required = {"canonical_paper_id", "parent_paper_id", "component_type"}
     clause = standalone_paper_sql(alias) if required.issubset(columns) else "1=1"
     return f" AND {clause}" if leading_and else clause

@@ -47,6 +47,7 @@ from alma.application import materialized_views as mv
 from alma.application.discovery.frontier import DEFAULT_BUILD_LIMIT as FRONTIER_WINDOW
 from alma.core.author_identity import author_operation_key
 from alma.core.operations.batch_outcome import batch_outcome
+from alma.core.sql_helpers import is_missing_table
 from alma.core.time import utcnow, utcnow_aware
 from alma.services import health as health_service
 from alma.services.maintenance_contracts import (
@@ -1643,8 +1644,12 @@ def _read_raw_setting(conn: sqlite3.Connection, key: str) -> str | None:
         row = conn.execute(
             "SELECT value FROM discovery_settings WHERE key = ?", (key,)
         ).fetchone()
-    except sqlite3.OperationalError:
-        return None
+    except sqlite3.OperationalError as exc:
+        # Only a store without the table yet reads as "unset"; a locked or
+        # broken store raises instead of turning a user's setting off.
+        if is_missing_table(exc):
+            return None
+        raise
     if row is None:
         return None
     return row["value"] if isinstance(row, sqlite3.Row) else row[0]
@@ -2280,8 +2285,12 @@ def _last_run(conn: sqlite3.Connection, operation_key: str) -> dict[str, Any] | 
             """,
             (operation_key,),
         ).fetchone()
-    except sqlite3.OperationalError:
-        return None
+    except sqlite3.OperationalError as exc:
+        # No operation_status table yet means "never ran"; any other store
+        # error raises rather than reading as "never ran".
+        if is_missing_table(exc):
+            return None
+        raise
     if row is None:
         return None
     started = str(row["started_at"] or "")
@@ -2328,8 +2337,12 @@ def _last_success_at(conn: sqlite3.Connection, operation_key: str) -> str | None
             """,
             (operation_key,),
         ).fetchone()
-    except sqlite3.OperationalError:
-        return None
+    except sqlite3.OperationalError as exc:
+        # No operation_status table yet means "never ran"; any other store
+        # error raises rather than reading as "never ran".
+        if is_missing_table(exc):
+            return None
+        raise
     if row is None:
         return None
     return str(row["at"] or "") or None
@@ -2583,7 +2596,11 @@ def background_api_budget(conn: sqlite3.Connection) -> dict[str, Any]:
                 last_pause = record
             if last_abort is not None and last_pause is not None:
                 break
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        # No operation_status table yet: no op has ever paused or aborted.
+        # Any other store error raises rather than reading as "none".
+        if not is_missing_table(exc):
+            raise
         last_abort = None
         last_pause = None
 

@@ -52,6 +52,7 @@ from alma.core.concurrency import enter_job_fanout
 from alma.core.db_write import save_stray_write, write_section
 from alma.core.operations.batch_outcome import settle_batch_fields
 from alma.core.redaction import redact_sensitive_data, redact_sensitive_text
+from alma.core.sql_helpers import is_missing_table
 from alma.core.time import machine_now, utcnow
 from alma.core.utils import json_dumps_safe
 
@@ -596,7 +597,8 @@ def _row_to_status(row: sqlite3.Row) -> dict:
     if result_json:
         try:
             out["result"] = json.loads(result_json)
-        except Exception:
+        except ValueError:
+            # A result that is not JSON is shown as the text it is.
             out["result"] = result_json
     meta_json = row["metadata_json"]
     if meta_json:
@@ -604,8 +606,9 @@ def _row_to_status(row: sqlite3.Row) -> dict:
             meta = json.loads(meta_json)
             if isinstance(meta, dict):
                 out.update(meta)
-        except Exception:
-            pass
+        except ValueError:
+            # Metadata that is not JSON adds no fields; the row itself stands.
+            logger.warning("Job %s has metadata that is not JSON; shown without it", out.get("job_id"))
     return redact_sensitive_data(out)
 
 
@@ -1495,8 +1498,12 @@ def active_job_namespaces(
             "SELECT operation_key, status, result_json FROM operation_status "
             "WHERE status IN ('queued', 'scheduled', 'running', 'cancelling')"
         ).fetchall()
-    except sqlite3.OperationalError:
-        return set(), 0
+    except sqlite3.OperationalError as exc:
+        # No operation_status table yet: nothing is active. Any other store
+        # error raises; read as "nothing active" it would admit a second job.
+        if is_missing_table(exc):
+            return set(), 0
+        raise
     exclude = str(exclude_operation_key or "")
     now = utcnow()
     namespaces: set[str] = set()
@@ -1533,8 +1540,12 @@ def active_user_facing_jobs(
             "SELECT operation_key, trigger_source FROM operation_status "
             "WHERE status IN ('queued', 'scheduled', 'running', 'cancelling')"
         ).fetchall()
-    except sqlite3.OperationalError:
-        return 0
+    except sqlite3.OperationalError as exc:
+        # No operation_status table yet: nothing is active. Any other store
+        # error raises; read as "nothing active" it would admit a second job.
+        if is_missing_table(exc):
+            return 0
+        raise
     exclude = str(exclude_operation_key or "")
     total = 0
     for row in rows:
@@ -3274,8 +3285,12 @@ def drain_pending_hydration_periodic() -> dict | None:
                     ).fetchone()[0]
                     or 0
                 )
-            except sqlite3.OperationalError:
-                return 0
+            except sqlite3.OperationalError as exc:
+                # A ledger table not created yet holds no pending rows; any
+                # other store error raises instead of reading as "drained".
+                if is_missing_table(exc):
+                    return 0
+                raise
 
         # 41.4: retire pending ledger rows for papers that have nothing left to
         # hydrate BEFORE counting, so a fully-satisfied ledger stops scheduling
@@ -3316,12 +3331,9 @@ def drain_pending_hydration_periodic() -> dict | None:
         # S2→local — "abstract recovery first". Reuse the runner's own candidate
         # count (excludes the exhausted floor → reaches 0 when converged);
         # short-circuit so the fuller scan only runs once the ledger is drained.
-        try:
-            from alma.services.corpus_rehydrate import count_corpus_metadata_candidates
+        from alma.services.corpus_rehydrate import count_corpus_metadata_candidates
 
-            metadata_work = bool(papers_pending) or count_corpus_metadata_candidates(conn) > 0
-        except Exception:
-            metadata_work = bool(papers_pending)
+        metadata_work = bool(papers_pending) or count_corpus_metadata_candidates(conn) > 0
         # The paper/author sweeps and the S2 re-arm below talk to providers; the
         # local-fill convergence at the end does not. Ask the admission gate once
         # for the network branches only. No budget here: each sweep already stops
@@ -3608,7 +3620,8 @@ def get_job_logs_page(
     # In-memory fallback uses an offset cursor against newest-first slices.
     try:
         offset = int(before_id or 0)
-    except Exception:
+    except (TypeError, ValueError):
+        # A cursor that is not a number starts the page from the newest entry.
         offset = 0
     reversed_entries = list(reversed(entries))
     page_rev = reversed_entries[offset : offset + safe_limit + 1]
@@ -3885,7 +3898,15 @@ def defer_job(
                 delay = get_idle_wait_seconds(conn)
             finally:
                 conn.close()
-        except Exception:
+        except sqlite3.Error as exc:
+            # The pause must still book its resume: when the configured idle
+            # wait cannot be read, the shipped wait is used and the log says so.
+            logger.warning(
+                "Job %s: idle wait unreadable (%s); resuming after the default %ss",
+                job_id,
+                exc,
+                _DEFAULT_RESUME_DELAY_SECONDS,
+            )
             delay = _DEFAULT_RESUME_DELAY_SECONDS
     resume_at = utcnow() + timedelta(seconds=max(1.0, float(delay)))
     payload = dict(result or {})
