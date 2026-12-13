@@ -86,6 +86,10 @@ CANDIDATE_MAX_AGE_DAYS = 90
 REPLAY_TOP = 10
 
 OPERATION_KEY = "discovery.adaptive_weights"
+#: The decisions that change the weights a lens ranks with. A run with none of
+#: them (every unit held or stale) ends ``noop``, which Activity folds away:
+#: the learner is shown only when something moves, reverts or expires.
+CHANGE_DECISIONS = ("moved", "reverted", "expired")
 
 
 @dataclass(frozen=True)
@@ -878,7 +882,12 @@ def update_lens_weights(
 def run_weight_update(
     db: sqlite3.Connection, lens_id: str, *, now: datetime | None = None, ctx: Any = None
 ) -> dict[str, Any]:
-    """The operation body: one learner run for a lens, logged step by step."""
+    """The operation body: one learner run for a lens, logged step by step.
+
+    The result's ``status`` is ``completed`` when a unit's weights changed
+    (:data:`CHANGE_DECISIONS`) and ``noop`` otherwise; both carry the counts
+    and reasons. A failure raises, so its row ends ``failed``.
+    """
     from alma.discovery.scoring import load_settings
 
     decisions = update_lens_weights(
@@ -894,7 +903,9 @@ def run_weight_update(
     outcome = Counter(item.decision for item in decisions)
     reasons = Counter(item.reason for item in decisions)
     summary = ", ".join(f"{count} {name}" for name, count in sorted(outcome.items())) or "no unit"
+    changed = any(item.decision in CHANGE_DECISIONS for item in decisions)
     return {
+        "status": "completed" if changed else "noop",
         "message": f"Ranking weights: {summary}",
         "lens_id": lens_id,
         "decisions": dict(outcome),
@@ -922,7 +933,8 @@ def schedule_weight_update(
 ) -> None:
     """Queue the learner as a child of the lens refresh, after its write lock.
 
-    Nothing is queued for a lens nobody judged, so it makes no Activity row.
+    Nothing is queued for a lens nobody judged, so it makes no Activity row;
+    a run that changes nothing ends ``noop`` (:func:`run_weight_update`).
     """
     if not lens_has_weight_evidence(db, lens_id):
         return
