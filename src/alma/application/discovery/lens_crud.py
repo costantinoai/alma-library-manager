@@ -27,6 +27,7 @@ from alma.application import library as library_app
 from alma.application import paper_actions
 from alma.application.signal_projection import load_last_save_rowids
 from alma.core.db_write import commit_unless_gated, run_write_unit
+from alma.core.operations.activity import latest_completed_window
 from alma.core.paper_groups import resolve_action_paper_id
 from alma.core.scoring_math import age_decay, clamp, safe_div
 from alma.core.settings_helpers import upsert_discovery_setting
@@ -40,8 +41,6 @@ from alma.core.time import utcnow
 from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
 
 logger = logging.getLogger(__name__)
-
-_clamp = clamp  # D-3: canonical clamp under the legacy local name
 
 
 VALID_CONTEXT_TYPES = {"library_global", "collection", "topic_keyword", "tag"}
@@ -60,33 +59,12 @@ DEFAULT_CHANNEL_WEIGHTS: dict[str, dict[str, float]] = {
 def latest_discovery_refresh_window(
     db: sqlite3.Connection,
 ) -> tuple[str | None, str | None]:
-    """Return window for latest successful Discovery refresh."""
-    try:
-        row = db.execute(
-            """
-            SELECT started_at, finished_at
-            FROM operation_status
-            WHERE status IN ('completed', 'noop')
-              AND COALESCE(started_at, '') <> ''
-              AND COALESCE(finished_at, '') <> ''
-              AND (
-                operation_key LIKE 'discovery.lens.refresh:%'
-                OR operation_key IN (
-                  'discovery.refresh_periodic',
-                  'discovery.refresh_recommendations'
-                )
-              )
-            ORDER BY finished_at DESC
-            LIMIT 1
-            """
-        ).fetchone()
-    except sqlite3.OperationalError as exc:
-        if not is_missing_table(exc):
-            raise
-        return None, None
-    if not row:
-        return None, None
-    return str(row["started_at"] or "").strip() or None, str(row["finished_at"] or "").strip() or None
+    """Return window for latest successful Discovery refresh (any lens or the periodic run)."""
+    return latest_completed_window(
+        db,
+        ("discovery.refresh_periodic", "discovery.refresh_recommendations"),
+        ("discovery.lens.refresh:",),
+    )
 
 
 def count_new_discovery_recommendations(db: sqlite3.Connection) -> int:
@@ -704,72 +682,6 @@ def update_lens(
     return get_lens(db, lens_id)
 
 
-def apply_branch_control_action(
-    db: sqlite3.Connection,
-    *,
-    branch_id: str,
-    action: str,
-) -> dict[str, Any]:
-    """Apply one branch control action across lenses that emitted this branch."""
-    branch_id = str(branch_id or "").strip()
-    action = str(action or "").strip().lower()
-    if not branch_id:
-        raise ValueError("branch_id is required")
-
-    if action == "cool":
-        action = "mute"
-    if action not in {"pin", "mute", "reset"}:
-        raise ValueError(f"Unsupported branch action: {action}")
-
-    # The identity table owns "which lens has this branch". Recommendations alone
-    # cannot answer it: a branch can exist with none attributed to it, and an
-    # action on it must not silently match nothing. Historic branch ids predate
-    # the table, so recommendations remain the second source.
-    lens_rows = db.execute(
-        f"""
-        SELECT lens_id FROM discovery_branches WHERE id = ?
-        UNION
-        SELECT r.lens_id
-        FROM recommendations r
-        JOIN papers p ON p.id = r.paper_id
-        WHERE r.branch_id = ?
-          AND COALESCE(r.lens_id, '') <> ''
-          AND {standalone_paper_sql('p')}
-        """,
-        (branch_id, branch_id),
-    ).fetchall()
-    lens_ids = [str(row["lens_id"] or "").strip() for row in lens_rows if str(row["lens_id"] or "").strip()]
-    updated_lenses: list[str] = []
-
-    for lens_id in lens_ids:
-        lens = get_lens(db, lens_id)
-        if lens is None:
-            continue
-        controls = _normalize_branch_controls(lens.get("branch_controls"))
-        pinned = [item for item in controls.get("pinned") or [] if item != branch_id]
-        muted = [item for item in controls.get("muted") or [] if item != branch_id]
-
-        if action == "pin":
-            pinned.append(branch_id)
-        elif action == "mute":
-            muted.append(branch_id)
-
-        next_controls = {
-            **controls,
-            "pinned": pinned,
-            "muted": muted,
-        }
-        update_lens(db, lens_id, branch_controls=next_controls)
-        updated_lenses.append(lens_id)
-
-    return {
-        "branch_id": branch_id,
-        "action": action,
-        "matched_lenses": len(lens_ids),
-        "updated_lenses": updated_lenses,
-    }
-
-
 # Auto-weight tuning constants. The weight is a continuous multiplier on
 # branch retrieval budget derived from explicit Discovery preference verdicts.
 #
@@ -845,7 +757,7 @@ def _compute_branch_auto_weight(
         weight = 1.0 + (smoothed_share - 0.5) * 2.0 * (_AUTO_WEIGHT_CEIL - 1.0)
     else:
         weight = 1.0 - (0.5 - smoothed_share) * 2.0 * (1.0 - _AUTO_WEIGHT_FLOOR)
-    weight = round(_clamp(weight, _AUTO_WEIGHT_FLOOR, _AUTO_WEIGHT_CEIL), 3)
+    weight = round(clamp(weight, _AUTO_WEIGHT_FLOOR, _AUTO_WEIGHT_CEIL), 3)
 
     raw_share = weighted_positive / weighted_total if weighted_total > 0 else 0.0
     if raw_total < 3:
@@ -1299,7 +1211,7 @@ def _normalize_branch_controls(raw: dict | None) -> dict[str, Any]:
     res_raw = value.get("resolution")
     if res_raw is not None:
         try:
-            out["resolution"] = round(_clamp(float(res_raw), 0.5, 3.0), 3)
+            out["resolution"] = round(clamp(float(res_raw), 0.5, 3.0), 3)
         except (TypeError, ValueError):
             out["resolution"] = None
 

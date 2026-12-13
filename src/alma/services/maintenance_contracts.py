@@ -12,7 +12,6 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
-from threading import Lock
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -184,36 +183,6 @@ class MaintenanceRunPlan:
 def fingerprint_plan(payload: dict[str, Any]) -> str:
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:24]
-
-
-class SharedBudget:
-    """Thread-safe total logical-run budget shared by phases/continuations."""
-
-    def __init__(self, total: int, unit: MaintenanceUnit):
-        self.total = max(0, int(total))
-        self.unit = unit
-        self._claimed = 0
-        self._lock = Lock()
-
-    @property
-    def claimed(self) -> int:
-        with self._lock:
-            return self._claimed
-
-    @property
-    def remaining(self) -> int:
-        with self._lock:
-            return max(0, self.total - self._claimed)
-
-    @property
-    def exhausted(self) -> bool:
-        return self.remaining == 0
-
-    def claim(self, requested: int) -> int:
-        with self._lock:
-            amount = min(max(0, int(requested)), max(0, self.total - self._claimed))
-            self._claimed += amount
-            return amount
 
 
 MaintenanceRunner = Callable[..., dict[str, Any] | None]

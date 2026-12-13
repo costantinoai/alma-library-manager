@@ -48,7 +48,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 
 from alma.application.signal_projection import cached_projected_feedback_profile
-from alma.core.scoring_math import clamp as _clamp
+from alma.core.scoring_math import clamp
 from alma.core.sql_helpers import (
     cached_taste_value,
     is_missing_table,
@@ -172,7 +172,7 @@ class _PaperStats:
 class AuthorSignalContext:
     """Shared, batch-loaded inputs for computing many author signals cheaply.
 
-    Build once via :func:`build_author_signal_context`, then call
+    Build once via :func:`cached_author_signal_context`, then call
     :meth:`signal_for` per author. ``centroid_by_oid`` and
     ``neighborhood_by_oid`` start empty; callers that want the similarity /
     neighborhood components populate them for the OpenAlex IDs they care about
@@ -219,8 +219,7 @@ class AuthorSignalContext:
             if not wanted:
                 return
             try:
-                import numpy as np  # noqa: F401  (presence check; used in decode)
-
+                # The decoder imports numpy, so a missing numpy fails here.
                 from alma.core.vector_blob import decode_vector
             except ImportError:
                 self._centroids_loaded.update(wanted)
@@ -262,7 +261,7 @@ class AuthorSignalContext:
         """Populate ``neighborhood_by_oid`` for the whole corpus, once.
 
         Lazy by design: the graph relations are NOT loaded by
-        :func:`build_author_signal_context` (so a caller that doesn't render
+        :func:`_build_stable_author_signal_context` (so a caller that doesn't render
         the neighborhood component never pays for them). The corrected queries
         ride the schema indexes, so a single corpus-wide pass is a few
         milliseconds — cheaper and simpler than per-oid scoping, and the result
@@ -350,7 +349,7 @@ class AuthorSignalContext:
         # otherwise dilute the renormalized blend for a cold but graph-adjacent
         # author. The "X lib / Y total" detail keeps the raw counts visible.
         if "library" not in exclude and stats and stats.library_count > 0:
-            lib_value = _clamp(stats.library_count / self.max_library_count, 0.0, 1.0)
+            lib_value = clamp(stats.library_count / self.max_library_count, 0.0, 1.0)
             parts.append(("library", lib_value, f"{stats.library_count} lib / {stats.total} total"))
 
         # rating — signed: poorly-rated work is a negative preference.
@@ -358,7 +357,7 @@ class AuthorSignalContext:
         if stats and stats.rating_n > 0:
             avg_rating = stats.rating_sum / stats.rating_n
             if "rating" not in exclude:
-                rat_value = _clamp((avg_rating - 3.0) / 2.0, -1.0, 1.0)
+                rat_value = clamp((avg_rating - 3.0) / 2.0, -1.0, 1.0)
                 parts.append(("rating", rat_value, f"★{avg_rating:.1f}"))
 
         # interaction — the same projected paper-feedback signal discovery uses.
@@ -367,7 +366,7 @@ class AuthorSignalContext:
             if inter is None and name:
                 inter = self.projected_author_name.get(name)
             if inter is not None and abs(inter) > 1e-6:
-                parts.append(("interaction", _clamp(inter, -1.0, 1.0), None))
+                parts.append(("interaction", clamp(inter, -1.0, 1.0), None))
 
         # similarity — author centroid vs Library centroid (embedding signal).
         if "similarity" not in exclude:
@@ -379,7 +378,7 @@ class AuthorSignalContext:
         if "neighborhood" not in exclude:
             nb = self.neighborhood_by_oid.get(oid)
             if nb is not None and nb > 0:
-                parts.append(("neighborhood", _clamp(nb, 0.0, 1.0), None))
+                parts.append(("neighborhood", clamp(nb, 0.0, 1.0), None))
         return stats, avg_rating, parts
 
     def _similarity_value(self, oid: str) -> float | None:
@@ -425,7 +424,7 @@ def _blend_affinity(weighted: list[tuple[float, float]]) -> float:
     affinity = (
         sum(weight * value for weight, value in weighted) / weight_sum if weight_sum > 0 else 0.0
     )
-    return _clamp(affinity, -1.0, 1.0)
+    return clamp(affinity, -1.0, 1.0)
 
 
 def _scale_author_similarity(raw_score: float) -> float | None:
@@ -441,13 +440,13 @@ def _scale_author_similarity(raw_score: float) -> float | None:
         raw = float(raw_score)
     except (TypeError, ValueError):
         return None
-    raw = max(0.0, min(1.0, raw))
+    raw = clamp(raw, 0.0, 1.0)
     if raw <= _AUTHOR_SIMILARITY_FLOOR:
         return None
     span = _AUTHOR_SIMILARITY_CEILING - _AUTHOR_SIMILARITY_FLOOR
     if span <= 0:
         return 1.0
-    return _clamp((raw - _AUTHOR_SIMILARITY_FLOOR) / span, 0.0, 1.0)
+    return clamp((raw - _AUTHOR_SIMILARITY_FLOOR) / span, 0.0, 1.0)
 
 
 def _soft_saturate_count(count: int, *, scale: float) -> float:
@@ -456,7 +455,7 @@ def _soft_saturate_count(count: int, *, scale: float) -> float:
     if n == 0:
         return 0.0
     scale = max(1.0, float(scale))
-    return _clamp(1.0 - math.exp(-n / scale), 0.0, 1.0)
+    return clamp(1.0 - math.exp(-n / scale), 0.0, 1.0)
 
 
 # ---------------------------------------------------------------------------
@@ -708,13 +707,6 @@ def _load_neighborhood(db: sqlite3.Connection) -> dict[str, float]:
         if value > 0:
             out[oid] = value
     return out
-
-
-def build_author_signal_context(db: sqlite3.Connection) -> AuthorSignalContext:
-    """Load the shared inputs needed to compute author signals in batch."""
-    ctx = _build_stable_author_signal_context(db)
-    projected = cached_projected_feedback_profile(db)
-    return replace(ctx, projected_author=projected.author, projected_author_name=projected.author_name)
 
 
 def _build_stable_author_signal_context(db: sqlite3.Connection) -> AuthorSignalContext:

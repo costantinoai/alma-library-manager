@@ -11,11 +11,14 @@ import sqlite3
 import unicodedata
 import urllib.parse
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator, Sequence
+from typing import TypeVar
 
 from alma.core.sql_helpers import is_missing_table
 from alma.core.time import utcnow as utcnow
 from alma.core.time import utcnow_iso as utcnow_iso
+
+T = TypeVar("T")
 
 
 def generate_paper_id() -> str:
@@ -38,6 +41,15 @@ def normalize_text(value: str) -> str:
     Useful for fuzzy title matching, name comparisons, and deduplication.
     """
     return " ".join(re.sub(r"[^a-z0-9]+", " ", (value or "").lower()).split())
+
+
+def lower_collapsed(value: object) -> str:
+    """Lower-case text with every whitespace run collapsed to one space.
+
+    Unlike :func:`normalize_text` it keeps punctuation, so it compares names,
+    venues and identifiers as written. ``None`` reads as the empty string.
+    """
+    return " ".join(str(value or "").lower().split())
 
 
 # Dotless-ı (U+0131) immediately followed by a combining mark (U+0300–U+036F).
@@ -338,6 +350,11 @@ def resolve_existing_paper_id(
 _RESOLVE_CHUNK = 400
 
 
+def ordered_pair(first: str, second: str) -> tuple[str, str]:
+    """The two ids in sorted order, so a pair reads the same in either direction."""
+    return (first, second) if first <= second else (second, first)
+
+
 def sqlite_lower(value: str) -> str:
     """What SQLite's built-in ``lower()`` returns: ASCII letters only are folded."""
     return value.translate(_ASCII_LOWER)
@@ -346,7 +363,15 @@ def sqlite_lower(value: str) -> str:
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
 
-def _chunks(values: list, size: int = _RESOLVE_CHUNK):
+def chunked(values: Sequence[T], size: int = _RESOLVE_CHUNK) -> Iterator[Sequence[T]]:
+    """Consecutive slices of ``values`` of at most ``size`` items, in order.
+
+    The one list chunker, used to keep SQL ``IN (...)`` lists and API batch
+    requests under their size limits.
+    """
+    # A size below one would never advance through the list.
+    if size < 1:
+        raise ValueError(f"chunk size must be at least 1, got {size}")
     for start in range(0, len(values), size):
         yield values[start : start + size]
 
@@ -362,7 +387,7 @@ def _aliased_papers(
     wanted = sorted({key for key in keys if key})
     found: dict[str, str] = {}
     alias_filter = "".join(f" AND p.{clause}" for clause in filters)
-    for chunk in _chunks(wanted):
+    for chunk in chunked(wanted):
         try:
             rows = conn.execute(
                 f"SELECT r.related_doi, p.id FROM paper_relations r JOIN papers p ON p.id = r.paper_id "
@@ -441,7 +466,7 @@ def resolve_existing_paper_ids(
     wanted_oa = sorted({oa for oa, _, _, _ in probes if oa})
     by_oa: dict[str, str] = {}
     by_oa_url: dict[str, str] = {}
-    for chunk in _chunks(wanted_oa, _RESOLVE_CHUNK // 2):
+    for chunk in chunked(wanted_oa, _RESOLVE_CHUNK // 2):
         spellings = chunk + [f"https://openalex.org/{oa}" for oa in chunk]
         rows = conn.execute(
             f"SELECT id, openalex_id FROM papers WHERE openalex_id IN "
@@ -468,7 +493,7 @@ def resolve_existing_paper_ids(
     # Step 2: DOIs, case-insensitive, through the lower(doi) expression index.
     wanted_doi = sorted({doi for i, (_, doi, _, _) in enumerate(probes) if doi and found[i] is None})
     by_doi: dict[str, str] = {}
-    for chunk in _chunks(wanted_doi):
+    for chunk in chunked(wanted_doi):
         rows = conn.execute(
             f"SELECT id, lower(doi) FROM papers WHERE lower(doi) IN "
             f"({','.join(['lower(?)'] * len(chunk))}){filter_sql} ORDER BY rowid",
@@ -507,7 +532,7 @@ def resolve_existing_paper_ids(
     # so a row keyed between the two reads is seen by the second, never by
     # neither (release audit 2026-11-28). A row seen twice counts once.
     seen: set[int] = set()
-    for chunk in _chunks(wanted_years):
+    for chunk in chunked(wanted_years):
         rows = conn.execute(
             f"SELECT rowid, id, title, doi, openalex_id, year FROM papers "
             f"WHERE title_key IS NULL AND year IN ({','.join('?' * len(chunk))}){filter_sql}",
@@ -518,7 +543,7 @@ def resolve_existing_paper_ids(
             if row_key and row[0] not in seen:
                 seen.add(row[0])
                 by_title.setdefault((row[5], row_key), []).append(tuple(row))
-    for chunk in _chunks(wanted_keys):
+    for chunk in chunked(wanted_keys):
         rows = conn.execute(
             f"SELECT rowid, id, title_key, doi, openalex_id, year FROM papers WHERE title_key IN "
             f"({','.join('?' * len(chunk))}){filter_sql}",

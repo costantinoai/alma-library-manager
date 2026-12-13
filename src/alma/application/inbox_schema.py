@@ -48,14 +48,6 @@ from typing import Any, Literal, Protocol, runtime_checkable
 #:                  from ``unresolved`` because this one is worth RETRYING.
 CaptureOutcome = Literal["resolved", "duplicate", "unresolved", "error"]
 
-#: Every outcome value, for validators and CHECK-style assertions.
-CAPTURE_OUTCOMES: tuple[CaptureOutcome, ...] = (
-    "resolved",
-    "duplicate",
-    "unresolved",
-    "error",
-)
-
 
 @dataclass(frozen=True, slots=True)
 class ExtractedIdentifiers:

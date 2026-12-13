@@ -98,3 +98,17 @@ class OperationOutcome:
     message: str | None = None
     result: dict[str, Any] | None = None
     error: dict[str, Any] | None = None
+
+
+def log_job_step(ctx: OperationContext | None, step: str, message: str, **kwargs: Any) -> None:
+    """Log one step of a job on its Activity row, when it runs as an operation.
+
+    Jobs that can also run outside the operation runner (a direct call, a test)
+    take an optional context; without one there is no Activity row and nothing
+    is logged. A failed write raises like any other write: Activity is the
+    record of what the job did, so a lost step is an error, not a debug line.
+    ``kwargs`` are the keyword arguments of :meth:`OperationContext.log_step`
+    (``data``, ``processed``, ``total``).
+    """
+    if ctx is not None:
+        ctx.log_step(step, message, **kwargs)

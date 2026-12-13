@@ -59,7 +59,7 @@ from alma.core.db_write import run_after_gate_release, write_section
 from alma.core.operations.batch_outcome import batch_outcome
 from alma.core.sql_helpers import is_missing_table
 from alma.core.time import utcnow
-from alma.core.utils import normalize_openalex_id, normalize_orcid
+from alma.core.utils import normalize_openalex_id, normalize_orcid, ordered_pair
 
 logger = logging.getLogger(__name__)
 
@@ -484,7 +484,7 @@ def _carried_follow(
         return None
     placeholders = ",".join("?" for _ in alt_ids)
     rows = db.execute(
-        f"SELECT is_owner FROM followed_authors WHERE author_id IN ({placeholders})",  # noqa: S608
+        f"SELECT is_owner FROM followed_authors WHERE author_id IN ({placeholders})",
         alt_ids,
     ).fetchall()
     if not rows:
@@ -1791,15 +1791,10 @@ def _record_merge_candidate(
     return True
 
 
-def _pair(author_id_a: str, author_id_b: str) -> tuple[str, str]:
-    """Canonical (lo, hi) ordering so a rejected/known pair is direction-free."""
-    return (author_id_a, author_id_b) if author_id_a <= author_id_b else (author_id_b, author_id_a)
-
-
 def is_pair_rejected(db: sqlite3.Connection, author_id_a: str, author_id_b: str) -> bool:
     """Did the user permanently reject merging these two? Every detector checks
     this before proposing, so a rejected pair is never resurfaced."""
-    lo, hi = _pair(author_id_a, author_id_b)
+    lo, hi = ordered_pair(author_id_a, author_id_b)
     try:
         row = db.execute(
             "SELECT 1 FROM author_merge_rejections WHERE author_id_lo = ? AND author_id_hi = ? LIMIT 1",
@@ -1822,7 +1817,7 @@ def record_merge_rejection(
 ) -> None:
     """Persist a permanent "these two are NOT the same person" verdict. Idempotent
     (UNIQUE on the canonical pair). Caller holds the writer gate."""
-    lo, hi = _pair(author_id_a, author_id_b)
+    lo, hi = ordered_pair(author_id_a, author_id_b)
     db.execute(
         "INSERT OR IGNORE INTO author_merge_rejections "
         "(id, author_id_lo, author_id_hi, source, reason, rejected_at) "
@@ -1862,7 +1857,7 @@ def reject_author_pair(db: sqlite3.Connection, author_id_a: str, author_id_b: st
 
 def undo_merge_rejection(db: sqlite3.Connection, author_id_a: str, author_id_b: str) -> bool:
     """Forget a "not the same person" verdict. RAW: the caller owns the window."""
-    lo, hi = _pair(author_id_a, author_id_b)
+    lo, hi = ordered_pair(author_id_a, author_id_b)
     cur = db.execute(
         "DELETE FROM author_merge_rejections WHERE author_id_lo = ? AND author_id_hi = ?",
         (lo, hi),

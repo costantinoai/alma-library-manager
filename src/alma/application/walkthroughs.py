@@ -32,6 +32,7 @@ from dataclasses import dataclass
 
 from alma.core.settings_helpers import delete_discovery_settings, upsert_discovery_setting
 from alma.core.time import utcnow
+from alma.discovery.defaults import read_discovery_setting
 
 WELCOME_ID = "welcome"
 
@@ -84,11 +85,8 @@ def _read_record(db: sqlite3.Connection, walkthrough_id: str) -> dict | None:
     read as "no row" and therefore as "pending": a database hiccup must never
     put an overlay on the screen.
     """
-    row = db.execute(
-        "SELECT value FROM discovery_settings WHERE key = ?",
-        (f"{KEY_PREFIX}{walkthrough_id}",),
-    ).fetchone()
-    return None if row is None else json.loads(row[0])
+    stored = read_discovery_setting(db, f"{KEY_PREFIX}{walkthrough_id}")
+    return None if stored is None else json.loads(stored)
 
 
 def _write_record(
@@ -208,19 +206,15 @@ def migrate_walkthrough_state(conn: sqlite3.Connection) -> int:
 
     Called at startup, never from a GET. Returns the number of rows written.
     """
-    completed = conn.execute(
-        "SELECT value FROM discovery_settings WHERE key = ?", (_LEGACY_COMPLETED_KEY,)
-    ).fetchone()
-    completed_at = conn.execute(
-        "SELECT value FROM discovery_settings WHERE key = ?", (_LEGACY_COMPLETED_AT_KEY,)
-    ).fetchone()
+    completed = read_discovery_setting(conn, _LEGACY_COMPLETED_KEY)
+    completed_at = read_discovery_setting(conn, _LEGACY_COMPLETED_AT_KEY)
     if completed is None and completed_at is None:
         return 0
 
     written = 0
-    finished = completed is not None and str(completed[0]).strip().lower() in ("1", "true", "yes")
+    finished = completed is not None and completed.strip().lower() in ("1", "true", "yes")
     if finished:
-        at = str(completed_at[0]) if completed_at is not None else utcnow().isoformat()
+        at = completed_at if completed_at is not None else utcnow().isoformat()
         for walkthrough_id in WALKTHROUGH_VERSIONS:
             if _read_record(conn, walkthrough_id) is not None:
                 continue

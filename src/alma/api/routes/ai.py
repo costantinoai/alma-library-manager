@@ -16,8 +16,9 @@ from alma.api.deps import get_current_user, get_db
 from alma.core.db_write import run_write_unit
 from alma.core.operations.activity import record_foreground_action
 from alma.core.settings_helpers import upsert_discovery_setting
-from alma.core.sql_helpers import is_missing_table, standalone_paper_sql, table_exists
+from alma.core.sql_helpers import standalone_paper_sql, table_exists
 from alma.core.time import utcnow
+from alma.discovery.defaults import read_discovery_setting
 from alma.services.health import embedding_coverage
 
 router = APIRouter(
@@ -82,18 +83,6 @@ _DIST_NAME_MAP = {
     "sklearn": "scikit-learn",
     "umap": "umap-learn",
 }
-
-
-def _read_setting(conn: sqlite3.Connection, key: str, default: str = "") -> str:
-    """Read a single value from the discovery_settings table."""
-    try:
-        row = conn.execute("SELECT value FROM discovery_settings WHERE key = ?", (key,)).fetchone()
-        if row is not None:
-            return row["value"] if isinstance(row, sqlite3.Row) else row[0]
-    except sqlite3.OperationalError as exc:
-        if not is_missing_table(exc):
-            raise
-    return default
 
 
 def _build_dependency_setup_suggestions(
@@ -800,7 +789,7 @@ def _compute_ai_status(db: sqlite3.Connection) -> dict:
             },
         },
         "features": features,
-        "local_model": _read_setting(db, "ai.local_model", DEFAULT_LOCAL_MODEL),
+        "local_model": read_discovery_setting(db, "ai.local_model", DEFAULT_LOCAL_MODEL),
         "dependencies": dependencies,
         "dependency_environment": runtime_python(),
         "dependency_setup_suggestions": _build_dependency_setup_suggestions(

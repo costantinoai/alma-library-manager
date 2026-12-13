@@ -119,6 +119,27 @@ def partial_date_from_text(text: object) -> PartialDate | None:
     return _valid_partial(int(year), int(month) if month else None, int(day) if day else None)
 
 
+def year_from_date_text(value: object) -> int | None:
+    """The year of a source's date text: an ISO timestamp, else its first four digits.
+
+    Returns ``None`` when the text is empty or carries no year: an unknown year
+    stays unknown and is never guessed.
+    """
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    # A full ISO timestamp, a trailing "Z" read as UTC.
+    try:
+        return datetime.fromisoformat(raw.replace("Z", "+00:00")).year
+    except ValueError:
+        pass
+    # A partial date ("2024", "2024-05") or another text that leads with the year.
+    try:
+        return int(raw[:4])
+    except ValueError:
+        return None
+
+
 def machine_now() -> datetime:
     """Return the machine's own clock as an aware UTC ``datetime``.
 

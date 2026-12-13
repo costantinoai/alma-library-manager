@@ -28,6 +28,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from alma.application.pdfs.verify import VERIFY_PAGES
 from alma.core.url_safety import clean_remote_text
 
 WORKER = Path(__file__).with_name("_pdf_worker.py")
@@ -70,7 +71,7 @@ def inspect_pdf(
     path: Path,
     *,
     clean_to: Path | None = None,
-    pages: int = 2,
+    pages: int = VERIFY_PAGES,
     timeout: float = WORKER_TIMEOUT,
 ) -> PdfInspection:
     """Read ``path`` in the sandbox; with ``clean_to``, write a copy without active content.
@@ -94,7 +95,7 @@ def inspect_pdf(
 def _run(command: list[str], timeout: float) -> tuple[bytes, bool]:
     """Run the worker; return (stdout up to the cap, finished in time)."""
     started = time.monotonic()
-    process = subprocess.Popen(  # noqa: S603 — fixed interpreter + our own script, no shell
+    process = subprocess.Popen(  # fixed interpreter + our own script, no shell
         command,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,

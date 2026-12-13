@@ -80,7 +80,7 @@ def _queue(
                 log("refused", str(exc), level="WARNING")
                 _fail(job_id, str(exc))
                 return None
-            except Exception as exc:  # noqa: BLE001 — surface it in Activity, not only the log
+            except Exception as exc:  # surface it in Activity, not only the log
                 logger.exception("PDF job %s failed", job_id)
                 log("error", f"Failed: {exc}", level="ERROR")
                 _fail(job_id, f"PDF operation failed: {exc}")

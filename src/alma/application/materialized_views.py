@@ -156,7 +156,7 @@ def _compute_fingerprint(conn: sqlite3.Connection, view: View) -> str:
     try:
         row = conn.execute(view.fingerprint_sql).fetchone()
         extra = view.fingerprint_extra(conn) if view.fingerprint_extra else None
-    except Exception as exc:  # noqa: BLE001 — surface root cause via fingerprint
+    except Exception as exc:  # surface root cause via fingerprint
         logger.warning(
             "materialized_views: fingerprint failed for %s: %s",
             view.key,
@@ -443,57 +443,6 @@ def stored_version(conn: sqlite3.Connection, view_key: str) -> dict[str, Any] | 
     }
 
 
-def invalidate(conn: sqlite3.Connection, view_key: str) -> None:
-    """Delete the stored row for ``view_key`` so ``get_stored`` returns ``None``.
-
-    The row-lifecycle complement to ``_write_row``: callers that destroy a
-    view's *inputs* (e.g. a purge deleting every source row) must also
-    drop the derived payload in the SAME transaction, because consumers on
-    the ``get_stored`` path never check the fingerprint (task 50 ownership
-    split) and would keep serving the stale artifact until an unrelated
-    rebuild happened to land.
-
-    Caller owns the transaction — this is designed to run inside the same
-    ``run_write_unit`` as the input deletion, so evidence and derived
-    artifact vanish atomically. Standalone invalidations acquire the central
-    writer gate themselves. Unknown or
-    never-built ``view_key`` is a no-op (idempotent); the key is still
-    resolved through the registry so a typo fails loudly instead of
-    silently no-opping forever.
-    """
-    get_view(view_key)  # loud KeyError on unregistered keys
-
-    def _delete() -> None:
-        try:
-            conn.execute("DELETE FROM materialized_views WHERE view_key = ?", (view_key,))
-        except sqlite3.Error as exc:
-            if is_missing_table(exc):
-                # Table missing — nothing stored, nothing to invalidate.
-                return
-            # A failed invalidation must NOT look like a successful one: the caller
-            # is destroying this view's inputs, and a surviving payload would be
-            # served as current forever.
-            raise MaterializedViewReadError(view_key, exc) from exc
-
-    if gate_held_by_current_thread():
-        _delete()
-        commit_unless_gated(conn, label="materialized_views.invalidate")
-    else:
-        run_write_unit(conn, _delete, label="materialized_views.invalidate")
-
-
-def stored_meta(conn: sqlite3.Connection, view_key: str) -> dict[str, Any] | None:
-    """Row metadata (no payload decode) for freshness decisions: ``computed_at``
-    + ``fingerprint``, or ``None`` when the view has never been built."""
-    row = _read_row(conn, view_key)
-    if row is None:
-        return None
-    return {
-        "computed_at": str(row.get("computed_at") or ""),
-        "fingerprint": str(row.get("fingerprint") or ""),
-    }
-
-
 def _dependency_order(view_key: str) -> list[str]:
     """Topological order, rejecting cycles before any build starts."""
     ordered: list[str] = []
@@ -598,7 +547,7 @@ def request_refresh_after_write(conn: sqlite3.Connection, view_key: str, *, labe
             job_id = request_refresh(probe, view_key)
             if job_id:
                 logger.info("materialized_views: %s requested a refresh of %s (%s)", label, view_key, job_id)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             logger.warning("materialized_views: %s could not request a refresh of %s: %s", label, view_key, exc)
         finally:
             probe.close()
@@ -945,7 +894,7 @@ def _run_build(
 
     try:
         run_write_unit(conn, _persist, label=f"mv.publish:{view.key}")
-    except Exception:  # noqa: BLE001 — see `require_persist`
+    except Exception:  # see `require_persist`
         logger.exception("materialized_views: failed to persist payload for %s", view.key)
         if require_persist:
             raise

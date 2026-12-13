@@ -221,18 +221,6 @@ def decode_vector(blob: bytes, *, expected_dim: int | None = None) -> np.ndarray
     return np.frombuffer(blob, dtype=STORAGE_DTYPE).astype(RUNTIME_DTYPE, copy=False).copy()
 
 
-def decode_vectors(blobs: Iterable[bytes]) -> np.ndarray:
-    """Decode many blobs into a 2-D float32 array (rows = vectors).
-
-    Returns an empty (0,) array when ``blobs`` is empty so callers can
-    chain ``np.linalg.norm`` / ``np.dot`` without an explicit guard.
-    """
-    blobs_list = [b for b in blobs if b]
-    if not blobs_list:
-        return np.zeros((0,), dtype=RUNTIME_DTYPE)
-    return np.stack([decode_vector(b) for b in blobs_list])
-
-
 def decode_vectors_uniform(
     blobs: Iterable[bytes],
     *,
@@ -647,7 +635,6 @@ __all__ = [
     "validate_vector",
     "encode_vector",
     "decode_vector",
-    "decode_vectors",
     "decode_vectors_uniform",
     "VectorBuffer",
     "vector_generation",

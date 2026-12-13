@@ -59,6 +59,7 @@ from alma.core.sql_helpers import is_missing_table
 from alma.core.time import utcnow
 from alma.core.utils import (
     canonical_lookup_doi,
+    lower_collapsed,
     normalize_openalex_id,
     normalize_orcid,
     repair_display_text,
@@ -400,10 +401,6 @@ def _apply_author_profile_from_openalex(
             data=profile_summary,
         )
     return profile_summary
-
-
-def _normalize_text(s: str) -> str:
-    return " ".join((s or "").strip().lower().split())
 
 
 def _parse_interests(raw: Any) -> list[str] | None:
@@ -1361,7 +1358,7 @@ def _schedule_follow_from_paper_lookup(paper_id: str, author_name: str) -> dict[
         finally:
             conn.close()
 
-    operation_key = f"authors.follow_from_paper:{paper_id}:{_normalize_text(author_name)}"
+    operation_key = f"authors.follow_from_paper:{paper_id}:{lower_collapsed(author_name)}"
     job_id, joined = _start_or_join_author_job(
         operation_key=operation_key,
         job_id_prefix="author_follow",
@@ -1801,7 +1798,7 @@ def _validated_manual_identifiers(
               AND id != ?
               AND COALESCE(status, 'active') != 'removed'
             LIMIT 1
-            """,  # noqa: S608 — column comes from the literal tuple above
+            """,  # column comes from the literal tuple above
             (value, author_id),
         ).fetchone()
         if owner:
@@ -1842,7 +1839,7 @@ def _release_from_removed(db: sqlite3.Connection, author_id: str, clean: dict[st
                 f"""
                 UPDATE authors SET {column} = NULL
                 WHERE lower(trim({column})) = lower(?) AND id != ? AND status = 'removed'
-                """,  # noqa: S608 — column comes from the literal tuple above
+                """,  # column comes from the literal tuple above
                 (value, author_id),
             )
 
@@ -2175,7 +2172,7 @@ def resolve_merge_conflict(
             _release_from_removed(db, str(row["primary_author_id"]), {"orcid": new_value})
         if target_field is not None:
             db.execute(
-                f"UPDATE authors SET {target_field} = ? WHERE id = ?",  # noqa: S608 — allowlist above
+                f"UPDATE authors SET {target_field} = ? WHERE id = ?",  # allowlist above
                 (new_value, row["primary_author_id"]),
             )
         db.execute(
@@ -2229,7 +2226,7 @@ def not_same_person(
     known = {
         row["id"]
         for row in db.execute(
-            f"SELECT id FROM authors WHERE id IN ({placeholders})",  # noqa: S608 — placeholders only
+            f"SELECT id FROM authors WHERE id IN ({placeholders})",  # placeholders only
             (author_id, *alt_ids),
         ).fetchall()
     }

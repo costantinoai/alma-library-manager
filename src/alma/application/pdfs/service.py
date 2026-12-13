@@ -12,7 +12,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 from alma.application.pdf_schema import (
@@ -393,7 +393,7 @@ def fetch_for_paper(
             _record_attempt(conn, **attempt, outcome=Outcome.BLOCKED, detail=str(exc))
             log("source", f"{source.label}: blocked — {exc}", level="WARNING")
             continue
-        except Exception as exc:  # noqa: BLE001 — one source down must not end the chain
+        except Exception as exc:  # one source down must not end the chain
             detail = describe_transport_error(exc)
             _record_attempt(conn, **attempt, outcome=Outcome.ERROR, detail=detail)
             log("source", f"{source.label}: unreachable — {detail}", level="WARNING")
@@ -414,7 +414,7 @@ def fetch_for_paper(
         for candidate in candidates:
             try:
                 taken = _take_candidate(candidate, rejected=rejected, dois=dois, title=ref.title)
-            except Exception as exc:  # noqa: BLE001 — one bad answer must not end the chain
+            except Exception as exc:  # one bad answer must not end the chain
                 logger.warning("PDF candidate from %s failed: %s", source.id, describe_transport_error(exc))
                 taken = DownloadResult(Outcome.ERROR, detail=describe_transport_error(exc))
             if isinstance(taken, DownloadResult):
@@ -520,11 +520,6 @@ def attach_upload(
 # ---------------------------------------------------------------------------
 # PDF-first import (→ Library, D4) — never creates a duplicate paper
 # ---------------------------------------------------------------------------
-
-
-@dataclass
-class ImportTrace:
-    tried: list[str] = field(default_factory=list)
 
 
 def _local_match(conn: sqlite3.Connection, hint: IdentityHint) -> str | None:

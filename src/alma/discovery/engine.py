@@ -25,6 +25,7 @@ from alma.core.http_sources import provider_lookup
 from alma.core.paper_groups import (
     resolve_paper_root_id,
 )
+from alma.core.scoring_math import clamp
 from alma.core.sql_helpers import is_missing_table, standalone_paper_sql, unjudged_candidate_sql
 from alma.core.sqlite_config import SQLITE_CONNECT_TIMEOUT_S, apply_busy_timeout
 from alma.core.time import utcnow
@@ -515,7 +516,7 @@ def _corpus_neighbour_candidates(
                 "semantic_scholar_corpus_id": "",
                 "specter2_embedding": None,
                 "specter2_model": None,
-                "score": round(max(0.0, min(1.0, score)), 4),
+                "score": round(clamp(score, 0.0, 1.0), 4),
                 "year": row_dict.get("year"),
                 "cited_by_count": row_dict.get("cited_by_count") or 0,
                 "topics": [],

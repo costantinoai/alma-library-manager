@@ -19,7 +19,7 @@ What lives here, and nowhere else:
   migration);
 - the SQL predicates: :func:`full_tier_sql` and :func:`maintained_paper_sql`
   (standalone AND full: the universe of every upkeep selector and Health count);
-- the read API for ledger 108: :func:`tiers_of`, :func:`light_papers_for_author`;
+- the read API for ledger 108: :func:`light_papers_for_author`;
 - the one promotion writer: :func:`promote_to_full`, called by the owner of
   each event (follow: ``followed_authors.apply_follow_state``; save:
   ``library.add_to_library``; Inbox capture: ``paper_actions.promote_to_inbox``;
@@ -45,11 +45,11 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable
 from typing import Any, Literal
 
 from alma.core.sql_helpers import standalone_paper_sql
-from alma.core.utils import normalize_id_list
+from alma.core.utils import chunked, normalize_id_list
 
 logger = logging.getLogger(__name__)
 
@@ -88,11 +88,6 @@ MARK_BACKGROUND_LIGHT_OPERATION_KEY = "papers.tier.mark_background_light"
 _CHUNK = 500
 
 
-def _chunks(values: list[str], size: int = _CHUNK) -> Iterator[list[str]]:
-    for start in range(0, len(values), size):
-        yield values[start:start + size]
-
-
 def _placeholders(values: list[Any]) -> str:
     return ",".join("?" for _ in values)
 
@@ -122,19 +117,6 @@ def maintained_paper_sql(alias: str = "p") -> str:
 # ---------------------------------------------------------------------------
 # Read API (ledger 108)
 # ---------------------------------------------------------------------------
-
-
-def tiers_of(conn: sqlite3.Connection, paper_ids: Iterable[str]) -> dict[str, Tier]:
-    """Tier of each known paper id. Unknown ids are absent from the result."""
-    ids = normalize_id_list(list(paper_ids))
-    out: dict[str, Tier] = {}
-    for chunk in _chunks(ids):
-        for row in conn.execute(
-            f"SELECT id, ingest_tier FROM papers WHERE id IN ({_placeholders(chunk)})",
-            chunk,
-        ):
-            out[str(row[0])] = str(row[1])  # type: ignore[assignment]
-    return out
 
 
 def light_papers_for_author(conn: sqlite3.Connection, author_openalex_id: str | None) -> list[str]:
@@ -213,7 +195,7 @@ def promote_to_full(
     if not ids:
         return []
     promoted: list[str] = []
-    for chunk in _chunks(ids):
+    for chunk in chunked(ids, _CHUNK):
         rows = conn.execute(
             f"UPDATE papers SET ingest_tier = ? "
             f"WHERE ingest_tier = ? AND id IN ({_placeholders(chunk)}) RETURNING id",
@@ -424,7 +406,7 @@ def mark_background_works_light(conn: sqlite3.Connection) -> dict[str, Any]:
     ]
     marked = 0
     ledger_rows_removed = 0
-    for chunk in _chunks(ids):
+    for chunk in chunked(ids, _CHUNK):
         chunk_marked, chunk_removed = run_write_unit(
             conn,
             lambda chunk=chunk: _mark_light_chunk(conn, chunk),

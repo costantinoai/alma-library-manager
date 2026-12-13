@@ -49,6 +49,7 @@ from alma.core.author_identity import author_operation_key
 from alma.core.operations.batch_outcome import batch_outcome
 from alma.core.sql_helpers import is_missing_table
 from alma.core.time import utcnow, utcnow_aware
+from alma.discovery.defaults import read_discovery_setting
 from alma.services import health as health_service
 from alma.services.maintenance_contracts import (
     MaintenanceAssessmentError,
@@ -1639,22 +1640,6 @@ def _setting_key(task_key: str, suffix: str) -> str:
     return f"maintenance.{task_key}.{suffix}"
 
 
-def _read_raw_setting(conn: sqlite3.Connection, key: str) -> str | None:
-    try:
-        row = conn.execute(
-            "SELECT value FROM discovery_settings WHERE key = ?", (key,)
-        ).fetchone()
-    except sqlite3.OperationalError as exc:
-        # Only a store without the table yet reads as "unset"; a locked or
-        # broken store raises instead of turning a user's setting off.
-        if is_missing_table(exc):
-            return None
-        raise
-    if row is None:
-        return None
-    return row["value"] if isinstance(row, sqlite3.Row) else row[0]
-
-
 # How long a manual stop keeps the automation off that operation. A cooldown
 # rather than a permanent opt-out: "stop" means "not now", and the app should
 # never silently give up on a health task forever. Cleared early by a manual
@@ -1669,7 +1654,7 @@ def get_task_user_pause(conn: sqlite3.Connection, task: MaintenanceTask) -> date
     `pause_task_by_operation_key`). An expired stamp reads as None — the
     cooldown lapses on its own, no sweeper needed.
     """
-    raw = (_read_raw_setting(conn, _setting_key(task.key, "paused_by_user_until")) or "").strip()
+    raw = (read_discovery_setting(conn, _setting_key(task.key, "paused_by_user_until")) or "").strip()
     if not raw:
         return None
     try:
@@ -1703,7 +1688,7 @@ def clear_task_user_pause(conn: sqlite3.Connection, task: MaintenanceTask) -> No
     from alma.application.discovery import upsert_setting
     from alma.core.db_write import run_write_unit
 
-    if _read_raw_setting(conn, _setting_key(task.key, "paused_by_user_until")) is None:
+    if read_discovery_setting(conn, _setting_key(task.key, "paused_by_user_until")) is None:
         return  # never paused — don't write a row just to say "not paused"
     run_write_unit(
         conn,
@@ -1742,7 +1727,7 @@ _TRUTHY = {"1", "true", "yes", "on"}
 
 def get_auto_repair_enabled(conn: sqlite3.Connection) -> bool:
     """The master switch, ``False`` while unset."""
-    return str(_read_raw_setting(conn, AUTO_REPAIR_KEY) or "").strip().lower() in _TRUTHY
+    return str(read_discovery_setting(conn, AUTO_REPAIR_KEY) or "").strip().lower() in _TRUTHY
 
 
 def set_auto_repair_enabled(conn: sqlite3.Connection, enabled: bool) -> None:
@@ -1759,7 +1744,7 @@ def set_auto_repair_enabled(conn: sqlite3.Connection, enabled: bool) -> None:
 
 def get_task_auto_override(conn: sqlite3.Connection, task: MaintenanceTask) -> bool | None:
     """The task's own on/off, or ``None`` when it follows the master switch."""
-    raw = _read_raw_setting(conn, _setting_key(task.key, "auto_enabled"))
+    raw = read_discovery_setting(conn, _setting_key(task.key, "auto_enabled"))
     if raw is None:
         return None
     return str(raw).strip().lower() in _TRUTHY
@@ -1788,7 +1773,7 @@ def _read_validated_int(
     minimum: int,
     maximum: int,
 ) -> int:
-    raw = _read_raw_setting(conn, key)
+    raw = read_discovery_setting(conn, key)
     if raw is None:
         return default
     try:
@@ -1888,15 +1873,15 @@ def migrate_maintenance_config(conn: sqlite3.Connection) -> list[dict[str, Any]]
     corrections: list[dict[str, Any]] = []
     for task in REGISTRY.values():
         legacy = {
-            "enabled": _read_raw_setting(conn, _setting_key(task.key, "enabled")),
-            "daily_cap": _read_raw_setting(conn, _setting_key(task.key, "daily_cap")),
+            "enabled": read_discovery_setting(conn, _setting_key(task.key, "enabled")),
+            "daily_cap": read_discovery_setting(conn, _setting_key(task.key, "daily_cap")),
         }
 
         # A legacy opt-in becomes the task's override. Nothing is seeded
         # otherwise: a task without an override follows the master switch.
         if (
             legacy["enabled"] is not None
-            and _read_raw_setting(conn, _setting_key(task.key, "auto_enabled")) is None
+            and read_discovery_setting(conn, _setting_key(task.key, "auto_enabled")) is None
         ):
             requested = str(legacy["enabled"]).strip().lower() in _TRUTHY
             effective = requested and not task.destructive
@@ -1911,10 +1896,10 @@ def migrate_maintenance_config(conn: sqlite3.Connection) -> list[dict[str, Any]]
                 value = default
             return value if 1 <= value <= maximum else default
 
-        if _read_raw_setting(conn, _setting_key(task.key, "auto_daily_cap")) is None:
+        if read_discovery_setting(conn, _setting_key(task.key, "auto_daily_cap")) is None:
             value = _legacy_int(legacy["daily_cap"], task.default_auto_daily_cap, task.max_auto_daily_cap)
             upsert_setting(conn, _setting_key(task.key, "auto_daily_cap"), str(value))
-        if _read_raw_setting(conn, _setting_key(task.key, "remembered_manual_limit")) is None:
+        if read_discovery_setting(conn, _setting_key(task.key, "remembered_manual_limit")) is None:
             value = _legacy_int(legacy["daily_cap"], task.default_manual_limit, task.max_manual_limit)
             upsert_setting(conn, _setting_key(task.key, "remembered_manual_limit"), str(value))
 
@@ -2517,31 +2502,6 @@ def describe_task(
         "max_manual_limit": task.max_manual_limit,
         "last_run": _last_run(conn, task.operation_key),
         "last_success_at": _last_success_at(conn, task.operation_key),
-    }
-
-
-def estimate_task(
-    conn: sqlite3.Connection,
-    task: MaintenanceTask,
-    health_payload: dict[str, Any],
-    *,
-    params: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Recompute just the pending count + ETA for chosen ``params`` (e.g. a
-    different scope), so the UI can refresh the ETA live without re-listing
-    every operation."""
-    budget = _task_budget(
-        conn,
-        task,
-        health_payload=health_payload,
-        params=params,
-    )
-    return {
-        "key": task.key,
-        "params": budget["params"],
-        "candidates_pending": budget["candidates_pending"],
-        "eta": budget["eta"],
-        "quota": budget["quota"],
     }
 
 

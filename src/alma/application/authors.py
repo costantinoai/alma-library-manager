@@ -26,6 +26,7 @@ from alma.application.signal_projection import (
 )
 from alma.core.keywords import parse_keywords
 from alma.core.operations.batch_outcome import batch_outcome
+from alma.core.operations.models import log_job_step
 from alma.core.paper_tiers import demote_to_light
 from alma.core.scoring_math import (
     consensus_bonus as _shared_consensus_bonus,
@@ -44,7 +45,7 @@ from alma.core.sql_helpers import (
     taste_papers_cte,
 )
 from alma.core.time import utcnow
-from alma.core.utils import normalize_openalex_id, normalize_orcid
+from alma.core.utils import chunked, normalize_openalex_id, normalize_orcid
 from alma.services.feedback_substrate import SKIP_EVENT
 
 from . import feed_monitors as monitor_app
@@ -381,10 +382,6 @@ def get_author_publication_count(
     )
 
 
-def _sql_chunks(values: list[str], *, size: int = 500) -> list[list[str]]:
-    return [values[idx : idx + size] for idx in range(0, len(values), size)]
-
-
 def _publication_counts_for_author_rows(
     db: sqlite3.Connection,
     rows: list[dict],
@@ -410,7 +407,7 @@ def _publication_counts_for_author_rows(
     name_counts: dict[str, int] = {}
     if _cached_table_exists(db, "publication_authors"):
         if openalex_ids:
-            for chunk in _sql_chunks(openalex_ids):
+            for chunk in chunked(openalex_ids, 500):
                 placeholders = ",".join("?" for _ in chunk)
                 for row in db.execute(
                     f"""
@@ -427,7 +424,7 @@ def _publication_counts_for_author_rows(
                     if key:
                         oa_counts[key] = int(row["count"] or 0)
         if name_keys:
-            for chunk in _sql_chunks(name_keys):
+            for chunk in chunked(name_keys, 500):
                 placeholders = ",".join("?" for _ in chunk)
                 for row in db.execute(
                     f"""
@@ -474,7 +471,7 @@ def _publication_counts_for_author_rows(
     def _add_paper_ids_for_column(column: str) -> None:
         if not unresolved_ids:
             return
-        for chunk in _sql_chunks(unresolved_ids):
+        for chunk in chunked(unresolved_ids, 500):
             placeholders = ",".join("?" for _ in chunk)
             for paper_row in db.execute(
                 f"""
@@ -1705,11 +1702,11 @@ def _projected_author_signal_adjustment(
             "tag": 0.0,
         }
     topic = (
-        sum(float(projected.topic.get(term, 0.0)) for term in _candidate_projection_topics(db, oid))
+        sum(float(projected.topic.get(term, 0.0)) for term in _candidate_projection_terms(db, oid, "topic", limit=12))
         * _PROJECTED_AUTHOR_TOPIC_SCALE
     )
     venue = (
-        sum(float(projected.venue.get(venue, 0.0)) for venue in _candidate_projection_venues(db, oid))
+        sum(float(projected.venue.get(venue, 0.0)) for venue in _candidate_projection_terms(db, oid, "venue", limit=8))
         * _PROJECTED_AUTHOR_VENUE_SCALE
     )
     keyword = (
@@ -1734,20 +1731,34 @@ def _projected_author_signal_adjustment(
     return total, parts
 
 
-def _candidate_projection_topics(db: sqlite3.Connection, openalex_id: str, *, limit: int = 12) -> list[str]:
-    if not _cached_table_exists(db, "publication_topics") or not _cached_table_exists(
-        db, "publication_authors"
-    ):
+#: Where a candidate author's projection terms come from: the table, its paper
+#: id column and the text column counted (topics per paper, the paper's venue).
+_PROJECTION_TERM_SOURCES = {
+    "topic": ("publication_topics", "paper_id", "term"),
+    "venue": ("papers", "id", "journal"),
+}
+
+
+def _candidate_projection_terms(
+    db: sqlite3.Connection, openalex_id: str, kind: str, *, limit: int
+) -> list[str]:
+    """The author's most frequent topics or venues, lower-cased, by paper count.
+
+    ``kind`` is a key of :data:`_PROJECTION_TERM_SOURCES`. Ties break by the
+    term itself so the list is stable. A store without the tables has none.
+    """
+    table, paper_column, column = _PROJECTION_TERM_SOURCES[kind]
+    if not _cached_table_exists(db, table) or not _cached_table_exists(db, "publication_authors"):
         return []
     try:
         rows = db.execute(
-            """
-            SELECT lower(trim(pt.term)) AS term, COUNT(DISTINCT pt.paper_id) AS papers
-            FROM publication_topics pt
-            JOIN publication_authors pa ON pa.paper_id = pt.paper_id
+            f"""
+            SELECT lower(trim(src.{column})) AS term, COUNT(DISTINCT src.{paper_column}) AS papers
+            FROM {table} src
+            JOIN publication_authors pa ON pa.paper_id = src.{paper_column}
             WHERE lower(pa.openalex_id) = lower(trim(?))
-              AND COALESCE(TRIM(pt.term), '') <> ''
-            GROUP BY lower(trim(pt.term))
+              AND COALESCE(TRIM(src.{column}), '') <> ''
+            GROUP BY lower(trim(src.{column}))
             ORDER BY papers DESC, term ASC
             LIMIT ?
             """,
@@ -1758,32 +1769,6 @@ def _candidate_projection_topics(db: sqlite3.Connection, openalex_id: str, *, li
             raise
         return []
     return [str(row["term"] or "").strip() for row in rows if str(row["term"] or "").strip()]
-
-
-def _candidate_projection_venues(db: sqlite3.Connection, openalex_id: str, *, limit: int = 8) -> list[str]:
-    if not _cached_table_exists(db, "papers") or not _cached_table_exists(
-        db, "publication_authors"
-    ):
-        return []
-    try:
-        rows = db.execute(
-            """
-            SELECT lower(trim(p.journal)) AS venue, COUNT(DISTINCT p.id) AS papers
-            FROM papers p
-            JOIN publication_authors pa ON pa.paper_id = p.id
-            WHERE lower(pa.openalex_id) = lower(trim(?))
-              AND COALESCE(TRIM(p.journal), '') <> ''
-            GROUP BY lower(trim(p.journal))
-            ORDER BY papers DESC, venue ASC
-            LIMIT ?
-            """,
-            (normalize_openalex_id(openalex_id), limit),
-        ).fetchall()
-    except sqlite3.OperationalError as exc:
-        if not is_missing_table(exc):
-            raise
-        return []
-    return [str(row["venue"] or "").strip() for row in rows if str(row["venue"] or "").strip()]
 
 
 def _candidate_projection_keywords(db: sqlite3.Connection, openalex_id: str, *, limit: int = 12) -> list[str]:
@@ -3656,13 +3641,6 @@ def seed_thin_suggestion_authors(
     )
     from alma.application.ingest import job_id_of
 
-    def _log(step: str, message: str, **progress) -> None:
-        if ctx is not None:
-            try:
-                ctx.log_step(step, message=message, **progress)
-            except Exception:
-                logger.debug("seed_thin_suggestion_authors log failed on %s", step, exc_info=True)
-
     summary = {
         "considered": 0,
         "thin": 0,
@@ -3698,7 +3676,8 @@ def seed_thin_suggestion_authors(
         if budget < len(thin):
             summary["deferred"] = len(thin) - budget
             thin = thin[:budget]
-        _log(
+        log_job_step(
+            ctx,
             "seed_scan",
             f"{summary['thin']} of {len(suggestions)} suggestions are under-covered"
             + (f" · {summary['deferred']} deferred to a later run" if summary["deferred"] else ""),
@@ -3711,22 +3690,23 @@ def seed_thin_suggestion_authors(
             if is_cancellation_requested is not None and is_cancellation_requested():
                 summary["cancelled"] = True
                 summary["deferred"] += len(thin) - index + 1
-                _log("seed_cancelled", f"Cancelled after {index - 1} of {len(thin)} authors")
+                log_job_step(ctx, "seed_cancelled", f"Cancelled after {index - 1} of {len(thin)} authors")
                 break
             attempted += 1
             try:
                 result = seed_papers_for_author(conn, openalex_id, parent_job_id=job_id_of(ctx))
-            except Exception as exc:  # noqa: BLE001 — one author must not sink the batch
+            except Exception as exc:  # one author must not sink the batch
                 logger.warning("suggestion seed failed for %s (%s): %s", name, openalex_id, exc)
                 summary["failures"] += 1
-                _log("seed_failed", f"{name}: {type(exc).__name__}: {exc}")
+                log_job_step(ctx, "seed_failed", f"{name}: {type(exc).__name__}: {exc}")
                 continue
             landed = int(result.get("papers_landed") or 0)
             if landed:
                 summary["seeded"] += 1
                 summary["papers_landed"] += landed
                 summary["s2_requested"] += int(result.get("s2_requested") or 0)
-            _log(
+            log_job_step(
+                ctx,
                 "seed_author",
                 f"{name}: {landed} paper(s) landed",
                 processed=index,

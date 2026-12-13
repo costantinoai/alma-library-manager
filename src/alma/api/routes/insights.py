@@ -29,7 +29,7 @@ from alma.core.sql_helpers import standalone_paper_sql, table_exists
 from alma.core.time import utcnow
 from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
 from alma.discovery.source_search import PREPRINT_SOURCE_KEYS
-from alma.services import health as health_service  # noqa: F401 — registers the health:corpus MV
+from alma.services import health as health_service
 
 logger = logging.getLogger(__name__)
 
@@ -2223,46 +2223,3 @@ mv.register(
         operation_key="materialize.insights.overview",
     )
 )
-
-
-@router.get(
-    "/diagnostics",
-    summary="Get monitor and discovery diagnostics",
-    description=(
-        "Returns the full diagnostics payload composed from per-section "
-        "materialised views. Each section is also exposed at "
-        "`/insights/diagnostics/sections/{section}` so the frontend can "
-        "stream cards in independently with per-card skeletons."
-    ),
-)
-def get_insights_diagnostics(
-    db: sqlite3.Connection = Depends(get_db),
-    user: dict = Depends(get_current_user),
-):
-    """Composed diagnostics payload — backed by per-section MVs.
-
-    Each of the seven named sections (feed, discovery, ai, authors,
-    feedback, operational, evaluation) is registered as a
-    fingerprint-based materialised view in
-    ``alma.api.routes.insights_diagnostics``. We pull each section's
-    stored payload through ``mv.get_stored`` and recompose them into the
-    legacy ``InsightsDiagnostics`` shape so existing consumers keep
-    working. New consumers should hit the section endpoints directly
-    for finer-grained loading + caching.
-    """
-    try:
-        from alma.api.routes.insights_diagnostics import (
-            compose_legacy_diagnostics_payload,
-        )
-
-        return compose_legacy_diagnostics_payload(db)
-    except Exception as exc:  # surfaced as a 5xx with context
-        raise_internal("Failed to compute insights diagnostics", exc)
-
-
-# Side-effect import: registers the per-section diagnostics
-# materialised views and wires the `/diagnostics/sections/{section}`
-# endpoints onto our `router`. Keep this at the *bottom* of the
-# module — the imported file pulls helpers from here, so it must run
-# after they are defined.
-from alma.api.routes import insights_diagnostics  # noqa: E402,F401

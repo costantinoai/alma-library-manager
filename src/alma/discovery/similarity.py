@@ -19,12 +19,11 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
-# The similarity calibration lives in `core.scoring_math` — one curve for the
-# composite signal, the feedback comparison AND the ranker's atoms. Re-exported
-# here because this module is the historical import path (`sim_module.calibrate_
-# similarity_score`); it is a re-export, not a second implementation.
 from alma.core.author_names import parse_author_names
-from alma.core.scoring_math import calibrate_similarity_score  # noqa: F401
+
+# The similarity calibration lives in `core.scoring_math`: one curve for the
+# composite signal, the feedback comparison and the ranker's atoms.
+from alma.core.scoring_math import calibrate_similarity_score, clamp
 from alma.core.sql_helpers import is_missing_table, standalone_paper_sql_for_db
 from alma.core.vector_blob import cosine_similarity as _cosine_similarity_np
 
@@ -104,11 +103,6 @@ try:
 except ImportError:
     np = None  # type: ignore[assignment]
     _NUMPY_AVAILABLE = False
-
-
-def is_available() -> bool:
-    """Return True if scikit-learn is installed and similarity features work."""
-    return _SKLEARN_AVAILABLE
 
 
 def has_active_embeddings(conn: sqlite3.Connection, *, min_count: int = 1) -> bool:
@@ -457,19 +451,9 @@ def get_active_embedding_model(conn: sqlite3.Connection) -> str:
     ``DISCOVERY_SETTINGS_DEFAULTS``); this helper is the single source of truth
     for every read that filters ``publication_embeddings`` by model.
     """
-    from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
+    from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS, read_discovery_setting
 
-    try:
-        row = conn.execute(
-            "SELECT value FROM discovery_settings WHERE key = 'embedding_model'"
-        ).fetchone()
-    except sqlite3.OperationalError as exc:
-        if not is_missing_table(exc):
-            raise
-        row = None
-    raw = ""
-    if row is not None:
-        raw = str(row["value"] or "").strip()
+    raw = read_discovery_setting(conn, "embedding_model", "").strip()
     if not raw:
         raw = DISCOVERY_SETTINGS_DEFAULTS["embedding_model"]
     return raw
@@ -853,7 +837,7 @@ def compute_lexical_similarity_details(
             term_neg = neg_matched / candidate_term_total
 
     negative_penalty = (word_neg * 0.30) + (char_neg * 0.18) + (term_neg * 0.22)
-    score = max(0.0, min(1.0, (word_raw * 0.42) + (char_raw * 0.18) + (term_raw * 0.40) - negative_penalty))
+    score = clamp((word_raw * 0.42) + (char_raw * 0.18) + (term_raw * 0.40) - negative_penalty, 0.0, 1.0)
     return {
         "raw_score": float(score),
         "word_raw": round(float(word_raw), 4),
@@ -944,7 +928,7 @@ def batch_compute_lexical_similarity(
                 term_neg = neg_matched / candidate_term_total
 
         negative_penalty = (word_negs[i] * 0.30) + (char_negs[i] * 0.18) + (term_neg * 0.22)
-        score = max(0.0, min(1.0, (word_raws[i] * 0.42) + (char_raws[i] * 0.18) + (term_raw * 0.40) - negative_penalty))
+        score = clamp((word_raws[i] * 0.42) + (char_raws[i] * 0.18) + (term_raw * 0.40) - negative_penalty, 0.0, 1.0)
         results[key] = {
             "raw_score": float(score),
             "word_raw": round(float(word_raws[i]), 4),

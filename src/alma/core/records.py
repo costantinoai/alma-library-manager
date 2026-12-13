@@ -47,11 +47,6 @@ class Field(Generic[T]):
     value: T | None = None
     provenance: Provenance | None = None
 
-    @property
-    def is_final(self) -> bool:
-        """True when the source settled the field (a value, or a real "none")."""
-        return self.state in (Presence.PRESENT, Presence.ABSENT)
-
 
 def _blank(value: Any) -> bool:
     return value is None or (isinstance(value, (str, list, tuple, dict)) and not value)

@@ -151,30 +151,21 @@ def slack_web_client(token: str) -> Any:
         return client
 
 
-def _retry_after_seconds(headers: Any) -> float:
-    """Slack's Retry-After in seconds (1 s when it sent none)."""
-    for name, value in dict(headers or {}).items():
-        if str(name).lower() == "retry-after":
-            raw = value[0] if isinstance(value, (list, tuple)) and value else value
-            try:
-                return max(0.0, float(raw))
-            except (TypeError, ValueError):
-                return 1.0
-    return 1.0
-
-
 def _rate_limit_handler() -> Any:
     """A 429 handler: wait Slack's Retry-After, at most the transport's ceiling."""
     from slack_sdk.http_retry import RetryHandler
 
     from alma.core import http_deadline
-    from alma.core.http_sources import MAX_RETRY_AFTER_SECONDS
+    from alma.core.http_sources import MAX_RETRY_AFTER_SECONDS, retry_after_seconds
 
     class _SlackRateLimitHandler(RetryHandler):
-        def _can_retry(self, *, state, request, response=None, error=None) -> bool:  # noqa: ANN001
+        def _can_retry(self, *, state, request, response=None, error=None) -> bool:
             if response is None or response.status_code != 429:
                 return False
-            wait = _retry_after_seconds(response.headers)
+            wait = retry_after_seconds(response.headers)
+            # Without a usable Retry-After, Slack's one-second minimum applies.
+            if wait is None:
+                wait = 1.0
             if wait > MAX_RETRY_AFTER_SECONDS:
                 logger.warning(
                     "Slack asked for a %.0f s pause (HTTP 429); not waiting, the call fails", wait
@@ -182,9 +173,12 @@ def _rate_limit_handler() -> Any:
                 return False
             return True
 
-        def prepare_for_next_attempt(self, *, state, request, response=None, error=None) -> None:  # noqa: ANN001
+        def prepare_for_next_attempt(self, *, state, request, response=None, error=None) -> None:
             state.next_attempt_requested = True
-            wait = _retry_after_seconds(response.headers if response is not None else None)
+            wait = retry_after_seconds(response.headers if response is not None else None)
+            # Without a usable Retry-After, Slack's one-second minimum applies.
+            if wait is None:
+                wait = 1.0
             logger.info("Slack rate limit (HTTP 429): waiting %.1f s before retrying", wait)
             http_deadline.deadline_sleep(wait)
             state.increment_current_attempt()
@@ -206,7 +200,7 @@ def _logged_web_client_class() -> type:
     from alma.core.http_sources import record_sdk_call
 
     class _LoggedWebClient(WebClient):
-        def _perform_urllib_http_request_internal(self, url, req):  # noqa: ANN001, ANN202
+        def _perform_urllib_http_request_internal(self, url, req):
             started = time.monotonic()
             headers = dict(req.header_items())
             method = req.get_method()
@@ -707,29 +701,6 @@ class SlackNotifier:
             if len(snippet) > 280:
                 snippet = snippet[:280].rstrip() + "..."
             lines.append(_mrkdwn_text(snippet, _ABSTRACT_CHARS))
-
-        return _mrkdwn_section(lines)
-
-    def _format_recommendation_block(self, rec: dict) -> dict:
-        """Create a Block Kit section for one recommendation."""
-        title = rec.get("recommended_title") or rec.get("title", "Untitled")
-        url = web_link(rec.get("recommended_url") or rec.get("url"))
-        authors = rec.get("recommended_authors") or rec.get("authors", "")
-        score = rec.get("score")
-        source_type = rec.get("source_type", "")
-
-        title_line = f"*{_mrkdwn_link(url, title) if url else _mrkdwn_text(title, _TITLE_CHARS)}*"
-
-        lines = [title_line]
-        if authors:
-            lines.append(f"Authors: {_mrkdwn_text(authors, _AUTHORS_CHARS)}")
-        meta = []
-        if score is not None:
-            meta.append(f"Score: {score:.2f}")
-        if source_type:
-            meta.append(f"Source: {_mrkdwn_text(source_type, _DETAIL_CHARS)}")
-        if meta:
-            lines.append(" | ".join(meta))
 
         return _mrkdwn_section(lines)
 

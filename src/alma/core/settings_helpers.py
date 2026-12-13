@@ -90,4 +90,4 @@ def delete_discovery_settings(conn: sqlite3.Connection, *keys: str) -> None:
     if not keys:
         return
     placeholders = ", ".join("?" for _ in keys)
-    conn.execute(f"DELETE FROM discovery_settings WHERE key IN ({placeholders})", keys)  # noqa: S608 -- placeholders only
+    conn.execute(f"DELETE FROM discovery_settings WHERE key IN ({placeholders})", keys)  # placeholders only

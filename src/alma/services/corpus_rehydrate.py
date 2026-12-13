@@ -12,7 +12,7 @@ import html
 import logging
 import sqlite3
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import timedelta
 from typing import Any
 
@@ -69,7 +69,6 @@ OPENALEX_WORKS_FIELDS_KEY = (
     "openalex_works:"
     + hashlib.sha1(_WORKS_SELECT_FIELDS.encode("utf-8")).hexdigest()[:12]
 )
-TERMINAL_STATUSES = {"enriched", "unchanged", "terminal_no_match"}
 RETRYABLE_STATUS = "retryable_error"
 # The S2 row's `fields_key`: a row written for another field set is asked again.
 S2_FIELDS_KEY = "s2_paper_v1"
@@ -295,6 +294,17 @@ RETRY_CLOCK_SOURCES = (OPENALEX_SOURCE, S2_SOURCE, TITLE_RESOLUTION_SOURCE)
 _RETRY_CLOCK_SOURCES_SQL = ", ".join(f"'{source}'" for source in RETRY_CLOCK_SOURCES)
 
 
+def _retry_clock_where(alias: str) -> str:
+    """WHERE body over ``paper_enrichment_status rwes``: this paper's metadata
+    rows (``RETRY_CLOCK_SOURCES``) that did not answer and whose retry clock
+    is still running."""
+    return f"""rwes.paper_id = {alias}.id
+          AND rwes.source IN ({_RETRY_CLOCK_SOURCES_SQL})
+          AND rwes.purpose = '{METADATA_PURPOSE}'
+          AND rwes.status = '{RETRYABLE_STATUS}'
+          AND rwes.next_retry_at > strftime('%Y-%m-%dT%H:%M:%f', {utcnow_sql()})"""
+
+
 def retry_clock_running_sql(alias: str = "p") -> str:
     """EXISTS predicate: a metadata source (`RETRY_CLOCK_SOURCES`: OpenAlex,
     Semantic Scholar, title resolution) did not answer for this paper and its
@@ -307,11 +317,7 @@ def retry_clock_running_sql(alias: str = "p") -> str:
     """
     return f"""EXISTS (
         SELECT 1 FROM paper_enrichment_status rwes
-        WHERE rwes.paper_id = {alias}.id
-          AND rwes.source IN ({_RETRY_CLOCK_SOURCES_SQL})
-          AND rwes.purpose = '{METADATA_PURPOSE}'
-          AND rwes.status = '{RETRYABLE_STATUS}'
-          AND rwes.next_retry_at > strftime('%Y-%m-%dT%H:%M:%f', {utcnow_sql()})
+        WHERE {_retry_clock_where(alias)}
     )"""
 
 
@@ -320,11 +326,7 @@ def retry_clock_next_sql(alias: str = "p") -> str:
     rows :func:`retry_clock_running_sql` matches)."""
     return f"""(
         SELECT MIN(rwes.next_retry_at) FROM paper_enrichment_status rwes
-        WHERE rwes.paper_id = {alias}.id
-          AND rwes.source IN ({_RETRY_CLOCK_SOURCES_SQL})
-          AND rwes.purpose = '{METADATA_PURPOSE}'
-          AND rwes.status = '{RETRYABLE_STATUS}'
-          AND rwes.next_retry_at > strftime('%Y-%m-%dT%H:%M:%f', {utcnow_sql()})
+        WHERE {_retry_clock_where(alias)}
     )"""
 
 
@@ -486,47 +488,22 @@ def _upsert_enrichment_status(
     fields_filled: list[str] | None = None,
     retry_after: timedelta | None = None,
 ) -> None:
-    now = _utcnow()
-    next_retry_at = (now + retry_after).isoformat() if retry_after else None
-    conn.execute(
-        """
-        INSERT INTO paper_enrichment_status (
-            paper_id, source, purpose, lookup_key, fields_key, status, reason,
-            fields_requested_json, fields_filled_json, attempts,
-            last_attempt_at, next_retry_at, updated_at
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
-        ON CONFLICT(paper_id, source, purpose) DO UPDATE SET
-            lookup_key = excluded.lookup_key,
-            fields_key = excluded.fields_key,
-            status = excluded.status,
-            reason = excluded.reason,
-            fields_requested_json = excluded.fields_requested_json,
-            fields_filled_json = excluded.fields_filled_json,
-            attempts = CASE
-                WHEN paper_enrichment_status.lookup_key = excluded.lookup_key
-                 AND paper_enrichment_status.fields_key = excluded.fields_key
-                THEN paper_enrichment_status.attempts + 1
-                ELSE 1
-            END,
-            last_attempt_at = excluded.last_attempt_at,
-            next_retry_at = excluded.next_retry_at,
-            updated_at = excluded.updated_at
-        """,
-        (
-            paper_id,
-            OPENALEX_SOURCE,
-            METADATA_PURPOSE,
-            lookup_key,
-            OPENALEX_WORKS_FIELDS_KEY,
-            status,
-            reason,
-            json_dumps_sorted(OPENALEX_WORKS_FIELDS),
-            json_dumps_sorted(fields_filled or []),
-            now.isoformat(),
-            next_retry_at,
-            now.isoformat(),
-        ),
+    """Record one OpenAlex works-metadata outcome through :func:`write_ledger`.
+
+    The OpenAlex sweep's entry point: the source, fields key and the full works
+    field list are fixed, the rest is the outcome of this lookup.
+    """
+    write_ledger(
+        conn,
+        paper_id=paper_id,
+        source=OPENALEX_SOURCE,
+        lookup_key=lookup_key,
+        status=status,
+        reason=reason,
+        fields_filled=fields_filled or [],
+        fields_key=OPENALEX_WORKS_FIELDS_KEY,
+        fields_requested=OPENALEX_WORKS_FIELDS,
+        retry_after=retry_after,
     )
 
 
@@ -1582,8 +1559,11 @@ def run_corpus_metadata_rehydration(
             sink=_yield_sink,
         )
 
-        def is_cancellation_requested(_jid: str) -> bool:  # noqa: F811 - intentional wrap
+        def _cancel_or_yield(_jid: str) -> bool:
             return _bg_check()
+
+        # Every phase below reads the wrapped check under the caller's name.
+        is_cancellation_requested = _cancel_or_yield
 
         # Phase 0: identifier resolution for title-only papers. Runs
         # FIRST because a successful resolution lands an openalex_id /
@@ -2248,9 +2228,15 @@ def write_ledger(
     reason: str,
     fields_filled: list[str],
     fields_key: str,
+    fields_requested: Sequence[str] | None = None,
     retry_after: timedelta | None = None,
 ) -> None:
-    """Generic ledger writer mirroring `_upsert_enrichment_status` for any source."""
+    """Upsert one ``paper_enrichment_status`` outcome for any source.
+
+    ``fields_requested`` lists the fields the lookup asked for; it defaults to
+    the fields key alone. ``attempts`` counts up while the lookup key and the
+    fields key stay the same and restarts at one when either changes.
+    """
     now = _utcnow()
     next_retry_at = (now + retry_after).isoformat() if retry_after else None
     conn.execute(
@@ -2286,7 +2272,7 @@ def write_ledger(
             fields_key,
             status,
             reason,
-            json_dumps_sorted([fields_key]),
+            json_dumps_sorted(list(fields_requested) if fields_requested else [fields_key]),
             json_dumps_sorted(fields_filled),
             now.isoformat(),
             next_retry_at,

@@ -18,7 +18,7 @@ from alma.core.http_sources import get_source_http_client
 from alma.core.network_policy import ExternalAccessError
 from alma.core.scoring_math import query_match_score, query_tokens, rank_score
 from alma.core.time import utcnow
-from alma.core.utils import normalize_doi
+from alma.core.utils import chunked, normalize_doi
 from alma.core.vector_blob import VectorRefusedError, encode_vector, validate_vector
 
 logger = logging.getLogger(__name__)
@@ -407,10 +407,6 @@ def plan_paper_batch(
     )
 
 
-def _chunked(items: list[str], size: int) -> list[list[str]]:
-    return [items[idx:idx + size] for idx in range(0, len(items), size)]
-
-
 def _is_response_too_large(resp: Any) -> bool:
     """True when the API refused because the response would exceed 10 MB."""
     status = getattr(resp, "status_code", None)
@@ -740,7 +736,7 @@ def _resilient_batch(
         log_contract_error(path, resp, context=f"id={chunk[0]!r}")
         terminal.update(chunk)
 
-    for chunk in _chunked(deduped, max(1, int(chunk_size))):
+    for chunk in chunked(deduped, max(1, int(chunk_size))):
         _run(chunk)
 
     return IdentifierFetchOutcome(
@@ -1172,78 +1168,6 @@ def search_papers_bulk(
         if candidate:
             out.append(candidate)
     return out[:keep]
-
-
-def fetch_related_papers(doi: str, limit: int = 20) -> list[dict]:
-    """Fetch papers that cite or are referenced by a paper identified by DOI.
-
-    First resolves the DOI to a Semantic Scholar paper ID, then fetches
-    both references and citations, merging them into one list.
-
-    Args:
-        doi: Bare DOI string (e.g. ``10.1234/example``).
-        limit: Maximum total results (split between references and citations).
-
-    Returns:
-        List of candidate dicts.
-    """
-    doi = (doi or "").strip()
-    if not doi:
-        return []
-
-    # `/paper/{paper_id}` and its sub-resources accept `DOI:<doi>` directly
-    # (spec: "The following types of IDs are supported: <sha>, CorpusId:<id>,
-    # DOI:<doi>, ARXIV:<id>, ..."), so the separate resolve call this function
-    # used to make was pure waste — one of S2's 1 req/s slots per seed, fanned
-    # out across every seed DOI in the graph lane.
-    seed_ref = s2_lookup_id("doi", doi)
-    if not seed_ref:
-        return []
-    half_limit = max(limit // 2, 5)
-    relation_items: list[tuple[str, float]] = []
-    client = get_source_http_client("semantic_scholar")
-
-    # Fetch reference/citation paper IDs first, then hydrate with one batch call.
-    for relation_name, path, key in (
-        ("references", f"/paper/{seed_ref}/references", "citedPaper"),
-        ("citations", f"/paper/{seed_ref}/citations", "citingPaper"),
-    ):
-        try:
-            resp = client.get(
-                path,
-                # Spec cap on citations/references is 1,000, not 100.
-                params={"fields": "paperId", "limit": min(half_limit, 1000)},
-                timeout=15,
-            )
-            if resp.status_code != 200:
-                continue
-            rows = (resp.json() or {}).get("data") or []
-            total = max(len(rows), 1)
-            for idx, entry in enumerate(rows):
-                paper = entry.get(key) or {}
-                candidate_id = str((paper or {}).get("paperId") or "").strip()
-                if not candidate_id:
-                    continue
-                score = rank_score(idx, total)
-                relation_items.append((candidate_id, score))
-        except Exception as exc:
-            logger.debug("Semantic Scholar %s fetch failed: %s", relation_name, exc)
-
-    if not relation_items:
-        return []
-
-    hydrated = fetch_papers_batch([paper_id for paper_id, _ in relation_items], fields=FIELDS)
-    results: list[dict] = []
-    seen: set[str] = set()
-    for candidate_id, score in relation_items:
-        paper = hydrated.get(candidate_id)
-        if not paper or candidate_id in seen:
-            continue
-        seen.add(candidate_id)
-        candidate = s2_to_candidate(paper, score=score)
-        if candidate:
-            results.append(candidate)
-    return results[: max(1, limit)]
 
 
 #: Pools accepted by `GET /recommendations/v1/papers/forpaper/{id}`, named for

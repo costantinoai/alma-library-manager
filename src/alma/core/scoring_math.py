@@ -56,12 +56,12 @@ def redistributed_composite(
         if not present.get(name):
             continue
         score += components[name] * weights[name] * bonus_factor
-    return max(0.0, min(1.0, score))
+    return clamp(score, 0.0, 1.0)
 
 
 def clamp(value: float, lo: float, hi: float) -> float:
-    """Constrain ``value`` to ``[lo, hi]``."""
-    return max(lo, min(hi, value))
+    """Constrain ``value`` to ``[lo, hi]``, as a float."""
+    return max(lo, min(hi, float(value)))
 
 
 # Reciprocal-rank-fusion smoothing constant (Cormack et al., SIGIR 2009). 60 is
@@ -418,7 +418,7 @@ def calibrate_similarity_score(
         score = float(raw_score)
     except (TypeError, ValueError):
         return 0.0
-    score = max(0.0, min(1.0, score))
+    score = clamp(score, 0.0, 1.0)
     if not points:
         return score
-    return float(max(0.0, min(1.0, interpolate_calibration(score, points))))
+    return float(clamp(interpolate_calibration(score, points), 0.0, 1.0))

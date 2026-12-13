@@ -217,37 +217,37 @@ def _row_value(row: sqlite3.Row, key: str) -> Any:
         return None
 
 
-def _ensure_author_enrichment_status_table(conn: sqlite3.Connection) -> None:
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS author_enrichment_status (
-            author_id TEXT NOT NULL REFERENCES authors(id) ON DELETE CASCADE,
-            source TEXT NOT NULL,
-            purpose TEXT NOT NULL,
-            lookup_key TEXT NOT NULL DEFAULT '',
-            fields_key TEXT NOT NULL DEFAULT '',
-            status TEXT NOT NULL,
-            reason TEXT,
-            fields_requested_json TEXT,
-            fields_filled_json TEXT,
-            attempts INTEGER NOT NULL DEFAULT 0,
-            last_attempt_at TEXT,
-            next_retry_at TEXT,
-            updated_at TEXT NOT NULL,
-            PRIMARY KEY (author_id, source, purpose)
-        )"""
-    )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_author_enrichment_status_lookup "
-        "ON author_enrichment_status(source, purpose, lookup_key, fields_key, status)"
-    )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_author_enrichment_status_retry "
-        "ON author_enrichment_status(source, purpose, status, next_retry_at)"
-    )
+#: The ``author_enrichment_status`` table and its two indexes: one outcome row
+#: per author, source and purpose. The schema bootstrap (``api/deps.py``) and
+#: :func:`ensure_author_hydration_tables` both run these statements.
+AUTHOR_ENRICHMENT_STATUS_DDL = (
+    """CREATE TABLE IF NOT EXISTS author_enrichment_status (
+        author_id TEXT NOT NULL REFERENCES authors(id) ON DELETE CASCADE,
+        source TEXT NOT NULL,
+        purpose TEXT NOT NULL,
+        lookup_key TEXT NOT NULL DEFAULT '',
+        fields_key TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL,
+        reason TEXT,
+        fields_requested_json TEXT,
+        fields_filled_json TEXT,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        last_attempt_at TEXT,
+        next_retry_at TEXT,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (author_id, source, purpose)
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_author_enrichment_status_lookup "
+    "ON author_enrichment_status(source, purpose, lookup_key, fields_key, status)",
+    "CREATE INDEX IF NOT EXISTS idx_author_enrichment_status_retry "
+    "ON author_enrichment_status(source, purpose, status, next_retry_at)",
+)
 
 
 def ensure_author_hydration_tables(conn: sqlite3.Connection) -> None:
-    _ensure_author_enrichment_status_table(conn)
+    """Create the author outcome and affiliation tables when a store lacks them."""
+    for statement in AUTHOR_ENRICHMENT_STATUS_DDL:
+        conn.execute(statement)
     ensure_author_affiliation_evidence_table(conn)
 
 

@@ -38,7 +38,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from alma.application.signal_projection import load_paper_verdicts
-from alma.core.scoring_math import age_decay, redistributed_composite
+from alma.core.scoring_math import age_decay, clamp, redistributed_composite
 from alma.core.sql_helpers import (
     IN_ID_LIST,
     id_list,
@@ -386,7 +386,7 @@ def score_papers_batch(
             # so alignment is typically small. Scale into a usable
             # range by comparing to the top-percentile weight.
             top_ref = max(state.topic_weights.values(), default=0.0) or 1.0
-            topic_align[pid] = max(0.0, min(1.0, alignment / top_ref))
+            topic_align[pid] = clamp(alignment / top_ref, 0.0, 1.0)
 
     # --- author alignment --------------------------------------------
     author_align: dict[str, float] = {}
@@ -439,7 +439,7 @@ def score_papers_batch(
 
         if pid in verdicts:
             raw = verdicts[pid] / _FEEDBACK_SATURATION
-            components["feedback_events"] = max(0.0, min(1.0, (raw + 1.0) / 2.0))
+            components["feedback_events"] = clamp((raw + 1.0) / 2.0, 0.0, 1.0)
             present["feedback_events"] = True
 
         if meta["publication_date"]:

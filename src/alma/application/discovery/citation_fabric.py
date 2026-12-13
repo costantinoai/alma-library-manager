@@ -33,10 +33,7 @@ from collections import Counter, defaultdict
 from typing import Any
 
 from alma.core.sql_helpers import is_missing_table, standalone_citer_sql
-
-
-def _chunk(seq: list[str], size: int = 500) -> list[list[str]]:
-    return [seq[i : i + size] for i in range(0, len(seq), size)]
+from alma.core.utils import chunked
 
 
 def _refs_by_paper(
@@ -44,7 +41,7 @@ def _refs_by_paper(
 ) -> dict[str, set[str]]:
     """paper_id → set of referenced_work_id (as str). Index-friendly (paper_id IN)."""
     out: dict[str, set[str]] = defaultdict(set)
-    for chunk in _chunk(paper_ids):
+    for chunk in chunked(paper_ids, 500):
         placeholders = ",".join("?" for _ in chunk)
         rows = db.execute(
             f"""
@@ -63,7 +60,7 @@ def _refs_by_paper(
 def _first_class_citers(db: sqlite3.Connection, paper_ids: list[str]) -> set[str]:
     """The given papers that are first-class citers with a stored reference list."""
     out: set[str] = set()
-    for chunk in _chunk(paper_ids):
+    for chunk in chunked(paper_ids, 500):
         placeholders = ",".join("?" for _ in chunk)
         rows = db.execute(
             f"""
@@ -81,7 +78,7 @@ def _first_class_citers(db: sqlite3.Connection, paper_ids: list[str]) -> set[str
 def _work_ids(db: sqlite3.Connection, paper_ids: list[str]) -> dict[str, str]:
     """paper_id → unprefixed numeric OpenAlex work id (only canonical 'W…' rows)."""
     out: dict[str, str] = {}
-    for chunk in _chunk(paper_ids):
+    for chunk in chunked(paper_ids, 500):
         placeholders = ",".join("?" for _ in chunk)
         rows = db.execute(
             f"""
@@ -107,7 +104,7 @@ def _citers_of(
     is not a citer of its own (D15).
     """
     out: dict[str, set[str]] = defaultdict(set)
-    for chunk in _chunk(work_ids):
+    for chunk in chunked(work_ids, 500):
         placeholders = ",".join("?" for _ in chunk)
         rows = db.execute(
             f"""

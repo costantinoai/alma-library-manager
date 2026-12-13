@@ -20,6 +20,8 @@ import sqlite3
 from dataclasses import dataclass
 from typing import Literal
 
+from alma.discovery.defaults import read_discovery_setting
+
 logger = logging.getLogger(__name__)
 
 
@@ -100,8 +102,7 @@ def _parse(raw: object, *, minimum: int) -> int | None:
 
 def _read_setting(conn: sqlite3.Connection | None, key: str) -> str | None:
     if conn is not None:
-        row = conn.execute("SELECT value FROM discovery_settings WHERE key = ?", (key,)).fetchone()
-        return None if row is None else str(row[0])
+        return read_discovery_setting(conn, key)
     from alma.api.deps import open_db_connection
 
     own = open_db_connection()

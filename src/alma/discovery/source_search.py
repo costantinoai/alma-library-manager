@@ -11,8 +11,7 @@ from alma.core.concurrency import bounded_thread_pool
 from alma.core.fetch_outcome import SourceRequestError, failure_kind
 from alma.core.http_sources import bind_source_diagnostics, get_source_http_client
 from alma.core.network_policy import ExternalAccessError, require_network_access
-from alma.core.scoring_math import clamp as _clamp
-from alma.core.scoring_math import query_match_score, rrf_weight
+from alma.core.scoring_math import clamp, query_match_score, rrf_weight
 from alma.core.scoring_math import query_tokens as build_query_tokens
 from alma.core.settings_helpers import (
     setting_bool as _setting_bool,
@@ -318,7 +317,7 @@ def _merge_candidates_from_sources(
             if key in ("url:", "title:"):
                 continue
 
-            rank_factor = _clamp(1.0 - (idx / total), 0.05, 1.0)
+            rank_factor = clamp(1.0 - (idx / total), 0.05, 1.0)
             candidate["score"] = round(rank_factor, 4)
             _stamp_candidate_provenance(candidate, source_name, query)
 
@@ -334,7 +333,7 @@ def _merge_candidates_from_sources(
                 merged[key] = _merge_candidate_metadata(prev, candidate)
 
     query_norm, tokens = build_query_tokens(query)
-    text_weight = _clamp(
+    text_weight = clamp(
         0.78 - (0.30 * float(temperature or 0.0))
         - (0.08 if mode == "explore" else 0.0),
         0.40,
@@ -343,7 +342,7 @@ def _merge_candidates_from_sources(
     for key, candidate in merged.items():
         text_match = query_match_score(query_norm, tokens, candidate)
         candidate["score"] = round(
-            _clamp(
+            clamp(
                 (text_weight * text_match)
                 + ((1.0 - text_weight) * best_rank_score[key]),
                 0.0,
@@ -401,7 +400,7 @@ def rank_by_query_relevance(items_by_source, query, *, limit, enabled=None):
     for key, candidate in merged.items():
         text_match = query_match_score(query_norm, query_tokens, candidate)
         consensus = (rrf_by_key[key] / max_rrf) if max_rrf > 0 else 0.0
-        candidate["score"] = round(_clamp((0.7 * text_match) + (0.3 * consensus), 0.0, 1.0), 4)
+        candidate["score"] = round(clamp((0.7 * text_match) + (0.3 * consensus), 0.0, 1.0), 4)
 
     ranked = sorted(merged.values(), key=lambda x: float(x.get("score", 0.0) or 0.0), reverse=True)
     return ranked[: max(1, limit)]

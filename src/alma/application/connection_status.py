@@ -77,6 +77,7 @@ from alma.core.secrets import (
     set_secret,
 )
 from alma.core.time import parse_utc, utcnow, utcnow_aware
+from alma.discovery.defaults import read_discovery_setting
 
 logger = logging.getLogger(__name__)
 
@@ -708,8 +709,7 @@ def _read_google_scholar(_db: sqlite3.Connection) -> Reading:
 
 
 def _read_name(db: sqlite3.Connection) -> Reading:
-    row = db.execute("SELECT value FROM discovery_settings WHERE key = 'user.name'").fetchone()
-    name = str(row["value"] or "").strip() if row else ""
+    name = read_discovery_setting(db, "user.name", "").strip()
     adds = "the greeting on Home"
     return Reading(
         is_set=bool(name),
@@ -1045,7 +1045,7 @@ def _run_check(connection: Connection, reading: Reading, stamp: str | None) -> d
         outcome = dict(connection.check(reading))  # type: ignore[misc]
     except NetworkAccessDisabledError as exc:
         outcome = {"ok": None, "message": str(exc)}
-    except Exception as exc:  # noqa: BLE001 - an external boundary reports, never raises
+    except Exception as exc:  # an external boundary reports, never raises
         logger.warning("Check of %s did not finish: %s", connection.id, redact_sensitive_text(str(exc)))
         outcome = {"ok": None, "message": f"The check did not finish: {exc}"}
     outcome = {key: _clean(value) for key, value in outcome.items()}

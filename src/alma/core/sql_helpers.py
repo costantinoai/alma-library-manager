@@ -396,11 +396,6 @@ def corpus_growth_fingerprint(conn: sqlite3.Connection) -> tuple:
     return tuple(parts)
 
 
-def taste_cache_fingerprint(conn: sqlite3.Connection) -> tuple:
-    """What a cached taste-derived value depends on: the taste state and the corpus it was read against."""
-    return (taste_state_fingerprint(conn), corpus_growth_fingerprint(conn))
-
-
 #: Who rebuilds the taste caches in the background when a read found one older
 #: than the corpus (the scheduler registers its warm job at start). None in a
 #: process without a scheduler: a stale read then rebuilds in place.

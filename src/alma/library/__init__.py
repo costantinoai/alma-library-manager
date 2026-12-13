@@ -8,7 +8,6 @@ from alma.library.enrichment import (
 from alma.library.importer import (
     ImportResult,
     import_bibtex,
-    import_bibtex_file,
     import_zotero,
     list_zotero_collections,
 )
@@ -18,7 +17,6 @@ __all__ = [
     "enrich_all_unenriched",
     "enrich_publication",
     "import_bibtex",
-    "import_bibtex_file",
     "import_zotero",
     "list_zotero_collections",
     "resolve_imported_authors",

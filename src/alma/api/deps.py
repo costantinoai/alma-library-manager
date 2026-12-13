@@ -59,20 +59,6 @@ def _db_path() -> str:
     return str(get_db_path())
 
 
-def normalize_author_id(raw_id: str | None) -> str | None:
-    """Normalize an OpenAlex author ID to bare canonical form (``A1234567890``).
-
-    Delegates to the single canonical normalizer (43.4). This weak local copy
-    used to only strip the two URL prefixes — no case-fold, no bare
-    ``openalex.org/`` strip, no ``%3A`` repair — so an under-normalized id could
-    reach ``POST /authors`` and later spawn a duplicate profile. Returns ``None``
-    for empty/invalid input (this call site's strict contract).
-    """
-    from alma.core.utils import normalize_openalex_id
-
-    return normalize_openalex_id(raw_id) or None
-
-
 # API key for authentication (None or empty = no auth required)
 _api_key_raw = os.getenv("API_KEY", "")
 API_KEY = _api_key_raw.strip() if _api_key_raw else None
@@ -630,32 +616,10 @@ def init_db_schema() -> None:
                 "ON inbox_messages(archived_at, outcome, received_at DESC)"
             )
 
-            conn.execute(
-                """CREATE TABLE IF NOT EXISTS author_enrichment_status (
-                    author_id TEXT NOT NULL REFERENCES authors(id) ON DELETE CASCADE,
-                    source TEXT NOT NULL,
-                    purpose TEXT NOT NULL,
-                    lookup_key TEXT NOT NULL DEFAULT '',
-                    fields_key TEXT NOT NULL DEFAULT '',
-                    status TEXT NOT NULL,
-                    reason TEXT,
-                    fields_requested_json TEXT,
-                    fields_filled_json TEXT,
-                    attempts INTEGER NOT NULL DEFAULT 0,
-                    last_attempt_at TEXT,
-                    next_retry_at TEXT,
-                    updated_at TEXT NOT NULL,
-                    PRIMARY KEY (author_id, source, purpose)
-                )"""
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_author_enrichment_status_lookup "
-                "ON author_enrichment_status(source, purpose, lookup_key, fields_key, status)"
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_author_enrichment_status_retry "
-                "ON author_enrichment_status(source, purpose, status, next_retry_at)"
-            )
+            from alma.services.author_hydrate import AUTHOR_ENRICHMENT_STATUS_DDL
+
+            for statement in AUTHOR_ENRICHMENT_STATUS_DDL:
+                conn.execute(statement)
             conn.execute(
                 """CREATE TABLE IF NOT EXISTS author_affiliation_evidence (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,

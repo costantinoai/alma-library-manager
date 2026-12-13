@@ -13,10 +13,6 @@ import logging
 import re
 from urllib.parse import parse_qs, urlparse
 
-from alma.core.utils import (  # noqa: F401  (normalize_orcid re-exported for back-compat)
-    normalize_orcid,
-)
-
 logger = logging.getLogger(__name__)
 
 _SCHOLAR_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,20}$")

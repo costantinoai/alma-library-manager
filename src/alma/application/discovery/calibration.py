@@ -46,7 +46,7 @@ from typing import Any
 
 from alma.ai.graph_versions import with_version
 from alma.application import materialized_views as mv
-from alma.core.scoring_math import interpolate_calibration
+from alma.core.scoring_math import clamp, interpolate_calibration
 from alma.core.sql_helpers import standalone_paper_sql, taste_paper_sql
 from alma.core.time import utcnow
 
@@ -113,10 +113,6 @@ _MIN_LIBRARY = 3
 _MIN_SAMPLE = 30
 
 
-def _clip(value: float) -> float:
-    return max(0.0, min(1.0, float(value)))
-
-
 @dataclass(frozen=True)
 class ScoringCalibration:
     """What the ranker and measurer read inputs through. Immutable, explicit."""
@@ -139,8 +135,8 @@ class ScoringCalibration:
 
         table = self.table(key)
         if not table:
-            return _clip(raw)
-        return _clip(interpolate_calibration(_clip(raw), table))
+            return clamp(raw, 0.0, 1.0)
+        return clamp(interpolate_calibration(clamp(raw, 0.0, 1.0), table), 0.0, 1.0)
 
     def prior(self, family: str, declared: float) -> float:
         return float(self.prior_mean.get(family, declared))
@@ -188,7 +184,7 @@ UNCALIBRATED = ScoringCalibration()
 def quantile_table(values: list[float]) -> tuple[tuple[float, float], ...]:
     """Raw value → percentile, as a monotone piecewise-linear table."""
 
-    ordered = sorted(_clip(v) for v in values)
+    ordered = sorted(clamp(v, 0.0, 1.0) for v in values)
     n = len(ordered)
     points: list[tuple[float, float]] = [(0.0, 0.0)]
     for q in _QUANTILES:
@@ -428,6 +424,6 @@ def ensure_calibration(conn: sqlite3.Connection) -> ScoringCalibration:
     """
     try:
         return _from_envelope(mv.get(conn, CALIBRATION_VIEW_KEY))
-    except Exception as exc:  # noqa: BLE001 — scoring must not die on a calibration hiccup
+    except Exception as exc:  # scoring must not die on a calibration hiccup
         logger.warning("scoring calibration unavailable, scoring uncalibrated: %s", exc)
         return load_calibration(conn)

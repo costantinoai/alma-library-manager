@@ -118,7 +118,7 @@ def reset_feedback_learning(conn: sqlite3.Connection = Depends(get_db)):
                 continue
             count_row = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
             count = int(count_row[0] if count_row else 0)
-            conn.execute(f"DELETE FROM {table}")  # noqa: S608 — hardcoded allowlist
+            conn.execute(f"DELETE FROM {table}")  # hardcoded allowlist
             cleared[table] = count
 
         if "recommendations" in existing:

@@ -82,6 +82,6 @@ def has_user_data(conn: sqlite3.Connection) -> bool:
         ).fetchall()
     }
     return any(
-        conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() is not None  # noqa: S608
+        conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() is not None
         for table in sorted(existing)
     )

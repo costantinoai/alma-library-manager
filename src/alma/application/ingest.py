@@ -40,11 +40,10 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, TypeVar
 
-from alma.core.records import (  # noqa: F401  (re-exported: the record vocabulary lives in core)
+from alma.core.records import (
     Field,
     Presence,
     Provenance,
-    _blank,
     _field,
     _top_level,
 )
@@ -1602,7 +1601,7 @@ def _schedule_sweep(conn, paper_ids: list[str], *, path: str, parent_job_id: str
             schedule_pending_hydration_sweep(
                 reason=f"ingest:{path}", target_paper_ids=ids, parent_job_id=parent_job_id
             )
-        except Exception as exc:  # noqa: BLE001 — the drain sweeps the durable ledger rows
+        except Exception as exc:  # the drain sweeps the durable ledger rows
             logger.warning("ingest %s: hydration sweep not scheduled (%s); the drain will pick the rows up", path, exc)
 
     run_after_gate_release(fire, conn=conn, label=f"ingest:{path}", coalesce_key=f"ingest:{path}:{parent_job_id}")

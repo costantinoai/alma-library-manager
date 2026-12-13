@@ -504,21 +504,3 @@ def persist_capture(
         title=title,
         extracted=extracted,
     )
-
-
-def capture_message(
-    db: sqlite3.Connection,
-    message: InboundMessage,
-) -> CaptureResult:
-    """Resolve and persist one message — the convenience form.
-
-    Equivalent to :func:`resolve_message` (network, no transaction) followed
-    by :func:`persist_capture` in its own write unit. Production sweeps use the
-    two-phase form directly so the paper and its ledger row share one window
-    (`services.inbox_sweep`); this wrapper is for callers that hold no
-    transaction and want one call.
-    """
-    from alma.core.db_write import run_write_unit
-
-    resolved = resolve_message(message)
-    return run_write_unit(db, lambda: persist_capture(db, message, resolved), label="inbox capture")

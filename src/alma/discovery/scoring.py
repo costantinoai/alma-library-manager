@@ -41,9 +41,7 @@ from alma.core import topics
 from alma.core.author_names import parse_author_names
 from alma.core.keywords import parse_keywords
 from alma.core.scoring_math import (
-    clamp as _clamp,
-)
-from alma.core.scoring_math import (
+    clamp,
     impact_for_age,
     log_prevalence_weights,
     paper_age_years,
@@ -420,7 +418,7 @@ def compute_preference_profile(
 
     # -- Feedback centroid from the papers you rated up --
     # Structured per-author / per-topic / per-venue / per-keyword / per-tag
-    # signal flows through `load_projected_paper_signals` instead — the
+    # signal flows through `cached_projected_paper_signals` instead — the
     # `_incorporate_feedback` now produces only the positive embedding
     # centroid. Explicit negative preference stays in the structured
     # projection; visibility-only dismissals never enter either path.
@@ -443,20 +441,6 @@ def compute_preference_profile(
     }
 
 
-def _normalize_weights(weights: dict[str, float]) -> dict[str, float]:
-    """Scale weight dict so the maximum absolute value is 1.0.
-
-    Preserves relative rankings and sign (for negative weights from
-    dismissed papers). Returns empty dict unchanged.
-    """
-    if not weights:
-        return weights
-    max_abs = max(abs(v) for v in weights.values())
-    if max_abs <= 0:
-        return weights
-    return {k: v / max_abs for k, v in weights.items()}
-
-
 def _incorporate_feedback(
     conn: sqlite3.Connection, verdicts: dict[str, float]
 ) -> tuple[Any, Any]:
@@ -471,7 +455,7 @@ def _incorporate_feedback(
     `measure_candidate`'s `feedback_adj` via cosine similarity.
 
     Explicit negative preference flows through the structured projection
-    (`load_projected_paper_signals`) and the negative taste documents; a
+    (`cached_projected_paper_signals`) and the negative taste documents; a
     visibility-only dismiss must never become a global negative centroid, so
     the second value is always None.
 
@@ -668,9 +652,9 @@ def measure_candidate(
             semantic_blend_weight -= 0.06
         if lexical_term_support >= 0.18 or lexical_word_support >= 0.16:
             semantic_blend_weight -= 0.08
-        semantic_blend_weight = _clamp(semantic_blend_weight, 0.56, 0.80)
+        semantic_blend_weight = clamp(semantic_blend_weight, 0.56, 0.80)
         lexical_blend_weight = 1.0 - semantic_blend_weight
-        text_similarity = _clamp(
+        text_similarity = clamp(
             (semantic_similarity * semantic_blend_weight) + (lexical_similarity * lexical_blend_weight),
             0.0,
             1.0,
@@ -767,7 +751,7 @@ def measure_candidate(
         authors_str,
         preference_profile.get("projected_feedback"),
     )
-    projected_adj = _clamp(
+    projected_adj = clamp(
         (0.65 * projected_axes["paper"])
         + (0.55 * projected_axes["semantic_neighbor"])
         + (0.45 * projected_axes["citation_neighbor"])
@@ -827,8 +811,8 @@ def measure_candidate(
     # strength vs the loved/saved set, precomputed in the orchestrator. Missing
     # (cold start / no local paper) → 0, so the channel simply doesn't fire. --
     cf = citation_fabric or {}
-    coupling_strength = max(0.0, min(1.0, float(cf.get("coupling_strength") or 0.0)))
-    cocitation_strength = max(0.0, min(1.0, float(cf.get("cocitation_strength") or 0.0)))
+    coupling_strength = clamp(float(cf.get("coupling_strength") or 0.0), 0.0, 1.0)
+    cocitation_strength = clamp(float(cf.get("cocitation_strength") or 0.0), 0.0, 1.0)
 
     # -- The seven measured signals. Values only: this function MEASURES, it does
     # not combine. `alma.application.discovery.ranker` owns every weight that
@@ -977,7 +961,7 @@ def _projected_feedback_axes(
             topic_strength = topics.DEFAULT_TOPIC_SCORE
         add(
             "topic",
-            _clamp(topic_strength, 0.1, 1.0)
+            clamp(topic_strength, 0.1, 1.0)
             * float(projected.topic.get(term, 0.0)),
         )
 

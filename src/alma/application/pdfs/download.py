@@ -118,7 +118,7 @@ def _download_candidate(candidate: PdfCandidate, *, max_bytes: int, html_hops: i
         # it owns its own transport. Its bytes are still judged below.
         try:
             response = candidate.opener()
-        except Exception as exc:  # noqa: BLE001 — a transport failure is an outcome
+        except Exception as exc:  # a transport failure is an outcome
             return DownloadResult(Outcome.ERROR, detail=describe_transport_error(exc), final_url=candidate.url)
         # Trusted API openers have their own transport, but their streamed
         # requests body must still obey the same total budget.
@@ -134,7 +134,7 @@ def _download_candidate(candidate: PdfCandidate, *, max_bytes: int, html_hops: i
         return _consume(response, candidate, final_url, max_bytes=max_bytes, html_hops=html_hops, deadline=deadline)
     except DownloadTimeoutError:
         return DownloadResult(Outcome.ERROR, detail="The download took too long", final_url=final_url)
-    except Exception as exc:  # noqa: BLE001 — a body that breaks mid-way is an outcome
+    except Exception as exc:  # a body that breaks mid-way is an outcome
         return DownloadResult(Outcome.ERROR, detail=describe_transport_error(exc), final_url=final_url)
     finally:
         response.close()
@@ -163,7 +163,7 @@ def _open(candidate: PdfCandidate):
             timeout=DOWNLOAD_TIMEOUT,
             max_retries=1,
         )
-    except Exception as exc:  # noqa: BLE001 — transport failure is an outcome
+    except Exception as exc:  # transport failure is an outcome
         # No bot check was seen, so this is never BLOCKED. A name that does not
         # resolve, an address ALMa's check refused (private, an unusual port)
         # and a dropped connection each get their own words from

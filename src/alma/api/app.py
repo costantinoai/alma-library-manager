@@ -41,6 +41,7 @@ from alma.api.routes.home import router as home_router
 from alma.api.routes.imports import router as imports_router
 from alma.api.routes.inbox import router as inbox_router
 from alma.api.routes.insights import router as insights_router
+from alma.api.routes.insights_diagnostics import router as insights_diagnostics_router
 from alma.api.routes.lenses import router as lenses_router
 from alma.api.routes.library import router as library_router
 from alma.api.routes.library_mgmt import router as library_mgmt_router
@@ -751,6 +752,7 @@ app.include_router(discovery_router, prefix="/api/v1/discovery", tags=["discover
 app.include_router(feed_router, prefix="/api/v1/feed", tags=["feed"])
 app.include_router(lenses_router, prefix="/api/v1/lenses", tags=["discovery-lenses"])
 app.include_router(insights_router, prefix="/api/v1/insights", tags=["insights"])
+app.include_router(insights_diagnostics_router, prefix="/api/v1/insights", tags=["insights"])
 app.include_router(health_router, prefix="/api/v1/health", tags=["health"])
 app.include_router(library_mgmt_router, prefix="/api/v1/library-mgmt", tags=["library-management"])
 app.include_router(logs_router, prefix="/api/v1/logs", tags=["logs"])

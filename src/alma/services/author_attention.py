@@ -44,6 +44,7 @@ from typing import Any
 from alma.application.feed_monitors import author_monitor_can_fetch
 from alma.application.followed_authors import get_followed_author_backfill_status
 from alma.core.sql_helpers import table_exists
+from alma.core.utils import ordered_pair
 from alma.services import health as health_service
 
 # Corpus states a Backfill action genuinely fixes vs. states that only inform.
@@ -263,7 +264,7 @@ def _split_profile_clusters(db: sqlite3.Connection) -> list[list[sqlite3.Row]]:
     "Müller" / "Mueller" stay distinct. Only clusters the user followed at least
     twice count: every author-table cluster would be too noisy on a fresh import.
     """
-    from alma.application.author_merge import _pair, rejected_merge_pairs
+    from alma.application.author_merge import rejected_merge_pairs
     from alma.application.authors import _normalize_author_display_name
 
     cluster_rows = db.execute(
@@ -298,7 +299,7 @@ def _split_profile_clusters(db: sqlite3.Connection) -> list[list[sqlite3.Row]]:
                 other
                 for other in members
                 if other["id"] != primary["id"]
-                and _pair(str(primary["id"]), str(other["id"])) not in rejected
+                and ordered_pair(str(primary["id"]), str(other["id"])) not in rejected
             ]
             if alts:
                 open_clusters.append([primary, *alts])

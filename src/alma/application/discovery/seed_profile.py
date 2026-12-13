@@ -60,7 +60,6 @@ from .mode_policy import resolve_mode_policy
 
 logger = logging.getLogger(__name__)
 
-_clamp = clamp  # D-3: canonical clamp under the legacy local name
 
 # SPECTER2 vector ops degrade gracefully when numpy is unavailable; mirror the
 # orchestrator's module-level guard so the vector clustering path stays intact.
@@ -333,7 +332,7 @@ def _extract_keywords(
       reaches across the broader `background` corpus. Tokens that show
       up in *every* background document score near 0; tokens that are
       common in `seeds` but rare elsewhere score highest. This is the
-      mode `_build_seed_branches` uses to pick *distinctive* per-cluster
+      mode `_describe_seed_branches` uses to pick *distinctive* per-cluster
       `core_topics` so labels stop converging on the same handful of
       universal words ("learning / cortex" everywhere).
     """
@@ -603,64 +602,6 @@ def _scoped_top_authors(
     return ranked[: max(1, limit)]
 
 
-def resolve_author_openalex_ids(db: sqlite3.Connection, names: list[str]) -> dict[str, str]:
-    """Map author display names to their OpenAlex author ids.
-
-    The taste-author lane needs an id, not a name: OpenAlex's ``search``
-    parameter covers title / abstract / fulltext and does **not** index author
-    names, so querying a name as free text returns papers that merely *mention*
-    the person. ``filter=authorships.author.id:A123`` is the correct
-    projection, and this resolves the names we already rank into the ids that
-    filter needs.
-
-    Matching is case-insensitive on the collapsed display name. When one name
-    maps to several ids (a not-yet-merged duplicate identity) the id appearing
-    on the most papers wins — the same "most evidence" rule the author rail
-    uses.
-
-    Args:
-        db: Open connection.
-        names: Display names, typically from :func:`_top_preferred_authors`.
-
-    Returns:
-        ``{lowercased display name: openalex_id}``. Names with no id are absent
-        rather than mapped to an empty string, so callers must handle a miss
-        explicitly instead of silently issuing a nonsense query.
-    """
-    wanted = {" ".join(str(n or "").lower().split()) for n in names or []}
-    wanted.discard("")
-    if not wanted:
-        return {}
-
-    placeholders = ",".join("?" for _ in wanted)
-    try:
-        rows = db.execute(
-            f"""
-            SELECT LOWER(TRIM(pa.display_name)) AS name,
-                   pa.openalex_id              AS openalex_id,
-                   COUNT(DISTINCT pa.paper_id) AS n
-            FROM publication_authors pa
-            WHERE COALESCE(TRIM(pa.openalex_id), '') != ''
-              AND LOWER(TRIM(pa.display_name)) IN ({placeholders})
-            GROUP BY 1, 2
-            ORDER BY n DESC
-            """,
-            list(wanted),
-        ).fetchall()
-    except sqlite3.OperationalError as exc:
-        if not is_missing_table(exc):
-            raise
-        return {}
-
-    out: dict[str, str] = {}
-    for row in rows:
-        name = str(row["name"] or "").strip()
-        openalex_id = str(row["openalex_id"] or "").strip()
-        if name and openalex_id and name not in out:  # ORDER BY n DESC → best first
-            out[name] = openalex_id
-    return out
-
-
 def _top_preferred_authors(
     db: sqlite3.Connection,
     *,
@@ -826,7 +767,7 @@ def _build_recent_win_queries(
         if query in seen:
             continue
         seen.add(query)
-        strength = _clamp(0.92 - (idx * 0.12), 0.45, 0.92)
+        strength = clamp(0.92 - (idx * 0.12), 0.45, 0.92)
         queries.append((query, strength))
         if len(queries) >= limit:
             break
@@ -926,7 +867,7 @@ def _candidate_negative_preference_penalty(
         if venue and venue == journal:
             penalty += min(0.35, 0.12 + (weight * 0.18))
 
-    return _clamp(penalty, 0.0, 0.95)
+    return clamp(penalty, 0.0, 0.95)
 
 
 def _resolve_branch_temperature(settings: dict[str, str] | None = None) -> float:
@@ -950,7 +891,7 @@ def _resolve_branch_resolution(override: float | None = None) -> float:
     surfaces share one contract."""
     if override is not None:
         try:
-            return _clamp(float(override), BRANCH_RESOLUTION_MIN, BRANCH_RESOLUTION_MAX)
+            return clamp(float(override), BRANCH_RESOLUTION_MIN, BRANCH_RESOLUTION_MAX)
         except (TypeError, ValueError):
             pass
     return BRANCH_RESOLUTION_DEFAULT
@@ -975,12 +916,12 @@ def _seed_strength(seed: dict) -> float:
         except (TypeError, ValueError):
             pass
     rating_raw = int(seed.get("rating") or 0)
-    rating_score = 0.6 if rating_raw <= 0 else _clamp(rating_raw / 5.0, 0.0, 1.0)
+    rating_score = 0.6 if rating_raw <= 0 else clamp(rating_raw / 5.0, 0.0, 1.0)
     citations = float(seed.get("cited_by_count") or 0.0)
-    citation_score = _clamp(citations / 200.0, 0.0, 1.0)
+    citation_score = clamp(citations / 200.0, 0.0, 1.0)
     year_raw = int(seed.get("year") or 0)
     current_year = utcnow().year
-    recency_score = _clamp((year_raw - (current_year - 12)) / 12.0, 0.0, 1.0)
+    recency_score = clamp((year_raw - (current_year - 12)) / 12.0, 0.0, 1.0)
     return (rating_score * 0.6) + (citation_score * 0.25) + (recency_score * 0.15)
 
 
@@ -1387,28 +1328,6 @@ def _cluster_seed_papers_lexical(
             clusters[-1]["seeds"].extend(overflow)
             clusters[-1]["seeds"].sort(key=_seed_strength, reverse=True)
     return clusters
-
-
-def _build_seed_branches(
-    db: sqlite3.Connection,
-    seeds: list[dict],
-    *,
-    settings: dict[str, str] | None = None,
-    max_branches: int = 6,
-    resolution: float | None = None,
-    lens_id: str | None = None,
-) -> list[dict]:
-    """Cluster `seeds` from scratch and describe each cluster as a branch."""
-    if not seeds:
-        return []
-    effective_max = max(2, min(12, int(max_branches or 6)))
-    effective_temp = _resolve_branch_temperature(settings)
-    effective_resolution = _resolve_branch_resolution(resolution)
-    vectors = _fetch_seed_embedding_vectors(db, seeds)
-    clusters = _cluster_seeds(seeds, vectors, effective_max, effective_resolution)
-    return _describe_seed_branches(
-        clusters, seeds, temperature=effective_temp, max_branches=effective_max, lens_id=lens_id
-    )
 
 
 def _describe_seed_branches(

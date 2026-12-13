@@ -44,14 +44,6 @@ SELFTEST_TEXT = (
 )
 
 
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as fh:
-        for block in iter(lambda: fh.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
 def main(argv: list[str]) -> int:
     args = [a for a in argv if not a.startswith("--")]
     if len(args) != 1:
@@ -132,9 +124,11 @@ def main(argv: list[str]) -> int:
         json.dumps({"text": SELFTEST_TEXT, "vector": [round(float(x), 6) for x in vector]})
     )
 
-    sums = "".join(
-        f"{_sha256(out / name)}  {name}\n" for name in ("model.onnx", "tokenizer.json", "selftest.json")
-    )
+    # One "<sha256>  <name>" line per file, the format `sha256sum -c` reads.
+    sums = ""
+    for name in ("model.onnx", "tokenizer.json", "selftest.json"):
+        with (out / name).open("rb") as fh:
+            sums += f"{hashlib.file_digest(fh, 'sha256').hexdigest()}  {name}\n"
     (out / "SHA256SUMS").write_text(sums)
     print(sums, end="")
     print(f"wrote {out} ({(out / 'model.onnx').stat().st_size} bytes of model)")

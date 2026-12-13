@@ -155,7 +155,7 @@ def _crossref_to_candidate(item: dict, score: float) -> dict | None:
 def fetch_work_message(doi: str) -> dict | None:
     """The raw Crossref ``message`` for one DOI — every field, unnormalized.
 
-    `fetch_work_by_doi` projects this onto the candidate shape, which drops
+    `_crossref_to_candidate` projects this onto the candidate shape, which drops
     fields a caller may need (e.g. ``link[]``, the publisher's full-text links
     with their content types). Returns ``None`` for a blank DOI, a 404 or an
     empty message; raises ``requests.RequestException`` (``HTTPError`` for a
@@ -171,28 +171,6 @@ def fetch_work_message(doi: str) -> dict | None:
     resp.raise_for_status()
     message = (resp.json() or {}).get("message") or {}
     return message if isinstance(message, dict) and message else None
-
-
-def fetch_work_by_doi(doi: str) -> dict | None:
-    """Fetch a single Crossref work by DOI.
-
-    Returns a normalized candidate dict (same shape as `_crossref_to_candidate`)
-    or `None` on miss / network error / non-200. Crossref's
-    `/works/{doi}` endpoint is the authoritative source for abstracts on
-    DOI-bearing works that OpenAlex hasn't indexed an
-    `abstract_inverted_index` for — typically ARVO / Journal of Vision
-    proceedings and other late-binding venues. A bare-bones single-DOI
-    fetcher because the existing `search_works` is a free-text search,
-    not an identifier lookup.
-    """
-    try:
-        message = fetch_work_message(doi)
-    except Exception as exc:
-        logger.warning("Crossref by-DOI fetch failed for %s: %s", doi, exc)
-        return None
-    if not message:
-        return None
-    return _crossref_to_candidate(message, score=1.0)
 
 
 @dataclass
@@ -307,7 +285,7 @@ def fetch_works_by_dois(
             (polite-pool list-query concurrency limit).
 
     Returns:
-        A `CrossrefBatch`: candidates (same shape as ``fetch_work_by_doi``)
+        A `CrossrefBatch`: candidates (the shape of ``_crossref_to_candidate``)
         for the DOIs found, and the cause for every DOI whose chunk failed.
         A failed chunk costs only its own DOIs.
     """

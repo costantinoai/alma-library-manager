@@ -646,7 +646,7 @@ def persist_identity_result(
     timestamp = now or utcnow().isoformat()
     columns = ("openalex_id", "orcid", "semantic_scholar_id", "scholar_id")
     before = db.execute(
-        f"SELECT {', '.join(columns)}, name FROM authors WHERE id = ?", (author_id,)  # noqa: S608 (fixed columns)
+        f"SELECT {', '.join(columns)}, name FROM authors WHERE id = ?", (author_id,)  # fixed columns
     ).fetchone()
     if before is None:
         raise LookupError(f"author {author_id} does not exist")
@@ -715,10 +715,10 @@ def persist_identity_result(
             author_id,
         ]
     )
-    db.execute(f"UPDATE authors SET {', '.join(updates)} WHERE id = ?", params)  # noqa: S608 (fixed columns)
+    db.execute(f"UPDATE authors SET {', '.join(updates)} WHERE id = ?", params)  # fixed columns
 
     after = db.execute(
-        f"SELECT {', '.join(columns)} FROM authors WHERE id = ?", (author_id,)  # noqa: S608 (fixed columns)
+        f"SELECT {', '.join(columns)} FROM authors WHERE id = ?", (author_id,)  # fixed columns
     ).fetchone()
     gained = [c for c in columns if not str(before[c] or "").strip() and str(after[c] or "").strip()]
 

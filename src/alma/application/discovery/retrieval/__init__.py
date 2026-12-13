@@ -6,7 +6,6 @@ plus their canonical evidence merge.
 
 from ._common import (
     _candidate_author_keys,
-    _candidate_source_bucket,
     _candidate_topic_keys,
     _candidate_venue_key,
     candidate_dedup_key,
@@ -23,7 +22,6 @@ from .vector import _retrieve_vector_channel
 __all__ = [
     "_candidate_author_keys",
     "candidate_dedup_key",
-    "_candidate_source_bucket",
     "_candidate_topic_keys",
     "_candidate_venue_key",
     "_merge_channel_candidates",

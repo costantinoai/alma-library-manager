@@ -7,6 +7,7 @@ from collections import Counter, defaultdict, deque
 from itertools import chain, islice, zip_longest
 from typing import Any
 
+from alma.core.utils import lower_collapsed
 from alma.discovery.defaults import MAX_LENS_BRANCHES, read_discovery_settings
 
 from ..frontier import (
@@ -249,7 +250,7 @@ def _retrieve_external_channel(
         )
 
     for author, _weight in preferred_authors:
-        author_key = " ".join(author.lower().split())
+        author_key = lower_collapsed(author)
         matched = list(
             islice(
                 (
@@ -257,7 +258,7 @@ def _retrieve_external_channel(
                     for row in frontier_search
                     if author_key
                     and author_key
-                    in " ".join(str(row.candidate.get("authors") or "").lower().split())
+                    in lower_collapsed(row.candidate.get("authors"))
                 ),
                 max(8, limit // 2),
             )
@@ -265,7 +266,7 @@ def _retrieve_external_channel(
         runs.append(("taste_author", author, matched, {}))
 
     for venue, _weight in preferred_venues:
-        venue_key = " ".join(venue.lower().split())
+        venue_key = lower_collapsed(venue)
         matched = list(
             islice(
                 (
@@ -273,7 +274,7 @@ def _retrieve_external_channel(
                     for row in frontier_search
                     if venue_key
                     and venue_key
-                    in " ".join(str(row.candidate.get("journal") or "").lower().split())
+                    in lower_collapsed(row.candidate.get("journal"))
                 ),
                 max(8, limit // 2),
             )
