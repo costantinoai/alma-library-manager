@@ -81,6 +81,9 @@ class PluginManifest:
     #: the last four characters would otherwise look like the same value to
     #: `connection_status`, which keeps verdicts only for the value they tested.
     secret_values: Callable[[], tuple[str, ...]] | None = None
+    #: What switching the plugin on sends, and to whom: shown under its
+    #: switch in Settings, always visible. Empty for a plugin with no notice.
+    notice: str = ""
 
     def can(self, capability: Capability) -> bool:
         return capability in self.capabilities
@@ -214,6 +217,7 @@ class PluginManifest:
             "display_name": self.display_name,
             "version": self.version,
             "description": self.description,
+            "notice": self.notice,
             "kind": self.kind,
             "capabilities": list(self.capabilities),
             "enabled": self.is_enabled(),

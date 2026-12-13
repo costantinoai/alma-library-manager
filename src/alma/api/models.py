@@ -805,6 +805,7 @@ class PluginInfo(BaseModel):
     display_name: str
     version: str
     description: str
+    notice: str = ""
     kind: Literal["integration"]
     config_schema: dict
     capabilities: list[Literal["send", "receive", "pdf_source"]] = Field(default_factory=list)

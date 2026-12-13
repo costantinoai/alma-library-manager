@@ -1,6 +1,13 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ExternalLink, FileSearch, LibraryBig, MessageSquare, PlugZap } from 'lucide-react'
+import {
+  ExternalLink,
+  FileSearch,
+  LibraryBig,
+  MessageSquare,
+  PlugZap,
+  TriangleAlert,
+} from 'lucide-react'
 
 import {
   getApiErrorMessage,
@@ -131,6 +138,12 @@ function PluginRow({ plugin }: { plugin: PluginInfo }) {
           />
         </div>
       </div>
+      {plugin.notice && (
+        <p className="mt-2 ml-10 flex gap-2 text-xs text-warning-800">
+          <TriangleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden />
+          <span>{plugin.notice}</span>
+        </p>
+      )}
       {plugin.enabled && <PluginSetup plugin={plugin} />}
     </li>
   )
