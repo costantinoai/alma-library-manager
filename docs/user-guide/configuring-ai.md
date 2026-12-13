@@ -18,9 +18,10 @@ the app with no embedding provider at all, but enabling one improves:
 Open **Settings → Intelligence → AI provider** (the *AI & Embeddings*
 card).
 
-That card controls one thing: the active embedding provider. It also shows,
-read-only, which Python the backend runs in and which AI packages it can
-import.
+The card opens on its status: the provider that runs, whether it runs on
+the GPU or the CPU, and how much of the corpus has a vector. Its one choice,
+the active embedding provider, sits in the closed **Advanced** fold, beside a
+read-only list of which AI packages the backend's Python can import.
 
 ## Provider modes
 

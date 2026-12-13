@@ -71,14 +71,12 @@ import { SubPanel } from '@/components/ui/sub-panel'
 
 const aiConfigSchema = z.object({
   provider: z.string(),
-  local_model: z.string(),
 })
 
 type AIConfigForm = z.infer<typeof aiConfigSchema>
 
 const DEFAULT_FORM: AIConfigForm = {
   provider: 'none',
-  local_model: 'specter2-base',
 }
 
 // ---------------------------------------------------------------------------
@@ -215,7 +213,6 @@ export function AIConfigCard() {
     const tierProvider = status.capability_tiers?.tier1_embeddings?.active_provider
     form.reset({
       provider: activeProvider?.name ?? tierProvider ?? 'none',
-      local_model: status.local_model ?? 'specter2-base',
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [aiStatusQuery.data])
@@ -277,7 +274,6 @@ export function AIConfigCard() {
   const onSubmit = form.handleSubmit((data) => {
     aiConfigMutation.mutate({
       provider: data.provider,
-      local_model: data.provider === 'local' ? data.local_model : undefined,
     })
   })
 
@@ -302,43 +298,40 @@ export function AIConfigCard() {
   }
 
   const status = aiStatusQuery.data
-  const tier1 = status.capability_tiers?.tier1_embeddings
   const coveragePct = status.embeddings.coverage_pct ?? 0
-  const selectedLocal = status.providers.find((p) => p.name === 'local')
-  const selectedLocalModels = selectedLocal?.local_models ?? []
+  // The status line names the provider that is configured AND can run.
+  const activeLocal = status.providers.find((p) => p.name === 'local' && p.active)
 
   return (
     <TooltipProvider>
       <SettingsCard
         icon={Brain}
         title="AI & Embeddings"
-        description="Configure AI providers for semantic ranking and clustering. All AI features are optional."
+        description="Semantic ranking and clustering. Status below; the provider choice is under Advanced."
         roomy
       >
         <form className="space-y-6" onSubmit={onSubmit}>
+          {/* Status first: what runs, where, and how much of the corpus has a
+              vector. Every choice sits in a closed fold below. */}
+          <SubPanel variant="flat" padded={false} className="space-y-1.5 p-3">
+            <div className="flex flex-wrap items-center gap-2 text-sm text-slate-700">
+              <span className="font-medium text-alma-800">
+                {activeLocal ? 'Local SPECTER2' : 'Local embeddings off'}
+              </span>
+              {activeLocal?.available && activeLocal.device ? (
+                <StatusBadge tone={activeLocal.device === 'cuda' ? 'accent' : 'neutral'} size="sm">
+                  {activeLocal.device === 'cuda' ? 'GPU (CUDA)' : 'CPU'}
+                </StatusBadge>
+              ) : null}
+              <TierHint items={['Discovery vector channel', 'Semantic ranking']} />
+              <span className="text-xs text-slate-500">
+                · {coveragePct.toFixed(1)}% of {status.embeddings.total} papers have a vector
+              </span>
+            </div>
+            <ConnectionLine id="ai" />
+          </SubPanel>
+
           <SettingsSections>
-            {/* Capability tier */}
-            <SettingsSection title="Capability" defaultOpen>
-              <SubPanel variant="flat" padded={false}  className="p-3">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-xs font-semibold text-slate-700">
-                      Embeddings
-                    </span>
-                    <TierHint
-                      items={[
-                        'Discovery vector channel',
-                        'Semantic ranking',
-                      ]}
-                    />
-                  </div>
-                </div>
-                <p className="mt-1 text-xs text-slate-500">
-                  Provider: {tier1?.active_provider ?? 'none'}
-                </p>
-                <ConnectionLine id="ai" />
-              </SubPanel>
-            </SettingsSection>
 
             {/* AI feature map */}
             <SettingsSection
@@ -378,91 +371,8 @@ export function AIConfigCard() {
               </div>
             </SettingsSection>
 
-            {/* Embedding provider */}
-            <SettingsSection title="Embedding Provider">
-              <RadioGroup
-                value={values.provider}
-                onValueChange={(value) => form.setValue('provider', value, { shouldDirty: true })}
-                className="grid gap-2"
-              >
-                <OptionCard
-                  value="none"
-                  selected={values.provider === 'none'}
-                  title="Disabled"
-                  description="No live embedding compute. Downloaded vectors and lexical ranking still work."
-                />
-                {status.providers.map((p) => {
-                  const dimension =
-                    p.name === 'local'
-                      ? (selectedLocalModels.find((m) => m.key === values.local_model)?.dimension ??
-                          p.dimension) + 'd'
-                      : p.dimension + 'd'
-                  return (
-                    <OptionCard
-                      key={p.name}
-                      value={p.name}
-                      selected={values.provider === p.name}
-                      disabled={!p.available}
-                      icon={<ProviderIcon icon={p.icon} />}
-                      title={p.display_name ?? p.name}
-                      meta={
-                        <>
-                          <span className="text-xs text-slate-400">{dimension}</span>
-                          <StatusBadge tone={p.available ? 'positive' : 'negative'} size="sm">
-                            {p.available ? 'Available' : 'Not available'}
-                          </StatusBadge>
-                          {p.name === 'local' && p.available && p.device && (
-                            <StatusBadge
-                              tone={p.device === 'cuda' ? 'accent' : 'neutral'}
-                              size="sm"
-                              title={
-                                p.device === 'cuda'
-                                  ? 'Local SPECTER2 runs on the GPU (ONNX Runtime, CUDA).'
-                                  : 'Local SPECTER2 runs on the CPU. For the GPU: the -gpu image with --gpus all.'
-                              }
-                            >
-                              {p.device === 'cuda' ? 'GPU (CUDA)' : 'CPU'}
-                            </StatusBadge>
-                          )}
-                          {p.name === 'local' && p.available && p.encoder && (
-                            <StatusBadge
-                              tone="neutral"
-                              size="sm"
-                              title="SPECTER2 on ONNX Runtime at full precision: the same vectors as Semantic Scholar's."
-                            >
-                              Full precision
-                            </StatusBadge>
-                          )}
-                        </>
-                      }
-                      description={p.description ?? undefined}
-                    >
-                      {p.model_display_name && (
-                        <span className="mt-1 block text-xs text-slate-400">
-                          Model: {p.model_display_name}
-                          {p.name === 'local' && p.available && !p.device && ' · device shown once the first vector is computed'}
-                        </span>
-                      )}
-                      {!p.available && p.reason && (
-                        <span className="mt-1 block text-xs text-slate-500">{p.reason}</span>
-                      )}
-                    </OptionCard>
-                  )
-                })}
-              </RadioGroup>
-
-              {values.provider === 'local' && selectedLocal?.local_models && (
-                <LocalModelTier
-                  models={selectedLocal.local_models}
-                  selected={values.local_model}
-                  savedSelected={selectedLocal.selected_model ?? 'specter2-base'}
-                  onChange={(next) => form.setValue('local_model', next, { shouldDirty: true })}
-                />
-              )}
-            </SettingsSection>
-
             {/* Embedding coverage */}
-            <SettingsSection title="Embedding Coverage">
+            <SettingsSection title="Embedding Coverage" defaultOpen={false}>
               <div className="space-y-3">
                 <Alert variant="info" className="px-3 py-2">
                   <Package className="h-4 w-4" />
@@ -598,7 +508,8 @@ export function AIConfigCard() {
                 a verdict, and Recheck after an install. The trailing badge
                 mirrors the verdict so the closed header still tells the truth. */}
             <SettingsSection
-              title="Dependencies"
+              title="Advanced"
+              description="The embedding provider, and what the backend's Python can import."
               defaultOpen={false}
               trailing={
                 <StatusBadge tone={envVerdict.badgeTone} size="sm">
@@ -607,6 +518,78 @@ export function AIConfigCard() {
               }
             >
               <div className="space-y-4">
+                <div className="space-y-2">
+                  <h5 className="text-2xs font-bold uppercase tracking-[0.14em] text-slate-500">
+                    Embedding provider
+                  </h5>
+                <RadioGroup
+                  value={values.provider}
+                  onValueChange={(value) => form.setValue('provider', value, { shouldDirty: true })}
+                  className="grid gap-2"
+                >
+                  <OptionCard
+                    value="none"
+                    selected={values.provider === 'none'}
+                    title="Disabled"
+                    description="No live embedding compute. Downloaded vectors and lexical ranking still work."
+                  />
+                  {status.providers.map((p) => {
+                    const dimension = `${p.dimension}d`
+                    return (
+                      <OptionCard
+                        key={p.name}
+                        value={p.name}
+                        selected={values.provider === p.name}
+                        disabled={!p.available}
+                        icon={<ProviderIcon icon={p.icon} />}
+                        title={p.display_name ?? p.name}
+                        meta={
+                          <>
+                            <span className="text-xs text-slate-400">{dimension}</span>
+                            <StatusBadge tone={p.available ? 'positive' : 'negative'} size="sm">
+                              {p.available ? 'Available' : 'Not available'}
+                            </StatusBadge>
+                            {p.name === 'local' && p.available && p.device && (
+                              <StatusBadge
+                                tone={p.device === 'cuda' ? 'accent' : 'neutral'}
+                                size="sm"
+                                title={
+                                  p.device === 'cuda'
+                                    ? 'Local SPECTER2 runs on the GPU (ONNX Runtime, CUDA).'
+                                    : 'Local SPECTER2 runs on the CPU. For the GPU: the -gpu image with --gpus all.'
+                                }
+                              >
+                                {p.device === 'cuda' ? 'GPU (CUDA)' : 'CPU'}
+                              </StatusBadge>
+                            )}
+                            {p.name === 'local' && p.available && p.encoder && (
+                              <StatusBadge
+                                tone="neutral"
+                                size="sm"
+                                title="SPECTER2 on ONNX Runtime at full precision: the same vectors as Semantic Scholar's."
+                              >
+                                Full precision
+                              </StatusBadge>
+                            )}
+                          </>
+                        }
+                        description={p.description ?? undefined}
+                      >
+                        {p.model_display_name && (
+                          <span className="mt-1 block text-xs text-slate-400">
+                            Model: {p.model_display_name}
+                            {p.name === 'local' && p.available && !p.device && ' · device shown once the first vector is computed'}
+                          </span>
+                        )}
+                        {!p.available && p.reason && (
+                          <span className="mt-1 block text-xs text-slate-500">{p.reason}</span>
+                        )}
+                      </OptionCard>
+                    )
+                  })}
+                </RadioGroup>
+                </div>
+
                 <ConceptCallout
                   eyebrow="How does this work?"
                   summary="Local SPECTER2 runs on ONNX Runtime, from the Python environment the backend itself runs in."
@@ -702,56 +685,5 @@ export function AIConfigCard() {
         </form>
       </SettingsCard>
     </TooltipProvider>
-  )
-}
-
-// ---------------------------------------------------------------------------
-// Local helpers
-// ---------------------------------------------------------------------------
-
-function LocalModelTier({
-  models,
-  selected,
-  savedSelected,
-  onChange,
-}: {
-  models: NonNullable<AIStatus['providers'][number]['local_models']>
-  selected: string
-  savedSelected: string
-  onChange: (next: string) => void
-}) {
-  if (models.length <= 1) {
-    const onlyModel = models[0]
-    return (
-      <SubPanel variant="flat" padded={false}  className="ml-6 p-3 text-xs text-slate-600">
-        Local model:{' '}
-        <span className="font-medium text-slate-800">
-          {onlyModel?.display_name ?? 'SPECTER2 Base'}
-        </span>
-      </SubPanel>
-    )
-  }
-  return (
-    <div className="ml-6 space-y-2">
-      <label className="text-xs font-medium text-slate-600">Model Tier</label>
-      <RadioGroup value={selected} onValueChange={onChange} className="space-y-1.5">
-        {models.map((m) => (
-          <OptionCard
-            key={m.key}
-            value={m.key}
-            selected={selected === m.key}
-            title={m.display_name}
-            meta={<span className="text-xs text-slate-400">{m.dimension}d</span>}
-            description={m.description}
-          />
-        ))}
-      </RadioGroup>
-      {selected !== savedSelected && (
-        <p className="flex items-center gap-1 text-xs text-warning-600">
-          <AlertCircle className="h-3 w-3" />
-          Changing model will re-compute all embeddings on next run.
-        </p>
-      )}
-    </div>
   )
 }
