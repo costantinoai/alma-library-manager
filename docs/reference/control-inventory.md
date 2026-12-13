@@ -79,13 +79,11 @@ Stored as text in the SQLite table `discovery_settings`, seeded from `DISCOVERY_
 
 ### Sources
 
-The switches apply wherever `resolve_source_policy` is used: the frontier build, Feed topic and keyword monitors, and online search. Author and venue monitors do not go through it. OpenAlex, Semantic Scholar and Crossref have no switch since 2026-12-13 (`source_search.CORE_SOURCE_KEYS`, D27 amendment rule 3; migration 87 deleted the stored switches): only External network access stops them, and a preprint monitor narrows its own search to Semantic Scholar and the preprint sources (`feed.PREPRINT_MONITOR_SOURCES`).
+The switches apply wherever `resolve_source_policy` is used: the frontier build, Feed topic and keyword monitors, and online search. Author and venue monitors do not go through it. OpenAlex, Semantic Scholar and Crossref have no switch since 2026-12-13 (`source_search.CORE_SOURCE_KEYS`, D27 amendment rule 3; migration 87 deleted the stored switches): only External network access stops them. arXiv and bioRxiv follow the one "Include preprints" switch (`monitor_defaults.include_preprints`; migration 89 deleted their own switches), and a preprint monitor narrows its own search to Semantic Scholar and the preprint sources (`feed.PREPRINT_MONITOR_SOURCES`).
 
 <!-- inventory: discovery -->
 | Control | Defined in | Default | Read by | Controls | Calibrate | Exposed | Status |
 |---|---|---|---|---|---|---|---|
-| `sources.arxiv.enabled` | `src/alma/discovery/defaults.py` | `true` | `source_search.resolve_source_policy`, `feed._read_monitor_refresh_settings` | arXiv in search. Preprint monitors force it on. | Feed refresh result by source. | Settings: Discovery Settings, Sources (Advanced) | dynamic |
-| `sources.biorxiv.enabled` | `src/alma/discovery/defaults.py` | `true` | `source_search.resolve_source_policy`, `feed._read_monitor_refresh_settings` | bioRxiv in search. Preprint monitors force it on. | Feed refresh result by source. | Settings: Discovery Settings, Sources (Advanced) | dynamic |
 | `sources.europe_pmc.enabled` | `src/alma/discovery/defaults.py` | `true` | `source_search.resolve_source_policy` | Europe PMC in search. | Feed refresh result by source. | Settings: Discovery Settings, Sources (Advanced) | dynamic |
 
 ### Feed monitor defaults
@@ -98,7 +96,7 @@ Read on every refresh, so they apply to existing monitors as well as new ones.
 | `monitor_defaults.author_per_refresh` | `src/alma/discovery/defaults.py` | `20` | `feed._read_monitor_refresh_settings` | Recent papers pulled per author monitor per refresh. | Feed refresh result: raise if a prolific author's new papers fall outside it. | Settings: Discovery Settings, Feed Refresh Limits (Advanced) | live |
 | `monitor_defaults.search_limit` | `src/alma/discovery/defaults.py` | `15` | `feed._read_monitor_refresh_settings` | Candidates per topic, keyword, venue, preprint or branch monitor. | Feed refresh result: `raw_candidates` against `accepted_candidates`. | Settings: Discovery Settings, Feed Refresh Limits (Advanced) | live |
 | `monitor_defaults.recency_years` | `src/alma/discovery/defaults.py` | `2` | `feed._resolve_feed_from_year` | The Feed's age window: a monitor keeps papers from the last N years. The one owner of that window; `from_year` does not narrow it. | Feed refresh result `rejected_recency`. | Feed page, Tune monitors, What the Feed shows | live |
-| `monitor_defaults.include_preprints` | `src/alma/discovery/defaults.py` | `true` | `feed._read_monitor_refresh_settings` | Off forces arXiv and bioRxiv off for monitor search. | Feed refresh result by source. | Feed page, Tune monitors, What the Feed shows | live |
+| `monitor_defaults.include_preprints` | `src/alma/discovery/defaults.py` | `true` | `source_search.resolve_source_policy` | The one preprint switch: arXiv and bioRxiv in Feed monitor and Discovery search. Preprint monitors force it on. | Feed refresh result by source. | Feed page, Tune monitors, What the Feed shows | live |
 
 ### Schedule, cache and embedding model
 

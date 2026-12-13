@@ -1305,8 +1305,7 @@ _OPERATIONAL_FINGERPRINT_SQL = """
       COALESCE((SELECT fingerprint FROM materialized_views WHERE view_key = 'insights:diag:authors'), ''),
       COALESCE((SELECT MAX(COALESCE(finished_at, updated_at, started_at))
                 FROM operation_status WHERE status = 'failed'), ''),
-      COALESCE((SELECT value FROM discovery_settings WHERE key = 'sources.arxiv.enabled'), ''),
-      COALESCE((SELECT value FROM discovery_settings WHERE key = 'sources.biorxiv.enabled'), ''),
+      COALESCE((SELECT value FROM discovery_settings WHERE key = 'monitor_defaults.include_preprints'), ''),
       COALESCE((SELECT value FROM discovery_settings WHERE key = 'ai.provider'), '')
 """
 

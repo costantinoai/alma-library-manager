@@ -44,8 +44,6 @@ const SETTINGS = {
   limits: { min_score: 0 },
   schedule: { refresh_enabled: false, refresh_interval_hours: 6 },
   sources: {
-    arxiv: { enabled: true },
-    biorxiv: { enabled: true },
     europe_pmc: { enabled: true },
   },
   monitor_defaults: {

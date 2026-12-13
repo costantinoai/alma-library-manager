@@ -2069,8 +2069,6 @@ export interface DiscoverySourcePolicy {
 }
 
 export interface DiscoverySources {
-  arxiv: DiscoverySourcePolicy
-  biorxiv: DiscoverySourcePolicy
   europe_pmc: DiscoverySourcePolicy
 }
 

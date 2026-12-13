@@ -18,8 +18,9 @@ import { invalidateQueries } from '@/lib/queryHelpers'
 const YEARS = DISCOVERY_SETTING_BOUNDS['monitor_defaults.recency_years']
 
 /**
- * What the Feed shows: how far back its papers go and whether topic and
- * keyword monitors include preprints. Hosted by Feed > Tune monitors, next to
+ * What the Feed shows: how far back its papers go, and whether preprints are
+ * included. The preprint switch is the only one: it decides whether Feed
+ * monitors and Discovery searches ask arXiv and bioRxiv. Hosted by Feed > Tune monitors, next to
  * the Feed it changes. Each change saves at
  * once and names only its own field, so it never resets a refresh limit the
  * Settings card holds.
@@ -97,9 +98,9 @@ export function FeedWindowSettings() {
             checked={!!saved?.include_preprints}
             disabled={!saved || mutation.isPending}
             onCheckedChange={(include_preprints) => mutation.mutate({ include_preprints })}
-            aria-label="Include preprints in topic and keyword monitors"
+            aria-label="Include preprints in the Feed and Discovery"
           />
-          Include preprints (arXiv, bioRxiv) in topic and keyword monitors
+          Include preprints (arXiv, bioRxiv) in the Feed and Discovery
         </label>
       </div>
     </PageSection>

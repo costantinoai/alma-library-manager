@@ -21883,19 +21883,13 @@
       },
       "DiscoverySources": {
         "properties": {
-          "arxiv": {
-            "$ref": "#/components/schemas/DiscoverySourcePolicy"
-          },
-          "biorxiv": {
-            "$ref": "#/components/schemas/DiscoverySourcePolicy"
-          },
           "europe_pmc": {
             "$ref": "#/components/schemas/DiscoverySourcePolicy"
           }
         },
         "type": "object",
         "title": "DiscoverySources",
-        "description": "The switchable search sources. OpenAlex, Semantic Scholar and Crossref\nare always on and have no switch (D27 amendment rule 3)."
+        "description": "The switchable search sources. OpenAlex, Semantic Scholar and Crossref\nare always on and have no switch (D27 amendment rule 3); arXiv and bioRxiv\nfollow ``monitor_defaults.include_preprints``."
       },
       "DiscoveryWeights": {
         "properties": {

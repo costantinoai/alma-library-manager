@@ -58,8 +58,6 @@ const WEIGHT_LABELS: {
 ]
 
 const SOURCE_LABELS: Array<{ key: keyof DiscoverySettings['sources']; label: string; description: string }> = [
-  { key: 'arxiv', label: 'arXiv', description: 'Preprint lane for arXiv.' },
-  { key: 'biorxiv', label: 'bioRxiv', description: 'Preprint lane for bioRxiv and medRxiv-style freshness.' },
   { key: 'europe_pmc', label: 'Europe PMC', description: 'Biomedical articles, preprints, and full abstracts.' },
 ]
 
@@ -92,8 +90,6 @@ const discoverySchema = z.object({
     min_score: bounded('limits.min_score'),
   }),
   sources: z.object({
-    arxiv: sourcePolicy,
-    biorxiv: sourcePolicy,
     europe_pmc: sourcePolicy,
   }),
   monitor_defaults: z.object({
@@ -229,7 +225,7 @@ function DiscoverySettingsForm({ saved }: { saved: DiscoverySettings }) {
             <SettingsSection
               title="Sources (Advanced)"
               defaultOpen={false}
-              description="OpenAlex, Semantic Scholar and Crossref are always on. These extra sources can be switched off for Discovery search."
+              description="OpenAlex, Semantic Scholar and Crossref are always on. arXiv and bioRxiv follow Include preprints, on the Feed page under Tune monitors. Europe PMC can be switched off here."
             >
               <div className="grid gap-3">
                 {SOURCE_LABELS.map((source) => (

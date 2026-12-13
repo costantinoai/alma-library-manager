@@ -213,12 +213,6 @@ def update_discovery_settings(
         if body.sources is not None:
             sources = body.sources
             upsert_discovery_setting(
-                db, "sources.arxiv.enabled", str(sources.arxiv.enabled).lower()
-            )
-            upsert_discovery_setting(
-                db, "sources.biorxiv.enabled", str(sources.biorxiv.enabled).lower()
-            )
-            upsert_discovery_setting(
                 db, "sources.europe_pmc.enabled", str(sources.europe_pmc.enabled).lower()
             )
         if body.monitor_defaults is not None:

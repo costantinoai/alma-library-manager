@@ -60,6 +60,8 @@ SOURCE_KEYS = (
     "biorxiv",
     "europe_pmc",
 )
+#: Asked only while "Include preprints" (``monitor_defaults.include_preprints``)
+#: is on, in the Feed and in Discovery alike.
 PREPRINT_SOURCE_KEYS = frozenset({"arxiv", "biorxiv"})
 #: Always on, with no switch (D27 amendment rule 3). Only External network
 #: access stops them.
@@ -142,8 +144,9 @@ def resolve_source_policy(
 ) -> dict[str, bool]:
     """Which sources a search may ask; API identity never supplies rank weight.
 
-    The core sources are always on. The others follow their switch. ``only``
-    narrows one search to a subset (a preprint monitor), never widens it.
+    The core sources are always on. The preprint servers follow the one
+    "Include preprints" switch; Europe PMC follows its own. ``only`` narrows
+    one search to a subset (a preprint monitor), never widens it.
     """
 
     from alma.core.network_policy import network_access_enabled
@@ -152,10 +155,17 @@ def resolve_source_policy(
         return {source: False for source in SOURCE_KEYS}
 
     cfg = settings or {}
+    preprints_key = "monitor_defaults.include_preprints"
+    include_preprints = _setting_bool(
+        cfg, preprints_key, DISCOVERY_SETTINGS_DEFAULTS[preprints_key] == "true"
+    )
     enabled: dict[str, bool] = {}
     for source in SOURCE_KEYS:
         if source in CORE_SOURCE_KEYS:
             enabled[source] = True
+            continue
+        if source in PREPRINT_SOURCE_KEYS:
+            enabled[source] = include_preprints
             continue
         # An unset switch takes its default from the one Discovery defaults table.
         key = f"sources.{source}.enabled"

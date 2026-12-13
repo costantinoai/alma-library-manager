@@ -28,6 +28,7 @@ from alma.core.scoring_math import safe_div
 from alma.core.sql_helpers import standalone_paper_sql, table_exists
 from alma.core.time import utcnow
 from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
+from alma.discovery.source_search import PREPRINT_SOURCE_KEYS
 from alma.services import health as health_service  # noqa: F401 — registers the health:corpus MV
 
 logger = logging.getLogger(__name__)
@@ -1001,11 +1002,12 @@ def _build_operational_snapshot(
     corpus_health = authors_snapshot.get("corpus_health") or []
 
     degraded_monitor_count = sum(1 for monitor in monitors if monitor.get("health") == "degraded")
-    disabled_sources = [
-        source
-        for source in ("arxiv", "biorxiv")
-        if not _bool_setting(discovery_settings.get(f"sources.{source}.enabled"), True)
-    ]
+    # "Include preprints" off leaves the preprint servers out of every search.
+    disabled_sources = (
+        []
+        if _bool_setting(discovery_settings["monitor_defaults.include_preprints"])
+        else sorted(PREPRINT_SOURCE_KEYS)
+    )
 
     ai_summary = ai_snapshot.get("summary") or {}
     provider_present = False

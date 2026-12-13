@@ -75,12 +75,12 @@ DISCOVERY_SETTINGS_DEFAULTS: dict[str, str] = {
     # is now a prerequisite completed before lane clocks begin. 180 s leaves
     # cold-start headroom while remaining a finite pathological-work backstop.
     "limits.lane_deadline_seconds": "180",
-    "sources.arxiv.enabled": "true",
-    "sources.biorxiv.enabled": "true",
     "sources.europe_pmc.enabled": "true",
     "monitor_defaults.author_per_refresh": "20",
     "monitor_defaults.search_limit": "15",
     "monitor_defaults.recency_years": "2",
+    # The one preprint switch: whether arXiv and bioRxiv are asked, by Feed
+    # monitor searches and by Discovery searches alike.
     "monitor_defaults.include_preprints": "true",
     "embedding_model": S2_SPECTER2_MODEL,
     # Auto-refresh is opt-in (default OFF). A periodic job registers only when

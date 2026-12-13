@@ -30,17 +30,10 @@ from alma.core.http_sources import (
 from alma.core.operations.activity import last_completed_result
 from alma.core.paper_tiers import promote_to_full
 from alma.core.redaction import redact_sensitive_data, redact_sensitive_text
-from alma.core.settings_helpers import (
-    setting_bool as _setting_bool,
-)
 from alma.core.settings_helpers import upsert_discovery_setting
 from alma.core.sql_helpers import standalone_paper_sql, table_exists
 from alma.core.time import utcnow
-from alma.discovery.defaults import (
-    DISCOVERY_SETTINGS_DEFAULTS,
-    bounded_int,
-    read_discovery_settings,
-)
+from alma.discovery.defaults import bounded_int, read_discovery_settings
 from alma.openalex.work_types import proposed_work_type_sql
 
 from . import feed_monitors as monitor_app
@@ -1975,8 +1968,8 @@ def _monitor_search_plan(
         temperature = min(MONITOR_SEARCH_TEMPERATURE, 0.12)
     elif monitor_type == "preprint":
         only_sources = PREPRINT_MONITOR_SOURCES
-        settings["sources.arxiv.enabled"] = "true"
-        settings["sources.biorxiv.enabled"] = "true"
+        # A preprint monitor asks the preprint servers whatever the switch says.
+        settings["monitor_defaults.include_preprints"] = "true"
         temperature = max(MONITOR_SEARCH_TEMPERATURE, 0.32)
     elif monitor_type == "branch":
         branch_query = str((config or {}).get("query") or monitor_query).strip()
@@ -2062,21 +2055,11 @@ def _redacted_failed_sources(search_diagnostics: dict) -> list[dict[str, str]]:
 def _read_monitor_refresh_settings(discovery_settings: dict):
     """Resolve the monitor-defaults config shared by the full-inbox and
     single-monitor feed refresh paths: papers per author, papers per search,
-    and the search settings with preprint sources off unless included."""
-    # An unset key takes its default from the one Discovery defaults table.
-    defaults = DISCOVERY_SETTINGS_DEFAULTS
+    and the search settings (the source policy reads "Include preprints" from
+    them, as Discovery does)."""
     author_per_refresh = bounded_int(discovery_settings, "monitor_defaults.author_per_refresh")
     search_limit = bounded_int(discovery_settings, "monitor_defaults.search_limit")
-    include_preprints = _setting_bool(
-        discovery_settings,
-        "monitor_defaults.include_preprints",
-        defaults["monitor_defaults.include_preprints"] == "true",
-    )
-    monitor_search_settings = dict(discovery_settings)
-    if not include_preprints:
-        monitor_search_settings["sources.arxiv.enabled"] = "false"
-        monitor_search_settings["sources.biorxiv.enabled"] = "false"
-    return author_per_refresh, search_limit, monitor_search_settings
+    return author_per_refresh, search_limit, dict(discovery_settings)
 
 
 def _normalize_author_work_to_candidate(work: dict) -> dict:
