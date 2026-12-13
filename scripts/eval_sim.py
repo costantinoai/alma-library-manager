@@ -35,7 +35,7 @@ disliked), ``missing=citation`` removes the citation data from the copy, and a
 Library of size 0 is the cold start.
 
 A round is one real refresh of the Library lens (``refresh_lens_recommendations``,
-offline, with one exploration seed per round shared by every user and policy),
+offline, with one slate seed per round shared by every user and policy),
 scored with the family weights the **weight policy** returns for that round.
 Each round runs in its own simulated week: ALMa's one clock
 (``alma.core.time.running_from``) starts round r at the run's start plus r
@@ -61,12 +61,11 @@ rounds; regret is the oracle's recall minus the policy's. Every policy is
 compared with the shipped defaults on the same users and rounds; the paired
 intervals resample users (``eval_replay.compare``, the evaluator's keep gate).
 
-Every shown card is logged with its rank, whether it filled one of the slate's
-random exploration slots, its inclusion probability and its branch, as
-``build_slate`` exposes them. From those, per policy: rounds until recall is
+Every shown card is logged with its rank, its inclusion probability and its
+branch, as ``build_slate`` exposes them. From those, per policy: rounds until recall is
 back near its pre-drift level, recall while the taste is stable, deck
 diversity (mean pairwise cosine distance, branch count), the share of the deck
-the defaults also show, the truth hits of the exploration cards, cumulative
+the defaults also show, the truth hits of the edge cards, cumulative
 unique truth finds (every arm shows the same number of cards, so this is at a
 fixed exposure budget and does not collapse when an arm judged its truth
 away), first-screen relevance, the weight moves, holds and rollbacks, and
@@ -206,7 +205,7 @@ GRIDS = {
     "smoke": (SMOKE_SCENARIOS, 1, 2),
 }
 # First user seed of each set. The sets never meet: tuning holds 0 .. FRESH-1, fresh the rest,
-# and the round's exploration draw is shifted the same way. Tuning keeps the baseline's seeds.
+# and the round's slate seed is shifted the same way. Tuning keeps the baseline's seeds.
 SEED_SETS = {"tuning": 0, "fresh": 1_000_000}
 
 
@@ -355,7 +354,7 @@ def user_seed(seed_set: str, user: int) -> int:
 
 
 def round_seed(seed_set: str, rnd: int) -> int:
-    """The exploration seed of round ``rnd``, shared by every user and policy of the set."""
+    """The slate seed of round ``rnd``, shared by every user and policy of the set."""
     return fold_exploration_seed(SEED_SETS[seed_set] + rnd)
 
 
@@ -741,14 +740,14 @@ def persisted_deck(conn: sqlite3.Connection, set_id: str) -> list[dict[str, Any]
     """The deck ALMa stored for one refresh, in rank order, with the slate's logged selection.
 
     Each row: the recommendation, its paper's identity, its branch, and from the
-    ranking candidates the refresh logged at that position, ``exploration`` (a
-    random exploration slot) and ``inclusion_probability``.
+    ranking candidates the refresh logged at that position,
+    ``inclusion_probability``.
     """
     return [
         dict(row)
         for row in conn.execute(
             "SELECT r.id, r.paper_id, r.rank, r.branch_id, p.openalex_id, p.doi, p.title, p.year, "
-            "rc.exploration, rc.inclusion_probability FROM recommendations r "
+            "rc.inclusion_probability FROM recommendations r "
             "JOIN papers p ON p.id = r.paper_id "
             "LEFT JOIN discovery_ranking_candidates rc "
             "ON rc.suggestion_set_id = r.suggestion_set_id AND rc.final_position = r.rank "
@@ -762,8 +761,8 @@ def persisted_deck(conn: sqlite3.Connection, set_id: str) -> list[dict[str, Any]
 def card_log(deck: list[dict], truth: set[str], selections: list[dict]) -> list[dict[str, Any]]:
     """One record per shown card of a persisted deck (:func:`persisted_deck`).
 
-    ``exploration`` and ``inclusion_probability`` are what the slate logged (a
-    random exploration slot, and the card's marginal chance to be in the deck).
+    ``inclusion_probability`` is what the slate logged (the card's marginal
+    chance to be in the deck).
     ``band`` (core or edge) and ``mode`` come from the replayed slate's
     ``_selection`` of the same position (``selections``, parity checked); a
     code tree whose slate stamps no band logs None, never a guess.
@@ -775,7 +774,6 @@ def card_log(deck: list[dict], truth: set[str], selections: list[dict]) -> list[
             "work": candidate_work(row),
             "paper_id": row["paper_id"],
             "branch_id": row["branch_id"] or None,
-            "exploration": bool(row["exploration"]),
             "inclusion_probability": row["inclusion_probability"],
             "band": selection.get("band"),
             "mode": selection.get("mode"),
@@ -1365,7 +1363,7 @@ def refresh_round(
     pkl: Path,
     empty_library: bool,
 ) -> dict:
-    """One real Library lens refresh under ``weights`` with exploration seed ``seed``.
+    """One real Library lens refresh under ``weights`` with slate seed ``seed``.
 
     ``rebuild`` rebuilds the lens branches (the first round, on a new Library);
     otherwise they continue as in ALMa. Returns the set id, the slate input and
@@ -1644,7 +1642,7 @@ def _mode_metrics(runs: list[dict], defaults: list[dict]) -> dict[str, Any]:
     ``recovery_rounds`` per user (drift scenarios only; None = not back),
     ``stable_recall`` (rounds before the drift, or all rounds), mean deck
     diversity and branch count, mean overlap with the defaults' deck of the same
-    user and round, the exploration cards shown and their truth hits, the edge
+    user and round, the edge
     cards (band ``edge``) shown and their truth hits, unique truth finds per user,
     per truth group (branches: the region of each truth work) and the truth share
     of the first screen.
@@ -1660,7 +1658,6 @@ def _mode_metrics(runs: list[dict], defaults: list[dict]) -> dict[str, Any]:
         stable += [r or 0.0 for r in recalls[:drift_at]]
     rounds = [r for run in runs for r in run["rounds"]]
     reference = [r for run in defaults for r in run["rounds"]]
-    exploration = [c for r in rounds for c in r["cards"] if c["exploration"]]
     edge = [c for r in rounds for c in r["cards"] if c.get("band") == "edge"]
     # Per truth group: the unique truth works of that group shown, averaged over users.
     by_group: dict[str, list[int]] = {}
@@ -1684,8 +1681,6 @@ def _mode_metrics(runs: list[dict], defaults: list[dict]) -> dict[str, Any]:
                 for r, d in zip(rounds, reference, strict=True)
             ]
         ),
-        "exploration_cards": len(exploration),
-        "exploration_hits": sum(c["in_truth"] for c in exploration),
         "edge_cards": len(edge),
         "edge_hits": sum(c["in_truth"] for c in edge),
         "finds_by_group": {g: float(np.mean(v)) for g, v in by_group.items()},
@@ -1889,7 +1884,7 @@ def _number(value: float | None, digits: int = 3) -> str:
 
 
 def _mode_lines(scenarios: list[Scenario], summary: dict[str, Any]) -> list[str]:
-    """The edge-share table: drift recovery, stable recall, deck shape, exploration, moves, losers."""
+    """The edge-share table: drift recovery, stable recall, deck shape, edge cards, moves, losers."""
     lines = [
         "",
         "## Edge-share mode metrics",
@@ -1897,8 +1892,7 @@ def _mode_lines(scenarios: list[Scenario], summary: dict[str, Any]) -> list[str]
         f"Recovery: rounds after the drift until recall is within {RECOVERY_TOLERANCE:g} of its "
         "pre-drift mean, per user (- = not back). Stable recall: rounds before the drift, or all. "
         "Distance: mean pairwise cosine distance of the deck. Overlap: share of the deck the "
-        "defaults also show (same user and round). Exploration: cards in random exploration "
-        "slots and their truth hits. Finds: unique truth works shown per user (same deck budget "
+        "defaults also show (same user and round). Finds: unique truth works shown per user (same deck budget "
         "for every arm). First screen: truth share of the first cards. Moves: weight changes "
         "between rounds / steps (rollbacks to the defaults). Losing: users below the defaults "
         "(worst user's mean recall difference). Edge: cards of band edge and their truth hits "
@@ -1907,9 +1901,9 @@ def _mode_lines(scenarios: list[Scenario], summary: dict[str, Any]) -> list[str]
         "finds per taste region (branches scenario).",
         "",
         "| scenario | policy | recovery | stable recall | distance | branches | overlap | "
-        "exploration (hits) | edge (hits) | finds | finds by branch | first screen | "
+        "edge (hits) | finds | finds by branch | first screen | "
         "moves / steps (rollbacks) | losing (worst) | known |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for s in scenarios:
         for policy, p in summary[s.name]["policies"].items():
@@ -1923,8 +1917,8 @@ def _mode_lines(scenarios: list[Scenario], summary: dict[str, Any]) -> list[str]
             lines.append(
                 f"| {s.name} | {policy} | {recovery or 'n/a'} | {_number(m['stable_recall'])} | "
                 f"{_number(m['diversity_distance'])} | {m['branches']:.1f} | "
-                f"{_number(m['overlap_with_defaults'])} | {m['exploration_cards']} "
-                f"({m['exploration_hits']}) | {m['edge_cards']} ({m['edge_hits']}) | "
+                f"{_number(m['overlap_with_defaults'])} | "
+                f"{m['edge_cards']} ({m['edge_hits']}) | "
                 f"{m['unique_finds']:.1f} | {groups or '-'} | "
                 f"{_number(m['first_screen_relevance'])} | {move['moves']} / {move['steps']} "
                 f"({move['rollbacks']}) | {loss['losing']}/{loss['users']} ({loss['worst']:+.3f}) | "
@@ -1950,8 +1944,7 @@ NOT_MODELLED = (
     "Weights reach the ranker by replacing its weight resolver for the refresh (no product hook yet); settings sliders are unused.",
     "Background work a round starts (materialised views, Health, deferred vector fetches) ends before the next refresh, as between weekly refreshes.",
     "The user sees only the cards it judges: an impression is recorded for each of them, none for the rest of the deck.",
-    "A card's core or edge band is the one the slate stamped; a code tree without the edge-share mode stamps none, and "
-    "exploration then means a random exploration slot of today's slate.",
+    "A card's core or edge band is the one the slate stamped; a code tree without the edge-share mode stamps none.",
     "A mode arm stores the Recommendation Mode in the copy and needs a code tree with the edge-share mode; the harness "
     "runs the product of its own checkout, so arms of different code trees run as separate grids on the same seeds.",
     "With an empty Library the Library lens has no seed: every round is the refresh's no-deck outcome.",

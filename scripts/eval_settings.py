@@ -18,8 +18,8 @@ its own process on its own fresh copy of the source database, offline
    real, and the report counts how many hidden works come back in its top K,
    with a Wilson interval, the mean reciprocal
    rank, the lane that found each one, how far each target got (returned by a
-   retriever, staged pool, deck, exploration slot drawn with one seed per fold
-   shared by every variant), and a paired
+   retriever, staged pool, deck; the deck's edge positions are shuffled with one
+   seed per fold shared by every variant), and a paired
    difference against the baseline variant (the first one) whose interval
    resamples groups of targets: import batches, or the manuscripts that cite
    them. The outcome AUC fits are reported as diagnostics only.
@@ -217,10 +217,10 @@ def work_key(
 
 
 def fold_exploration_seed(fold: int) -> int:
-    """The exploration seed of one fold, the same for every variant.
+    """The slate seed of one fold, the same for every variant.
 
-    The deck's exploration slots are a random draw; with one seed per fold, two
-    variants differ by their setting, not by their draw.
+    The deck's edge cards are shuffled across the edge positions; with one seed
+    per fold, two variants differ by their setting, not by their shuffle.
 
     Parameters
     ----------
@@ -249,9 +249,7 @@ def held_out_hits(
     so recall is found works over target works. Besides its deck rank, each
     work gets its stage: whether it was in the scored pool the refresh staged
     (``discovery_ranking_candidates``: merged, scored and cut to the staging
-    size), which retrievers returned it there, and whether its deck slot was an
-    exploration slot (drawn at random, so not a property of the setting).
-    Before all of that: which retrievers returned it at all, before scoring
+    size) and which retrievers returned it there. Before all of that: which retrievers returned it at all, before scoring
     and the staging cut (``found_by``).
 
     Parameters
@@ -262,7 +260,7 @@ def held_out_hits(
         The deck in rank order, with the same fields plus ``source_type`` (the lane).
     staged : list of mappings
         The staged pool, with the target fields plus ``lanes`` (retriever ids
-        of its retrieval hits) and ``exploration`` (1 for an exploration slot).
+        of its retrieval hits).
     lane_candidates : dict[str, list[str]]
         Per retriever, the candidate keys it returned before the staging cut
         (the refresh's ``retrieval_summary["lane_candidates"]``). A target row
@@ -274,8 +272,7 @@ def held_out_hits(
         One entry per target work, in the order the works first appear among
         the targets: ``work`` (its key), ``found_by`` (retrievers, sorted),
         ``paper_ids`` (the target rows), ``rank`` (best rank in the deck,
-        1-based, or ``None``), ``lane``, ``staged``, ``lanes`` (sorted) and
-        ``explored``.
+        1-based, or ``None``), ``lane``, ``staged`` and ``lanes`` (sorted).
     """
     from alma.core.utils import candidate_dedup_key
 
@@ -286,13 +283,11 @@ def held_out_hits(
     first: dict[str, tuple[int, str | None]] = {}
     for rank, r in enumerate(deck, start=1):
         first.setdefault(key(r), (rank, r["source_type"]))
-    # Per work in the staged pool: every retriever that returned it, and whether
-    # one of its rows took an exploration slot.
+    # Per work in the staged pool: every retriever that returned it.
     pool: dict[str, dict[str, Any]] = {}
     for r in staged:
-        entry = pool.setdefault(key(r), {"lanes": set(), "explored": False})
+        entry = pool.setdefault(key(r), {"lanes": set()})
         entry["lanes"].update(r["lanes"])
-        entry["explored"] = entry["explored"] or bool(r["exploration"])
     # Per candidate key: every retriever that returned it before the staging cut.
     retrievers_of: dict[str, set[str]] = {}
     for retriever, keys in lane_candidates.items():
@@ -318,7 +313,6 @@ def held_out_hits(
                 "lane": lane,
                 "staged": in_pool is not None,
                 "lanes": sorted(in_pool["lanes"]) if in_pool else [],
-                "explored": rank is not None and bool(in_pool and in_pool["explored"]),
             }
         )
     return out
@@ -1090,18 +1084,17 @@ def run_child(spec: dict[str, Any]) -> None:
         result["refresh_filters"] = retrieval_summary.get("filters")
         # What each retriever returned before scoring and the staging cut.
         lane_candidates = retrieval_summary.get("lane_candidates") or {}
-        # The slate's random step: the seed its exploration slots were drawn with
+        # The slate's random step: the seed its edge cards were shuffled with
         # and the pool sizes around the staging cut, as the refresh stored them.
         diversity = retrieval_summary.get("diversity") or {}
         result["slate_policy"] = {
-            name: diversity.get(name)
-            for name in ("rng_seed", "candidate_pool", "staged_pool", "exploration_count")
+            name: diversity.get(name) for name in ("rng_seed", "candidate_pool", "staged_pool")
         }
         # The staged pool (merged, scored, cut to the staging size) with the
         # retrievers that returned each candidate, for the lane-stage counts. A
         # row whose paper is gone has no identity to match a target and is left out.
         for r in conn.execute(
-            "SELECT rc.paper_id, rc.retrieval_hits, rc.exploration, p.openalex_id, p.doi, p.title, p.year "
+            "SELECT rc.paper_id, rc.retrieval_hits, p.openalex_id, p.doi, p.title, p.year "
             "FROM discovery_ranking_candidates rc JOIN papers p ON p.id = rc.paper_id "
             "WHERE rc.suggestion_set_id = ? ORDER BY rc.fused_rank",
             (latest["id"],),
@@ -1323,7 +1316,7 @@ def _run_one(variant: Variant, fold: int, plan: dict[str, Any], args, work: Path
         "edges_from": plan["edges_from"],
         "groups": plan["groups"],
         "k": args.k,
-        # One exploration draw per fold, the same for every variant.
+        # One edge-card shuffle per fold, the same for every variant.
         "exploration_seed": fold_exploration_seed(fold),
         "result": str(run_dir / "result.json"),
     }
@@ -1409,7 +1402,7 @@ def aggregate(
         lanes: dict[str, int] = {}
         for h in hits:
             lanes[h["lane"] or "?"] = lanes.get(h["lane"] or "?", 0) + 1
-        # How far the targets got: staged pool, deck, exploration slot; and which
+        # How far the targets got: staged pool, deck; and which
         # retrievers returned the staged ones (a work found by two counts in both).
         staged_by_lane: dict[str, int] = {}
         found_by_lane: dict[str, int] = {}
@@ -1436,7 +1429,6 @@ def aggregate(
                 "found": sum(bool(h["found_by"]) for h in held),
                 "staged": sum(h["staged"] for h in held),
                 "top_k": len(hits),
-                "explored": sum(h["explored"] for h in held),
             },
             "found_by_lane": dict(sorted(found_by_lane.items())),
             "staged_by_lane": dict(sorted(staged_by_lane.items())),
@@ -1636,11 +1628,10 @@ def render_report(meta: dict[str, Any], agg: dict[str, Any]) -> str:
         "",
         "Found: returned by at least one retriever, before scoring and the staging cut. Staged: in the scored pool",
         "the refresh kept (merged, scored, cut to the staging size), with the retrievers that returned it.",
-        "Exploration: deck slots drawn at random with the seed shown, one seed per fold for every variant, so",
-        "variants share the draw; a hit there is still luck, not the setting.",
+        "Seed: the edge-card shuffle of each fold, the same for every variant.",
         "",
-        "| variant | found by a lane | staged | in top k | via exploration slot | exploration seed per fold | found by retriever | staged by retriever |",
-        "|---|---|---|---|---|---|---|---|",
+        "| variant | found by a lane | staged | in top k | seed per fold | found by retriever | staged by retriever |",
+        "|---|---|---|---|---|---|---|",
     ]
     for name, s in rows.items():
         st, n = s["stages"], s["held_out_n"]
@@ -1650,7 +1641,7 @@ def render_report(meta: dict[str, Any], agg: dict[str, Any]) -> str:
             ", ".join(f"{lane} {count}" for lane, count in s["found_by_lane"].items()) or "–"
         )
         out.append(
-            f"| {name} | {st['found']}/{n} | {st['staged']}/{n} | {st['top_k']}/{n} | {st['explored']} "
+            f"| {name} | {st['found']}/{n} | {st['staged']}/{n} | {st['top_k']}/{n} "
             f"| {seeds} | {found_lane} | {by_lane} |"
         )
     out += [

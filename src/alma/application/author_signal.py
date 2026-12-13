@@ -843,18 +843,15 @@ def compute_author_signals(
 def build_discovery_author_affinity(
     db: sqlite3.Connection, ctx: AuthorSignalContext | None = None
 ) -> dict[str, float]:
-    """Author affinity map for the discovery ranker, keyed by name match keys.
+    """Author affinity map of a Discovery profile, keyed by name match keys.
 
-    Replaces discovery's bespoke name-prevalence ``author_affinity`` with the
-    canonical signal's STABLE preference (library + rating + similarity +
-    neighborhood). The volatile ``interaction`` component is excluded because
-    discovery consumes it through its own feedback-adjustment / dismissal
-    path (``_projected_feedback_adjustment`` reads ``projected.author``), so
-    folding it in here too would double-count the same feedback.
+    The canonical signal's STABLE preference (library + rating + similarity +
+    neighborhood); the volatile ``interaction`` component is excluded. No
+    score reads it: a Discovery card's "shares authors with your library"
+    evidence names the authors it holds.
 
-    The ranker looks authors up by :func:`author_affinity_keys` (normalized
-    name), so we register every known author's signed ``affinity`` under those
-    keys. Without an explicit ``ctx`` the map is cached per taste state, on
+    Authors are registered under :func:`author_affinity_keys` (normalized
+    name), with every known author's signed ``affinity``. Without an explicit ``ctx`` the map is cached per taste state, on
     the same fingerprint and TTL as :func:`cached_author_signal_context`.
     """
     if ctx is not None:

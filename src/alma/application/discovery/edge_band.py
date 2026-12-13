@@ -2,9 +2,9 @@
 
 Recommendation Mode gives part of the deck to *edge* cards (`mode_policy`). This
 module decides which cards are edge cards, from two measured readings against
-the taste the card was scored with (its branch's, else the lens's, D26):
+the lens taste the card was scored with:
 
-* **semantic closeness**: the larger of the calibrated closeness to the branch
+* **semantic closeness**: the larger of the calibrated closeness to the lens
   seed centroid and to its nearest exemplar, the readings the Semantic family
   already takes. It is the card's percentile in this install's corpus, a fixed
   function of the cosine, so it does not depend on the candidate pool: the best
@@ -28,10 +28,10 @@ from __future__ import annotations
 from collections.abc import Iterable
 
 #: Calibrated semantic closeness (corpus percentile) at which a card is core:
-#: closer to the branch than 90% of the corpus, the tail a deck lives in.
+#: closer to the lens's seeds than 90% of the corpus, the tail a deck lives in.
 SEMANTIC_CORE = 0.90
 #: The absolute relevance floor: below it a card is too far and never shown.
-#: Closer to the branch than the median corpus paper.
+#: Closer to the lens's seeds than the median corpus paper.
 SEMANTIC_FLOOR = 0.50
 #: Seed-linked graph evidence that makes a moderately close card a bridge. The
 #: last two are the half-saturation counts of the citation fabric's strengths
@@ -45,7 +45,7 @@ _SEMANTIC_ATOMS = ("semantic_similarity_centroid_raw", "semantic_similarity_exem
 
 
 def _semantic_closeness(candidate: dict) -> tuple[float | None, str | None]:
-    """The calibrated closeness to the branch, or ``(None, reason)`` when unknown."""
+    """The calibrated closeness to the lens's seeds, or ``(None, reason)`` when unknown."""
     explanation = (candidate.get("score_breakdown") or {}).get("explanation") or {}
     semantic = next(
         (family for family in explanation.get("families") or [] if family.get("key") == "semantic"),

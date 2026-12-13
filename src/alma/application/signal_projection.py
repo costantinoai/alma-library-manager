@@ -622,13 +622,12 @@ def compute_paper_verdict_sources(
     """Each standalone paper's current verdict with the statement that won it.
 
     :func:`compute_paper_signal_map` with :func:`load_paper_verdict_sources`'
-    provenance: a Discovery branch reads it to learn only from the verdicts
-    whose winning statement was given on its own cards (D26).
+    provenance (the card, if any, the winning statement was given on).
 
     One read per taste state: the result is cached through
     ``cached_taste_value``, so every reader in one refresh (the Library lens's
-    preference inputs, the lens profile's feedback, the branch tastes and the
-    signal map) shares one resolver run instead of repeating its full-table
+    preference inputs, the lens profile's feedback and the signal map) shares
+    one resolver run instead of repeating its full-table
     reads.
 
     Parameters
@@ -809,10 +808,9 @@ def project_verdicts(db: sqlite3.Connection, verdicts: dict[str, float]) -> Proj
     """Project the given paper verdicts, and only those, onto every ranking dimension.
 
     The global projection (:func:`cached_projected_paper_signals`) projects every
-    verdict in the database. A Discovery branch learns only from the verdicts
-    attributed to it (D26), so it projects its own map through the same steps:
-    the papers' authors, topics, venues, keywords and tags, then their semantic
-    and citation neighbours. Explicit statements about authors (follows and
+    verdict in the database; this projects a given map (the calibration's, which
+    holds none) through the same steps: the papers' authors, topics, venues,
+    keywords and tags, then their semantic and citation neighbours. Explicit statements about authors (follows and
     author judgments) are not paper verdicts and are added as in the global
     projection.
 

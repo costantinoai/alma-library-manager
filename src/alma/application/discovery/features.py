@@ -29,7 +29,9 @@ from .value_keys import candidate_value_keys
 # lens's channel weight (the weight acts on the final score), and every
 # candidate is hydrated from the corpus whatever lane found it, so a v6 row and a
 # v7 row measure different things under the same names.
-FEATURE_SCHEMA_VERSION = "discovery-features-v7"
+# v8 (ranker v17): the Topic and Author families are gone, and with them the
+# `topic_score`, `author_affinity` and `author_affinity_*` reward keys.
+FEATURE_SCHEMA_VERSION = "discovery-features-v8"
 
 _SCALAR_DIAGNOSTICS = (
     "semantic_similarity_centroid_raw",
@@ -52,8 +54,6 @@ _SCALAR_DIAGNOSTICS = (
 )
 
 _SIGNAL_FEATURES = (
-    "topic_score",
-    "author_affinity",
     "journal_affinity",
     "recency_boost",
     "citation_quality",
@@ -142,18 +142,8 @@ def build_feature_snapshot(
     for name in _SIGNAL_FEATURES:
         detail = breakdown.get(name) or {}
         availability = True
-        if name == "author_affinity":
-            availability = bool(str(candidate.get("authors") or "").strip())
-        elif name == "journal_affinity":
+        if name == "journal_affinity":
             availability = bool(str(candidate.get("journal") or "").strip())
-        elif name == "topic_score":
-            # A paper whose topics could not be resolved at all has an UNKNOWN
-            # topic score, not a measured zero. `measure_candidate` reports that
-            # as `topic_match_mode == "none"`. Marking it measured would let the
-            # graded overlap (which is 0.0 when nothing matches) punish a paper
-            # for missing metadata — the hydration-completeness trap — instead
-            # of imputing the family at its corpus prior.
-            availability = str(breakdown.get("topic_match_mode") or "none") != "none"
         elif name == "recency_boost":
             availability = bool(candidate.get("publication_date") or candidate.get("year"))
         elif name == "citation_quality":
@@ -294,14 +284,6 @@ def build_feature_snapshot(
             projection.get(axis),
             available=axis in projection,
             evidence_count=(projection.get(f"{axis}_evidence_count") or 0),
-        )
-
-    author_atoms = breakdown.get("author_affinity_atoms") or {}
-    for atom in ("max", "mean", "first", "last", "followed"):
-        reward[f"author_affinity_{atom}"] = _feature(
-            author_atoms.get(atom),
-            available=bool(author_atoms),
-            evidence_count=author_atoms.get("evidence_count") or 0,
         )
 
     exposure = {

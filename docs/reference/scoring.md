@@ -17,7 +17,7 @@ each family is built from.
 > why the ranker is a prior-centred linear model rather than a bigger one, how
 > exploration keeps the feedback loop honest.
 
-## One ranker, ten families
+## One ranker, eight families
 
 Every paper score in ALMa — Discovery, Feed, Online Search — is produced by
 `alma.application.discovery.ranker`, in two steps that are always taken
@@ -81,9 +81,7 @@ the UI cannot describe a formula the scorer is not running.
 | Family | Default weight | Built from |
 |---|---|---|
 | `semantic` | 0.444 | R = max(library centroid, closest exemplar); R − 0.5 · max(0, similarity to passed-on papers − R) |
-| `topic` | 0 | `topic_score` |
 | `retrieval` | 0.14 | 0.75 · max(RRF over the four channels) + 0.25 · (channels that agreed / 4) |
-| `author` | 0 | `author_affinity` |
 | `lexical` | 0.066 | R = 0.45 word + 0.35 char n-gram + 0.20 key term; R − 0.5 · max(0, overlap with passed-on papers − R) |
 | `recency` | 0.05 | `recency_boost` |
 | `citation` | 0.12 | 0.50 `citation_quality` + 0.10 log-ratio(`fwci`) + 0.20 noisy-OR(coupling, co-citation) + 0.20 max(PPR library, PPR loved) |
@@ -115,7 +113,7 @@ budget and the fit distributes the rest.
 | random corpus — second install, never seen by the fit (78 / 40) | 0.637 | 0.788 |
 | rejected papers — second install | 0.680 | 0.825 |
 
-What the measurement said, and why three families default to zero:
+What the measurement said, and why two families were removed:
 
 * **`semantic` alone beat the previous full score.** Every family that diluted
   it cost ranking quality.
@@ -126,6 +124,10 @@ What the measurement said, and why three families default to zero:
   way** against rejected papers (rejections are recent too: they come from the
   Feed).
 
+The fit gave `topic` and `author` a weight of 0, and both were then removed from
+the ranker with their measurement, settings and sliders (ranker v17, migration
+92 deletes their stored weights).
+
 Recency is **0.05** since ledger 109 (2026-11-08). The fit above read "recent"
 as "rejected" because Feed and Discovery show new papers: an artefact of what
 ALMa showed, not taste. Measured on exposure-free ground truth instead (Library
@@ -135,7 +137,7 @@ the deck about 16 % papers aged 0–1 instead of 9 % (the owner's target is abou
 15 %); 0.10 cost −0.020 [−0.040, +0.000]. Migration 59 moves installs still on
 the previous defaults; any other stored value is left alone.
 
-Zero is a default, not a removal: the sliders remain, and the evaluation
+For every family that remains a slider stays, and the evaluation
 re-runs on any install
 (`evaluate_ranker_outcomes(conn)`; its `what_if.shipped_defaults` scenario
 scores this table against the stored weights). Migration 41 moves an install to
@@ -329,28 +331,6 @@ average; if only one is available, that one is used.
 
 Range: 0…1.
 
-### `author_affinity`
-
-Does the candidate's author match the canonical author signal ALMa has
-learned from your Library, ratings, graph context, and embeddings?
-
-ALMa computes one shared author signal and reuses it here. The Discovery
-ranker takes the stable components only:
-
-| Component | What it means |
-|---|---|
-| Saved footprint | Saved Library papers by this author, normalized against the author with the largest saved footprint. |
-| Rating | Average rating of saved papers by this author; 5★ is positive, 3★ neutral, 1★ negative. |
-| Similarity | Author SPECTER2 centroid against the Library centroid. Author centroids use their own scale: cosine ≤0.35 is absent/0, cosine 1.0 is 100, and values between scale linearly. |
-| Neighborhood | Co-authorship with your Library circle and cited-by-Library adjacency, using soft saturation so one/few links are visible but do not become 100. |
-
-The volatile interaction component (fresh likes, dislikes, follows,
-and projected paper feedback) flows through `feedback_adj` instead, so the
-same feedback is not counted twice.
-
-Range: -1…1 internally. Negative author affinity can lower candidates;
-the UI displays positive affinity as 0…100.
-
 ### `journal_affinity`
 
 Does the candidate's venue (journal / conference) appear often in
@@ -365,8 +345,8 @@ weight 1.0, and a venue that only appears in 5/50 of the user's
 papers gets ~0.42 (versus ~0.10 under naive linear normalization).
 
 Long-tail venues stay visible in scoring instead of being drowned
-by the dominant outlet. Same shape as `topic_score` and the
-author-rail prevalence pattern.
+by the dominant outlet. Same shape as the author-rail prevalence
+pattern.
 
 Range: 0…1.
 

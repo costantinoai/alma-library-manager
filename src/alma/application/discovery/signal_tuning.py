@@ -58,9 +58,7 @@ logger = logging.getLogger(__name__)
 # between two runs without anyone deciding to.
 TUNABLE_SIGNALS = (
     "source_relevance",
-    "topic_score",
     "text_similarity",
-    "author_affinity",
     "journal_affinity",
     "recency_boost",
     "citation_quality",
@@ -72,7 +70,7 @@ EVENTS_PER_VARIABLE_FLOOR = 10.0
 """Events per variable a logistic fit needs before its coefficients mean much.
 
 The classical rule (Peduzzi et al. 1996) counts events in the RARER class, so
-32 negatives over 9 signals is ~3.6 — a third of the floor. This is the number
+32 negatives over 7 signals is ~4.6 — a third of the floor. This is the number
 that decides whether the table is evidence or decoration, so it is named."""
 
 RIDGE_STRENGTH = 1.0

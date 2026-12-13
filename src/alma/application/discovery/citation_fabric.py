@@ -143,51 +143,6 @@ def _seed_support(seed_refs: dict[str, set[str]], work: str, *, own_id: str | No
     return sum(1 for seed, refs in seed_refs.items() if seed != own_id and work in refs)
 
 
-def seed_support_counts(
-    db: sqlite3.Connection, work_ids: dict[str, str], positive_ids: list[str]
-) -> dict[str, int]:
-    """Seed support of candidates known only by their OpenAlex work id.
-
-    The same measure the fabric takes for a local paper: the distinct
-    first-class positive seeds whose stored reference list cites the work. A
-    frontier lead has no ``papers`` row, so the graph lane counted it against
-    every lens seed; a Discovery branch counts it against its own seeds (D26).
-
-    Parameters
-    ----------
-    db : sqlite3.Connection
-        The database to read.
-    work_ids : dict of str to str
-        Scoring key to OpenAlex work id (``W123``, the bare number or its URL).
-    positive_ids : list of str
-        The positive seed paper ids.
-
-    Returns
-    -------
-    dict of str to int
-        Scoring key to its seed support, for every key whose work id is
-        usable while at least one seed has a stored reference list (otherwise
-        support is not observable and the key is absent).
-    """
-    seeds = [p for p in dict.fromkeys(positive_ids) if p]
-    try:
-        seed_refs = _seed_reference_lists(db, _refs_by_paper(db, seeds)) if seeds else {}
-    except sqlite3.OperationalError as exc:
-        # No references table yet: support is unobservable. Any other failure raises.
-        if is_missing_table(exc):
-            return {}
-        raise
-    if not seed_refs:
-        return {}
-    out: dict[str, int] = {}
-    for key, raw in work_ids.items():
-        # A bare id, ``W123`` or an OpenAlex URL: the number is what references store.
-        work = str(raw or "").strip().rsplit("/", 1)[-1].upper().removeprefix("W")
-        if work.isdigit():
-            out[key] = _seed_support(seed_refs, work)
-    return out
-
-
 def build_citation_fabric_maps(
     db: sqlite3.Connection,
     candidate_paper_ids: dict[str, str],

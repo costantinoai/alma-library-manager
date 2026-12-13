@@ -46,7 +46,7 @@ from alma.application import materialized_views as mv
 from alma.core.sql_helpers import standalone_paper_sql, unjudged_candidate_sql
 from alma.services.feedback_substrate import verdict_event_sql
 
-EVAL_VERSION = "2026.09-4"  # -4: the Signal Lab evidence block left with the feature (D25)
+EVAL_VERSION = "2026.12-1"  # 2026.12-1: no Topic or Author family, no author what-ifs
 MIN_PROFILE = 20  # profile papers needed before the cutoff
 MIN_GROUP = 15  # papers per side before a comparison is reported as a result
 RANDOM_SAMPLE = 600
@@ -418,11 +418,6 @@ def evaluate_ranker_outcomes(conn: sqlite3.Connection) -> dict[str, Any]:
         }
 
     scenarios = {
-        "author_zero": {k: (0.0 if k == "author" else v) for k, v in weights.items()},
-        "author_to_semantic": {
-            k: (0.0 if k == "author" else v + weights.get("author", 0.0) if k == "semantic" else v)
-            for k, v in weights.items()
-        },
         "semantic_only": {k: (1.0 if k == "semantic" else 0.0) for k in weights},
         "shipped_defaults": resolve_family_weights(None),
     }

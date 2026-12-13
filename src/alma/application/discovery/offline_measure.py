@@ -57,8 +57,8 @@ def build_profile_inputs(
     later-judged papers cannot leak in through those aggregates.
 
     ``verdicts`` is ``compute_preference_profile``'s: the profile learns from
-    these verdicts only (a Discovery branch's, D26, or none for the
-    calibration); ``None`` reads every verdict in the database.
+    these verdicts only (none for the calibration); ``None`` reads every
+    verdict in the database.
     """
     from alma.discovery import similarity as sim
     from alma.discovery.defaults import read_discovery_settings

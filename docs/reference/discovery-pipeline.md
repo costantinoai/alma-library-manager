@@ -216,12 +216,11 @@ have ranked pipeline artifacts, self-reinforcingly.
 
 ## 4. Ranking
 
-Nine weighted signals feed the production score:
+Seven weighted signals feed the production score:
 
 ```
-source_relevance · topic_score · text_similarity · author_affinity
-journal_affinity · recency_boost · citation_quality · feedback_adj
-preference_affinity
+source_relevance · text_similarity · journal_affinity · recency_boost
+citation_quality · feedback_adj · preference_affinity
 ```
 
 ### Why not a bigger model, yet
@@ -283,30 +282,29 @@ it already surfaces — the central problem in
 
 Two mechanisms, both required:
 
-- **Edge share and probe slots** (`tasks/132/edge_share_spec.md`). Each card
+- **Edge share** (`tasks/132/edge_share_spec.md`). Each card
   gets a band from its calibrated closeness to its branch and seed-linked
   citations (`edge_band`): core, edge (moderately close and tied to the seeds),
   unknown (missing evidence: it abstains and competes for core) or too far
   (never shown). The Recommendation Mode reserves its edge share of the deck
   (`mode_policy.MODE_POLICIES`) at evenly spread positions; the rest is a firm
-  core reservation. A quarter of the edge slots (`exploration.PROBE_SHARE_OF_EDGE`)
-  are drawn uniformly without replacement from a declared edge universe, the
-  rest are ranked by MMR; all edge cards are shuffled across the edge positions.
-  Band and reasons, allocation, draw rule, stratum size, requested and filled
-  slots, marginal inclusion probability, position probability, exploration flag
-  and position are logged on every ranked candidate.
+  core reservation. The edge slots are ranked by MMR, and the edge cards are
+  shuffled across the edge positions (a seeded shuffle, the deck's only random
+  step). Band and reasons, allocation, draw rule, stratum size, requested and
+  filled slots, marginal inclusion probability, position probability and
+  position are logged on every ranked candidate.
 - **Branch floor.** Each active branch keeps its two best cards in the ranked
   part of the deck (`exploration.BRANCH_FLOOR_SLOTS`). The floor runs after
   ranking, moves no score, and puts these cards in the last ranked places. A
-  floor card is deterministic, so its probabilities are 1.0, it is never
-  `exploration`, and it never enters the randomised cohort. It is logged as
+  floor card is deterministic, so its probabilities are 1.0. It is logged as
   `selection.branch_floor` and named on the card. Probing and muted branches
   have no floor.
 - **First screen.** The page shows 20 cards before Show all, so each active
   branch also keeps its best ranked card in the first 20 positions
   (`exploration.FIRST_SCREEN_CARDS`, the page's `DEFAULT_VISIBLE_RECS`). The move
-  runs after exploration has reserved its positions and reads no random draw, so
-  exploration keeps its places and a moved card's probabilities stay 1.0. It moves
+  runs after the edge cards have their reserved positions and reads no random
+  step, so edge cards keep their places and a moved card's probabilities stay
+  1.0. It moves
   no score and swaps no card out of the deck. The moved card goes to the end of
   the ranked places on the first screen and the card it displaces steps just past
   them. `final_position` and `recommendations.rank` hold the place after the move,

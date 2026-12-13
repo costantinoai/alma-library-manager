@@ -47,9 +47,7 @@ const WEIGHT_LABELS: {
   families: string[]
 }[] = [
   { key: 'text_similarity', label: 'Semantic + Lexical', families: ['semantic', 'lexical'], description: 'Drives two families: embedding similarity to what you keep (87%) and terminology overlap (13%).' },
-  { key: 'topic_score', label: 'Topic', families: ['topic'], description: 'Overlap with the topics your rated papers cluster on.' },
   { key: 'source_relevance', label: 'Retrieval', families: ['retrieval'], description: 'How strongly the search channels surfaced it, and how many agreed.' },
-  { key: 'author_affinity', label: 'Author', families: ['author'], description: 'Authors you follow or repeatedly save.' },
   { key: 'recency_boost', label: 'Recency', families: ['recency'], description: 'How recently it was published.' },
   { key: 'citation_quality', label: 'Citation', families: ['citation'], description: 'Citation weight, and citation-graph proximity to your library.' },
   { key: 'feedback_adj', label: 'Feedback', families: ['feedback'], description: 'Your explicit verdicts on similar papers.' },
@@ -77,9 +75,7 @@ const sourcePolicy = z.object({ enabled: z.boolean() })
 const discoverySchema = z.object({
   weights: z.object({
     source_relevance: bounded('weights.source_relevance'),
-    topic_score: bounded('weights.topic_score'),
     text_similarity: bounded('weights.text_similarity'),
-    author_affinity: bounded('weights.author_affinity'),
     journal_affinity: bounded('weights.journal_affinity'),
     recency_boost: bounded('weights.recency_boost'),
     citation_quality: bounded('weights.citation_quality'),

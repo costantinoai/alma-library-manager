@@ -21977,26 +21977,12 @@
             "title": "Source Relevance",
             "default": 0.14
           },
-          "topic_score": {
-            "type": "number",
-            "maximum": 1.0,
-            "minimum": 0.0,
-            "title": "Topic Score",
-            "default": 0.0
-          },
           "text_similarity": {
             "type": "number",
             "maximum": 1.0,
             "minimum": 0.0,
             "title": "Text Similarity",
             "default": 0.51
-          },
-          "author_affinity": {
-            "type": "number",
-            "maximum": 1.0,
-            "minimum": 0.0,
-            "title": "Author Affinity",
-            "default": 0.0
           },
           "journal_affinity": {
             "type": "number",

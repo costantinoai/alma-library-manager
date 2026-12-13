@@ -23,7 +23,8 @@ from alma.discovery.semantic_scholar import S2_SPECTER2_MODEL
 #     back-catalogue of followed authors, which the Feed already delivers;
 #   * topic overlap adds nothing beyond the embedding; recency points the wrong
 #     way against rejected papers.
-# Zero is a fitted value, not an omission: the sliders bring any family back.
+# The fit gave Topic and Author a weight of 0, so the ranker no longer measures
+# either (ranker v17).
 #
 # Recency 0.05 (ledger 109): the fit above set recency to 0
 # because the papers you rejected came from Feed and Discovery, which show new
@@ -37,9 +38,7 @@ from alma.discovery.semantic_scholar import S2_SPECTER2_MODEL
 # test), so they keep their previous share.
 DEFAULT_SIGNAL_WEIGHTS: dict[str, float] = {
     "source_relevance": 0.14,
-    "topic_score": 0.0,
     "text_similarity": 0.51,
-    "author_affinity": 0.0,
     "journal_affinity": 0.05,
     "recency_boost": 0.05,
     "citation_quality": 0.12,

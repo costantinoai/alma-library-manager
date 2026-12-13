@@ -398,7 +398,7 @@ export function ScoreBreakdownPanel({
           <span className="font-medium text-slate-600">Estimated:</span>{' '}
           {unmeasured.map((family) => family.label).join(', ')} could not be measured for
           this paper, so each was scored at its corpus average. Not knowing something
-          neither helps nor hurts, and every paper is scored on the same ten families —
+          neither helps nor hurts, and every paper is scored on the same eight families —
           so this score is directly comparable with any other.
         </p>
       )}

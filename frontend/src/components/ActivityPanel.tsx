@@ -809,12 +809,7 @@ function renderDiscoveryLogData(step: string | undefined, data: Record<string, u
         </div>
         <div>
           <p className="text-2xs font-semibold uppercase tracking-wide text-slate-500">Modes</p>
-          {renderMetricChips({
-            ...((asRecord(data.text_similarity_modes) ?? {})),
-            ...Object.fromEntries(
-              Object.entries(asRecord(data.topic_match_modes) ?? {}).map(([key, value]) => [`topic_${key}`, value]),
-            ),
-          })}
+          {renderMetricChips(asRecord(data.text_similarity_modes))}
         </div>
       </SubPanel>
     )

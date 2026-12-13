@@ -57,13 +57,12 @@ export function topFamilies(
 }
 
 /** True when a family is running in degraded (non-embedding) mode.
- *  Surfaced as a "keyword" tag so a low semantic/topic score reads as
+ *  Surfaced as a "keyword" tag so a low semantic score reads as
  *  "embeddings unavailable" rather than "this paper is unrelated". */
 export function isFamilyDegraded(key: string, breakdown?: ScoreBreakdown): boolean {
   if (key === 'semantic' || key === 'lexical') {
     return breakdown?.text_similarity_mode === 'lexical'
   }
-  if (key === 'topic') return breakdown?.topic_match_mode === 'keyword'
   return false
 }
 

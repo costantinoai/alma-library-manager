@@ -13,7 +13,7 @@ backup.
 | Question | How | Read it as |
 |---|---|---|
 | Ranking quality (Feed and Discovery share one scorer) | The outcome evaluation replays your verdicts on a temporal holdout: do papers you kept outrank a random corpus sample, and the papers you rejected? Reported for the weights the variant has stored and for the built-in defaults. | AUC with a 95% bootstrap interval. 0.5 is a coin flip. Two variants differ only where their intervals do not overlap. **Conditional on what ALMa showed**: kept, rejected and the corpus all come from ALMa's own selection, so these numbers never decide a setting alone. |
-| Discovery quality | Library papers you found **without** ALMa (imports, onboarding, the browser extension, manual and phone adds) are hidden in folds, most recent first. Every trace of your verdict on them is removed from the copy: Library status, rating, reading state, feedback events, earlier recommendations, impressions, collections and tags. Each fold is replayed as of its earliest save, so Library papers saved later and feedback from then on are hidden too. The Library lens is refreshed for real and the tool counts how many hidden works return in its top K, and how far each got (returned by a lane, staged, in the deck, through an exploration slot). With `--ground-truth references` the papers to find are instead the works your own papers cite (see [Running it](#running-it)). | Recall with a Wilson interval, mean reciprocal rank, the lane that found each paper, and a paired difference against the baseline with a bootstrap interval that resamples whole groups: import batches (one origin on one day) for Library folds, the manuscripts that cite a work for `--ground-truth references`. A difference counts only when its interval excludes 0. This is the exposure-independent measure. `--holdout-origin any` hides any Library paper instead (then conditional too). |
+| Discovery quality | Library papers you found **without** ALMa (imports, onboarding, the browser extension, manual and phone adds) are hidden in folds, most recent first. Every trace of your verdict on them is removed from the copy: Library status, rating, reading state, feedback events, earlier recommendations, impressions, collections and tags. Each fold is replayed as of its earliest save, so Library papers saved later and feedback from then on are hidden too. The Library lens is refreshed for real and the tool counts how many hidden works return in its top K, and how far each got (returned by a lane, staged, in the deck). With `--ground-truth references` the papers to find are instead the works your own papers cite (see [Running it](#running-it)). | Recall with a Wilson interval, mean reciprocal rank, the lane that found each paper, and a paired difference against the baseline with a bootstrap interval that resamples whole groups: import batches (one origin on one day) for Library folds, the manuscripts that cite a work for `--ground-truth references`. A difference counts only when its interval excludes 0. This is the exposure-independent measure. `--holdout-origin any` hides any Library paper instead (then conditional too). |
 | Cost | Wall time of the outcome evaluation and the lens refresh, CPU and peak memory per run, heavy libraries loaded, vector coverage after transforms. | Compare variants with each other on the same machine. |
 
 ## Variants file
@@ -82,11 +82,8 @@ the full outcome evaluation and each held-out paper's rank.
 
 The top-K overlap in the report compares works (OpenAlex id, else DOI, else
 normalised title), not row ids: a candidate the refresh adds from outside the
-corpus gets a new id in every copy. Two runs of the same settings still differ in
-a few of 50 places, the deck's random probe slots (`PROBE_SHARE_OF_EDGE` of
-the edge slots, 3 at Balanced), and recall can move by one paper between them
-for the same reason (ledger 109, then 4 random slots:
-46 of 50 shared by work, 18 and 19 of 202 references found).
+corpus gets a new id in every copy. The deck draws no card at random: the seed
+per fold only places the edge cards among the edge positions.
 
 A lens refresh that raises is a result, not a crash: the report names the
 variant, the fold and the error, keeps that run's database copy for diagnosis,

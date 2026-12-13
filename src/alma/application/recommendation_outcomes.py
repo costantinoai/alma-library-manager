@@ -141,7 +141,6 @@ class RecommendationOutcome:
     impression_position: int | None
     impression_surface: str | None
     impression_sort_mode: str | None
-    exploration: bool
     inclusion_probability: float | None
     position_probability: float | None
 
@@ -190,7 +189,6 @@ def build_recommendation_outcomes(
             imp.position AS impression_position,
             imp.surface AS impression_surface,
             imp.sort_mode AS impression_sort_mode,
-            COALESCE(rc.exploration, 0) AS exploration,
             rc.inclusion_probability AS inclusion_probability,
             rc.position_probability AS position_probability
         FROM recommendations r
@@ -248,7 +246,6 @@ def build_recommendation_outcomes(
                 impression_position=row["impression_position"],
                 impression_surface=row["impression_surface"],
                 impression_sort_mode=row["impression_sort_mode"],
-                exploration=bool(row["exploration"]),
                 inclusion_probability=row["inclusion_probability"],
                 position_probability=row["position_probability"],
             )

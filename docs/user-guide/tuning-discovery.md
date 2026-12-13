@@ -45,23 +45,18 @@ If the same paper keeps re-appearing and you don't want it to,
 If your library is heavily skewed toward one author (e.g. your PI),
 you'll feel two things without intervention:
 
-1. The author affinity signal would saturate around that one author
-   and bury everyone else.
-2. The "taste-author" external retrieval lane would fire explicit
+1. The "taste-author" external retrieval lane would fire explicit
    author-name searches at OpenAlex and Semantic Scholar, which just
    amplifies that same author back into the candidate pool.
+2. The deck would fill with that one author's papers.
 
 Discovery counters both:
 
-* **Log-prevalence affinity weighting.** A co-author appearing on 5
-  of 100 saved papers used to score `0.05` against the dominant
-  author's `1.0`; with log-prevalence they score around `0.4` —
-  meaningful enough to compete on merit when other signals agree.
 * **Dominant authors don't drive external queries.** Any author who
   appears on more than 40% of your saved papers is excluded from the
-  taste-author lane's explicit search list. They still get full
-  ranking credit through `author_affinity` on candidates pulled in
-  by other lanes — they just stop being the explicit search query.
+  taste-author lane's explicit search list. Their papers still arrive
+  through the other lanes; they just stop being the explicit search
+  query.
 * **Per-author cap in the staged top-K.** No single first/last
   author is allowed more than two slots in a refresh. If the ranker
   produces three, the third moves to an overflow queue and is only
@@ -88,12 +83,10 @@ The defaults (Balanced mode) give roughly:
 | `lexical` (terminology overlap) | ~6% |
 | `recency` | ~5% |
 | `venue` | ~5% |
-| `topic` | 0 |
-| `author` | 0 |
 
 The defaults were fitted on a real library's outcomes, not picked:
 similarity carries the ranking, and topic and author added nothing or
-pointed the wrong way, so they start at 0 and their sliders bring them back
+pointed the wrong way, so the ranker no longer has them
 ([why](../reference/scoring.md#the-defaults-are-fitted-to-outcomes-not-chosen-2026-09-18)).
 One slider, **Semantic + Lexical** (`weights.text_similarity`), drives
 both text families: `semantic` takes 87% of it and `lexical` 13%.
@@ -112,7 +105,6 @@ Common adjustments:
 | More recent papers | Raise **Recency**. Or switch mode to **Explore**, which multiplies recency by 1.5× and halves author, venue and citation. |
 | Less pull toward highly cited papers | Lower **Citation**. Citations are already read for a paper's age, so a new paper is not held back by having none yet. |
 | Stronger influence from your ratings | Raise **Feedback** and **Preference**. |
-| Fewer same-author recommendations | Lower **Author** (the diversity cap already prevents >2/author in the top-K, so usually no further tuning needed). |
 | Less semantic dominance | Lower **Semantic + Lexical**. |
 
 The weights are stored in ALMa's `discovery_settings` store and apply

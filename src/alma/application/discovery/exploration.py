@@ -2,9 +2,8 @@
 
 The mode (`mode_policy`) fixes the edge share; the band of each card (`edge_band`)
 says which cards are edge cards. Core slots go to core and unknown cards by MMR,
-then the branch floor; edge slots go to edge cards, partly ranked and partly drawn
-by a defined uniform law, at evenly spread positions. Spec:
-`tasks/132/edge_share_spec.md`.
+then the branch floor; edge slots go to edge cards ranked by MMR, at evenly
+spread positions in a seeded shuffle. Spec: `tasks/132/edge_share_spec.md`.
 """
 
 from __future__ import annotations
@@ -27,11 +26,8 @@ from .retrieval._common import (
 )
 
 #: Bump when the composition or a band threshold (`edge_band`) changes.
-POLICY_VERSION = "edge-share-fixed-v1"
-#: Share of the edge slots drawn at random (rounded up), the rest ranked. The
-#: draw keeps randomized evidence flowing, now only among edge cards: 1, 3 and 5
-#: of the 2, 9 and 20 edge slots of a 50-card deck.
-PROBE_SHARE_OF_EDGE = 0.25
+#: v2: every edge slot is ranked; no edge card is drawn at random.
+POLICY_VERSION = "edge-share-fixed-v2"
 #: What every ranked candidate's `_selection` records, shown or not, in this
 #: order (`observations.ranking_candidate_rows` logs exactly these).
 SELECTION_LOG_FIELDS = (
@@ -304,8 +300,8 @@ def _lift_to_first_screen(
     A branch missing from those places moves its best ranked card to their end,
     and the last card of a branch that has another one there steps down just
     past them. It moves no score and changes no card in the deck, only the order,
-    and it reads no random draw: edge cards keep their reserved positions, and
-    the same cards get the same places whichever edge cards were drawn, so every
+    and it reads no random step: edge cards keep their reserved positions, and
+    the same cards get the same places whatever the edge shuffle, so every
     moved card's position probability stays 1.0.
 
     Returns the new order, the moved cards, and the branches that found no room,
@@ -361,39 +357,6 @@ def _spread_positions(count: int, total: int) -> list[int]:
     return sorted(reserved[:count])
 
 
-def _draw_probes(
-    edge_left: list[dict],
-    count: int,
-    *,
-    fixed: Sequence[dict],
-    caps: dict[str, int],
-    rng: random.Random,
-) -> tuple[list[dict], list[dict]]:
-    """Declare the probe universe and draw ``count`` cards from it uniformly.
-
-    The universe is every edge card left that fits the caps with ``fixed`` and
-    with all the universe members before it. Declared progressively, any subset
-    of it fits the caps, so a uniform draw without replacement cannot break the
-    deck contract and each member's inclusion probability is exactly
-    ``drawn / len(universe)``.
-
-    Returns ``(universe, drawn)``.
-    """
-    authors: Counter[str] = Counter()
-    venues: Counter[str] = Counter()
-    topics: Counter[str] = Counter()
-    for card in fixed:
-        _add_to_counts(card, authors=authors, venues=venues, topics=topics)
-    universe: list[dict] = []
-    for item in edge_left:
-        if _would_exceed_caps(item, authors=authors, venues=venues, topics=topics, caps=caps):
-            continue
-        universe.append(item)
-        _add_to_counts(item, authors=authors, venues=venues, topics=topics)
-    drawn = min(count, len(universe))
-    return universe, (rng.sample(universe, drawn) if drawn else [])
-
-
 def _compose(
     showable: list[dict],
     *,
@@ -401,16 +364,14 @@ def _compose(
     edge_share: float,
     caps: dict[str, int],
     floor_branch_ids: Sequence[str],
-    rng: random.Random,
 ) -> dict[str, Any]:
-    """Choose the deck's cards: core reservation, ranked edge, probe draw, returns.
+    """Choose the deck's cards: core reservation, ranked edge, returns.
 
     Returns the chosen groups and the counts the summary and the log report.
     """
     core_pool = [item for item in showable if _band(item) != "edge"]
     edge_pool = [item for item in showable if _band(item) == "edge"]
     edge_requested = min(target, math.floor(edge_share * target + 0.5))
-    probe_requested = math.ceil(edge_requested * PROBE_SHARE_OF_EDGE)
     core_requested = target - edge_requested
 
     # Core reservation first: core and unknown cards by MMR, then the floor.
@@ -428,51 +389,30 @@ def _compose(
     chosen = {id(item) for item in core}
     edge_ranked, *_counts = _mmr(
         [item for item in edge_pool if id(item) not in chosen],
-        edge_requested - probe_requested + core_shortfall,
+        edge_requested + core_shortfall,
         caps=caps,
         fixed=core,
     )
     chosen |= {id(item) for item in edge_ranked}
-    # Ranked edge slots no edge card could fill return to core before the draw,
-    # so every core card stays deterministic.
+    # Edge slots no edge card could fill return to core.
     returned, *_counts = _mmr(
         [item for item in core_pool if id(item) not in chosen],
-        edge_requested - probe_requested + core_shortfall - len(edge_ranked),
+        edge_requested + core_shortfall - len(edge_ranked),
         caps=caps,
         fixed=[*core, *edge_ranked],
     )
-    chosen |= {id(item) for item in returned}
-    universe, probes = _draw_probes(
-        [item for item in edge_pool if id(item) not in chosen],
-        probe_requested,
-        fixed=[*core, *edge_ranked, *returned],
-        caps=caps,
-        rng=rng,
-    )
-    # Probe slots the universe could not fill also return to core. That only
-    # happens when the whole universe was drawn, so the deck stays deterministic.
-    more, *_counts = _mmr(
-        [item for item in core_pool if id(item) not in chosen],
-        probe_requested - len(probes),
-        caps=caps,
-        fixed=[*core, *edge_ranked, *returned, *probes],
-    )
-    returned = [*returned, *more]
     return {
         "ranked": ranked,
         "floor": floor,
         "returned": returned,
         "edge_ranked": edge_ranked,
-        "probes": probes,
-        "universe": universe,
         "showable": len(showable),
         "core_pool": len(core_pool),
         "edge_pool": len(edge_pool),
         "core_requested": core_requested,
         "core_shortfall": core_shortfall,
         "edge_requested": edge_requested,
-        "edge_ranked_requested": edge_requested - probe_requested + core_shortfall,
-        "probe_requested": probe_requested,
+        "edge_ranked_requested": edge_requested + core_shortfall,
     }
 
 
@@ -488,26 +428,21 @@ def _band_fields(candidate: dict, mode: str) -> dict[str, Any]:
     }
 
 
-def _stamp_unshown(
-    pool: list[dict], deck_ids: set[int], universe: list[dict], *, mode: str, probability: float
-) -> None:
-    """Record for every card left out whether the probe law could have drawn it."""
-    universe_ids = {id(item) for item in universe}
+def _stamp_unshown(pool: list[dict], deck_ids: set[int], *, mode: str) -> None:
+    """Record every card left out: its band, and no chance to be in the deck."""
     for item in pool:
         if id(item) in deck_ids:
             continue
-        in_universe = id(item) in universe_ids
         item["_selection"] = {
             **_band_fields(item, mode),
-            "exploration": False,
             "allocation": None,
             "draw_rule": None,
-            "stratum_size": len(universe) if in_universe else None,
+            "stratum_size": None,
             "requested_slots": None,
             "filled_slots": None,
             "assigned_position": None,
             "final_position": None,
-            "inclusion_probability": probability if in_universe else 0.0,
+            "inclusion_probability": 0.0,
             "position_probability": None,
         }
 
@@ -523,16 +458,15 @@ def build_slate(
     """Compose the deck: a firm core reservation and the mode's edge share.
 
     Cards carry their band (`edge_band.assign_bands`); a too-far card is never
-    shown. ``policy.edge_share`` of the deck is reserved for edge cards: most of
-    them ranked by MMR, `PROBE_SHARE_OF_EDGE` of them drawn uniformly without
-    replacement from a declared universe (the only randomized inclusion). The
-    rest is the core reservation, filled by MMR from core and unknown cards and
-    never given to an edge card; unfilled edge slots return to core, and core
-    slots no core card can fill go to ranked edge cards. Edge cards take evenly
-    spread positions in a uniform shuffle.
+    shown. ``policy.edge_share`` of the deck is reserved for edge cards, ranked
+    by MMR. The rest is the core reservation, filled by MMR from core and unknown
+    cards and never given to an edge card; unfilled edge slots return to core,
+    and core slots no core card can fill go to ranked edge cards. Edge cards take
+    evenly spread positions in a uniform shuffle seeded by ``random_seed`` (the
+    only random step: which card takes which edge position).
 
     ``floor_branch_ids``, best branch first, each keep `BRANCH_FLOOR_SLOTS` cards,
-    chosen deterministically (probabilities 1.0, never `exploration`). Each also
+    chosen deterministically (probabilities 1.0). Each also
     keeps one card in the first `FIRST_SCREEN_CARDS` positions, because a card
     behind Show all is a branch the page does not show.
     """
@@ -550,9 +484,8 @@ def build_slate(
         edge_share=policy.edge_share,
         caps=caps,
         floor_branch_ids=floor_branch_ids,
-        rng=rng,
     )
-    edge = [*parts["edge_ranked"], *parts["probes"]]
+    edge = list(parts["edge_ranked"])
     rng.shuffle(edge)
     core_order = [*parts["ranked"], *parts["returned"], *parts["floor"]]
     actual_target = len(core_order) + len(edge)
@@ -562,22 +495,14 @@ def build_slate(
         floor_branch_ids,
         places=FIRST_SCREEN_CARDS - sum(position <= FIRST_SCREEN_CARDS for position in reserved),
     )
-    probe_probability = len(parts["probes"]) / len(parts["universe"]) if parts["universe"] else 0.0
     slate = _place(
         core_order,
         dict(zip(reserved, edge)),
         parts=parts,
         lifted_ids={id(item) for item in lifted},
         mode=policy.mode,
-        probe_probability=probe_probability,
     )
-    _stamp_unshown(
-        pool,
-        {id(item) for item in slate},
-        parts["universe"],
-        mode=policy.mode,
-        probability=probe_probability,
-    )
+    _stamp_unshown(pool, {id(item) for item in slate}, mode=policy.mode)
     return slate, _summary(
         pool,
         slate,
@@ -598,11 +523,9 @@ def _place(
     parts: dict[str, Any],
     lifted_ids: set[int],
     mode: str,
-    probe_probability: float,
 ) -> list[dict]:
     """Lay the deck out position by position and stamp each card's `_selection`."""
     floor_ids = {id(item) for item in parts["floor"]}
-    probe_ids = {id(item) for item in parts["probes"]}
     core_filled = len(core_order)
     edge_count = len(edge_by_position)
     core_iter = iter(core_order)
@@ -613,7 +536,6 @@ def _place(
             item = next(core_iter)
             floor = id(item) in floor_ids
             selection = {
-                "exploration": False,
                 "allocation": "floor" if floor else "core",
                 "draw_rule": "branch_floor" if floor else "deterministic_mmr",
                 # A floor card may come from any band that can be shown.
@@ -623,20 +545,8 @@ def _place(
                 "inclusion_probability": 1.0,
                 "position_probability": 1.0,
             }
-        elif id(item) in probe_ids:
-            selection = {
-                "exploration": True,
-                "allocation": "edge_probe",
-                "draw_rule": "uniform_without_replacement",
-                "stratum_size": len(parts["universe"]),
-                "requested_slots": parts["probe_requested"],
-                "filled_slots": len(parts["probes"]),
-                "inclusion_probability": probe_probability,
-                "position_probability": 1.0 / edge_count,
-            }
         else:
             selection = {
-                "exploration": False,
                 "allocation": "edge_ranked",
                 "draw_rule": "deterministic_mmr",
                 "stratum_size": parts["edge_pool"],
@@ -670,7 +580,7 @@ def _summary(
     first_screen_short: list[str],
 ) -> dict[str, Any]:
     """What the refresh logs about the deck it composed (Activity, eval scripts)."""
-    edge_filled = len(parts["edge_ranked"]) + len(parts["probes"])
+    edge_filled = len(parts["edge_ranked"])
     return {
         "policy_version": POLICY_VERSION,
         "mode": policy.mode,
@@ -685,15 +595,11 @@ def _summary(
         "core_shortfall_to_edge": parts["core_shortfall"],
         "edge_requested": parts["edge_requested"],
         "edge_filled": edge_filled,
-        "probe_requested": parts["probe_requested"],
-        "probe_filled": len(parts["probes"]),
         "returned_to_core": len(parts["returned"]),
         "exploit_count": len(slate) - edge_filled,
         "branch_floor_count": len(parts["floor"]),
         "first_screen_lifted": len(lifted),
         "first_screen_short": first_screen_short,
-        "exploration_count": len(parts["probes"]),
-        "exploration_pool_size": len(parts["universe"]),
         "reserved_positions": reserved,
         "safety_caps": caps,
     }
