@@ -37,7 +37,7 @@
           "system"
         ],
         "summary": "Health check",
-        "description": "Readiness of this process. 503 means the database or the required scheduler failed. Providers and the internet are not checked.",
+        "description": "Readiness of this process. 503 means the database or the required scheduler failed, or the newest outgoing calls all failed to connect (egress down). Nothing is sent to a provider to answer this.",
         "operationId": "health_check_api_v1_health_get",
         "responses": {
           "200": {
@@ -51,7 +51,7 @@
             }
           },
           "503": {
-            "description": "Database or scheduler failed",
+            "description": "Database or scheduler failed, or egress down",
             "content": {
               "application/json": {
                 "schema": {
@@ -190,7 +190,7 @@
           "authors"
         ],
         "summary": "Add a new author",
-        "description": "Add a new author to monitor by their Google Scholar ID.",
+        "description": "Follow an author by Google Scholar id, OpenAlex id or ORCID. The row is written at once; the identity lookup and the works backfill run in the background (`lookup`).",
         "operationId": "create_author_api_v1_authors_post",
         "security": [
           {
@@ -231,7 +231,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/AuthorResponse"
+                  "$ref": "#/components/schemas/AuthorCreateResponse"
                 }
               }
             }
@@ -769,6 +769,7 @@
           "authors"
         ],
         "summary": "Follow an author directly from a paper card",
+        "description": "Follow an author named on a paper card; no network in the request.\n\nFast path (the common case): the paper's own authorship gives the author's\nOpenAlex id, so the follow is written at once and the identity enrichment\nruns later in the background. Otherwise the follow runs as ONE background\njob (`_follow_author_from_paper_lookup`): it resolves the paper and the\nauthor first, then writes the follow; the answer carries the job\n(``lookup``) and no author yet (ledger 106 step 6d).",
         "operationId": "follow_author_from_paper_api_v1_authors_follow_from_paper_post",
         "security": [
           {
@@ -2128,6 +2129,7 @@
           "authors"
         ],
         "summary": "Get identifier candidates for an author",
+        "description": "What the last identity lookup found for this author: a pure read, no network.\n\nThe candidates come from the evidence the identity job stored\n(``AuthorResolutionResult.to_dict``). ``looked_up_at`` is None when no\nlookup has stored candidates yet: the tab then offers \"Look up\", which\nstarts the one identity job (POST identity-profile-refresh) and reads this\nagain when it ends. ``lookup_job_id`` names a lookup still running.\nBefore (ledger 106 step 6d): the request ran the resolver twice on a\nmodule executor with a 25 s deadline, left timed-out workers running and\nprobed OpenAlex reachability.",
         "operationId": "author_id_candidates_api_v1_authors__author_id__id_candidates_get",
         "security": [
           {
@@ -2209,6 +2211,7 @@
           "authors"
         ],
         "summary": "Manually search Google Scholar candidates for an author",
+        "description": "Scrape Google Scholar for this author's profile, as a background job in Activity (opt-in setting).\n\nThe request only checks the setting and the author; the scrape runs in the\njob and its result carries the candidates (the tab waits for it).",
         "operationId": "author_search_scholar_manual_api_v1_authors__author_id__search_scholar_post",
         "security": [
           {
@@ -3126,18 +3129,6 @@
               "type": "string",
               "title": "Author Id"
             }
-          },
-          {
-            "name": "background",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "description": "Run as background job and track in Activity",
-              "default": true,
-              "title": "Background"
-            },
-            "description": "Run as background job and track in Activity"
           },
           {
             "name": "x-api-key",
@@ -4592,8 +4583,8 @@
         "tags": [
           "papers"
         ],
-        "summary": "Papers referenced by this paper (full OpenAlex graph)",
-        "description": "Return every paper this paper references, fetched from OpenAlex.\n\nThe OpenAlex graph is the source of truth — local\n``publication_references`` is no longer queried for this view, so\nthe user sees the full bibliography rather than a corpus-only\nsubset. Local matches are looked up in bulk and surfaced via\n``in_library=true`` plus an attached ``paper_id`` so the Pivot\nbutton still works for in-library hits.\n\nCached for 24 h in ``paper_network_cache`` so repeat opens are\ninstant; cache key is ``paper_id + 'prior'``.",
+        "summary": "Papers referenced by this paper (stored OpenAlex graph, pure read)",
+        "description": "Every paper this paper references, as last fetched from OpenAlex.\n\nPure read of ``paper_network_cache`` (key ``paper_id + 'prior'``); see\n:func:`_network_works_response` for the ``status`` contract. In-library\nmatches carry ``in_library=true`` and their ``paper_id``.",
         "operationId": "list_prior_works_api_v1_papers__paper_id__prior_works_get",
         "security": [
           {
@@ -4684,8 +4675,8 @@
         "tags": [
           "papers"
         ],
-        "summary": "Papers that cite this paper (full OpenAlex graph)",
-        "description": "Return every paper that cites this paper, fetched from OpenAlex.\n\nUses OpenAlex's ``filter=cites:Wxxx`` query, sorted by\n``cited_by_count desc`` so high-impact citing papers surface\nfirst. Local-corpus matches are flagged via ``in_library=true``;\nthe user sees the full forward-citation graph rather than only\nlocally-known citers.\n\nCached for 24 h in ``paper_network_cache``.",
+        "summary": "Papers that cite this paper (stored OpenAlex graph, pure read)",
+        "description": "Every paper that cites this paper (most-cited first), as last fetched.\n\nPure read of ``paper_network_cache`` (key ``paper_id + 'derivative'``).",
         "operationId": "list_derivative_works_api_v1_papers__paper_id__derivative_works_get",
         "security": [
           {
@@ -4710,6 +4701,111 @@
               "type": "integer",
               "default": 30,
               "title": "Limit"
+            }
+          },
+          {
+            "name": "x-api-key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal Server Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/papers/{paper_id}/network-refresh": {
+      "post": {
+        "tags": [
+          "papers"
+        ],
+        "summary": "Fetch a paper's references or citers from OpenAlex (background job)",
+        "description": "One route for both network tabs. `kind=prior` fetches the papers this one references, `kind=derivative` the papers that cite it. Answers `{job_id: null, status: 'fresh'}` when the stored list is within its 24 h TTL (pass `force=true` to fetch anyway); otherwise queues one Activity job that fetches outside any write transaction and stores the list in a short write unit, and returns its envelope. 409 when the paper has no OpenAlex id (nothing to fetch).",
+        "operationId": "refresh_paper_network_api_v1_papers__paper_id__network_refresh_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "paper_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Paper Id"
+            }
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "enum": [
+                "prior",
+                "derivative"
+              ],
+              "type": "string",
+              "title": "Kind"
+            }
+          },
+          {
+            "name": "force",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Force"
             }
           },
           {
@@ -5259,7 +5355,7 @@
           "settings"
         ],
         "summary": "Update Settings",
-        "description": "Update core settings locally.\n\nNotes:\n- `backend` must be either `scholar` or `openalex`\n- `openalex_email` is optional and sent as a contact parameter for OpenAlex requests\n- All paths MUST be relative (e.g., ./data/scholar.db)\n- No external APIs are called as part of this endpoint",
+        "description": "Update core settings locally.\n\nNotes:\n- `backend` must be either `scholar` or `openalex`\n- `openalex_email` is optional and sent as a contact parameter for OpenAlex requests\n- No external APIs are called as part of this endpoint",
         "operationId": "update_settings_api_v1_settings_put",
         "security": [
           {
@@ -5451,7 +5547,7 @@
           "settings"
         ],
         "summary": "Export Data Snapshot",
-        "description": "Export a full JSON snapshot for backup/migration use.\n\nIncludes sanitized settings and core DB tables. Activity history\n(`operation_status`, `operation_logs`) stays out: it is a log of this\ninstall, nothing reads it back, and it was a third of a 131 MB export. The\ndatabase snapshot behind `/backup` still holds it.",
+        "description": "Export a full JSON snapshot for backup/migration use.\n\nIncludes sanitized settings and core DB tables. Activity history\n(`operation_status`, `operation_logs`) stays out: it is a log of this\ninstall, nothing reads it back, and it was a third of a 131 MB export. The\ndatabase snapshot behind `/backup` still holds it.\n\nOnly a table this database does not have (an add-on never enabled) exports\nas empty; any other read error fails the export, so a snapshot never shows a\ntable that could not be read as an empty one.",
         "operationId": "export_data_snapshot_api_v1_settings_export_get",
         "security": [
           {
@@ -6907,7 +7003,7 @@
           "library"
         ],
         "summary": "Delete a tag",
-        "description": "Delete a tag and cascade-remove its publication assignments.",
+        "description": "Delete a tag and cascade-remove its publication assignments.\n\nOne Activity row records the delete, written after the delete's own unit.",
         "operationId": "delete_tag_api_v1_library_tags__tag_id__delete",
         "security": [
           {
@@ -8266,7 +8362,7 @@
           "library-import"
         ],
         "summary": "Import from a BibTeX file upload",
-        "description": "Upload a .bib file and import every entry into Saved Library.\n\nThe file contents are read from the request before any work starts so the\nbackground worker does not depend on request-scoped state. Duplicates that\nalready have a canonical `papers` row are promoted into Library instead of\nsilently skipped. Tags on each BibTeX entry become local tags.\n\nBy default the import runs as a background Activity job when the scheduler\nis available and the response is a queued envelope with `job_id` and\n`activity_url`. Pass `?background=false` to force inline execution and\nreceive the full `ImportResultResponse` in the response body (used by\ntests and minimal environments).",
+        "description": "Upload a .bib file and import every entry into Saved Library.\n\nThe file contents are read from the request before any work starts so the\nbackground worker does not depend on request-scoped state. Duplicates that\nalready have a canonical `papers` row are promoted into Library instead of\nsilently skipped. Tags on each BibTeX entry become local tags.\n\nThe import runs as a background Activity job; the response is a queued\nenvelope with `job_id` and `activity_url`, and the job's result carries\nthe import counts.",
         "operationId": "import_bibtex_file_endpoint_api_v1_library_import_bibtex_post",
         "security": [
           {
@@ -8274,24 +8370,6 @@
           }
         ],
         "parameters": [
-          {
-            "name": "background",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "boolean"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Run as a background Activity job when the scheduler is enabled",
-              "title": "Background"
-            },
-            "description": "Run as a background Activity job when the scheduler is enabled"
-          },
           {
             "name": "x-api-key",
             "in": "header",
@@ -8350,7 +8428,7 @@
           "library-import"
         ],
         "summary": "Import from pasted BibTeX text",
-        "description": "Import papers from a BibTeX string pasted into the UI.\n\nSame contract as the file-upload variant (background-first, sync fallback\nvia `?background=false`). Empty strings are rejected up front.",
+        "description": "Import papers from a BibTeX string pasted into the UI.\n\nSame contract as the file-upload variant (always a background job). Empty\nstrings are rejected up front.",
         "operationId": "import_bibtex_text_endpoint_api_v1_library_import_bibtex_text_post",
         "security": [
           {
@@ -8358,24 +8436,6 @@
           }
         ],
         "parameters": [
-          {
-            "name": "background",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "boolean"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Run as a background Activity job when the scheduler is enabled",
-              "title": "Background"
-            },
-            "description": "Run as a background Activity job when the scheduler is enabled"
-          },
           {
             "name": "x-api-key",
             "in": "header",
@@ -8442,24 +8502,6 @@
           }
         ],
         "parameters": [
-          {
-            "name": "background",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "boolean"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Run as a background Activity job when the scheduler is enabled",
-              "title": "Background"
-            },
-            "description": "Run as a background Activity job when the scheduler is enabled"
-          },
           {
             "name": "x-api-key",
             "in": "header",
@@ -8599,24 +8641,6 @@
         ],
         "parameters": [
           {
-            "name": "background",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "boolean"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Run as a background Activity job when the scheduler is enabled",
-              "title": "Background"
-            },
-            "description": "Run as a background Activity job when the scheduler is enabled"
-          },
-          {
             "name": "x-api-key",
             "in": "header",
             "required": false,
@@ -8682,18 +8706,6 @@
           }
         ],
         "parameters": [
-          {
-            "name": "background",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "description": "Run enrichment in background",
-              "default": true,
-              "title": "Background"
-            },
-            "description": "Run enrichment in background"
-          },
           {
             "name": "x-api-key",
             "in": "header",
@@ -9410,7 +9422,7 @@
           "library-import"
         ],
         "summary": "Save an online search result with the add/like/love/dislike contract",
-        "description": "Resolves one OpenAlex work and applies the shared `3/4/5/1` rating contract. add/like/love land in Library with `added_from='online_search'`; dislike writes a negative feedback event and marks the paper dismissed (unless it's already in Library — then the library entry is preserved and only the signal is recorded).",
+        "description": "Queues one background Activity job that resolves the work (OpenAlex, else the supplied multi-source `candidate`) and applies the shared `3/4/5/1` rating contract. add lands in Library with `added_from='online_search'`; like/love rate only; track brings the work in with no verdict (a tracked row, optionally on the reading list); dislike writes a negative feedback event and marks the paper dismissed (unless it is already in Library). Returns the job envelope; the saved row (`paper_id, action, rating, status, match_source, added_from, title`) is the job's `result`. No provider is asked inside the request.",
         "operationId": "online_source_search_save_api_v1_library_import_search_save_post",
         "security": [
           {
@@ -10445,7 +10457,7 @@
           "feed"
         ],
         "summary": "Feed refresh status",
-        "description": "Return lightweight feed status, including the last successful refresh.\n\n``last_refresh_at`` is the latest ``finished_at`` across completed full\ninbox or per-monitor feed refreshes in ``operation_status``. ``new_count``\ncounts distinct visible papers fetched during that latest refresh OR\nduring the rolling last 24 hours.",
+        "description": "Return lightweight feed status, including the last successful refresh.\n\n``last_refresh_at`` is the latest ``finished_at`` across completed full\ninbox or per-monitor feed refreshes in ``operation_status``. ``new_count``\ncounts the distinct visible papers whose card has not been on screen yet.",
         "operationId": "get_feed_status_api_v1_feed_status_get",
         "security": [
           {
@@ -10500,8 +10512,8 @@
         "tags": [
           "feed"
         ],
-        "summary": "Mark the Feed as seen",
-        "description": "Stamps owner review state for Home carryover; Feed New remains time-based.",
+        "summary": "Start a Feed visit",
+        "description": "Stamps the visit and decides the skips of papers seen during earlier visits. Feed New is cleared only by a card being seen (POST /feed/impressions).",
         "operationId": "post_feed_seen_api_v1_feed_seen_post",
         "security": [
           {
@@ -10532,6 +10544,74 @@
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/feed/impressions": {
+      "post": {
+        "tags": [
+          "feed"
+        ],
+        "summary": "Record visible Feed cards",
+        "description": "Mark the papers of the Feed cards actually seen; they leave Feed New.",
+        "operationId": "record_feed_impressions_api_v1_feed_impressions_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "x-api-key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FeedImpressionBatch"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiscoveryImpressionBatchResponse"
+                }
               }
             }
           },
@@ -10942,7 +11022,7 @@
           "feed"
         ],
         "summary": "Refresh feed inbox from active monitors",
-        "description": "Fetch recent works from active monitors and populate the feed inbox.",
+        "description": "Queue a fetch of recent works from every active monitor (an Activity job).",
         "operationId": "refresh_feed_inbox_api_v1_feed_refresh_post",
         "security": [
           {
@@ -10950,24 +11030,6 @@
           }
         ],
         "parameters": [
-          {
-            "name": "background",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "boolean"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Run as a background Activity job when the scheduler is enabled",
-              "title": "Background"
-            },
-            "description": "Run as a background Activity job when the scheduler is enabled"
-          },
           {
             "name": "x-api-key",
             "in": "header",
@@ -11016,6 +11078,7 @@
           "feed"
         ],
         "summary": "Refresh one feed monitor",
+        "description": "Queue a refresh of one monitor (an Activity job); 404 for an unknown monitor.",
         "operationId": "refresh_feed_monitor_api_v1_feed_monitors__monitor_id__refresh_post",
         "security": [
           {
@@ -11031,24 +11094,6 @@
               "type": "string",
               "title": "Monitor Id"
             }
-          },
-          {
-            "name": "background",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "boolean"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Run as a background Activity job when the scheduler is enabled",
-              "title": "Background"
-            },
-            "description": "Run as a background Activity job when the scheduler is enabled"
           },
           {
             "name": "x-api-key",
@@ -11098,6 +11143,7 @@
           "feed"
         ],
         "summary": "Apply one action to multiple feed items",
+        "description": "Apply one action item by item; the response names every item that failed and why.",
         "operationId": "bulk_feed_action_api_v1_feed_bulk_action_post",
         "security": [
           {
@@ -11781,6 +11827,136 @@
                   ],
                   "title": "Response Preview Lens Branches Api V1 Lenses  Lens Id  Branches Get"
                 }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/lenses/{lens_id}/adaptation": {
+      "get": {
+        "tags": [
+          "discovery-lenses"
+        ],
+        "summary": "Which units of a lens rank with learned weights",
+        "description": "The lens note: every branch whose ranking weights moved with its verdicts. Pure read.",
+        "operationId": "read_lens_adaptation_api_v1_lenses__lens_id__adaptation_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "lens_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Lens Id"
+            }
+          },
+          {
+            "name": "x-api-key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/lenses/{lens_id}/adaptation/reset": {
+      "post": {
+        "tags": [
+          "discovery-lenses"
+        ],
+        "summary": "Return a lens's ranking weights to the baseline",
+        "description": "Reset: every unit back to the configured weights; earlier verdicts are not read again.",
+        "operationId": "reset_lens_adaptation_api_v1_lenses__lens_id__adaptation_reset_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "lens_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Lens Id"
+            }
+          },
+          {
+            "name": "x-api-key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
               }
             }
           },
@@ -13164,6 +13340,110 @@
         }
       }
     },
+    "/api/v1/health/one-time/mark-background-light": {
+      "get": {
+        "tags": [
+          "health"
+        ],
+        "summary": "Preview the one-time LIGHT marking of background-only works",
+        "description": "Pure read: papers per ingest tier and how many background-only works (in the corpus only through a non-followed co-author, never shown, saved or rated) the one-time operation would mark LIGHT.",
+        "operationId": "preview_mark_background_light_api_v1_health_one_time_mark_background_light_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "x-api-key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "health"
+        ],
+        "summary": "Mark background-only works LIGHT (declared one-time operation)",
+        "description": "Queues one Activity job that marks the background-only works LIGHT (no upkeep, not counted by Health) with tier counts before and after. Idempotent: a second run marks nothing. Reversible: a LIGHT paper returns to FULL when it is followed, saved or shown.",
+        "operationId": "run_mark_background_light_api_v1_health_one_time_mark_background_light_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "x-api-key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/library-mgmt/info": {
       "get": {
         "tags": [
@@ -13229,7 +13509,7 @@
           "library-management"
         ],
         "summary": "Create database backup",
-        "description": "Create a timestamped backup of the unified database.",
+        "description": "Queue a timestamped backup of the unified database as an Activity job.",
         "operationId": "create_backup_api_v1_library_mgmt_backup_post",
         "security": [
           {
@@ -14004,6 +14284,166 @@
         }
       }
     },
+    "/api/v1/activity/{job_id}/calls": {
+      "get": {
+        "tags": [
+          "activity"
+        ],
+        "summary": "Outgoing calls of one operation",
+        "description": "One row per HTTP attempt the operation sent to an outside service, oldest first: source, endpoint (credentials stripped), status, latency, response size, attempt, Retry-After, whether a key was sent and accepted, and the start of the body for a failed call. Rows are written a few seconds after the call and kept 14 days.",
+        "operationId": "get_operation_calls_api_v1_activity__job_id__calls_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Cursor for pagination",
+              "title": "Cursor"
+            },
+            "description": "Cursor for pagination"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 500,
+              "minimum": 1,
+              "default": 100,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "x-api-key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/activity/{job_id}/calls/summary": {
+      "get": {
+        "tags": [
+          "activity"
+        ],
+        "summary": "Outgoing calls of one operation, counted per source",
+        "description": "Per source: calls, failed, retries, 429s, calls with a key, calls whose key was refused (401/403), total latency and response bytes.",
+        "operationId": "get_operation_call_summary_api_v1_activity__job_id__calls_summary_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          },
+          {
+            "name": "x-api-key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/activity/{job_id}/cancel": {
       "post": {
         "tags": [
@@ -14140,7 +14580,7 @@
           "ai"
         ],
         "summary": "Ai Status",
-        "description": "Return the current AI/ML system status.\n\nIncludes embedding provider info, embedding coverage statistics, and\ndependency availability.",
+        "description": "Return the current AI/ML system status.\n\nIncludes embedding provider info, embedding coverage statistics, and\ndependency availability. Pages poll this (Library analytics every 30 s),\nand its coverage counts scan the corpus, so the payload is cached until\nthe AI settings change, vectors or papers are added, or a minute passes\n(task 100). Settings → Recheck forgets it.",
         "operationId": "ai_status_api_v1_ai_status_get",
         "security": [
           {
@@ -14270,7 +14710,7 @@
           "ai"
         ],
         "summary": "Recheck Environment",
-        "description": "Refresh dependency import caches and return current AI status.",
+        "description": "Forget cached imports and the cached status, then return the current AI status.\n\nRun after installing a package into the backend's environment.",
         "operationId": "recheck_environment_api_v1_ai_recheck_environment_post",
         "security": [
           {
@@ -14671,7 +15111,7 @@
           "feedback"
         ],
         "summary": "Reset learned feedback state",
-        "description": "Wipes every table that encodes user-derived feedback signal — raw feedback events, per-lens aggregates, author dismissals, author centroids, and cached author suggestion buckets — and clears `recommendations.user_action` so past actions no longer count as evidence. Saved Library papers, followed authors, lenses, and the corpus itself are preserved.",
+        "description": "Wipes every table that encodes user-derived feedback signal — raw feedback events, author dismissals, author centroids, and cached author suggestion buckets — and clears `recommendations.user_action` so past actions no longer count as evidence. Saved Library papers, followed authors, lenses, and the corpus itself are preserved.",
         "operationId": "reset_feedback_learning_api_v1_feedback_reset_post",
         "security": [
           {
@@ -14727,7 +15167,7 @@
           "search"
         ],
         "summary": "Global Search",
-        "description": "Search across papers, authors, collections, and topics.\n\nReturns up to 5 results per category.",
+        "description": "Search across papers, authors, collections, and topics.\n\nReturns up to 5 results per category. A section whose query failed fails\nthe whole search (500, or 503 for a lock): an empty section would read as\n\"no results\".",
         "operationId": "global_search_api_v1_search_get",
         "security": [
           {
@@ -15689,7 +16129,7 @@
           "inbox"
         ],
         "summary": "Archive or retry a failed capture",
-        "description": "The single mutation route for capture review. Archive keeps the audit record but removes it from attention. Retry uses a replacement paper link, resolves outside the SQLite write window, and updates the same ledger record.",
+        "description": "The single mutation route for capture review. Archive keeps the audit record but removes it from attention (synchronous, local). Retry queues one Activity job that resolves the replacement link upstream, then updates the same ledger record in a short write unit; the response is the job envelope and the outcome is the job's result. A link that still resolves to no paper fails the job with the reason.",
         "operationId": "apply_capture_message_action_api_v1_inbox_messages__message_id__action_post",
         "security": [
           {
@@ -16511,7 +16951,7 @@
           "onboarding"
         ],
         "summary": "Ingest Owner",
-        "description": "Follow the user's own author profile + schedule the full backfill.\n\nReuses the canonical follow path (``apply_follow_state`` +\n``schedule_followed_author_historical_backfill``) so all three follow\ntables and the deep-refresh job behave exactly as a normal follow — then\nmarks the row as the single owner. The owner's papers are promoted to the\nLibrary by ``/promote-owner-papers`` once the backfill has landed them.",
+        "description": "Follow the user's own author profile + schedule the full backfill.\n\nReuses the canonical follow path (``apply_follow_state`` +\n``queue_follow_ons``) so all three follow\ntables and the deep-refresh job behave exactly as a normal follow — then\nmarks the row as the single owner. The owner's papers are promoted to the\nLibrary by ``/promote-owner-papers`` once the backfill has landed them.",
         "operationId": "ingest_owner_api_v1_onboarding_ingest_owner_post",
         "security": [
           {
@@ -16580,7 +17020,7 @@
           "onboarding"
         ],
         "summary": "Promote Owner Papers",
-        "description": "Save the owner's backfilled papers into the Library (idempotent).\n\nCalled by the frontend once the owner backfill job completes. Selects every\npaper attributed to the owner via ``publication_authors`` and routes it\nthrough ``add_to_library`` (monotonic rating, provenance preserved).",
+        "description": "Save the owner's backfilled papers into the Library (idempotent).\n\nCalled by the frontend once the owner backfill job completes. Selects every\npaper attributed to the owner via ``publication_authors`` and routes it\nthrough ``add_to_library`` (monotonic rating, provenance preserved).\n\nAll or nothing: every paper is saved in ONE write unit, so a paper that\nfails rolls the whole promotion back and the request fails; a failed read\nof the owner's papers fails it too, never \"promoted 0\".",
         "operationId": "promote_owner_papers_api_v1_onboarding_promote_owner_papers_post",
         "security": [
           {
@@ -17979,7 +18419,7 @@
           "alerts"
         ],
         "summary": "Evaluate and send alert (async-enveloped)",
-        "description": "Queue a digest evaluation and return the canonical activity envelope.\n\nThe actual rule matching, deduplication, and Slack delivery run on the\nscheduler thread pool so the request thread is released in ~100 ms.\nProgress flows into ``operation_status``; the frontend polls\n``GET /activity/{job_id}`` and reads ``result`` once the job completes.\n\nConforms to the activity-envelope pattern (`lessons.md:1027`):\n1. Validate input synchronously -> fast 4xx for missing alert.\n2. Dedupe with ``find_active_job`` so concurrent clicks don't double-send.\n3. ``_runner`` opens its own connection (per `lessons.md:1042`).\n4. Returns the envelope; result lands in ``operation_status.result``.",
+        "description": "Queue a digest evaluation and return the canonical activity envelope.\n\nThe evaluation runs on the scheduler thread pool through\n``jobs.run_alert_evaluation``, the same runner the scheduled sweep uses, so\nthe request thread is released at once. Progress and the outcome flow into\n``operation_status``; the frontend polls ``GET /activity/{job_id}``.\n\nConforms to the activity-envelope pattern (`lessons.md:1027`):\n1. Validate input synchronously -> fast 4xx for missing alert.\n2. Dedupe with ``start_or_join`` so concurrent clicks don't double-send\n   (the key is the runner's, so a click during the sweep's evaluation of\n   the same digest joins it too; finding and publishing are one step).\n3. The runner opens its own connection (per `lessons.md:1042`).\n4. Returns the envelope; the result lands in ``operation_status.result``.",
         "operationId": "evaluate_alert_api_v1_alerts__alert_id__evaluate_post",
         "security": [
           {
@@ -19267,6 +19707,409 @@
         "title": "AuthorCreate",
         "description": "Request model for creating a new author."
       },
+      "AuthorCreateResponse": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "added_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Added At"
+          },
+          "publication_count": {
+            "type": "integer",
+            "title": "Publication Count",
+            "default": 0
+          },
+          "affiliation": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Affiliation"
+          },
+          "email_domain": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Email Domain"
+          },
+          "citedby": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Citedby"
+          },
+          "h_index": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "H Index"
+          },
+          "interests": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Interests"
+          },
+          "url_picture": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Url Picture"
+          },
+          "works_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Works Count"
+          },
+          "last_fetched_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Fetched At"
+          },
+          "orcid": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Orcid"
+          },
+          "openalex_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Openalex Id"
+          },
+          "scholar_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Scholar Id"
+          },
+          "author_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Author Type"
+          },
+          "id_resolution_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Id Resolution Status"
+          },
+          "id_resolution_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Id Resolution Reason"
+          },
+          "id_resolution_updated_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Id Resolution Updated At"
+          },
+          "id_resolution_method": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Id Resolution Method"
+          },
+          "id_resolution_confidence": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Id Resolution Confidence"
+          },
+          "monitor_health": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Monitor Health"
+          },
+          "monitor_health_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Monitor Health Reason"
+          },
+          "monitor_last_checked_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Monitor Last Checked At"
+          },
+          "monitor_last_success_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Monitor Last Success At"
+          },
+          "monitor_last_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Monitor Last Status"
+          },
+          "monitor_last_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Monitor Last Error"
+          },
+          "monitor_last_result": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Monitor Last Result"
+          },
+          "monitor_papers_found": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Monitor Papers Found"
+          },
+          "monitor_items_created": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Monitor Items Created"
+          },
+          "background_corpus_state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Background Corpus State"
+          },
+          "background_corpus_detail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Background Corpus Detail"
+          },
+          "background_corpus_last_success_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Background Corpus Last Success At"
+          },
+          "background_corpus_age_days": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Background Corpus Age Days"
+          },
+          "background_corpus_publications": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Background Corpus Publications"
+          },
+          "background_corpus_coverage_ratio": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Background Corpus Coverage Ratio"
+          },
+          "lookup": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lookup"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "name"
+        ],
+        "title": "AuthorCreateResponse",
+        "description": "Add author: the row as written now, and the background lookup that fills it."
+      },
       "AuthorFollowFromPaperRequest": {
         "properties": {
           "paper_id": {
@@ -19292,7 +20135,14 @@
       "AuthorFollowFromPaperResponse": {
         "properties": {
           "author": {
-            "$ref": "#/components/schemas/AuthorResponse"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AuthorResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "created": {
             "type": "boolean",
@@ -19314,14 +20164,23 @@
               }
             ],
             "title": "Matched Via"
+          },
+          "lookup": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lookup"
           }
         },
         "type": "object",
-        "required": [
-          "author"
-        ],
         "title": "AuthorFollowFromPaperResponse",
-        "description": "Follow-author result for paper-card actions."
+        "description": "Follow-author result for paper-card actions.\n\n``author`` is None when the paper names nobody with an author id yet: the\nfollow then runs as a background job (``lookup``) that resolves the paper\nand the author first, so the request never waits on OpenAlex."
       },
       "AuthorMergeMatch": {
         "properties": {
@@ -21390,6 +22249,52 @@
         ],
         "title": "FeedBulkActionRequest"
       },
+      "FeedImpressionBatch": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/FeedImpressionItem"
+            },
+            "type": "array",
+            "maxItems": 200,
+            "minItems": 1,
+            "title": "Items"
+          }
+        },
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "title": "FeedImpressionBatch",
+        "description": "Idempotent batch of first-visibility observations of Feed cards."
+      },
+      "FeedImpressionItem": {
+        "properties": {
+          "feed_item_id": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Feed Item Id"
+          },
+          "position": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Position"
+          },
+          "surface": {
+            "type": "string",
+            "const": "feed_card",
+            "title": "Surface"
+          }
+        },
+        "type": "object",
+        "required": [
+          "feed_item_id",
+          "position",
+          "surface"
+        ],
+        "title": "FeedImpressionItem",
+        "description": "One Feed card that was actually visible (its paper leaves Feed New)."
+      },
       "FeedMonitorCreateRequest": {
         "properties": {
           "monitor_type": {
@@ -21688,6 +22593,21 @@
           "scheduler": {
             "type": "string",
             "title": "Scheduler"
+          },
+          "egress": {
+            "type": "string",
+            "title": "Egress"
+          },
+          "egress_detail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Egress Detail"
           }
         },
         "type": "object",
@@ -21696,7 +22616,8 @@
           "version",
           "uptime_seconds",
           "database_ok",
-          "scheduler"
+          "scheduler",
+          "egress"
         ],
         "title": "HealthResponse"
       },
@@ -22617,7 +23538,7 @@
           "action": {
             "type": "string",
             "title": "Action",
-            "description": "One of add | like | love | dislike (shared 3/4/5/1 contract)."
+            "description": "One of add | like | love | dislike (shared 3/4/5/1 contract), or track: bring the paper in with no verdict and no membership change."
           },
           "openalex_id": {
             "anyOf": [
@@ -22706,6 +23627,43 @@
             "type": "array",
             "title": "Collection Ids",
             "description": "Existing collection ids selected by the paper-card chooser."
+          },
+          "reading_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reading Status",
+            "description": "Put the paper on the reading list with this state (reading | done | excluded) when it has none yet. Not for dislike."
+          },
+          "added_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Added At",
+            "description": "Restore: the ISO date-time of an earlier save (rebuild from an older database). Used only when this add moves the paper into the Library."
+          },
+          "added_from": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9_]{0,39}$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Added From",
+            "description": "Restore: the provenance of an earlier save (import, discovery, feed, ...). Default online_search. When set it wins over the row's own provenance."
           }
         },
         "type": "object",
@@ -23937,11 +24895,6 @@
             "type": "integer",
             "title": "Limit",
             "default": 1000
-          },
-          "background": {
-            "type": "boolean",
-            "title": "Background",
-            "default": true
           }
         },
         "type": "object",

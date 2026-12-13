@@ -429,17 +429,11 @@ canonical path, `POST /extension/save`.
 ## OpenAPI artefact
 
 The raw OpenAPI 3 document is bundled with these docs at
-[`/openapi.json`](../openapi.json). Generate a fresh copy from a
-running instance with:
+[`/openapi.json`](../openapi.json). It is generated from the app; after a
+change to a route or a model, write it again from the repository root with:
 
 ```bash
-curl -s http://localhost:8000/openapi.json > docs/openapi.json
+.venv/bin/python scripts/export_openapi.py
 ```
 
-Or offline, from inside the Python environment:
-
-```python
-from alma.api.app import app
-import json
-print(json.dumps(app.openapi(), indent=2))
-```
+A test fails while the committed file differs from what the app generates.
