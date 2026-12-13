@@ -7,8 +7,6 @@ import { AlertCircle, RotateCcw, Save, Sparkles } from 'lucide-react'
 
 import {
   api,
-  type DiscoveryBranchSettings,
-  type DiscoveryMonitorDefaults,
   type DiscoverySettings,
   type DiscoveryWeights,
 } from '@/api/client'
@@ -73,101 +71,6 @@ const RECOMMENDATION_MODES: Array<{ value: string; label: string; description: s
   { value: 'exploit', label: 'Exploit', description: 'Core papers closest to each branch, with about 4% edge papers. Narrowest branch spread.' },
 ]
 
-// ---------------------------------------------------------------------------
-// Defaults + shape hydration.
-// ---------------------------------------------------------------------------
-
-const DEFAULT_DISCOVERY: DiscoverySettings = {
-  // Placeholder until the API answers; the backend's DEFAULT_SIGNAL_WEIGHTS
-  // (fitted 2026-09-18) is the owner and the reset route serves it.
-  weights: {
-    source_relevance: 0.14,
-    topic_score: 0,
-    text_similarity: 0.51,
-    author_affinity: 0,
-    journal_affinity: 0.05,
-    recency_boost: 0,
-    citation_quality: 0.12,
-    feedback_adj: 0.09,
-    preference_affinity: 0.09,
-  },
-  limits: {
-    min_score: 0,
-    max_candidates_per_strategy: 20,
-    recency_window_years: 10,
-  },
-  schedule: {
-    refresh_enabled: false,
-    refresh_interval_hours: 6,
-    graph_maintenance_interval_hours: 24,
-  },
-  cache: {
-    similarity_ttl_hours: 24,
-  },
-  sources: {
-    openalex: { enabled: true },
-    semantic_scholar: { enabled: true },
-    crossref: { enabled: true },
-    arxiv: { enabled: true },
-    biorxiv: { enabled: true },
-    europe_pmc: { enabled: true },
-  },
-  branches: {
-    max_clusters: 6,
-    max_active_for_retrieval: 4,
-    query_core_variants: 2,
-    query_explore_variants: 2,
-  },
-  monitor_defaults: {
-    author_per_refresh: 20,
-    search_limit: 15,
-    search_temperature: 0.22,
-    recency_years: 2,
-    include_preprints: true,
-    semantic_scholar_bulk: true,
-  },
-  embedding_model: 'allenai/specter2_base',
-  recommendation_mode: 'balanced',
-}
-
-function mergeDiscoverySettings(input?: Partial<DiscoverySettings> | null): DiscoverySettings {
-  return {
-    ...DEFAULT_DISCOVERY,
-    ...(input ?? {}),
-    weights: { ...DEFAULT_DISCOVERY.weights, ...((input?.weights ?? {}) as Partial<DiscoveryWeights>) },
-    limits: { ...DEFAULT_DISCOVERY.limits, ...((input?.limits ?? {}) as Partial<DiscoverySettings['limits']>) },
-    schedule: {
-      ...DEFAULT_DISCOVERY.schedule,
-      ...((input?.schedule ?? {}) as Partial<DiscoverySettings['schedule']>),
-    },
-    cache: { ...DEFAULT_DISCOVERY.cache, ...((input?.cache ?? {}) as Partial<DiscoverySettings['cache']>) },
-    sources: {
-      openalex: { ...DEFAULT_DISCOVERY.sources.openalex, ...(input?.sources?.openalex ?? {}) },
-      semantic_scholar: {
-        ...DEFAULT_DISCOVERY.sources.semantic_scholar,
-        ...(input?.sources?.semantic_scholar ?? {}),
-      },
-      crossref: { ...DEFAULT_DISCOVERY.sources.crossref, ...(input?.sources?.crossref ?? {}) },
-      arxiv: { ...DEFAULT_DISCOVERY.sources.arxiv, ...(input?.sources?.arxiv ?? {}) },
-      biorxiv: { ...DEFAULT_DISCOVERY.sources.biorxiv, ...(input?.sources?.biorxiv ?? {}) },
-      europe_pmc: {
-        ...DEFAULT_DISCOVERY.sources.europe_pmc,
-        ...(input?.sources?.europe_pmc ?? {}),
-      },
-    },
-    branches: {
-      ...DEFAULT_DISCOVERY.branches,
-      ...((input?.branches ?? {}) as Partial<DiscoveryBranchSettings>),
-    },
-    monitor_defaults: {
-      ...DEFAULT_DISCOVERY.monitor_defaults,
-      ...((input?.monitor_defaults ?? {}) as Partial<DiscoveryMonitorDefaults>),
-    },
-    embedding_model: input?.embedding_model ?? DEFAULT_DISCOVERY.embedding_model,
-    recommendation_mode: input?.recommendation_mode ?? DEFAULT_DISCOVERY.recommendation_mode,
-  }
-}
-
 // Zod schema — tight enough to validate numeric bounds, loose enough to
 // mirror the backend contract (extra keys are passed through). Used as the
 // resolver so the global save button is guarded by the same rules as the
@@ -230,24 +133,49 @@ type DiscoveryForm = z.infer<typeof discoverySchema>
 // ---------------------------------------------------------------------------
 
 export function DiscoveryWeightsCard() {
-  const queryClient = useQueryClient()
-  const { toast } = useToast()
-
   const discoveryQuery = useQuery({
     queryKey: ['discovery-settings'],
     queryFn: () => api.get<DiscoverySettings>('/discovery/settings'),
     retry: 1,
   })
 
+  if (discoveryQuery.isLoading) {
+    return (
+      <SettingsCard icon={Sparkles} title="Discovery Settings">
+        <p className="text-sm text-slate-500">Loading discovery settings...</p>
+      </SettingsCard>
+    )
+  }
+
+  if (discoveryQuery.isError || !discoveryQuery.data) {
+    return (
+      <SettingsCard icon={Sparkles} title="Discovery Settings">
+        <p className="flex items-center gap-2 text-sm text-critical-600">
+          <AlertCircle className="h-4 w-4" /> Failed to load discovery settings.
+        </p>
+      </SettingsCard>
+    )
+  }
+
+  return <DiscoverySettingsForm saved={discoveryQuery.data} />
+}
+
+/** The form over the settings the API answered. The backend's
+ * DISCOVERY_SETTINGS_DEFAULTS is the only default table: this card keeps no
+ * copy, so it renders only once GET /discovery/settings has answered. */
+function DiscoverySettingsForm({ saved }: { saved: DiscoverySettings }) {
+  const queryClient = useQueryClient()
+  const { toast } = useToast()
+
   const form = useForm<DiscoveryForm>({
     resolver: zodResolver(discoverySchema),
-    defaultValues: DEFAULT_DISCOVERY,
+    defaultValues: saved,
   })
 
   useEffect(() => {
-    if (discoveryQuery.data) form.reset(mergeDiscoverySettings(discoveryQuery.data))
+    form.reset(saved)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [discoveryQuery.data])
+  }, [saved])
 
   const values = form.watch()
   // Not memoised on purpose: react-hook-form mutates `values.weights` in place,
@@ -259,11 +187,10 @@ export function DiscoveryWeightsCard() {
   const discSaveMutation = useMutation({
     mutationFn: (data: DiscoveryForm) => api.put<DiscoverySettings>('/discovery/settings', data),
     onSuccess: (data) => {
-      const merged = mergeDiscoverySettings(data)
-      queryClient.setQueryData(['discovery-settings'], merged)
+      queryClient.setQueryData(['discovery-settings'], data)
       // The backend re-measures after a weights change; show that, not the old number.
       void queryClient.invalidateQueries({ queryKey: RANKER_OUTCOME_KEY })
-      form.reset(merged)
+      form.reset(data)
       toast({ title: 'Saved', description: 'Discovery settings saved.' })
     },
     onError: () => errorToast('Error', 'Failed to save discovery settings.'),
@@ -272,11 +199,10 @@ export function DiscoveryWeightsCard() {
   const discResetMutation = useMutation({
     mutationFn: () => api.post<DiscoverySettings>('/discovery/settings/reset'),
     onSuccess: (data) => {
-      const merged = mergeDiscoverySettings(data)
-      queryClient.setQueryData(['discovery-settings'], merged)
+      queryClient.setQueryData(['discovery-settings'], data)
       // The backend re-measures after a weights change; show that, not the old number.
       void queryClient.invalidateQueries({ queryKey: RANKER_OUTCOME_KEY })
-      form.reset(merged)
+      form.reset(data)
       toast({ title: 'Reset', description: 'Discovery settings restored to defaults.' })
     },
     onError: () => errorToast('Error', 'Failed to reset discovery settings.'),
@@ -295,31 +221,13 @@ export function DiscoveryWeightsCard() {
   // badge used to warn whenever the raw numbers did not add to 1 — a rule the
   // backend never had. It now shows the one number a reader needs to interpret
   // any score: what an all-average paper scores under the saved weights.
-  const savedReference = discoveryQuery.data?.reference_score
-  const effective = discoveryQuery.data?.effective_weights ?? {}
+  const savedReference = saved.reference_score
+  const effective = saved.effective_weights ?? {}
   const headerStat = (
     <StatusBadge tone="neutral" size="sm" title="A paper that is average on every signal scores this under the saved weights. Read every score against it.">
       {savedReference != null ? `Typical paper scores ${Math.round(savedReference)}` : `Sum ${weightSum.toFixed(2)}`}
     </StatusBadge>
   )
-
-  if (discoveryQuery.isLoading) {
-    return (
-      <SettingsCard icon={Sparkles} title="Discovery Settings">
-        <p className="text-sm text-slate-500">Loading discovery settings...</p>
-      </SettingsCard>
-    )
-  }
-
-  if (discoveryQuery.isError) {
-    return (
-      <SettingsCard icon={Sparkles} title="Discovery Settings">
-        <p className="flex items-center gap-2 text-sm text-critical-600">
-          <AlertCircle className="h-4 w-4" /> Failed to load discovery settings.
-        </p>
-      </SettingsCard>
-    )
-  }
 
   return (
     <SettingsCard

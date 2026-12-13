@@ -38,7 +38,34 @@ const WEIGHTS = {
   feedback_adj: 0.1,
   preference_affinity: 0.1,
 }
+// The card keeps no default table, so the API answer is the whole settings
+// shape, as GET /discovery/settings returns it.
+const SETTINGS = {
+  limits: { min_score: 0, max_candidates_per_strategy: 20, recency_window_years: 10 },
+  schedule: { refresh_enabled: false, refresh_interval_hours: 6, graph_maintenance_interval_hours: 24 },
+  cache: { similarity_ttl_hours: 24 },
+  sources: {
+    openalex: { enabled: true },
+    semantic_scholar: { enabled: true },
+    crossref: { enabled: true },
+    arxiv: { enabled: true },
+    biorxiv: { enabled: true },
+    europe_pmc: { enabled: true },
+  },
+  branches: { max_clusters: 6, max_active_for_retrieval: 4, query_core_variants: 2, query_explore_variants: 2 },
+  monitor_defaults: {
+    author_per_refresh: 20,
+    search_limit: 15,
+    search_temperature: 0.22,
+    recency_years: 2,
+    include_preprints: true,
+    semantic_scholar_bulk: true,
+  },
+  embedding_model: 'allenai/specter2_base',
+  recommendation_mode: 'balanced',
+}
 const SAVED = {
+  ...SETTINGS,
   weights: WEIGHTS,
   effective_weights: {
     semantic: 0.1273,
@@ -56,6 +83,7 @@ const SAVED = {
 }
 // Recency raised to 0.9: the total becomes 1.9 and the reference drops.
 const RAISED = {
+  ...SETTINGS,
   weights: { ...WEIGHTS, recency_boost: 0.9 },
   effective_weights: { ...SAVED.effective_weights, recency: 0.4737, topic: 0.1053 },
   reference_score: 45.3,
