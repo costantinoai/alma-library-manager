@@ -682,57 +682,87 @@ def job_call_summary(conn: sqlite3.Connection, job_id: str) -> list[dict[str, An
 
 #: When ALMa reads as unable to reach any provider, which turns the container
 #: health check and the connection status red. The evidence is the calls ALMa already made, never a
-#: probe of its own: down when the newest ``EGRESS_DOWN_CALLS`` outgoing calls,
-#: to any source, all failed to connect (no answer at all) and were all sent in
-#: the last ``EGRESS_DOWN_WINDOW``. Five calls keep one dropped connection from
-#: turning it red; fifteen minutes keep an outage that has ended from reading
-#: as current when ALMa makes no call for a while. One answer among them, even
-#: a 429 or a 503, means the network reaches out, and it is not down.
+#: probe of its own: down when the newest ``EGRESS_DOWN_CALLS`` outgoing calls
+#: to a built-in provider (``http_sources.BUILT_IN_SOURCES``) all failed to
+#: connect (no answer at all) and were all sent in the last
+#: ``EGRESS_DOWN_WINDOW``. Calls of plugins and SDK clients are left out: a
+#: plugin may try hosts that are often blocked (Sci-Hub mirrors), and their
+#: failures say nothing about whether ALMa reaches its providers. Five calls
+#: keep one dropped connection from turning it red; fifteen minutes keep an
+#: outage that has ended from reading as current when ALMa makes no call for a
+#: while. One answer among them, even a 429 or a 503, means the network
+#: reaches out, and it is not down.
 EGRESS_DOWN_CALLS = 5
 EGRESS_DOWN_WINDOW = timedelta(minutes=15)
 
 # Error texts of an attempt that never reached a provider, each with the
-# fixed cause it reports: the proxy or host refused it, a name did not
-# resolve, the connection could not be made in time. Matched on the stored
-# ``Class: message`` text, lower case, first match wins (a ProxyError also
-# says "connection refused"). A read timeout, a TLS failure or an HTTP status
-# are answers or partial answers, not a missing route out, so they are not
-# here. Only the cause leaves this module: the raw text can carry a request
-# URL with its query, and Health answers without authentication.
+# fixed cause it reports. Each entry is a group of markers that must all be in
+# the stored ``Class: message`` text, lower case; first match wins, so the
+# narrow entries come first. Three causes are refusals, answered at once by
+# a closed port or a proxy rule, which a second attempt meets again
+# (``REFUSAL_CAUSES``): a proxy that refused the connection (stopped), a proxy
+# that denied the host (its CONNECT answered 403) and a host that refused it.
+# The other causes may pass: a proxy that could not reach the host (its
+# CONNECT answered 502 or 503), a name that did not resolve, no route, a
+# connection that could not be made in time or failed without saying why. A
+# read timeout, a TLS failure or an HTTP status are answers or partial
+# answers, not a missing route out, so they are not here. Only the cause
+# leaves this module: the raw text can carry a request URL with its query,
+# and Health answers without authentication.
 _CONNECTION_FAILURE_CAUSES = (
-    ("proxyerror", "proxy refused"),
-    ("name resolution", "DNS failure"),
-    ("nameresolutionerror", "DNS failure"),
-    ("could not resolve", "DNS failure"),
-    ("getaddrinfo", "DNS failure"),
-    ("network is unreachable", "network unreachable"),
-    ("connecttimeout", "connect timeout"),
-    ("connection refused", "connection refused"),
-    ("failed to establish a new connection", "connection refused"),
-    ("failed to connect", "connection refused"),
-    ("connecterror", "connection refused"),
-    ("clientconnectorerror", "connection refused"),
+    (("proxyerror", "connection refused"), "proxy refused"),
+    (("tunnel connection failed: 403",), "proxy denied the host"),
+    (("connect tunnel failed, response 403",), "proxy denied the host"),
+    (("tunnel connection failed",), "proxy could not connect"),
+    (("connect tunnel failed",), "proxy could not connect"),
+    (("proxyerror",), "proxy failed"),
+    (("connection refused",), "connection refused"),
+    (("name resolution",), "DNS failure"),
+    (("nameresolutionerror",), "DNS failure"),
+    (("name or service not known",), "DNS failure"),
+    (("could not resolve",), "DNS failure"),
+    (("getaddrinfo",), "DNS failure"),
+    (("network is unreachable",), "network unreachable"),
+    (("no route to host",), "host unreachable"),
+    (("connecttimeout",), "connect timeout"),
+    (("failed to establish a new connection",), "connection failed"),
+    (("failed to connect",), "connection failed"),
+    (("connecterror",), "connection failed"),
+    (("clientconnectorerror",), "connection failed"),
 )
+
+#: The causes that are refusals: not worth a retry (``http_sources.is_connection_refusal``).
+REFUSAL_CAUSES = frozenset({"proxy refused", "proxy denied the host", "connection refused"})
 
 
 def connection_failure_cause(error: str | None) -> str | None:
     """The fixed cause when a row's ``error`` says the attempt never connected, else None."""
     text = str(error or "").lower()
-    return next((cause for marker, cause in _CONNECTION_FAILURE_CAUSES if marker in text), None)
+    return next(
+        (cause for markers, cause in _CONNECTION_FAILURE_CAUSES if all(m in text for m in markers)),
+        None,
+    )
 
 
 def egress_down(conn: sqlite3.Connection) -> dict[str, Any] | None:
-    """The outage, when no outgoing call has connected lately; else None.
+    """The outage, when no outgoing call to a built-in provider has connected lately; else None.
 
-    Reads the newest :data:`EGRESS_DOWN_CALLS` rows by id (the primary key, so
-    the cost stays the same however long the table is). Down needs all of them
-    without a status, with an error :func:`connection_failure_cause` names, and
-    sent within :data:`EGRESS_DOWN_WINDOW`. Returns how many calls, the time of
-    the oldest and newest, the sources, and the cause of the newest failure.
+    Reads the newest :data:`EGRESS_DOWN_CALLS` rows by id of the built-in
+    sources (``http_sources.BUILT_IN_SOURCES``; plugin and SDK calls are not
+    evidence). Down needs all of them without a status, with an error
+    :func:`connection_failure_cause` names, and sent within
+    :data:`EGRESS_DOWN_WINDOW`. Returns how many calls, the time of the oldest
+    and newest, the sources, and the cause of the newest failure.
     """
+    # Imported here: http_sources imports this module.
+    from alma.core.http_sources import BUILT_IN_SOURCES
+
+    sources = sorted(BUILT_IN_SOURCES)
+    marks = ",".join("?" for _ in sources)
     rows = conn.execute(
-        "SELECT at, source, status, error FROM source_calls ORDER BY id DESC LIMIT ?",
-        (EGRESS_DOWN_CALLS,),
+        f"SELECT at, source, status, error FROM source_calls WHERE source IN ({marks}) "
+        "ORDER BY id DESC LIMIT ?",
+        (*sources, EGRESS_DOWN_CALLS),
     ).fetchall()
     if len(rows) < EGRESS_DOWN_CALLS:
         return None
