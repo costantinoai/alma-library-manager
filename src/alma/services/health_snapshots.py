@@ -225,14 +225,11 @@ def stored_operations(conn: sqlite3.Connection) -> dict[str, Any]:
 
 
 def refresh_in_flight() -> bool:
-    try:
-        from alma.api.scheduler import has_active_job_in_memory
+    from alma.api.scheduler import has_active_job_in_memory
 
-        return has_active_job_in_memory(HEALTH_REFRESH_OPERATION_KEY) or has_active_job_in_memory(
-            HEALTH_REBUILD_OPERATION_KEY
-        )
-    except Exception:
-        return False
+    return has_active_job_in_memory(HEALTH_REFRESH_OPERATION_KEY) or has_active_job_in_memory(
+        HEALTH_REBUILD_OPERATION_KEY
+    )
 
 
 def rebuild_all(

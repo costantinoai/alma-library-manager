@@ -417,7 +417,7 @@ def run_authorship_check(
         for row in batch:
             try:
                 results.append(_gather(conn, client, row))
-            except Exception as exc:  # noqa: BLE001 — every failure is reported, none is a verdict
+            except Exception as exc:  # every failure is reported, none is a verdict
                 logger.warning("authorship check failed for %s: %s", row["paper_id"], exc)
                 summary["errors"] += 1
                 summary["failures"].append(
