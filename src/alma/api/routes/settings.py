@@ -487,11 +487,13 @@ def get_openalex_usage():
         rate = client.get_rate_limit_status(timeout=10)
 
         def _to_int(v):
+            if v is None:
+                return None
             try:
-                if v is None:
-                    return None
                 return int(v)
-            except Exception:
+            except (TypeError, ValueError):
+                # OpenAlex sent a field that is not a number: shown as unknown.
+                logger.warning("OpenAlex rate-limit field is not a number: %r", v)
                 return None
 
         # OpenAlex /rate-limit response nests data under "rate_limit" key:

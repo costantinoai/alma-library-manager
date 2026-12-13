@@ -42,7 +42,7 @@ from alma.application.followed_authors import (
 from alma.core.db_write import run_write_unit
 from alma.core.operations.activity import record_foreground_action
 from alma.core.settings_helpers import delete_discovery_settings, upsert_discovery_setting
-from alma.core.sql_helpers import standalone_paper_sql
+from alma.core.sql_helpers import is_missing_table, standalone_paper_sql
 from alma.core.utils import normalize_openalex_id, normalize_orcid
 from alma.openalex.client import fetch_author_record
 
@@ -72,7 +72,9 @@ def _get_kv(db: sqlite3.Connection, key: str) -> str | None:
         row = db.execute(
             "SELECT value FROM discovery_settings WHERE key = ?", (key,)
         ).fetchone()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return None
     if not row:
         return None
@@ -81,9 +83,12 @@ def _get_kv(db: sqlite3.Connection, key: str) -> str | None:
 
 
 def _count(db: sqlite3.Connection, sql: str) -> int:
+    """One COUNT query; a table not created yet counts 0, any other error raises."""
     try:
         return int(db.execute(sql).fetchone()[0])
-    except Exception:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return 0
 
 
@@ -240,7 +245,9 @@ def get_user_profile(
             LIMIT 1
             """
         ).fetchone()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         row = None
     if row is not None:
         owner = OwnerIdentity(

@@ -343,10 +343,7 @@ def refresh_lens(
     from alma.api.scheduler import activity_envelope, find_active_job, set_job_status
     from alma.core.job_envelope import start_or_join
 
-    try:
-        lens_row = discovery_app.get_lens(db, lens_id)
-    except Exception:
-        lens_row = None
+    lens_row = discovery_app.get_lens(db, lens_id)
     if lens_row is None:
         raise HTTPException(status_code=404, detail="Lens not found")
     lens_label = f"'{lens_row['name']}'"
@@ -434,8 +431,10 @@ def refresh_lens(
         finally:
             try:
                 runner_conn.close()
-            except Exception:
-                pass
+            except sqlite3.Error as exc:
+                # The run's outcome is already stored; a failed close must not
+                # replace it, so it is logged instead of raised.
+                logger.warning("Lens refresh %s: closing its connection failed: %s", job_id, exc)
 
     # A plain refresh joins a rebuild in flight. Its own key is then found and
     # published in one step (`start_or_join`): of two asks at once, one starts

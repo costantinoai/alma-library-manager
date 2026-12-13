@@ -65,7 +65,12 @@ def row_to_paper_response(row: sqlite3.Row) -> PaperResponse:
 
 
 def json_loads(value: Any) -> Any:
-    """Safely parse a JSON string, returning the value unchanged on failure."""
+    """Parse a stored JSON string; a string that does not parse reads as None.
+
+    The failure is logged as a warning naming the value, so a corrupt column
+    shows up in the log instead of reading silently as empty.
+    """
+
     if value is None:
         return None
     if isinstance(value, (dict, list)):
@@ -74,7 +79,8 @@ def json_loads(value: Any) -> Any:
         return None
     try:
         return json.loads(value)
-    except Exception:
+    except ValueError:
+        logger.warning("Stored JSON value does not parse; read as None: %.80r", value)
         return None
 
 
