@@ -20726,7 +20726,7 @@
         },
         "type": "object",
         "title": "DiscoverySchedule",
-        "description": "Schedule settings for automatic recommendation refresh.\n\nAuto-refresh is opt-in: the periodic job registers only when\n``refresh_enabled`` is true AND ``refresh_interval_hours`` > 0. The\nDiscovery page toggle drives ``refresh_enabled``; the interval lives in\nSettings."
+        "description": "Schedule settings for automatic recommendation refresh.\n\nAuto-refresh is opt-in: the periodic job registers only when\n``refresh_enabled`` is true AND ``refresh_interval_hours`` > 0. Both live\nin the Discovery page header, the interval beside the switch."
       },
       "DiscoverySettingsResponse": {
         "properties": {
@@ -21421,7 +21421,7 @@
         },
         "type": "object",
         "title": "FeedSettings",
-        "description": "Opt-in auto-refresh settings for the feed inbox.\n\nPersisted in the shared ``discovery_settings`` KV store under the\n``schedule.feed_refresh_*`` keys. The Feed page toggle drives\n``auto_refresh_enabled``; the interval lives in Settings. Default OFF — the\nperiodic job registers only when enabled AND interval > 0."
+        "description": "Opt-in auto-refresh settings for the feed inbox.\n\nPersisted in the shared ``discovery_settings`` KV store under the\n``schedule.feed_refresh_*`` keys. The switch and the interval beside it\nlive in the Feed page header. Default OFF — the periodic job registers only\nwhen enabled AND interval > 0."
       },
       "FeedSettingsUpdateResponse": {
         "properties": {

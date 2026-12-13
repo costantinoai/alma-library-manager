@@ -3278,7 +3278,12 @@ export interface DiscoverySettingsUpdate extends DiscoverySettings {
   reschedule_error: string | null
 }
 
-export function updateDiscoverySettings(body: DiscoverySettings): Promise<DiscoverySettingsUpdate> {
+/** A partial update: only the sections named are written. */
+export type DiscoverySettingsPatch = Partial<
+  Pick<DiscoverySettings, 'weights' | 'limits' | 'schedule' | 'sources' | 'monitor_defaults' | 'recommendation_mode'>
+>
+
+export function updateDiscoverySettings(body: DiscoverySettingsPatch): Promise<DiscoverySettingsUpdate> {
   return api.put<DiscoverySettingsUpdate>('/discovery/settings', body)
 }
 

@@ -570,9 +570,8 @@ class DiscoverySchedule(BaseModel):
     """Schedule settings for automatic recommendation refresh.
 
     Auto-refresh is opt-in: the periodic job registers only when
-    ``refresh_enabled`` is true AND ``refresh_interval_hours`` > 0. The
-    Discovery page toggle drives ``refresh_enabled``; the interval lives in
-    Settings.
+    ``refresh_enabled`` is true AND ``refresh_interval_hours`` > 0. Both live
+    in the Discovery page header, the interval beside the switch.
     """
 
     refresh_enabled: bool = _DEFAULTS["schedule.refresh_enabled"] == "true"

@@ -22,7 +22,6 @@ import {
   feedBulkAction,
   getApiErrorMessage,
   getFeedStatus,
-  getFeedSettings,
   getPaperById,
   listFeedMonitors,
   listFeedInbox,
@@ -47,6 +46,7 @@ import { EmptyState } from '@/components/ui/empty-state'
 import { ErrorState } from '@/components/ui/ErrorState'
 import { SkeletonList } from '@/components/shared'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
+import { AutoRefreshControl } from '@/components/shared/AutoRefreshControl'
 import { MetaLine, PageIntro } from '@/components/ui/page-intro'
 import { useToast, errorToast} from '@/hooks/useToast'
 import { usePaperAuthorFollow } from '@/hooks/usePaperAuthorFollow'
@@ -68,7 +68,6 @@ import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { SubPanel } from '@/components/ui/sub-panel'
 
 const FeedMonitorTermsCard = lazy(() => import('@/components/settings/FeedMonitorTermsCard').then(m => ({ default: m.FeedMonitorTermsCard })))
-const FeedAutoRefreshCard = lazy(() => import('@/components/settings/FeedAutoRefreshCard').then(m => ({ default: m.FeedAutoRefreshCard })))
 
 type FeedFilter = 'all' | 'new'
 type FeedSort = 'chronological' | 'relevance'
@@ -374,15 +373,6 @@ export function FeedPage() {
     refetchInterval: 60_000,
   })
 
-  // Auto-refresh opt-in. The page toggle and Settings drive the same KV-backed
-  // flag; flipping it here just persists the setting (the backend scheduler is
-  // the executor), so the inbox never blocks on a refresh.
-  const feedSettingsQuery = useQuery({
-    queryKey: ['feed-settings'],
-    queryFn: getFeedSettings,
-    retry: 1,
-    staleTime: 30_000,
-  })
   // Scope invalidation narrowly to avoid cascading refetches on unrelated pages.
   // Triage *actions* also mutate library state.
   // Background-job completion handlers (useOperationToasts) own insights-diagnostics etc.
@@ -688,6 +678,7 @@ export function FeedPage() {
               )}
               Refresh Inbox
             </Button>
+            <AutoRefreshControl kind="feed" />
             <Tooltip>
               <TooltipTrigger asChild>
                 <span className="cursor-default text-xs text-slate-500 md:text-right">
@@ -746,27 +737,25 @@ export function FeedPage() {
       {/* U-1: visible while a feed refresh runs in the background. */}
       <RefreshRunningBanner domain="feed" label="Refreshing feed inbox…" />
 
-      {(monitorQueryState.isError || feedSettingsQuery.isError || feedStatusQuery.isError) && (
-        <ErrorState message="Feed source or schedule status is unavailable." actionLabel="Retry" onAction={() => {
-          void monitorQueryState.refetch(); void feedSettingsQuery.refetch(); void feedStatusQuery.refetch()
+      {(monitorQueryState.isError || feedStatusQuery.isError) && (
+        <ErrorState message="Feed source status is unavailable." actionLabel="Retry" onAction={() => {
+          void monitorQueryState.refetch(); void feedStatusQuery.refetch()
         }} />
       )}
       <DisclosurePanel
         data-tour="feed-monitors"
         title="Tune monitors"
-        description="Choose sources, check delivery details, and set a refresh schedule."
+        description="Choose sources and check delivery details."
         icon={Settings2}
         open={tuneOpen}
         onOpenChange={(open) => { setTuneOpen(open); if (open) setTuneOpened(true) }}
         meta={<span className="text-xs text-slate-500">
           {monitorQueryState.data ? `${readyMonitors} active sources ready` : 'Source status unavailable'}
           {degradedMonitors > 0 && ` · ${degradedMonitors} degraded`}
-          {feedSettingsQuery.data && (feedSettingsQuery.data.auto_refresh_enabled
-            ? ` · Every ${feedSettingsQuery.data.refresh_interval_hours}h` : ' · Manual refresh')}
         </span>}
       >
         {tuneOpened && <Suspense fallback={<p>Loading monitor controls…</p>}>
-          <div className="space-y-6"><FeedAutoRefreshCard /><FeedMonitorTermsCard /></div>
+          <div className="space-y-6"><FeedMonitorTermsCard /></div>
         </Suspense>}
       </DisclosurePanel>
 

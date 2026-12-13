@@ -90,10 +90,6 @@ const discoverySchema = z.object({
   limits: z.object({
     min_score: z.number().min(0).max(100),
   }),
-  schedule: z.object({
-    refresh_enabled: z.boolean(),
-    refresh_interval_hours: z.number().int().min(0).max(168),
-  }),
   sources: z.object({
     arxiv: sourcePolicy,
     biorxiv: sourcePolicy,
@@ -385,47 +381,18 @@ function DiscoverySettingsForm({ saved }: { saved: DiscoverySettings }) {
               </div>
             </SettingsSection>
 
-            {/* Limits + schedule */}
-            <SettingsSection title="Limits & Refresh (Advanced)" defaultOpen={false}>
-              <div className="grid gap-6 lg:grid-cols-2">
-                <div className="space-y-3">
-                  <h5 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-                    Limits
-                  </h5>
-                  <SettingsNumberField
-                    label="Hide suggestions scoring below"
-                    description="Discovery drops suggestions under this score (0-100). 0 keeps everything; raise it to hide weak, off-topic matches at the end of the deck."
-                    value={values.limits.min_score}
-                    min={0}
-                    max={100}
-                    step={5}
-                    onChange={(v) => form.setValue('limits.min_score', v, { shouldDirty: true })}
-                  />
-                </div>
-                <div className="space-y-3">
-                  <h5 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-                    Refresh
-                  </h5>
-                  <ToggleRow
-                    title="Auto-refresh recommendations"
-                    description="Opt in to refresh Discovery in the background on the interval below. Off by default; runs without blocking the page."
-                    checked={!!values.schedule.refresh_enabled}
-                    onCheckedChange={(value) =>
-                      form.setValue('schedule.refresh_enabled', value, { shouldDirty: true })
-                    }
-                  />
-                  <SettingsNumberField
-                    label="Auto-refresh Interval (Hours)"
-                    description="How often to refresh Discovery when auto-refresh is enabled."
-                    value={values.schedule.refresh_interval_hours}
-                    min={0}
-                    max={168}
-                    onChange={(v) =>
-                      form.setValue('schedule.refresh_interval_hours', v, { shouldDirty: true })
-                    }
-                  />
-                </div>
-              </div>
+            {/* The one Discovery limit a user may want. The refresh schedule
+                lives on the Discovery page (settings audit 2026-12-13, G3). */}
+            <SettingsSection title="Limits (Advanced)" defaultOpen={false}>
+              <SettingsNumberField
+                label="Hide suggestions scoring below"
+                description="Discovery drops suggestions under this score (0-100). 0 keeps everything; raise it to hide weak, off-topic matches at the end of the deck."
+                value={values.limits.min_score}
+                min={0}
+                max={100}
+                step={5}
+                onChange={(v) => form.setValue('limits.min_score', v, { shouldDirty: true })}
+              />
             </SettingsSection>
           </SettingsSections>
 

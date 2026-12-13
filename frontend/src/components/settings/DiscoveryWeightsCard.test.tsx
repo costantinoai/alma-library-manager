@@ -116,7 +116,7 @@ describe('DiscoveryWeightsCard', () => {
     expect(screen.queryAllByRole('checkbox')).toHaveLength(0)
     expect(screen.queryAllByRole('switch')).toHaveLength(0)
     expect(screen.queryAllByRole('radio')).toHaveLength(0)
-    for (const name of [/^Sources \(Advanced\)/, /^Signal Weights \(Advanced\)/, /^Recommendation Mode \(Advanced\)/]) {
+    for (const name of [/^Sources \(Advanced\)/, /^Signal Weights \(Advanced\)/, /^Recommendation Mode \(Advanced\)/, /^Limits \(Advanced\)/]) {
       expect(screen.getByRole('button', { name })).toBeInTheDocument()
     }
   })
@@ -158,6 +158,8 @@ describe('DiscoveryWeightsCard', () => {
       '/discovery/settings',
       expect.objectContaining({ weights: expect.objectContaining({ recency_boost: 0.9 }) }),
     )
+    // The schedule has its one home on the Discovery page: this card never writes it.
+    expect(put.mock.calls[0][1]).not.toHaveProperty('schedule')
     // Saved share now equals the share, so the suffix goes away.
     expect(row('Recency').title).toHaveTextContent(/^Recency\s*share 47%$/)
   })

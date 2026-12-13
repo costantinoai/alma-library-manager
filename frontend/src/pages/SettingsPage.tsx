@@ -64,7 +64,6 @@ type AnchorId =
   | 'plugins'
   | 'discovery-weights'
   | 'feed-monitors'
-  | 'feed-auto-refresh'
   | 'ai-config'
   | 'background-ops'
   | 'data-management'
@@ -95,8 +94,7 @@ const TOC: TocEntry[] = [
   { id: 'addons', label: 'Add-ons', section: 'addons' },
   { id: 'plugins', label: 'Integration plugins', section: 'plugins' },
   { id: 'discovery-weights', label: 'Discovery weights', section: 'intelligence' },
-  { id: 'feed-monitors', label: 'Feed monitor terms', section: 'intelligence' },
-  { id: 'feed-auto-refresh', label: 'Feed auto-refresh', section: 'intelligence' },
+  { id: 'feed-monitors', label: 'Feed monitors', section: 'intelligence' },
   { id: 'ai-config', label: 'AI provider', section: 'intelligence' },
   { id: 'background-ops', label: 'Background operations', section: 'system' },
   { id: 'data-management', label: 'Data management', section: 'system' },
@@ -350,8 +348,16 @@ export function SettingsPage() {
           {/* -- Intelligence -- */}
           <SettingsSection id="intelligence" title="Intelligence" caption="Discovery weights, monitor terms and AI provider. Each card has its own Save.">
             <Anchor id="discovery-weights"><DiscoveryWeightsCard /></Anchor>
-            <Anchor id="feed-monitors"><Button variant="outline" className="h-auto whitespace-normal py-2" onClick={() => navigateTo('feed', { tune: 'monitors' })}>Tune Feed monitors — add, edit, or remove sources</Button></Anchor>
-            <Anchor id="feed-auto-refresh"><Button variant="outline" onClick={() => navigateTo('feed', { tune: 'monitors' })}>Set the Feed refresh schedule</Button></Anchor>
+            <Anchor id="feed-monitors">
+              <div className="flex flex-wrap items-center gap-3">
+                <Button variant="outline" className="h-auto whitespace-normal py-2" onClick={() => navigateTo('feed', { tune: 'monitors' })}>
+                  Tune Feed monitors — add, edit, or remove sources
+                </Button>
+                <p className="text-sm text-slate-500">
+                  Refresh schedules live on the Feed and Discovery pages, next to what they refresh.
+                </p>
+              </div>
+            </Anchor>
             <Anchor id="ai-config"><AIConfigCard /></Anchor>
           </SettingsSection>
 

@@ -42,9 +42,9 @@ class FeedSettings(BaseModel):
     """Opt-in auto-refresh settings for the feed inbox.
 
     Persisted in the shared ``discovery_settings`` KV store under the
-    ``schedule.feed_refresh_*`` keys. The Feed page toggle drives
-    ``auto_refresh_enabled``; the interval lives in Settings. Default OFF — the
-    periodic job registers only when enabled AND interval > 0.
+    ``schedule.feed_refresh_*`` keys. The switch and the interval beside it
+    live in the Feed page header. Default OFF — the periodic job registers only
+    when enabled AND interval > 0.
     """
 
     auto_refresh_enabled: bool = (
