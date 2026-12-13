@@ -35,7 +35,7 @@ disliked), ``missing=citation`` removes the citation data from the copy, and a
 Library of size 0 is the cold start.
 
 A round is one real refresh of the Library lens (``refresh_lens_recommendations``,
-offline, with one slate seed per round shared by every user and policy),
+offline),
 scored with the family weights the **weight policy** returns for that round.
 Each round runs in its own simulated week: ALMa's one clock
 (``alma.core.time.running_from``) starts round r at the run's start plus r
@@ -65,7 +65,7 @@ Every shown card is logged with its rank, its inclusion probability and its
 branch, as ``build_slate`` exposes them. From those, per policy: rounds until recall is
 back near its pre-drift level, recall while the taste is stable, deck
 diversity (mean pairwise cosine distance, branch count), the share of the deck
-the defaults also show, the truth hits of the edge cards, cumulative
+the defaults also show, cumulative
 unique truth finds (every arm shows the same number of cards, so this is at a
 fixed exposure budget and does not collapse when an arm judged its truth
 away), first-screen relevance, the weight moves, holds and rollbacks, and
@@ -74,10 +74,8 @@ the users that lose against the defaults.
 Three grids (``--grid``): ``baseline`` (the step-3 baseline, small), ``gate``
 (the design's gate: wider, at least 8 users and 8 rounds, with Codex's
 final-round scenarios) and ``smoke`` (every scenario the baseline lacks, one
-user, two rounds). An arm (``--policy``) is a weight policy and an optional
-Recommendation Mode, ``<policy>[@<mode>]``: ``defaults`` (shipped),
-``defaults@explore`` (fixed edge share, baseline weights), ``product@balanced``
-(the product's own weights, composition fixed).
+user, two rounds). An arm (``--policy``) is a weight policy: ``defaults``
+(shipped) or ``product`` (the product's own weights).
 Two disjoint seed sets (``--seeds``): ``tuning`` to choose constants and ``fresh`` to read the pass.
 
 Usage (offline guard, local ONNX model, torch blocked as on the Raspberry Pi image):
@@ -85,7 +83,7 @@ Usage (offline guard, local ONNX model, torch blocked as on the Raspberry Pi ima
     ALMA_ONNX_MODEL_DIR=$HOME/.cache/alma-onnx/specter2-onnx-fp32 \\
     .venv/bin/python scripts/eval_sim.py --db <backup>/scholar.db --out <dir> \\
         [--work <dir>] [--grid baseline|gate|smoke] [--seeds tuning|fresh] [--scenario 150:high:0.1:taste=author ...]
-        [--users N] [--rounds N] [--policy defaults@explore ...]
+        [--users N] [--rounds N] [--policy product ...]
 
 Point ``--db`` at a backup, never at a live database: it is opened immutable
 and copied once per user and policy. Results: ``<out>/report.md`` and
@@ -120,7 +118,6 @@ from eval_settings import (
     _hide_held_out,
     capture_slate_input,
     copy_database,
-    fold_exploration_seed,
     isolated_env,
     library_lens_id,
     refreshed_deck,
@@ -204,8 +201,8 @@ GRIDS = {
     "gate": (GATE_SCENARIOS, 8, 8),
     "smoke": (SMOKE_SCENARIOS, 1, 2),
 }
-# First user seed of each set. The sets never meet: tuning holds 0 .. FRESH-1, fresh the rest,
-# and the round's slate seed is shifted the same way. Tuning keeps the baseline's seeds.
+# First user seed of each set. The sets never meet: tuning holds 0 .. FRESH-1, fresh the rest.
+# Tuning keeps the baseline's seeds.
 SEED_SETS = {"tuning": 0, "fresh": 1_000_000}
 
 
@@ -351,11 +348,6 @@ def parse_scenario(text: str) -> Scenario:
 def user_seed(seed_set: str, user: int) -> int:
     """The seed of user ``user`` (0-based) in a seed set of :data:`SEED_SETS`."""
     return SEED_SETS[seed_set] + user
-
-
-def round_seed(seed_set: str, rnd: int) -> int:
-    """The slate seed of round ``rnd``, shared by every user and policy of the set."""
-    return fold_exploration_seed(SEED_SETS[seed_set] + rnd)
 
 
 def round_week(start: datetime, rnd: int) -> AbstractContextManager[None]:
@@ -758,14 +750,11 @@ def persisted_deck(conn: sqlite3.Connection, set_id: str) -> list[dict[str, Any]
     ]
 
 
-def card_log(deck: list[dict], truth: set[str], selections: list[dict]) -> list[dict[str, Any]]:
+def card_log(deck: list[dict], truth: set[str]) -> list[dict[str, Any]]:
     """One record per shown card of a persisted deck (:func:`persisted_deck`).
 
     ``inclusion_probability`` is what the slate logged (the card's marginal
     chance to be in the deck).
-    ``band`` (core or edge) and ``mode`` come from the replayed slate's
-    ``_selection`` of the same position (``selections``, parity checked); a
-    code tree whose slate stamps no band logs None, never a guess.
     """
     return [
         {
@@ -775,11 +764,9 @@ def card_log(deck: list[dict], truth: set[str], selections: list[dict]) -> list[
             "paper_id": row["paper_id"],
             "branch_id": row["branch_id"] or None,
             "inclusion_probability": row["inclusion_probability"],
-            "band": selection.get("band"),
-            "mode": selection.get("mode"),
             "in_truth": candidate_work(row) in truth,
         }
-        for row, selection in zip(deck, selections, strict=True)
+        for row in deck
     ]
 
 
@@ -875,56 +862,6 @@ POLICIES: dict[str, Callable[[], WeightPolicy]] = {
     "defaults": ShippedDefaults,
     "product": ProductWeights,
 }
-ARM_MODE = "@"  # an arm is <weight policy>[@<recommendation mode>]
-
-
-def recommendation_modes() -> tuple[str, ...]:
-    """The modes of the code tree's edge-share owner (``mode_policy.RECOMMENDATION_MODES``).
-
-    Raises
-    ------
-    SystemExit
-        When the tree has no edge-share mode: on it a mode setting would only
-        reach the legacy mode reweighting, which is not the arm asked for.
-    """
-    try:
-        from alma.application.discovery.mode_policy import RECOMMENDATION_MODES
-    except ImportError as exc:
-        raise SystemExit(
-            "a mode arm needs the edge-share mode (alma.application.discovery.mode_policy, "
-            "branch feat/132-edge-share); this code tree has none"
-        ) from exc
-    return tuple(RECOMMENDATION_MODES)
-
-
-def parse_arm(text: str) -> tuple[str, str | None]:
-    """Read ``<policy>[@<mode>]``: a weight policy of :data:`POLICIES` and an optional mode.
-
-    ``defaults`` is the shipped arm (no mode stored, the product's default);
-    ``defaults@explore`` a fixed edge share with the baseline weights;
-    ``product@balanced`` the product's own weights with the
-    composition fixed; ``product@explore`` both.
-
-    Raises
-    ------
-    SystemExit
-        On an unknown policy or mode, or a mode on a tree without the edge-share mode.
-    """
-    policy, sep, mode = text.partition(ARM_MODE)
-    if policy not in POLICIES:
-        raise SystemExit(f"arm {text!r}: unknown policy (known: {sorted(POLICIES)})")
-    if not sep:
-        return policy, None
-    if mode not in recommendation_modes():
-        raise SystemExit(f"arm {text!r}: unknown mode (known: {list(recommendation_modes())})")
-    return policy, mode
-
-
-def set_mode(conn: sqlite3.Connection, mode: str) -> None:
-    """Store the arm's Recommendation Mode as the product's setting. The caller owns the write unit."""
-    from alma.application.discovery.lens_crud import upsert_setting
-
-    upsert_setting(conn, "recommendation_mode", mode)
 
 
 def scored_weights(captured: dict) -> dict[str, Any]:
@@ -1357,12 +1294,11 @@ def refresh_round(
     conn: sqlite3.Connection,
     lens_id: str,
     weights: dict | None,
-    seed: int,
     rebuild: bool,
     pkl: Path,
     empty_library: bool,
 ) -> dict:
-    """One real Library lens refresh under ``weights`` with slate seed ``seed``.
+    """One real Library lens refresh under ``weights``.
 
     ``rebuild`` rebuilds the lens branches (the first round, on a new Library);
     otherwise they continue as in ALMa. Returns the set id, the slate input and
@@ -1381,7 +1317,6 @@ def refresh_round(
                 trigger_source="script",
                 limit=K,
                 rebuild_branches=rebuild,
-                exploration_seed=seed,
             )
 
     # The refresh is timed alone: it is what a weight policy makes ALMa do each round.
@@ -1431,19 +1366,15 @@ def served_round(conn, user, refreshed: dict) -> dict[str, Any]:
     No deck (an empty Library) gives empty lists.
     """
     if refreshed["set_id"] is None:
-        return {"deck": [], "cards": [], "served": [], "modes": []}
+        return {"deck": [], "cards": [], "served": []}
     deck = persisted_deck(conn, refreshed["set_id"])
     slate = run_policy("current", refreshed["captured"])
     check_parity([candidate_work(r) for r in deck], [candidate_work(c) for c in slate])
-    cards = card_log(deck, user["truth"], [c.get("_selection") or {} for c in slate])
-    # The arm's mode must be the one the slate applied.
-    modes = sorted({c["mode"] for c in cards if c["mode"]})
-    if user["mode"] and modes and modes != [user["mode"]]:
-        raise SystemExit(f"the arm set mode {user['mode']}; the slate applied {modes}")
-    return {"deck": deck, "cards": cards, "served": [c["work"] for c in cards], "modes": modes}
+    cards = card_log(deck, user["truth"])
+    return {"deck": deck, "cards": cards, "served": [c["work"] for c in cards]}
 
 
-def user_round(conn, user, scenario, lens_id, weights, rnd, seed, quiet, pkl, judged) -> dict:
+def user_round(conn, user, scenario, lens_id, weights, rnd, quiet, pkl, judged) -> dict:
     """Refresh, measure, then let the user react; ``judged`` gains the works it judged.
 
     ``quiet``: the user gives no verdict this round.
@@ -1451,8 +1382,8 @@ def user_round(conn, user, scenario, lens_id, weights, rnd, seed, quiet, pkl, ju
     from alma.core.db_write import run_write_unit
 
     # Measure before the user reacts, on the persisted deck: recall, every shown card with
-    # its slot, propensity, branch and band, and the oracle grid on the replayed pool.
-    refreshed = refresh_round(conn, lens_id, weights, seed, rnd == 0, pkl, not user["library"])
+    # its slot, propensity and branch, and the oracle grid on the replayed pool.
+    refreshed = refresh_round(conn, lens_id, weights, rnd == 0, pkl, not user["library"])
     if user["truth"] is None:
         # A known-answer truth comes from the first pool the user is served.
         plant_truth(conn, user, refreshed["captured"], scenario.planted)
@@ -1476,7 +1407,6 @@ def user_round(conn, user, scenario, lens_id, weights, rnd, seed, quiet, pkl, ju
             else dict.fromkeys(oracle_grid(), recall)
         ),
         "cards": cards,
-        "modes": shown["modes"],
         "diversity": deck_diversity(cards, user),
     }
     # The user reacts to the persisted deck, as the page shows it, in rank order.
@@ -1509,7 +1439,6 @@ def _progress(started: float, text: str) -> None:
 def run_child(spec: dict[str, Any]) -> None:
     """Runs inside the user's own process: env is set, the database is a fresh copy."""
     from alma.api.deps import init_db_schema, open_db_connection
-    from alma.core.db_write import run_write_unit
 
     # Open the run's own copy and refuse anything else.
     began = time.perf_counter()
@@ -1520,21 +1449,16 @@ def run_child(spec: dict[str, Any]) -> None:
     if opened != Path(spec["copy"]).resolve():  # never write anything but this run's copy
         raise SystemExit(f"opened {opened}, expected the copy {spec['copy']}")
     scenario = parse_scenario(spec["scenario"])
-    policy_name, mode = parse_arm(spec["policy"])
     _progress(began, "schema ready")
     started = time.perf_counter()
-    # The user's Library and the arm's mode are set a week before the first refresh.
+    # The user's Library is set a week before the first refresh.
     with round_week(start, -1):
         user = build_user(conn, scenario, spec["seed"])
-        # The arm's composition: its mode is the product's setting on this copy.
-        user["mode"] = mode
-        if mode:
-            run_write_unit(conn, lambda: set_mode(conn, mode), label="eval_sim.mode")
     setup_s = round(time.perf_counter() - started, 1)
     _progress(began, f"user built: Library {len(user['library'])}, truth cutoff {user['cutoff']}")
     # Rounds: the policy reads the history so far, the refresh serves, the user reacts.
     lens_id = library_lens_id(conn)
-    policy = POLICIES[policy_name]()
+    policy = POLICIES[spec["policy"]]()
     judged: set[str] = set()
     history: list[dict] = []
     drift_at = drift_round(spec["rounds"]) if scenario.drift else None
@@ -1546,14 +1470,11 @@ def run_child(spec: dict[str, Any]) -> None:
             user["scores"] = taste_scores(user["unit"], user["taste"])
             user["truth"], user["cutoff"], _ = truth_of(conn, user)
         pkl = Path(spec["result"]).with_name(f"slate_input_r{rnd}.pkl")
-        seed = round_seed(spec["seed_set"], rnd)
         # The round's week: the policy, the refresh, the verdicts and their background work.
         with round_week(start, rnd):
             weights = policy(conn, history)
             history.append(
-                user_round(
-                    conn, user, scenario, lens_id, weights, rnd, seed, rnd in quiet, pkl, judged
-                )
+                user_round(conn, user, scenario, lens_id, weights, rnd, rnd in quiet, pkl, judged)
             )
         _progress(began, f"round {rnd}: recall {history[-1]['recall']}")
     result = {
@@ -1585,7 +1506,6 @@ def run_user(args, scenario: Scenario, user: int, policy: str) -> dict[str, Any]
         "copy": str(copy_path),
         "scenario": scenario.text,
         "seed": user_seed(args.seeds, user),
-        "seed_set": args.seeds,
         "policy": policy,
         "rounds": args.rounds,
         "start": args.start,
@@ -1635,14 +1555,13 @@ def _mean(values: list[float | None]) -> float | None:
     return float(np.mean(kept)) if kept else None
 
 
-def _mode_metrics(runs: list[dict], defaults: list[dict]) -> dict[str, Any]:
-    """What an edge-share mode is judged on, over one policy's runs (one per user, user order).
+def _deck_metrics(runs: list[dict], defaults: list[dict]) -> dict[str, Any]:
+    """What a deck is judged on, over one policy's runs (one per user, user order).
 
     ``recovery_rounds`` per user (drift scenarios only; None = not back),
     ``stable_recall`` (rounds before the drift, or all rounds), mean deck
     diversity and branch count, mean overlap with the defaults' deck of the same
-    user and round, the edge
-    cards (band ``edge``) shown and their truth hits, unique truth finds per user,
+    user and round, unique truth finds per user,
     per truth group (branches: the region of each truth work) and the truth share
     of the first screen.
     """
@@ -1657,7 +1576,6 @@ def _mode_metrics(runs: list[dict], defaults: list[dict]) -> dict[str, Any]:
         stable += [r or 0.0 for r in recalls[:drift_at]]
     rounds = [r for run in runs for r in run["rounds"]]
     reference = [r for run in defaults for r in run["rounds"]]
-    edge = [c for r in rounds for c in r["cards"] if c.get("band") == "edge"]
     # Per truth group: the unique truth works of that group shown, averaged over users.
     by_group: dict[str, list[int]] = {}
     for run in runs:
@@ -1680,8 +1598,6 @@ def _mode_metrics(runs: list[dict], defaults: list[dict]) -> dict[str, Any]:
                 for r, d in zip(rounds, reference, strict=True)
             ]
         ),
-        "edge_cards": len(edge),
-        "edge_hits": sum(c["in_truth"] for c in edge),
         "finds_by_group": {g: float(np.mean(v)) for g, v in by_group.items()},
         "unique_finds": float(np.mean(finds)),
         "first_screen_relevance": _mean(
@@ -1765,7 +1681,7 @@ def _policy_summary(runs: list[dict], defaults: list[dict], groups: list[list[st
         "refresh_s_mean": round(
             float(np.mean([r["refresh_s"] for run in runs for r in run["rounds"]])), 1
         ),
-        "mode": _mode_metrics(runs, defaults),
+        "deck": _deck_metrics(runs, defaults),
         "user_losses": user_losses(runs, defaults),
         "movement": movement([[r["weights"] for r in run["rounds"]] for run in runs], shipped),
         "known_answer": known,
@@ -1871,7 +1787,7 @@ def render(meta: dict[str, Any], scenarios: list[Scenario], summary: dict[str, A
                 f"| {s.name} | {policy} | {_interval(p['regret'])} | {_interval(gate)} | "
                 f"{'yes' if gate['passes'] else 'no'} | {'yes' if gate['clearly_worse'] else 'no'} | {points} |"
             )
-    lines += _mode_lines(scenarios, summary)
+    lines += _deck_lines(scenarios, summary)
     # What a reader must not read into the numbers.
     lines += ["", "## Not modelled", ""] + [f"- {item}" for item in NOT_MODELLED] + [""]
     return "\n".join(lines)
@@ -1882,11 +1798,11 @@ def _number(value: float | None, digits: int = 3) -> str:
     return "-" if value is None else f"{value:.{digits}f}"
 
 
-def _mode_lines(scenarios: list[Scenario], summary: dict[str, Any]) -> list[str]:
-    """The edge-share table: drift recovery, stable recall, deck shape, edge cards, moves, losers."""
+def _deck_lines(scenarios: list[Scenario], summary: dict[str, Any]) -> list[str]:
+    """The deck table: drift recovery, stable recall, deck shape, moves, losers."""
     lines = [
         "",
-        "## Edge-share mode metrics",
+        "## Deck metrics",
         "",
         f"Recovery: rounds after the drift until recall is within {RECOVERY_TOLERANCE:g} of its "
         "pre-drift mean, per user (- = not back). Stable recall: rounds before the drift, or all. "
@@ -1894,19 +1810,18 @@ def _mode_lines(scenarios: list[Scenario], summary: dict[str, Any]) -> list[str]
         "defaults also show (same user and round). Finds: unique truth works shown per user (same deck budget "
         "for every arm). First screen: truth share of the first cards. Moves: weight changes "
         "between rounds / steps (rollbacks to the defaults). Losing: users below the defaults "
-        "(worst user's mean recall difference). Edge: cards of band edge and their truth hits "
-        "(none where the slate stamps no band). Known: users whose last weights moved towards "
+        "(worst user's mean recall difference). Known: users whose last weights moved towards "
         "the planted family (a policy that holds cannot pass). Finds by branch: unique truth "
         "finds per taste region (branches scenario).",
         "",
         "| scenario | policy | recovery | stable recall | distance | branches | overlap | "
-        "edge (hits) | finds | finds by branch | first screen | "
+        "finds | finds by branch | first screen | "
         "moves / steps (rollbacks) | losing (worst) | known |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for s in scenarios:
         for policy, p in summary[s.name]["policies"].items():
-            m, move, loss = p["mode"], p["movement"], p["user_losses"]
+            m, move, loss = p["deck"], p["movement"], p["user_losses"]
             recovery = ", ".join("-" if r is None else str(r) for r in m["recovery_rounds"])
             groups = ", ".join(f"{g}: {v:.1f}" for g, v in m["finds_by_group"].items())
             known = p["known_answer"]
@@ -1917,7 +1832,6 @@ def _mode_lines(scenarios: list[Scenario], summary: dict[str, Any]) -> list[str]
                 f"| {s.name} | {policy} | {recovery or 'n/a'} | {_number(m['stable_recall'])} | "
                 f"{_number(m['diversity_distance'])} | {m['branches']:.1f} | "
                 f"{_number(m['overlap_with_defaults'])} | "
-                f"{m['edge_cards']} ({m['edge_hits']}) | "
                 f"{m['unique_finds']:.1f} | {groups or '-'} | "
                 f"{_number(m['first_screen_relevance'])} | {move['moves']} / {move['steps']} "
                 f"({move['rollbacks']}) | {loss['losing']}/{loss['users']} ({loss['worst']:+.3f}) | "
@@ -1943,9 +1857,7 @@ NOT_MODELLED = (
     "Weights reach the ranker by replacing its weight resolver for the refresh (no product hook yet); settings sliders are unused.",
     "Background work a round starts (materialised views, Health, deferred vector fetches) ends before the next refresh, as between weekly refreshes.",
     "The user sees only the cards it judges: an impression is recorded for each of them, none for the rest of the deck.",
-    "A card's core or edge band is the one the slate stamped; a code tree without the edge-share mode stamps none.",
-    "A mode arm stores the Recommendation Mode in the copy and needs a code tree with the edge-share mode; the harness "
-    "runs the product of its own checkout, so arms of different code trees run as separate grids on the same seeds.",
+    "The harness runs the product of its own checkout, so arms of different code trees run as separate grids on the same seeds.",
     "With an empty Library the Library lens has no seed: every round is the refresh's no-deck outcome.",
 )
 
@@ -1987,8 +1899,8 @@ def _arguments() -> argparse.Namespace:
         "--policy",
         action="append",
         default=[],
-        help=f"arm besides the defaults, <policy>[@<mode>]; policies {sorted(POLICIES)}, "
-        "modes from the code tree's edge-share mode",
+        choices=sorted(POLICIES),
+        help="weight policy run besides the defaults",
     )
     parser.add_argument(
         "--start",
@@ -2001,8 +1913,6 @@ def _arguments() -> argparse.Namespace:
     args.db = args.db.expanduser().resolve()
     if not args.db.is_file():
         raise SystemExit(f"no database at {args.db}")
-    for arm in args.policy:
-        parse_arm(arm)  # fails early on an unknown policy or a mode this tree cannot set
     # The grid fills whatever the command line left open.
     scenarios, users, rounds = GRIDS[args.grid]
     args.scenario = args.scenario or list(scenarios)

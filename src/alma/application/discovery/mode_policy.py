@@ -1,15 +1,12 @@
 """Recommendation Mode: what each mode does to a Discovery deck.
 
-The one owner of the mode. A mode fixes two things and nothing else:
-
-* the **edge share**, the part of the deck given to edge cards (papers moderately
-  close to a branch and tied to its seeds by citations, `edge_band`), the rest
-  being a firm core reservation (`exploration.build_slate`);
-* the **branch temperature**, how far a branch's retrieval spreads
-  (`seed_profile._resolve_branch_temperature`).
+The one owner of the mode. A mode fixes one thing and nothing else: the
+**branch temperature**, how far a branch's retrieval spreads
+(`seed_profile._resolve_branch_temperature`).
 
 It never touches the ranking weights (ledger 132: weights are the configured
-ones). Every reader goes through
+ones) nor the deck's composition (`exploration.build_slate`). Every reader goes
+through
 :func:`resolve_mode_policy`, so no second place interprets the stored string.
 """
 
@@ -37,27 +34,21 @@ class ModePolicy:
     ----------
     mode : str
         The mode's stored name.
-    edge_share : float
-        Fraction of the deck reserved for edge cards; the rest is core.
     branch_temperature : float
         Branch spread in [0, 1]; a lens has no Temperature of its own.
     """
 
     mode: str
-    edge_share: float
     branch_temperature: float
 
 
-#: Fixed budgets (ledger 132 stage 1, `tasks/132/edge_share_spec.md` §2).
-#: Exploit keeps a few edge cards so its lenses still test the edges (2 of 50);
-#: Balanced sits mid-way in the decided 15-20% (9 of 50); Explore keeps a core
-#: majority inside the decided 35-45% (20 of 50). The temperatures are the
-#: values the mode fallback always declared; 0.5 and above also draws explore
-#: terms from the farthest branch, which is Explore's reach into adjacent areas.
+#: The temperatures are the values the mode fallback always declared; 0.5 and
+#: above also draws explore terms from the farthest branch, which is Explore's
+#: reach into adjacent areas.
 MODE_POLICIES: dict[str, ModePolicy] = {
-    "exploit": ModePolicy("exploit", edge_share=0.04, branch_temperature=0.12),
-    "balanced": ModePolicy("balanced", edge_share=0.18, branch_temperature=0.28),
-    "explore": ModePolicy("explore", edge_share=0.40, branch_temperature=0.55),
+    "exploit": ModePolicy("exploit", branch_temperature=0.12),
+    "balanced": ModePolicy("balanced", branch_temperature=0.28),
+    "explore": ModePolicy("explore", branch_temperature=0.55),
 }
 
 

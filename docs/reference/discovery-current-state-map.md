@@ -59,7 +59,7 @@ flowchart TD
   RE --> M
   M --> A[One branch attribution<br/>ambiguous/lens-wide may remain null]
   A --> S[10-family scorer + feature snapshot]
-  S --> C[Top 200 staged; eligibility; bands<br/>core reservation, branch floor; mode's edge share with probe slots]
+  S --> C[Top 200 staged; eligibility; relevance floor<br/>MMR deck, branch floor]
   C --> D[(suggestion_sets + recommendations<br/>ranking_candidates)]
   D --> U[Discovery page / card / explanation]
   U --> I[(Visible-card impressions)]
@@ -135,8 +135,8 @@ The default score weights are retrieval **0.14**, semantic/lexical together
 preference **0.09**, venue **0.05**, recency **0.05** (ledger 109), and topic/author **0**.
 The weights were fitted to separate historical Library papers from rejected
 and random corpus papers, not to predict future branch-specific usefulness.
-The `recommendation_mode` sets the deck's edge share and the branch temperature
-(ledger 132 stage 1); it no longer changes family weights. Branch temperature
+The `recommendation_mode` sets the branch temperature only; it changes neither
+family weights nor the deck's composition. Branch temperature
 changes query composition and a few discrete choices (including nearest vs
 farthest cluster at 0.5). Per-lens channel weights, global score-family weights,
 retrieval RRF, bounded citation bonuses and diversity selection all affect a
@@ -272,7 +272,7 @@ refresh" means the key changes the active pipeline.
 | Branch resolution (Cluster detail), pinned, muted (lens JSON) | `frontend/src/components/discovery/BranchExplorerPanel.tsx` | Yes |
 | `MAX_LENS_BRANCHES` (constant, 6) | `discovery/defaults.py` | Yes |
 | `MAX_ACTIVE_BRANCHES_FOR_RETRIEVAL` (constant, 4) | `application/discovery/retrieval/external.py` | Yes, external lane only |
-| `recommendation_mode` | `application/discovery/mode_policy.py` (edge share, branch temperature) | Yes |
+| `recommendation_mode` | `application/discovery/mode_policy.py` (branch temperature) | Yes |
 | `weights.*` | `application/discovery/ranker.py:626` | Yes, global (D92-01) |
 | `limits.min_score` | `application/discovery/__init__.py:1466` | Yes |
 | `LANE_DEADLINE_S` (constant, 300 s) | `application/discovery/__init__.py` | Yes |

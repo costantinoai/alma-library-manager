@@ -41,7 +41,6 @@ from __future__ import annotations
 
 import argparse
 import copy
-import hashlib
 import json
 import os
 import pickle
@@ -214,26 +213,6 @@ def work_key(
         year_text = str(year).strip() if year is not None else ""
         return "t:" + normalize_title_key(title) + (f":{year_text}" if year_text else "")
     return "id:" + str(paper_id)
-
-
-def fold_exploration_seed(fold: int) -> int:
-    """The slate seed of one fold, the same for every variant.
-
-    The deck's edge cards are shuffled across the edge positions; with one seed
-    per fold, two variants differ by their setting, not by their shuffle.
-
-    Parameters
-    ----------
-    fold : int
-        Fold index (0-based).
-
-    Returns
-    -------
-    int
-        A 63-bit seed derived from the fold index.
-    """
-    digest = hashlib.sha256(f"eval_settings fold {fold}".encode()).digest()
-    return int.from_bytes(digest[:8], "big") >> 1
 
 
 def held_out_hits(
@@ -784,7 +763,7 @@ def capture_slate_input(path: Path) -> Iterator[None]:
     Wraps ``alma.application.discovery.build_slate`` (the name the refresh calls)
     for the duration: the admitted pool in its serving order, deep-copied before
     the slate writes its selection onto the dicts, and the keyword arguments
-    (limit, seed, floor branches). The real function runs unchanged.
+    (limit, floor branches). The real function runs unchanged.
 
     Parameters
     ----------
@@ -1034,7 +1013,6 @@ def run_child(spec: dict[str, Any]) -> None:
                 trigger_source="script",
                 limit=spec["k"],
                 rebuild_branches=True,
-                exploration_seed=spec["exploration_seed"],
             )
     except (
         Exception
@@ -1084,11 +1062,10 @@ def run_child(spec: dict[str, Any]) -> None:
         result["refresh_filters"] = retrieval_summary.get("filters")
         # What each retriever returned before scoring and the staging cut.
         lane_candidates = retrieval_summary.get("lane_candidates") or {}
-        # The slate's random step: the seed its edge cards were shuffled with
-        # and the pool sizes around the staging cut, as the refresh stored them.
+        # The pool sizes around the staging cut, as the refresh stored them.
         diversity = retrieval_summary.get("diversity") or {}
         result["slate_policy"] = {
-            name: diversity.get(name) for name in ("rng_seed", "candidate_pool", "staged_pool")
+            name: diversity.get(name) for name in ("candidate_pool", "staged_pool")
         }
         # The staged pool (merged, scored, cut to the staging size) with the
         # retrievers that returned each candidate, for the lane-stage counts. A
@@ -1316,8 +1293,6 @@ def _run_one(variant: Variant, fold: int, plan: dict[str, Any], args, work: Path
         "edges_from": plan["edges_from"],
         "groups": plan["groups"],
         "k": args.k,
-        # One edge-card shuffle per fold, the same for every variant.
-        "exploration_seed": fold_exploration_seed(fold),
         "result": str(run_dir / "result.json"),
     }
     (run_dir / "spec.json").write_text(json.dumps(spec), encoding="utf-8")
@@ -1432,7 +1407,6 @@ def aggregate(
             },
             "found_by_lane": dict(sorted(found_by_lane.items())),
             "staged_by_lane": dict(sorted(staged_by_lane.items())),
-            "rng_seeds": [(run["slate_policy"] or {}).get("rng_seed") for run in folds],
             "timings": {
                 "outcome_eval_s": all_folds[0]["timings"].get("outcome_eval_s"),
                 "lens_refresh_s_mean": round(
@@ -1628,21 +1602,19 @@ def render_report(meta: dict[str, Any], agg: dict[str, Any]) -> str:
         "",
         "Found: returned by at least one retriever, before scoring and the staging cut. Staged: in the scored pool",
         "the refresh kept (merged, scored, cut to the staging size), with the retrievers that returned it.",
-        "Seed: the edge-card shuffle of each fold, the same for every variant.",
         "",
-        "| variant | found by a lane | staged | in top k | seed per fold | found by retriever | staged by retriever |",
-        "|---|---|---|---|---|---|---|",
+        "| variant | found by a lane | staged | in top k | found by retriever | staged by retriever |",
+        "|---|---|---|---|---|---|",
     ]
     for name, s in rows.items():
         st, n = s["stages"], s["held_out_n"]
-        seeds = ", ".join("–" if seed is None else str(seed) for seed in s["rng_seeds"]) or "–"
         by_lane = ", ".join(f"{lane} {count}" for lane, count in s["staged_by_lane"].items()) or "–"
         found_lane = (
             ", ".join(f"{lane} {count}" for lane, count in s["found_by_lane"].items()) or "–"
         )
         out.append(
             f"| {name} | {st['found']}/{n} | {st['staged']}/{n} | {st['top_k']}/{n} "
-            f"| {seeds} | {found_lane} | {by_lane} |"
+            f"| {found_lane} | {by_lane} |"
         )
     out += [
         "",

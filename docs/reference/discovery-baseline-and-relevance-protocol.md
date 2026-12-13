@@ -44,7 +44,7 @@ with a new id that names the one it replaces.
 | Settings | Full `discovery_settings` dump with secret keys removed, plus its hash | SQL, then filter |
 | Calibration | Generation and stored payload hash | `scoring:calibration` |
 | Controls | Each lens's channel weights and `branch_controls` | `discovery_lenses` |
-| Randomness | Slate seed for each refresh, pool shuffle seed | Assigned, recorded before use |
+| Randomness | Pool shuffle seed (the deck itself has no random step) | Assigned, recorded before use |
 | Access | Network mode, providers, API key present or absent (never its value), rate-limit budget | Runner |
 | Intents | The intent file and its hash | Section below |
 | Cutoff | Time cutoff `T`: no evidence after `T` may be read | Assigned |

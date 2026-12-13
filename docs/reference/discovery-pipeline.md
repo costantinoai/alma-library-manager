@@ -20,8 +20,7 @@ lane runs
   → bounded enrichment / frontier cache
   → immutable feature snapshot reward + exposure, versioned and timestamped
   → prior-centred score        exact linear contributions = the explanation
-  → bands: core / edge / unknown / too far (measured, weight-free)
-  → core reservation + the mode's edge share, known-probability probe slots
+  → relevance floor (measured, weight-free) + MMR deck, branch floor
   → persist candidates + recommendations
   → log actual item impressions + linked outcomes
 ```
@@ -281,19 +280,15 @@ on that without correction tightens a loop until Discovery can only surface what
 it already surfaces — the central problem in
 [counterfactual learning to rank](https://arxiv.org/pdf/2005.10615).
 
-Two mechanisms, both required:
+The deck is built in these steps (`exploration.build_slate`):
 
-- **Edge share** (`tasks/132/edge_share_spec.md`). Each card
-  gets a band from its calibrated closeness to its branch and seed-linked
-  citations (`edge_band`): core, edge (moderately close and tied to the seeds),
-  unknown (missing evidence: it abstains and competes for core) or too far
-  (never shown). The Recommendation Mode reserves its edge share of the deck
-  (`mode_policy.MODE_POLICIES`) at evenly spread positions; the rest is a firm
-  core reservation. The edge slots are ranked by MMR, and the edge cards are
-  shuffled across the edge positions (a seeded shuffle, the deck's only random
-  step). Band and reasons, allocation, draw rule, stratum size, requested and
-  filled slots, marginal inclusion probability, position probability and
-  position are logged on every ranked candidate.
+- **Relevance floor and ranked deck.** A card whose calibrated closeness to the
+  lens's seeds (the larger of its centroid and exemplar percentiles) is below
+  `exploration.SEMANTIC_FLOOR` is never shown; a card with no trusted reading
+  (no vector, title-only vector, no calibration table) is not dropped. The rest
+  is picked by MMR under the safety caps. No step is random. Allocation, draw
+  rule, stratum size, requested and filled slots, inclusion probability,
+  position probability and position are logged on every ranked candidate.
 - **Branch floor.** Each active branch keeps its two best cards in the ranked
   part of the deck (`exploration.BRANCH_FLOOR_SLOTS`). The floor runs after
   ranking, moves no score, and puts these cards in the last ranked places. A
@@ -303,9 +298,7 @@ Two mechanisms, both required:
 - **First screen.** The page shows 20 cards before Show all, so each active
   branch also keeps its best ranked card in the first 20 positions
   (`exploration.FIRST_SCREEN_CARDS`, the page's `DEFAULT_VISIBLE_RECS`). The move
-  runs after the edge cards have their reserved positions and reads no random
-  step, so edge cards keep their places and a moved card's probabilities stay
-  1.0. It moves
+  reads no random step, so a moved card's probabilities stay 1.0. It moves
   no score and swaps no card out of the deck. The moved card goes to the end of
   the ranked places on the first screen and the card it displaces steps just past
   them. `final_position` and `recommendations.rank` hold the place after the move,

@@ -1,17 +1,14 @@
-"""Deck composition: a core reservation and the mode's edge share, with exact propensities.
+"""Deck composition: the ranked cards above the relevance floor, diversified by MMR.
 
-The mode (`mode_policy`) fixes the edge share; the band of each card (`edge_band`)
-says which cards are edge cards. Core slots go to core and unknown cards by MMR,
-then the branch floor; edge slots go to edge cards ranked by MMR, at evenly
-spread positions in a seeded shuffle. Spec: `tasks/132/edge_share_spec.md`.
+A card measured as far from the lens's seeds is never shown (`SEMANTIC_FLOOR`).
+The rest is picked by MMR under the safety caps; every active branch then keeps
+its floor cards and one card in the first screen. No step is random.
 """
 
 from __future__ import annotations
 
 import math
-import random
 import re
-import secrets
 from collections import Counter
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -20,24 +17,18 @@ import numpy as np
 
 from alma.core.scoring_math import clamp
 
-from .mode_policy import ModePolicy
 from .retrieval._common import (
     _candidate_author_keys,
     _candidate_topic_keys,
     _candidate_venue_key,
 )
 
-#: Bump when the composition or a band threshold (`edge_band`) changes.
-#: v2: every edge slot is ranked; no edge card is drawn at random.
-POLICY_VERSION = "edge-share-fixed-v3"
+#: Bump when the composition or the relevance floor changes.
+#: v4: the deck is the ranked cards above the relevance floor, no reserved slots.
+POLICY_VERSION = "ranked-floor-v4"
 #: What every ranked candidate's `_selection` records, shown or not, in this
 #: order (`observations.ranking_candidate_rows` logs exactly these).
 SELECTION_LOG_FIELDS = (
-    "mode",
-    "band",
-    "band_reasons",
-    "semantic",
-    "graph",
     "allocation",
     "draw_rule",
     "stratum_size",
@@ -48,6 +39,12 @@ SELECTION_LOG_FIELDS = (
     "inclusion_probability",
     "position_probability",
 )
+#: The absolute relevance floor, a calibrated semantic closeness (corpus
+#: percentile): a card measured below it is too far and never shown. Closer to
+#: the lens's seeds than the median corpus paper.
+SEMANTIC_FLOOR = 0.50
+#: The semantic atoms the floor reads, each calibrated through one corpus table.
+_SEMANTIC_ATOMS = ("semantic_similarity_centroid_raw", "semantic_similarity_exemplar_raw")
 #: Cards every active branch keeps in a deck. Two, not one: a single card is one
 #: coin toss for a whole branch, and its verdict cannot start that branch's own
 #: learning (D26). More would hand the ranked deck to branches the ranker doubts:
@@ -56,6 +53,48 @@ BRANCH_FLOOR_SLOTS = 2
 #: Cards the Discovery page shows before Show all: `DEFAULT_VISIBLE_RECS` in
 #: `DiscoveryPage.tsx`, and a contract test pins the two together.
 FIRST_SCREEN_CARDS = 20
+
+
+def semantic_closeness(candidate: dict) -> float | None:
+    """The card's calibrated closeness to the lens's seeds, or None when unknown.
+
+    The larger of the calibrated closeness to the lens seed centroid and to its
+    nearest exemplar, the readings the Semantic family already takes: the card's
+    percentile in this install's corpus, a fixed function of the cosine, so it
+    does not depend on the candidate pool. Centroid and exemplar are one axis
+    read twice, so they combine by ``max``. A reading that cannot be trusted is
+    unknown, never zero.
+    """
+    explanation = (candidate.get("score_breakdown") or {}).get("explanation") or {}
+    semantic = next(
+        (family for family in explanation.get("families") or [] if family.get("key") == "semantic"),
+        {},
+    )
+    measured = {
+        atom["key"]: float(atom.get("value") or 0.0)
+        for atom in semantic.get("atoms") or []
+        if atom.get("key") in _SEMANTIC_ATOMS and atom.get("available")
+    }
+    if not measured:
+        return None
+    # A paper with neither abstract nor TLDR can only have a title vector, and a
+    # title does not carry what the paper is about (D23).
+    if not str(candidate.get("abstract") or candidate.get("tldr") or "").strip():
+        return None
+    # A reading counts only when the install's corpus table mapped it to a
+    # percentile; a raw cosine has no absolute scale.
+    tables = (
+        ((candidate.get("exposure_features") or {}).get("ranking_weights") or {}).get("calibration")
+        or {}
+    ).get("cdf") or {}
+    calibrated = [value for key, value in measured.items() if tables.get(key)]
+    return max(calibrated) if calibrated else None
+
+
+def below_relevance_floor(candidate: dict) -> bool:
+    """Whether the card was measured below `SEMANTIC_FLOOR`; an unknown card is not."""
+    closeness = semantic_closeness(candidate)
+    return closeness is not None and closeness < SEMANTIC_FLOOR
 
 
 def _tokens(candidate: dict) -> set[str]:
@@ -260,7 +299,6 @@ def _exploit_with_floor(
     *,
     caps: dict[str, int],
     floor_branch_ids: Sequence[str],
-    floor_pool: list[dict],
 ) -> tuple[list[dict], list[dict], Counter[str], Counter[str], Counter[str]]:
     """MMR picks from ``pool``, then each branch's floor cards in the last ranked places.
 
@@ -268,8 +306,7 @@ def _exploit_with_floor(
     another branch's last card out, so the pick repeats until no branch is short;
     each pass adds a floor card, so it ends. A floor card ignores the safety caps
     on purpose: they stop one author or venue dominating a deck, and a branch's
-    only way in is not that. It comes from ``floor_pool`` (every card that may be
-    shown), so a branch whose only cards are edge cards still gets in.
+    only way in is not that.
     """
     floor: list[dict] = []
     similarity = _remembered_similarity()
@@ -277,9 +314,7 @@ def _exploit_with_floor(
         picked, authors, venues, topics = _mmr(
             pool, count - len(floor), caps=caps, fixed=floor, similarity=similarity
         )
-        missing = _floor_deficit(
-            floor_pool, [*picked, *floor], floor_branch_ids, room=count - len(floor)
-        )
+        missing = _floor_deficit(pool, [*picked, *floor], floor_branch_ids, room=count - len(floor))
         if not missing:
             return (
                 picked,
@@ -302,9 +337,8 @@ def _lift_to_first_screen(
     A branch missing from those places moves its best ranked card to their end,
     and the last card of a branch that has another one there steps down just
     past them. It moves no score and changes no card in the deck, only the order,
-    and it reads no random step: edge cards keep their reserved positions, and
-    the same cards get the same places whatever the edge shuffle, so every
-    moved card's position probability stays 1.0.
+    and it reads no random step, so every moved card's position probability
+    stays 1.0.
 
     Returns the new order, the moved cards, and the branches that found no room,
     best branch first as `branch_ids` runs.
@@ -342,101 +376,12 @@ def _lift_to_first_screen(
     return [*head, *lifted, *stepped_down, *rest], lifted, short
 
 
-def _band(candidate: dict) -> str:
-    """The card's band (`edge_band`); a card that was never banded abstains."""
-    return str((candidate.get("edge_band") or {}).get("band") or "unknown")
-
-
-def _spread_positions(count: int, total: int) -> list[int]:
-    """``count`` positions spread evenly over a deck of ``total`` cards, 1-based."""
-    if not count:
-        return []
-    reserved = sorted(
-        {min(total, max(1, round((idx + 1) * total / (count + 1)))) for idx in range(count)}
-    )
-    while len(reserved) < count:
-        reserved.append(total - (count - len(reserved)) + 1)
-    return sorted(reserved[:count])
-
-
-def _compose(
-    showable: list[dict],
-    *,
-    target: int,
-    edge_share: float,
-    caps: dict[str, int],
-    floor_branch_ids: Sequence[str],
-) -> dict[str, Any]:
-    """Choose the deck's cards: core reservation, ranked edge, returns.
-
-    Returns the chosen groups and the counts the summary and the log report.
-    """
-    core_pool = [item for item in showable if _band(item) != "edge"]
-    edge_pool = [item for item in showable if _band(item) == "edge"]
-    edge_requested = min(target, math.floor(edge_share * target + 0.5))
-    core_requested = target - edge_requested
-
-    # Core reservation first: core and unknown cards by MMR, then the floor.
-    ranked, floor, *_counts = _exploit_with_floor(
-        core_pool,
-        core_requested,
-        caps=caps,
-        floor_branch_ids=floor_branch_ids,
-        floor_pool=showable,
-    )
-    core = [*ranked, *floor]
-    # Core slots the core pool could not fill displace no core card: offer them
-    # to the ranked edge cards.
-    core_shortfall = core_requested - len(core)
-    chosen = {id(item) for item in core}
-    edge_ranked, *_counts = _mmr(
-        [item for item in edge_pool if id(item) not in chosen],
-        edge_requested + core_shortfall,
-        caps=caps,
-        fixed=core,
-    )
-    chosen |= {id(item) for item in edge_ranked}
-    # Edge slots no edge card could fill return to core.
-    returned, *_counts = _mmr(
-        [item for item in core_pool if id(item) not in chosen],
-        edge_requested + core_shortfall - len(edge_ranked),
-        caps=caps,
-        fixed=[*core, *edge_ranked],
-    )
-    return {
-        "ranked": ranked,
-        "floor": floor,
-        "returned": returned,
-        "edge_ranked": edge_ranked,
-        "showable": len(showable),
-        "core_pool": len(core_pool),
-        "edge_pool": len(edge_pool),
-        "core_requested": core_requested,
-        "core_shortfall": core_shortfall,
-        "edge_requested": edge_requested,
-        "edge_ranked_requested": edge_requested + core_shortfall,
-    }
-
-
-def _band_fields(candidate: dict, mode: str) -> dict[str, Any]:
-    """The band part of a card's `_selection`, the same for shown and unshown cards."""
-    band = candidate.get("edge_band") or {}
-    return {
-        "mode": mode,
-        "band": _band(candidate),
-        "band_reasons": list(band.get("reasons") or []),
-        "semantic": band.get("semantic"),
-        "graph": band.get("graph"),
-    }
-
-
-def _stamp_unshown(pool: list[dict], deck_ids: set[int], *, mode: str) -> None:
-    """Record every card left out: its band, and no chance to be in the deck."""
+def _stamp_unshown(pool: list[dict], deck_ids: set[int]) -> None:
+    """Record every card left out: no chance to be in the deck."""
     for item in pool:
         if id(item) in deck_ids:
             continue
         item["_selection"] = {
-            **_band_fields(item, mode),
             "allocation": None,
             "draw_rule": None,
             "stratum_size": None,
@@ -453,19 +398,12 @@ def build_slate(
     candidates: list[dict],
     *,
     limit: int,
-    policy: ModePolicy,
-    random_seed: int | None = None,
     floor_branch_ids: Sequence[str] = (),
 ) -> tuple[list[dict], dict[str, Any]]:
-    """Compose the deck: a firm core reservation and the mode's edge share.
+    """Compose the deck: the ranked cards above the relevance floor, by MMR.
 
-    Cards carry their band (`edge_band.assign_bands`); a too-far card is never
-    shown. ``policy.edge_share`` of the deck is reserved for edge cards, ranked
-    by MMR. The rest is the core reservation, filled by MMR from core and unknown
-    cards and never given to an edge card; unfilled edge slots return to core,
-    and core slots no core card can fill go to ranked edge cards. Edge cards take
-    evenly spread positions in a uniform shuffle seeded by ``random_seed`` (the
-    only random step: which card takes which edge position).
+    A card below the relevance floor (`below_relevance_floor`) is never shown.
+    The rest are picked by MMR under the safety caps, every pick deterministic.
 
     ``floor_branch_ids``, best branch first, each keep `BRANCH_FLOOR_SLOTS` cards,
     chosen deterministically (probabilities 1.0). Each also
@@ -475,133 +413,63 @@ def build_slate(
     pool = list(candidates)
     for item in pool:
         item.pop("_selection", None)
-    showable = [item for item in pool if _band(item) != "too_far"]
+    showable = [item for item in pool if not below_relevance_floor(item)]
     target = min(max(0, int(limit)), len(showable))
     caps = _safety_caps(target)
-    seed = int(random_seed if random_seed is not None else secrets.randbits(63))
-    rng = random.Random(seed)
-    parts = _compose(
+    ranked, floor, *_counts = _exploit_with_floor(
         showable,
-        target=target,
-        edge_share=policy.edge_share,
+        target,
         caps=caps,
         floor_branch_ids=floor_branch_ids,
     )
-    edge = list(parts["edge_ranked"])
-    rng.shuffle(edge)
-    core_order = [*parts["ranked"], *parts["returned"], *parts["floor"]]
-    actual_target = len(core_order) + len(edge)
-    reserved = _spread_positions(len(edge), actual_target)
-    core_order, lifted, first_screen_short = _lift_to_first_screen(
-        core_order,
-        floor_branch_ids,
-        places=FIRST_SCREEN_CARDS - sum(position <= FIRST_SCREEN_CARDS for position in reserved),
+    order, lifted, first_screen_short = _lift_to_first_screen(
+        [*ranked, *floor], floor_branch_ids, places=FIRST_SCREEN_CARDS
     )
     slate = _place(
-        core_order,
-        dict(zip(reserved, edge)),
-        parts=parts,
+        order,
+        floor_ids={id(item) for item in floor},
         lifted_ids={id(item) for item in lifted},
-        mode=policy.mode,
+        stratum_size=len(showable),
+        requested=target,
     )
-    _stamp_unshown(pool, {id(item) for item in slate}, mode=policy.mode)
-    return slate, _summary(
-        pool,
-        slate,
-        parts,
-        policy=policy,
-        seed=seed,
-        caps=caps,
-        reserved=reserved,
-        lifted=lifted,
-        first_screen_short=first_screen_short,
-    )
+    _stamp_unshown(pool, {id(item) for item in slate})
+    return slate, {
+        "policy_version": POLICY_VERSION,
+        "candidate_pool": len(pool),
+        "below_floor_dropped": len(pool) - len(showable),
+        "requested_slate_size": target,
+        "ranked_filled": len(ranked),
+        "branch_floor_count": len(floor),
+        "first_screen_lifted": len(lifted),
+        "first_screen_short": first_screen_short,
+        "safety_caps": caps,
+    }
 
 
 def _place(
-    core_order: list[dict],
-    edge_by_position: dict[int, dict],
+    order: list[dict],
     *,
-    parts: dict[str, Any],
+    floor_ids: set[int],
     lifted_ids: set[int],
-    mode: str,
+    stratum_size: int,
+    requested: int,
 ) -> list[dict]:
-    """Lay the deck out position by position and stamp each card's `_selection`."""
-    floor_ids = {id(item) for item in parts["floor"]}
-    core_filled = len(core_order)
-    edge_count = len(edge_by_position)
-    core_iter = iter(core_order)
+    """Lay the deck out in ``order`` and stamp each card's `_selection`."""
     slate: list[dict] = []
-    for position in range(1, core_filled + edge_count + 1):
-        item = edge_by_position.get(position)
-        if item is None:
-            item = next(core_iter)
-            floor = id(item) in floor_ids
-            selection = {
-                "allocation": "floor" if floor else "core",
-                "draw_rule": "branch_floor" if floor else "deterministic_mmr",
-                # A floor card may come from any band that can be shown.
-                "stratum_size": parts["showable"] if floor else parts["core_pool"],
-                "requested_slots": parts["core_requested"],
-                "filled_slots": core_filled,
-                "inclusion_probability": 1.0,
-                "position_probability": 1.0,
-            }
-        else:
-            selection = {
-                "allocation": "edge_ranked",
-                "draw_rule": "deterministic_mmr",
-                "stratum_size": parts["edge_pool"],
-                "requested_slots": parts["edge_ranked_requested"],
-                "filled_slots": len(parts["edge_ranked"]),
-                "inclusion_probability": 1.0,
-                "position_probability": 1.0 / edge_count,
-            }
+    for position, item in enumerate(order, start=1):
+        floor = id(item) in floor_ids
         item["_selection"] = {
-            **_band_fields(item, mode),
-            **selection,
-            "branch_floor": id(item) in floor_ids,
+            "allocation": "floor" if floor else "ranked",
+            "draw_rule": "branch_floor" if floor else "deterministic_mmr",
+            "stratum_size": stratum_size,
+            "requested_slots": requested,
+            "filled_slots": len(order),
+            "inclusion_probability": 1.0,
+            "position_probability": 1.0,
+            "branch_floor": floor,
             "first_screen_lift": id(item) in lifted_ids,
             "assigned_position": position,
             "final_position": position,
         }
         slate.append(item)
     return slate
-
-
-def _summary(
-    pool: list[dict],
-    slate: list[dict],
-    parts: dict[str, Any],
-    *,
-    policy: ModePolicy,
-    seed: int,
-    caps: dict[str, int],
-    reserved: list[int],
-    lifted: list[dict],
-    first_screen_short: list[str],
-) -> dict[str, Any]:
-    """What the refresh logs about the deck it composed (Activity, eval scripts)."""
-    edge_filled = len(parts["edge_ranked"])
-    return {
-        "policy_version": POLICY_VERSION,
-        "mode": policy.mode,
-        "edge_share": policy.edge_share,
-        "rng_seed": seed,
-        "candidate_pool": len(pool),
-        "band_counts": dict(Counter(_band(item) for item in pool)),
-        "too_far_dropped": sum(_band(item) == "too_far" for item in pool),
-        "requested_slate_size": parts["core_requested"] + parts["edge_requested"],
-        "core_requested": parts["core_requested"],
-        "core_filled": len(parts["ranked"]) + len(parts["floor"]),
-        "core_shortfall_to_edge": parts["core_shortfall"],
-        "edge_requested": parts["edge_requested"],
-        "edge_filled": edge_filled,
-        "returned_to_core": len(parts["returned"]),
-        "exploit_count": len(slate) - edge_filled,
-        "branch_floor_count": len(parts["floor"]),
-        "first_screen_lifted": len(lifted),
-        "first_screen_short": first_screen_short,
-        "reserved_positions": reserved,
-        "safety_caps": caps,
-    }
