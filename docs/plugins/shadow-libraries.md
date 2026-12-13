@@ -6,15 +6,20 @@ description: The opt-in Sci-Hub and Anna's Archive source — finding working ad
 # Shadow libraries
 
 A separate, opt-in PDF source for Sci-Hub and Anna's Archive. It is off by
-default, ships with **no addresses at all**, runs only after every
+default, finds current Sci-Hub addresses itself once you switch it on, runs only after every
 [open-access source](open-access-pdfs.md) has failed, and only when you ask for
 a particular paper's PDF. Whether using these services is legal depends on
 where you live.
 
 ## Find working addresses
 
-Mirror addresses move often, and ALMa does not guess them. Check what is up
-before you add anything:
+Mirror addresses move often. Once the plugin is on, each fetch that reaches
+Sci-Hub first reads the [SLUM Sci-Hub page](https://open-slum.org/scihub.html)
+(the page only: it never receives the paper's DOI) and tries up to eight of the
+Sci-Hub and Sci-Net addresses it lists, after any you added yourself. When SLUM
+does not answer and you added none, ALMa tries `https://sci-hub.ru`,
+`https://sci-hub.su` and `https://sci-net.xyz`. Anna's Archive addresses are
+never discovered: add them yourself. To check an address before you add it:
 
 | What | Where | Kind |
 |---|---|---|
@@ -51,8 +56,8 @@ tried only when every official address has failed.
 
 1. **Settings → Plugins → Shadow libraries**, switch it on — the fields
    appear, and each one links the status page and the official list above.
-2. In **Sci-Hub mirrors**, type the addresses you want tried, in order,
-   comma-separated — for example
+2. **Sci-Hub mirrors** is optional. Addresses you type there, in order,
+   comma-separated, are tried before the discovered ones — for example
    `https://sci-net.xyz, https://sci-hub.ru, https://sci-hub.su, https://sci-hub.box, https://sci-hub.ren, https://sci-hub.al, https://sci-hub.ee`
    (official ones first, [alternatives](#alternative-mirrors) last).
 3. In **Anna's Archive addresses**, add its addresses only if you have a

@@ -40,7 +40,7 @@ from alma.core.db_write import write_section
 from alma.core.http_sources import describe_transport_error
 from alma.core.time import utcnow
 from alma.core.url_safety import clean_remote_text
-from alma.core.utils import canonical_lookup_doi
+from alma.core.utils import canonical_lookup_doi, normalize_pmcid
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +104,7 @@ def build_paper_ref(conn: sqlite3.Connection, paper_id: str) -> PaperRef | None:
         openalex_id=str(root["openalex_id"] or ""),
         semantic_scholar_id=str(root["semantic_scholar_id"] or ""),
         arxiv_id=_arxiv(root),
+        pmcid=normalize_pmcid(root["pmcid"]) or "",
         url=str(root["url"] or ""),
         oa_url=str(root["oa_url"] or ""),
         group_dois=tuple(d for d in (canonical_lookup_doi(r["doi"]) for r in members) if d),

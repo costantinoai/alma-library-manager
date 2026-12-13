@@ -81,6 +81,11 @@ class SourcePolicy:
     max_concurrency: int = 1
     max_retries: int = 3
     default_timeout: float = 20.0
+    # False: a read timeout (the server took the request and did not answer
+    # in time) ends the request at once, as "timed out". For a provider whose
+    # slowness is its overload signal, a second wait only doubles the cost; a
+    # connection that never opened is still retried.
+    retry_read_timeouts: bool = True
     default_headers: tuple[tuple[str, str], ...] = ()
     auth_header_factory: Callable[[], dict[str, str]] | None = None
     auth_param_factory: Callable[[], dict[str, str]] | None = None
@@ -915,7 +920,14 @@ _POLICIES: dict[str, SourcePolicy] = {
         # minute) stays under both; kept.
         min_interval_seconds=0.2,
         max_concurrency=2,
-        max_retries=3,
+        # Fail fast (live run 2026-12-13, tasks/137): a DOI search that
+        # usually answers in ~0.2 s sometimes took 13 s, or timed out at 20 s
+        # twice before answering. Its own staff name timeouts as the overload
+        # signal, so a read timeout is final and 8 s is the most one call
+        # waits; one retry covers a connection that never opened, a 429, a 5xx.
+        default_timeout=8.0,
+        max_retries=1,
+        retry_read_timeouts=False,
         # The documented window is a minute.
         rate_limit_retry_window_seconds=60.0,
         default_headers=(("Accept", "application/json"),),
@@ -934,6 +946,11 @@ _POLICIES: dict[str, SourcePolicy] = {
         min_interval_seconds=0.2,
         max_concurrency=2,
         max_retries=2,
+        # A listing answers in ~0.4 s (live run 2026-12-13); a slow one ends
+        # as "timed out" after 8 s instead of 20 s, three times. The PDF
+        # download sets its own read timeout (`pdfs.download.DOWNLOAD_TIMEOUT`).
+        default_timeout=8.0,
+        retry_read_timeouts=False,
         rate_limit_retry_window_seconds=600.0,
         default_headers=(("Accept", "*/*"),),
     ),
@@ -1585,6 +1602,11 @@ class SourceHttpClient:
                         raise
                     if attempt >= retry_budget:
                         raise
+                    if not self._policy.retry_read_timeouts and isinstance(
+                        exc, requests.exceptions.ReadTimeout
+                    ):
+                        # The provider is slow, not unreachable (see the policy field).
+                        raise
                     self._count("retries")
                     wait = self._retry_wait(None, attempt)
                     logger.debug(
@@ -1816,7 +1838,8 @@ _TRANSPORT_FAILURES: tuple[tuple[tuple[str, ...], str], ...] = (
     (("certificate", "ssl", "tls"),
      "secure connection refused — the address's certificate is invalid or expired, "
      "or your network is blocking it"),
-    (("could not resolve", "name resolution", "nameresolution", "getaddrinfo", "name or service not known"),
+    (("could not resolve", "name resolution", "nameresolution", "getaddrinfo", "name or service not known",
+      "addressunresolvederror"),
      "the address does not resolve — it is down, or your DNS blocks it"),
     (("timed out", "timeout"), "timed out"),
     (("connection refused", "failed to connect", "newconnectionerror", "connection reset", "remotedisconnected"),

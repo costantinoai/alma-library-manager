@@ -1,7 +1,7 @@
 """Shadow libraries — Sci-Hub and Anna's Archive as a separate, opt-in PDF source.
 
 A ``pdf_source`` plugin kept apart from the open-access one on purpose: it is
-off by default, has no addresses until the user adds them, runs only after
+off by default, discovers Sci-Hub addresses on demand, runs only after
 every open-access source has failed, and only on an explicit tap. Mirror
 domains change often, so they are plain user settings; the Anna's Archive
 member key (optional, for direct downloads) lives in the secret store.
@@ -44,9 +44,8 @@ class ShadowLibrariesConfig(StrictPluginConfig):
         "",
         title="Sci-Hub mirrors",
         description=(
-            "Addresses tried in order, comma-separated — for example https://sci-hub.ru, "
-            "https://sci-net.xyz. Sci-Net is Sci-Hub's own site for papers it lacks, "
-            "newer ones especially. Mirrors come and go; press Test after saving."
+            "Optional comma-separated addresses to try before the automatically discovered "
+            "Sci-Hub and Sci-Net mirrors. Run Check to see which addresses serve PDFs."
         ),
         json_schema_extra={
             "x-alma-order": 10,
@@ -111,10 +110,11 @@ def status(_db: sqlite3.Connection | None) -> dict:
 
     mirrors, domains, key = _settings()
     curl = curl_available()
-    configured = bool(mirrors or domains)
+    enabled = SHADOW_LIBRARIES_PLUGIN.is_enabled()
+    configured = bool(enabled or mirrors or domains)
     notes = []
-    if not configured:
-        notes.append("Add at least one mirror address.")
+    if enabled and not mirrors:
+        notes.append("Sci-Hub mirrors are discovered automatically.")
     if domains and not key:
         notes.append("Anna's Archive paper pages need a member key to get past their browser check.")
     if not curl:
@@ -129,7 +129,7 @@ def status(_db: sqlite3.Connection | None) -> dict:
         "member_key": bool(key),
         "curl_cffi": curl,
         "notes": notes,
-        "missing": "Add at least one mirror address.",
+        "missing": "Enable Shadow libraries to discover Sci-Hub mirrors automatically.",
         "blocked": "curl_cffi is not installed, and these mirrors refuse plain requests."
         if configured and not curl
         else None,
@@ -228,7 +228,7 @@ SHADOW_LIBRARIES_PLUGIN = PluginManifest(
     display_name="Shadow libraries",
     version="1.0.0",
     description=(
-        "Try the Sci-Hub and Anna's Archive mirrors you add — only after every "
+        "Discover Sci-Hub mirrors and try any Anna's Archive addresses you add — only after every "
         "open-access source has failed, and only when you ask for a PDF. Whether "
         "this is legal depends on where you live."
     ),
