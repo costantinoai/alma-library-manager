@@ -1176,13 +1176,8 @@ def undo_feed_dismiss(db: sqlite3.Connection, feed_item_id: str) -> dict | None:
     dismissed feed row for the paper is restored to ``new`` so the card
     reappears in the chronological inbox.
 
-    A dismissed row is out of the stale rescore's reach
-    (:func:`stale_feed_scores` reads new rows), so it may come back with a
-    score of an older ranker or calibration, or one measured before its vector
-    was stored, after the last rescore left nothing stale; the rescore would
-    then skip it (:func:`request_stale_feed_rescore`). Such a row comes back
-    unscored instead (``signal_value = 0``), and the next Feed scoring pass
-    (:func:`score_feed_items`, run by every refresh) scores it.
+    A restored row whose stored score is not current comes back unscored
+    (:func:`unscore_stale_feed_rows`).
 
     Returns ``None`` when the feed item no longer exists.
     """
@@ -1196,19 +1191,6 @@ def undo_feed_dismiss(db: sqlite3.Connection, feed_item_id: str) -> dict | None:
     paper_id = row["paper_id"]
 
     def _persist() -> None:
-        # The dismissed rows whose stored score is not current (`_stale_score_sql`,
-        # the one staleness rule): they come back unscored, for the scoring pass.
-        versions = feed_score_versions(db)
-        stale_ids = [
-            str(stale["id"])
-            for stale in db.execute(
-                f"""SELECT fi.id FROM feed_items fi
-                    JOIN papers p ON p.id = fi.paper_id
-                    WHERE fi.paper_id = ? AND COALESCE(fi.status, 'new') = 'dismissed'
-                      AND fi.signal_value <> 0 AND {_stale_score_sql()}""",
-                (paper_id, *_stale_score_params(versions)),
-            ).fetchall()
-        ]
         # Restore visibility: every `dismissed` row for this paper goes back to
         # `new` (dismiss had overwritten all of them, so the prior per-row
         # status is unrecoverable — `new` is the honest untriaged default).
@@ -1221,11 +1203,8 @@ def undo_feed_dismiss(db: sqlite3.Connection, feed_item_id: str) -> dict | None:
             """,
             (paper_id,),
         )
-        if stale_ids:
-            db.execute(
-                f"UPDATE feed_items SET signal_value = 0 WHERE id IN ({','.join('?' for _ in stale_ids)})",
-                stale_ids,
-            )
+        # A restored row may carry the score of an older ranker or calibration.
+        unscore_stale_feed_rows(db, paper_id)
 
     # Shared write helper: reachable standalone (its own route) AND nested inside
     # the canonical paper-action unit (`POST /papers/{id}/action` wraps
@@ -1239,6 +1218,41 @@ def undo_feed_dismiss(db: sqlite3.Connection, feed_item_id: str) -> dict | None:
         "paper_id": paper_id,
         "action": "undo_dismiss",
     }
+
+
+def unscore_stale_feed_rows(db: sqlite3.Connection, paper_id: str) -> None:
+    """Unscore a paper's new Feed rows whose stored score is not current.
+
+    Every writer that returns Feed rows to ``new`` calls this after its status
+    write: Undo of a Dismiss, a withdrawn or undone verdict, a paper leaving
+    the Library, a twin merge. A row outside ``new`` (dismissed, liked, saved)
+    is out of the stale rescore's reach (:func:`stale_feed_scores` reads new
+    rows), so it may come back with the score of an older ranker or
+    calibration, or one measured before its vector was stored, after the last
+    rescore left nothing stale; the rescore would then skip it
+    (:func:`request_stale_feed_rescore`). Such a row is unscored instead
+    (``signal_value = 0``), and the next Feed scoring pass
+    (:func:`score_feed_items`, run by every refresh) scores it. Staleness is
+    the one rule, :func:`_stale_score_sql`. The caller owns the transaction.
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        Open connection, inside the caller's write.
+    paper_id : str
+        The paper whose Feed rows were just returned to ``new``.
+    """
+    versions = feed_score_versions(db)
+    db.execute(
+        f"""UPDATE feed_items SET signal_value = 0
+            WHERE id IN (
+                SELECT fi.id FROM feed_items fi
+                JOIN papers p ON p.id = fi.paper_id
+                WHERE fi.paper_id = ? AND fi.status = 'new'
+                  AND fi.signal_value <> 0 AND {_stale_score_sql()}
+            )""",
+        (paper_id, *_stale_score_params(versions)),
+    )
 
 
 #: The rows the Feed scoring pass owns: new Feed rows of a known paper.

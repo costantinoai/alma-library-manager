@@ -17,7 +17,6 @@ from alma.application.author_signal import (
     compute_author_signal,
 )
 from alma.application.followed_authors import (
-    get_followed_author_backfill_status,
     get_followed_author_backfill_status_map,
 )
 from alma.application.signal_projection import (
@@ -263,12 +262,9 @@ def _enrich_followed_author_corpus_fields(db: sqlite3.Connection, data: dict) ->
     author_id = str(data.get("id") or "").strip()
     if not author_id or str(data.get("author_type") or "") != "followed":
         return
-    works_count = data.get("works_count")
-    backfill = get_followed_author_backfill_status(
-        db,
-        author_id,
-        works_count=int(works_count) if works_count is not None else None,
-    )
+    backfill = get_followed_author_backfill_status_map(
+        db, [{"id": author_id, "works_count": data.get("works_count")}]
+    )[author_id]
     _apply_followed_author_corpus_fields(data, backfill)
 
 
@@ -928,11 +924,9 @@ def get_author_detail(db: sqlite3.Connection, author_id: str) -> dict | None:
 
     backfill = None
     if str(author.get("author_type") or "") == "followed":
-        backfill = get_followed_author_backfill_status(
-            db,
-            author_id,
-            works_count=int(author.get("works_count") or 0) if author.get("works_count") is not None else None,
-        )
+        backfill = get_followed_author_backfill_status_map(
+            db, [{"id": author_id, "works_count": author.get("works_count")}]
+        )[author_id]
 
     return {
         "author": author,

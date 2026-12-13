@@ -11,6 +11,7 @@ import sqlite3
 import uuid
 
 from alma.application import paper_actions
+from alma.application.feed import unscore_stale_feed_rows
 from alma.core import addons
 from alma.core.paper_groups import (
     absorb_paper_group,
@@ -1278,6 +1279,8 @@ def _withdraw_surface_verdicts(db: sqlite3.Connection, paper_id: str) -> None:
             f"UPDATE feed_items SET status = ? WHERE paper_id = ? AND status IN ({placeholders})",
             ("add" if in_library else "new", paper_id, *_RATING_VERDICTS),
         )
+        # A row back in ``new`` may carry the score of an older ranker.
+        unscore_stale_feed_rows(db, paper_id)
     if table_exists(db, "recommendations"):
         db.execute(
             "UPDATE recommendations SET user_action = ?, action_at = CASE WHEN ? THEN action_at END "
@@ -1354,6 +1357,8 @@ def _undo_last_action(db: sqlite3.Connection, paper_id: str) -> None:
             "AND COALESCE(status, 'new') IN ('new', 'add', 'like', 'love', 'dislike')",
             (resting, paper_id),
         )
+        # A row back in ``new`` may carry the score of an older ranker.
+        unscore_stale_feed_rows(db, paper_id)
     if table_exists(db, "recommendations") and not in_library:
         db.execute(
             "UPDATE recommendations SET user_action = NULL, action_at = NULL "
@@ -1437,6 +1442,8 @@ def undo_paper_feedback(
             # The Dislike the Save replaced is back, so its button lights again.
             resting = "dislike" if rating_before_save == DISLIKE_RATING else "new"
             db.execute("UPDATE feed_items SET status = ? WHERE paper_id = ?", (resting, paper_id))
+            # A row back in ``new`` may carry the score of an older ranker.
+            unscore_stale_feed_rows(db, paper_id)
         if table_exists(db, "recommendations"):
             # Only what this membership set. A lens-local Dismiss belongs to
             # that lens (D6) and survives leaving the Library; a global hide

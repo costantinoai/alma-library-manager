@@ -1006,7 +1006,7 @@ def init_db_schema() -> None:
             )
             # The PK (paper_id, openalex_id) covers paper-side lookups, but the
             # author-corpus joins key on openalex_id ALONE and case-folded:
-            # get_followed_author_backfill_status and the author-suggestion
+            # get_followed_author_backfill_status_map and the author-suggestion
             # candidate fan-out both join
             #   papers ⋈ publication_authors ⋈ authors
             #     ON lower(a.openalex_id) = lower(pa.openalex_id)

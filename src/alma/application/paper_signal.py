@@ -35,10 +35,10 @@ import logging
 import sqlite3
 import threading
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime
 
 from alma.application.signal_projection import load_paper_verdicts
-from alma.core.scoring_math import age_decay, clamp, redistributed_composite
+from alma.core.scoring_math import age_decay, clamp, days_since, redistributed_composite
 from alma.core.sql_helpers import (
     IN_ID_LIST,
     id_list,
@@ -443,8 +443,9 @@ def score_papers_batch(
             present["feedback_events"] = True
 
         if meta["publication_date"]:
-            age = _days_since(meta["publication_date"], now)
-            if age is not None and age >= 0:
+            # A publication date in the future reads as age 0 (just published).
+            age = days_since(meta["publication_date"], now)
+            if age is not None:
                 components["recency"] = age_decay(age, half_life_days=_RECENCY_HALF_LIFE_DAYS)
                 present["recency"] = True
 
@@ -454,36 +455,6 @@ def score_papers_batch(
         results[pid] = redistributed_composite(components, present, weights, _COMPONENT_NAMES)
 
     return results
-
-
-# -- helpers ----------------------------------------------------------
-
-def _days_since(ts: str | None, now: datetime) -> float | None:
-    """Return days between `ts` (ISO-ish) and `now`; None if unparseable."""
-
-    if not ts:
-        return None
-    raw = str(ts).strip()
-    if not raw:
-        return None
-    for fmt in ("%Y-%m-%dT%H:%M:%S.%f%z", "%Y-%m-%dT%H:%M:%S%z",
-                "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
-        try:
-            parsed = datetime.strptime(raw, fmt)
-            break
-        except ValueError:
-            continue
-    else:
-        # SQLite's default "YYYY-MM-DD HH:MM:SS" may miss tz; fall back
-        # to fromisoformat which is permissive in Py 3.11+.
-        try:
-            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        except ValueError:
-            return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    delta = now - parsed
-    return delta.total_seconds() / 86400.0
 
 
 def recompute_library_signal_scores(

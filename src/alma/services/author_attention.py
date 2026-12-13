@@ -46,7 +46,7 @@ from alma.application.feed_monitors import author_monitor_can_fetch
 from alma.application.followed_authors import (
     UPKEEP_FOLLOWED,
     UPKEEP_LIBRARY,
-    get_followed_author_backfill_status,
+    get_followed_author_backfill_status_map,
     library_upkeep_identities_sql,
 )
 from alma.core.sql_helpers import table_exists
@@ -195,10 +195,9 @@ def corpus_backfill_rows(
 
     Notes
     -----
-    Background-publication counts are pre-computed in one grouped query —
-    the per-author helper would otherwise re-issue the same heavy 3-way
-    JOIN per author (an N+1 that ran the diagnostics tab into ~60 s on a
-    50-author corpus).
+    Every input is read in one grouped query for all members
+    (``get_followed_author_backfill_status_map``): one query per author ran
+    the diagnostics tab into ~60 s on a 50-author corpus.
     """
     counts = {
         "fresh": 0,
@@ -213,37 +212,21 @@ def corpus_backfill_rows(
     members_sql = _upkeep_members_sql(include_library)
     member_rows = db.execute(f"SELECT * FROM ({members_sql}) ORDER BY name").fetchall()
 
-    bg_counts: dict[str, int] = {}
-    library_counts: dict[str, int] = {}
-    if member_rows:
-        bg_rows = db.execute(
-            f"""
-            SELECT m.id AS author_id, p.status = 'library' AS in_library, COUNT(DISTINCT p.id) AS c
-            FROM ({members_sql}) m
-            JOIN authors a ON a.id = m.id
-            JOIN publication_authors pa
-              ON lower(a.openalex_id) = lower(pa.openalex_id)
-            JOIN papers p ON p.id = pa.paper_id
-            GROUP BY m.id, in_library
-            """
-        ).fetchall()
-        for r in bg_rows:
-            target = library_counts if r["in_library"] else bg_counts
-            target[str(r["author_id"])] = int(r["c"] or 0)
-
+    # Every member's status in one batch: the per-author path would re-issue the
+    # heavy 3-way author-paper JOIN per author.
+    statuses = get_followed_author_backfill_status_map(
+        db,
+        [
+            {"id": row["id"], "works_count": row["works_count"], "scope": str(row["scope"])}
+            for row in member_rows
+        ],
+    )
     for row in member_rows:
         author_id = str(row["id"] or "").strip()
         if not author_id:
             continue
         scope = str(row["scope"])
-        status = get_followed_author_backfill_status(
-            db,
-            author_id,
-            scope=scope,
-            works_count=int(row["works_count"] or 0),
-            background_publications=bg_counts.get(author_id, 0),
-            library_publications=library_counts.get(author_id, 0),
-        )
+        status = statuses[author_id]
         state = str(status.get("state") or "unknown")
         if state in counts:
             counts[state] += 1

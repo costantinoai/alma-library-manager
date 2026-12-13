@@ -635,12 +635,23 @@ def _carry_recommendation_actions(
 def _repoint_user_state(
     conn: sqlite3.Connection, table: str, loser_id: str, root_id: str
 ) -> int:
-    """Move one table's rows to the root without losing a verdict on a collision."""
+    """Move one table's rows to the root without losing a verdict on a collision.
+
+    Feed rows that end up ``new`` on the root may carry a score measured for
+    the loser or under an older ranker; the stale ones are unscored for the
+    next Feed scoring pass (`feed.unscore_stale_feed_rows`).
+    """
     if table == "feed_items":
         _settle_feed_status_before_repoint(conn, loser_id, root_id)
     elif table == "recommendations":
         _carry_recommendation_actions(conn, loser_id, root_id)
-    return _repoint_table(conn, table, loser_id, root_id)
+    moved = _repoint_table(conn, table, loser_id, root_id)
+    if table == "feed_items":
+        # Local import: application.feed imports core modules at load time.
+        from alma.application.feed import unscore_stale_feed_rows
+
+        unscore_stale_feed_rows(conn, root_id)
+    return moved
 
 
 def _delete_table_rows(conn: sqlite3.Connection, table: str, paper_id: str) -> int:

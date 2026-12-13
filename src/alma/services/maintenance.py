@@ -493,7 +493,7 @@ def _run_corpus_backfill_stale(job_id: str, cap: int, target_paper_ids=None, par
     Each author's deep refresh runs INLINE and sequentially, stamped as a
     child operation row under the canonical ``authors.deep_refresh:{id}`` key —
     the SAME key the per-author action path uses — so
-    ``get_followed_author_backfill_status`` recognizes the success and the
+    ``get_followed_author_backfill_status_map`` recognizes the success and the
     author actually leaves the stale pool. One opaque parent-only job would
     leave every author permanently stale.
     """

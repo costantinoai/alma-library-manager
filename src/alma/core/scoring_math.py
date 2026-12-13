@@ -269,9 +269,8 @@ def log_prevalence_weights(counts: Mapping[str, float]) -> dict[str, float]:
 def days_since(raw, now: datetime) -> float | None:
     """Whole-day age of an ISO timestamp ``raw`` relative to ``now`` (made
     UTC-aware), clamped to >= 0; ``None`` when missing/unparseable. Uses
-    ``datetime.fromisoformat`` (+ trailing-Z handling). The more permissive
-    strptime-loop variant in ``application/paper_signal`` accepts a wider set of
-    SQLite timestamp formats and is intentionally kept separate."""
+    ``datetime.fromisoformat`` (+ trailing-Z handling), which reads every
+    SQLite and ISO timestamp ALMa stores. A future timestamp reads as age 0."""
     if not raw:
         return None
     text = str(raw).strip()

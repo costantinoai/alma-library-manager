@@ -1208,29 +1208,38 @@ def fetch_recommended_papers(
     Fields go through the endpoint registry. Outcomes:
     - 200: the rows (possibly empty: the pool has nothing for this seed);
     - 400/404: S2 cannot use this seed; logged as a contract error, returns [];
-    - anything else (429, 5xx, transport): raises, so the caller can count it and
-      keep its rotation window instead of treating an outage as "no neighbours".
+    - anything else (429, 5xx, transport, malformed answer): raises
+      `SourceRequestError`, so the caller can count it and keep its rotation
+      window instead of treating an outage as "no neighbours".
     """
     if pool not in RECOMMENDATION_POOLS:
         raise SemanticScholarFieldError(f"Unknown recommendations pool {pool!r}")
     seed = (seed_id or "").strip()
     if not seed:
         return []
-    resp = get_source_http_client("semantic_scholar").get(
-        _FORPAPER_URL.format(seed),
-        params={
-            "fields": project_fields("recommendations.forpaper", fields),
-            "limit": max(1, min(int(limit or 20), 100)),
-            "from": pool,
-        },
-        timeout=15,
-    )
-    if resp.status_code in (400, 404):
-        log_contract_error("/recommendations/v1/papers/forpaper", resp, context=f"seed={seed} pool={pool}")
-        return []
-    if resp.status_code != 200:
-        raise RuntimeError(f"S2 recommendations HTTP {resp.status_code} for {seed} (pool {pool})")
-    return (resp.json() or {}).get("recommendedPapers") or []
+    try:
+        payload = request_json(
+            get_source_http_client("semantic_scholar"),
+            _FORPAPER_URL.format(seed),
+            source="semantic_scholar",
+            what=f"S2 recommendations for {seed} (pool {pool})",
+            params={
+                "fields": project_fields("recommendations.forpaper", fields),
+                "limit": max(1, min(int(limit or 20), 100)),
+                "from": pool,
+            },
+            timeout=15,
+            miss_statuses=(),
+            on_error_response=lambda resp: log_contract_error(
+                "/recommendations/v1/papers/forpaper", resp, context=f"seed={seed} pool={pool}"
+            ),
+        )
+    except SourceRequestError as exc:
+        # A 400 or 404 is S2's answer that it cannot use this seed: no rows.
+        if exc.status_code in (400, 404):
+            return []
+        raise
+    return (payload or {}).get("recommendedPapers") or []
 
 
 def recommend_for_paper(
@@ -1243,15 +1252,10 @@ def recommend_for_paper(
     """Related papers for one seed as ALMa candidate dicts (same shape as `search_papers`).
 
     A thin adapter over `fetch_recommended_papers`; the caller names the pool.
-    A failed call is logged and answers no candidates.
+    A failed call raises `SourceRequestError` (``provider_lookup`` reads it as
+    no answer), never an empty list that would read as "no neighbours".
     """
-    try:
-        papers = fetch_recommended_papers(seed_id, pool=pool, fields=fields, limit=limit)
-    except SemanticScholarFieldError:
-        raise
-    except Exception as exc:
-        logger.warning("Semantic Scholar recommend-for-paper failed: %s", exc)
-        return []
+    papers = fetch_recommended_papers(seed_id, pool=pool, fields=fields, limit=limit)
 
     results: list[dict] = []
     total = max(len(papers), 1)
