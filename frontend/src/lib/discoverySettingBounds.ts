@@ -16,7 +16,6 @@ export const DISCOVERY_SETTING_BOUNDS = {
   'weights.feedback_adj': { min: 0, max: 1 },
   'weights.preference_affinity': { min: 0, max: 1 },
   'limits.min_score': { min: 0, max: 100 },
-  'limits.lane_deadline_seconds': { min: 5, max: 300 },
   'schedule.refresh_interval_hours': { min: 0, max: 168 },
   'schedule.feed_refresh_interval_hours': { min: 0, max: 168 },
   'monitor_defaults.author_per_refresh': { min: 1, max: 100 },

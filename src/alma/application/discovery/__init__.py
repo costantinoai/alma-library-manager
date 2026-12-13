@@ -191,6 +191,16 @@ logger = logging.getLogger(__name__)
 # CPU contention rather than pathological work in one lane.
 _LENS_REFRESH_GATE = Lock()
 
+#: Seconds one retrieval lane may take before the refresh builds the deck
+#: without it: a five-minute cap. Every lane is a LOCAL read (network
+#: collection belongs to scheduled maintenance), so this only stops
+#: pathological computation. A short cap bound the deck instead: at 8 s the
+#: external lane, waiting on the shared preference profile (7.8 s), was cut on
+#: every refresh; at 60 s a Raspberry Pi under load lost its graph and
+#: offline-frontier lanes (70-120 s). The profile is now finished before the
+#: lane clocks start.
+LANE_DEADLINE_S = 300.0
+
 # ---------------------------------------------------------------------------
 # Scoring cache — library-derived artifacts that are stable between refreshes
 # ---------------------------------------------------------------------------
@@ -673,11 +683,6 @@ def _refresh_lens_recommendations(
             lane_computed[lane_name].set()
 
     lane_label_by_name = {name: label for name, label, _ in lane_specs}
-    # A backstop against pathological local computation, not a normal budget —
-    # and a setting, because when it was a hardcoded 8.0 it silently became the
-    # binding constraint on the external lane. Read through the canonical
-    # settings reader; there is exactly one of those.
-    lane_deadline_s = bounded_float(scoring_settings, "limits.lane_deadline_seconds")
 
     lost_lanes: list[dict[str, str]] = []
 
@@ -723,7 +728,7 @@ def _refresh_lens_recommendations(
     try:
         for name, label, fn in lane_specs:
             lane_pool.submit(_run_lane_with_conn, name, label, fn)
-        deadline = perf_counter() + lane_deadline_s
+        deadline = perf_counter() + LANE_DEADLINE_S
         for name, _label, _fn in lane_specs:
             lane_computed[name].wait(timeout=max(0.0, deadline - perf_counter()))
         for name, _label, _fn in lane_specs:
@@ -753,7 +758,7 @@ def _refresh_lens_recommendations(
                 lane_abandoned[name].set()
                 _fail_lane_subtask(
                     name,
-                    f"exceeded the {lane_deadline_s:.0f}s local-read deadline "
+                    f"exceeded the {LANE_DEADLINE_S:.0f}s local-read deadline "
                     f"and was abandoned; this deck was built WITHOUT it",
                 )
                 lane_results[name] = empty_result

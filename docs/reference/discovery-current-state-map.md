@@ -275,7 +275,7 @@ refresh" means the key changes the active pipeline.
 | `recommendation_mode` | `application/discovery/mode_policy.py` (edge share, branch temperature) | Yes |
 | `weights.*` | `application/discovery/ranker.py:626` | Yes, global (D92-01) |
 | `limits.min_score` | `application/discovery/__init__.py:1466` | Yes |
-| `limits.lane_deadline_seconds` | `application/discovery/__init__.py:570` | Yes; absent from the settings route |
+| `LANE_DEADLINE_S` (constant, 300 s) | `application/discovery/__init__.py` | Yes |
 | `RECENCY_WINDOW_YEARS` (constant, 10) | `discovery/scoring.py` | Yes |
 | `schedule.refresh_enabled`, `refresh_interval_hours` | `api/scheduler.py:1680`, `api/scheduler.py:1687`, `api/scheduler.py:1740` | Scheduling only |
 | `SIMILARITY_CACHE_TTL_HOURS` (constant, 24 h) | `api/routes/discovery.py` | Similar search only |

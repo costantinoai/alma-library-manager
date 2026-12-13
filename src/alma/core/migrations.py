@@ -2702,6 +2702,16 @@ def _m_0090_auto_repair_master(conn: sqlite3.Connection) -> None:
     )
 
 
+def _m_0091_drop_lane_deadline_setting(conn: sqlite3.Connection) -> None:
+    """Delete the stored ``limits.lane_deadline_seconds``; the lane cap is a constant.
+
+    ``discovery.LANE_DEADLINE_S`` (300 s) is the one value; no code reads the key.
+    """
+    if not table_exists(conn, "discovery_settings"):
+        return
+    conn.execute("DELETE FROM discovery_settings WHERE key = 'limits.lane_deadline_seconds'")
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "papers_columns", _m_0001_papers_columns),
     (2, "papers_status_relabels", _m_0002_papers_status_relabels),
@@ -2793,6 +2803,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (88, "drop_ai_python_env", _m_0088_drop_ai_python_env),
     (89, "drop_preprint_server_switches", _m_0089_drop_preprint_server_switches),
     (90, "auto_repair_master", _m_0090_auto_repair_master),
+    (91, "drop_lane_deadline_setting", _m_0091_drop_lane_deadline_setting),
 ]
 
 #: The schema version a fully-migrated (or freshly-bootstrapped) DB carries.

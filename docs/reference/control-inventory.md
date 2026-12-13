@@ -69,7 +69,6 @@ Stored as text in the SQLite table `discovery_settings`, seeded from `DISCOVERY_
 | Control | Defined in | Default | Read by | Controls | Calibrate | Exposed | Status |
 |---|---|---|---|---|---|---|---|
 | `limits.min_score` | `src/alma/discovery/defaults.py` | `0` | `_refresh_lens_recommendations` | Drops candidates scoring below it before the slate is built, so a deck can come out shorter. | Refresh summary: raise if the tail of a deck is off-topic. 0 keeps everything. | Settings: Discovery Settings, Limits (Advanced) | live |
-| `limits.lane_deadline_seconds` | `src/alma/discovery/defaults.py` | `180` | `_refresh_lens_recommendations`, clamped to 5 to 300 | Seconds one retrieval lane may run before the refresh builds the deck without it. | Refresh summary: raise if lanes are logged as cut. It is a backstop, it should never fire. | nowhere | live |
 
 ### Branches
 
@@ -443,6 +442,7 @@ Registered in `setup_scheduler`. Network jobs also pass `scheduled_network_refus
 |---|---|---|---|---|---|---|---|
 | `MAX_CANDIDATES_PER_STRATEGY` | `src/alma/discovery/engine.py` | `20` | `_discover_similar_with_meta_and_conn` | Candidates pulled per channel per seed by Discover Similar only. Lens refreshes do not read it. Constant since the settings audit of 2026-12-13 (was a Discovery setting; migration 86 deletes stored values). | Job result: channel `fetched` counts. | nowhere | live |
 | `MAX_ACTIVE_BRANCHES_FOR_RETRIEVAL` | `src/alma/application/discovery/retrieval/external.py` | `4` | `_retrieve_external_channel` | How many active branches run frontier searches, pinned first, then by score. Probing branches sit outside it. Constant since the settings audit of 2026-12-13 (was a Discovery setting; migration 86 deletes stored values). | Refresh summary: `lane_runs` by branch; Branch panel coverage. | nowhere | live |
+| `LANE_DEADLINE_S` | `src/alma/application/discovery/__init__.py` | `300.0` | `_refresh_lens_recommendations` | Seconds one retrieval lane may run before the refresh builds the deck without it: a five-minute cap. Was the setting `limits.lane_deadline_seconds`; migration 91 deletes stored values. | Refresh summary: lanes logged as cut. It is a backstop, it should never fire. | nowhere | live |
 | `SIMILARITY_CACHE_TTL_HOURS` | `src/alma/api/routes/discovery.py` | `24` | `_write_similarity_cache` | How long Discover Similar results stay cached. A search that a source did not answer is not cached. Constant since the settings audit of 2026-12-13 (was a Discovery setting; migration 86 deletes stored values). | no measure | nowhere | live |
 | `DEFAULT_CHANNEL_WEIGHTS` | `src/alma/application/discovery/lens_crud.py` | see source | `default_channel_weights` | Starting lens channel weights by context. They move no score: see `weights` under per-lens controls. | no measure | nowhere | no-op |
 | `_MAX_TOPIC_QUERIES` | `src/alma/application/discovery/retrieval/lexical.py` | `8` | `_lexical_query_terms` | Lexical searches per refresh. | Refresh summary. | nowhere | live |

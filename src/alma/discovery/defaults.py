@@ -63,18 +63,6 @@ DISCOVERY_SETTINGS_DEFAULTS: dict[str, str] = {
     # genuinely relevant neighbours run out. 0 = keep everything (legacy
     # behaviour); raise it to tighten the relevance floor.
     "limits.min_score": "0",
-    # Seconds a single retrieval lane may take before the refresh gives up on
-    # it and builds the deck without it. Every lane is a LOCAL read (network
-    # collection belongs to scheduled maintenance), so this is a backstop
-    # against pathological computation, not a normal budget.
-    #
-    # It was a hardcoded 8.0 and that made it a binding constraint rather than
-    # a backstop: the external lane waits on the shared preference profile,
-    # which took 7.8 s, so external was cut on EVERY refresh and the deck
-    # silently lost a whole retrieval family (measured 2026-07-27). The profile
-    # is now a prerequisite completed before lane clocks begin. 180 s leaves
-    # cold-start headroom while remaining a finite pathological-work backstop.
-    "limits.lane_deadline_seconds": "180",
     "sources.europe_pmc.enabled": "true",
     "monitor_defaults.author_per_refresh": "20",
     "monitor_defaults.search_limit": "15",
@@ -105,7 +93,6 @@ DISCOVERY_SETTINGS_DEFAULTS: dict[str, str] = {
 DISCOVERY_SETTING_BOUNDS: dict[str, tuple[float, float]] = {
     **{f"weights.{key}": (0.0, 1.0) for key in DEFAULT_SIGNAL_WEIGHTS},
     "limits.min_score": (0, 100),
-    "limits.lane_deadline_seconds": (5, 300),
     "schedule.refresh_interval_hours": (0, 168),
     "schedule.feed_refresh_interval_hours": (0, 168),
     "monitor_defaults.author_per_refresh": (1, 100),
