@@ -29,7 +29,7 @@ from typing import Any
 # similarity_score`); it is a re-export, not a second implementation.
 from alma.core.author_names import parse_author_names
 from alma.core.scoring_math import calibrate_similarity_score  # noqa: F401
-from alma.core.sql_helpers import standalone_paper_sql_for_db
+from alma.core.sql_helpers import is_missing_table, standalone_paper_sql_for_db
 from alma.core.vector_blob import cosine_similarity as _cosine_similarity_np
 
 logger = logging.getLogger(__name__)
@@ -138,7 +138,9 @@ def has_active_embeddings(conn: sqlite3.Connection, *, min_count: int = 1) -> bo
         ).fetchone()
         count = int((row["c"] if row else 0) or 0)
         return count >= max(1, int(min_count or 1))
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return False
 
 
@@ -373,43 +375,38 @@ def compute_topic_overlap(
     # single dot product into that matrix, and the argmax-with-threshold
     # logic is preserved.
     if unmatched and conn is not None:
-        try:
-            if provider is _PROVIDER_UNSET:
-                from alma.ai.providers import get_active_provider
-                provider = get_active_provider(conn)
-            if provider is not None:
-                local_ut_embs: dict[str, numpy.ndarray | None]
-                if user_topic_embeddings is not None:
-                    local_ut_embs = user_topic_embeddings
-                else:
-                    local_ut_embs = {
-                        ut: _get_topic_embedding(provider, ut)
-                        for ut in user_topics
-                    }
-                stacked = _get_or_build_user_topic_matrix(local_ut_embs, user_topics)
-                if stacked is not None:
-                    ut_matrix, ut_weights = stacked
-                    # F1: embed every unmatched term in ONE batched forward
-                    # before the loop, so each `_get_topic_embedding` below is
-                    # a cache hit instead of a single-item SPECTER2 inference.
-                    _batch_warm_topic_embeddings(provider, [t for t, _ in unmatched])
-                    for term, relevance in unmatched:
-                        term_emb = _get_topic_embedding(provider, term)
-                        if term_emb is None:
-                            continue
-                        # Cosine vs every user-topic in one matmul.
-                        term_norm = float(np.linalg.norm(term_emb))
-                        if term_norm <= 0.0:
-                            continue
-                        sims = (ut_matrix @ term_emb) / term_norm
-                        best_idx = int(np.argmax(sims))
-                        best_sim = float(sims[best_idx])
-                        if best_sim >= 0.6:
-                            best_weight = ut_weights[best_idx]
-                            semantic_match = (best_sim - 0.6) / 0.4  # 0→1
-                            score += best_weight * relevance * semantic_match
-        except Exception:
-            pass
+        if provider is _PROVIDER_UNSET:
+            from alma.ai.providers import get_active_provider
+
+            provider = get_active_provider(conn)
+        if provider is not None:
+            local_ut_embs: dict[str, numpy.ndarray | None]
+            if user_topic_embeddings is not None:
+                local_ut_embs = user_topic_embeddings
+            else:
+                local_ut_embs = {ut: _get_topic_embedding(provider, ut) for ut in user_topics}
+            stacked = _get_or_build_user_topic_matrix(local_ut_embs, user_topics)
+            if stacked is not None:
+                ut_matrix, ut_weights = stacked
+                # F1: embed every unmatched term in ONE batched forward
+                # before the loop, so each `_get_topic_embedding` below is
+                # a cache hit instead of a single-item SPECTER2 inference.
+                _batch_warm_topic_embeddings(provider, [t for t, _ in unmatched])
+                for term, relevance in unmatched:
+                    term_emb = _get_topic_embedding(provider, term)
+                    if term_emb is None:
+                        continue
+                    # Cosine vs every user-topic in one matmul.
+                    term_norm = float(np.linalg.norm(term_emb))
+                    if term_norm <= 0.0:
+                        continue
+                    sims = (ut_matrix @ term_emb) / term_norm
+                    best_idx = int(np.argmax(sims))
+                    best_sim = float(sims[best_idx])
+                    if best_sim >= 0.6:
+                        best_weight = ut_weights[best_idx]
+                        semantic_match = (best_sim - 0.6) / 0.4  # 0→1
+                        score += best_weight * relevance * semantic_match
 
     return score / total_relevance if total_relevance > 0 else 0.0
 
@@ -447,10 +444,7 @@ def _get_or_build_user_topic_matrix(
         out = None
     else:
         out = (np.stack(rows, axis=0), np.asarray(weights, dtype=np.float32))
-    try:
-        user_topic_embeddings[cache_key] = out  # type: ignore[assignment]
-    except Exception:
-        pass
+    user_topic_embeddings[cache_key] = out  # type: ignore[assignment]
     return out
 
 
@@ -578,8 +572,10 @@ def _get_topic_embedding(provider, term: str) -> numpy.ndarray | None:
             _topic_embedding_cache[term] = emb
             _note_new_topic_vectors(1)
             return emb
-    except Exception:
-        pass
+    except Exception as exc:
+        # Pluggable provider, open failure set: the term stays unmatched
+        # (lexical match only) and the warning says why.
+        logger.warning("Topic embedding of %r failed: %s", term, exc)
     _topic_embedding_cache[term] = None
     return None
 
@@ -621,7 +617,10 @@ def _batch_warm_topic_embeddings(provider, terms: list[str]) -> None:
         chunk = pending[chunk_start:chunk_start + 256]
         try:
             embeddings = provider.embed(chunk)
-        except Exception:
+        except Exception as exc:
+            # The provider is pluggable, so its failure set is open. The terms
+            # stay unmatched (lexical match only) and the warning says why.
+            logger.warning("Topic embedding of %d term(s) failed: %s", len(chunk), exc)
             embeddings = []
         if not embeddings:
             for term in chunk:
@@ -633,7 +632,10 @@ def _batch_warm_topic_embeddings(provider, terms: list[str]) -> None:
                 try:
                     _topic_embedding_cache[term] = np.array(vec, dtype=np.float32)
                     added += 1
-                except Exception:
+                except ValueError as exc:
+                    logger.warning(
+                        "Topic vector for %r is not numeric; term left unmatched: %s", term, exc
+                    )
                     _topic_embedding_cache[term] = None
             else:
                 _topic_embedding_cache[term] = None
@@ -643,10 +645,7 @@ def _batch_warm_topic_embeddings(provider, terms: list[str]) -> None:
 def _normalize_embedding_vector(vec: numpy.ndarray | None) -> numpy.ndarray | None:
     if vec is None:
         return None
-    try:
-        norm = float(np.linalg.norm(vec))
-    except Exception:
-        return None
+    norm = float(np.linalg.norm(vec))
     if not np.isfinite(norm) or norm <= 0.0:
         return None
     return (vec / norm).astype(np.float32)
@@ -741,7 +740,9 @@ def _load_publication_topic_terms(
             """,
             (paper_id, max(1, int(limit or 8))),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return []
     return [str(row["topic_name"] or "").strip() for row in rows if str(row["topic_name"] or "").strip()]
 
@@ -828,7 +829,9 @@ def get_active_embedding_model(conn: sqlite3.Connection) -> str:
         row = conn.execute(
             "SELECT value FROM discovery_settings WHERE key = 'embedding_model'"
         ).fetchone()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         row = None
     raw = ""
     if row is not None:

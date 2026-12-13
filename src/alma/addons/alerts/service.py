@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import uuid
 from datetime import datetime, timedelta
@@ -12,6 +13,8 @@ from alma.core.db_write import write_section
 from alma.core.redaction import redact_sensitive_text
 from alma.core.sql_helpers import standalone_paper_sql, table_exists
 from alma.core.time import utcnow
+
+logger = logging.getLogger(__name__)
 
 VALID_RULE_TYPES = {
     "author",
@@ -361,195 +364,42 @@ def list_alert_templates(db: sqlite3.Connection) -> list[dict]:
         return []
     templates: list[dict[str, Any]] = []
 
-    try:
-        from alma.application import feed_monitors as monitor_app
+    from alma.application import feed_monitors as monitor_app
 
-        author_monitor_templates: list[dict[str, Any]] = []
-        for monitor in monitor_app.list_feed_monitors(db):
-            last_result = (
-                monitor.get("last_result") if isinstance(monitor.get("last_result"), dict) else {}
-            )
-            items_created = int(last_result.get("items_created") or 0)
-            papers_found = int(last_result.get("papers_found") or 0)
-            if monitor.get("health") != "ready" or items_created <= 0:
-                continue
-            if str(monitor.get("monitor_type") or "") == "author" and monitor.get("author_id"):
-                author_monitor_templates.append(
-                    {
-                        "key": f"author:{monitor['author_id']}",
-                        "category": "author",
-                        "title": f"Author watch for {monitor['label']}",
-                        "description": "Create a weekly digest for one monitored author.",
-                        "rationale": f"{monitor['label']} most recently produced {items_created} new items.",
-                        "metrics": {
-                            "items_created": items_created,
-                            "papers_found": papers_found,
-                            "health": monitor.get("health"),
-                        },
-                        "rule": {
-                            "name": f"Author watch: {monitor['label']}",
-                            "rule_type": "author",
-                            "rule_config": {
-                                "author_id": monitor["author_id"],
-                                "openalex_id": monitor.get("openalex_id"),
-                            },
-                            "channels": [],
-                            "enabled": True,
-                        },
-                        "alert": {
-                            "name": f"Weekly author watch: {monitor['label']}",
-                            "channels": delivery_channels,
-                            "schedule": "weekly",
-                            "schedule_config": {"day": "monday", "time": "09:00"},
-                            "format": "text",
-                            "enabled": True,
-                        },
-                    }
-                )
-                continue
-            templates.append(
+    author_monitor_templates: list[dict[str, Any]] = []
+    for monitor in monitor_app.list_feed_monitors(db):
+        last_result = (
+            monitor.get("last_result") if isinstance(monitor.get("last_result"), dict) else {}
+        )
+        items_created = int(last_result.get("items_created") or 0)
+        papers_found = int(last_result.get("papers_found") or 0)
+        if monitor.get("health") != "ready" or items_created <= 0:
+            continue
+        if str(monitor.get("monitor_type") or "") == "author" and monitor.get("author_id"):
+            author_monitor_templates.append(
                 {
-                    "key": f"feed-monitor:{monitor['id']}",
-                    "category": "feed_monitor",
-                    "title": f"Monitor digest for {monitor['label']}",
-                    "description": "Create a daily digest for one productive Feed monitor.",
-                    "rationale": f"{monitor['label']} most recently produced {items_created} new items from {papers_found} retrieved papers.",
+                    "key": f"author:{monitor['author_id']}",
+                    "category": "author",
+                    "title": f"Author watch for {monitor['label']}",
+                    "description": "Create a weekly digest for one monitored author.",
+                    "rationale": f"{monitor['label']} most recently produced {items_created} new items.",
                     "metrics": {
                         "items_created": items_created,
                         "papers_found": papers_found,
                         "health": monitor.get("health"),
                     },
                     "rule": {
-                        "name": f"Feed monitor: {monitor['label']}",
-                        "rule_type": "feed_monitor",
+                        "name": f"Author watch: {monitor['label']}",
+                        "rule_type": "author",
                         "rule_config": {
-                            "monitor_id": monitor["id"],
-                            "include_statuses": ["new"],
-                            "lookback_days": 14,
+                            "author_id": monitor["author_id"],
+                            "openalex_id": monitor.get("openalex_id"),
                         },
                         "channels": [],
                         "enabled": True,
                     },
                     "alert": {
-                        "name": f"Daily monitor digest: {monitor['label']}",
-                        "channels": delivery_channels,
-                        "schedule": "daily",
-                        "schedule_config": {"time": "09:00"},
-                        "format": "text",
-                        "enabled": True,
-                    },
-                }
-            )
-        templates.extend(author_monitor_templates[:3])
-    except Exception:
-        pass
-
-    try:
-        collection_rows = db.execute(
-            f"""
-            SELECT
-                c.id,
-                c.name,
-                COUNT(p.id) AS item_count,
-                ROUND(COALESCE(AVG(CASE WHEN p.rating > 0 THEN p.rating END), 0), 2) AS avg_rating
-            FROM collections c
-            LEFT JOIN collection_items ci ON ci.collection_id = c.id
-            LEFT JOIN papers p ON p.id = ci.paper_id AND p.status = 'library'
-              AND {standalone_paper_sql("p")}
-            GROUP BY c.id, c.name
-            HAVING COUNT(p.id) > 0
-            ORDER BY item_count DESC, avg_rating DESC, lower(c.name)
-            LIMIT 3
-            """
-        ).fetchall()
-        for row in collection_rows:
-            item_count = int(row["item_count"] or 0)
-            templates.append(
-                {
-                    "key": f"collection:{row['id']}",
-                    "category": "collection",
-                    "title": f"Collection watch for {row['name']}",
-                    "description": "Create a digest grounded in one curated collection.",
-                    "rationale": f"{row['name']} currently contains {item_count} papers and can anchor a recurring collection-specific watch.",
-                    "metrics": {
-                        "item_count": item_count,
-                        "avg_rating": float(row["avg_rating"] or 0.0),
-                    },
-                    "rule": {
-                        "name": f"Collection watch: {row['name']}",
-                        "rule_type": "collection",
-                        "rule_config": {
-                            "collection_id": row["id"],
-                        },
-                        "channels": [],
-                        "enabled": True,
-                    },
-                    "alert": {
-                        "name": f"Weekly collection watch: {row['name']}",
-                        "channels": delivery_channels,
-                        "schedule": "weekly",
-                        "schedule_config": {"day": "friday", "time": "10:00"},
-                        "format": "text",
-                        "enabled": True,
-                    },
-                }
-            )
-    except Exception:
-        pass
-
-    try:
-        branch_rows = db.execute(
-            f"""
-            SELECT
-                COALESCE(NULLIF(r.branch_id, ''), NULL) AS branch_id,
-                COALESCE(NULLIF(r.branch_label, ''), NULL) AS branch_label,
-                COUNT(*) AS count,
-                COALESCE(SUM(CASE WHEN r.user_action = 'like' THEN 1 ELSE 0 END), 0) AS liked,
-                COALESCE(SUM(CASE WHEN r.user_action = 'dismiss' THEN 1 ELSE 0 END), 0) AS dismissed
-            FROM recommendations r
-            JOIN papers p ON p.id = r.paper_id
-            WHERE (COALESCE(r.branch_id, '') <> '' OR COALESCE(r.branch_label, '') <> '')
-              AND {standalone_paper_sql("p")}
-            GROUP BY COALESCE(NULLIF(r.branch_id, ''), NULL), COALESCE(NULLIF(r.branch_label, ''), NULL)
-            ORDER BY liked DESC, count DESC
-            LIMIT 4
-            """
-        ).fetchall()
-        for row in branch_rows:
-            count = int(row["count"] or 0)
-            liked = int(row["liked"] or 0)
-            dismissed = int(row["dismissed"] or 0)
-            engagement = round((liked + dismissed) / count, 3) if count else 0.0
-            if count < 3 or engagement < 0.2:
-                continue
-            branch_id = str(row["branch_id"] or "").strip()
-            branch_label = str(row["branch_label"] or branch_id or "Branch").strip() or "Branch"
-            templates.append(
-                {
-                    "key": f"branch:{branch_id or branch_label}",
-                    "category": "branch",
-                    "title": f"Branch watch for {branch_label}",
-                    "description": "Create a weekly digest for a branch that is already generating engagement.",
-                    "rationale": f"{branch_label} has {count} recommendations with {(engagement * 100):.0f}% engagement.",
-                    "metrics": {
-                        "count": count,
-                        "liked": liked,
-                        "dismissed": dismissed,
-                        "engagement_rate": engagement,
-                    },
-                    "rule": {
-                        "name": f"Branch watch: {branch_label}",
-                        "rule_type": "branch",
-                        "rule_config": {
-                            "branch_id": branch_id,
-                            "branch_label": branch_label,
-                            "min_score": 0.55,
-                        },
-                        "channels": [],
-                        "enabled": True,
-                    },
-                    "alert": {
-                        "name": f"Weekly branch watch: {branch_label}",
+                        "name": f"Weekly author watch: {monitor['label']}",
                         "channels": delivery_channels,
                         "schedule": "weekly",
                         "schedule_config": {"day": "monday", "time": "09:00"},
@@ -558,8 +408,148 @@ def list_alert_templates(db: sqlite3.Connection) -> list[dict]:
                     },
                 }
             )
-    except Exception:
-        pass
+            continue
+        templates.append(
+            {
+                "key": f"feed-monitor:{monitor['id']}",
+                "category": "feed_monitor",
+                "title": f"Monitor digest for {monitor['label']}",
+                "description": "Create a daily digest for one productive Feed monitor.",
+                "rationale": f"{monitor['label']} most recently produced {items_created} new items from {papers_found} retrieved papers.",
+                "metrics": {
+                    "items_created": items_created,
+                    "papers_found": papers_found,
+                    "health": monitor.get("health"),
+                },
+                "rule": {
+                    "name": f"Feed monitor: {monitor['label']}",
+                    "rule_type": "feed_monitor",
+                    "rule_config": {
+                        "monitor_id": monitor["id"],
+                        "include_statuses": ["new"],
+                        "lookback_days": 14,
+                    },
+                    "channels": [],
+                    "enabled": True,
+                },
+                "alert": {
+                    "name": f"Daily monitor digest: {monitor['label']}",
+                    "channels": delivery_channels,
+                    "schedule": "daily",
+                    "schedule_config": {"time": "09:00"},
+                    "format": "text",
+                    "enabled": True,
+                },
+            }
+        )
+    templates.extend(author_monitor_templates[:3])
+
+    collection_rows = db.execute(f"""
+        SELECT
+            c.id,
+            c.name,
+            COUNT(p.id) AS item_count,
+            ROUND(COALESCE(AVG(CASE WHEN p.rating > 0 THEN p.rating END), 0), 2) AS avg_rating
+        FROM collections c
+        LEFT JOIN collection_items ci ON ci.collection_id = c.id
+        LEFT JOIN papers p ON p.id = ci.paper_id AND p.status = 'library'
+          AND {standalone_paper_sql("p")}
+        GROUP BY c.id, c.name
+        HAVING COUNT(p.id) > 0
+        ORDER BY item_count DESC, avg_rating DESC, lower(c.name)
+        LIMIT 3
+        """).fetchall()
+    for row in collection_rows:
+        item_count = int(row["item_count"] or 0)
+        templates.append(
+            {
+                "key": f"collection:{row['id']}",
+                "category": "collection",
+                "title": f"Collection watch for {row['name']}",
+                "description": "Create a digest grounded in one curated collection.",
+                "rationale": f"{row['name']} currently contains {item_count} papers and can anchor a recurring collection-specific watch.",
+                "metrics": {
+                    "item_count": item_count,
+                    "avg_rating": float(row["avg_rating"] or 0.0),
+                },
+                "rule": {
+                    "name": f"Collection watch: {row['name']}",
+                    "rule_type": "collection",
+                    "rule_config": {
+                        "collection_id": row["id"],
+                    },
+                    "channels": [],
+                    "enabled": True,
+                },
+                "alert": {
+                    "name": f"Weekly collection watch: {row['name']}",
+                    "channels": delivery_channels,
+                    "schedule": "weekly",
+                    "schedule_config": {"day": "friday", "time": "10:00"},
+                    "format": "text",
+                    "enabled": True,
+                },
+            }
+        )
+
+    branch_rows = db.execute(f"""
+        SELECT
+            COALESCE(NULLIF(r.branch_id, ''), NULL) AS branch_id,
+            COALESCE(NULLIF(r.branch_label, ''), NULL) AS branch_label,
+            COUNT(*) AS count,
+            COALESCE(SUM(CASE WHEN r.user_action = 'like' THEN 1 ELSE 0 END), 0) AS liked,
+            COALESCE(SUM(CASE WHEN r.user_action = 'dismiss' THEN 1 ELSE 0 END), 0) AS dismissed
+        FROM recommendations r
+        JOIN papers p ON p.id = r.paper_id
+        WHERE (COALESCE(r.branch_id, '') <> '' OR COALESCE(r.branch_label, '') <> '')
+          AND {standalone_paper_sql("p")}
+        GROUP BY COALESCE(NULLIF(r.branch_id, ''), NULL), COALESCE(NULLIF(r.branch_label, ''), NULL)
+        ORDER BY liked DESC, count DESC
+        LIMIT 4
+        """).fetchall()
+    for row in branch_rows:
+        count = int(row["count"] or 0)
+        liked = int(row["liked"] or 0)
+        dismissed = int(row["dismissed"] or 0)
+        engagement = round((liked + dismissed) / count, 3) if count else 0.0
+        if count < 3 or engagement < 0.2:
+            continue
+        branch_id = str(row["branch_id"] or "").strip()
+        branch_label = str(row["branch_label"] or branch_id or "Branch").strip() or "Branch"
+        templates.append(
+            {
+                "key": f"branch:{branch_id or branch_label}",
+                "category": "branch",
+                "title": f"Branch watch for {branch_label}",
+                "description": "Create a weekly digest for a branch that is already generating engagement.",
+                "rationale": f"{branch_label} has {count} recommendations with {(engagement * 100):.0f}% engagement.",
+                "metrics": {
+                    "count": count,
+                    "liked": liked,
+                    "dismissed": dismissed,
+                    "engagement_rate": engagement,
+                },
+                "rule": {
+                    "name": f"Branch watch: {branch_label}",
+                    "rule_type": "branch",
+                    "rule_config": {
+                        "branch_id": branch_id,
+                        "branch_label": branch_label,
+                        "min_score": 0.55,
+                    },
+                    "channels": [],
+                    "enabled": True,
+                },
+                "alert": {
+                    "name": f"Weekly branch watch: {branch_label}",
+                    "channels": delivery_channels,
+                    "schedule": "weekly",
+                    "schedule_config": {"day": "monday", "time": "09:00"},
+                    "format": "text",
+                    "enabled": True,
+                },
+            }
+        )
 
     # D2: saving a paper is NOT a reading chore. The `queued` reading-state and the
     # derived `untriaged` backlog were removed ("saved means saved"), so this
@@ -677,10 +667,17 @@ _WEEKDAYS = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 
 
 
 def _parse_schedule_time(raw: str) -> tuple[int, int]:
+    """Hour and minute of an ``HH:MM`` slot, clamped to a valid clock time.
+
+    A value that is not ``HH:MM`` runs at the shipped 09:00 slot and logs a
+    warning naming it, so one bad alert row neither stops the sweep nor
+    changes its time without a trace.
+    """
     try:
         hour_s, minute_s = raw.strip().split(":", 1)
         return max(0, min(23, int(hour_s))), max(0, min(59, int(minute_s)))
-    except Exception:
+    except ValueError:
+        logger.warning("Alert schedule time %r is not HH:MM; using 09:00", raw)
         return 9, 0
 
 
@@ -1635,5 +1632,8 @@ def _loads(value: str | None) -> object | None:
         return None
     try:
         return json.loads(value)
-    except Exception:
+    except ValueError:
+        # A stored JSON column that does not parse reads as unset; the warning
+        # names it so a corrupt row is visible instead of silently empty.
+        logger.warning("Alert JSON column does not parse; read as unset: %.80r", value)
         return None

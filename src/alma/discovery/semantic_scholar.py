@@ -142,7 +142,7 @@ _FIELD_CONTRACT_MARKER = "unrecognized or unsupported fields"
 def _response_detail(resp: Any) -> str:
     try:
         return str(resp.json())[:300]
-    except Exception:
+    except ValueError:  # not JSON: the raw text is the detail
         return (getattr(resp, "text", "") or "")[:300]
 
 
@@ -420,7 +420,7 @@ def _is_response_too_large(resp: Any) -> bool:
         return False
     try:
         detail = str(resp.json()).lower()
-    except Exception:
+    except ValueError:  # not JSON: read the raw text
         detail = (getattr(resp, "text", "") or "").lower()
     return "10 mb" in detail or "too large" in detail or "response size" in detail
 
@@ -658,7 +658,7 @@ def _resilient_batch(
         if resp.status_code == 200:
             try:
                 payload = resp.json()
-            except Exception:
+            except ValueError:  # not JSON: handled below as a malformed answer
                 payload = None
             # S2 answers a batch with a JSON list in request order, one entry per
             # id: an object, or null when it has no such paper/author. Only that

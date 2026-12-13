@@ -11,6 +11,7 @@ import sqlite3
 from dataclasses import dataclass
 
 from alma.core.settings_helpers import upsert_discovery_setting
+from alma.core.sql_helpers import is_missing_table
 from alma.core.vector_blob import MODEL_DIMS
 
 logger = logging.getLogger(__name__)
@@ -117,8 +118,9 @@ def _read_setting(conn: sqlite3.Connection, key: str, default: str = "") -> str:
         ).fetchone()
         if row is not None:
             return row["value"] if isinstance(row, sqlite3.Row) else row[0]
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
     return default
 
 

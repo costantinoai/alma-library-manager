@@ -17,6 +17,7 @@ from alma.application.home_status import (
     provider_names,
     scalar,
 )
+from alma.core.sql_helpers import is_missing_table
 from alma.core.time import utcnow
 
 logger = logging.getLogger(__name__)
@@ -116,7 +117,9 @@ def _latest_delivery(
             params,
         ).fetchone()
         return dict(row) if row else None
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return None
 
 

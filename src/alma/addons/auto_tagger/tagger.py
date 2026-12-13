@@ -14,6 +14,7 @@ import logging
 import sqlite3
 
 from alma.core.db_write import write_section
+from alma.core.sql_helpers import is_missing_table
 from alma.core.time import utcnow
 
 logger = logging.getLogger(__name__)
@@ -46,7 +47,9 @@ def _get_existing_tags(
             (paper_id,),
         ).fetchall()
         return {row["tag_id"] for row in rows}
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return set()
 
 
@@ -81,7 +84,9 @@ def _embedding_based_suggestions(
             "WHERE paper_id = ? AND model = ?",
             (paper_id, active_model),
         ).fetchone()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return []
 
     if target_row is None:
@@ -111,6 +116,8 @@ def _embedding_based_suggestions(
             (active_model,),
         ).fetchall()
     except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         logger.debug("Could not query tagged papers with embeddings: %s", exc)
         return []
 
@@ -140,7 +147,14 @@ def _embedding_based_suggestions(
                 continue
             emb = emb / emb_norm
             sim = float(np.dot(target_emb, emb))
-        except Exception:
+        except ValueError as exc:
+            # A blob that is not a whole float16 vector, or one of another
+            # dimension, cannot be compared; skip that paper and say so.
+            logger.warning(
+                "Auto-tagger skips paper %s: stored vector unreadable (%s)",
+                row["paper_id"],
+                exc,
+            )
             continue
 
         if sim <= 0.0:
@@ -277,6 +291,8 @@ def _tfidf_based_suggestions(
                         "source": "topic",
                     })
     except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         logger.debug("Topic-based suggestion query failed: %s", exc)
 
     # Strategy B: TF-IDF text similarity
@@ -343,6 +359,8 @@ def _tfidf_based_suggestions(
                         pass
 
         except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
             logger.debug("TF-IDF suggestion query failed: %s", exc)
 
     if not suggestions:

@@ -26,7 +26,7 @@ from alma.config import get_db_path
 from alma.core import addons
 from alma.core.db_write import run_write_unit, write_section
 from alma.core.operations.activity import record_foreground_action
-from alma.core.sql_helpers import standalone_paper_sql
+from alma.core.sql_helpers import is_missing_table, standalone_paper_sql
 from alma.core.sqlite_backup import online_sqlite_backup
 from alma.core.time import localnow, utcnow
 
@@ -252,12 +252,14 @@ def db_info(
         institutions_count = 0
         try:
             topics_count = db.execute("SELECT COUNT(*) AS c FROM publication_topics").fetchone()["c"]
-        except sqlite3.OperationalError:
-            pass
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
         try:
             institutions_count = db.execute("SELECT COUNT(*) AS c FROM publication_institutions").fetchone()["c"]
-        except sqlite3.OperationalError:
-            pass
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
 
         backups = _list_backups()
 

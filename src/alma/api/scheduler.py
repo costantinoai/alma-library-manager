@@ -43,6 +43,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from weakref import WeakValueDictionary
 
+from apscheduler.jobstores.base import JobLookupError
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
@@ -628,7 +629,9 @@ def _decode_status_cursor(cursor: str | None) -> tuple[str, str] | None:
         raw = base64.urlsafe_b64decode(cursor.encode("ascii")).decode("utf-8")
         updated_at, job_id = raw.split("|", 1)
         return (updated_at, job_id)
-    except Exception:
+    except ValueError:
+        # A cursor ALMa did not write (bad base64, text or shape): first page.
+        logger.warning("Activity cursor %r is not valid; starting from the first page", cursor)
         return None
 
 
@@ -643,7 +646,9 @@ def _decode_log_cursor(cursor: str | None) -> int | None:
     try:
         raw = base64.urlsafe_b64decode(cursor.encode("ascii")).decode("utf-8")
         return int(raw.strip())
-    except Exception:
+    except ValueError:
+        # A cursor ALMa did not write (bad base64, text or number): first page.
+        logger.warning("Log cursor %r is not valid; starting from the first page", cursor)
         return None
 
 
@@ -762,7 +767,11 @@ def _load_active_statuses_from_db(operation_key: str) -> list[dict]:
             return [_row_to_status(r) for r in rows]
         finally:
             conn.close()
-    except Exception:
+    except sqlite3.OperationalError as exc:
+        # No Activity table yet means no active job; a locked or broken store
+        # raises, so admission never reads it as "nothing running".
+        if not is_missing_table(exc):
+            raise
         return []
 
 
@@ -788,8 +797,11 @@ def _load_job_logs_from_db(job_id: str, limit: int = 100) -> list[dict]:
                         parsed = json.loads(r["data_json"])
                         if isinstance(parsed, dict):
                             data = parsed
-                    except Exception:
-                        pass
+                    except ValueError:
+                        logger.warning(
+                            "Log row of %s has unreadable data_json; shown without data",
+                            r["job_id"],
+                        )
                 out.append(
                     {
                         "job_id": r["job_id"],
@@ -803,7 +815,9 @@ def _load_job_logs_from_db(job_id: str, limit: int = 100) -> list[dict]:
             return out
         finally:
             conn.close()
-    except Exception:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return []
 
 
@@ -854,8 +868,11 @@ def _load_job_logs_page_from_db(
                         parsed = json.loads(r["data_json"])
                         if isinstance(parsed, dict):
                             data = parsed
-                    except Exception:
-                        pass
+                    except ValueError:
+                        logger.warning(
+                            "Log row of %s has unreadable data_json; shown without data",
+                            r["job_id"],
+                        )
                 out.append(
                     {
                         "job_id": r["job_id"],
@@ -869,7 +886,9 @@ def _load_job_logs_page_from_db(
             return (out, next_cursor, has_more)
         finally:
             conn.close()
-    except Exception:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return None
 
 
@@ -1277,8 +1296,8 @@ def register_interval_job(
     """
     try:
         sched.remove_job(job_id)
-    except Exception:
-        pass
+    except JobLookupError:
+        pass  # Not registered yet: nothing to replace.
     with _job_lock:
         _job_meta.pop(job_id, None)
 
@@ -1908,8 +1927,10 @@ def make_background_cancel_check(
         try:
             if original(job_id):
                 return True
-        except Exception:  # a cancel probe must never crash the sweep
-            pass
+        except sqlite3.Error as exc:
+            # The probe could not read the cancel flag; the sweep goes on and
+            # asks again on its next check.
+            logger.warning("Cancel probe for %s failed: %s", job_id, exc)
         if state["yielding"]:
             return True
         now = time.monotonic()
@@ -2959,7 +2980,8 @@ def scoring_calibration_refresh_periodic() -> dict:
             return {"status": "noop", "message": "Scoring calibration, outcome evaluation and Feed scores are current"}
         finally:
             conn.close()
-    except Exception as exc:  # noqa: BLE001 — advisory freshness, never kill the tick
+    except Exception as exc:
+        # Advisory freshness: any failure ends as a failed run with its reason.
         logger.warning("Scoring calibration freshness check failed: %s", exc)
         # The tick survives; its Activity row says it failed and why.
         return {"status": "failed", "message": f"Scoring calibration freshness check failed: {exc}"}
@@ -3167,7 +3189,8 @@ def run_db_housekeeping(conn: sqlite3.Connection, *, job_id: str | None = None) 
         from alma.application.pdfs.store import prune_orphan_files
 
         summary["pdf_files_pruned"] = prune_orphan_files(conn)
-    except Exception as exc:  # noqa: BLE001 — housekeeping must not fail on it
+    except (OSError, sqlite3.Error) as exc:
+        # Files only, no rows: a failed prune leaves orphans for the next run.
         logger.warning("PDF orphan prune skipped: %s", exc)
 
     # Incremental vacuum runs in autocommit and releases all currently-free

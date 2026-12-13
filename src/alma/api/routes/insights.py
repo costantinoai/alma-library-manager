@@ -2256,7 +2256,7 @@ def get_insights_diagnostics(
         )
 
         return compose_legacy_diagnostics_payload(db)
-    except Exception as exc:  # noqa: BLE001 — surface a 5xx with context
+    except Exception as exc:  # surfaced as a 5xx with context
         raise_internal("Failed to compute insights diagnostics", exc)
 
 

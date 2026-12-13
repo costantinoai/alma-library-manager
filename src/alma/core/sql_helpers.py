@@ -15,8 +15,6 @@ import json
 import sqlite3
 from collections.abc import Callable, Iterable
 
-from alma.core.components import not_component_sql
-
 #: Membership in a list of any length: `WHERE id {IN_ID_LIST}`, bound to `id_list(ids)`.
 IN_ID_LIST = "IN (SELECT value FROM json_each(?))"
 
@@ -129,6 +127,10 @@ def standalone_paper_sql(alias: str = "p", *, leading_and: bool = False) -> str:
     ``alias`` is the ``papers`` table alias; ``leading_and=True`` prepends
     ``" AND "`` for appending onto an existing ``WHERE``.
     """
+    # Local import: `core.components` and `core.paper_groups` import this
+    # module at load time, so it keeps no load-time alma import of its own.
+    from alma.core.components import not_component_sql
+
     clause = (
         f"{canonical_paper_filter(alias)} "
         f"AND COALESCE({alias}.parent_paper_id, '') = '' "

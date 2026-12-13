@@ -26,7 +26,7 @@ from typing import Any
 
 from alma.core.author_names import parse_author_names
 from alma.core.paper_groups import resolve_action_paper_id
-from alma.core.sql_helpers import standalone_paper_sql
+from alma.core.sql_helpers import is_missing_table, standalone_paper_sql
 from alma.core.time import utcnow
 
 logger = logging.getLogger(__name__)
@@ -174,7 +174,9 @@ def record_feedback(
                 ).fetchone()
                 if row is not None:
                     paper_target_id = resolve_action_paper_id(conn, str(row["id"] or ""))
-            except sqlite3.OperationalError:
+            except sqlite3.OperationalError as exc:
+                if not is_missing_table(exc):
+                    raise
                 paper_target_id = None
 
         # D11: stamp `source_bucket` on publication events so stats can
@@ -327,7 +329,9 @@ def _resolve_recommendation_target(
             """,
             (rid,),
         ).fetchone()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return None
 
 
@@ -392,8 +396,9 @@ def _resolve_source_breakdown(
                 name = str(row["name"] or "").strip()
                 if name:
                     resolved[str(row["id"])] = name
-        except sqlite3.OperationalError:
-            pass
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
 
     # Batch-resolve OpenAlex author/work IDs (A123, W123). OpenAlex IDs live
     # as full URLs in `authors.openalex_id`, so match the suffix with LIKE.
@@ -407,7 +412,9 @@ def _resolve_source_breakdown(
                 "SELECT name FROM authors WHERE openalex_id LIKE ? LIMIT 1",
                 (f"%{key}",),
             ).fetchone()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
             row = None
         if row is not None:
             name = str(row["name"] or "").strip()
@@ -445,7 +452,9 @@ def _resolve_author_label(conn: sqlite3.Connection, source_key: str) -> str | No
             ).fetchone()
         else:
             return None
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return None
     if row is None:
         return None
@@ -735,8 +744,9 @@ def _propagate_to_topics_and_authors(
                 _update_preference_profile(
                     conn, "topic", term, delta * propagation_weight
                 )
-    except Exception:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
 
     # Authors
     try:
@@ -750,8 +760,9 @@ def _propagate_to_topics_and_authors(
                 _update_preference_profile(
                     conn, "author", name, delta * propagation_weight
                 )
-    except Exception:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
 
 
 # ---------------------------------------------------------------------------
@@ -902,8 +913,9 @@ def compute_signal_stats(conn: sqlite3.Connection) -> dict:
             if bg_row:
                 stats["background_corpus_papers"] = int(bg_row["papers"] or 0)
                 stats["background_corpus_authors"] = int(bg_row["authors"] or 0)
-        except sqlite3.OperationalError:
-            pass
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
 
         avg_reaction = (sum(reaction_samples) / len(reaction_samples)) if reaction_samples else None
         median_reaction = _median(reaction_samples)
@@ -999,7 +1011,9 @@ def get_signal_results_summary(conn: sqlite3.Connection, days: int = 14) -> dict
             ORDER BY affinity_weight DESC
             """
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         pref_rows = []
 
     top_positive = []
@@ -1032,7 +1046,9 @@ def get_signal_results_summary(conn: sqlite3.Connection, days: int = 14) -> dict
             WHERE {standalone_paper_sql('p')}
             """
         ).fetchone()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         rec_outcome_row = None
 
     total = int(rec_outcome_row["total"] or 0) if rec_outcome_row else 0
@@ -1105,9 +1121,12 @@ def _safe_json_loads(raw: Any) -> dict[str, Any]:
         return {}
     try:
         parsed = json.loads(raw)
-        return parsed if isinstance(parsed, dict) else {}
-    except Exception:
+    except ValueError:
+        # Rows are written with json.dumps: one that does not parse is
+        # corrupt, read as empty and named in the log.
+        logger.warning("Feedback event JSON does not parse; read as empty: %.80r", raw)
         return {}
+    return parsed if isinstance(parsed, dict) else {}
 
 
 def _iter_feedback_events(conn: sqlite3.Connection) -> list[dict]:
@@ -1121,7 +1140,9 @@ def _iter_feedback_events(conn: sqlite3.Connection) -> list[dict]:
             ORDER BY created_at DESC
             """
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return []
 
     events: list[dict] = []
@@ -1231,7 +1252,9 @@ def preload_candidate_authors(
                 f"WHERE paper_id IN ({placeholders})",
                 chunk,
             ).fetchall()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
             return out
         for row in rows:
             pid = str(row["paper_id"] or "").strip()

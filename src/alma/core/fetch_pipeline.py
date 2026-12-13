@@ -101,6 +101,7 @@ schedule a continuation).
 from __future__ import annotations
 
 import logging
+import sqlite3
 import time
 from collections.abc import Callable, Iterable
 from concurrent.futures import FIRST_COMPLETED, Future, wait
@@ -196,7 +197,8 @@ def _safe_stage(fetch_one: Callable[[Any], Any], deadline: float | None = None) 
             return _NOT_STARTED
         try:
             return bound(item)
-        except BaseException as exc:  # noqa: BLE001 - delivered to the writer
+        except Exception as exc:
+            # Any failure of one item is delivered to the writer as its result.
             return FetchError(item, exc)
 
     return _run
@@ -244,8 +246,10 @@ def run_staged_fetch_pipeline(
                 if is_cancelled():
                     cancelled = True
                     return True
-            except Exception:  # cancellation probe must never crash the sweep
-                pass
+            except sqlite3.Error as exc:
+                # The probe could not read the cancel flag: the sweep goes on
+                # and asks again at the next item.
+                logger.warning("Cancel probe failed: %s", exc)
         if deadline is not None and time.monotonic() >= deadline:
             deadline_hit = True
             return True
@@ -329,10 +333,8 @@ def run_staged_fetch_pipeline(
             done, _ = wait(set(futures), timeout=flush_interval_s, return_when=FIRST_COMPLETED)
             for fut in done:
                 stage_i, item = futures.pop(fut)
-                try:
-                    result = fut.result()
-                except BaseException as exc:  # noqa: BLE001 - defensive; _safe_stage traps
-                    result = FetchError(item, exc)
+                # `_safe_stage` turns every item failure into a FetchError.
+                result = fut.result()
                 if result is _NOT_STARTED:
                     not_started += 1
                     deadline_hit = True

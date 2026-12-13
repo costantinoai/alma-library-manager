@@ -54,6 +54,7 @@ from alma.core.scoring_math import (
 from alma.core.sql_helpers import (
     IN_ID_LIST,
     id_list,
+    is_missing_table,
     preference_evidence_sql,
     standalone_paper_sql,
 )
@@ -217,7 +218,9 @@ def resolve_candidate_topics(
                 (paper_id,),
             ).fetchall()
             topics = [{"term": r["term"], "score": r["score"]} for r in rows]
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
             topics = []
     if topics:
         return topics
@@ -513,8 +516,6 @@ def _normalize_weights(weights: dict[str, float]) -> dict[str, float]:
     return {k: v / max_abs for k, v in weights.items()}
 
 
-
-
 def _incorporate_feedback(
     conn: sqlite3.Connection, verdicts: dict[str, float]
 ) -> tuple[Any, Any]:
@@ -609,11 +610,9 @@ def measure_candidate(
 
     # Resolve the provider once for this call (or reuse the hoisted one).
     if topic_provider is _PROVIDER_UNSET:
-        try:
-            from alma.ai.providers import get_active_provider
-            _scoring_provider = get_active_provider(conn)
-        except Exception:
-            _scoring_provider = None
+        from alma.ai.providers import get_active_provider
+
+        _scoring_provider = get_active_provider(conn)
     else:
         _scoring_provider = topic_provider
 

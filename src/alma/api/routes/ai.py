@@ -16,7 +16,7 @@ from alma.api.deps import get_current_user, get_db
 from alma.core.db_write import run_write_unit
 from alma.core.operations.activity import record_foreground_action
 from alma.core.settings_helpers import upsert_discovery_setting
-from alma.core.sql_helpers import standalone_paper_sql, table_exists
+from alma.core.sql_helpers import is_missing_table, standalone_paper_sql, table_exists
 from alma.core.time import utcnow
 from alma.services.health import embedding_coverage
 
@@ -90,8 +90,9 @@ def _read_setting(conn: sqlite3.Connection, key: str, default: str = "") -> str:
         row = conn.execute("SELECT value FROM discovery_settings WHERE key = ?", (key,)).fetchone()
         if row is not None:
             return row["value"] if isinstance(row, sqlite3.Row) else row[0]
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
     return default
 
 

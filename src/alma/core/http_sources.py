@@ -1023,7 +1023,9 @@ def _daily_budget_spent(response: Any) -> bool:
         pass
     try:
         body = response.json()
-    except Exception:  # noqa: BLE001 — no body, a streamed body or not JSON: no reason given
+    except (ValueError, RuntimeError):
+        # No body, a body already streamed (RuntimeError) or not JSON
+        # (ValueError): the answer gives no reason, so it is not the budget.
         return False
     return isinstance(body, dict) and body.get("reason") == "daily_budget"
 
@@ -1096,7 +1098,10 @@ def _retry_after_seconds(response: Any) -> float | None:
     except (TypeError, ValueError):
         try:
             return max(0.0, parsedate_to_datetime(retry_after).timestamp() - time.time())
-        except Exception:
+        except (TypeError, ValueError):
+            logger.warning(
+                "Retry-After %r is neither seconds nor an HTTP date; ignored", retry_after
+            )
             return None
 
 
@@ -1195,10 +1200,7 @@ class SourceHttpClient:
         """The policy's spacing between two requests on ``pacer``'s key (a 429 floor is the pacer's)."""
         if self._policy.min_interval_factory is not None:
             keyed = (pacer or self._default_pacer()).fingerprint != NO_KEY
-            try:
-                return max(0.0, float(self._policy.min_interval_factory(keyed)))
-            except Exception:
-                pass
+            return max(0.0, float(self._policy.min_interval_factory(keyed)))
         return max(0.0, float(self._policy.min_interval_seconds))
 
     def pacer_for(
@@ -1236,10 +1238,7 @@ class SourceHttpClient:
     def _current_max_concurrency(self, pacer: KeyPacer | None = None) -> int:
         if self._policy.max_concurrency_factory is not None:
             keyed = (pacer or self._default_pacer()).fingerprint != NO_KEY
-            try:
-                return max(1, int(self._policy.max_concurrency_factory(keyed)))
-            except Exception:
-                pass
+            return max(1, int(self._policy.max_concurrency_factory(keyed)))
         return max(1, int(self._policy.max_concurrency))
 
     @contextmanager
@@ -1509,10 +1508,7 @@ class SourceHttpClient:
             # Queued in memory: never a database write on the call path. The
             # session's own headers count too, so a key a policy puts there is
             # still seen as sent.
-            try:
-                sent_headers = {**dict(getattr(session, "headers", None) or {}), **request_headers}
-            except Exception:  # noqa: BLE001 — a header view must never fail the call
-                sent_headers = request_headers
+            sent_headers = {**dict(getattr(session, "headers", None) or {}), **request_headers}
             row = record_attempt(
                 source=self._policy.name,
                 method=method.upper(),
@@ -1872,35 +1868,22 @@ def describe_transport_error(exc: BaseException) -> str:
 
 def openalex_usage_snapshot() -> dict[str, Any]:
     """Capture current OpenAlex client usage counters."""
-    try:
-        from alma.openalex.http import get_client as get_openalex_client
+    from alma.openalex.http import get_client as get_openalex_client
 
-        client = get_openalex_client()
-        return {
-            "request_count": int(client.request_count or 0),
-            "retry_count": int(client.retry_count or 0),
-            "rate_limited_events": int(client.rate_limited_events or 0),
-            "calls_saved_by_cache": int(client.calls_saved_by_cache or 0),
-            "credits_used": client.credits_used,
-            "credits_remaining": client.rate_remaining,
-            # Per-pricing-class upstream calls this process + the $ they imply
-            # (singleton free / list $0.10/1k / search $1.00/1k).
-            "calls_by_class": client.class_counts,
-            "estimated_spend_usd": client.estimated_spend_usd,
-            "summary": client.credits_summary(),
-        }
-    except Exception:
-        return {
-            "request_count": 0,
-            "retry_count": 0,
-            "rate_limited_events": 0,
-            "calls_saved_by_cache": 0,
-            "credits_used": None,
-            "credits_remaining": None,
-            "calls_by_class": {},
-            "estimated_spend_usd": 0.0,
-            "summary": "unavailable",
-        }
+    client = get_openalex_client()
+    return {
+        "request_count": int(client.request_count or 0),
+        "retry_count": int(client.retry_count or 0),
+        "rate_limited_events": int(client.rate_limited_events or 0),
+        "calls_saved_by_cache": int(client.calls_saved_by_cache or 0),
+        "credits_used": client.credits_used,
+        "credits_remaining": client.rate_remaining,
+        # Per-pricing-class upstream calls this process + the $ they imply
+        # (singleton free / list $0.10/1k / search $1.00/1k).
+        "calls_by_class": client.class_counts,
+        "estimated_spend_usd": client.estimated_spend_usd,
+        "summary": client.credits_summary(),
+    }
 
 
 # --- Background-op credit reservation (task 37 B) -----------------------------
@@ -2037,7 +2020,9 @@ def record_sdk_call(
             answer_error=answer_error,
             key_rejected=key_rejected,
         )
-    except Exception:  # noqa: BLE001 — the ledger never fails the call it describes
+    except Exception:
+        # The ledger never fails the call it describes: any failure to build
+        # its row is logged with the traceback instead.
         logger.warning("Outgoing-call log could not describe a %s call", source, exc_info=True)
 
 

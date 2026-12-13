@@ -22,6 +22,7 @@ nothing it says is used before the core has checked it.
 from __future__ import annotations
 
 import functools
+import logging
 import re
 from html.parser import HTMLParser
 
@@ -31,6 +32,8 @@ from alma.application.pdf_schema import (
     SourceBlockedError,
     SourceSkippedError,
 )
+
+logger = logging.getLogger(__name__)
 
 POLICY_NAMES = {"scihub": "shadow_libraries.scihub", "annas": "shadow_libraries.annas"}
 #: Largest body read from a mirror outside a PDF download (a page, API JSON).
@@ -262,7 +265,10 @@ class AnnasArchiveSource:
         for domain in self.domains:
             try:
                 out.extend(self._member_candidates(client, domain, ref.doi))
-            except Exception as exc:  # noqa: BLE001 — one dead domain must not hide the next
+            except Exception as exc:
+                # One dead domain must not hide the next: each failure is
+                # logged, and the last one raises when no domain answered.
+                logger.warning("Anna's Archive domain %s failed: %s", domain, exc)
                 failures.append(exc)
         if not out and failures:
             raise failures[-1]

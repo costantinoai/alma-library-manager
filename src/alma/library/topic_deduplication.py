@@ -18,6 +18,7 @@ import sqlite3
 import unicodedata
 from collections import defaultdict
 
+from alma.core.sql_helpers import is_missing_table
 from alma.core.time import utcnow
 
 logger = logging.getLogger(__name__)
@@ -409,8 +410,9 @@ def resolve_topic_id(conn: sqlite3.Connection, raw_term: str) -> str | None:
         ).fetchone()
         if row:
             return row["topic_id"]
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
 
     return None
 

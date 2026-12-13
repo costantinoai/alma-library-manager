@@ -165,8 +165,9 @@ def record_foreground_action(
             lambda: persist_operation_status(db, ctx),
             label=f"activity:{operation_key}",
         )
-    except Exception:  # noqa: BLE001 — best-effort logging, never fail the action
-        logger.debug("foreground activity row skipped (%s)", operation_key, exc_info=True)
+    except sqlite3.Error as exc:
+        # The action itself succeeded; its Activity row could not be stored.
+        logger.warning("Activity row for %s not stored: %s", operation_key, exc)
     return jid
 
 

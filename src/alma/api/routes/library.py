@@ -1475,12 +1475,9 @@ def follow_author(
     )
     # Resolve name (same unified DB)
     name = None
-    try:
-        row = db.execute("SELECT name FROM authors WHERE id = ?", (canonical_author_id,)).fetchone()
-        if row:
-            name = row["name"]
-    except Exception:
-        pass
+    row = db.execute("SELECT name FROM authors WHERE id = ?", (canonical_author_id,)).fetchone()
+    if row:
+        name = row["name"]
     return FollowedAuthorResponse(
         author_id=canonical_author_id,
         followed_at=now,

@@ -2580,7 +2580,8 @@ def background_api_budget(conn: sqlite3.Connection) -> dict[str, Any]:
         for row in rows:
             try:
                 result = json.loads(row["result_json"] or "{}")
-            except Exception:
+            except ValueError:
+                logger.warning("Activity row %s has unreadable result_json; skipped", row["job_id"])
                 continue
             reason = result.get("abort_reason")
             record = {
@@ -3253,8 +3254,9 @@ def maintenance_repair_periodic() -> None:
     finally:
         try:
             conn.close()
-        except Exception:
-            pass
+        except sqlite3.Error as exc:
+            # The run's outcome is already recorded; a failed close is logged.
+            logger.warning("maintenance: closing a run's connection failed: %s", exc)
 
 
 # ---------------------------------------------------------------------------
@@ -3486,8 +3488,9 @@ def run_onboarding_convergence(
     finally:
         try:
             conn.close()
-        except Exception:
-            pass
+        except sqlite3.Error as exc:
+            # The run's outcome is already recorded; a failed close is logged.
+            logger.warning("maintenance: closing a run's connection failed: %s", exc)
 
 
 def _schedule_converge_retry_after_quota_reset(
@@ -3717,5 +3720,6 @@ def resume_orphaned_sweeps() -> int:
     finally:
         try:
             conn.close()
-        except Exception:
-            pass
+        except sqlite3.Error as exc:
+            # The run's outcome is already recorded; a failed close is logged.
+            logger.warning("maintenance: closing a run's connection failed: %s", exc)

@@ -38,6 +38,7 @@ from alma.core.paper_groups import (
     purge_orphan_subordinate_state,
     resolve_paper_root_id,
 )
+from alma.core.sql_helpers import is_missing_table, standalone_paper_sql
 from alma.core.utils import (
     clean_display_text,
     is_doi_shaped,
@@ -215,7 +216,9 @@ def _kept_as_paper(conn: sqlite3.Connection, doi: str | None) -> bool:
             "WHERE r.kind = 'not_component' AND lower(p.doi) = lower(?) LIMIT 1",
             (norm,),
         ).fetchone() is not None
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return False
 
 
@@ -227,8 +230,6 @@ def _corrected_paper_id(conn: sqlite3.Connection, title: str | None, *, doi: str
     2003, ledger 119): then that title is the name. The correction's own row
     (``doi``) is never its own article.
     """
-    from alma.core.sql_helpers import standalone_paper_sql
-
     target = corrected_title(title) or str(title or "").strip()
     key = normalize_title_key(target)
     words = re.findall(r"[^\W\d_]{5,}", target or "")
@@ -294,7 +295,9 @@ def count_linkable_orphan_components(conn: sqlite3.Connection) -> int:
             f"OR LOWER(TRIM(COALESCE(work_type, ''))) IN ({placeholders})){tier}",
             sorted(COMPONENT_WORK_TYPES),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return 0
     return sum(
         1
@@ -435,8 +438,6 @@ def backfill_components(
 
     # Normalize every relationship and strip all independent app state now —
     # not only vectors/clusters and not on a later maintenance run.
-    from alma.core.sql_helpers import standalone_paper_sql
-
     subordinate_ids_sql = f"SELECT id FROM papers p WHERE NOT ({standalone_paper_sql('p')})"
     before_vectors = before_clusters = 0
     try:
@@ -446,8 +447,9 @@ def backfill_components(
             ).fetchone()[0]
             or 0
         )
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
     try:
         before_clusters = int(
             conn.execute(
@@ -455,8 +457,9 @@ def backfill_components(
             ).fetchone()[0]
             or 0
         )
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
     cleaned_sidecars = reparented = 0
     subordinate_rows = conn.execute(
         "SELECT id, parent_paper_id, component_type FROM papers "
@@ -495,8 +498,9 @@ def backfill_components(
             ).fetchone()[0]
             or 0
         )
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
     try:
         after_clusters = int(
             conn.execute(
@@ -504,8 +508,9 @@ def backfill_components(
             ).fetchone()[0]
             or 0
         )
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
     purged_vectors = max(0, before_vectors - after_vectors)
     purged_clusters = max(0, before_clusters - after_clusters)
 

@@ -61,8 +61,14 @@ class RedactSecretsFilter(logging.Filter):
                 record.exc_text = redact_sensitive_text(record.exc_text)
             if record.stack_info:
                 record.stack_info = redact_sensitive_text(record.stack_info)
-        except Exception:  # noqa: BLE001 - a log line outranks a tidy one
-            return True
+        except Exception as exc:
+            # A filter must not raise inside logging, and an unredacted line
+            # may carry a secret: the line is kept, its text is withheld.
+            record.msg = f"[log line withheld: redaction failed ({type(exc).__name__})]"
+            record.args = None
+            record.exc_info = None
+            record.exc_text = None
+            record.stack_info = None
         return True
 
 
@@ -99,4 +105,3 @@ def setup_logging(verbose: bool = False) -> None:
         for handler in logging.getLogger(name).handlers:
             if not any(isinstance(f, RedactSecretsFilter) for f in handler.filters):
                 handler.addFilter(RedactSecretsFilter())
-

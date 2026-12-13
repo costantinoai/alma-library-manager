@@ -615,8 +615,12 @@ def import_zotero(
                 "name": cdata.get("name") or "",
                 "parent_key": cdata.get("parentCollection"),
             })
-    except Exception:
-        pass  # non-critical
+    except Exception as exc:
+        # pyzotero's failure set is open (HTTP, auth, its own errors). Items
+        # still import; only their Zotero collection paths are missing.
+        logger.warning(
+            "Zotero collections not read; items import without their collection paths: %s", exc
+        )
     zotero_collection_path_map: dict[str, str] = _build_zotero_collection_paths(
         zotero_collections_meta
     )

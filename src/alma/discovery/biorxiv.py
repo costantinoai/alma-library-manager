@@ -45,10 +45,10 @@ def _year_from_date(value: str) -> int | None:
         return None
     try:
         return datetime.fromisoformat(raw.replace("Z", "+00:00")).year
-    except Exception:
+    except ValueError:
         try:
             return int(raw[:4])
-        except Exception:
+        except ValueError:  # no year in the date text: unknown, not guessed
             return None
 
 
