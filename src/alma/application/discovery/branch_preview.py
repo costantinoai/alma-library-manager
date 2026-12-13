@@ -37,11 +37,12 @@ def read_preview(db: sqlite3.Connection, lens_id: str, options: dict) -> dict | 
 def request_preview(
     db: sqlite3.Connection, lens_id: str, options: dict, *, force: bool = False,
 ) -> dict:
-    """Only schedule here; the request connection never computes branches."""
-    from alma.api.scheduler import find_active_job
+    """Only schedule here; the request connection never computes branches.
 
+    Answers the build's job id (started or joined), or ``None`` when a fresh
+    preview is stored.
+    """
     key = preview_key(db, lens_id, options)
-    previous = mv.read_variant_row(db, key)
 
     def is_fresh(stamp: str) -> bool:
         if force:
@@ -54,14 +55,9 @@ def request_preview(
             raise ValueError("Lens no longer exists")
         return result
 
-    result = mv.get_or_enqueue_variant(
+    request = mv.get_or_enqueue_variant(
         db, view_key=key, build_fn=build,
         make_fingerprint=lambda conn: utcnow().isoformat(),
         is_fresh=is_fresh, job_label="Discovery branch preview",
     )
-    job = find_active_job(f"materialize.variant:{key}")
-    if result is None and job is None:
-        published = mv.read_variant_row(db, key)
-        if not published or (previous and published["fingerprint"] == previous["fingerprint"]):
-            raise RuntimeError("Branch preview could not be scheduled; retry")
-    return {"job_id": job.get("job_id") if job else None}
+    return {"job_id": request.job_id}

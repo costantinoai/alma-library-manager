@@ -657,6 +657,21 @@ def read_variant_row(conn: sqlite3.Connection, variant_key: str) -> dict | None:
     return _read_row(conn, variant_key)
 
 
+@dataclass(frozen=True)
+class VariantRequest:
+    """What a variant request found: the fresh payload, or the build's job.
+
+    ``payload`` is the cached variant when it is fresh, else ``None``.
+    ``job_id`` names the build this request started or joined, else ``None``
+    (a fresh hit, or a build held back by ``may_enqueue``). The caller reads
+    the job from here; it never looks the job up again, because by then the
+    build may have ended.
+    """
+
+    payload: dict | None
+    job_id: str | None
+
+
 def get_or_enqueue_variant(
     conn: sqlite3.Connection,
     *,
@@ -666,14 +681,14 @@ def get_or_enqueue_variant(
     is_fresh: Callable[[str], bool],
     job_label: str,
     may_enqueue: Callable[[], bool] | None = None,
-) -> dict | None:
+) -> VariantRequest:
     """Cached variant read that NEVER builds inline.
 
     Task 50 M1 — a variant build is a full re-cluster/re-layout (the >200 s
     author-network case), so a GET must not run it in-request. A fresh cached
     row is returned as before; a miss enqueues ONE background build (deduped on
-    the variant key) and returns ``None`` so the route can answer 202
-    ``{status: 'building'}`` and the client polls. ``make_fingerprint`` takes
+    the variant key) and returns its job id with no payload, so the route can
+    answer 202 ``{status: 'building'}`` and the client polls. ``make_fingerprint`` takes
     the build connection (the request connection is gone by the time the job
     runs).
 
@@ -697,12 +712,15 @@ def get_or_enqueue_variant(
         if row is not None:
             cached = _decode_payload(row.get("payload"))
             if cached is not None and is_fresh(str(row.get("fingerprint") or "")):
-                return cached
+                return VariantRequest(payload=cached, job_id=None)
 
-        if find_active_job(operation_key) is not None:
-            return None  # already building — client keeps polling
+        active = find_active_job(operation_key)
+        if active is not None:
+            # Already building: the client keeps polling that job.
+            return VariantRequest(payload=None, job_id=str(active.get("job_id") or "") or None)
         if may_enqueue is not None and not may_enqueue():
-            return None  # something heavier is fitting; the next poll retries
+            # Something heavier is fitting; the next poll retries.
+            return VariantRequest(payload=None, job_id=None)
 
         job_id = f"materialize_variant_{uuid.uuid4().hex[:8]}"
         set_job_status(
@@ -755,7 +773,7 @@ def get_or_enqueue_variant(
             error=str(exc),
         )
         raise
-    return None
+    return VariantRequest(payload=None, job_id=job_id)
 
 
 def persist_variant_payload(
