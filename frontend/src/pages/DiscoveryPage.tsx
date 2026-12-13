@@ -55,7 +55,6 @@ import {
 } from '@/components/discovery'
 import { BranchCoverageRows } from '@/components/discovery/BranchCoverageRows'
 import { RecommendationEngagement } from '@/components/discovery/RecommendationEngagement'
-import { LensAdaptationNote } from '@/components/discovery/LensAdaptationNote'
 import { LostLanesNotice, type LostLane } from '@/components/discovery/LostLanesNotice'
 import { PageTour, DISCOVERY_TOUR } from '@/components/onboarding'
 import { RecommendationProvenance } from '@/components/discovery/RecommendationProvenance'
@@ -1120,7 +1119,6 @@ export function DiscoveryPage() {
         </div>
 
         <LostLanesNotice lanes={selectedLensSummary?.lost_lanes as LostLane[] | undefined} />
-        <LensAdaptationNote lensId={selectedLensId} />
 
         {/* Is it working? — read the lens before you reach for its controls. */}
         <DisclosurePanel

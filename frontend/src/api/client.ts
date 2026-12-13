@@ -3695,33 +3695,6 @@ export function markLensSeen(lensId: string): Promise<{ lens_id: string; last_se
   )
 }
 
-/** One branch (or the lens-wide unit) whose ranking weights moved with its verdicts. */
-interface LensAdaptationUnit {
-  unit: string
-  label: string
-  weights: Record<string, number>
-  baseline: Record<string, number>
-  deployed_at: string | null
-  decision: Record<string, unknown> | null
-}
-
-export interface LensAdaptation {
-  lens_id: string
-  adapted_units: number
-  units: LensAdaptationUnit[]
-}
-
-export function getLensAdaptation(lensId: string): Promise<LensAdaptation> {
-  return api.get<LensAdaptation>(`/lenses/${encodeURIComponent(lensId)}/adaptation`)
-}
-
-export function resetLensAdaptation(lensId: string): Promise<{ lens_id: string; reset_units: number }> {
-  return api.post<{ lens_id: string; reset_units: number }>(
-    `/lenses/${encodeURIComponent(lensId)}/adaptation/reset`,
-    {},
-  )
-}
-
 export function recordDiscoveryImpressions(
   items: DiscoveryImpression[],
 ): Promise<{ received: number; inserted: number }> {

@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
 
 from alma.core.scoring_math import clamp
 from alma.discovery.defaults import (
@@ -37,9 +36,6 @@ from alma.discovery.defaults import (
 
 from .calibration import UNCALIBRATED, ScoringCalibration
 from .features import build_feature_snapshot
-
-if TYPE_CHECKING:
-    from .adaptive_weights import LearnedWeights
 
 # v5: the Signal Lab region + utility heads enter the score as an explained
 # adjustment (they were measured and discarded in v4), and the immutable
@@ -599,49 +595,25 @@ def apply_repaired_prior(
     timestamp: str,
     scoring_settings: dict[str, str] | None = None,
     calibration: ScoringCalibration | None = None,
-    learned: LearnedWeights | None = None,
 ) -> None:
-    """Attach immutable features and write the ranking score in place.
+    """Attach immutable features and write the ranking score in place."""
 
-    ``learned`` holds the lens's learned offsets per unit
-    (``adaptive_weights.load_learned_weights``). A card of a unit with an
-    offset is scored with that unit's weights; every other card, and every
-    card when ``learned`` is None, with the configured weights.
-    """
-
-    configured_weights = resolve_family_weights(scoring_settings)
+    weights = resolve_family_weights(scoring_settings)
     calibration = calibration or UNCALIBRATED
     calibration_record = calibration.as_dict()
-    # One resolved weight map per unit, so each unit renormalises once.
-    unit_weights: dict[str, dict[str, float]] = {}
     for candidate in candidates.values():
-        unit, generation, theta = (
-            learned.for_candidate(candidate) if learned is not None else (None, None, None)
-        )
-        if theta is not None:
-            if unit not in unit_weights:
-                unit_weights[unit] = resolve_family_weights(scoring_settings, theta=theta)
-            active_weights = unit_weights[unit]
-        else:
-            active_weights = configured_weights
         reward, exposure = build_feature_snapshot(candidate, timestamp=timestamp)
-        score, explanation = repaired_prior_score(
-            reward, weights=active_weights, calibration=calibration
-        )
+        score, explanation = repaired_prior_score(reward, weights=weights, calibration=calibration)
         # What the score was computed WITH, next to what it was computed FROM,
         # so an immutable observation can be replayed under the same settings
         # and any later drift in weights or model generation is visible.
         ranking_weights = {
             "ranker_version": RANKER_VERSION,
-            "families": dict(active_weights),
+            "families": dict(weights),
             # The derived tables and priors this score was read through, so a
             # replay is exact even after the calibration has been rebuilt.
             "calibration": calibration_record,
         }
-        if theta is not None:
-            # Which learned state moved these weights (D26: one unit, one state).
-            ranking_weights["unit"] = unit
-            ranking_weights["generation"] = generation
         exposure["ranking_weights"] = ranking_weights
         candidate["reward_features"] = reward
         candidate["exposure_features"] = exposure
@@ -654,64 +626,22 @@ def apply_repaired_prior(
         candidate["score_breakdown"] = breakdown
 
 
-def replay_inputs(
-    snapshot: dict, calibration: ScoringCalibration | None = None
-) -> tuple[dict[str, float], float]:
-    """What a stored snapshot contributes to a score under ANY weights.
-
-    The score is ``100 * sum(weight * value) + adjustment`` before the 0..100
-    clip, so a learner can replay a logged card under candidate weights with
-    the same family readings :func:`repaired_prior_score` used.
-
-    Parameters
-    ----------
-    snapshot : dict
-        A card's stored reward features.
-    calibration : ScoringCalibration, optional
-        The calibration the card was scored through (its logged record).
-
-    Returns
-    -------
-    tuple of (dict of str to float, float)
-        Each family's value in [0, 1], and the retraction points.
-    """
-    calibration = calibration or UNCALIBRATED
-    values = {
-        spec.key: _family_reading(snapshot, spec, calibration)[0] for spec in FAMILY_SPECS
-    }
-    retraction_value, _ = _atom_reading(
-        snapshot, Atom("is_retracted", "Retracted", 1.0), calibration
-    )
-    return values, -100.0 * _RETRACTION_PENALTY * retraction_value
-
-
-def resolve_family_weights(
-    settings: dict[str, str] | None,
-    theta: dict[str, float] | None = None,
-) -> dict[str, float]:
+def resolve_family_weights(settings: dict[str, str] | None) -> dict[str, float]:
     """Map the user-visible weight sliders onto family weights.
 
     Each family declares which setting drives it and what share of it it takes
     (``FamilySpec.weight_setting`` / ``weight_share``), so adding a family is a
     one-line change here-adjacent instead of a second mapping to keep in sync.
-
-    ``theta`` is a learned log-offset per family (``adaptive_weights``): each
-    configured weight is multiplied by ``exp(theta[family])`` before the one
-    renormalisation, so a slider at 0 stays at 0 and ``None`` (or all zeros)
-    gives exactly the configured weights.
     """
 
     settings = settings or {}
-    theta = theta or {}
 
     def configured(spec: FamilySpec) -> float:
         try:
             raw = float(settings.get(spec.weight_setting, spec.weight_default))
         except (TypeError, ValueError):
             raw = spec.weight_default
-        weight = max(0.0, raw) * spec.weight_share
-        offset = float(theta.get(spec.key, 0.0))
-        return weight * math.exp(offset) if offset else weight
+        return max(0.0, raw) * spec.weight_share
 
     raw = {spec.key: configured(spec) for spec in FAMILY_SPECS}
     total = sum(raw.values())

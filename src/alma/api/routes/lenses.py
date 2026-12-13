@@ -21,7 +21,7 @@ from alma.api.models import (
 from alma.application import discovery as discovery_app
 from alma.core.db_write import run_write_unit
 from alma.core.operations import OperationOutcome, OperationRunner
-from alma.core.time import utcnow, utcnow_aware
+from alma.core.time import utcnow
 
 logger = logging.getLogger(__name__)
 
@@ -256,42 +256,6 @@ def preview_lens_branches(
         raise
     except Exception as exc:
         raise_internal("Failed to read lens branch preview", exc)
-
-
-@router.get("/{lens_id}/adaptation", summary="Which units of a lens rank with learned weights")
-def read_lens_adaptation(lens_id: str, db: sqlite3.Connection = Depends(get_db)):
-    """The lens note: every branch whose ranking weights moved with its verdicts. Pure read."""
-    from alma.application.discovery.adaptive_weights import lens_adaptation
-    from alma.discovery.defaults import read_discovery_settings
-
-    if discovery_app.get_lens(db, lens_id) is None:
-        raise HTTPException(status_code=404, detail="Lens not found")
-    return lens_adaptation(db, lens_id, read_discovery_settings(db))
-
-
-@router.post(
-    "/{lens_id}/adaptation/reset", summary="Return a lens's ranking weights to the baseline"
-)
-def reset_lens_adaptation(lens_id: str, db: sqlite3.Connection = Depends(get_db)):
-    """Reset: every unit back to the configured weights; earlier verdicts are not read again."""
-    from alma.application.discovery.adaptive_weights import reset_lens_weights
-    from alma.core.operations.activity import record_foreground_action
-
-    lens = discovery_app.get_lens(db, lens_id)
-    if lens is None:
-        raise HTTPException(status_code=404, detail="Lens not found")
-    count = run_write_unit(
-        db,
-        lambda: reset_lens_weights(db, lens_id, now=utcnow_aware()),
-        label=f"adaptive weights reset: {lens_id}",
-    )
-    record_foreground_action(
-        db,
-        operation_key="discovery.adaptive_weights.reset",
-        message=f"Ranking weights of lens '{lens['name']}' reset: {count} unit(s) back to the baseline",
-        result={"lens_id": lens_id, "reset_units": count},
-    )
-    return {"lens_id": lens_id, "reset_units": count}
 
 
 @router.post("/{lens_id}/branches/refresh", status_code=202)

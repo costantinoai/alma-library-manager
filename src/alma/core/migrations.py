@@ -2438,8 +2438,8 @@ def _m_0077_drop_monitor_search_knobs(conn: sqlite3.Connection) -> None:
 
 
 #: The learned ranking weights of each Discovery unit (ledger 132): one row per
-#: lens and unit ('' = the lens's lens-wide cards). The bootstrap DDL in
-#: `api/deps.py` and migration 78 create it from this one statement.
+#: lens and unit ('' = the lens's lens-wide cards). Migration 78 creates it and
+#: migration 94 drops it with the learner.
 DISCOVERY_WEIGHT_STATE_DDL = """CREATE TABLE IF NOT EXISTS discovery_weight_state (
     lens_id TEXT NOT NULL REFERENCES discovery_lenses(id) ON DELETE CASCADE,
     unit TEXT NOT NULL,
@@ -2741,6 +2741,17 @@ def _m_0093_drop_ranking_exploration_flag(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE discovery_ranking_candidates DROP COLUMN exploration")
 
 
+def _m_0094_drop_discovery_weight_state(conn: sqlite3.Connection) -> None:
+    """Drop ``discovery_weight_state``; Discovery ranks with the configured weights only.
+
+    The per-branch weight learner (ledger 132) is removed: in the simulator
+    grid it never deployed a weight change, so every lens already ranked with
+    the configured weights. Its table held the learner's own state and nothing
+    else reads it. A database that never had it skips the step.
+    """
+    conn.execute("DROP TABLE IF EXISTS discovery_weight_state")
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "papers_columns", _m_0001_papers_columns),
     (2, "papers_status_relabels", _m_0002_papers_status_relabels),
@@ -2835,6 +2846,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (91, "drop_lane_deadline_setting", _m_0091_drop_lane_deadline_setting),
     (92, "drop_topic_author_weights", _m_0092_drop_topic_author_weights),
     (93, "drop_ranking_exploration_flag", _m_0093_drop_ranking_exploration_flag),
+    (94, "drop_discovery_weight_state", _m_0094_drop_discovery_weight_state),
 ]
 
 #: The schema version a fully-migrated (or freshly-bootstrapped) DB carries.

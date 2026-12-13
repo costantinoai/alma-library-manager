@@ -41,7 +41,7 @@ Each round runs in its own simulated week: ALMa's one clock
 (``alma.core.time.running_from``) starts round r at the run's start plus r
 weeks and runs from there, the user's setup a week before round 0. The parent
 picks the start once (``--start``, else its own time) and every child gets it
-in its spec, so verdict ageing, recency, the learner's ISO weeks and every
+in its spec, so verdict ageing, recency and every
 stored timestamp move together, and every arm lives through the same weeks.
 The branches are built in the first round and continue afterwards, as in
 ALMa. The user then looks at the persisted deck with a position bias
@@ -77,7 +77,7 @@ final-round scenarios) and ``smoke`` (every scenario the baseline lacks, one
 user, two rounds). An arm (``--policy``) is a weight policy and an optional
 Recommendation Mode, ``<policy>[@<mode>]``: ``defaults`` (shipped),
 ``defaults@explore`` (fixed edge share, baseline weights), ``product@balanced``
-(the product's own weights, where a learned policy acts, composition fixed).
+(the product's own weights, composition fixed).
 Two disjoint seed sets (``--seeds``): ``tuning`` to choose constants and ``fresh`` to read the pass.
 
 Usage (offline guard, local ONNX model, torch blocked as on the Raspberry Pi image):
@@ -842,9 +842,8 @@ class WeightPolicy(Protocol):
 
     ``history`` holds one entry per earlier round: ``round``, ``weights``,
     ``suggestion_set_id`` and ``verdicts`` (``[recommendation id, paper id, action]``).
-    None leaves the weights to the product's own resolver: the slot of a learned
-    policy that lives inside ALMa (ledger 132 learner), registered in
-    :data:`POLICIES` by name.
+    None leaves the weights to the product's own resolver. Each policy is
+    registered in :data:`POLICIES` by name.
     """
 
     def __call__(
@@ -865,7 +864,7 @@ class ShippedDefaults:
 
 
 class ProductWeights:
-    """The product's own weights: nothing is replaced, ALMa resolves them (a learner in ALMa acts here)."""
+    """The product's own weights: nothing is replaced, ALMa resolves them."""
 
     def __call__(self, conn: sqlite3.Connection | None, history: list[dict]) -> None:
         """None: the refresh runs with the product's resolver."""
@@ -903,7 +902,7 @@ def parse_arm(text: str) -> tuple[str, str | None]:
 
     ``defaults`` is the shipped arm (no mode stored, the product's default);
     ``defaults@explore`` a fixed edge share with the baseline weights;
-    ``product@balanced`` the product's own (later learned) weights with the
+    ``product@balanced`` the product's own weights with the
     composition fixed; ``product@explore`` both.
 
     Raises
@@ -1928,7 +1927,7 @@ def _mode_lines(scenarios: list[Scenario], summary: dict[str, Any]) -> list[str]
 
 
 NOT_MODELLED = (
-    "Time passes only on ALMa's clock: each round is one simulated week (verdicts age, the learner sees ISO weeks), but "
+    "Time passes only on ALMa's clock: each round is one simulated week (verdicts age), but "
     "the corpus never changes between rounds, and the copy's own papers and events keep the dates they had at --start.",
     "No new papers arrive: the corpus is the copy's, with no frontier, no Feed, no imports and no network.",
     "The user only likes and dislikes deck cards: no Save, love, dismiss, reading list, follow, Feed or search; the Library never grows.",
