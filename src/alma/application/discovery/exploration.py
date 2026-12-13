@@ -18,6 +18,8 @@ from typing import Any
 
 import numpy as np
 
+from alma.core.scoring_math import clamp
+
 from .mode_policy import ModePolicy
 from .retrieval._common import (
     _candidate_author_keys,
@@ -92,7 +94,7 @@ def _semantic_similarity(left: dict, right: dict) -> float | None:
         return None
     if left_norm <= 0.0 or right_norm <= 0.0:
         return None
-    return max(0.0, min(1.0, dot / (left_norm * right_norm)))
+    return clamp(dot / (left_norm * right_norm), 0.0, 1.0)
 
 
 def _similarity(left: dict, right: dict) -> float:

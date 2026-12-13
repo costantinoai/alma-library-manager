@@ -40,16 +40,13 @@ from alma.core.utils import (
     bare_openalex_work_id,
     canonical_lookup_doi,
     doi_work_stem,
+    lower_collapsed,
     normalize_openalex_id,
     normalize_orcid,
     normalize_title_key,
 )
 
 logger = logging.getLogger(__name__)
-
-
-def _norm_text(value: str | None) -> str:
-    return " ".join((value or "").strip().lower().split())
 
 
 def _norm_orcid(value: str | None) -> str:
@@ -83,7 +80,7 @@ def _author_uid(row: sqlite3.Row) -> str:
     oc = _norm_orcid(row["orcid"] if "orcid" in row.keys() else None)
     if oc:
         return f"author_orcid_{oc}"
-    base = f"{_norm_text(row['name'])}|{_norm_text(row['id'])}"
+    base = f"{lower_collapsed(row['name'])}|{lower_collapsed(row['id'])}"
     return _stable_hash("author", base)
 
 

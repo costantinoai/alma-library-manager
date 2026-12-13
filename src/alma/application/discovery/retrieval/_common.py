@@ -13,7 +13,7 @@ from collections.abc import Iterable
 
 from alma.core.sql_helpers import IN_ID_LIST, id_list
 from alma.core.time import utcnow
-from alma.core.utils import candidate_dedup_key, float_or_none
+from alma.core.utils import candidate_dedup_key, float_or_none, lower_collapsed
 from alma.discovery.scoring import parse_author_names
 
 from .types import RetrievalHit
@@ -245,7 +245,7 @@ def _candidate_author_keys(candidate: dict) -> list[str]:
     out: list[str] = []
     seen: set[str] = set()
     for name in names:
-        key = " ".join(str(name or "").lower().split())
+        key = lower_collapsed(name)
         if len(key) < 3 or key in seen:
             continue
         seen.add(key)
@@ -286,4 +286,4 @@ def _candidate_topic_keys(candidate: dict) -> list[str]:
 
 
 def _candidate_venue_key(candidate: dict) -> str:
-    return " ".join(str(candidate.get("journal") or "").lower().split())
+    return lower_collapsed(candidate.get("journal"))

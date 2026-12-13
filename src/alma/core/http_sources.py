@@ -1076,7 +1076,7 @@ def provider_retry_after_seconds(source: str, response: Any = None) -> float | N
             reset_at = _reset_at(headers.get("X-RateLimit-Reset")) if hasattr(headers, "get") else None
             now = time.time()
             return reset_at - now if reset_at is not None and reset_at > now else seconds_to_next_utc_midnight(now)
-        retry_after = _retry_after_seconds(response)
+        retry_after = retry_after_seconds(getattr(response, "headers", None))
         if retry_after is not None:
             return retry_after
     policy = _policy_named(source)
@@ -1087,10 +1087,18 @@ def provider_retry_after_seconds(source: str, response: Any = None) -> float | N
     return client.daily_budget_reset_seconds() if client is not None else None
 
 
-def _retry_after_seconds(response: Any) -> float | None:
-    """The provider's ``Retry-After`` in seconds (number or HTTP date), uncapped; None without one."""
-    headers = getattr(response, "headers", None) or {}
-    retry_after = headers.get("retry-after") if hasattr(headers, "get") else None
+def retry_after_seconds(headers: Any) -> float | None:
+    """A ``Retry-After`` header in seconds (number or HTTP date), uncapped; None without one.
+
+    ``headers`` is any mapping of response headers: the name matches in any
+    case, and a list value (Slack's client keeps them so) reads its first item.
+    """
+    # Find the header whatever its case, unwrapping a list value.
+    retry_after = None
+    for name, value in dict(headers or {}).items():
+        if str(name).lower() == "retry-after":
+            retry_after = value[0] if isinstance(value, (list, tuple)) and value else value
+            break
     if not retry_after:
         return None
     try:
@@ -1284,7 +1292,7 @@ class SourceHttpClient:
 
     def _retry_wait(self, response: requests.Response | None, attempt: int) -> float:
         if response is not None:
-            wait = _retry_after_seconds(response)
+            wait = retry_after_seconds(response.headers)
             if wait is not None:
                 # 42.2: honor Retry-After but CAP it. A throttled provider can
                 # send minutes; an uncapped sleep would sit past a background
@@ -1305,7 +1313,7 @@ class SourceHttpClient:
         arms the policy's floor (``adaptive_throttle_floor_seconds`` for
         ``adaptive_cooldown_seconds``).
         """
-        retry_after = _retry_after_seconds(response)
+        retry_after = retry_after_seconds(response.headers)
         status = int(response.status_code)
         floor = status in self._policy.rate_limit_statuses
         if retry_after is None and not floor:

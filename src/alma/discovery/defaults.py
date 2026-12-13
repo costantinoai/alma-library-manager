@@ -131,3 +131,21 @@ def read_discovery_settings(conn: sqlite3.Connection) -> dict[str, str]:
     """
     rows = conn.execute("SELECT key, value FROM discovery_settings").fetchall()
     return merge_discovery_defaults({str(row[0]): row[1] for row in rows})
+
+
+def read_discovery_setting(
+    conn: sqlite3.Connection, key: str, default: str | None = None
+) -> str | None:
+    """One ``discovery_settings`` value as stored, else ``default``.
+
+    The single-key reader of the store, for keys read on their own (the AI
+    provider, add-on schema versions, cursors, walkthrough records, user
+    fields). It does not merge the defaults table: a caller that wants every
+    key over its default uses :func:`read_discovery_settings`. The table is part
+    of the core schema, so a store without it raises, as it does for the bulk
+    reader.
+    """
+    # Look the one key up; the first column is the value for tuple and Row rows.
+    row = conn.execute("SELECT value FROM discovery_settings WHERE key = ?", (key,)).fetchone()
+    # An absent key reads as the caller's default (the column is NOT NULL).
+    return default if row is None else str(row[0])

@@ -17,6 +17,7 @@ from alma.core.components import classify_component
 from alma.core.concurrency import bounded_thread_pool
 from alma.core.db_write import write_in_timed_sections, write_section
 from alma.core.derived_cache import DERIVED
+from alma.core.operations.models import log_job_step
 from alma.core.paper_groups import is_component_row, resolve_paper_root_id
 from alma.core.paper_tiers import promote_to_full
 from alma.core.sql_helpers import (
@@ -27,6 +28,7 @@ from alma.core.sql_helpers import (
     standalone_paper_sql,
 )
 from alma.core.time import utcnow
+from alma.core.utils import chunked
 from alma.core.vector_blob import vector_generation
 from alma.discovery import similarity as sim_module
 from alma.discovery.defaults import (
@@ -299,10 +301,6 @@ except ImportError:
     _NUMPY_AVAILABLE = False
 
 
-def _chunked(items: list[str], size: int) -> list[list[str]]:
-    return [items[idx:idx + size] for idx in range(0, len(items), size)]
-
-
 def _derive_recommendation_provenance(candidate: dict, lens_id: str) -> dict[str, Any]:
     branch_mode = str(candidate.get("branch_mode") or "").strip() or None
     branch_id = str(candidate.get("branch_id") or "").strip() or None
@@ -390,10 +388,6 @@ def _refresh_lens_recommendations(
     phase_started = overall_start
     timings_ms: dict[str, int] = {}
 
-    def _log(step: str, message: str, **kwargs):
-        if ctx is not None:
-            ctx.log_step(step, message, **kwargs)
-
     lens = get_lens(db, lens_id)
     if lens is None:
         return None
@@ -412,7 +406,7 @@ def _refresh_lens_recommendations(
             "timings_ms": {"seed_load": timings_ms["seed_load"], "total": int(round((perf_counter() - overall_start) * 1000))},
         }
 
-    _log("seeds", f"Lens '{lens_name}': loaded {len(seeds)} seed papers", data={"seeds": len(seeds)})
+    log_job_step(ctx, "seeds", f"Lens '{lens_name}': loaded {len(seeds)} seed papers", data={"seeds": len(seeds)})
 
     # One read-only branch plan serves preview semantics, vector centroids and
     # external queries. The refresh writes its identity snapshot only when the
@@ -425,7 +419,7 @@ def _refresh_lens_recommendations(
     # compete for the cores, and the plan could read rows an earlier queued
     # refresh is about to change. The time is reported instead of bounded,
     # because no fallback exists for a first build and a thread cannot be stopped.
-    _log("branches", f"Lens '{lens_name}': resolving branches for {len(seeds)} seeds")
+    log_job_step(ctx, "branches", f"Lens '{lens_name}': resolving branches for {len(seeds)} seeds")
     phase_started = perf_counter()
     branch_plan = resolve_lens_branches(
         db,
@@ -437,7 +431,8 @@ def _refresh_lens_recommendations(
     timings_ms["branch_plan"] = int(round((perf_counter() - phase_started) * 1000))
     resolved_branches = branch_plan.branches
     branch_structure = branch_structure_report(branch_plan)
-    _log(
+    log_job_step(
+        ctx,
         "branches",
         f"Lens '{lens_name}': {branch_structure['message']}",
         data=branch_structure,
@@ -500,7 +495,7 @@ def _refresh_lens_recommendations(
         lens_collection_id = str((lens.get("context_config") or {}).get("collection_id") or "").strip() or None
     phase_started = perf_counter()
 
-    _log("retrieval", f"Lens '{lens_name}': running 4 retrieval channels (lexical, vector, graph, external)")
+    log_job_step(ctx, "retrieval", f"Lens '{lens_name}': running 4 retrieval channels (lexical, vector, graph, external)")
 
     # Each retrieval lane is wrapped as an Activity subtask so the
     # panel can show per-lane status, duration, and any partial
@@ -785,7 +780,8 @@ def _refresh_lens_recommendations(
     _external_pair = lane_results.get("external") or ([], {})
     external, external_summary = _external_pair if isinstance(_external_pair, tuple) else (_external_pair, {})
     timings_ms["channel_retrieval"] = int(round((perf_counter() - phase_started) * 1000))
-    _log(
+    log_job_step(
+        ctx,
         "retrieval_channels",
         f"Lens '{lens_name}': retrieval finished with {len(lexical) + len(vector) + len(graph) + len(external)} raw candidates",
         data={
@@ -803,13 +799,15 @@ def _refresh_lens_recommendations(
         },
     )
     if not int(external_summary.get("frontier_size") or 0):
-        _log(
+        log_job_step(
+            ctx,
             "retrieval_detail",
             f"Lens '{lens_name}': external lane skipped, the offline frontier has no live leads",
             data={"frontier_size": 0},
         )
     if external_summary.get("lane_runs") or []:
-        _log(
+        log_job_step(
+            ctx,
             "retrieval_detail",
             f"Lens '{lens_name}': retrieval plan used {len(external_summary.get('lane_runs') or [])} external lane runs",
             data={
@@ -817,7 +815,8 @@ def _refresh_lens_recommendations(
             },
         )
 
-    _log(
+    log_job_step(
+        ctx,
         "merge",
         f"Lens '{lens_name}': merging candidates — lexical={len(lexical)}, vector={len(vector)}, graph={len(graph)}, external={len(external)}",
         data={"lexical": len(lexical), "vector": len(vector), "graph": len(graph), "external": len(external)},
@@ -840,7 +839,8 @@ def _refresh_lens_recommendations(
     hydrated_count = hydrate_local_candidates(db, merged.values())
     lane_candidates = _lane_candidate_keys(merged, limit=limit)
     timings_ms["merge"] = int(round((perf_counter() - phase_started) * 1000))
-    _log(
+    log_job_step(
+        ctx,
         "merge_result",
         f"Lens '{lens_name}': merged into {len(merged)} unique candidates",
         data={
@@ -852,7 +852,8 @@ def _refresh_lens_recommendations(
 
     cached_embeddings_available = sim_module.has_active_embeddings(db)
 
-    _log(
+    log_job_step(
+        ctx,
         "scoring",
         f"Lens '{lens_name}': measuring {len(merged)} candidates for the family ranker",
         data={
@@ -1045,7 +1046,7 @@ def _refresh_lens_recommendations(
                 if col == "doi":
                     v = v.lower()
                 value_to_keys[v].append(k)
-            for chunk in _chunked(list(value_to_keys.keys()), 200):
+            for chunk in chunked(list(value_to_keys.keys()), 200):
                 placeholders = ", ".join("?" for _ in chunk)
                 if col == "doi":
                     rows = db.execute(
@@ -1104,7 +1105,7 @@ def _refresh_lens_recommendations(
             pid_to_keys: dict[str, list[str]] = defaultdict(list)
             for key, pid in candidate_paper_ids.items():
                 pid_to_keys[pid].append(key)
-            for chunk in _chunked(list(pid_to_keys.keys()), 200):
+            for chunk in chunked(list(pid_to_keys.keys()), 200):
                 placeholders = ", ".join("?" for _ in chunk)
                 rows = db.execute(
                     f"""
@@ -1150,7 +1151,8 @@ def _refresh_lens_recommendations(
             db, candidate_paper_ids, positive_ids, title_lookup=pos_titles
         )
     timings_ms["candidate_embedding_batch"] = int(round((perf_counter() - phase_started) * 1000))
-    _log(
+    log_job_step(
+        ctx,
         "scoring_inputs",
         f"Lens '{lens_name}': prepared scoring inputs ({len(positive_texts)} positive docs, {len(negative_texts)} negative docs)",
         data={
@@ -1301,7 +1303,8 @@ def _refresh_lens_recommendations(
             reverse=True,
         )[:3]
     ]
-    _log(
+    log_job_step(
+        ctx,
         "scoring_profile",
         f"Lens '{lens_name}': scoring finished in {timings_ms['scoring']}ms; average drivers were {', '.join(top_driver_names) or 'n/a'}",
         data={
@@ -1343,7 +1346,8 @@ def _refresh_lens_recommendations(
         "staged_pool": len(ranked),
         "policy": "mmr-explore-v1",
     }
-    _log(
+    log_job_step(
+        ctx,
         "scoring_result",
         f"Lens '{lens_name}': froze top {len(ranked)} candidates after scoring",
         data={
@@ -1415,7 +1419,8 @@ def _refresh_lens_recommendations(
     )
     if cold_start_summary is not None:
         retrieval_summary["cold_start"] = cold_start_summary
-        _log(
+        log_job_step(
+            ctx,
             "cold_start",
             f"Lens '{lens_name}': topic cold-start state is {cold_start_summary['state']}",
             data=cold_start_summary,
@@ -1429,7 +1434,8 @@ def _refresh_lens_recommendations(
     # NOTE: old recommendations are deleted atomically with the insert below,
     # NOT here — so a crash during scoring doesn't wipe existing recommendations.
 
-    _log(
+    log_job_step(
+        ctx,
         "insert",
         f"Lens '{lens_name}': resolving lifecycle for top {len(ranked)} candidates",
     )
@@ -1458,7 +1464,7 @@ def _refresh_lens_recommendations(
         )
         if paper_id and str(paper_id).strip()
     ]
-    for chunk in _chunked(unique_paper_ids, 200):
+    for chunk in chunked(unique_paper_ids, 200):
         placeholders = ", ".join("?" for _ in chunk)
         status_rows = db.execute(
             "SELECT id, status, rating, reading_status, doi, work_type, preprint_source, component_type "
@@ -1596,7 +1602,8 @@ def _refresh_lens_recommendations(
         ],
     )
     diversity_summary.update(slate_summary)
-    _log(
+    log_job_step(
+        ctx,
         "slate_bands",
         f"Lens '{lens_name}': {slate_summary['edge_filled']} edge cards of "
         f"{slate_summary['edge_requested']} requested ({mode_policy.mode}), "
@@ -1704,13 +1711,15 @@ def _refresh_lens_recommendations(
         if row["reason"] and row["reason"] != "muted"
     ]
     if empty_branches:
-        _log(
+        log_job_step(
+            ctx,
             "branch_coverage",
             f"Lens '{lens_name}': {len(empty_branches)} branch(es) have no card in this deck",
             data={"branches": empty_branches},
         )
     retrieval_summary["final_mix"] = _recommendation_mix_summary(rec_rows, ranked_by_paper=ranked)
-    _log(
+    log_job_step(
+        ctx,
         "filter_result",
         f"Lens '{lens_name}': {len(rec_rows)} recommendations remained after library/action filters",
         data=retrieval_summary["filters"],
@@ -1780,7 +1789,8 @@ def _refresh_lens_recommendations(
         parent_job_id=parent_job_id,
         trigger_source=f"discovery.lens.refresh:{trigger_source}",
     )
-    _log(
+    log_job_step(
+        ctx,
         "done",
         f"Lens '{lens_name}': refresh complete with {inserted} retained recommendations",
         data={

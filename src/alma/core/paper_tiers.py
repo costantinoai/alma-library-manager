@@ -45,11 +45,11 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable
 from typing import Any, Literal
 
 from alma.core.sql_helpers import standalone_paper_sql
-from alma.core.utils import normalize_id_list
+from alma.core.utils import chunked, normalize_id_list
 
 logger = logging.getLogger(__name__)
 
@@ -88,11 +88,6 @@ MARK_BACKGROUND_LIGHT_OPERATION_KEY = "papers.tier.mark_background_light"
 _CHUNK = 500
 
 
-def _chunks(values: list[str], size: int = _CHUNK) -> Iterator[list[str]]:
-    for start in range(0, len(values), size):
-        yield values[start:start + size]
-
-
 def _placeholders(values: list[Any]) -> str:
     return ",".join("?" for _ in values)
 
@@ -128,7 +123,7 @@ def tiers_of(conn: sqlite3.Connection, paper_ids: Iterable[str]) -> dict[str, Ti
     """Tier of each known paper id. Unknown ids are absent from the result."""
     ids = normalize_id_list(list(paper_ids))
     out: dict[str, Tier] = {}
-    for chunk in _chunks(ids):
+    for chunk in chunked(ids, _CHUNK):
         for row in conn.execute(
             f"SELECT id, ingest_tier FROM papers WHERE id IN ({_placeholders(chunk)})",
             chunk,
@@ -213,7 +208,7 @@ def promote_to_full(
     if not ids:
         return []
     promoted: list[str] = []
-    for chunk in _chunks(ids):
+    for chunk in chunked(ids, _CHUNK):
         rows = conn.execute(
             f"UPDATE papers SET ingest_tier = ? "
             f"WHERE ingest_tier = ? AND id IN ({_placeholders(chunk)}) RETURNING id",
@@ -424,7 +419,7 @@ def mark_background_works_light(conn: sqlite3.Connection) -> dict[str, Any]:
     ]
     marked = 0
     ledger_rows_removed = 0
-    for chunk in _chunks(ids):
+    for chunk in chunked(ids, _CHUNK):
         chunk_marked, chunk_removed = run_write_unit(
             conn,
             lambda chunk=chunk: _mark_light_chunk(conn, chunk),

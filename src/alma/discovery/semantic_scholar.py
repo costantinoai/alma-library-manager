@@ -18,7 +18,7 @@ from alma.core.http_sources import get_source_http_client
 from alma.core.network_policy import ExternalAccessError
 from alma.core.scoring_math import query_match_score, query_tokens, rank_score
 from alma.core.time import utcnow
-from alma.core.utils import normalize_doi
+from alma.core.utils import chunked, normalize_doi
 from alma.core.vector_blob import VectorRefusedError, encode_vector, validate_vector
 
 logger = logging.getLogger(__name__)
@@ -407,10 +407,6 @@ def plan_paper_batch(
     )
 
 
-def _chunked(items: list[str], size: int) -> list[list[str]]:
-    return [items[idx:idx + size] for idx in range(0, len(items), size)]
-
-
 def _is_response_too_large(resp: Any) -> bool:
     """True when the API refused because the response would exceed 10 MB."""
     status = getattr(resp, "status_code", None)
@@ -740,7 +736,7 @@ def _resilient_batch(
         log_contract_error(path, resp, context=f"id={chunk[0]!r}")
         terminal.update(chunk)
 
-    for chunk in _chunked(deduped, max(1, int(chunk_size))):
+    for chunk in chunked(deduped, max(1, int(chunk_size))):
         _run(chunk)
 
     return IdentifierFetchOutcome(

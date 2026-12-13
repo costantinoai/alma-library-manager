@@ -29,6 +29,7 @@ import math
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from alma.core.scoring_math import clamp
 from alma.discovery.defaults import (
     DEFAULT_SIGNAL_WEIGHTS,
     TEXT_SIMILARITY_SEMANTIC_SHARE,
@@ -315,10 +316,6 @@ FAMILY_SPECS: tuple[FamilySpec, ...] = (
 _SPEC_BY_KEY = {spec.key: spec for spec in FAMILY_SPECS}
 
 
-def _clip(value: float, low: float = 0.0, high: float = 1.0) -> float:
-    return max(low, min(high, float(value)))
-
-
 def _atom_reading(snapshot: dict, atom: Atom, calibration: ScoringCalibration) -> tuple[float, bool]:
     """Return ``(clipped value, available)`` for one atom of a family."""
 
@@ -337,7 +334,7 @@ def _atom_reading(snapshot: dict, atom: Atom, calibration: ScoringCalibration) -
         reading = 0.5 + 0.5 * math.log10(max(raw, 1e-3)) / atom.scale
     else:
         reading = raw / atom.scale
-    return _clip(reading), True
+    return clamp(reading, 0.0, 1.0), True
 
 
 def _family_reading(
@@ -409,7 +406,7 @@ def _family_reading(
                 max_groups[atom.group] = (group_weight, best_value, measured)
                 continue
             if mode == "noisy_or":
-                combined = 1.0 - (1.0 - _clip(best_value)) * (1.0 - _clip(value))
+                combined = 1.0 - (1.0 - clamp(best_value, 0.0, 1.0)) * (1.0 - clamp(value, 0.0, 1.0))
             else:
                 combined = max(best_value, value)
             max_groups[atom.group] = (group_weight, combined, True)
@@ -443,7 +440,7 @@ def _family_reading(
     # closer to what was passed on than to what is kept. A constant closeness to
     # the negatives (they sit near everything in one corpus) then costs nothing.
     penalty = sum(weight * max(0.0, value - reward) for weight, value in penalties)
-    return _clip(reward - penalty), available, atoms
+    return clamp(reward - penalty, 0.0, 1.0), available, atoms
 
 
 def repaired_prior_score(
@@ -526,7 +523,7 @@ def repaired_prior_score(
     ]
 
     raw_total = points_total + retraction_points
-    score = _clip(raw_total, 0.0, 100.0)
+    score = clamp(raw_total, 0.0, 100.0)
     explanation = {
         "ranker_version": RANKER_VERSION,
         "final_score": round(score, 6),

@@ -23,7 +23,13 @@ from alma.core.author_names import parse_author_names, same_person_name, surname
 from alma.core.paper_updates import hand_edited_columns
 from alma.core.sql_helpers import is_missing_table, standalone_paper_sql
 from alma.core.time import utcnow
-from alma.core.utils import bare_openalex_work_id, doi_version, doi_work_stem, normalize_title_key
+from alma.core.utils import (
+    bare_openalex_work_id,
+    doi_version,
+    doi_work_stem,
+    normalize_title_key,
+    ordered_pair,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1105,10 +1111,6 @@ def record_paper_relations(
     return written
 
 
-def _ordered_pair(first: str, second: str) -> tuple[str, str]:
-    return (first, second) if first <= second else (second, first)
-
-
 def rejected_paper_pairs(conn: sqlite3.Connection) -> set[tuple[str, str]]:
     """Every pair the user split, in canonical order."""
     try:
@@ -1125,7 +1127,7 @@ def is_split(conn: sqlite3.Connection, first_id: str, second_id: str) -> bool:
     try:
         return conn.execute(
             "SELECT 1 FROM paper_group_rejections WHERE paper_id_lo = ? AND paper_id_hi = ?",
-            _ordered_pair(first_id, second_id),
+            ordered_pair(first_id, second_id),
         ).fetchone() is not None
     except sqlite3.OperationalError as exc:
         if not is_missing_table(exc):
@@ -1150,7 +1152,7 @@ def record_paper_split(
     conn: sqlite3.Connection, child_id: str, root_id: str, *, kind: str
 ) -> None:
     """Remember "these are not one work". Every matcher and `absorb` honours it."""
-    lo, hi = _ordered_pair(child_id, root_id)
+    lo, hi = ordered_pair(child_id, root_id)
     conn.execute(
         "INSERT OR REPLACE INTO paper_group_rejections "
         "(id, paper_id_lo, paper_id_hi, child_id, kind, created_at) VALUES (?, ?, ?, ?, ?, ?)",
@@ -1160,7 +1162,7 @@ def record_paper_split(
 
 def remove_paper_split(conn: sqlite3.Connection, first_id: str, second_id: str) -> bool:
     """Take the verdict back. The next repair may join the two again."""
-    lo, hi = _ordered_pair(first_id, second_id)
+    lo, hi = ordered_pair(first_id, second_id)
     return bool(
         conn.execute(
             "DELETE FROM paper_group_rejections WHERE paper_id_lo = ? AND paper_id_hi = ?", (lo, hi)
@@ -1799,7 +1801,7 @@ class PreprintTitleIndex:
                     return
 
     def _fits(self, preprint: Any, published: Any, year_tolerance: int) -> bool:
-        if _ordered_pair(str(preprint["id"]), str(published["id"])) in self._rejected:
+        if ordered_pair(str(preprint["id"]), str(published["id"])) in self._rejected:
             return False
         if preprint["year"] is None or published["year"] is None:
             return False

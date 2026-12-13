@@ -46,6 +46,7 @@ from alma.config import (
     update_settings,
 )
 from alma.core.settings_helpers import delete_discovery_settings, upsert_discovery_setting
+from alma.discovery.defaults import read_discovery_setting
 
 logger = logging.getLogger(__name__)
 
@@ -284,10 +285,7 @@ def schema_key(addon_id: str) -> str:
 
 
 def _stored_version(conn: sqlite3.Connection, addon_id: str) -> int:
-    row = conn.execute(
-        "SELECT value FROM discovery_settings WHERE key = ?", (schema_key(addon_id),)
-    ).fetchone()
-    return int(row[0]) if row else 0
+    return int(read_discovery_setting(conn, schema_key(addon_id), "0"))
 
 
 def _existing_tables(conn: sqlite3.Connection, tables: Sequence[str]) -> set[str]:

@@ -32,6 +32,7 @@ from alma.core.sql_helpers import (
     taste_paper_sql,
 )
 from alma.core.time import utcnow
+from alma.core.utils import lower_collapsed
 from alma.discovery import similarity as sim_module
 from alma.discovery.defaults import MAX_LENS_BRANCHES, read_discovery_settings
 
@@ -60,7 +61,6 @@ from .mode_policy import resolve_mode_policy
 
 logger = logging.getLogger(__name__)
 
-_clamp = clamp  # D-3: canonical clamp under the legacy local name
 
 # SPECTER2 vector ops degrade gracefully when numpy is unavailable; mirror the
 # orchestrator's module-level guard so the vector clustering path stays intact.
@@ -627,7 +627,7 @@ def resolve_author_openalex_ids(db: sqlite3.Connection, names: list[str]) -> dic
         rather than mapped to an empty string, so callers must handle a miss
         explicitly instead of silently issuing a nonsense query.
     """
-    wanted = {" ".join(str(n or "").lower().split()) for n in names or []}
+    wanted = {lower_collapsed(n) for n in names or []}
     wanted.discard("")
     if not wanted:
         return {}
@@ -826,7 +826,7 @@ def _build_recent_win_queries(
         if query in seen:
             continue
         seen.add(query)
-        strength = _clamp(0.92 - (idx * 0.12), 0.45, 0.92)
+        strength = clamp(0.92 - (idx * 0.12), 0.45, 0.92)
         queries.append((query, strength))
         if len(queries) >= limit:
             break
@@ -926,7 +926,7 @@ def _candidate_negative_preference_penalty(
         if venue and venue == journal:
             penalty += min(0.35, 0.12 + (weight * 0.18))
 
-    return _clamp(penalty, 0.0, 0.95)
+    return clamp(penalty, 0.0, 0.95)
 
 
 def _resolve_branch_temperature(settings: dict[str, str] | None = None) -> float:
@@ -950,7 +950,7 @@ def _resolve_branch_resolution(override: float | None = None) -> float:
     surfaces share one contract."""
     if override is not None:
         try:
-            return _clamp(float(override), BRANCH_RESOLUTION_MIN, BRANCH_RESOLUTION_MAX)
+            return clamp(float(override), BRANCH_RESOLUTION_MIN, BRANCH_RESOLUTION_MAX)
         except (TypeError, ValueError):
             pass
     return BRANCH_RESOLUTION_DEFAULT
@@ -975,12 +975,12 @@ def _seed_strength(seed: dict) -> float:
         except (TypeError, ValueError):
             pass
     rating_raw = int(seed.get("rating") or 0)
-    rating_score = 0.6 if rating_raw <= 0 else _clamp(rating_raw / 5.0, 0.0, 1.0)
+    rating_score = 0.6 if rating_raw <= 0 else clamp(rating_raw / 5.0, 0.0, 1.0)
     citations = float(seed.get("cited_by_count") or 0.0)
-    citation_score = _clamp(citations / 200.0, 0.0, 1.0)
+    citation_score = clamp(citations / 200.0, 0.0, 1.0)
     year_raw = int(seed.get("year") or 0)
     current_year = utcnow().year
-    recency_score = _clamp((year_raw - (current_year - 12)) / 12.0, 0.0, 1.0)
+    recency_score = clamp((year_raw - (current_year - 12)) / 12.0, 0.0, 1.0)
     return (rating_score * 0.6) + (citation_score * 0.25) + (recency_score * 0.15)
 
 

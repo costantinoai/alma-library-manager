@@ -11,7 +11,6 @@ from __future__ import annotations
 import math
 import sqlite3
 from collections import defaultdict
-from collections.abc import Iterable
 from dataclasses import dataclass, field
 from dataclasses import replace as replace_fields
 from datetime import datetime
@@ -19,8 +18,7 @@ from typing import Any
 
 from alma.application.paper_actions import LISTED_READING_STATUSES
 from alma.core.keywords import coerce_stored_value, parse_keywords
-from alma.core.scoring_math import age_decay
-from alma.core.scoring_math import clamp as _clamp
+from alma.core.scoring_math import age_decay, clamp
 from alma.core.scoring_math import days_since as _days_since
 from alma.core.sql_helpers import (
     IN_ID_LIST,
@@ -33,7 +31,7 @@ from alma.core.sql_helpers import (
 )
 from alma.core.time import utcnow_aware
 from alma.core.topics import DEFAULT_TOPIC_SCORE, topic_relevance
-from alma.core.utils import float_or_none
+from alma.core.utils import chunked, float_or_none
 from alma.services.feedback_substrate import READING_STATUS_EVENT, SKIP_EVENT
 
 _POSITIVE_ACTIONS = {
@@ -153,7 +151,7 @@ def normalize_feedback_event_value(event_type: str, raw_value: Any = None) -> fl
             # `record_paper_feedback` stores -1, 0, +1, +2. Divide by 2
             # so a 5-star paper is the strongest positive and 4-star is
             # a moderate positive.
-            return _clamp(signal_value / 2.0, -1.0, 1.0)
+            return clamp(signal_value / 2.0, -1.0, 1.0)
 
         rating = float_or_none(value.get("rating"))
         if rating is not None:
@@ -844,7 +842,7 @@ def _project_authors(
     out: ProjectedPaperSignals,
 ) -> None:
     try:
-        for chunk in _chunks(paper_ids, 500):
+        for chunk in chunked(paper_ids, 500):
             placeholders = ",".join("?" for _ in chunk)
             rows = db.execute(
                 f"""
@@ -894,7 +892,7 @@ def _project_topics(
     out: ProjectedPaperSignals,
 ) -> None:
     try:
-        for chunk in _chunks(paper_ids, 500):
+        for chunk in chunked(paper_ids, 500):
             placeholders = ",".join("?" for _ in chunk)
             rows = db.execute(
                 f"""
@@ -909,7 +907,7 @@ def _project_topics(
                 if not term:
                     continue
                 # topic_relevance = clamp([0.1,1.0]) with a 0.5 default — the
-                # centralized form of the old `_clamp(float(score or 0.5), …)`
+                # centralized form of the old `clamp(float(score or 0.5), …)`
                 # (44.1). `or DEFAULT_TOPIC_SCORE` preserves the exact prior
                 # semantics (a falsy 0.0 → 0.5, so the 0.1 floor never bites).
                 score = topic_relevance(row["score"] or DEFAULT_TOPIC_SCORE)
@@ -927,7 +925,7 @@ def _project_venues_keywords(
     out: ProjectedPaperSignals,
 ) -> None:
     try:
-        for chunk in _chunks(paper_ids, 500):
+        for chunk in chunked(paper_ids, 500):
             placeholders = ",".join("?" for _ in chunk)
             rows = db.execute(
                 f"""
@@ -960,7 +958,7 @@ def _project_tags(
     out: ProjectedPaperSignals,
 ) -> None:
     try:
-        for chunk in _chunks(paper_ids, 500):
+        for chunk in chunked(paper_ids, 500):
             placeholders = ",".join("?" for _ in chunk)
             rows = db.execute(
                 f"""
@@ -1096,7 +1094,7 @@ def _project_semantic_neighbors(
             for index in nearest:
                 # Square the [0,1] similarity so only genuinely close
                 # neighbours inherit meaningful preference signal.
-                normalized = _clamp((float(row_sims[index]) + 1.0) / 2.0, 0.0, 1.0)
+                normalized = clamp((float(row_sims[index]) + 1.0) / 2.0, 0.0, 1.0)
                 _add(
                     out.semantic_neighbor,
                     candidate_ids[index],
@@ -1132,7 +1130,7 @@ def _project_citation_neighbors(
     """
 
     try:
-        for chunk in _chunks(paper_ids, 500):
+        for chunk in chunked(paper_ids, 500):
             placeholders = ",".join("?" for _ in chunk)
             outgoing_rows = db.execute(
                 f"""
@@ -1229,7 +1227,7 @@ def _project_author_feedback(
             continue
         age_days = _days_since(row["created_at"], now)
         decay = age_decay(age_days, half_life_days=120.0)
-        contribution = _clamp(signal, -1.0, 1.0) * decay
+        contribution = clamp(signal, -1.0, 1.0) * decay
         author_signals[oid] += contribution
         _add(out.author, oid, contribution)
 
@@ -1261,7 +1259,7 @@ def _project_author_profiles(
     # (see lessons.md "Mirror expression indexes" + "OR in a JOIN").
     # Live data verified clean (0 whitespace in openalex_id columns).
     try:
-        for chunk in _chunks(author_ids, 300):
+        for chunk in chunked(author_ids, 300):
             placeholders = ",".join("?" for _ in chunk)
             topic_rows = db.execute(
                 f"""
@@ -1346,7 +1344,7 @@ def _project_author_coauthors(
     if not seed_ids:
         return
     try:
-        for chunk in _chunks(seed_ids, 300):
+        for chunk in chunked(seed_ids, 300):
             placeholders = ",".join("?" for _ in chunk)
             rows = db.execute(
                 f"""
@@ -1404,7 +1402,7 @@ def _project_author_institutions(
         return
     try:
         institutions: dict[str, float] = defaultdict(float)
-        for chunk in _chunks(seed_ids, 300):
+        for chunk in chunked(seed_ids, 300):
             placeholders = ",".join("?" for _ in chunk)
             seed_rows = db.execute(
                 f"""
@@ -1435,7 +1433,7 @@ def _project_author_institutions(
             return
 
         inst_keys = list(institutions.keys())
-        for chunk in _chunks(inst_keys, 200):
+        for chunk in chunked(inst_keys, 200):
             placeholders = ",".join("?" for _ in chunk)
             rows = db.execute(
                 f"""
@@ -1516,8 +1514,3 @@ def _squash_map(values: dict[str, float], *, saturation: float) -> dict[str, flo
     if not values:
         return {}
     return {key: math.tanh(value / saturation) for key, value in values.items()}
-
-
-def _chunks(values: list[str], size: int) -> Iterable[list[str]]:
-    for idx in range(0, len(values), size):
-        yield values[idx : idx + size]

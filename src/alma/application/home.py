@@ -24,6 +24,7 @@ from alma.application.discovery import lens_crud
 from alma.core import addons
 from alma.core.sql_helpers import standalone_paper_sql, table_exists
 from alma.core.time import utcnow_aware
+from alma.discovery.defaults import read_discovery_setting
 from alma.services import author_attention
 from alma.services import health as health_service
 
@@ -294,13 +295,13 @@ def build_daily_brief(
     # D13: papers you sent yourself from another device, awaiting triage. Home
     # is the Inbox's home surface; the section hides itself when empty.
     inbox = library_app.inbox_preview(db, limit=INBOX_PREVIEW_LIMIT)
-    user_row = db.execute("SELECT value FROM discovery_settings WHERE key = 'user.name'").fetchone()
+    user_name = read_discovery_setting(db, "user.name", "").strip() or None
 
     return {
         "generated_at": (now or utcnow_aware()).astimezone(timezone.utc).isoformat(),
         "day_start": day_start_api,
         "timezone": timezone_name,
-        "user_name": str((user_row["value"] if user_row else "") or "").strip() or None,
+        "user_name": user_name,
         "activity": {
             "feed": {
                 "today": int(feed["today"]),

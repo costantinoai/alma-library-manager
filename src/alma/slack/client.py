@@ -151,30 +151,21 @@ def slack_web_client(token: str) -> Any:
         return client
 
 
-def _retry_after_seconds(headers: Any) -> float:
-    """Slack's Retry-After in seconds (1 s when it sent none)."""
-    for name, value in dict(headers or {}).items():
-        if str(name).lower() == "retry-after":
-            raw = value[0] if isinstance(value, (list, tuple)) and value else value
-            try:
-                return max(0.0, float(raw))
-            except (TypeError, ValueError):
-                return 1.0
-    return 1.0
-
-
 def _rate_limit_handler() -> Any:
     """A 429 handler: wait Slack's Retry-After, at most the transport's ceiling."""
     from slack_sdk.http_retry import RetryHandler
 
     from alma.core import http_deadline
-    from alma.core.http_sources import MAX_RETRY_AFTER_SECONDS
+    from alma.core.http_sources import MAX_RETRY_AFTER_SECONDS, retry_after_seconds
 
     class _SlackRateLimitHandler(RetryHandler):
         def _can_retry(self, *, state, request, response=None, error=None) -> bool:  # noqa: ANN001
             if response is None or response.status_code != 429:
                 return False
-            wait = _retry_after_seconds(response.headers)
+            wait = retry_after_seconds(response.headers)
+            # Without a usable Retry-After, Slack's one-second minimum applies.
+            if wait is None:
+                wait = 1.0
             if wait > MAX_RETRY_AFTER_SECONDS:
                 logger.warning(
                     "Slack asked for a %.0f s pause (HTTP 429); not waiting, the call fails", wait
@@ -184,7 +175,10 @@ def _rate_limit_handler() -> Any:
 
         def prepare_for_next_attempt(self, *, state, request, response=None, error=None) -> None:  # noqa: ANN001
             state.next_attempt_requested = True
-            wait = _retry_after_seconds(response.headers if response is not None else None)
+            wait = retry_after_seconds(response.headers if response is not None else None)
+            # Without a usable Retry-After, Slack's one-second minimum applies.
+            if wait is None:
+                wait = 1.0
             logger.info("Slack rate limit (HTTP 429): waiting %.1f s before retrying", wait)
             http_deadline.deadline_sleep(wait)
             state.increment_current_attempt()

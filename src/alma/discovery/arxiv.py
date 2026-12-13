@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import logging
 import xml.etree.ElementTree as ET
-from datetime import datetime
 
 from alma.core.fetch_outcome import TRANSPORT_FAILURES, SourceRequestError
 from alma.core.http_sources import get_source_http_client
 from alma.core.network_policy import ExternalAccessError
 from alma.core.scoring_math import rank_score
+from alma.core.time import year_from_date_text
 from alma.core.utils import normalize_doi
 
 logger = logging.getLogger(__name__)
@@ -18,18 +18,6 @@ _NS = {
     "atom": "http://www.w3.org/2005/Atom",
     "arxiv": "http://arxiv.org/schemas/atom",
 }
-
-
-def _extract_year(published: str) -> int | None:
-    if not published:
-        return None
-    try:
-        return datetime.fromisoformat(published.replace("Z", "+00:00")).year
-    except ValueError:
-        try:
-            return int((published or "")[:4])
-        except ValueError:  # no year in the date text: unknown, not guessed
-            return None
 
 
 def _entry_to_candidate(entry: ET.Element, score: float) -> dict | None:
@@ -57,7 +45,7 @@ def _entry_to_candidate(entry: ET.Element, score: float) -> dict | None:
     return {
         "title": title,
         "authors": ", ".join(names),
-        "year": _extract_year(published),
+        "year": year_from_date_text(published),
         "publication_date": published[:10] if published else None,
         "journal": "arXiv",
         "doi": doi,

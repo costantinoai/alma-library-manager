@@ -27,13 +27,14 @@ from alma.core.http_sources import (
     openalex_usage_snapshot,
     source_diagnostics_scope,
 )
-from alma.core.operations.activity import last_completed_result
+from alma.core.operations.activity import last_completed_result, latest_completed_window
+from alma.core.operations.models import log_job_step
 from alma.core.paper_tiers import promote_to_full
 from alma.core.redaction import redact_sensitive_data, redact_sensitive_text
 from alma.core.settings_helpers import upsert_discovery_setting
-from alma.core.sql_helpers import is_missing_table, standalone_paper_sql, table_exists
+from alma.core.sql_helpers import standalone_paper_sql, table_exists
 from alma.core.time import utcnow
-from alma.discovery.defaults import bounded_int, read_discovery_settings
+from alma.discovery.defaults import bounded_int, read_discovery_setting, read_discovery_settings
 from alma.openalex.work_types import proposed_work_type_sql
 
 from . import feed_monitors as monitor_app
@@ -713,29 +714,9 @@ def latest_feed_fetch_window(db: sqlite3.Connection) -> tuple[str | None, str | 
     the scheduled run. Each run owns its row (see `refresh_feed_inbox_periodic`),
     so "last refreshed" names this run's window.
     """
-    try:
-        row = db.execute(
-            """
-            SELECT started_at, finished_at
-            FROM operation_status
-            WHERE status IN ('completed', 'noop')
-              AND (
-                operation_key IN ('feed.refresh_inbox', 'feed.refresh_periodic')
-                OR operation_key LIKE 'feed.monitor.refresh:%'
-              )
-              AND COALESCE(started_at, '') <> ''
-              AND COALESCE(finished_at, '') <> ''
-            ORDER BY finished_at DESC
-            LIMIT 1
-            """
-        ).fetchone()
-    except sqlite3.OperationalError as exc:
-        if not is_missing_table(exc):
-            raise
-        return None, None
-    if not row:
-        return None, None
-    return str(row["started_at"] or "").strip() or None, str(row["finished_at"] or "").strip() or None
+    return latest_completed_window(
+        db, ("feed.refresh_inbox", "feed.refresh_periodic"), ("feed.monitor.refresh:",)
+    )
 
 
 def new_feed_paper_sql(item_alias: str) -> str:
@@ -768,15 +749,7 @@ FEED_LAST_SEEN_KEY = "feed.last_seen_at"
 
 def get_feed_last_seen(db: sqlite3.Connection) -> str | None:
     """When the user last opened the Feed (the latest visit), or None if never."""
-    try:
-        row = db.execute(
-            "SELECT value FROM discovery_settings WHERE key = ?", (FEED_LAST_SEEN_KEY,)
-        ).fetchone()
-    except sqlite3.OperationalError as exc:
-        if not is_missing_table(exc):
-            raise
-        return None
-    value = str((row["value"] if row else "") or "").strip()
+    value = (read_discovery_setting(db, FEED_LAST_SEEN_KEY) or "").strip()
     return value or None
 
 
@@ -2577,10 +2550,6 @@ def refresh_feed_monitor(
     """Refresh one feed monitor and return a monitor-scoped summary."""
     from alma.openalex.client import _normalize_work
 
-    def _log(step: str, message: str, **kwargs) -> None:
-        if ctx is not None:
-            ctx.log_step(step, message, **kwargs)
-
     # S-11: a single non-author monitor (query/venue/preprint/branch) already
     # exists in feed_monitors without the author-mirror sync, and the corpus-wide
     # orphan prune is pure waste for it. Only sync+prune when the target is an
@@ -2651,7 +2620,7 @@ def refresh_feed_monitor(
                 return diag
 
             openalex_id = str(monitor.get("openalex_id") or "").strip()
-            _log("refresh_author_monitor", f"Refreshing author monitor '{monitor['label']}'", data={"monitor_id": monitor["id"]})
+            log_job_step(ctx, "refresh_author_monitor", f"Refreshing author monitor '{monitor['label']}'", data={"monitor_id": monitor["id"]})
             try:
                 works = _fetch_monitor_works(
                     db,
@@ -2762,7 +2731,8 @@ def refresh_feed_monitor(
                 )
                 return diag
 
-            _log(
+            log_job_step(
+                ctx,
                 "refresh_monitor",
                 f"Refreshing {monitor['monitor_type']} monitor '{monitor['label']}'",
                 data={"monitor_id": monitor["id"], "query": monitor_query, "search_query": search_query},

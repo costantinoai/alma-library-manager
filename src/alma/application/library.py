@@ -237,7 +237,7 @@ def find_existing_paper_ids(db: sqlite3.Connection, items: list[dict]) -> list[s
     number of items (7e measured 0.14-0.2 s per item when steps 2-3 and the
     title step ran per item at Pi scale).
     """
-    from alma.core.utils import _chunks
+    from alma.core.utils import chunked
 
     clean = []
     for item in items:
@@ -249,7 +249,7 @@ def find_existing_paper_ids(db: sqlite3.Connection, items: list[dict]) -> list[s
     def _first_by(column_sql: str, wanted: set[str]) -> dict[str, str]:
         """``value -> id`` of the oldest row per value, one query per chunk."""
         by_value: dict[str, str] = {}
-        for chunk in _chunks(sorted(wanted)):
+        for chunk in chunked(sorted(wanted)):
             rows = db.execute(
                 f"SELECT id, {column_sql} FROM papers WHERE {column_sql} IN "
                 f"({','.join('?' * len(chunk))}) ORDER BY rowid",
@@ -274,7 +274,7 @@ def find_existing_paper_ids(db: sqlite3.Connection, items: list[dict]) -> list[s
     pending = [i for i, ids in enumerate(clean) if found[i] is None and ids["year"] is None and ids["title"]]
     wanted_keys = sorted({normalize_title_key(str(clean[i]["title"])) for i in pending} - {""})
     rows_by_key: dict[str, list] = {}
-    for chunk in _chunks(wanted_keys):
+    for chunk in chunked(wanted_keys):
         rows = db.execute(
             f"SELECT id, title, title_key, doi, openalex_id FROM papers WHERE title_key IN "
             f"({','.join('?' * len(chunk))}) ORDER BY rowid",
@@ -285,7 +285,7 @@ def find_existing_paper_ids(db: sqlite3.Connection, items: list[dict]) -> list[s
     # Rows whose key is not computed yet (a raw writer; the drain keys them
     # later): read through the title_key index's NULL entries, keyed here.
     wanted_lower = sorted({str(clean[i]["title"]).strip().lower() for i in pending})
-    for chunk in _chunks(wanted_lower):
+    for chunk in chunked(wanted_lower):
         rows = db.execute(
             f"SELECT id, title, title_key, doi, openalex_id FROM papers WHERE title_key IS NULL "
             f"AND lower(title) IN ({','.join('?' * len(chunk))}) ORDER BY rowid",

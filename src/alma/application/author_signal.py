@@ -48,7 +48,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 
 from alma.application.signal_projection import cached_projected_feedback_profile
-from alma.core.scoring_math import clamp as _clamp
+from alma.core.scoring_math import clamp
 from alma.core.sql_helpers import (
     cached_taste_value,
     is_missing_table,
@@ -350,7 +350,7 @@ class AuthorSignalContext:
         # otherwise dilute the renormalized blend for a cold but graph-adjacent
         # author. The "X lib / Y total" detail keeps the raw counts visible.
         if "library" not in exclude and stats and stats.library_count > 0:
-            lib_value = _clamp(stats.library_count / self.max_library_count, 0.0, 1.0)
+            lib_value = clamp(stats.library_count / self.max_library_count, 0.0, 1.0)
             parts.append(("library", lib_value, f"{stats.library_count} lib / {stats.total} total"))
 
         # rating — signed: poorly-rated work is a negative preference.
@@ -358,7 +358,7 @@ class AuthorSignalContext:
         if stats and stats.rating_n > 0:
             avg_rating = stats.rating_sum / stats.rating_n
             if "rating" not in exclude:
-                rat_value = _clamp((avg_rating - 3.0) / 2.0, -1.0, 1.0)
+                rat_value = clamp((avg_rating - 3.0) / 2.0, -1.0, 1.0)
                 parts.append(("rating", rat_value, f"★{avg_rating:.1f}"))
 
         # interaction — the same projected paper-feedback signal discovery uses.
@@ -367,7 +367,7 @@ class AuthorSignalContext:
             if inter is None and name:
                 inter = self.projected_author_name.get(name)
             if inter is not None and abs(inter) > 1e-6:
-                parts.append(("interaction", _clamp(inter, -1.0, 1.0), None))
+                parts.append(("interaction", clamp(inter, -1.0, 1.0), None))
 
         # similarity — author centroid vs Library centroid (embedding signal).
         if "similarity" not in exclude:
@@ -379,7 +379,7 @@ class AuthorSignalContext:
         if "neighborhood" not in exclude:
             nb = self.neighborhood_by_oid.get(oid)
             if nb is not None and nb > 0:
-                parts.append(("neighborhood", _clamp(nb, 0.0, 1.0), None))
+                parts.append(("neighborhood", clamp(nb, 0.0, 1.0), None))
         return stats, avg_rating, parts
 
     def _similarity_value(self, oid: str) -> float | None:
@@ -425,7 +425,7 @@ def _blend_affinity(weighted: list[tuple[float, float]]) -> float:
     affinity = (
         sum(weight * value for weight, value in weighted) / weight_sum if weight_sum > 0 else 0.0
     )
-    return _clamp(affinity, -1.0, 1.0)
+    return clamp(affinity, -1.0, 1.0)
 
 
 def _scale_author_similarity(raw_score: float) -> float | None:
@@ -441,13 +441,13 @@ def _scale_author_similarity(raw_score: float) -> float | None:
         raw = float(raw_score)
     except (TypeError, ValueError):
         return None
-    raw = max(0.0, min(1.0, raw))
+    raw = clamp(raw, 0.0, 1.0)
     if raw <= _AUTHOR_SIMILARITY_FLOOR:
         return None
     span = _AUTHOR_SIMILARITY_CEILING - _AUTHOR_SIMILARITY_FLOOR
     if span <= 0:
         return 1.0
-    return _clamp((raw - _AUTHOR_SIMILARITY_FLOOR) / span, 0.0, 1.0)
+    return clamp((raw - _AUTHOR_SIMILARITY_FLOOR) / span, 0.0, 1.0)
 
 
 def _soft_saturate_count(count: int, *, scale: float) -> float:
@@ -456,7 +456,7 @@ def _soft_saturate_count(count: int, *, scale: float) -> float:
     if n == 0:
         return 0.0
     scale = max(1.0, float(scale))
-    return _clamp(1.0 - math.exp(-n / scale), 0.0, 1.0)
+    return clamp(1.0 - math.exp(-n / scale), 0.0, 1.0)
 
 
 # ---------------------------------------------------------------------------

@@ -21,6 +21,7 @@ from alma.application.author_backfill import drop_author_centroid
 from alma.core.paper_groups import strongest_feed_status
 from alma.core.sql_helpers import is_missing_table
 from alma.core.time import utcnow
+from alma.core.utils import ordered_pair
 
 _AUTHOR_MONITOR_PREFIX = "author:"
 _PRIMARY_FIELDS = (
@@ -111,7 +112,7 @@ def transfer_side_tables(db: sqlite3.Connection, snapshot: dict[str, Any]) -> No
             if cursor.rowcount:
                 moved["conflicts"].append(row["id"])
         # "Not the same person as X" was said of a person, who is now the survivor.
-        from alma.application.author_merge import _pair, is_pair_rejected, record_merge_rejection
+        from alma.application.author_merge import is_pair_rejected, record_merge_rejection
 
         for row in db.execute(
             "SELECT author_id_lo, author_id_hi FROM author_merge_rejections "
@@ -121,7 +122,7 @@ def transfer_side_tables(db: sqlite3.Connection, snapshot: dict[str, Any]) -> No
             other = row["author_id_hi"] if row["author_id_lo"] == alt_id else row["author_id_lo"]
             if other != primary_id and not is_pair_rejected(db, primary_id, other):
                 record_merge_rejection(db, primary_id, other, source="merge", reason="carried")
-                moved["rejections"].append(list(_pair(primary_id, other)))
+                moved["rejections"].append(list(ordered_pair(primary_id, other)))
     if snapshot["alt_oid"]:
         drop_author_centroid(db, snapshot["alt_oid"])
     snapshot["moved"] = moved
@@ -265,7 +266,7 @@ def undo_author_merge(db: sqlite3.Connection, merge_id: str) -> dict:
     undo records a "not the same person" verdict, or the next scan would merge an
     ORCID match straight back; that verdict can be removed like any other.
     """
-    from alma.application.author_merge import MergeRefused, _pair, record_merge_rejection
+    from alma.application.author_merge import MergeRefused, record_merge_rejection
     from alma.application.feed_monitors import sync_author_monitors
     from alma.application.followed_authors import apply_follow_state
 
@@ -354,7 +355,7 @@ def undo_author_merge(db: sqlite3.Connection, merge_id: str) -> dict:
     sync_author_monitors(db)
 
     other = alt_id or alt_oid.upper()
-    lo, hi = _pair(primary_id, other)
+    lo, hi = ordered_pair(primary_id, other)
     record_merge_rejection(db, lo, hi, source="merge_undo", reason="merge undone")
     drop_author_centroid(db, primary_oid)
     db.execute(

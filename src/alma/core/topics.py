@@ -14,6 +14,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from alma.core.scoring_math import clamp
+
 __all__ = [
     "DEFAULT_TOPIC_SCORE",
     "TOPIC_SIGNAL_MIN_SCORE",
@@ -47,7 +49,7 @@ def topic_score_value(raw_score: Any, *, default: float = DEFAULT_TOPIC_SCORE) -
         value = float(default if raw_score is None else raw_score)
     except (TypeError, ValueError):
         value = float(default)
-    return max(0.0, min(1.0, value))
+    return clamp(value, 0.0, 1.0)
 
 
 def topic_relevance(raw_score: Any, *, default: float = DEFAULT_TOPIC_SCORE) -> float:

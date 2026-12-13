@@ -41,9 +41,7 @@ from alma.core import topics
 from alma.core.author_names import parse_author_names
 from alma.core.keywords import parse_keywords
 from alma.core.scoring_math import (
-    clamp as _clamp,
-)
-from alma.core.scoring_math import (
+    clamp,
     impact_for_age,
     log_prevalence_weights,
     paper_age_years,
@@ -668,9 +666,9 @@ def measure_candidate(
             semantic_blend_weight -= 0.06
         if lexical_term_support >= 0.18 or lexical_word_support >= 0.16:
             semantic_blend_weight -= 0.08
-        semantic_blend_weight = _clamp(semantic_blend_weight, 0.56, 0.80)
+        semantic_blend_weight = clamp(semantic_blend_weight, 0.56, 0.80)
         lexical_blend_weight = 1.0 - semantic_blend_weight
-        text_similarity = _clamp(
+        text_similarity = clamp(
             (semantic_similarity * semantic_blend_weight) + (lexical_similarity * lexical_blend_weight),
             0.0,
             1.0,
@@ -767,7 +765,7 @@ def measure_candidate(
         authors_str,
         preference_profile.get("projected_feedback"),
     )
-    projected_adj = _clamp(
+    projected_adj = clamp(
         (0.65 * projected_axes["paper"])
         + (0.55 * projected_axes["semantic_neighbor"])
         + (0.45 * projected_axes["citation_neighbor"])
@@ -827,8 +825,8 @@ def measure_candidate(
     # strength vs the loved/saved set, precomputed in the orchestrator. Missing
     # (cold start / no local paper) → 0, so the channel simply doesn't fire. --
     cf = citation_fabric or {}
-    coupling_strength = max(0.0, min(1.0, float(cf.get("coupling_strength") or 0.0)))
-    cocitation_strength = max(0.0, min(1.0, float(cf.get("cocitation_strength") or 0.0)))
+    coupling_strength = clamp(float(cf.get("coupling_strength") or 0.0), 0.0, 1.0)
+    cocitation_strength = clamp(float(cf.get("cocitation_strength") or 0.0), 0.0, 1.0)
 
     # -- The seven measured signals. Values only: this function MEASURES, it does
     # not combine. `alma.application.discovery.ranker` owns every weight that
@@ -977,7 +975,7 @@ def _projected_feedback_axes(
             topic_strength = topics.DEFAULT_TOPIC_SCORE
         add(
             "topic",
-            _clamp(topic_strength, 0.1, 1.0)
+            clamp(topic_strength, 0.1, 1.0)
             * float(projected.topic.get(term, 0.0)),
         )
 

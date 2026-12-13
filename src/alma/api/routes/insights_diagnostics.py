@@ -11,7 +11,7 @@ from collections import defaultdict
 from datetime import timedelta
 from typing import Any
 
-from fastapi import Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from alma.ai.graph_versions import INSIGHTS_LOGIC_VERSION, with_version
 from alma.api.deps import get_current_user, get_db
@@ -31,7 +31,6 @@ from alma.api.routes.insights import (
     _build_refresh_trend,
     _library_workflow_snapshot,
     _load_recent_operations,
-    router,
 )
 from alma.application import materialized_views as mv
 from alma.application.diagnostics_stats import (
@@ -46,6 +45,13 @@ from alma.core.scoring_math import safe_div
 from alma.core.sql_helpers import is_missing_table, standalone_paper_sql, table_exists
 from alma.core.time import utcnow
 from alma.discovery.defaults import read_discovery_settings
+
+# The diagnostics endpoints, mounted under the Insights prefix in ``api/app.py``.
+router = APIRouter(
+    tags=["insights"],
+    dependencies=[Depends(get_current_user)],
+    responses={401: {"description": "Unauthorized"}},
+)
 
 # ── Section keys ----------------------------------------------------------
 
@@ -1388,6 +1394,36 @@ def _envelope_to_response(envelope: dict[str, Any]) -> dict[str, Any]:
         "rebuilding": envelope.get("rebuilding", False),
         "computed_at": envelope.get("computed_at"),
     }
+
+
+@router.get(
+    "/diagnostics",
+    summary="Get monitor and discovery diagnostics",
+    description=(
+        "Returns the full diagnostics payload composed from per-section "
+        "materialised views. Each section is also exposed at "
+        "`/insights/diagnostics/sections/{section}` so the frontend can "
+        "stream cards in independently with per-card skeletons."
+    ),
+)
+def get_insights_diagnostics(
+    db: sqlite3.Connection = Depends(get_db),
+    user: dict = Depends(get_current_user),
+):
+    """Composed diagnostics payload — backed by per-section MVs.
+
+    Each of the seven named sections (feed, discovery, ai, authors,
+    feedback, operational, evaluation) is registered as a
+    fingerprint-based materialised view in this module. We pull each section's
+    stored payload through ``mv.get_stored`` and recompose them into the
+    legacy ``InsightsDiagnostics`` shape so existing consumers keep
+    working. New consumers should hit the section endpoints directly
+    for finer-grained loading + caching.
+    """
+    try:
+        return compose_legacy_diagnostics_payload(db)
+    except Exception as exc:  # surfaced as a 5xx with context
+        raise_internal("Failed to compute insights diagnostics", exc)
 
 
 @router.get(

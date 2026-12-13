@@ -43,6 +43,7 @@ import sqlite3
 import threading
 from collections import Counter
 from collections.abc import Callable, Mapping
+from functools import partial
 from typing import Any
 
 from alma.core.author_identity import canonical_author_oid
@@ -56,6 +57,7 @@ from alma.core.db_write import (
 )
 from alma.core.fetch_outcome import SourceRequestError
 from alma.core.operations.batch_outcome import batch_outcome
+from alma.core.operations.models import log_job_step
 from alma.core.paper_groups import is_standalone_paper
 from alma.core.sql_helpers import is_missing_table, standalone_paper_sql
 from alma.core.time import utcnow_aware
@@ -763,13 +765,6 @@ def refresh_author_works_and_vectors(
         "profile": None,
     }
 
-    def _log(step: str, message: str, **progress: Any) -> None:
-        if ctx is not None:
-            try:
-                ctx.log_step(step, message=message, **progress)
-            except Exception:
-                logger.debug("ctx.log_step failed on %s", step, exc_info=True)
-
     parent_job_id = parent_job_id or job_id_of(ctx)
     conn = open_db_connection()
     # Bound before the try so the failure path below can always name the
@@ -785,10 +780,10 @@ def refresh_author_works_and_vectors(
         if isinstance(profile_cache, dict) and profile_cache:
             cached_profile = profile_cache.get(oid_norm)
         if cached_profile is not None:
-            _log("profile", "Author profile served from pre-fetched cache")
+            log_job_step(ctx, "profile", "Author profile served from pre-fetched cache")
             profile = cached_profile
         else:
-            _log("profile", "Fetching author profile")
+            log_job_step(ctx, "profile", "Fetching author profile")
             try:
                 profile = openalex_client.fetch_author_record(oid_norm)
             except SourceRequestError as exc:
@@ -818,7 +813,8 @@ def refresh_author_works_and_vectors(
             summary["skipped"] = True
             summary["declared_works"] = declared
             summary["existing_local"] = existing_count
-            _log(
+            log_job_step(
+                ctx,
                 "skip",
                 f"Already have {existing_count}/{declared} works; skipping",
                 processed=declared,
@@ -831,11 +827,11 @@ def refresh_author_works_and_vectors(
                 status=author_hydrate.WORKS_SKIPPED_STATUS,
                 reason=f"already hold {existing_count}/{declared} declared works",
                 summary=summary,
-                log=_log,
+                log=partial(log_job_step, ctx),
             )
             # Stored works still without S2 data go to the dispatcher.
             summary["s2_requested"] = _hand_s2_work_to_dispatcher(
-                conn, oid_norm, reason="author_backfill", parent_job_id=parent_job_id, log=_log
+                conn, oid_norm, reason="author_backfill", parent_job_id=parent_job_id, log=partial(log_job_step, ctx)
             )
             return summary
 
@@ -858,7 +854,8 @@ def refresh_author_works_and_vectors(
             summary["works_fetched"] += len(batch)
             if page.get("total") is not None and total_hint is None:
                 total_hint = int(page["total"])
-            _log(
+            log_job_step(
+                ctx,
                 "fetch_works",
                 f"Fetched {summary['works_fetched']} works",
                 processed=summary["works_fetched"],
@@ -916,23 +913,23 @@ def refresh_author_works_and_vectors(
                     parent_job_id=parent_job_id,
                 )
             except Exception as exc:
-                _log("enrich_enqueue_skipped", f"Author enrichment enqueue skipped: {exc}")
+                log_job_step(ctx, "enrich_enqueue_skipped", f"Author enrichment enqueue skipped: {exc}")
 
         # Phase 5: record the works outcome, then recompute the centroid — as
         # two separate gated units (see `_settle_works_outcome`).
-        _log("centroid", "Recomputing author centroid")
+        log_job_step(ctx, "centroid", "Recomputing author centroid")
         _settle_works_outcome(
             conn,
             oid_norm,
             status=author_hydrate.WORKS_FETCHED_STATUS,
             reason=f"fetched {summary['works_fetched']} works",
             summary=summary,
-            log=_log,
+            log=partial(log_job_step, ctx),
         )
         # Phase 6: the S2 metadata and vectors of the author's papers (new
         # works, stored works without an S2 vector) are background work.
         summary["s2_requested"] = _hand_s2_work_to_dispatcher(
-            conn, oid_norm, reason="author_backfill", parent_job_id=parent_job_id, log=_log
+            conn, oid_norm, reason="author_backfill", parent_job_id=parent_job_id, log=partial(log_job_step, ctx)
         )
         return summary
     except Exception as exc:

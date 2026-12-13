@@ -40,6 +40,7 @@ from typing import Any
 
 from alma.core.db_write import write_section
 from alma.core.operations.batch_outcome import batch_outcome
+from alma.core.operations.models import log_job_step
 from alma.core.paper_groups import (
     absorb_paper_group,
     build_preprint_title_index,
@@ -197,14 +198,6 @@ def run_preprint_dedup(
     """
     import sqlite3 as _sqlite3  # local to avoid mis-shadowing
 
-    def _log(step: str, message: str, **kwargs: Any) -> None:
-        if ctx is None:
-            return
-        try:
-            ctx.log_step(step, message=message, **kwargs)
-        except Exception:
-            logger.debug("log_step failed on %s", step, exc_info=True)
-
     conn = _sqlite3.connect(db_path, check_same_thread=False, timeout=SQLITE_CONNECT_TIMEOUT_S)
     conn.row_factory = _sqlite3.Row
     # This runner merges/deletes rows; it must wait for the single SQLite
@@ -218,7 +211,8 @@ def run_preprint_dedup(
     try:
         candidates = find_preprint_twin_candidates(conn, limit=limit, scope=scope)
         summary["candidates"] = len(candidates)
-        _log(
+        log_job_step(
+            ctx,
             "detect",
             f"Found {len(candidates)} preprint↔journal twin candidates (scope={scope})",
             processed=0,
@@ -240,7 +234,8 @@ def run_preprint_dedup(
                     summary["skipped"] += 1
                 else:
                     summary["merged"] += 1
-                _log(
+                log_job_step(
+                    ctx,
                     "merge",
                     (
                         f"{idx}/{len(candidates)}: {pair['preprint_source']} → journal "
@@ -258,7 +253,8 @@ def run_preprint_dedup(
                     pair["canonical_id"],
                     exc,
                 )
-                _log(
+                log_job_step(
+                    ctx,
                     "error",
                     f"{idx}/{len(candidates)}: failed — {exc}",
                     processed=idx,
@@ -332,14 +328,6 @@ def run_duplicate_identity_collapse(
     """
     import sqlite3 as _sqlite3  # local to avoid mis-shadowing
 
-    def _log(step: str, message: str, **kwargs: Any) -> None:
-        if ctx is None:
-            return
-        try:
-            ctx.log_step(step, message=message, **kwargs)
-        except Exception:
-            logger.debug("log_step failed on %s", step, exc_info=True)
-
     conn = _sqlite3.connect(db_path, check_same_thread=False, timeout=SQLITE_CONNECT_TIMEOUT_S)
     conn.row_factory = _sqlite3.Row
     apply_busy_timeout(conn)
@@ -352,7 +340,8 @@ def run_duplicate_identity_collapse(
         if limit is not None:
             pairs = pairs[:limit]
         summary["candidates"] = len(pairs)
-        _log(
+        log_job_step(
+            ctx,
             "detect",
             f"Found {len(pairs)} duplicate-identity pairs to collapse",
             processed=0,
@@ -371,7 +360,8 @@ def run_duplicate_identity_collapse(
                     summary["skipped"] += 1
                 else:
                     summary["merged"] += 1
-                _log(
+                log_job_step(
+                    ctx,
                     "merge",
                     f"{idx}/{len(pairs)}: {pair['loser_id']} → {pair['keeper_id']}",
                     processed=idx,
@@ -386,7 +376,8 @@ def run_duplicate_identity_collapse(
                     pair["keeper_id"],
                     exc,
                 )
-                _log(
+                log_job_step(
+                    ctx,
                     "error",
                     f"{idx}/{len(pairs)}: failed — {exc}",
                     processed=idx,

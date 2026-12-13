@@ -59,6 +59,7 @@ from alma.core.sql_helpers import is_missing_table
 from alma.core.time import utcnow
 from alma.core.utils import (
     canonical_lookup_doi,
+    lower_collapsed,
     normalize_openalex_id,
     normalize_orcid,
     repair_display_text,
@@ -400,10 +401,6 @@ def _apply_author_profile_from_openalex(
             data=profile_summary,
         )
     return profile_summary
-
-
-def _normalize_text(s: str) -> str:
-    return " ".join((s or "").strip().lower().split())
 
 
 def _parse_interests(raw: Any) -> list[str] | None:
@@ -1361,7 +1358,7 @@ def _schedule_follow_from_paper_lookup(paper_id: str, author_name: str) -> dict[
         finally:
             conn.close()
 
-    operation_key = f"authors.follow_from_paper:{paper_id}:{_normalize_text(author_name)}"
+    operation_key = f"authors.follow_from_paper:{paper_id}:{lower_collapsed(author_name)}"
     job_id, joined = _start_or_join_author_job(
         operation_key=operation_key,
         job_id_prefix="author_follow",

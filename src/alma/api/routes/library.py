@@ -2,7 +2,6 @@
 
 import logging
 import sqlite3
-import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
@@ -427,22 +426,21 @@ def create_collection(
 ):
     """Create a new collection."""
     try:
-        cid = uuid.uuid4().hex
-        now = utcnow().isoformat()
-        run_write_unit(
+        # The application owner writes the row; the route only maps the outcome.
+        cid = run_write_unit(
             db,
-            lambda: db.execute(
-                "INSERT INTO collections (id, name, description, color, created_at) VALUES (?, ?, ?, ?, ?)",
-                (cid, req.name, req.description, req.color, now),
-            ),
+            lambda: library_app.create_collection(db, req.name, req.description, req.color),
             label="collection_create",
         )
+        created_at = db.execute(
+            "SELECT created_at FROM collections WHERE id = ?", (cid,)
+        ).fetchone()[0]
         return CollectionResponse(
             id=cid,
             name=req.name,
             description=req.description,
             color=req.color,
-            created_at=now,
+            created_at=created_at,
             item_count=0,
         )
     except sqlite3.IntegrityError:

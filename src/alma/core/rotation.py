@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from typing import Generic, TypeVar
 
 from alma.core.settings_helpers import upsert_discovery_setting
+from alma.discovery.defaults import read_discovery_setting
 
 T = TypeVar("T")
 
@@ -127,11 +128,7 @@ def take_window(
 
 
 def load_cursor(db: sqlite3.Connection, name: str) -> str:
-    row = db.execute(
-        "SELECT value FROM discovery_settings WHERE key = ?",
-        (f"{_CURSOR_KEY_PREFIX}{name}",),
-    ).fetchone()
-    return str(row[0]) if row else ""
+    return read_discovery_setting(db, f"{_CURSOR_KEY_PREFIX}{name}", "")
 
 
 def save_cursors(db: sqlite3.Connection, windows: Iterable[RotationWindow]) -> None:

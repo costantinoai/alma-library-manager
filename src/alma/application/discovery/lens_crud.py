@@ -27,6 +27,7 @@ from alma.application import library as library_app
 from alma.application import paper_actions
 from alma.application.signal_projection import load_last_save_rowids
 from alma.core.db_write import commit_unless_gated, run_write_unit
+from alma.core.operations.activity import latest_completed_window
 from alma.core.paper_groups import resolve_action_paper_id
 from alma.core.scoring_math import age_decay, clamp, safe_div
 from alma.core.settings_helpers import upsert_discovery_setting
@@ -40,8 +41,6 @@ from alma.core.time import utcnow
 from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
 
 logger = logging.getLogger(__name__)
-
-_clamp = clamp  # D-3: canonical clamp under the legacy local name
 
 
 VALID_CONTEXT_TYPES = {"library_global", "collection", "topic_keyword", "tag"}
@@ -60,33 +59,12 @@ DEFAULT_CHANNEL_WEIGHTS: dict[str, dict[str, float]] = {
 def latest_discovery_refresh_window(
     db: sqlite3.Connection,
 ) -> tuple[str | None, str | None]:
-    """Return window for latest successful Discovery refresh."""
-    try:
-        row = db.execute(
-            """
-            SELECT started_at, finished_at
-            FROM operation_status
-            WHERE status IN ('completed', 'noop')
-              AND COALESCE(started_at, '') <> ''
-              AND COALESCE(finished_at, '') <> ''
-              AND (
-                operation_key LIKE 'discovery.lens.refresh:%'
-                OR operation_key IN (
-                  'discovery.refresh_periodic',
-                  'discovery.refresh_recommendations'
-                )
-              )
-            ORDER BY finished_at DESC
-            LIMIT 1
-            """
-        ).fetchone()
-    except sqlite3.OperationalError as exc:
-        if not is_missing_table(exc):
-            raise
-        return None, None
-    if not row:
-        return None, None
-    return str(row["started_at"] or "").strip() or None, str(row["finished_at"] or "").strip() or None
+    """Return window for latest successful Discovery refresh (any lens or the periodic run)."""
+    return latest_completed_window(
+        db,
+        ("discovery.refresh_periodic", "discovery.refresh_recommendations"),
+        ("discovery.lens.refresh:",),
+    )
 
 
 def count_new_discovery_recommendations(db: sqlite3.Connection) -> int:
@@ -845,7 +823,7 @@ def _compute_branch_auto_weight(
         weight = 1.0 + (smoothed_share - 0.5) * 2.0 * (_AUTO_WEIGHT_CEIL - 1.0)
     else:
         weight = 1.0 - (0.5 - smoothed_share) * 2.0 * (1.0 - _AUTO_WEIGHT_FLOOR)
-    weight = round(_clamp(weight, _AUTO_WEIGHT_FLOOR, _AUTO_WEIGHT_CEIL), 3)
+    weight = round(clamp(weight, _AUTO_WEIGHT_FLOOR, _AUTO_WEIGHT_CEIL), 3)
 
     raw_share = weighted_positive / weighted_total if weighted_total > 0 else 0.0
     if raw_total < 3:
@@ -1299,7 +1277,7 @@ def _normalize_branch_controls(raw: dict | None) -> dict[str, Any]:
     res_raw = value.get("resolution")
     if res_raw is not None:
         try:
-            out["resolution"] = round(_clamp(float(res_raw), 0.5, 3.0), 3)
+            out["resolution"] = round(clamp(float(res_raw), 0.5, 3.0), 3)
         except (TypeError, ValueError):
             out["resolution"] = None
 

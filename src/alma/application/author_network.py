@@ -44,7 +44,7 @@ from alma.application import paper_signal
 from alma.core.db_write import write_section
 from alma.core.operations.batch_outcome import batch_outcome
 from alma.core.rotation import RotationWindow, load_cursor, save_cursors, take_window
-from alma.core.scoring_math import redistributed_composite
+from alma.core.scoring_math import clamp, redistributed_composite
 from alma.core.sql_helpers import is_missing_table, standalone_paper_sql, taste_paper_sql
 from alma.core.time import utcnow_aware
 from alma.core.utils import normalize_doi
@@ -445,7 +445,7 @@ def _score_from_buckets(
 
         recent_ratio = float(ctx.get("recent_ratio") or 0.0)
         if ctx.get("has_activity_info"):
-            components["recency_activity"] = max(0.0, min(1.0, recent_ratio))
+            components["recency_activity"] = clamp(recent_ratio, 0.0, 1.0)
             present["recency_activity"] = True
 
         h_index = ctx.get("h_index")
