@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import functools
 import re
+from html.parser import HTMLParser
 
 from alma.application.pdf_schema import (
     PaperRef,
@@ -34,6 +35,22 @@ from alma.application.pdf_schema import (
 POLICY_NAMES = {"scihub": "shadow_libraries.scihub", "annas": "shadow_libraries.annas"}
 #: Largest body read from a mirror outside a PDF download (a page, API JSON).
 PAGE_MAX_BYTES = 2_000_000
+#: Third-party monitor that lists the Sci-Hub and Sci-Net addresses up now.
+#: It is asked for its page only, never for a paper, so it never sees a DOI.
+SCIHUB_DIRECTORY_URL = "https://open-slum.org/scihub.html"
+# One quick try at the directory: a slow or large answer must not hold up a fetch.
+_DIRECTORY_TIMEOUT = 5.0
+_DIRECTORY_MAX_BYTES = 512_000
+# Discovered addresses tried after the user's own, at most this many per fetch.
+_MAX_DISCOVERED_MIRRORS = 8
+# Official addresses (docs/plugins/shadow-libraries.md, 2026-09-19), tried only
+# when the user listed none and the directory gave none.
+_SCIHUB_SEED_MIRRORS = ("https://sci-hub.ru", "https://sci-hub.su", "https://sci-net.xyz")
+# A directory link is kept only when it is the bare https origin of a
+# sci-hub.* or sci-net.* site; every other link on the page is ignored.
+_SCIHUB_ORIGIN = re.compile(
+    r"https://(?:www\.)?sci-(?:hub|net)\.[a-z][a-z0-9-]*/?", re.ASCII | re.I
+)
 _MD5_RE = re.compile(r"/md5/([0-9a-f]{32})")
 # Sci-Hub's "not in my database" page (it links Sci-Net instead of a PDF),
 # as titled on sci-hub.su on 2026-09-19.
@@ -125,6 +142,51 @@ def parse_addresses(raw: str) -> list[str]:
     return out
 
 
+class _SciHubDirectory(HTMLParser):
+    """Collect only links to Sci-Hub and Sci-Net origins from the directory."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.origins: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag != "a":
+            return
+        href = dict(attrs).get("href")
+        if href and _SCIHUB_ORIGIN.fullmatch(href):
+            self.origins.append(href)
+
+
+def _discover_scihub_mirrors(client) -> list[str]:
+    """Get current mirror addresses without sending the paper DOI to the directory."""
+    from curl_cffi.requests.exceptions import RequestException as CurlRequestException
+    from requests.exceptions import RequestException
+
+    from alma.core.url_safety import UnsafeUrlError
+
+    # A directory outage must leave configured mirrors usable. The network
+    # switch and other admission errors still propagate from the guarded client.
+    try:
+        response = client.get(
+            SCIHUB_DIRECTORY_URL,
+            timeout=_DIRECTORY_TIMEOUT,
+            max_retries=0,
+            max_body_bytes=_DIRECTORY_MAX_BYTES,
+            allow_redirects=False,
+        )
+    except (RequestException, CurlRequestException, ConnectionError, UnsafeUrlError):
+        return []
+    if response.status_code != 200:
+        return []
+
+    # The monitor supplies addresses. ALMa's download step decides whether a
+    # particular address can serve the requested paper.
+    parser = _SciHubDirectory()
+    parser.feed(response.text)
+    parser.close()
+    return parse_addresses(" ".join(parser.origins))
+
+
 def _doi_path(doi: str) -> str:
     """A DOI as a URL path: unusual characters are percent-encoded, ``/`` and ``()`` kept."""
     from urllib.parse import quote
@@ -143,16 +205,24 @@ class SciHubSource:
     def candidates(self, ref: PaperRef) -> list[PdfCandidate]:
         if not ref.doi:
             return []
-        if not self.mirrors:
-            raise SourceSkippedError("no mirror address yet — add one in Settings → Plugins")
         client = transport("scihub")
-        # One candidate per mirror, in the user's order: the core tries the
-        # next mirror when one is down, walled, or lacks the paper. A mirror
-        # page's plain anchors are advertising — only its viewer is followed.
+        discovered = _discover_scihub_mirrors(client)
+        additional = [mirror for mirror in discovered if mirror not in self.mirrors]
+        mirrors = [*self.mirrors, *additional[:_MAX_DISCOVERED_MIRRORS]] or _SCIHUB_SEED_MIRRORS
+        doi = _doi_path(ref.doi)
+
+        # ALMa moves to the next address after a miss and only follows PDF
+        # viewers from mirror pages.
         return [
-            PdfCandidate(url=f"{mirror}/{_doi_path(ref.doi)}", source_id=self.id, referer=f"{mirror}/",
-                         transport=client, absent_titles=_SCIHUB_ABSENT_TITLES, follow_anchors=False)
-            for mirror in self.mirrors
+            PdfCandidate(
+                url=f"{mirror}/{doi}",
+                source_id=self.id,
+                referer=f"{mirror}/",
+                transport=client,
+                absent_titles=_SCIHUB_ABSENT_TITLES,
+                follow_anchors=False,
+            )
+            for mirror in mirrors
         ]
 
 
