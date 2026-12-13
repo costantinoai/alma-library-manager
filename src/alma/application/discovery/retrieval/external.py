@@ -7,8 +7,7 @@ from collections import Counter, defaultdict, deque
 from itertools import chain, islice, zip_longest
 from typing import Any
 
-from alma.core.settings_helpers import setting_int
-from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
+from alma.discovery.defaults import MAX_LENS_BRANCHES
 
 from ..frontier import (
     build_lean_frontier_index,
@@ -31,7 +30,6 @@ from ..seed_profile import (
     _top_negative_terms,
     _top_preferred_authors,
     _top_profile_terms,
-    lens_branch_cap,
     resolve_lens_branches,
 )
 from ._common import FAMILY_TASTE, attach_hits, candidate_dedup_key
@@ -39,6 +37,11 @@ from .vector import _PROBE_SHARE_DIVISOR
 
 #: The queue of hits no branch asked for: taste topics, recent wins, authors, venues.
 _LENS_WIDE_QUEUE = ""
+
+#: Active branches that run external searches per refresh, pinned ones first
+#: (probing branches run beside them). A constant since the settings audit of
+#: 2026-12-13: no lens has more than six branches, so a larger value did nothing.
+MAX_ACTIVE_BRANCHES_FOR_RETRIEVAL = 4
 
 
 def _queue_of_searches(hits_by_search: dict[str, list[tuple[float, dict]]]) -> deque[dict]:
@@ -187,20 +190,11 @@ def _retrieve_external_channel(
             db,
             lens,
             seeds,
-            max_branches=lens_branch_cap(settings),
+            max_branches=MAX_LENS_BRANCHES,
             resolution=resolution,
         ).branches
     )
-    # Branch Studio's knobs are user-facing sliders persisted through
-    # `PUT /discovery/settings`. Hard-coding their default values here made the
-    # sliders inert — the UI claimed control it did not have.
-    max_active = setting_int(
-        settings,
-        "branches.max_active_for_retrieval",
-        int(DISCOVERY_SETTINGS_DEFAULTS["branches.max_active_for_retrieval"]),
-        1,
-        12,
-    )
+    max_active = MAX_ACTIVE_BRANCHES_FOR_RETRIEVAL
 
     active_branches = [item for item in branches if item.get("is_active")]
     # Probing branches sit outside the cap: behind four active ones they would

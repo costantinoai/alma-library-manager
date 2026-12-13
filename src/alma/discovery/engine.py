@@ -46,6 +46,11 @@ DEFAULTS: dict[str, str] = dict(DISCOVERY_SETTINGS_DEFAULTS)
 #: (unjudged, outside the Library) beside the network results, scored together.
 SIMILAR_CORPUS_NEIGHBOURS = 10
 
+#: Discover similar keeps at most this many candidates from each strategy (a
+#: constant since the settings audit of 2026-12-13: one action reads it and no
+#: measure set it).
+MAX_CANDIDATES_PER_STRATEGY = 20
+
 
 def connect(db_path: str) -> sqlite3.Connection:
     """Open a SQLite connection with row-factory enabled."""
@@ -544,7 +549,7 @@ def _discover_similar_with_meta_and_conn(
     """
     settings = load_settings(conn)
     # `load_settings` merges the defaults table, so every key is present.
-    per_strategy = int(settings["limits.max_candidates_per_strategy"])
+    per_strategy = MAX_CANDIDATES_PER_STRATEGY
     s2_source_enabled = settings["sources.semantic_scholar.enabled"].lower() == "true"
 
     seed_papers: list[dict] = []

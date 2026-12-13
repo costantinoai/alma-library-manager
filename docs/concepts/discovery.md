@@ -195,8 +195,8 @@ The hybrid scorer combines (default weights configurable):
   but `year` may not be) still surface here. This is intentional —
   Discovery is a place to find recent-but-not-yet-monitored work,
   complementing what the Feed already shows. The reading falls linearly
-  from 1 for this year's papers to 0 at `limits.recency_window_years`
-  (default 10), and its default weight is 0.05. The 2026-09 fit had set it
+  from 1 for this year's papers to 0 at `scoring.RECENCY_WINDOW_YEARS`
+  (10 years), and its default weight is 0.05. The 2026-09 fit had set it
   to 0, because the papers you rejected came from Feed and Discovery, which
   show new papers. On papers you found without ALMa, 0.05 costs no
   measurable recall and puts about 16 % papers from the last two years in

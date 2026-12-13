@@ -29,7 +29,7 @@ from alma.core.sql_helpers import (
 )
 from alma.core.time import utcnow
 from alma.discovery import similarity as sim_module
-from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
+from alma.discovery.defaults import MAX_LENS_BRANCHES
 
 from .branch_identity import (
     FIT_FLOOR_QUANTILE,
@@ -1520,17 +1520,6 @@ class BranchPlan(NamedTuple):
     structure: dict[str, Any]
 
 
-def lens_branch_cap(settings: dict[str, str]) -> int:
-    """The ceiling on branches a build keeps, shared by refresh and preview.
-
-    The stored setting is the ceiling: the settings model bounds it by
-    ``MAX_LENS_BRANCHES`` and migration 70 brought older values within it.
-    """
-    return int(
-        settings.get("branches.max_clusters", DISCOVERY_SETTINGS_DEFAULTS["branches.max_clusters"])
-    )
-
-
 def resolve_lens_branches(
     db: sqlite3.Connection,
     lens: dict,
@@ -1627,7 +1616,7 @@ def preview_lens_branches(
         db,
         lens,
         seeds,
-        max_branches=min(max_branches, lens_branch_cap(read_settings(db))),
+        max_branches=min(max_branches, MAX_LENS_BRANCHES),
         resolution=resolution,
     )
     built = lens.get("branch_structure") or {}

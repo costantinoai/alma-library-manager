@@ -20585,41 +20585,6 @@
         "title": "DeleteInactiveEmbeddingsResponse",
         "description": "Response body for DELETE /embeddings/inactive."
       },
-      "DiscoveryBranchSettings": {
-        "properties": {
-          "max_clusters": {
-            "type": "integer",
-            "maximum": 6.0,
-            "minimum": 2.0,
-            "title": "Max Clusters",
-            "default": 6
-          },
-          "max_active_for_retrieval": {
-            "type": "integer",
-            "maximum": 12.0,
-            "minimum": 1.0,
-            "title": "Max Active For Retrieval",
-            "default": 4
-          }
-        },
-        "type": "object",
-        "title": "DiscoveryBranchSettings",
-        "description": "Global branch-behavior defaults used by branch-aware retrieval."
-      },
-      "DiscoveryCache": {
-        "properties": {
-          "similarity_ttl_hours": {
-            "type": "integer",
-            "maximum": 168.0,
-            "minimum": 1.0,
-            "title": "Similarity Ttl Hours",
-            "default": 24
-          }
-        },
-        "type": "object",
-        "title": "DiscoveryCache",
-        "description": "Cache settings for similarity searches."
-      },
       "DiscoveryImpressionBatch": {
         "properties": {
           "items": {
@@ -20705,20 +20670,6 @@
             "minimum": 0.0,
             "title": "Min Score",
             "default": 0.0
-          },
-          "max_candidates_per_strategy": {
-            "type": "integer",
-            "maximum": 50.0,
-            "minimum": 5.0,
-            "title": "Max Candidates Per Strategy",
-            "default": 20
-          },
-          "recency_window_years": {
-            "type": "integer",
-            "maximum": 20.0,
-            "minimum": 1.0,
-            "title": "Recency Window Years",
-            "default": 10
           }
         },
         "type": "object",
@@ -20741,13 +20692,6 @@
             "title": "Search Limit",
             "default": 15
           },
-          "search_temperature": {
-            "type": "number",
-            "maximum": 1.0,
-            "minimum": 0.0,
-            "title": "Search Temperature",
-            "default": 0.22
-          },
           "recency_years": {
             "type": "integer",
             "maximum": 10.0,
@@ -20758,11 +20702,6 @@
           "include_preprints": {
             "type": "boolean",
             "title": "Include Preprints",
-            "default": true
-          },
-          "semantic_scholar_bulk": {
-            "type": "boolean",
-            "title": "Semantic Scholar Bulk",
             "default": true
           }
         },
@@ -20783,13 +20722,6 @@
             "minimum": 0.0,
             "title": "Refresh Interval Hours",
             "default": 6
-          },
-          "graph_maintenance_interval_hours": {
-            "type": "integer",
-            "maximum": 168.0,
-            "minimum": 0.0,
-            "title": "Graph Maintenance Interval Hours",
-            "default": 24
           }
         },
         "type": "object",
@@ -20807,14 +20739,8 @@
           "schedule": {
             "$ref": "#/components/schemas/DiscoverySchedule"
           },
-          "cache": {
-            "$ref": "#/components/schemas/DiscoveryCache"
-          },
           "sources": {
             "$ref": "#/components/schemas/DiscoverySources"
-          },
-          "branches": {
-            "$ref": "#/components/schemas/DiscoveryBranchSettings"
           },
           "monitor_defaults": {
             "$ref": "#/components/schemas/DiscoveryMonitorDefaults"
@@ -20878,30 +20804,10 @@
               }
             ]
           },
-          "cache": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/DiscoveryCache"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "sources": {
             "anyOf": [
               {
                 "$ref": "#/components/schemas/DiscoverySources"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "branches": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/DiscoveryBranchSettings"
               },
               {
                 "type": "null"
@@ -20950,14 +20856,8 @@
           "schedule": {
             "$ref": "#/components/schemas/DiscoverySchedule"
           },
-          "cache": {
-            "$ref": "#/components/schemas/DiscoveryCache"
-          },
           "sources": {
             "$ref": "#/components/schemas/DiscoverySources"
-          },
-          "branches": {
-            "$ref": "#/components/schemas/DiscoveryBranchSettings"
           },
           "monitor_defaults": {
             "$ref": "#/components/schemas/DiscoveryMonitorDefaults"

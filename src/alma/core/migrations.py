@@ -2566,6 +2566,31 @@ def _m_0085_drop_lens_preference_profile(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE discovery_lenses DROP COLUMN preference_profile")
 
 
+def _m_0086_drop_settings_made_constant(conn: sqlite3.Connection) -> None:
+    """Delete eight stored Discovery settings; each is a constant in its owner now.
+
+    Settings audit 2026-12-13 (G2): candidates per Discover-similar strategy,
+    the recency window, the branch ceiling, the active branches per refresh,
+    the monitor search temperature, the Semantic Scholar bulk switch, the
+    citation graph interval and the similarity cache age. Their controls went,
+    and a stored value no code reads is removed.
+    """
+    if not table_exists(conn, "discovery_settings"):
+        return
+    conn.execute(
+        """DELETE FROM discovery_settings WHERE key IN (
+               'limits.max_candidates_per_strategy',
+               'limits.recency_window_years',
+               'branches.max_clusters',
+               'branches.max_active_for_retrieval',
+               'monitor_defaults.search_temperature',
+               'monitor_defaults.semantic_scholar_bulk',
+               'schedule.graph_maintenance_interval_hours',
+               'cache.similarity_ttl_hours'
+           )"""
+    )
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "papers_columns", _m_0001_papers_columns),
     (2, "papers_status_relabels", _m_0002_papers_status_relabels),
@@ -2651,6 +2676,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (83, "boost_into_pin", _m_0083_boost_into_pin),
     (84, "drop_custom_directions", _m_0084_drop_custom_directions),
     (85, "drop_lens_preference_profile", _m_0085_drop_lens_preference_profile),
+    (86, "drop_settings_made_constant", _m_0086_drop_settings_made_constant),
 ]
 
 #: The schema version a fully-migrated (or freshly-bootstrapped) DB carries.

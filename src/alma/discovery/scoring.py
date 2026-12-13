@@ -173,6 +173,11 @@ def load_settings(conn: sqlite3.Connection) -> dict[str, str]:
     return kv
 
 
+#: Years over which the recency reading falls from 1 to 0. The Recency weight
+#: (`weights.recency_boost`) was measured at this window (ledger 109); a
+#: constant since the settings audit of 2026-12-13.
+RECENCY_WINDOW_YEARS = 10
+
 TITLE_FALLBACK_TOPIC_SCORE = 0.3
 """Weight given to a word plucked out of a title when nothing better exists."""
 
@@ -626,12 +631,7 @@ def measure_candidate(
 
     now = utcnow()
     current_year = now.year
-    recency_window = int(
-        settings.get(
-            "limits.recency_window_years",
-            DISCOVERY_SETTINGS_DEFAULTS["limits.recency_window_years"],
-        )
-    )
+    recency_window = RECENCY_WINDOW_YEARS
 
     # -- 1. Source relevance --
     source_relevance = float(candidate.get("source_relevance", candidate.get("score", 0.5)))

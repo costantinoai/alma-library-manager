@@ -2049,18 +2049,11 @@ export interface DiscoveryWeights {
 
 export interface DiscoveryLimits {
   min_score: number
-  max_candidates_per_strategy: number
-  recency_window_years: number
 }
 
 export interface DiscoverySchedule {
   refresh_enabled: boolean
   refresh_interval_hours: number
-  graph_maintenance_interval_hours: number
-}
-
-export interface DiscoveryCache {
-  similarity_ttl_hours: number
 }
 
 export interface DiscoverySourcePolicy {
@@ -2076,27 +2069,18 @@ export interface DiscoverySources {
   europe_pmc: DiscoverySourcePolicy
 }
 
-export interface DiscoveryBranchSettings {
-  max_clusters: number
-  max_active_for_retrieval: number
-}
-
 export interface DiscoveryMonitorDefaults {
   author_per_refresh: number
   search_limit: number
-  search_temperature: number
   recency_years: number
   include_preprints: boolean
-  semantic_scholar_bulk: boolean
 }
 
 export interface DiscoverySettings {
   weights: DiscoveryWeights
   limits: DiscoveryLimits
   schedule: DiscoverySchedule
-  cache: DiscoveryCache
   sources: DiscoverySources
-  branches: DiscoveryBranchSettings
   monitor_defaults: DiscoveryMonitorDefaults
   embedding_model: string
   recommendation_mode?: string

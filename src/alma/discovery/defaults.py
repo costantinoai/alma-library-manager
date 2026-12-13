@@ -48,9 +48,10 @@ DEFAULT_SIGNAL_WEIGHTS: dict[str, float] = {
 # (fitted: semantic 0.444, lexical 0.068).
 TEXT_SIMILARITY_SEMANTIC_SHARE = 0.87
 
-# The most branches a lens build keeps, and so the highest Max Branches value
-# the settings accept: more clusters than this split one Library into themes too
-# small to retrieve for.
+# The most branches a lens build keeps: more clusters than this split one
+# Library into themes too small to retrieve for. A constant since the settings
+# audit of 2026-12-13 (the Max Branches setting could only lower it; Cluster
+# detail is the knob for branch count).
 MAX_LENS_BRANCHES = 6
 
 DISCOVERY_SETTINGS_DEFAULTS: dict[str, str] = {
@@ -61,8 +62,6 @@ DISCOVERY_SETTINGS_DEFAULTS: dict[str, str] = {
     # genuinely relevant neighbours run out. 0 = keep everything (legacy
     # behaviour); raise it to tighten the relevance floor.
     "limits.min_score": "0",
-    "limits.max_candidates_per_strategy": "20",
-    "limits.recency_window_years": "10",
     # Seconds a single retrieval lane may take before the refresh gives up on
     # it and builds the deck without it. Every lane is a LOCAL read (network
     # collection belongs to scheduled maintenance), so this is a backstop
@@ -72,11 +71,9 @@ DISCOVERY_SETTINGS_DEFAULTS: dict[str, str] = {
     # a backstop: the external lane waits on the shared preference profile,
     # which took 7.8 s, so external was cut on EVERY refresh and the deck
     # silently lost a whole retrieval family (measured 2026-07-27). The profile
-    # is now a prerequisite completed before lane clocks begin. 60 s leaves
+    # is now a prerequisite completed before lane clocks begin. 180 s leaves
     # cold-start headroom while remaining a finite pathological-work backstop.
     "limits.lane_deadline_seconds": "180",
-    "branches.max_clusters": str(MAX_LENS_BRANCHES),
-    "branches.max_active_for_retrieval": "4",
     "sources.openalex.enabled": "true",
     "sources.semantic_scholar.enabled": "true",
     "sources.crossref.enabled": "true",
@@ -85,10 +82,8 @@ DISCOVERY_SETTINGS_DEFAULTS: dict[str, str] = {
     "sources.europe_pmc.enabled": "true",
     "monitor_defaults.author_per_refresh": "20",
     "monitor_defaults.search_limit": "15",
-    "monitor_defaults.search_temperature": "0.22",
     "monitor_defaults.recency_years": "2",
     "monitor_defaults.include_preprints": "true",
-    "monitor_defaults.semantic_scholar_bulk": "true",
     "embedding_model": S2_SPECTER2_MODEL,
     # Auto-refresh is opt-in (default OFF). A periodic job registers only when
     # its `*_enabled` flag is true AND its interval is > 0. The page toggle
@@ -100,8 +95,6 @@ DISCOVERY_SETTINGS_DEFAULTS: dict[str, str] = {
     "schedule.refresh_interval_hours": "6",
     "schedule.feed_refresh_enabled": "false",
     "schedule.feed_refresh_interval_hours": "6",
-    "schedule.graph_maintenance_interval_hours": "24",
-    "cache.similarity_ttl_hours": "24",
     "recommendation_mode": "balanced",
 }
 

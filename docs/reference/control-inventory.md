@@ -69,8 +69,6 @@ Stored as text in the SQLite table `discovery_settings`, seeded from `DISCOVERY_
 | Control | Defined in | Default | Read by | Controls | Calibrate | Exposed | Status |
 |---|---|---|---|---|---|---|---|
 | `limits.min_score` | `src/alma/discovery/defaults.py` | `0` | `_refresh_lens_recommendations` | Drops candidates scoring below it before the slate is built, so a deck can come out shorter. | Refresh summary: raise if the tail of a deck is off-topic. 0 keeps everything. | Settings: Discovery Settings, Limits | live |
-| `limits.max_candidates_per_strategy` | `src/alma/discovery/defaults.py` | `20` | `engine._discover_similar_with_meta_and_conn` | Candidates pulled per channel per seed by Discover Similar only. Lens refreshes do not read it. | Job result: channel `fetched` counts; raise if Similar returns too few. | Settings: Discovery Settings, Limits | live |
-| `limits.recency_window_years` | `src/alma/discovery/defaults.py` | `10` | `scoring.measure_candidate` | Years over which the recency reading falls to zero. Reaches a score through `weights.recency_boost` (0.05 by default). | As for `weights.recency_boost`: `scripts/eval_settings.py` on exposure-free ground truth, recall and the deck's age mix. Ledger 109 measured the weight at this window, not other windows. | Settings: Discovery Settings, Limits | live |
 | `limits.lane_deadline_seconds` | `src/alma/discovery/defaults.py` | `180` | `_refresh_lens_recommendations`, clamped to 5 to 300 | Seconds one retrieval lane may run before the refresh builds the deck without it. | Refresh summary: raise if lanes are logged as cut. It is a backstop, it should never fire. | nowhere | live |
 
 ### Branches
@@ -78,8 +76,6 @@ Stored as text in the SQLite table `discovery_settings`, seeded from `DISCOVERY_
 <!-- inventory: discovery -->
 | Control | Defined in | Default | Read by | Controls | Calibrate | Exposed | Status |
 |---|---|---|---|---|---|---|---|
-| `branches.max_clusters` | `src/alma/discovery/defaults.py` | `6` | `seed_profile.lens_branch_cap` | Most branches a build keeps, 2 to `MAX_LENS_BRANCHES` (6); the settings model and the card accept nothing higher. | Branch panel: raise only if distinct topics are merged, and only below 6. | Settings: Discovery Settings, Branch Behavior | live |
-| `branches.max_active_for_retrieval` | `src/alma/discovery/defaults.py` | `4` | `_retrieve_external_channel` | How many active branches run frontier searches, in control order then score. Probing branches sit outside it. | Refresh summary: `lane_runs` by branch; Branch panel coverage. Raise if a branch gets no taste candidates. | Settings: Discovery Settings, Branch Behavior | live |
 
 ### Sources
 
@@ -104,10 +100,8 @@ Read on every refresh, so they apply to existing monitors as well as new ones.
 |---|---|---|---|---|---|---|---|
 | `monitor_defaults.author_per_refresh` | `src/alma/discovery/defaults.py` | `20` | `feed._read_monitor_refresh_settings` | Recent papers pulled per author monitor per refresh. | Feed refresh result: raise if a prolific author's new papers fall outside it. | Settings: Discovery Settings, Feed Monitor Defaults | live |
 | `monitor_defaults.search_limit` | `src/alma/discovery/defaults.py` | `15` | `feed._read_monitor_refresh_settings` | Candidates per topic, keyword, venue, preprint or branch monitor. | Feed refresh result: `raw_candidates` against `accepted_candidates`. | Settings: Discovery Settings, Feed Monitor Defaults | live |
-| `monitor_defaults.search_temperature` | `src/alma/discovery/defaults.py` | `0.22` | `feed._read_monitor_refresh_settings`, `feed._monitor_search_plan`, then `source_search._merge_candidates_from_sources` | Higher trusts provider rank over title match when merging a query's results. Keyword monitors cap it at 0.12, preprint and branch monitors floor it at 0.32 and 0.34. | Feed refresh result `rejected_match`; lower if matches miss the query. | Settings: Discovery Settings, Feed Monitor Defaults | live |
 | `monitor_defaults.recency_years` | `src/alma/discovery/defaults.py` | `2` | `feed._resolve_feed_from_year` | The Feed's age window: a monitor keeps papers from the last N years. The one owner of that window; `from_year` does not narrow it. | Feed refresh result `rejected_recency`. | Settings: Discovery Settings, Feed Monitor Defaults | live |
 | `monitor_defaults.include_preprints` | `src/alma/discovery/defaults.py` | `true` | `feed._read_monitor_refresh_settings` | Off forces arXiv and bioRxiv off for monitor search. | Feed refresh result by source. | Settings: Discovery Settings, Feed Monitor Defaults | live |
-| `monitor_defaults.semantic_scholar_bulk` | `src/alma/discovery/defaults.py` | `true` | `feed._read_monitor_refresh_settings`, `feed._run_monitor_source_search` | Uses Semantic Scholar's bulk endpoint rather than interactive search. Bulk is the only mode with field filters. | Job result: Semantic Scholar timeouts. | Settings: Discovery Settings, Feed Monitor Defaults | live |
 
 ### Schedule, cache and embedding model
 
@@ -118,8 +112,6 @@ Read on every refresh, so they apply to existing monitors as well as new ones.
 | `schedule.refresh_interval_hours` | `src/alma/discovery/defaults.py` | `6` | `setup_scheduler`, `update_discovery_settings` | Hours between periodic lens refreshes. 0 unregisters the job. | Job result of `refresh_recommendations`; lengthen if decks churn before you read them. | Settings: Discovery Settings, Refresh & Cache | live |
 | `schedule.feed_refresh_enabled` | `src/alma/discovery/defaults.py` | `false` | `setup_scheduler`, `get_feed_settings`, `update_feed_settings` | Turns on periodic Feed refresh. | Home Connections rail. | Feed page, Tune monitors | live |
 | `schedule.feed_refresh_interval_hours` | `src/alma/discovery/defaults.py` | `6` | `setup_scheduler`, `get_feed_settings`, `update_feed_settings` | Hours between periodic Feed refreshes. | Quota readout against Feed refresh result; lengthen if credits run short. | Feed page, Tune monitors | live |
-| `schedule.graph_maintenance_interval_hours` | `src/alma/discovery/defaults.py` | `24` | `setup_scheduler`, `update_discovery_settings` | Hours between reference backfill and frontier rebuild. 0 stops the job, and with it new frontier leads. | Job result: frontier sizes and spend; Refresh summary `frontier_size`. | Settings: Discovery Settings, Refresh & Cache | live |
-| `cache.similarity_ttl_hours` | `src/alma/discovery/defaults.py` | `24` | `routes.discovery._write_similarity_cache` | How long Discover Similar results stay cached. A search that a source did not answer is not cached. | no measure | Settings: Discovery Settings, Refresh & Cache | live |
 | `embedding_model` | `src/alma/discovery/defaults.py` | `allenai/specter2_base` | `similarity.get_active_embedding_model`, `calibration.build_scoring_calibration`, `features.build_feature_snapshot`, `ai_status` | Which stored vectors count as active everywhere. `ai_configure` derives it from the provider, and with no provider it is SPECTER2. A Discovery settings save ignores it, and a Discovery reset derives it from the provider again. A value no vector carries silently empties semantic retrieval. | Health embedding coverage; must equal the active provider's model. | Settings: AI, by choosing a provider | live |
 
 ### Other keys in `discovery_settings`
@@ -390,7 +382,7 @@ Registered in `setup_scheduler`. Network jobs also pass `scheduled_network_refus
 | `refresh_feed_inbox` | `src/alma/api/scheduler.py` | off, 6 h when on | `refresh_feed_inbox_periodic` | Refreshes the Feed. | Feed refresh result. | Feed page | live |
 | `inbox_capture_sweep` | `src/alma/api/scheduler.py` | every 5 min, `INBOX_SWEEP_INTERVAL_MINUTES` | `inbox_capture_sweep_periodic` | Polls capture channels. | Inbox ledger. | env | live |
 | `scoring_calibration_refresh` | `src/alma/api/scheduler.py` | 12 h | `scoring_calibration_refresh_periodic` | Rebuilds scoring calibration when inputs moved; once it is settled, asks for the outcome evaluation and a rescore of Feed scores from an older ranker or calibration version. | `calibration` in a score explanation. | nowhere | live |
-| `maintain_citation_graph` | `src/alma/api/scheduler.py` | 24 h, `schedule.graph_maintenance_interval_hours` | `maintain_citation_graph_periodic` | Backfills 500 references, then runs the frontier passes. | Job result. | Settings | live |
+| `maintain_citation_graph` | `src/alma/api/scheduler.py` | 24 h (`background_cadence.CADENCES`; the setting went on 2026-12-13, migration 86) | `maintain_citation_graph_periodic` | Backfills 500 references, then runs the frontier passes. | Job result. | nowhere | live |
 | `db_maintenance` | `src/alma/api/scheduler.py` | cron 04:30 UTC | `db_maintenance_periodic` | Vacuum and log retention. | Database size. | nowhere | live |
 | `maintenance_repair` | `src/alma/api/scheduler.py` | hourly, `ALMA_IDLE_MAINTENANCE_INTERVAL_HOURS` | `maintenance_repair_periodic` | The idle healer. | Health page. | env; Health page | live |
 | `warm_taste_caches` | `src/alma/api/scheduler.py` | 90 s after start, then every 10 min, and at once when a read found a cache older than the corpus (at most once a minute) | `warm_taste_caches_periodic` | Rebuilds the cached author and feedback signals and the Authors page's suggestion rails after your library, ratings or the corpus changed, so a lens refresh does not build them cold (78.6 s on a Pi), and every other taste value a read was served stale (PPR walks, rails at any limit), as recorded by the cache (`DERIVED.rebuild_pending`). A taste change rebuilds on the next read; new papers and vectors are served from the current value until this job has rebuilt it. Nothing to do when they are current. | Lens refresh `preference_profile` time. | nowhere | live |
@@ -405,6 +397,7 @@ Registered in `setup_scheduler`. Network jobs also pass `scheduled_network_refus
 <!-- inventory: constant -->
 | Control | Defined in | Default | Read by | Controls | Calibrate | Exposed | Status |
 |---|---|---|---|---|---|---|---|
+| `RECENCY_WINDOW_YEARS` | `src/alma/discovery/scoring.py` | `10` | `measure_candidate` | Years over which the recency reading falls to zero. Reaches a score through `weights.recency_boost` (0.05 by default). Constant since the settings audit of 2026-12-13 (was a Discovery setting; migration 86 deletes stored values). | As for `weights.recency_boost`: `scripts/eval_settings.py` on exposure-free ground truth. Ledger 109 measured the weight at this window. | nowhere | live |
 | `TEXT_SIMILARITY_SEMANTIC_SHARE` | `src/alma/discovery/defaults.py` | `0.87` | `ranker.FAMILY_SPECS` | Split of the one similarity slider between Semantic and Lexical. | Outcome evaluation `fit`. | nowhere | live |
 | `_RETRACTION_PENALTY` | `src/alma/application/discovery/ranker.py` | `0.45` | `repaired_prior_score` | Points taken off a retracted paper, as a share of 100. | no measure | nowhere | live |
 | `_PROJECTED_FEEDBACK_CAP` | `src/alma/discovery/scoring.py` | `0.6` | `measure_candidate` | Bound on the structured feedback adjustment. | Signal impact report. | nowhere | live |
@@ -455,6 +448,9 @@ Registered in `setup_scheduler`. Network jobs also pass `scheduled_network_refus
 <!-- inventory: constant -->
 | Control | Defined in | Default | Read by | Controls | Calibrate | Exposed | Status |
 |---|---|---|---|---|---|---|---|
+| `MAX_CANDIDATES_PER_STRATEGY` | `src/alma/discovery/engine.py` | `20` | `_discover_similar_with_meta_and_conn` | Candidates pulled per channel per seed by Discover Similar only. Lens refreshes do not read it. Constant since the settings audit of 2026-12-13 (was a Discovery setting; migration 86 deletes stored values). | Job result: channel `fetched` counts. | nowhere | live |
+| `MAX_ACTIVE_BRANCHES_FOR_RETRIEVAL` | `src/alma/application/discovery/retrieval/external.py` | `4` | `_retrieve_external_channel` | How many active branches run frontier searches, pinned first, then by score. Probing branches sit outside it. Constant since the settings audit of 2026-12-13 (was a Discovery setting; migration 86 deletes stored values). | Refresh summary: `lane_runs` by branch; Branch panel coverage. | nowhere | live |
+| `SIMILARITY_CACHE_TTL_HOURS` | `src/alma/api/routes/discovery.py` | `24` | `_write_similarity_cache` | How long Discover Similar results stay cached. A search that a source did not answer is not cached. Constant since the settings audit of 2026-12-13 (was a Discovery setting; migration 86 deletes stored values). | no measure | nowhere | live |
 | `DEFAULT_CHANNEL_WEIGHTS` | `src/alma/application/discovery/lens_crud.py` | see source | `default_channel_weights` | Starting lens channel weights by context. They move no score: see `weights` under per-lens controls. | no measure | nowhere | no-op |
 | `_MAX_TOPIC_QUERIES` | `src/alma/application/discovery/retrieval/lexical.py` | `8` | `_lexical_query_terms` | Lexical searches per refresh. | Refresh summary. | nowhere | live |
 | `_PER_QUERY_LIMIT` | `src/alma/application/discovery/retrieval/lexical.py` | `25` | `_retrieve_lexical_channel` | Candidates per lexical search. | Refresh summary. | nowhere | live |
@@ -509,7 +505,7 @@ Registered in `setup_scheduler`. Network jobs also pass `scheduled_network_refus
 |---|---|---|---|---|---|---|---|
 | `_describe_seed_branches` topic counts | `src/alma/application/discovery/seed_profile.py` | core `4 - 2.4 t` within 2 to 4, explore `1 + 4 t` within 1 to 5, far neighbour at `t >= 0.5` | `_describe_seed_branches` | How temperature turns into topics. | Branch panel. | nowhere | live |
 | `_plan_branch_queries_deterministic` temperature cut | `src/alma/application/discovery/seed_profile.py` | 0.4 | `_plan_branch_queries_deterministic` | Word added when a branch has no explore topic. | no measure | nowhere | live |
-| `MAX_LENS_BRANCHES` | `src/alma/discovery/defaults.py` | 6 | `DiscoveryBranchSettings.max_clusters` | Highest value `branches.max_clusters` accepts. | Branch panel. | nowhere | live |
+| `MAX_LENS_BRANCHES` | `src/alma/discovery/defaults.py` | 6 | `resolve_lens_branches` callers (lens refresh, preview, external retrieval) | Most branches a build keeps. Was also the `branches.max_clusters` setting until 2026-12-13 (migration 86); Cluster detail is the knob for branch count. | Branch panel. | nowhere | live |
 | `_compute_branch_auto_weight` new-branch lift | `src/alma/application/discovery/lens_crud.py` | 1.15 | `_compute_branch_auto_weight` | Starting weight of a branch with no verdicts. | no measure | nowhere | live |
 | `resolve_lens_branches` outcome window | `src/alma/application/discovery/seed_profile.py` | 60 days | `resolve_lens_branches` | Verdicts counted toward a branch. | Branch panel. | nowhere | live |
 
@@ -615,6 +611,7 @@ Registered in `setup_scheduler`. Network jobs also pass `scheduled_network_refus
 <!-- inventory: constant -->
 | Control | Defined in | Default | Read by | Controls | Calibrate | Exposed | Status |
 |---|---|---|---|---|---|---|---|
+| `MONITOR_SEARCH_TEMPERATURE` | `src/alma/application/feed.py` | `0.22` | `_monitor_search_plan`, then `source_search._merge_candidates_from_sources` | Higher trusts provider rank over title match when merging a query's results. Keyword monitors cap it at 0.12, preprint and branch monitors floor it at 0.32 and 0.34. Constant since the settings audit of 2026-12-13 (was a Discovery setting; migration 86 deletes stored values). | Feed refresh result `rejected_match`. | nowhere | live |
 | `FEED_NEW_LOOKBACK_HOURS` | `src/alma/application/feed.py` | `24` | `feed_new_window` | What counts as new in the Feed the first time. | no measure | nowhere | live |
 | `ZERO_YIELD_WARNING_RUNS` | `src/alma/application/feed_monitors.py` | `3` | `_monitor_health`, `feed_refresh_outcome` | Empty runs before a monitor warns. | Feed refresh result. | nowhere | live |
 | `FEED_INBOX_DAYS` | `src/alma/application/feed.py` | `60` | `home._window`, `GET /feed` default `since_days`, `count_new_feed_items`, `feed_view_cutoff` (stale-score rescore) | The Feed's view window, and the window of the Home counts. The Feed page still sends `since_days: 60` itself (`FeedPage.tsx`). | no measure | nowhere | live |
@@ -637,6 +634,7 @@ Registered in `setup_scheduler`. Network jobs also pass `scheduled_network_refus
 <!-- inventory: inline -->
 | Control | Defined in | Default | Read by | Controls | Calibrate | Exposed | Status |
 |---|---|---|---|---|---|---|---|
+| `_run_monitor_source_search` Semantic Scholar mode | `src/alma/application/feed.py` | bulk | `_run_monitor_source_search` | Monitor searches use Semantic Scholar's bulk endpoint, the only mode with field filters. Was `monitor_defaults.semantic_scholar_bulk` until 2026-12-13 (migration 86). | Job result: Semantic Scholar timeouts. | nowhere | live |
 | `_assess_gap` tiers (`_IMPACT_TIERS`) | `src/alma/services/health.py` | integrity 0 and 2%, high 5 and 25%, medium 15 and 50%, low 40 and 80% | `_assess_gap` | Share of papers at which a gap warns and turns critical. | Health page: a page that is never quiet means raise. | nowhere | live |
 
 ### Budgets, retries and rate limits

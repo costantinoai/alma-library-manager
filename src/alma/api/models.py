@@ -8,7 +8,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from alma.application.discovery.mode_policy import RecommendationMode
-from alma.discovery.defaults import DEFAULT_SIGNAL_WEIGHTS, MAX_LENS_BRANCHES
+from alma.discovery.defaults import DEFAULT_SIGNAL_WEIGHTS
 from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS as _DEFAULTS
 
 # ============================================================================
@@ -564,10 +564,6 @@ class DiscoveryLimits(BaseModel):
     """Numeric limits for the discovery engine."""
 
     min_score: float = Field(float(_DEFAULTS["limits.min_score"]), ge=0.0, le=100.0)
-    max_candidates_per_strategy: int = Field(
-        int(_DEFAULTS["limits.max_candidates_per_strategy"]), ge=5, le=50
-    )
-    recency_window_years: int = Field(int(_DEFAULTS["limits.recency_window_years"]), ge=1, le=20)
 
 
 class DiscoverySchedule(BaseModel):
@@ -583,15 +579,6 @@ class DiscoverySchedule(BaseModel):
     refresh_interval_hours: int = Field(
         int(_DEFAULTS["schedule.refresh_interval_hours"]), ge=0, le=168
     )
-    graph_maintenance_interval_hours: int = Field(
-        int(_DEFAULTS["schedule.graph_maintenance_interval_hours"]), ge=0, le=168
-    )
-
-
-class DiscoveryCache(BaseModel):
-    """Cache settings for similarity searches."""
-
-    similarity_ttl_hours: int = Field(int(_DEFAULTS["cache.similarity_ttl_hours"]), ge=1, le=168)
 
 
 class DiscoverySourcePolicy(BaseModel):
@@ -620,15 +607,6 @@ class DiscoverySources(BaseModel):
     europe_pmc: DiscoverySourcePolicy = _source_default("europe_pmc")
 
 
-class DiscoveryBranchSettings(BaseModel):
-    """Global branch-behavior defaults used by branch-aware retrieval."""
-
-    max_clusters: int = Field(int(_DEFAULTS["branches.max_clusters"]), ge=2, le=MAX_LENS_BRANCHES)
-    max_active_for_retrieval: int = Field(
-        int(_DEFAULTS["branches.max_active_for_retrieval"]), ge=1, le=12
-    )
-
-
 class DiscoveryMonitorDefaults(BaseModel):
     """Default retrieval behavior for Feed monitors."""
 
@@ -636,12 +614,8 @@ class DiscoveryMonitorDefaults(BaseModel):
         int(_DEFAULTS["monitor_defaults.author_per_refresh"]), ge=1, le=100
     )
     search_limit: int = Field(int(_DEFAULTS["monitor_defaults.search_limit"]), ge=1, le=50)
-    search_temperature: float = Field(
-        float(_DEFAULTS["monitor_defaults.search_temperature"]), ge=0.0, le=1.0
-    )
     recency_years: int = Field(int(_DEFAULTS["monitor_defaults.recency_years"]), ge=0, le=10)
     include_preprints: bool = _DEFAULTS["monitor_defaults.include_preprints"] == "true"
-    semantic_scholar_bulk: bool = _DEFAULTS["monitor_defaults.semantic_scholar_bulk"] == "true"
 
 
 class DiscoverySettingsResponse(BaseModel):
@@ -650,9 +624,7 @@ class DiscoverySettingsResponse(BaseModel):
     weights: DiscoveryWeights = Field(default_factory=DiscoveryWeights)
     limits: DiscoveryLimits = Field(default_factory=DiscoveryLimits)
     schedule: DiscoverySchedule = Field(default_factory=DiscoverySchedule)
-    cache: DiscoveryCache = Field(default_factory=DiscoveryCache)
     sources: DiscoverySources = Field(default_factory=DiscoverySources)
-    branches: DiscoveryBranchSettings = Field(default_factory=DiscoveryBranchSettings)
     monitor_defaults: DiscoveryMonitorDefaults = Field(default_factory=DiscoveryMonitorDefaults)
     embedding_model: str = _DEFAULTS["embedding_model"]
     recommendation_mode: str = _DEFAULTS["recommendation_mode"]
@@ -679,9 +651,7 @@ class DiscoverySettingsUpdate(BaseModel):
     weights: DiscoveryWeights | None = None
     limits: DiscoveryLimits | None = None
     schedule: DiscoverySchedule | None = None
-    cache: DiscoveryCache | None = None
     sources: DiscoverySources | None = None
-    branches: DiscoveryBranchSettings | None = None
     monitor_defaults: DiscoveryMonitorDefaults | None = None
     # No `embedding_model`: it follows the AI provider
     # (`ai.providers.sync_embedding_model`); a value sent here is ignored.

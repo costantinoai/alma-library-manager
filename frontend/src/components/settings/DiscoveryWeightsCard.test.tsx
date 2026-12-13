@@ -41,9 +41,8 @@ const WEIGHTS = {
 // The card keeps no default table, so the API answer is the whole settings
 // shape, as GET /discovery/settings returns it.
 const SETTINGS = {
-  limits: { min_score: 0, max_candidates_per_strategy: 20, recency_window_years: 10 },
-  schedule: { refresh_enabled: false, refresh_interval_hours: 6, graph_maintenance_interval_hours: 24 },
-  cache: { similarity_ttl_hours: 24 },
+  limits: { min_score: 0 },
+  schedule: { refresh_enabled: false, refresh_interval_hours: 6 },
   sources: {
     openalex: { enabled: true },
     semantic_scholar: { enabled: true },
@@ -52,14 +51,11 @@ const SETTINGS = {
     biorxiv: { enabled: true },
     europe_pmc: { enabled: true },
   },
-  branches: { max_clusters: 6, max_active_for_retrieval: 4 },
   monitor_defaults: {
     author_per_refresh: 20,
     search_limit: 15,
-    search_temperature: 0.22,
     recency_years: 2,
     include_preprints: true,
-    semantic_scholar_bulk: true,
   },
   embedding_model: 'allenai/specter2_base',
   recommendation_mode: 'balanced',
@@ -114,6 +110,18 @@ describe('DiscoveryWeightsCard', () => {
   beforeEach(() => {
     get.mockReset().mockResolvedValue(SAVED)
     put.mockReset().mockResolvedValue(RAISED)
+  })
+
+  it('opens with every section closed: no control on first view', async () => {
+    renderCard()
+    await screen.findByText('Typical paper scores 55')
+    expect(screen.queryAllByRole('spinbutton')).toHaveLength(0)
+    expect(screen.queryAllByRole('checkbox')).toHaveLength(0)
+    expect(screen.queryAllByRole('switch')).toHaveLength(0)
+    expect(screen.queryAllByRole('radio')).toHaveLength(0)
+    for (const name of [/^Sources \(Advanced\)/, /^Signal Weights \(Advanced\)/, /^Recommendation Mode \(Advanced\)/]) {
+      expect(screen.getByRole('button', { name })).toBeInTheDocument()
+    }
   })
 
   it('reads the saved shares and the reference from the API', async () => {

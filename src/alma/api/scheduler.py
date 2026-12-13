@@ -4167,13 +4167,3 @@ def reschedule_feed_refresh(enabled: bool, interval_hours: int) -> None:
         # periodic run writes no Feed row, so Feed anchors on its own rows.
         anchor_keys=FEED_REFRESH_OPERATION_KEYS,
     )
-
-
-def reschedule_citation_graph_maintenance(interval_hours: int) -> None:
-    """Re-register citation graph maintenance after its setting changed.
-
-    The interval comes from the cadence table (`background_cadence`), which
-    has just read the stored setting; ``interval_hours`` is kept for callers.
-    """
-    del interval_hours  # the cadence table reads the stored value itself
-    register_cadence_job(get_scheduler(), "maintain_citation_graph")

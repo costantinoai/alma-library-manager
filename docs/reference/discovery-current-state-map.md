@@ -257,7 +257,7 @@ Other routes that act on Discovery state:
 | `scoring:outcome_eval` | `application/discovery/outcome_eval.py:446` | View fingerprint. |
 | `discovery:branches:<lens>:v=<digest>` | `application/discovery/branch_preview.py:29` | Digest of version, options, controls, context and last set id, reused for 60 s. Seed and action revisions are absent (D92-05). |
 | `positive_centroid`, `negative_centroid`, `positive_exemplars`, `negative_exemplars` in `scoring_cache` | `application/discovery/__init__.py:750` to `application/discovery/__init__.py:813` | Library fingerprint. |
-| `similarity_cache` by seed ids | `api/routes/discovery.py:556` | `cache.similarity_ttl_hours`, manual clear, group merge. |
+| `similarity_cache` by seed ids | `api/routes/discovery.py:556` | `SIMILARITY_CACHE_TTL_HOURS`, manual clear, group merge. |
 | Topic embeddings in process memory | `application/discovery/__init__.py:1085` | Process lifetime. |
 
 ### Public controls
@@ -269,16 +269,16 @@ refresh" means the key changes the active pipeline.
 |---|---|---|
 | Lens context, name, active flag | `application/discovery/lens_crud.py` | Yes |
 | Lens channel weights | `frontend/src/components/discovery/LensWeightsPanel.tsx` | Yes |
-| Branch temperature, resolution, pinned, boosted, muted (lens JSON) | `frontend/src/components/discovery/BranchExplorerPanel.tsx` | Yes |
-| `branches.max_clusters` | `application/discovery/seed_profile.py` `lens_branch_cap` | Yes, 2 to 6 |
-| `branches.max_active_for_retrieval` | `application/discovery/retrieval/external.py:85` | Yes, external lane only |
+| Branch resolution (Cluster detail), pinned, muted (lens JSON) | `frontend/src/components/discovery/BranchExplorerPanel.tsx` | Yes |
+| `MAX_LENS_BRANCHES` (constant, 6) | `discovery/defaults.py` | Yes |
+| `MAX_ACTIVE_BRANCHES_FOR_RETRIEVAL` (constant, 4) | `application/discovery/retrieval/external.py` | Yes, external lane only |
 | `recommendation_mode` | `application/discovery/mode_policy.py` (edge share, branch temperature) | Yes |
 | `weights.*` | `application/discovery/ranker.py:626` | Yes, global (D92-01) |
 | `limits.min_score` | `application/discovery/__init__.py:1466` | Yes |
 | `limits.lane_deadline_seconds` | `application/discovery/__init__.py:570` | Yes; absent from the settings route |
-| `limits.recency_window_years` | `discovery/scoring.py:605` | Yes |
-| `schedule.refresh_enabled`, `refresh_interval_hours`, `graph_maintenance_interval_hours` | `api/scheduler.py:1680`, `api/scheduler.py:1687`, `api/scheduler.py:1740` | Scheduling only |
-| `cache.similarity_ttl_hours` | `api/routes/discovery.py:502` | Similar search only |
+| `RECENCY_WINDOW_YEARS` (constant, 10) | `discovery/scoring.py` | Yes |
+| `schedule.refresh_enabled`, `refresh_interval_hours` | `api/scheduler.py:1680`, `api/scheduler.py:1687`, `api/scheduler.py:1740` | Scheduling only |
+| `SIMILARITY_CACHE_TTL_HOURS` (constant, 24 h) | `api/routes/discovery.py` | Similar search only |
 
 ### Entry points outside the lens pipeline
 
