@@ -4073,30 +4073,23 @@ def schedule_immediate(job_id: str, func, *args, **kwargs) -> bool:
             if idle and st_after.get("operation_key"):
                 prune_noop_rows(str(st_after["operation_key"]))
 
-    if os.getenv("PYTEST_CURRENT_TEST"):
-        # Tests normally run immediate jobs inline so a single call can exercise
-        # the whole chain. Save/insert-contract tests opt OUT with
-        # ALMA_TEST_DEFER_JOBS=1: the job is left queued (exactly as a
-        # backgrounded production run would be at this instant) instead of
-        # running synchronously in the request thread — which otherwise fans out
-        # the hydration chain inline (slow + SQLite write contention). This is
-        # test-execution config, not a mock: nothing about the job is faked, it
-        # simply isn't run yet, matching prod's async scheduler.
-        if os.getenv("ALMA_TEST_DEFER_JOBS") == "1":
-            logger.info("Deferring immediate job %s (ALMA_TEST_DEFER_JOBS)", job_id)
-            return True
-        logger.info("Running immediate job %s inline under pytest", job_id)
-        _wrapped()
-        return True
+    _dispatch_immediate(sched, job_id, _wrapped)
+    return True
 
+
+def _dispatch_immediate(sched: BackgroundScheduler, job_id: str, run) -> None:
+    """Hand one immediate job's wrapped runner to the background scheduler.
+
+    The one place an immediate job leaves the caller's thread: it runs on a
+    scheduler worker as soon as one is free.
+    """
     sched.add_job(
-        _wrapped,
+        run,
         trigger=DateTrigger(run_date=machine_now()),
         id=job_id,
         replace_existing=True,
     )
     logger.info("Scheduled immediate job %s", job_id)
-    return True
 
 
 def reschedule_discovery_refresh(enabled: bool, interval_hours: int) -> None:

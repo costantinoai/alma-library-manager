@@ -301,7 +301,6 @@ Names and purposes only. They live in the secret store and can also come from th
 | `ALMA_DEFAULT_AI_PROVIDER` | `src/alma/api/deps.py` | follows the environment | `default_ai_provider`, migration | Forces the first-run embedding provider. | Health embedding coverage. | env | live |
 | `ALMA_ONNX_MODEL_DIR` | `src/alma/discovery/onnx_embedder.py` | `/opt/alma/models/specter2-onnx` | `onnx_embedder.model_dir` | Folder of the converted SPECTER2 model (ONNX, full precision), the one local encoder; every image ships it at the default path. The folder must hold `model.onnx`, `tokenizer.json` and their `SHA256SUMS`; a file that does not match its checksum makes the provider unavailable, with the reason shown. | Health embedding coverage. | env | live |
 | `ORT_DISABLE_TELEMETRY` | `src/alma/discovery/onnx_embedder.py` | `1`, set by ALMa when unset | `os.environ.setdefault` at module load, before ONNX Runtime is imported | Keeps ONNX Runtime's GPU build from sending usage events to Microsoft. A value set by the operator is kept. | no measure | env | live |
-| `SCHOLAR_RETRY_DELAYS` | `src/alma/core/fetcher.py` | `20,40,60` | module load of `core.fetcher` | Retry delays of the legacy Scholar scraper. | no measure | env | live |
 
 ### Credentials and contact
 
@@ -345,17 +344,15 @@ Read by Docker Compose or the image build, not by Python.
 | `PIP_DISABLE_PIP_VERSION_CHECK` | `Dockerfile` | `1` | pip, build stage | Quieter build. | no measure | Dockerfile | live |
 | `PIP_NO_CACHE_DIR` | `Dockerfile` | `1` | pip, build stage | Smaller image. | no measure | Dockerfile | live |
 
-### Platform and test
+### Platform
 
-Set by the platform or the test runner. Nobody tunes these.
+Set by the platform. Nobody tunes these.
 
 <!-- inventory: env -->
 | Control | Defined in | Default | Read by | Controls | Calibrate | Exposed | Status |
 |---|---|---|---|---|---|---|---|
 | `PATH` | `src/alma/application/pdfs/sandbox.py` | platform | `_environment` | Passed to the PDF sandbox, which gets a minimal environment. | no measure | env | live |
 | `SYSTEMROOT` | `src/alma/application/pdfs/sandbox.py` | platform | `_environment` | The same on Windows. | no measure | env | live |
-| `PYTEST_CURRENT_TEST` | `src/alma/api/scheduler.py` | set by pytest | `schedule_immediate`, `library`, `fetcher` | Runs immediate jobs inline under pytest. | no measure | test runner | live |
-| `ALMA_TEST_DEFER_JOBS` | `src/alma/api/scheduler.py` | unset | `schedule_immediate` | Leaves jobs queued under pytest. | no measure | test runner | live |
 
 ## Scheduled jobs
 

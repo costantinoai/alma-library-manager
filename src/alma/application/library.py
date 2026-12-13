@@ -130,14 +130,6 @@ def _schedule_paper_enrichment(paper_id: str, *, parent_job_id: str | None = Non
     job, an import), so Activity nests this enrichment under it.
     """
 
-    # Under pytest ``schedule_immediate`` runs the job inline, which would
-    # make ``add_to_library`` call the real OpenAlex enrichment network
-    # path for every save. Tests that care about enrichment must invoke
-    # ``enrich_publication`` explicitly (with mocks) — everyone else gets
-    # the fast library mutation without side effects.
-    import os
-    if os.environ.get("PYTEST_CURRENT_TEST"):
-        return
     try:
         from alma.api.deps import open_db_connection
         from alma.api.scheduler import set_job_status
