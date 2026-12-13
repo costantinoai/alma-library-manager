@@ -8,7 +8,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from alma.application.discovery.mode_policy import RecommendationMode
-from alma.discovery.defaults import DEFAULT_SIGNAL_WEIGHTS
+from alma.discovery.defaults import DISCOVERY_SETTING_BOUNDS
 from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS as _DEFAULTS
 
 # ============================================================================
@@ -557,27 +557,37 @@ class RecommendationExplainResponse(BaseModel):
     explanation: str | None = None
 
 
+def discovery_setting_field(key: str, cast: type[int] | type[float]) -> Any:
+    """A model field for one numeric Discovery setting: its default and bounds.
+
+    Both come from the defaults owner (``DISCOVERY_SETTINGS_DEFAULTS`` and
+    ``DISCOVERY_SETTING_BOUNDS``), so a value outside the bounds is a 422.
+    """
+    lo, hi = DISCOVERY_SETTING_BOUNDS[key]
+    return Field(cast(_DEFAULTS[key]), ge=cast(lo), le=cast(hi))
+
+
 class DiscoveryWeights(BaseModel):
     """Relative weights for the scoring signals; the ranker rescales them to 1.
 
     Defaults come from the one owner, ``discovery.defaults.DEFAULT_SIGNAL_WEIGHTS``.
     """
 
-    source_relevance: float = Field(DEFAULT_SIGNAL_WEIGHTS["source_relevance"], ge=0.0, le=1.0)
-    topic_score: float = Field(DEFAULT_SIGNAL_WEIGHTS["topic_score"], ge=0.0, le=1.0)
-    text_similarity: float = Field(DEFAULT_SIGNAL_WEIGHTS["text_similarity"], ge=0.0, le=1.0)
-    author_affinity: float = Field(DEFAULT_SIGNAL_WEIGHTS["author_affinity"], ge=0.0, le=1.0)
-    journal_affinity: float = Field(DEFAULT_SIGNAL_WEIGHTS["journal_affinity"], ge=0.0, le=1.0)
-    recency_boost: float = Field(DEFAULT_SIGNAL_WEIGHTS["recency_boost"], ge=0.0, le=1.0)
-    citation_quality: float = Field(DEFAULT_SIGNAL_WEIGHTS["citation_quality"], ge=0.0, le=1.0)
-    feedback_adj: float = Field(DEFAULT_SIGNAL_WEIGHTS["feedback_adj"], ge=0.0, le=1.0)
-    preference_affinity: float = Field(DEFAULT_SIGNAL_WEIGHTS["preference_affinity"], ge=0.0, le=1.0)
+    source_relevance: float = discovery_setting_field("weights.source_relevance", float)
+    topic_score: float = discovery_setting_field("weights.topic_score", float)
+    text_similarity: float = discovery_setting_field("weights.text_similarity", float)
+    author_affinity: float = discovery_setting_field("weights.author_affinity", float)
+    journal_affinity: float = discovery_setting_field("weights.journal_affinity", float)
+    recency_boost: float = discovery_setting_field("weights.recency_boost", float)
+    citation_quality: float = discovery_setting_field("weights.citation_quality", float)
+    feedback_adj: float = discovery_setting_field("weights.feedback_adj", float)
+    preference_affinity: float = discovery_setting_field("weights.preference_affinity", float)
 
 
 class DiscoveryLimits(BaseModel):
     """Numeric limits for the discovery engine."""
 
-    min_score: float = Field(float(_DEFAULTS["limits.min_score"]), ge=0.0, le=100.0)
+    min_score: float = discovery_setting_field("limits.min_score", float)
 
 
 class DiscoverySchedule(BaseModel):
@@ -589,9 +599,7 @@ class DiscoverySchedule(BaseModel):
     """
 
     refresh_enabled: bool = _DEFAULTS["schedule.refresh_enabled"] == "true"
-    refresh_interval_hours: int = Field(
-        int(_DEFAULTS["schedule.refresh_interval_hours"]), ge=0, le=168
-    )
+    refresh_interval_hours: int = discovery_setting_field("schedule.refresh_interval_hours", int)
 
 
 class DiscoverySourcePolicy(BaseModel):
@@ -611,21 +619,18 @@ def _source_default(name: str) -> Any:
 
 class DiscoverySources(BaseModel):
     """The switchable search sources. OpenAlex, Semantic Scholar and Crossref
-    are always on and have no switch (D27 amendment rule 3)."""
+    are always on and have no switch (D27 amendment rule 3); arXiv and bioRxiv
+    follow ``monitor_defaults.include_preprints``."""
 
-    arxiv: DiscoverySourcePolicy = _source_default("arxiv")
-    biorxiv: DiscoverySourcePolicy = _source_default("biorxiv")
     europe_pmc: DiscoverySourcePolicy = _source_default("europe_pmc")
 
 
 class DiscoveryMonitorDefaults(BaseModel):
     """Default retrieval behavior for Feed monitors."""
 
-    author_per_refresh: int = Field(
-        int(_DEFAULTS["monitor_defaults.author_per_refresh"]), ge=1, le=100
-    )
-    search_limit: int = Field(int(_DEFAULTS["monitor_defaults.search_limit"]), ge=1, le=50)
-    recency_years: int = Field(int(_DEFAULTS["monitor_defaults.recency_years"]), ge=0, le=10)
+    author_per_refresh: int = discovery_setting_field("monitor_defaults.author_per_refresh", int)
+    search_limit: int = discovery_setting_field("monitor_defaults.search_limit", int)
+    recency_years: int = discovery_setting_field("monitor_defaults.recency_years", int)
     include_preprints: bool = _DEFAULTS["monitor_defaults.include_preprints"] == "true"
 
 

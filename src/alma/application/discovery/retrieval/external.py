@@ -7,7 +7,7 @@ from collections import Counter, defaultdict, deque
 from itertools import chain, islice, zip_longest
 from typing import Any
 
-from alma.discovery.defaults import MAX_LENS_BRANCHES
+from alma.discovery.defaults import MAX_LENS_BRANCHES, read_discovery_settings
 
 from ..frontier import (
     build_lean_frontier_index,
@@ -15,10 +15,7 @@ from ..frontier import (
     read_back_frontier_hits,
     search_frontier,
 )
-from ..lens_crud import (
-    _resolve_lens_branch_controls,
-    read_settings,
-)
+from ..lens_crud import _resolve_lens_branch_controls
 from ..seed_profile import (
     BRANCH_EXPLORE_QUERIES,
     _build_recent_win_queries,
@@ -39,8 +36,8 @@ from .vector import _PROBE_SHARE_DIVISOR
 _LENS_WIDE_QUEUE = ""
 
 #: Active branches that run external searches per refresh, pinned ones first
-#: (probing branches run beside them). A constant since the settings audit of
-#: 2026-12-13: no lens has more than six branches, so a larger value did nothing.
+#: (probing branches run beside them). A constant: no lens has more than six
+#: branches, so a larger value would do nothing.
 MAX_ACTIVE_BRANCHES_FOR_RETRIEVAL = 4
 
 
@@ -177,7 +174,7 @@ def _retrieve_external_channel(
             **taste_summary,
         }
 
-    settings = read_settings(db)
+    settings = read_discovery_settings(db)
     controls = _resolve_lens_branch_controls(lens)
     temperature = _resolve_branch_temperature(settings)
     resolution = _resolve_branch_resolution(controls.get("resolution"))

@@ -27,6 +27,7 @@ import { RadioGroup } from '@/components/ui/radio-group'
 import { Slider } from '@/components/ui/slider'
 import { StatusBadge } from '@/components/ui/status-badge'
 import { useToast, errorToast } from '@/hooks/useToast'
+import { DISCOVERY_SETTING_BOUNDS as BOUNDS, type DiscoverySettingKey } from '@/lib/discoverySettingBounds'
 
 // ---------------------------------------------------------------------------
 // Label tables — one slider per ranking family, named for the family it drives.
@@ -57,8 +58,6 @@ const WEIGHT_LABELS: {
 ]
 
 const SOURCE_LABELS: Array<{ key: keyof DiscoverySettings['sources']; label: string; description: string }> = [
-  { key: 'arxiv', label: 'arXiv', description: 'Preprint lane for arXiv.' },
-  { key: 'biorxiv', label: 'bioRxiv', description: 'Preprint lane for bioRxiv and medRxiv-style freshness.' },
   { key: 'europe_pmc', label: 'Europe PMC', description: 'Biomedical articles, preprints, and full abstracts.' },
 ]
 
@@ -72,31 +71,30 @@ const RECOMMENDATION_MODES: Array<{ value: string; label: string; description: s
 // mirror the backend contract (extra keys are passed through). Used as the
 // resolver so the global save button is guarded by the same rules as the
 // per-field number inputs.
-const weightShape = z.number().min(0).max(1)
+// Every numeric bound comes from the one table (`discoverySettingBounds`).
+const bounded = (key: DiscoverySettingKey) => z.number().min(BOUNDS[key].min).max(BOUNDS[key].max)
 const sourcePolicy = z.object({ enabled: z.boolean() })
 const discoverySchema = z.object({
   weights: z.object({
-    source_relevance: weightShape,
-    topic_score: weightShape,
-    text_similarity: weightShape,
-    author_affinity: weightShape,
-    journal_affinity: weightShape,
-    recency_boost: weightShape,
-    citation_quality: weightShape,
-    feedback_adj: weightShape,
-    preference_affinity: weightShape,
+    source_relevance: bounded('weights.source_relevance'),
+    topic_score: bounded('weights.topic_score'),
+    text_similarity: bounded('weights.text_similarity'),
+    author_affinity: bounded('weights.author_affinity'),
+    journal_affinity: bounded('weights.journal_affinity'),
+    recency_boost: bounded('weights.recency_boost'),
+    citation_quality: bounded('weights.citation_quality'),
+    feedback_adj: bounded('weights.feedback_adj'),
+    preference_affinity: bounded('weights.preference_affinity'),
   }),
   limits: z.object({
-    min_score: z.number().min(0).max(100),
+    min_score: bounded('limits.min_score'),
   }),
   sources: z.object({
-    arxiv: sourcePolicy,
-    biorxiv: sourcePolicy,
     europe_pmc: sourcePolicy,
   }),
   monitor_defaults: z.object({
-    author_per_refresh: z.number().int().min(1).max(100),
-    search_limit: z.number().int().min(1).max(50),
+    author_per_refresh: bounded('monitor_defaults.author_per_refresh').int(),
+    search_limit: bounded('monitor_defaults.search_limit').int(),
   }),
   embedding_model: z.string(),
   recommendation_mode: z.string(),
@@ -227,7 +225,7 @@ function DiscoverySettingsForm({ saved }: { saved: DiscoverySettings }) {
             <SettingsSection
               title="Sources (Advanced)"
               defaultOpen={false}
-              description="OpenAlex, Semantic Scholar and Crossref are always on. These extra sources can be switched off for Discovery search."
+              description="OpenAlex, Semantic Scholar and Crossref are always on. arXiv and bioRxiv follow Include preprints, on the Feed page under Tune monitors. Europe PMC can be switched off here."
             >
               <div className="grid gap-3">
                 {SOURCE_LABELS.map((source) => (
@@ -273,6 +271,7 @@ function DiscoverySettingsForm({ saved }: { saved: DiscoverySettings }) {
                 {WEIGHT_LABELS.map((item) => (
                   <WeightSlider
                     key={item.key}
+                    bounds={BOUNDS[`weights.${item.key}`]}
                     label={item.label}
                     description={item.description}
                     value={values.weights[item.key] ?? 0}
@@ -341,8 +340,8 @@ function DiscoverySettingsForm({ saved }: { saved: DiscoverySettings }) {
                   label="Papers per author check"
                   description="How many of each followed author's newest papers a Feed refresh fetches."
                   value={values.monitor_defaults.author_per_refresh}
-                  min={1}
-                  max={100}
+                  min={BOUNDS['monitor_defaults.author_per_refresh'].min}
+                  max={BOUNDS['monitor_defaults.author_per_refresh'].max}
                   onChange={(v) =>
                     form.setValue('monitor_defaults.author_per_refresh', v, { shouldDirty: true })
                   }
@@ -351,8 +350,8 @@ function DiscoverySettingsForm({ saved }: { saved: DiscoverySettings }) {
                   label="Papers per topic or journal check"
                   description="How many of the newest matches a Feed refresh fetches for each topic, keyword or journal monitor."
                   value={values.monitor_defaults.search_limit}
-                  min={1}
-                  max={50}
+                  min={BOUNDS['monitor_defaults.search_limit'].min}
+                  max={BOUNDS['monitor_defaults.search_limit'].max}
                   onChange={(v) =>
                     form.setValue('monitor_defaults.search_limit', v, { shouldDirty: true })
                   }
@@ -361,14 +360,14 @@ function DiscoverySettingsForm({ saved }: { saved: DiscoverySettings }) {
             </SettingsSection>
 
             {/* The one Discovery limit a user may want. The refresh schedule
-                lives on the Discovery page (settings audit 2026-12-13, G3). */}
+                lives on the Discovery page. */}
             <SettingsSection title="Limits (Advanced)" defaultOpen={false}>
               <SettingsNumberField
                 label="Hide suggestions scoring below"
                 description="Discovery drops suggestions under this score (0-100). 0 keeps everything; raise it to hide weak, off-topic matches at the end of the deck."
                 value={values.limits.min_score}
-                min={0}
-                max={100}
+                min={BOUNDS['limits.min_score'].min}
+                max={BOUNDS['limits.min_score'].max}
                 step={5}
                 onChange={(v) => form.setValue('limits.min_score', v, { shouldDirty: true })}
               />
@@ -413,6 +412,7 @@ function DiscoverySettingsForm({ saved }: { saved: DiscoverySettings }) {
  * stays in lockstep because both drive the same `onChange` callback.
  */
 function WeightSlider({
+  bounds,
   label,
   description,
   value,
@@ -420,6 +420,7 @@ function WeightSlider({
   savedShare,
   onChange,
 }: {
+  bounds: { min: number; max: number }
   label: string
   description?: string
   value: number
@@ -451,8 +452,8 @@ function WeightSlider({
         <Input
           type="number"
           className="h-8 w-20 text-right"
-          min={0}
-          max={1}
+          min={bounds.min}
+          max={bounds.max}
           step="0.01"
           value={safeValue}
           onChange={(event) => onChange(Number(event.target.value))}
@@ -460,8 +461,8 @@ function WeightSlider({
       </div>
       <Slider
         value={[safeValue]}
-        min={0}
-        max={1}
+        min={bounds.min}
+        max={bounds.max}
         step={0.01}
         onValueChange={(next) => onChange(next[0] ?? 0)}
       />

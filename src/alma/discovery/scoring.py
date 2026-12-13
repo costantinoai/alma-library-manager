@@ -60,7 +60,7 @@ from alma.core.sql_helpers import (
 from alma.core.time import utcnow
 from alma.core.utils import candidate_paper_id
 from alma.discovery import similarity as sim_module
-from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
+from alma.discovery.defaults import read_discovery_settings
 from alma.services.feedback_substrate import get_preference_affinity_signal
 
 logger = logging.getLogger(__name__)
@@ -159,23 +159,9 @@ def compute_centroid_from_ids(
 # Preference profile
 # ---------------------------------------------------------------------------
 
-def load_settings(conn: sqlite3.Connection) -> dict[str, str]:
-    """Read discovery settings from DB, merged with defaults."""
-    kv: dict[str, str] = dict(DISCOVERY_SETTINGS_DEFAULTS)
-    try:
-        rows = conn.execute("SELECT key, value FROM discovery_settings").fetchall()
-        for r in rows:
-            kv[r["key"] if isinstance(r, sqlite3.Row) else r[0]] = (
-                r["value"] if isinstance(r, sqlite3.Row) else r[1]
-            )
-    except sqlite3.OperationalError:
-        pass
-    return kv
-
-
 #: Years over which the recency reading falls from 1 to 0. The Recency weight
-#: (`weights.recency_boost`) was measured at this window (ledger 109); a
-#: constant since the settings audit of 2026-12-13.
+#: (`weights.recency_boost`) was measured at this window (ledger 109), so the
+#: window is a constant.
 RECENCY_WINDOW_YEARS = 10
 
 TITLE_FALLBACK_TOPIC_SCORE = 0.3
@@ -281,7 +267,7 @@ def compute_preference_profile(
     verdict). ``None`` (the default) reads every verdict in the database.
     """
     if settings is None:
-        settings = load_settings(conn)
+        settings = read_discovery_settings(conn)
 
     topic_weights: dict[str, float] = {}
     journal_affinity: dict[str, float] = {}
@@ -619,7 +605,7 @@ def measure_candidate(
         raw atoms and provenance the ranker and the UI read.
     """
     if settings is None:
-        settings = load_settings(conn)
+        settings = read_discovery_settings(conn)
 
     # Resolve the provider once for this call (or reuse the hoisted one).
     if topic_provider is _PROVIDER_UNSET:

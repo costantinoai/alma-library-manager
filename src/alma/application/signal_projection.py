@@ -201,7 +201,10 @@ def load_last_save_rowids(db: sqlite3.Connection) -> dict[str, int]:
             """,
             SAVE_ACTIONS,
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        # Only a store without the events table reads as "no saves yet".
+        if not is_missing_table(exc):
+            raise
         return {}
     return {str(row[0]): int(row[1]) for row in rows}
 
@@ -558,8 +561,8 @@ def _reading_list_verdicts(
     """Step 5: :data:`READING_LIST_VERDICT` for a paper put on the reading list.
 
     Only a paper whose newest recorded reading-list change put it on the list
-    ('reading' or 'done'); the column alone, without an event, states nothing
-    (Andrea, 2026-12-12). Every earlier step wins over it, and a paper you hid
+    ('reading' or 'done'); the column alone, without an event, states nothing.
+    Every earlier step wins over it, and a paper you hid
     or removed teaches nothing positive (D3). The source is that change.
     """
     # The events were already read within the scope; only rejection is checked.
@@ -1461,7 +1464,7 @@ SAVE_VERDICT = 0.25
 READING_LIST_VERDICT = 0.25
 #: The verdict of a paper whose only statement is a skip: a card seen and left
 #: with no action (a Discovery deck replaced, or the next Feed visit). A tenth
-#: of a Dislike and the lowest rung (Andrea, 2026-12-13).
+#: of a Dislike and the lowest rung.
 SKIP_VERDICT = -0.05
 
 

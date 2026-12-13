@@ -190,7 +190,7 @@ def preference_evidence_sql(alias: str = "p") -> str:
 
     Not rejected, and not an untriaged capture: an Inbox paper is scoped out of
     every preference query (D28) until you judge it. A 4-5 rating is such a
-    judgement (D6, Andrea 2026-12-06), so a rated-up Inbox paper counts.
+    judgement (D6), so a rated-up Inbox paper counts.
 
     Parameters
     ----------

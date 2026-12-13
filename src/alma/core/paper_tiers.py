@@ -283,8 +283,7 @@ def promote_author_works(conn: sqlite3.Connection, author_id: str, *, reason: st
 def background_only_works_sql(alias: str = "p") -> str:
     """SQL predicate: a FULL paper that is in the corpus only through a background co-author.
 
-    The population of the owner decision (2026-11-08, ~2,870 works: co-authors'
-    works pulled in with imported Library papers). Conservative: any sign that
+    The co-authors' works pulled in with imported Library papers. Conservative: any sign that
     the user met the paper keeps it FULL.
 
     - FULL, standalone, still ``tracked`` (not Library, Inbox, dismissed or
@@ -292,8 +291,8 @@ def background_only_works_sql(alias: str = "p") -> str:
       sets ``added_from``; Feed, Discovery and imports do);
     - at least one active background author, and no followed author;
     - never shown or judged: no Feed item, no Discovery recommendation, no Inbox
-      message, no feedback event other than a skip. A skip claims no paper
-      (Andrea, 2026-12-13); its signal outlives the demotion because a LIGHT
+      message, no feedback event other than a skip. A skip claims no paper;
+      its signal outlives the demotion because a LIGHT
       paper keeps its row and vector.
 
     Set-shaped on purpose: each author / surface set is an uncorrelated ``IN``

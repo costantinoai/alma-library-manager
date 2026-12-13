@@ -1597,9 +1597,9 @@ def _m_0062_discovery_lane_deadline_180(conn: sqlite3.Connection) -> None:
     """Give local retrieval three minutes on installs still using the 60 s default.
 
     On a Raspberry Pi under load the graph and offline-frontier lanes took 70-120 s
-    and were dropped at 60 s (117 Pi runs 2 and 3); owner 2026-11-28: lanes are not
-    dropped, the limit is longer. Only the exact old default moves; a value the
-    user chose stays. Fresh databases get 180 from ``DISCOVERY_SETTINGS_DEFAULTS``.
+    and were dropped at 60 s, so the limit is longer: lanes are not dropped.
+    Only the exact old default moves; a value the user chose stays. Fresh
+    databases get 180 from ``DISCOVERY_SETTINGS_DEFAULTS``.
     """
     if not table_exists(conn, "discovery_settings"):
         return
@@ -2495,15 +2495,14 @@ def _m_0080_drop_branch_query_variants(conn: sqlite3.Connection) -> None:
 def _m_0081_feed_items_seen(conn: sqlite3.Connection) -> None:
     """``feed_items.seen_at`` and ``skip_checked_at``: Feed New is "not seen yet".
 
-    Andrea, 2026-12-13: a Feed paper leaves New only when its card has been on
+    A Feed paper leaves New only when its card has been on
     screen (``observations.record_impressions``), and a seen paper with no
     action is a skip, decided once at the next Feed visit (``skip_checked_at``).
     Before this, nothing recorded what was seen. The last Feed visit
     (``feed.last_seen_at``) is the best record there is: every row fetched by
     then was in the Feed the user last opened, so it is marked seen and its
     skip decided (no skip: it was never observed). Rows fetched after it stay
-    New. Without a recorded visit nothing is marked. Number 81: 80 is taken on
-    ``main``.
+    New. Without a recorded visit nothing is marked.
     """
     from alma.application.feed import FEED_LAST_SEEN_KEY
 
@@ -2529,10 +2528,8 @@ def _m_0081_feed_items_seen(conn: sqlite3.Connection) -> None:
 def _m_0082_drop_lens_temperature(conn: sqlite3.Connection) -> None:
     """Delete each lens's stored ``branch_controls.temperature``; the mode sets the spread.
 
-    Branch Studio's Exploration Temperature slider and presets went (owner
-    decision 2026-12-13, ASK-3): the global Recommendation Mode is the one
-    control of how far Discovery wanders, and no code reads a lens's value.
-    Number 81 is left to the Feed seen-tracking branch.
+    The global Recommendation Mode is the one control of how far Discovery
+    wanders; no code reads a lens's value.
     """
     if not table_exists(conn, "discovery_lenses"):
         return
@@ -2546,10 +2543,9 @@ def _m_0083_boost_into_pin(conn: sqlite3.Connection) -> None:
     """Turn each lens's boosted branches into pinned ones; Boost is gone.
 
     Boost was Pin one sort place lower: both kept a branch ahead of normal
-    ones and out of auto-rotate and auto-mute, and neither added budget (owner
-    decision 2026-12-13, ASK-7). A pin keeps that behaviour; only the order
-    among the pinned branches changes. A muted branch stays muted, the same
-    rule the controls normalisation applies.
+    ones and out of auto-rotate and auto-mute, and neither added budget. A pin
+    keeps that behaviour; only the order among the pinned branches changes. A
+    muted branch stays muted, the same rule the controls normalisation applies.
     """
     if not table_exists(conn, "discovery_lenses"):
         return
@@ -2577,7 +2573,7 @@ def _m_0084_drop_custom_directions(conn: sqlite3.Connection) -> None:
     """Delete each lens's stored ``branch_controls.custom_directions``; nothing makes one now.
 
     Adopted map regions came from the map, which left with D24, and the panel
-    could only remove them (settings audit 2026-12-13, PL7). Their readers in
+    could only remove them. Their readers in
     vector and lexical retrieval went with them, so a stored value is dead.
     """
     if not table_exists(conn, "discovery_lenses"):
@@ -2603,7 +2599,7 @@ def _m_0085_drop_lens_preference_profile(conn: sqlite3.Connection) -> None:
 def _m_0086_drop_settings_made_constant(conn: sqlite3.Connection) -> None:
     """Delete eight stored Discovery settings; each is a constant in its owner now.
 
-    Settings audit 2026-12-13 (G2): candidates per Discover-similar strategy,
+    Candidates per Discover-similar strategy,
     the recency window, the branch ceiling, the active branches per refresh,
     the monitor search temperature, the Semantic Scholar bulk switch, the
     citation graph interval and the similarity cache age. Their controls went,
@@ -2628,8 +2624,8 @@ def _m_0086_drop_settings_made_constant(conn: sqlite3.Connection) -> None:
 def _m_0087_drop_core_source_switches(conn: sqlite3.Connection) -> None:
     """Delete the stored OpenAlex, Semantic Scholar and Crossref switches; they are always on.
 
-    Owner decision 2026-12-13 (ASK-5), D27 amendment rule 3: the core sources
-    have no on/off switch. External network access still stops every source.
+    D27 amendment rule 3: the core sources have no on/off switch. External
+    network access still stops every source.
     """
     if not table_exists(conn, "discovery_settings"):
         return
@@ -2645,8 +2641,7 @@ def _m_0087_drop_core_source_switches(conn: sqlite3.Connection) -> None:
 def _m_0088_drop_ai_python_env(conn: sqlite3.Connection) -> None:
     """Delete the stored ``ai.python_env_type`` and ``ai.python_env_path``.
 
-    The AI imports come from the backend's own Python (owner decision
-    2026-12-13, ASK-6): the selector that put another interpreter's
+    The AI imports come from the backend's own Python: the selector that put another interpreter's
     site-packages on ``sys.path`` is gone, and no code reads the two keys.
     """
     if not table_exists(conn, "discovery_settings"):
@@ -2654,6 +2649,67 @@ def _m_0088_drop_ai_python_env(conn: sqlite3.Connection) -> None:
     conn.execute(
         "DELETE FROM discovery_settings WHERE key IN ('ai.python_env_type', 'ai.python_env_path')"
     )
+
+
+def _m_0089_drop_preprint_server_switches(conn: sqlite3.Connection) -> None:
+    """Delete the stored arXiv and bioRxiv switches; "Include preprints" decides.
+
+    One switch, ``monitor_defaults.include_preprints``, says whether the
+    preprint servers are asked, by Feed monitors and Discovery alike; no code
+    reads the two per-server keys.
+    """
+    if not table_exists(conn, "discovery_settings"):
+        return
+    conn.execute(
+        "DELETE FROM discovery_settings "
+        "WHERE key IN ('sources.arxiv.enabled', 'sources.biorxiv.enabled')"
+    )
+
+
+def _m_0090_auto_repair_master(conn: sqlite3.Connection) -> None:
+    """Fold the per-task auto-repair switches into "Keep my data repaired".
+
+    ``maintenance.auto_repair_enabled`` starts on when any task was on. A task
+    whose stored ``maintenance.<key>.auto_enabled`` equals the master loses
+    the row and follows the master; one that differs keeps it as its
+    override, which beats the master.
+    """
+    if not table_exists(conn, "discovery_settings"):
+        return
+    rows = conn.execute(
+        "SELECT key, value FROM discovery_settings "
+        "WHERE key LIKE 'maintenance.%.auto_enabled'"
+    ).fetchall()
+    if not rows:
+        return
+    stored = {
+        str(key): str(value or "").strip().lower() in {"1", "true", "yes", "on"}
+        for key, value in rows
+    }
+    master = any(stored.values())
+    conn.execute(
+        """
+        INSERT INTO discovery_settings (key, value, updated_at)
+        VALUES ('maintenance.auto_repair_enabled', ?, datetime(?))
+        ON CONFLICT(key) DO UPDATE SET
+            value = excluded.value, updated_at = excluded.updated_at
+        """,
+        ("true" if master else "false", utcnow().isoformat()),
+    )
+    conn.executemany(
+        "DELETE FROM discovery_settings WHERE key = ?",
+        [(key,) for key, on in stored.items() if on == master],
+    )
+
+
+def _m_0091_drop_lane_deadline_setting(conn: sqlite3.Connection) -> None:
+    """Delete the stored ``limits.lane_deadline_seconds``; the lane cap is a constant.
+
+    ``discovery.LANE_DEADLINE_S`` (300 s) is the one value; no code reads the key.
+    """
+    if not table_exists(conn, "discovery_settings"):
+        return
+    conn.execute("DELETE FROM discovery_settings WHERE key = 'limits.lane_deadline_seconds'")
 
 
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
@@ -2745,6 +2801,9 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (86, "drop_settings_made_constant", _m_0086_drop_settings_made_constant),
     (87, "drop_core_source_switches", _m_0087_drop_core_source_switches),
     (88, "drop_ai_python_env", _m_0088_drop_ai_python_env),
+    (89, "drop_preprint_server_switches", _m_0089_drop_preprint_server_switches),
+    (90, "auto_repair_master", _m_0090_auto_repair_master),
+    (91, "drop_lane_deadline_setting", _m_0091_drop_lane_deadline_setting),
 ]
 
 #: The schema version a fully-migrated (or freshly-bootstrapped) DB carries.

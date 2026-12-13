@@ -60,12 +60,12 @@ def build_profile_inputs(
     these verdicts only (a Discovery branch's, D26, or none for the
     calibration); ``None`` reads every verdict in the database.
     """
-    from alma.application.discovery.lens_crud import read_settings
     from alma.discovery import similarity as sim
+    from alma.discovery.defaults import read_discovery_settings
     from alma.discovery.scoring import compute_preference_profile
     from alma.services.feedback_substrate import preference_maps
 
-    settings = read_settings(conn)
+    settings = read_discovery_settings(conn)
     positive_texts = [t for t in (sim.build_similarity_text(p, conn=conn) for p in positive_pubs) if t]
     negative_texts, negative_weights = sim.taste_texts(negative_pubs, conn)
     profile = compute_preference_profile(

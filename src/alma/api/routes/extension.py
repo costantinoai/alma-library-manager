@@ -419,7 +419,7 @@ class ExtensionLookupRequest(BaseModel):
 def _resolve_preview(req: "ExtensionLookupRequest") -> dict | None:
     """Upstream metadata resolve for the popup preview (None = no such work).
 
-    Interactive exception (owner decision E, 2026-11-08): it stays in the
+    Interactive exception: it stays in the
     request. No catch-all here: a provider failure reaches the app's handlers
     (SourceRequestError -> 502 naming the provider, network off -> 409), so the
     popup is not told "not found" when the answer was "OpenAlex is down". The

@@ -64,7 +64,7 @@ _USER_NAME_KEY = "user.name"
 def _get_kv(db: sqlite3.Connection, key: str) -> str | None:
     """Read one raw ``discovery_settings`` value (no default-merge).
 
-    ``lens_crud.read_settings`` merges discovery defaults over the row set, so
+    ``read_discovery_settings`` merges discovery defaults over the row set, so
     it is the wrong reader for ``onboarding.*`` / ``user.*`` keys. A direct
     SELECT is the contract here.
     """

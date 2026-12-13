@@ -45,6 +45,7 @@ from alma.application.recommendation_outcomes import (
 from alma.core.scoring_math import safe_div
 from alma.core.sql_helpers import standalone_paper_sql, table_exists
 from alma.core.time import utcnow
+from alma.discovery.defaults import read_discovery_settings
 
 # ── Section keys ----------------------------------------------------------
 
@@ -489,9 +490,7 @@ def _build_diag_discovery(db: sqlite3.Connection) -> dict[str, Any]:
 
 
 def _build_diag_ai(db: sqlite3.Connection) -> dict[str, Any]:
-    from alma.application import discovery as discovery_app
-
-    discovery_settings = discovery_app.read_settings(db)
+    discovery_settings = read_discovery_settings(db)
     return _build_ai_snapshot(db, discovery_settings=discovery_settings)
 
 
@@ -526,10 +525,8 @@ def _stored_section(db: sqlite3.Connection, section: str) -> dict[str, Any]:
 
 def _build_diag_operational(db: sqlite3.Connection) -> dict[str, Any]:
     """Derive operational health from prerequisites refreshed by the worker."""
-    from alma.application import discovery as discovery_app
-
     monitors = _list_monitors(db)
-    discovery_settings = discovery_app.read_settings(db)
+    discovery_settings = read_discovery_settings(db)
     ai_payload = _stored_section(db, "ai")
     authors_payload = _stored_section(db, "authors")
 
@@ -1308,8 +1305,7 @@ _OPERATIONAL_FINGERPRINT_SQL = """
       COALESCE((SELECT fingerprint FROM materialized_views WHERE view_key = 'insights:diag:authors'), ''),
       COALESCE((SELECT MAX(COALESCE(finished_at, updated_at, started_at))
                 FROM operation_status WHERE status = 'failed'), ''),
-      COALESCE((SELECT value FROM discovery_settings WHERE key = 'sources.arxiv.enabled'), ''),
-      COALESCE((SELECT value FROM discovery_settings WHERE key = 'sources.biorxiv.enabled'), ''),
+      COALESCE((SELECT value FROM discovery_settings WHERE key = 'monitor_defaults.include_preprints'), ''),
       COALESCE((SELECT value FROM discovery_settings WHERE key = 'ai.provider'), '')
 """
 

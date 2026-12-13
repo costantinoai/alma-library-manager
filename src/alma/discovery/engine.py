@@ -31,7 +31,7 @@ from alma.core.time import utcnow
 from alma.core.utils import candidate_dedup_key
 from alma.discovery import openalex_related
 from alma.discovery import similarity as sim_module
-from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
+from alma.discovery.defaults import read_discovery_settings
 from alma.discovery.scoring import (
     compute_preference_profile,
     measure_candidate,
@@ -40,15 +40,12 @@ from alma.discovery.scoring import (
 logger = logging.getLogger(__name__)
 
 
-DEFAULTS: dict[str, str] = dict(DISCOVERY_SETTINGS_DEFAULTS)
-
 #: Discover similar adds at most this many of the seeds' nearest corpus papers
 #: (unjudged, outside the Library) beside the network results, scored together.
 SIMILAR_CORPUS_NEIGHBOURS = 10
 
 #: Discover similar keeps at most this many candidates from each strategy (a
-#: constant since the settings audit of 2026-12-13: one action reads it and no
-#: measure set it).
+#: constant: one action reads it and no measure sets it).
 MAX_CANDIDATES_PER_STRATEGY = 20
 
 
@@ -64,14 +61,6 @@ def connect(db_path: str) -> sqlite3.Connection:
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
-
-
-def load_settings(conn: sqlite3.Connection) -> dict[str, str]:
-    """Read discovery settings over the built-in defaults."""
-    kv: dict[str, str] = dict(DEFAULTS)
-    for r in conn.execute("SELECT key, value FROM discovery_settings").fetchall():
-        kv[r["key"]] = r["value"]
-    return kv
 
 
 def get_library_papers(conn: sqlite3.Connection) -> list[dict]:
@@ -547,8 +536,8 @@ def _discover_similar_with_meta_and_conn(
             "seed_count": int,
         }
     """
-    settings = load_settings(conn)
-    # `load_settings` merges the defaults table, so every key is present.
+    settings = read_discovery_settings(conn)
+    # `read_discovery_settings` merges the defaults table, so every key is present.
     per_strategy = MAX_CANDIDATES_PER_STRATEGY
 
     seed_papers: list[dict] = []

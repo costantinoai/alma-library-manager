@@ -6,7 +6,7 @@ import logging
 import sqlite3
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from alma.api.deps import get_current_user, get_db, open_db_connection
 from alma.api.helpers import ActivityJobContext, raise_internal
@@ -18,6 +18,7 @@ from alma.api.models import (
     FeedMonitorResponse,
     FeedMonitorUpdateRequest,
     ReorderRequest,
+    discovery_setting_field,
 )
 from alma.application import feed as feed_app
 from alma.application import feed_monitors as monitor_app
@@ -26,7 +27,7 @@ from alma.application.discovery.observations import record_impressions
 from alma.core.db_write import run_write_unit
 from alma.core.operations.activity import record_foreground_action
 from alma.core.time import utcnow
-from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
+from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS, read_discovery_settings
 
 logger = logging.getLogger(__name__)
 
@@ -53,8 +54,8 @@ class FeedSettings(BaseModel):
     auto_refresh_enabled: bool = (
         DISCOVERY_SETTINGS_DEFAULTS["schedule.feed_refresh_enabled"] == "true"
     )
-    refresh_interval_hours: int = Field(
-        int(DISCOVERY_SETTINGS_DEFAULTS["schedule.feed_refresh_interval_hours"]), ge=0, le=168
+    refresh_interval_hours: int = discovery_setting_field(
+        "schedule.feed_refresh_interval_hours", int
     )
 
 
@@ -67,7 +68,7 @@ class FeedSettingsUpdateResponse(FeedSettings):
 @router.get("/settings", response_model=FeedSettings, summary="Get feed auto-refresh settings")
 def get_feed_settings(db: sqlite3.Connection = Depends(get_db)):
     """Return the feed inbox auto-refresh opt-in + interval."""
-    kv = lens_crud.read_settings(db)
+    kv = read_discovery_settings(db)
     return FeedSettings(
         auto_refresh_enabled=kv["schedule.feed_refresh_enabled"].lower() == "true",
         refresh_interval_hours=int(kv["schedule.feed_refresh_interval_hours"]),

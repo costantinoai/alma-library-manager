@@ -1,10 +1,8 @@
 """The AI dependencies, read from the backend's own Python.
 
 ALMa runs from one environment (the repository ``.venv`` on a source install,
-``/opt/venv`` in the images) that carries ONNX Runtime and tokenizers. The
-setting that pointed the AI imports at another interpreter was retired on
-2026-12-13 (owner decision ASK-6, migration 88): the AI card shows this
-Python and what it can import, read-only.
+``/opt/venv`` in the images) that carries ONNX Runtime and tokenizers. The AI
+card shows this Python and what it can import, read-only.
 """
 
 from __future__ import annotations

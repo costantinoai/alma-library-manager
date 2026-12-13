@@ -30,16 +30,10 @@ from alma.core.http_sources import (
 from alma.core.operations.activity import last_completed_result
 from alma.core.paper_tiers import promote_to_full
 from alma.core.redaction import redact_sensitive_data, redact_sensitive_text
-from alma.core.settings_helpers import (
-    setting_bool as _setting_bool,
-)
-from alma.core.settings_helpers import (
-    setting_int as _setting_int,
-)
 from alma.core.settings_helpers import upsert_discovery_setting
 from alma.core.sql_helpers import standalone_paper_sql, table_exists
 from alma.core.time import utcnow
-from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
+from alma.discovery.defaults import bounded_int, read_discovery_settings
 from alma.openalex.work_types import proposed_work_type_sql
 
 from . import feed_monitors as monitor_app
@@ -483,16 +477,9 @@ def _resolve_feed_from_year(settings: dict[str, str]) -> int:
 
     ``monitor_defaults.recency_years`` is the one owner of the Feed's age
     window. ``from_year`` says how far back author fetches go and does not
-    narrow the Feed (owner decision 2026-12-13, ASK-1).
+    narrow the Feed.
     """
-    recency_years = _setting_int(
-        settings,
-        "monitor_defaults.recency_years",
-        int(DISCOVERY_SETTINGS_DEFAULTS["monitor_defaults.recency_years"]),
-        0,
-        10,
-    )
-    return utcnow().year - recency_years
+    return utcnow().year - bounded_int(settings, "monitor_defaults.recency_years")
 
 
 def _fetch_monitor_works(
@@ -748,7 +735,7 @@ def latest_feed_fetch_window(db: sqlite3.Connection) -> tuple[str | None, str | 
 
 
 def new_feed_paper_sql(item_alias: str) -> str:
-    """SQL condition: the row's paper is New in the Feed (Andrea, 2026-12-13).
+    """SQL condition: the row's paper is New in the Feed.
 
     The one owner of Feed New. A paper is New until its card has been on
     screen (``observations.record_impressions`` marks every row of the paper
@@ -1652,9 +1639,6 @@ def score_feed_items(
             compute_preference_profile,
             measure_candidate,
         )
-        from alma.discovery.scoring import (
-            load_settings as load_scoring_settings,
-        )
     except Exception:
         logger.debug("Could not import scoring module; skipping feed scoring")
         return 0
@@ -1740,7 +1724,7 @@ def score_feed_items(
                 data={"from": origins, **versions},
             )
 
-    settings = load_scoring_settings(db)
+    settings = read_discovery_settings(db)
 
     # ── Gather positive / negative library papers ──
     # The one Library taste rule: a paper is an endorsement unless rated down.
@@ -1938,9 +1922,8 @@ def score_feed_items(
 
 #: How far a monitor search trusts provider rank over title match when merging
 #: a query's results (`source_search._merge_candidates_from_sources`). A
-#: constant since the settings audit of 2026-12-13: no measure in ALMa set it,
-#: and the per-type caps and floors below override it for every non-author
-#: monitor but topics.
+#: constant: no measure in ALMa sets it, and the per-type caps and floors below
+#: override it for every non-author monitor but topics.
 MONITOR_SEARCH_TEMPERATURE = 0.22
 
 
@@ -1985,8 +1968,8 @@ def _monitor_search_plan(
         temperature = min(MONITOR_SEARCH_TEMPERATURE, 0.12)
     elif monitor_type == "preprint":
         only_sources = PREPRINT_MONITOR_SOURCES
-        settings["sources.arxiv.enabled"] = "true"
-        settings["sources.biorxiv.enabled"] = "true"
+        # A preprint monitor asks the preprint servers whatever the switch says.
+        settings["monitor_defaults.include_preprints"] = "true"
         temperature = max(MONITOR_SEARCH_TEMPERATURE, 0.32)
     elif monitor_type == "branch":
         branch_query = str((config or {}).get("query") or monitor_query).strip()
@@ -2072,33 +2055,11 @@ def _redacted_failed_sources(search_diagnostics: dict) -> list[dict[str, str]]:
 def _read_monitor_refresh_settings(discovery_settings: dict):
     """Resolve the monitor-defaults config shared by the full-inbox and
     single-monitor feed refresh paths: papers per author, papers per search,
-    and the search settings with preprint sources off unless included."""
-    # An unset key takes its default from the one Discovery defaults table.
-    defaults = DISCOVERY_SETTINGS_DEFAULTS
-    author_per_refresh = _setting_int(
-        discovery_settings,
-        "monitor_defaults.author_per_refresh",
-        int(defaults["monitor_defaults.author_per_refresh"]),
-        1,
-        100,
-    )
-    search_limit = _setting_int(
-        discovery_settings,
-        "monitor_defaults.search_limit",
-        int(defaults["monitor_defaults.search_limit"]),
-        1,
-        50,
-    )
-    include_preprints = _setting_bool(
-        discovery_settings,
-        "monitor_defaults.include_preprints",
-        defaults["monitor_defaults.include_preprints"] == "true",
-    )
-    monitor_search_settings = dict(discovery_settings)
-    if not include_preprints:
-        monitor_search_settings["sources.arxiv.enabled"] = "false"
-        monitor_search_settings["sources.biorxiv.enabled"] = "false"
-    return author_per_refresh, search_limit, monitor_search_settings
+    and the search settings (the source policy reads "Include preprints" from
+    them, as Discovery does)."""
+    author_per_refresh = bounded_int(discovery_settings, "monitor_defaults.author_per_refresh")
+    search_limit = bounded_int(discovery_settings, "monitor_defaults.search_limit")
+    return author_per_refresh, search_limit, dict(discovery_settings)
 
 
 def _normalize_author_work_to_candidate(work: dict) -> dict:
@@ -2155,7 +2116,6 @@ def refresh_feed_inbox(db: sqlite3.Connection, *, ctx=None) -> dict:
     gathered, so no network call or phase runs with the SQLite write lock
     held. This is an outermost writer: it must not run inside a write unit.
     """
-    from alma.application.discovery import read_settings as read_discovery_settings
     from alma.openalex.client import _normalize_work
     from alma.openalex.http import get_client as get_openalex_client
 
@@ -2606,7 +2566,6 @@ def refresh_feed_monitor(
     ctx=None,
 ) -> dict | None:
     """Refresh one feed monitor and return a monitor-scoped summary."""
-    from alma.application.discovery import read_settings as read_discovery_settings
     from alma.openalex.client import _normalize_work
 
     def _log(step: str, message: str, **kwargs) -> None:

@@ -277,8 +277,8 @@ CENTROID_WRITE_CHUNK_AUTHORS = 100
 """Most author centroids one write section stores, and the batch size above
 which :func:`refresh_centroids_for_papers` writes in chunks.
 
-Every co-author of an embedded paper keeps a centroid (owner, 2026-11-28, after
-the offline Discovery eval of ledger 118: "keep all, cap big papers"). A consortium paper
+Every co-author of an embedded paper keeps a centroid ("keep all, cap big
+papers", from the offline Discovery evaluation). A consortium paper
 lists thousands of authors (2,932 on one), so its centroids are computed and
 written a chunk at a time: the gate is held for one chunk's upserts, never for
 the whole author list.

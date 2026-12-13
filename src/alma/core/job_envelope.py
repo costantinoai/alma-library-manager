@@ -10,8 +10,10 @@ backfill, local SPECTER2 fill) shares the same lifecycle:
    queued event, and call ``schedule_immediate`` with the runner.
 
 Steps 1 and the stamp of step 2 run under one process lock
-(:func:`start_or_join`), so two callers cannot both read "none" and each
-start a job. One process owns the scheduler (one uvicorn worker).
+(:func:`_find_or_publish`), so two callers cannot both read "none" and each
+start a job. One process owns the scheduler (one uvicorn worker). Work a
+caller runs itself, in its own thread, claims its key through the same step
+(:func:`claim_inline`).
 
 The scheduler module is imported lazily so this helper stays importable
 from CLI / test contexts where the FastAPI app isn't wired. Returns
@@ -57,6 +59,51 @@ taken while holding the scheduler's status lock, and released before the
 runner is handed to the scheduler: only the lookup and one status write run
 under it.
 """
+
+
+def _find_or_publish(
+    operation_key: str,
+    job_id_prefix: str,
+    status_kwargs: Mapping[str, Any],
+    *,
+    before_publish: Callable[[str], None] | None = None,
+) -> tuple[str | None, bool]:
+    """Join the active job for ``operation_key``, or publish a new row for it.
+
+    The lookup and the status write run under one lock, so of two callers at
+    once one publishes and the other finds that row. Returns ``(job_id,
+    joined)``.
+    """
+    from alma.api.scheduler import find_active_job, set_job_status
+
+    with _launch_lock:
+        existing = find_active_job(operation_key)
+        if existing:
+            return str(existing.get("job_id") or "") or None, True
+        job_id = f"{job_id_prefix}_{uuid.uuid4().hex[:10]}"
+        if before_publish is not None:
+            before_publish(job_id)
+        # Published before the lock is released: the next caller finds this row.
+        set_job_status(job_id, operation_key=operation_key, **status_kwargs)
+    return job_id, False
+
+
+def claim_inline(
+    *,
+    operation_key: str,
+    job_id_prefix: str,
+    status_fields: Mapping[str, Any],
+) -> tuple[str | None, bool]:
+    """Claim ``operation_key`` for work the caller runs itself, in its own thread.
+
+    The inline form of :func:`start_or_join`: the same lookup and publish under
+    the same lock, so an inline run and a scheduled job on one key never both
+    start. The row is published as ``running`` with ``status_fields``; the
+    caller runs the work and writes the final status. Returns ``(job_id,
+    joined)``: the active job and ``True`` when one holds the key (the caller
+    skips), else the new row and ``False``.
+    """
+    return _find_or_publish(operation_key, job_id_prefix, {**status_fields, "status": "running"})
 
 
 def schedule_with_envelope(**kwargs: Any) -> str | None:
@@ -108,7 +155,6 @@ def start_or_join(
     try:
         from alma.api.scheduler import (
             add_job_log,
-            find_active_job,
             schedule_immediate,
             set_job_status,
         )
@@ -117,7 +163,6 @@ def start_or_join(
 
     status_kwargs: dict[str, Any] = {
         "status": "queued",
-        "operation_key": operation_key,
         "trigger_source": trigger_source,
         "message": queued_message,
     }
@@ -130,15 +175,11 @@ def start_or_join(
     if extra_status_fields:
         status_kwargs.update(extra_status_fields)
 
-    with _launch_lock:
-        existing = find_active_job(operation_key)
-        if existing:
-            return str(existing.get("job_id") or "") or None, True
-        job_id = f"{job_id_prefix}_{uuid.uuid4().hex[:10]}"
-        if before_publish is not None:
-            before_publish(job_id)
-        # Published before the lock is released: the next caller finds this row.
-        set_job_status(job_id, **status_kwargs)
+    job_id, joined = _find_or_publish(
+        operation_key, job_id_prefix, status_kwargs, before_publish=before_publish
+    )
+    if joined:
+        return job_id, True
 
     log_payload: dict[str, Any] = {}
     if chain_id is not None:

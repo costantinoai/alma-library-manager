@@ -895,56 +895,38 @@ def _scheduler_enabled() -> bool:
     return os.getenv("SCHEDULER_ENABLED", "true").lower() not in ("false", "0", "no")
 
 
-def _discovery_schedule_interval_hours(key: str) -> int:
-    """Read a schedule interval (hours) from discovery_settings, else its one default."""
-    from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
+def _read_schedule_settings() -> dict[str, str]:
+    """The Discovery settings, read on a connection of its own.
 
-    default = int(DISCOVERY_SETTINGS_DEFAULTS[key])
+    A failed read raises: the scheduler start reports it instead of
+    registering the auto-refresh jobs from defaults the user may have changed.
+    """
+    from alma.api.deps import open_db_connection
+    from alma.discovery.defaults import read_discovery_settings
+
+    conn = open_db_connection()
     try:
-        from alma.api.deps import open_db_connection
+        return read_discovery_settings(conn)
+    finally:
+        conn.close()
 
-        conn = open_db_connection()
-        try:
-            row = conn.execute(
-                "SELECT value FROM discovery_settings WHERE key = ?",
-                (key,),
-            ).fetchone()
-            if not row:
-                return default
-            return max(0, int(row["value"]))
-        finally:
-            conn.close()
-    except Exception:
-        return default
+
+def _discovery_schedule_interval_hours(key: str) -> int:
+    """A schedule interval (hours), as stored or its default, within its bounds."""
+    from alma.discovery.defaults import bounded_int
+
+    return bounded_int(_read_schedule_settings(), key)
 
 
 def _schedule_flag_enabled(key: str) -> bool:
-    """Read a boolean opt-in flag from the discovery_settings KV store.
+    """A boolean opt-in flag (the ``*_enabled`` auto-refresh switches).
 
-    Mirrors `_discovery_schedule_interval_hours` for the `*_enabled` toggles
-    that gate the opt-in auto-refresh jobs. Values are stored as the strings
-    "true"/"false"; an unset flag takes its default from
-    ``DISCOVERY_SETTINGS_DEFAULTS``.
+    Stored as "true"/"false"; an unset flag takes its default from
+    ``DISCOVERY_SETTINGS_DEFAULTS`` through the settings reader.
     """
-    from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
+    from alma.core.settings_helpers import setting_bool
 
-    default = DISCOVERY_SETTINGS_DEFAULTS[key] == "true"
-    try:
-        from alma.api.deps import open_db_connection
-
-        conn = open_db_connection()
-        try:
-            row = conn.execute(
-                "SELECT value FROM discovery_settings WHERE key = ?",
-                (key,),
-            ).fetchone()
-            if not row:
-                return default
-            return str(row["value"]).strip().lower() in {"1", "true", "yes", "on"}
-        finally:
-            conn.close()
-    except Exception:
-        return default
+    return setting_bool(_read_schedule_settings(), key, False)
 
 
 def _cadence_jobs() -> dict[str, tuple]:
@@ -1042,7 +1024,7 @@ def register_cadence_job(sched, job_id: str, *, conn=None, next_run_time: dateti
 
 
 # ---------------------------------------------------------------------------
-# Every periodic run is an Activity operation (owner 2026-11-07, task 113)
+# Every periodic run is an Activity operation
 # ---------------------------------------------------------------------------
 
 #: Operation-key namespace of the row each periodic run gets.
@@ -3144,7 +3126,7 @@ def run_db_housekeeping(conn: sqlite3.Connection, *, job_id: str | None = None) 
     except sqlite3.OperationalError as exc:
         logger.warning("operation_logs prune skipped: %s", exc)
 
-    # Outgoing-call ledger retention (owner, 2026-11-08: 14 days).
+    # Outgoing-call ledger retention (14 days).
     try:
         from alma.core.call_log import SOURCE_CALL_RETENTION_DAYS, prune_source_calls
 

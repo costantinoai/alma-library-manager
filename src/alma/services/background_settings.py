@@ -26,9 +26,9 @@ DEFAULT_RESERVED_API_CALLS = int(RESERVED_USER_CALLS)  # 200
 
 def _read_raw(conn: sqlite3.Connection, key: str) -> str | None:
     try:
-        from alma.application.discovery import lens_crud
+        from alma.discovery.defaults import read_discovery_settings
 
-        return lens_crud.read_settings(conn).get(key)
+        return read_discovery_settings(conn).get(key)
     except Exception:
         return None
 

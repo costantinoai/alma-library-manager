@@ -318,7 +318,7 @@ def record_feed_skips(db: sqlite3.Connection, *, before: str) -> int:
 
     Called when a Feed visit starts (``feed.mark_feed_seen``), so a paper seen
     during a visit is decided at the next one and the user can still act in the
-    same look (Andrea, 2026-12-13). A seen paper is skipped when none of its
+    same look. A seen paper is skipped when none of its
     Feed rows left ``new`` (Save, Like, Dislike, Dismiss) and it has no event
     since it reached the Feed other than a skip (:func:`_acted_since`). The
     skip is one ``SKIP_EVENT`` on the paper's group root with the card's Feed
@@ -391,7 +391,7 @@ def record_deck_skips(db: sqlite3.Connection, lens_id: str) -> int:
     """Record a skip for every seen card of the lens's deck that got no action.
 
     Called by the refresh's swap, inside its write unit, just before it deletes
-    the deck's unresolved recommendation rows (Andrea, 2026-12-13). A card
+    the deck's unresolved recommendation rows. A card
     counts when it has an impression (it was seen), its row is unresolved (no
     Save, Read or Dismiss stamp) and its paper has no feedback event since the
     deck was built other than an earlier skip: a Like, a rating or an opened

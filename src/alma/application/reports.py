@@ -418,47 +418,46 @@ def signal_impact(conn: sqlite3.Connection) -> dict[str, Any]:
     dismissed_signals: dict[str, list[float]] = {k: [] for k in signal_keys}
     pos_cohort = neg_cohort = neutral_cohort = 0
 
-    try:
-        from alma.application.recommendation_outcomes import build_recommendation_outcomes
+    # A failed outcome read raises: the route answers it as an error, never as
+    # an empty report.
+    from alma.application.recommendation_outcomes import build_recommendation_outcomes
 
-        for rec in build_recommendation_outcomes(conn):
-            # Unrendered candidates are not examples. Historical lens-level
-            # "seen" and ranks are not item impressions.
-            if not rec.is_seen:
-                continue
-            # Cohort sizes count every classified recommendation (the true
-            # impressed population), independent of score-breakdown coverage.
-            if rec.is_positive:
-                pos_cohort += 1
-            elif rec.is_negative:
-                neg_cohort += 1
-            else:
-                neutral_cohort += 1
+    for rec in build_recommendation_outcomes(conn):
+        # Unrendered candidates are not examples. Historical lens-level
+        # "seen" and ranks are not item impressions.
+        if not rec.is_seen:
+            continue
+        # Cohort sizes count every classified recommendation (the true
+        # impressed population), independent of score-breakdown coverage.
+        if rec.is_positive:
+            pos_cohort += 1
+        elif rec.is_negative:
+            neg_cohort += 1
+        else:
+            neutral_cohort += 1
 
-            breakdown = (rec.score_breakdown or "").strip()
-            if not breakdown:
-                continue
-            if rec.is_positive:
-                target = liked_signals
-            elif rec.is_negative:
-                target = dismissed_signals
-            else:
-                continue
-            try:
-                bd = json.loads(breakdown)
-            except (json.JSONDecodeError, TypeError):
-                continue
-            for key in signal_keys:
-                sig = bd.get(key)
-                # The measured value, not a weighted contribution: weights are
-                # global, so they scale every cohort identically and tell you
-                # nothing about which signal separates liked from dismissed.
-                if isinstance(sig, dict) and "value" in sig:
-                    target[key].append(float(sig["value"]))
-                elif isinstance(sig, (int, float)):
-                    target[key].append(float(sig))
-    except Exception as e:
-        logger.warning("Failed to compute signal impact: %s", e)
+        breakdown = (rec.score_breakdown or "").strip()
+        if not breakdown:
+            continue
+        if rec.is_positive:
+            target = liked_signals
+        elif rec.is_negative:
+            target = dismissed_signals
+        else:
+            continue
+        try:
+            bd = json.loads(breakdown)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        for key in signal_keys:
+            sig = bd.get(key)
+            # The measured value, not a weighted contribution: weights are
+            # global, so they scale every cohort identically and tell you
+            # nothing about which signal separates liked from dismissed.
+            if isinstance(sig, dict) and "value" in sig:
+                target[key].append(float(sig["value"]))
+            elif isinstance(sig, (int, float)):
+                target[key].append(float(sig))
 
     signal_comparison: list[dict[str, Any]] = []
     for key in signal_keys:

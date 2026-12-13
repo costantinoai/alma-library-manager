@@ -105,7 +105,7 @@ def _local_embed_where(
     """``(sql, params)``: the WHERE predicate of :func:`local_embed_candidates` for papers ``p``.
 
     A paper is embeddable here when it is maintained (no component, no twin,
-    no LIGHT paper: owner 2026-11-08), has a title and an abstract, and fits
+    no LIGHT paper), has a title and an abstract, and fits
     ``scope``. ``failed`` turns the last condition around: the papers left out
     because their embedding failed `LOCAL_EMBED_MAX_ATTEMPTS` times with their
     current text, for the run's log and for Health.

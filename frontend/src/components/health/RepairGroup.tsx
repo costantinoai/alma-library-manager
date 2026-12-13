@@ -9,7 +9,12 @@ import { useState } from 'react'
 import { motion, useReducedMotion } from 'framer-motion'
 import { CheckCircle2, Clock3 } from 'lucide-react'
 
-import type { HealthDimension, MaintenanceOperation, MaintenanceRunRequest } from '@/api/client'
+import type {
+  HealthDimension,
+  MaintenanceConfigBody,
+  MaintenanceOperation,
+  MaintenanceRunRequest,
+} from '@/api/client'
 import { isOpAttention, sortOpsByAttention } from './healthFormat'
 import { RepairCard } from './RepairCard'
 import { SectionLabel } from './SectionLabel'
@@ -23,11 +28,7 @@ interface RepairGroupProps {
   onRun: (key: string, request: MaintenanceRunRequest) => void
   onConfig: (
     key: string,
-    body: {
-      auto_enabled?: boolean
-      auto_daily_cap?: number
-      remembered_manual_limit?: number
-    },
+    body: MaintenanceConfigBody,
   ) => void
   /** Lift the cooldown a manual stop put on this task. */
   onResume: (key: string) => void

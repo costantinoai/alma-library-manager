@@ -12,12 +12,16 @@ import { Input } from '@/components/ui/input'
 import { PageSection } from '@/components/ui/page-section'
 import { Switch } from '@/components/ui/switch'
 import { errorToast, useToast } from '@/hooks/useToast'
+import { DISCOVERY_SETTING_BOUNDS } from '@/lib/discoverySettingBounds'
 import { invalidateQueries } from '@/lib/queryHelpers'
 
+const YEARS = DISCOVERY_SETTING_BOUNDS['monitor_defaults.recency_years']
+
 /**
- * What the Feed shows: how far back its papers go and whether topic and
- * keyword monitors include preprints. Hosted by Feed > Tune monitors, next to
- * the Feed it changes (settings audit 2026-12-13, G4). Each change saves at
+ * What the Feed shows: how far back its papers go, and whether preprints are
+ * included. The preprint switch is the only one: it decides whether Feed
+ * monitors and Discovery searches ask arXiv and bioRxiv. Hosted by Feed > Tune monitors, next to
+ * the Feed it changes. Each change saves at
  * once and names only its own field, so it never resets a refresh limit the
  * Settings card holds.
  */
@@ -55,7 +59,7 @@ export function FeedWindowSettings() {
     const value = Number.parseInt(years, 10)
     setYears(null)
     // Out of range or not a number: the saved window stays.
-    if (!Number.isFinite(value) || value < 0 || value > 10) return
+    if (!Number.isFinite(value) || value < YEARS.min || value > YEARS.max) return
     if (value !== saved.recency_years) mutation.mutate({ recency_years: value })
   }
 
@@ -77,8 +81,8 @@ export function FeedWindowSettings() {
             aria-label="Years of papers the Feed shows"
             type="number"
             className="w-20"
-            min={0}
-            max={10}
+            min={YEARS.min}
+            max={YEARS.max}
             value={years ?? (saved ? String(saved.recency_years) : '')}
             disabled={!saved || mutation.isPending}
             onChange={(event) => setYears(event.target.value)}
@@ -94,9 +98,9 @@ export function FeedWindowSettings() {
             checked={!!saved?.include_preprints}
             disabled={!saved || mutation.isPending}
             onCheckedChange={(include_preprints) => mutation.mutate({ include_preprints })}
-            aria-label="Include preprints in topic and keyword monitors"
+            aria-label="Include preprints in the Feed and Discovery"
           />
-          Include preprints (arXiv, bioRxiv) in topic and keyword monitors
+          Include preprints (arXiv, bioRxiv) in the Feed and Discovery
         </label>
       </div>
     </PageSection>

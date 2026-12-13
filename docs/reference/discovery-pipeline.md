@@ -378,8 +378,8 @@ build on the dev corpus: **0 → 479 leads, 394 with vectors.**
 
 ### The lane deadline
 
-The four lanes run concurrently under `limits.lane_deadline_seconds`
-(default 60). It is a backstop against pathological *local* computation —
+The four lanes run concurrently under `LANE_DEADLINE_S`
+(a constant, 300 s, in `application/discovery/__init__.py`). It is a backstop against pathological *local* computation —
 network collection belongs to the offline builder, so no lane should come close.
 
 It was a hardcoded 8.0 and that made it a binding constraint rather than a

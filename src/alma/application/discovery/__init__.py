@@ -19,7 +19,6 @@ from alma.core.db_write import write_in_timed_sections, write_section
 from alma.core.derived_cache import DERIVED
 from alma.core.paper_groups import is_component_row, resolve_paper_root_id
 from alma.core.paper_tiers import promote_to_full
-from alma.core.settings_helpers import setting_float
 from alma.core.sql_helpers import (
     IN_ID_LIST,
     id_list,
@@ -29,13 +28,15 @@ from alma.core.sql_helpers import (
 from alma.core.time import utcnow
 from alma.core.vector_blob import vector_generation
 from alma.discovery import similarity as sim_module
-from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS, MAX_LENS_BRANCHES
+from alma.discovery.defaults import (
+    DISCOVERY_SETTINGS_DEFAULTS,
+    MAX_LENS_BRANCHES,
+    bounded_float,
+    read_discovery_settings,
+)
 from alma.discovery.scoring import (
     compute_preference_profile,
     resolve_candidate_topics,
-)
-from alma.discovery.scoring import (
-    load_settings as load_scoring_settings,
 )
 from alma.discovery.semantic_scholar import S2_SPECTER2_MODEL
 from alma.openalex.work_types import is_proposed_work_type
@@ -101,7 +102,6 @@ from .lens_crud import (
     list_lenses,
     mark_lens_seen,
     mark_recommendation_action,
-    read_settings,
     reorder_lenses,
     reset_settings_to_defaults,
     undo_recommendation_dismiss,
@@ -151,7 +151,6 @@ from .seed_profile import (
     _load_seed_papers_for_lens,
     _negative_preference_context,
     _plan_branch_queries_deterministic,
-    _planner_clamp,
     _planner_sanitize_queries,
     _recent_positive_publications,
     _resolve_branch_resolution,
@@ -191,6 +190,16 @@ logger = logging.getLogger(__name__)
 # that entire local workload and makes the per-lane deadline measure scheduler /
 # CPU contention rather than pathological work in one lane.
 _LENS_REFRESH_GATE = Lock()
+
+#: Seconds one retrieval lane may take before the refresh builds the deck
+#: without it: a five-minute cap. Every lane is a LOCAL read (network
+#: collection belongs to scheduled maintenance), so this only stops
+#: pathological computation. A short cap bound the deck instead: at 8 s the
+#: external lane, waiting on the shared preference profile (7.8 s), was cut on
+#: every refresh; at 60 s a Raspberry Pi under load lost its graph and
+#: offline-frontier lanes (70-120 s). The profile is now finished before the
+#: lane clocks start.
+LANE_DEADLINE_S = 300.0
 
 # ---------------------------------------------------------------------------
 # Scoring cache — library-derived artifacts that are stable between refreshes
@@ -438,7 +447,7 @@ def _refresh_lens_recommendations(
     weights = lens.get("weights") or default_channel_weights(lens["context_type"])
     base_channel_weights = _normalize_channel_weights(weights)
 
-    scoring_settings = load_scoring_settings(db)
+    scoring_settings = read_discovery_settings(db)
     # The Recommendation Mode's edge share and branch spread, resolved once.
     mode_policy = resolve_mode_policy(scoring_settings)
     channel_weights = base_channel_weights
@@ -674,17 +683,6 @@ def _refresh_lens_recommendations(
             lane_computed[lane_name].set()
 
     lane_label_by_name = {name: label for name, label, _ in lane_specs}
-    # A backstop against pathological local computation, not a normal budget —
-    # and a setting, because when it was a hardcoded 8.0 it silently became the
-    # binding constraint on the external lane. Read through the canonical
-    # settings reader; there is exactly one of those.
-    lane_deadline_s = setting_float(
-        scoring_settings,
-        "limits.lane_deadline_seconds",
-        float(DISCOVERY_SETTINGS_DEFAULTS["limits.lane_deadline_seconds"]),
-        5.0,
-        300.0,
-    )
 
     lost_lanes: list[dict[str, str]] = []
 
@@ -730,7 +728,7 @@ def _refresh_lens_recommendations(
     try:
         for name, label, fn in lane_specs:
             lane_pool.submit(_run_lane_with_conn, name, label, fn)
-        deadline = perf_counter() + lane_deadline_s
+        deadline = perf_counter() + LANE_DEADLINE_S
         for name, _label, _fn in lane_specs:
             lane_computed[name].wait(timeout=max(0.0, deadline - perf_counter()))
         for name, _label, _fn in lane_specs:
@@ -760,7 +758,7 @@ def _refresh_lens_recommendations(
                 lane_abandoned[name].set()
                 _fail_lane_subtask(
                     name,
-                    f"exceeded the {lane_deadline_s:.0f}s local-read deadline "
+                    f"exceeded the {LANE_DEADLINE_S:.0f}s local-read deadline "
                     f"and was abandoned; this deck was built WITHOUT it",
                 )
                 lane_results[name] = empty_result
@@ -1640,14 +1638,7 @@ def _refresh_lens_recommendations(
     # Relevance floor (0-100). Recommendations below it are dropped so the feed
     # doesn't pad with weak, off-topic matches once real neighbours run out.
     # 0 = keep everything (default). See limits.min_score in discovery settings.
-    min_score = max(
-        0.0,
-        setting_float(
-            scoring_settings,
-            "limits.min_score",
-            float(DISCOVERY_SETTINGS_DEFAULTS["limits.min_score"]),
-        ),
-    )
+    min_score = bounded_float(scoring_settings, "limits.min_score")
     for idx, candidate, paper_id in staged_candidates:
         # A figure, SI file or peer review is hidden on every read, so a slot
         # given to one is a card the deck never shows. A candidate not yet in

@@ -1105,7 +1105,7 @@ class IngestItem:
     DOIs the caller ASKED for: one the stored paper does not carry (OpenAlex
     answered a DOI with the work it merged it into, e.g. the journal version of
     a preprint) is kept as an alias of the root, so a later lookup by that DOI
-    finds the same paper (owner decision 2026-11-29, ledger 118).
+    finds the same paper.
     """
 
     work: Mapping[str, Any]

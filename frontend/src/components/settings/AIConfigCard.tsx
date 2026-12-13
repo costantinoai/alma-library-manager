@@ -125,8 +125,7 @@ function TierHint({ items }: { items: string[] }) {
 //
 // One banner for the Advanced fold, and a tone its closed header echoes, so
 // the header still tells the truth while the fold is shut. The AI packages
-// come from the backend's own Python only (the environment selector was
-// retired, ASK-6), so the verdict is one question: can it import them all?
+// come from the backend's own Python only, so the verdict is one question: can it import them all?
 // ---------------------------------------------------------------------------
 
 type EnvVerdictTone = 'success' | 'negative'

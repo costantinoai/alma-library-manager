@@ -40,7 +40,7 @@ from alma.core.redaction import redact_sensitive_text
 from alma.core.settings_helpers import upsert_discovery_setting
 from alma.core.sql_helpers import standalone_paper_sql
 from alma.core.time import utcnow
-from alma.discovery.defaults import DEFAULT_SIGNAL_WEIGHTS
+from alma.discovery.defaults import DEFAULT_SIGNAL_WEIGHTS, read_discovery_settings
 
 logger = logging.getLogger(__name__)
 
@@ -67,14 +67,14 @@ def _reevaluate_after_weights_change(db: sqlite3.Connection) -> None:
 
 def _read_settings(db: sqlite3.Connection) -> DiscoverySettingsResponse:
     """Read all discovery_settings rows and return a structured response."""
-    kv: dict[str, str] = discovery_app.read_settings(db)
+    kv: dict[str, str] = read_discovery_settings(db)
     from alma.application.discovery.calibration import load_calibration
     from alma.application.discovery.ranker import resolve_family_weights, typical_prior_score
 
     return DiscoverySettingsResponse(
         effective_weights={k: round(v, 4) for k, v in resolve_family_weights(kv).items()},
         reference_score=round(typical_prior_score(kv, load_calibration(db)), 1),
-        # `read_settings` merges the defaults table, so every key is present:
+        # `read_discovery_settings` merges the defaults table, so every key is present:
         # each value is read as stored or as its one default, never a second
         # fallback typed here.
         weights=DiscoveryWeights(
@@ -213,12 +213,6 @@ def update_discovery_settings(
         if body.sources is not None:
             sources = body.sources
             upsert_discovery_setting(
-                db, "sources.arxiv.enabled", str(sources.arxiv.enabled).lower()
-            )
-            upsert_discovery_setting(
-                db, "sources.biorxiv.enabled", str(sources.biorxiv.enabled).lower()
-            )
-            upsert_discovery_setting(
                 db, "sources.europe_pmc.enabled", str(sources.europe_pmc.enabled).lower()
             )
         if body.monitor_defaults is not None:
@@ -249,7 +243,7 @@ def update_discovery_settings(
         try:
             from alma.api.scheduler import reschedule_discovery_refresh
 
-            kv = discovery_app.read_settings(db)
+            kv = read_discovery_settings(db)
             reschedule_discovery_refresh(
                 kv["schedule.refresh_enabled"].strip().lower() == "true",
                 int(kv["schedule.refresh_interval_hours"]),

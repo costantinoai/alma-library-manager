@@ -192,9 +192,21 @@ def stored_operations(conn: sqlite3.Connection) -> dict[str, Any]:
 
     envelope = stored_envelope(conn, HEALTH_OPERATIONS_VIEW_KEY)
     payload = dict(envelope.get("payload") or {})
-    from alma.services.maintenance import finalize_operation_plan
+    from alma.services.maintenance import (
+        REGISTRY,
+        finalize_operation_plan,
+        get_auto_repair_enabled,
+        get_task_auto_enabled,
+        get_task_auto_override,
+    )
 
     operations = [dict(row) for row in (payload.get("operations") or [])]
+    # The auto-repair switches change without a plan rebuild: read them live.
+    for row in operations:
+        task = REGISTRY.get(str(row.get("key") or ""))
+        if task is not None:
+            row["auto_enabled"] = get_task_auto_enabled(conn, task)
+            row["auto_override"] = get_task_auto_override(conn, task)
     recommended = finalize_operation_plan(operations)
     budget = dict(payload.get("api_budget") or {})
     budget["openalex_credits_remaining"] = provider_remaining_credits("openalex")
@@ -204,6 +216,7 @@ def stored_operations(conn: sqlite3.Connection) -> dict[str, Any]:
         "recommended_next": recommended,
         "stages": payload.get("stages") or [],
         "operations": operations,
+        "auto_repair_enabled": get_auto_repair_enabled(conn),
         "api_budget": budget,
         "stale": not payload or not mv.is_current(conn, HEALTH_OPERATIONS_VIEW_KEY),
         "rebuilding": bool(envelope.get("rebuilding")),
@@ -234,7 +247,7 @@ def rebuild_all(
     costs only the fingerprints. Two rebuilds never run at the same time
     (the periodic floor and the debounced refresh used to).
 
-    Every rebuild shows in Activity while it runs (owner 2026-11-07): its own
+    Every rebuild shows in Activity while it runs: its own
     row (operation ``materialize.health.rebuild``, ``trigger_source`` auto for
     the debounced refresh, scheduler for the periodic floor), ``completed`` when
     a view was rebuilt, ``noop`` when every view was current (the newest

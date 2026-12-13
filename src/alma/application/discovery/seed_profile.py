@@ -32,7 +32,7 @@ from alma.core.sql_helpers import (
 )
 from alma.core.time import utcnow
 from alma.discovery import similarity as sim_module
-from alma.discovery.defaults import MAX_LENS_BRANCHES
+from alma.discovery.defaults import MAX_LENS_BRANCHES, read_discovery_settings
 
 from .branch_identity import (
     FIT_FLOOR_QUANTILE,
@@ -54,7 +54,6 @@ from .lens_crud import (
     _make_branch_id,
     _resolve_lens_branch_controls,
     get_lens,
-    read_settings,
 )
 from .mode_policy import resolve_mode_policy
 
@@ -71,11 +70,6 @@ try:
 except Exception:
     np = None  # type: ignore[assignment]
     _NUMPY_AVAILABLE = False
-
-
-def _planner_clamp(value: float, lo: float, hi: float) -> float:
-    """Bound `value` into [lo, hi]. Used by the deterministic branch planner."""
-    return clamp(value, lo, hi)
 
 
 def _planner_sanitize_queries(values: list[Any], max_items: int) -> list[str]:
@@ -107,7 +101,7 @@ def _planner_sanitize_queries(values: list[Any], max_items: int) -> list[str]:
 
 
 # How many queries the planner writes per branch: the shipped defaults of the
-# former sliders. Constants, not settings (owner 2026-12-13): the planner builds
+# former sliders. Constants, not settings: the planner builds
 # at most 2 core and 3 explore queries, so the sliders' upper values did nothing.
 # A third explore query would change retrieval and needs a yardstick run first.
 BRANCH_CORE_QUERIES = 2
@@ -133,7 +127,7 @@ def _plan_branch_queries_deterministic(
         Bounded to `max_explore`. Temperature picks a soft modifier
         (`benchmarks` for low temp, `applications` for higher).
     """
-    temperature = _planner_clamp(float(temperature), 0.0, 1.0)
+    temperature = clamp(float(temperature), 0.0, 1.0)
 
     core_topics = [str(x).strip() for x in (branch.get("core_topics") or []) if str(x).strip()]
     explore_topics = [
@@ -479,8 +473,8 @@ def negative_document_weight(verdict: float) -> float:
 def load_negative_documents(db: sqlite3.Connection, verdicts: dict[str, float]) -> list[dict]:
     """The negatively judged papers as taste documents, each with its weight.
 
-    The one owner of negative taste documents (Andrea, 2026-12-13: a negative
-    counts in proportion to its strength). Every reader of negatives (the
+    The one owner of negative taste documents (a negative counts in proportion
+    to its strength). Every reader of negatives (the
     preference profile, the negative centroid and exemplars, the lexical
     profile) reads ``taste_weight`` (:func:`negative_document_weight`).
 
@@ -1593,7 +1587,7 @@ def resolve_lens_branches(
     reason to recluster, so an ordinary Save never reshuffles a lens.
     """
     lens_id = str(lens["id"])
-    settings = read_settings(db)
+    settings = read_discovery_settings(db)
     controls = _resolve_lens_branch_controls(lens)
     effective_temp = _resolve_branch_temperature(settings)
     effective_resolution = _resolve_branch_resolution(

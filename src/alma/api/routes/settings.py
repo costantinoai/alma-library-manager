@@ -482,7 +482,7 @@ def get_openalex_usage():
     """Return current OpenAlex credit/rate usage from the shared client."""
     try:
         client = get_openalex_client()
-        # Interactive exception (owner decision E): a live probe in the request,
+        # Interactive exception: a live probe in the request,
         # bounded by an explicit short timeout.
         rate = client.get_rate_limit_status(timeout=10)
 

@@ -244,7 +244,9 @@ class MaintenanceTask:
     manual_gate: bool = False
     routine: bool = False
     requirements: tuple[str, ...] = ()
-    default_auto_enabled: bool = False
+    # False for a task that merges papers: it runs unattended only with its
+    # own override, never because "Keep my data repaired" is on.
+    follows_auto_repair: bool = True
     default_auto_daily_cap: int = 200
     max_auto_daily_cap: int = 100_000
     default_manual_limit: int = 200

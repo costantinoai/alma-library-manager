@@ -20,11 +20,11 @@ from alma.core.utils import (
     normalize_doi,
 )
 from alma.discovery import similarity as sim_module
+from alma.discovery.defaults import read_discovery_settings
 from alma.discovery.engine import (
     build_preference_profile,
     get_library_papers,
     get_rated_publications,
-    load_settings,
     publication_text,
 )
 from alma.discovery.source_search import (
@@ -475,7 +475,7 @@ def _resolve_raw_work_for_query(query: str) -> tuple[dict | None, str]:
 
 
 def _build_personal_scorer(db: sqlite3.Connection):
-    settings = load_settings(db)
+    settings = read_discovery_settings(db)
     positive, negative = get_rated_publications(db)
     if not positive:
         positive = get_library_papers(db)
@@ -761,7 +761,7 @@ def stream_online_sources(
 
     max_items = max(1, min(int(limit or 20), 100))
 
-    source_settings = load_settings(db)
+    source_settings = read_discovery_settings(db)
 
     raw_by_source: dict[str, list[dict]] = {}
     # Sources that ended without an answer, each with its failure kind.
@@ -987,7 +987,7 @@ def _not_asked(source: str, branch: str) -> str:
 
 
 def asked_doi_aliases(doi: str | None, match_source: str, *, source: str = "openalex") -> tuple[str, ...]:
-    """The asked DOI to keep as an alias, or nothing. THE rule (owner decision 2026-11-29, ledger 118).
+    """The asked DOI to keep as an alias, or nothing. THE rule.
 
     Only a DOI OpenAlex itself answered (``/works/doi:<doi>`` -> match source
     `ASKED_DOI_SOURCE`) with an OpenAlex record (not a candidate fallback). The
