@@ -20031,11 +20031,6 @@
             "title": "Is Pinned",
             "default": false
           },
-          "is_boosted": {
-            "type": "boolean",
-            "title": "Is Boosted",
-            "default": false
-          },
           "is_muted": {
             "type": "boolean",
             "title": "Is Muted",

@@ -403,7 +403,7 @@ def _build_diag_discovery(db: sqlite3.Connection) -> dict[str, Any]:
             mix_key = branch_id or branch_label
             source_mix = (source_mix_by_branch.get(mix_key) or [])[:4]
 
-            # I-25: prescriptive "boost"/"cool" verdicts must clear an uncertainty
+            # I-25: prescriptive "pin"/"cool" verdicts must clear an uncertainty
             # bar, not fire at 3-4 outcomes. We require a sufficient sample AND the
             # conservative Wilson bound (not the point estimate) to clear the
             # threshold, and we state the numerator/denominator as the evidence.
@@ -418,7 +418,7 @@ def _build_diag_discovery(db: sqlite3.Connection) -> dict[str, Any]:
             elif positive_est.confidently_above(0.28) and recent_share >= 0.35:
                 quality_state = "strong"
                 tuning_hint = (
-                    f"Boost this branch — {liked + saved}/{count} positive and recent."
+                    f"Pin this branch — {liked + saved}/{count} positive and recent."
                 )
             elif not positive_est.sufficient and positive_est.rate >= 0.34:
                 # Promising point estimate but too thin for a prescriptive call;

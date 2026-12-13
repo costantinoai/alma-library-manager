@@ -45,8 +45,8 @@ export function StepBranches({ state, next, back }: StepContext) {
             Branches tune themselves from your reactions: ones you save from get{' '}
             <span className="font-medium text-alma-800">pushed</span> (more of Discovery's effort), ones you
             dismiss get <span className="font-medium text-alma-800">pruned</span> back — and a branch that
-            keeps missing is eventually muted. The defaults are usually right; you can always pin, boost, or
-            mute a branch from the Branch Studio in Discovery, or in Settings.
+            keeps missing is eventually muted. The defaults are usually right; you can always pin or mute
+            a branch from the Branch Studio in Discovery.
           </p>
         </ConceptCallout>
 

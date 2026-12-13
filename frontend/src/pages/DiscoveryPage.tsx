@@ -1016,7 +1016,7 @@ export function DiscoveryPage() {
                 Within a lens, Discovery clusters your taste into{' '}
                 <span className="font-medium text-alma-900">branches</span> — the distinct
                 sub-themes it's exploring. You steer them in{' '}
-                <span className="font-medium">Branch Studio</span> (pin, boost, mute) and see them
+                <span className="font-medium">Branch Studio</span> (pin, mute) and see them
                 coloured on the <span className="font-medium">Suggestions Map</span>.
               </p>
               <p>
@@ -1358,7 +1358,7 @@ export function DiscoveryPage() {
             setBranchStudioOpen(open)
             if (open) setBranchStudioOpened(true)
           }}
-          description="The sub-themes this lens is exploring. Pin, boost, or mute them to steer where the next refresh spends its effort."
+          description="The sub-themes this lens is exploring. Pin or mute them to steer where the next refresh spends its effort."
           contentClassName="p-0"
         >
           {branchStudioOpened && <BranchExplorerPanel key={selectedLens?.id} bare lens={selectedLens} enabled={branchStudioOpen} />}

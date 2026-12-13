@@ -1896,7 +1896,6 @@ export interface Lens {
     resolution?: number | null
     pinned?: string[]
     muted?: string[]
-    boosted?: string[]
     custom_directions?: CustomDirection[]
   } | null
   created_at: string
@@ -1960,9 +1959,8 @@ export interface LensBranchItem {
   explore_topics: string[]
   direction_hint?: string | null
   sample_papers: LensBranchSeedSample[]
-  control_state?: 'normal' | 'pinned' | 'boosted' | 'muted' | null
+  control_state?: 'normal' | 'pinned' | 'muted' | null
   is_pinned?: boolean
-  is_boosted?: boolean
   is_muted?: boolean
   is_active?: boolean
   recommendation_count?: number
@@ -3803,7 +3801,6 @@ export function updateLens(
       resolution?: number | null
       pinned?: string[]
       muted?: string[]
-      boosted?: string[]
       custom_directions?: CustomDirection[]
     }
     is_active?: boolean

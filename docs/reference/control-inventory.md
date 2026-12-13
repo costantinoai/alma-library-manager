@@ -188,7 +188,7 @@ Declared operations that run once. Each runs as a background job with an Activit
 
 ## Per-lens controls
 
-Stored on each row of `discovery_lenses`. Written by `PUT /api/v1/lenses/{id}` and, for pin, boost and mute, by `apply_branch_control_action`.
+Stored on each row of `discovery_lenses`. Written by `PUT /api/v1/lenses/{id}` and, for pin and mute, by `apply_branch_control_action`. Boost merged into Pin on 2026-12-13 (migration 83 turned stored boosts into pins).
 
 <!-- inventory: lens -->
 | Control | Defined in | Default | Read by | Controls | Calibrate | Exposed | Status |
@@ -196,7 +196,6 @@ Stored on each row of `discovery_lenses`. Written by `PUT /api/v1/lenses/{id}` a
 | `weights` | `src/alma/application/discovery/lens_crud.py` | `DEFAULT_CHANNEL_WEIGHTS` by context | `_refresh_lens_recommendations`, `_merge_channel_candidates` | Lexical, vector, graph and external shares. They set `source_relevance`, which is recorded and shown but is not a reward feature: the Retrieval family reads unweighted ranks, so these weights move no final score and no card. Tested 2026-10-31: swapping all weight between two channels moved the fused score from 100 to 0 and the final score not at all. | no measure | Discovery page, Advanced fold (closed by default), channel weights override (`LensWeightsPanel`, kept by the owner) | live |
 | `branch_controls.resolution` | `src/alma/application/discovery/lens_crud.py` | `None`, then 1.0 | `_resolve_branch_resolution`, `rebuild_reason` | Cluster detail, 0.5 to 3. Above 1 gives more branches. Changing it forces a rebuild, which costs branch identities. | Branch panel: branches too broad or too thin. | Discovery page, branch panel | live |
 | `branch_controls.pinned` | `src/alma/application/discovery/lens_crud.py` | `[]` | `_apply_branch_controls`, `_apply_branch_auto_lifecycle` | Pinned branches sort first, so they pass the `branches.max_active_for_retrieval` cut, and are exempt from auto-rotate and auto-mute. | Branch panel coverage. | Discovery page, branch panel | live |
-| `branch_controls.boosted` | `src/alma/application/discovery/lens_crud.py` | `[]` | `_apply_branch_controls`, `_apply_branch_auto_lifecycle` | Same as pinned, one sort place lower. Despite the name it adds no budget. | Branch panel coverage. | Discovery page, branch panel | live |
 | `branch_controls.muted` | `src/alma/application/discovery/lens_crud.py` | `[]` | `_apply_branch_controls`, `branch_can_retrieve` | A muted branch stops retrieving and gets no card. Its seeds still shape ranking. | Branch panel. | Discovery page, branch panel | live |
 | `branch_controls.custom_directions` | `src/alma/application/discovery/lens_crud.py` | `[]` | `_direction_centroids`, `_lexical_query_terms` | Adopted regions pull every centroid toward them and add lexical queries. Nothing in this line can create one: adoption came from the map, which left with D24. The panel can only remove them. | no measure | API only; removal on the Discovery page | live |
 | `context_type` | `src/alma/application/discovery/lens_crud.py` | required | `_load_seed_papers_for_lens`, `default_channel_weights` | What the lens is seeded from: `library_global`, `collection`, `topic_keyword`, `tag`. | Refresh summary `seed_count`. | Discovery page, lens manager | live |

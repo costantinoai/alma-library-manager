@@ -4,14 +4,13 @@ import { updateLens, type CustomDirection, type Lens } from '@/api/client'
 import { errorToast } from '@/hooks/useToast'
 import { invalidateQueries } from '@/lib/queryHelpers'
 
-export type BranchState = 'normal' | 'pinned' | 'boosted' | 'muted'
+export type BranchState = 'normal' | 'pinned' | 'muted'
 
 /** The lens's saved branch controls, with every field defaulted. */
 export interface ResolvedBranchControls {
   resolution: number
   pinned: string[]
   muted: string[]
-  boosted: string[]
   custom_directions: CustomDirection[]
 }
 
@@ -23,7 +22,6 @@ export function resolveBranchControls(lens: Lens | null | undefined): ResolvedBr
     resolution: c?.resolution ?? BRANCH_RESOLUTION_DEFAULT,
     pinned: c?.pinned ?? [],
     muted: c?.muted ?? [],
-    boosted: c?.boosted ?? [],
     custom_directions: c?.custom_directions ?? [],
   }
 }
@@ -62,31 +60,22 @@ export function useBranchControls(lens: Lens | null | undefined) {
   const stateOf = (branchId: string): BranchState => {
     if (controls.muted.includes(branchId)) return 'muted'
     if (controls.pinned.includes(branchId)) return 'pinned'
-    if (controls.boosted.includes(branchId)) return 'boosted'
     return 'normal'
   }
 
   /** Move a branch to exactly one bucket (or none) and persist immediately. */
   const setBranchState = (branchId: string, state: BranchState) => {
     const pinned = controls.pinned.filter((v) => v !== branchId)
-    const boosted = controls.boosted.filter((v) => v !== branchId)
     const muted = controls.muted.filter((v) => v !== branchId)
     if (state === 'pinned') pinned.push(branchId)
-    if (state === 'boosted') boosted.push(branchId)
     if (state === 'muted') muted.push(branchId)
-    saveControls.mutate({ pinned, boosted, muted })
-  }
-
-  /** Chip click cycles the two states a map legend needs: boost ⇄ mute ⇄ off. */
-  const cycleBranchState = (branchId: string, target: 'boosted' | 'muted') => {
-    setBranchState(branchId, stateOf(branchId) === target ? 'normal' : target)
+    saveControls.mutate({ pinned, muted })
   }
 
   return {
     controls,
     stateOf,
     setBranchState,
-    cycleBranchState,
     saveControls,
     isPending: saveControls.isPending,
   }

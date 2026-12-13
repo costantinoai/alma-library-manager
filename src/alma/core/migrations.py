@@ -2508,6 +2508,37 @@ def _m_0082_drop_lens_temperature(conn: sqlite3.Connection) -> None:
              AND json_type(branch_controls, '$.temperature') IS NOT NULL""")
 
 
+def _m_0083_boost_into_pin(conn: sqlite3.Connection) -> None:
+    """Turn each lens's boosted branches into pinned ones; Boost is gone.
+
+    Boost was Pin one sort place lower: both kept a branch ahead of normal
+    ones and out of auto-rotate and auto-mute, and neither added budget (owner
+    decision 2026-12-13, ASK-7). A pin keeps that behaviour; only the order
+    among the pinned branches changes. A muted branch stays muted, the same
+    rule the controls normalisation applies.
+    """
+    if not table_exists(conn, "discovery_lenses"):
+        return
+    rows = conn.execute(
+        """SELECT id, branch_controls FROM discovery_lenses
+           WHERE json_valid(branch_controls)
+             AND json_type(branch_controls, '$.boosted') IS NOT NULL"""
+    ).fetchall()
+    for lens_id, raw in rows:
+        controls = json.loads(raw)
+        boosted = controls.pop("boosted") or []
+        muted = set(controls.get("muted") or [])
+        pinned = list(controls.get("pinned") or [])
+        controls["pinned"] = pinned + [
+            branch_id for branch_id in dict.fromkeys(boosted)
+            if branch_id not in muted and branch_id not in pinned
+        ]
+        conn.execute(
+            "UPDATE discovery_lenses SET branch_controls = ? WHERE id = ?",
+            (json.dumps(controls), lens_id),
+        )
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "papers_columns", _m_0001_papers_columns),
     (2, "papers_status_relabels", _m_0002_papers_status_relabels),
@@ -2590,6 +2621,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (79, "drop_branches_temperature", _m_0079_drop_branches_temperature),
     (80, "drop_branch_query_variants", _m_0080_drop_branch_query_variants),
     (82, "drop_lens_temperature", _m_0082_drop_lens_temperature),
+    (83, "boost_into_pin", _m_0083_boost_into_pin),
 ]
 
 #: The schema version a fully-migrated (or freshly-bootstrapped) DB carries.

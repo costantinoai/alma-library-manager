@@ -409,7 +409,6 @@ class BranchPreviewItem(BaseModel):
     sample_papers: list[BranchSeedSample] = Field(default_factory=list)
     control_state: str | None = None
     is_pinned: bool = False
-    is_boosted: bool = False
     is_muted: bool = False
     is_active: bool = True
     recommendation_count: int = 0

@@ -7,7 +7,6 @@ import {
   Loader2,
   Pin,
   RefreshCw,
-  Rocket,
   Sparkles,
   Volume2,
   VolumeX,
@@ -50,7 +49,6 @@ function normalizeControls(lens: Lens | null) {
     resolution: lens?.branch_controls?.resolution ?? BRANCH_RESOLUTION_DEFAULT,
     pinned: lens?.branch_controls?.pinned ?? [],
     muted: lens?.branch_controls?.muted ?? [],
-    boosted: lens?.branch_controls?.boosted ?? [],
   }
 }
 
@@ -58,12 +56,10 @@ function normalizeControls(lens: Lens | null) {
 // lens/navigation controls. So branch tiles use the chrome ladder:
 // chrome-elev fill (lighter than the chrome BranchExplorerPanel host
 // card, so a stack reads as "well lit on bound page"). Pinned tints
-// Folio-blue, boosted tints gold, muted dims back to canvas.
-function branchTone(state: 'normal' | 'pinned' | 'boosted' | 'muted') {
+// Folio-blue, muted dims back to canvas.
+function branchTone(state: 'normal' | 'pinned' | 'muted') {
   if (state === 'pinned')
     return 'border-alma-folio/40 text-alma-folio'
-  if (state === 'boosted')
-    return 'border-gold-300'
   if (state === 'muted')
     return 'opacity-75'
   return ''
@@ -74,14 +70,12 @@ export function BranchExplorerPanel({ lens, bare = false, enabled = true }: Bran
   const [resolution, setResolution] = useState(() => normalizeControls(lens).resolution)
   const [pinned, setPinned] = useState<string[]>([])
   const [muted, setMuted] = useState<string[]>([])
-  const [boosted, setBoosted] = useState<string[]>([])
 
   useEffect(() => {
     const controls = normalizeControls(lens)
     setResolution(controls.resolution)
     setPinned(controls.pinned)
     setMuted(controls.muted)
-    setBoosted(controls.boosted)
   }, [lens])
 
   const branchQuery = useBranchPreview(lens, resolution, enabled)
@@ -97,7 +91,6 @@ export function BranchExplorerPanel({ lens, bare = false, enabled = true }: Bran
         resolution: changedOrUnset(lens?.branch_controls?.resolution, resolution, BRANCH_RESOLUTION_DEFAULT),
         pinned,
         muted,
-        boosted,
       }),
     onSuccess: () => {
       toast({
@@ -136,19 +129,15 @@ export function BranchExplorerPanel({ lens, bare = false, enabled = true }: Bran
       Math.abs((savedControls.resolution ?? BRANCH_RESOLUTION_DEFAULT) - resolution) > 0.001
       || !sameArray(savedControls.pinned, pinned)
       || !sameArray(savedControls.muted, muted)
-      || !sameArray(savedControls.boosted, boosted)
     )
-  }, [boosted, muted, pinned, savedControls, resolution])
+  }, [muted, pinned, savedControls, resolution])
 
-  const setBranchState = (branchId: string, state: 'normal' | 'pinned' | 'boosted' | 'muted') => {
+  const setBranchState = (branchId: string, state: 'normal' | 'pinned' | 'muted') => {
     const nextPinned = pinned.filter((value) => value !== branchId)
-    const nextBoosted = boosted.filter((value) => value !== branchId)
     const nextMuted = muted.filter((value) => value !== branchId)
     if (state === 'pinned') nextPinned.push(branchId)
-    if (state === 'boosted') nextBoosted.push(branchId)
     if (state === 'muted') nextMuted.push(branchId)
     setPinned(nextPinned)
-    setBoosted(nextBoosted)
     setMuted(nextMuted)
   }
 
@@ -166,11 +155,10 @@ export function BranchExplorerPanel({ lens, bare = false, enabled = true }: Bran
       activeCount,
       // A control can name a branch that ended; only a live branch counts.
       pinnedCount: branches.filter((branch) => pinned.includes(branch.id)).length,
-      boostedCount: branches.filter((branch) => boosted.includes(branch.id)).length,
       mutedCount: branches.filter((branch) => muted.includes(branch.id)).length,
       autoTunedCount,
     }
-  }, [branches, boosted, muted, pinned])
+  }, [branches, muted, pinned])
 
   if (!lens?.id) {
     const emptyLine = (
@@ -230,9 +218,8 @@ export function BranchExplorerPanel({ lens, bare = false, enabled = true }: Bran
                       <>
                         Each lens keeps a set of <strong>branches</strong> — clusters of related
                         papers, authors, and topics that Discovery pursues independently. A branch
-                        is <strong>pinned</strong> to guarantee continued coverage,
-                        <strong> boosted</strong> to expand its surface area in the next refresh,
-                        or <strong>muted</strong> to stop spending retrieval budget on it. The
+                        is <strong>pinned</strong> to guarantee continued coverage, or{' '}
+                        <strong>muted</strong> to stop spending retrieval budget on it. The
                         Studio is where you steer those choices for this lens.
                       </>
                     }
@@ -241,7 +228,7 @@ export function BranchExplorerPanel({ lens, bare = false, enabled = true }: Bran
                 </CardTitle>
                 <p className="mt-1 max-w-3xl text-sm text-slate-600">
                   Steer where Discovery spends retrieval budget for <span className="font-medium text-alma-800">{lens.name}</span>.
-                  Pin keeps a branch alive, boost gives it more surface area, mute removes it from refresh.
+                  Pin keeps a branch alive and first in line, mute removes it from refresh.
                 </p>
               </div>
             )}
@@ -259,7 +246,6 @@ export function BranchExplorerPanel({ lens, bare = false, enabled = true }: Bran
                             setResolution(controls.resolution)
                 setPinned(controls.pinned)
                 setMuted(controls.muted)
-                setBoosted(controls.boosted)
               }}
               disabled={!isDirty}
             >
@@ -297,9 +283,8 @@ export function BranchExplorerPanel({ lens, bare = false, enabled = true }: Bran
           </p>
           <p>
             <strong className="text-alma-800">Pin</strong> a branch to guarantee continued
-            coverage; <strong className="text-alma-800">Boost</strong> to give it more
-            surface area; <strong className="text-alma-800">Mute</strong> to stop spending
-            budget on it. Changes apply on the next Discovery refresh.
+            coverage and keep it first in line; <strong className="text-alma-800">Mute</strong>{' '}
+            to stop spending budget on it. Changes apply on the next Discovery refresh.
           </p>
           <p>
             <strong className="text-alma-800">Branches stay put.</strong> A paper you save joins
@@ -318,10 +303,6 @@ export function BranchExplorerPanel({ lens, bare = false, enabled = true }: Bran
             { label: 'Seeds', value: branchQuery.data?.seed_count ?? 0 },
             { label: 'Branches', value: summary.branchCount },
             { label: 'Active', value: summary.activeCount },
-            // v3 simplification: just "Pinned" instead of the v2
-            // "Pinned / Boosted" combined cluster — boost still has
-            // its own per-branch state badge, so the summary doesn't
-            // need to double-count it.
             { label: 'Pinned', value: summary.pinnedCount },
             { label: 'Muted', value: summary.mutedCount },
             {
@@ -343,7 +324,7 @@ export function BranchExplorerPanel({ lens, bare = false, enabled = true }: Bran
                       the neutral <strong>1.0×</strong> baseline — up if you have been saving from
                       it, down if you have been dismissing it. Each branch tile below shows its
                       live weight and the reason behind it, and manual{' '}
-                      <strong>Pin / Boost / Mute</strong> always overrides.
+                      <strong>Pin / Mute</strong> always overrides.
                     </>
                   }
                   side="bottom"
@@ -499,9 +480,7 @@ export function BranchExplorerPanel({ lens, bare = false, enabled = true }: Bran
                 ? 'muted'
                 : pinned.includes(branch.id)
                   ? 'pinned'
-                  : boosted.includes(branch.id)
-                    ? 'boosted'
-                    : 'normal'
+                  : 'normal'
               const stateClass = branchTone(localState)
               const corePreview = branch.core_topics.slice(0, 3).join(' · ')
               return (
@@ -622,9 +601,6 @@ export function BranchExplorerPanel({ lens, bare = false, enabled = true }: Bran
                     <div className="flex flex-wrap items-center gap-1.5">
                       <Button type="button" size="sm" variant={localState === 'pinned' ? 'default' : 'outline'} onClick={() => setBranchState(branch.id, 'pinned')}>
                         <Pin className="mr-1 h-3 w-3" /> Pin
-                      </Button>
-                      <Button type="button" size="sm" variant={localState === 'boosted' ? 'default' : 'outline'} onClick={() => setBranchState(branch.id, 'boosted')}>
-                        <Rocket className="mr-1 h-3 w-3" /> Boost
                       </Button>
                       <Button type="button" size="sm" variant={localState === 'muted' ? 'default' : 'outline'} onClick={() => setBranchState(branch.id, 'muted')}>
                         <VolumeX className="mr-1 h-3 w-3" /> Mute
