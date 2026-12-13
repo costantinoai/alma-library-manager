@@ -13,6 +13,7 @@ import urllib.parse
 import uuid
 from collections.abc import Iterable
 
+from alma.core.sql_helpers import is_missing_table
 from alma.core.time import utcnow as utcnow
 from alma.core.time import utcnow_iso as utcnow_iso
 
@@ -169,7 +170,8 @@ def json_dumps_safe(value: object) -> str:
     """JSON text of *value* (non-JSON types as ``str``); the ``str`` of it as JSON if that fails."""
     try:
         return json.dumps(value, ensure_ascii=False, default=str)
-    except Exception:
+    except (TypeError, ValueError):
+        # Non-string keys or a circular structure: the documented str form.
         return json.dumps(str(value), ensure_ascii=False)
 
 
@@ -368,7 +370,11 @@ def _aliased_papers(
                 f"{alias_filter} ORDER BY r.created_at, p.rowid",
                 (relation, *chunk, *filter_params),
             ).fetchall()
-        except sqlite3.OperationalError:  # a database without the relations table
+        except sqlite3.OperationalError as exc:
+            # A database without the relations table has no relations; any
+            # other store error raises.
+            if not is_missing_table(exc):
+                raise
             break
         for row in rows:
             found.setdefault(str(row[0]), str(row[1]))
@@ -678,10 +684,7 @@ def canonical_lookup_doi(doi_val: str | None) -> str | None:
     base = normalize_doi(doi_val)
     if not base:
         return None
-    try:
-        decoded = urllib.parse.unquote(base.strip()).strip()
-    except Exception:
-        decoded = base
+    decoded = urllib.parse.unquote(base.strip()).strip()
     lowered = decoded.lower()
     for fragment in _DOI_TRAILING_FRAGMENTS:
         if lowered.endswith(fragment):

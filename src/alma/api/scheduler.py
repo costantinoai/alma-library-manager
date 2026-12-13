@@ -43,6 +43,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from weakref import WeakValueDictionary
 
+from apscheduler.jobstores.base import JobLookupError
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
@@ -52,6 +53,7 @@ from alma.core.concurrency import enter_job_fanout
 from alma.core.db_write import save_stray_write, write_section
 from alma.core.operations.batch_outcome import settle_batch_fields
 from alma.core.redaction import redact_sensitive_data, redact_sensitive_text
+from alma.core.sql_helpers import is_missing_table
 from alma.core.time import machine_now, utcnow
 from alma.core.utils import json_dumps_safe
 
@@ -596,7 +598,8 @@ def _row_to_status(row: sqlite3.Row) -> dict:
     if result_json:
         try:
             out["result"] = json.loads(result_json)
-        except Exception:
+        except ValueError:
+            # A result that is not JSON is shown as the text it is.
             out["result"] = result_json
     meta_json = row["metadata_json"]
     if meta_json:
@@ -604,8 +607,9 @@ def _row_to_status(row: sqlite3.Row) -> dict:
             meta = json.loads(meta_json)
             if isinstance(meta, dict):
                 out.update(meta)
-        except Exception:
-            pass
+        except ValueError:
+            # Metadata that is not JSON adds no fields; the row itself stands.
+            logger.warning("Job %s has metadata that is not JSON; shown without it", out.get("job_id"))
     return redact_sensitive_data(out)
 
 
@@ -625,7 +629,9 @@ def _decode_status_cursor(cursor: str | None) -> tuple[str, str] | None:
         raw = base64.urlsafe_b64decode(cursor.encode("ascii")).decode("utf-8")
         updated_at, job_id = raw.split("|", 1)
         return (updated_at, job_id)
-    except Exception:
+    except ValueError:
+        # A cursor ALMa did not write (bad base64, text or shape): first page.
+        logger.warning("Activity cursor %r is not valid; starting from the first page", cursor)
         return None
 
 
@@ -640,7 +646,9 @@ def _decode_log_cursor(cursor: str | None) -> int | None:
     try:
         raw = base64.urlsafe_b64decode(cursor.encode("ascii")).decode("utf-8")
         return int(raw.strip())
-    except Exception:
+    except ValueError:
+        # A cursor ALMa did not write (bad base64, text or number): first page.
+        logger.warning("Log cursor %r is not valid; starting from the first page", cursor)
         return None
 
 
@@ -759,7 +767,11 @@ def _load_active_statuses_from_db(operation_key: str) -> list[dict]:
             return [_row_to_status(r) for r in rows]
         finally:
             conn.close()
-    except Exception:
+    except sqlite3.OperationalError as exc:
+        # No Activity table yet means no active job; a locked or broken store
+        # raises, so admission never reads it as "nothing running".
+        if not is_missing_table(exc):
+            raise
         return []
 
 
@@ -785,8 +797,11 @@ def _load_job_logs_from_db(job_id: str, limit: int = 100) -> list[dict]:
                         parsed = json.loads(r["data_json"])
                         if isinstance(parsed, dict):
                             data = parsed
-                    except Exception:
-                        pass
+                    except ValueError:
+                        logger.warning(
+                            "Log row of %s has unreadable data_json; shown without data",
+                            r["job_id"],
+                        )
                 out.append(
                     {
                         "job_id": r["job_id"],
@@ -800,7 +815,9 @@ def _load_job_logs_from_db(job_id: str, limit: int = 100) -> list[dict]:
             return out
         finally:
             conn.close()
-    except Exception:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return []
 
 
@@ -851,8 +868,11 @@ def _load_job_logs_page_from_db(
                         parsed = json.loads(r["data_json"])
                         if isinstance(parsed, dict):
                             data = parsed
-                    except Exception:
-                        pass
+                    except ValueError:
+                        logger.warning(
+                            "Log row of %s has unreadable data_json; shown without data",
+                            r["job_id"],
+                        )
                 out.append(
                     {
                         "job_id": r["job_id"],
@@ -866,7 +886,9 @@ def _load_job_logs_page_from_db(
             return (out, next_cursor, has_more)
         finally:
             conn.close()
-    except Exception:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return None
 
 
@@ -1274,8 +1296,8 @@ def register_interval_job(
     """
     try:
         sched.remove_job(job_id)
-    except Exception:
-        pass
+    except JobLookupError:
+        pass  # Not registered yet: nothing to replace.
     with _job_lock:
         _job_meta.pop(job_id, None)
 
@@ -1495,8 +1517,12 @@ def active_job_namespaces(
             "SELECT operation_key, status, result_json FROM operation_status "
             "WHERE status IN ('queued', 'scheduled', 'running', 'cancelling')"
         ).fetchall()
-    except sqlite3.OperationalError:
-        return set(), 0
+    except sqlite3.OperationalError as exc:
+        # No operation_status table yet: nothing is active. Any other store
+        # error raises; read as "nothing active" it would admit a second job.
+        if is_missing_table(exc):
+            return set(), 0
+        raise
     exclude = str(exclude_operation_key or "")
     now = utcnow()
     namespaces: set[str] = set()
@@ -1533,8 +1559,12 @@ def active_user_facing_jobs(
             "SELECT operation_key, trigger_source FROM operation_status "
             "WHERE status IN ('queued', 'scheduled', 'running', 'cancelling')"
         ).fetchall()
-    except sqlite3.OperationalError:
-        return 0
+    except sqlite3.OperationalError as exc:
+        # No operation_status table yet: nothing is active. Any other store
+        # error raises; read as "nothing active" it would admit a second job.
+        if is_missing_table(exc):
+            return 0
+        raise
     exclude = str(exclude_operation_key or "")
     total = 0
     for row in rows:
@@ -1897,8 +1927,10 @@ def make_background_cancel_check(
         try:
             if original(job_id):
                 return True
-        except Exception:  # a cancel probe must never crash the sweep
-            pass
+        except sqlite3.Error as exc:
+            # The probe could not read the cancel flag; the sweep goes on and
+            # asks again on its next check.
+            logger.warning("Cancel probe for %s failed: %s", job_id, exc)
         if state["yielding"]:
             return True
         now = time.monotonic()
@@ -2948,7 +2980,8 @@ def scoring_calibration_refresh_periodic() -> dict:
             return {"status": "noop", "message": "Scoring calibration, outcome evaluation and Feed scores are current"}
         finally:
             conn.close()
-    except Exception as exc:  # noqa: BLE001 — advisory freshness, never kill the tick
+    except Exception as exc:
+        # Advisory freshness: any failure ends as a failed run with its reason.
         logger.warning("Scoring calibration freshness check failed: %s", exc)
         # The tick survives; its Activity row says it failed and why.
         return {"status": "failed", "message": f"Scoring calibration freshness check failed: {exc}"}
@@ -3156,7 +3189,8 @@ def run_db_housekeeping(conn: sqlite3.Connection, *, job_id: str | None = None) 
         from alma.application.pdfs.store import prune_orphan_files
 
         summary["pdf_files_pruned"] = prune_orphan_files(conn)
-    except Exception as exc:  # noqa: BLE001 — housekeeping must not fail on it
+    except (OSError, sqlite3.Error) as exc:
+        # Files only, no rows: a failed prune leaves orphans for the next run.
         logger.warning("PDF orphan prune skipped: %s", exc)
 
     # Incremental vacuum runs in autocommit and releases all currently-free
@@ -3274,8 +3308,12 @@ def drain_pending_hydration_periodic() -> dict | None:
                     ).fetchone()[0]
                     or 0
                 )
-            except sqlite3.OperationalError:
-                return 0
+            except sqlite3.OperationalError as exc:
+                # A ledger table not created yet holds no pending rows; any
+                # other store error raises instead of reading as "drained".
+                if is_missing_table(exc):
+                    return 0
+                raise
 
         # 41.4: retire pending ledger rows for papers that have nothing left to
         # hydrate BEFORE counting, so a fully-satisfied ledger stops scheduling
@@ -3316,12 +3354,9 @@ def drain_pending_hydration_periodic() -> dict | None:
         # S2→local — "abstract recovery first". Reuse the runner's own candidate
         # count (excludes the exhausted floor → reaches 0 when converged);
         # short-circuit so the fuller scan only runs once the ledger is drained.
-        try:
-            from alma.services.corpus_rehydrate import count_corpus_metadata_candidates
+        from alma.services.corpus_rehydrate import count_corpus_metadata_candidates
 
-            metadata_work = bool(papers_pending) or count_corpus_metadata_candidates(conn) > 0
-        except Exception:
-            metadata_work = bool(papers_pending)
+        metadata_work = bool(papers_pending) or count_corpus_metadata_candidates(conn) > 0
         # The paper/author sweeps and the S2 re-arm below talk to providers; the
         # local-fill convergence at the end does not. Ask the admission gate once
         # for the network branches only. No budget here: each sweep already stops
@@ -3608,7 +3643,8 @@ def get_job_logs_page(
     # In-memory fallback uses an offset cursor against newest-first slices.
     try:
         offset = int(before_id or 0)
-    except Exception:
+    except (TypeError, ValueError):
+        # A cursor that is not a number starts the page from the newest entry.
         offset = 0
     reversed_entries = list(reversed(entries))
     page_rev = reversed_entries[offset : offset + safe_limit + 1]
@@ -3885,7 +3921,15 @@ def defer_job(
                 delay = get_idle_wait_seconds(conn)
             finally:
                 conn.close()
-        except Exception:
+        except sqlite3.Error as exc:
+            # The pause must still book its resume: when the configured idle
+            # wait cannot be read, the shipped wait is used and the log says so.
+            logger.warning(
+                "Job %s: idle wait unreadable (%s); resuming after the default %ss",
+                job_id,
+                exc,
+                _DEFAULT_RESUME_DELAY_SECONDS,
+            )
             delay = _DEFAULT_RESUME_DELAY_SECONDS
     resume_at = utcnow() + timedelta(seconds=max(1.0, float(delay)))
     payload = dict(result or {})

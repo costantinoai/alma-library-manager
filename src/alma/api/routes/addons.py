@@ -111,7 +111,9 @@ def set_addon_enabled(
     # hourly refresh to drop a check that was just switched off.
     try:
         mv.request_refresh(db, _OPERATIONAL_VIEW, force=True)
-    except Exception as exc:  # noqa: BLE001
+    except (RuntimeError, sqlite3.Error) as exc:
+        # The switch is saved; Health's hourly refresh catches up. A failure
+        # to schedule (RuntimeError) or to read the store is logged.
         logger.warning("Could not refresh the operational view: %s", exc)
     still_finishing = [] if payload.enabled else addons.active_operations(db, addon_id)
     return {**_describe(db, addon), "still_finishing": still_finishing}

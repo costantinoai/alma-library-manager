@@ -93,12 +93,9 @@ class SlackInboxChannel:
         """The configured channel to poll, or '' when capture is off."""
         if self._channel is not None:
             return self._channel
-        try:
-            from alma.config import get_setting
+        from alma.config import get_setting
 
-            return str(get_setting(SETTING_INBOX_CHANNEL) or "").strip()
-        except Exception:
-            return ""
+        return str(get_setting(SETTING_INBOX_CHANNEL) or "").strip()
 
     def is_configured(self) -> bool:
         """Both a token AND an explicitly nominated channel are required.

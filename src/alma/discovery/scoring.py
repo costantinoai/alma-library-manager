@@ -52,6 +52,7 @@ from alma.core.scoring_math import (
 from alma.core.sql_helpers import (
     IN_ID_LIST,
     id_list,
+    is_missing_table,
     preference_evidence_sql,
     standalone_paper_sql,
 )
@@ -195,7 +196,9 @@ def resolve_candidate_topics(
                 (paper_id,),
             ).fetchall()
             topics = [{"term": r["term"], "score": r["score"]} for r in rows]
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
             topics = []
     if topics:
         return topics
@@ -453,8 +456,6 @@ def _normalize_weights(weights: dict[str, float]) -> dict[str, float]:
     if max_abs <= 0:
         return weights
     return {k: v / max_abs for k, v in weights.items()}
-
-
 
 
 def _incorporate_feedback(

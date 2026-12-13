@@ -25,7 +25,7 @@ from typing import Any
 # similarity_score`); it is a re-export, not a second implementation.
 from alma.core.author_names import parse_author_names
 from alma.core.scoring_math import calibrate_similarity_score  # noqa: F401
-from alma.core.sql_helpers import standalone_paper_sql_for_db
+from alma.core.sql_helpers import is_missing_table, standalone_paper_sql_for_db
 from alma.core.vector_blob import cosine_similarity as _cosine_similarity_np
 
 logger = logging.getLogger(__name__)
@@ -134,7 +134,9 @@ def has_active_embeddings(conn: sqlite3.Connection, *, min_count: int = 1) -> bo
         ).fetchone()
         count = int((row["c"] if row else 0) or 0)
         return count >= max(1, int(min_count or 1))
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return False
 
 
@@ -277,10 +279,7 @@ def build_lexical_profile(
 def _normalize_embedding_vector(vec: numpy.ndarray | None) -> numpy.ndarray | None:
     if vec is None:
         return None
-    try:
-        norm = float(np.linalg.norm(vec))
-    except Exception:
-        return None
+    norm = float(np.linalg.norm(vec))
     if not np.isfinite(norm) or norm <= 0.0:
         return None
     return (vec / norm).astype(np.float32)
@@ -375,7 +374,9 @@ def _load_publication_topic_terms(
             """,
             (paper_id, max(1, int(limit or 8))),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return []
     return [str(row["topic_name"] or "").strip() for row in rows if str(row["topic_name"] or "").strip()]
 
@@ -462,7 +463,9 @@ def get_active_embedding_model(conn: sqlite3.Connection) -> str:
         row = conn.execute(
             "SELECT value FROM discovery_settings WHERE key = 'embedding_model'"
         ).fetchone()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         row = None
     raw = ""
     if row is not None:

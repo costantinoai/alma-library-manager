@@ -23,6 +23,7 @@ from alma.core.paper_field_state import authorships_due_sql, defer_due_authorshi
 from alma.core.paper_groups import is_standalone_paper
 from alma.core.paper_tiers import FULL as FULL_TIER
 from alma.core.paper_tiers import maintained_paper_sql
+from alma.core.sql_helpers import is_missing_table
 from alma.core.time import utcnow_sql
 from alma.core.utils import (
     json_dumps_sorted,
@@ -860,7 +861,9 @@ def _unasked_datacite_dois(conn: sqlite3.Connection, dois: list[str]) -> list[st
             """,
             (DATACITE_SOURCE, *keys.keys()),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return dois
     now = _utcnow_iso()
     settled = {
@@ -1011,14 +1014,11 @@ def _fetch_html_abstract(url: str) -> str:
     content_type = (resp.headers.get("content-type") or "").lower()
     if "pdf" in content_type:
         return ""
-    try:
-        from alma.core.url_safety import safe_charset
+    from alma.core.url_safety import safe_charset
 
-        body = resp.content[:_HTML_ABSTRACT_MAX_BYTES]
-        text = body.decode(safe_charset(resp.encoding), errors="replace")
-        return _extract_abstract_from_html(text)
-    except Exception:
-        return ""
+    body = resp.content[:_HTML_ABSTRACT_MAX_BYTES]
+    text = body.decode(safe_charset(resp.encoding), errors="replace")
+    return _extract_abstract_from_html(text)
 
 
 def _unpaywall_urls_for_doi(doi: str) -> list[str]:

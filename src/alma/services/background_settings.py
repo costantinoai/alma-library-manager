@@ -25,12 +25,23 @@ DEFAULT_RESERVED_API_CALLS = int(RESERVED_USER_CALLS)  # 200
 
 
 def _read_raw(conn: sqlite3.Connection, key: str) -> str | None:
-    try:
-        from alma.discovery.defaults import read_discovery_settings
+    """The stored text of ``key``, or None when the store has no value for it.
 
-        return read_discovery_settings(conn).get(key)
-    except Exception:
-        return None
+    A missing key, or a store without the settings table yet (a fresh or
+    partial schema), reads as None so the caller uses the shipped default.
+    Every other SQLite error (a locked or busy database, a disk error) means
+    the store could not answer, so it is raised: a gate must not run on a
+    default it only assumed.
+    """
+    from alma.core.sql_helpers import is_missing_table
+    from alma.discovery import defaults
+
+    try:
+        return defaults.read_discovery_settings(conn).get(key)
+    except sqlite3.OperationalError as exc:
+        if is_missing_table(exc):
+            return None
+        raise
 
 
 def get_idle_wait_minutes(conn: sqlite3.Connection) -> int:

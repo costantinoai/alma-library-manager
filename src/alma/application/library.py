@@ -21,7 +21,7 @@ from alma.core.paper_groups import (
 )
 from alma.core.paper_tiers import promote_to_full, schedule_hydration_after_promotion
 from alma.core.paper_updates import record_hand_edits
-from alma.core.sql_helpers import standalone_paper_sql, table_exists
+from alma.core.sql_helpers import is_missing_table, standalone_paper_sql, table_exists
 from alma.core.time import utcnow, utcnow_aware
 from alma.core.utils import (
     normalize_doi,
@@ -93,7 +93,9 @@ def _needs_enrichment(db: sqlite3.Connection, paper_id: str) -> bool:
             "SELECT openalex_resolution_status FROM papers WHERE id = ?",
             (paper_id,),
         ).fetchone()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return False
     if row is None:
         return False
@@ -105,7 +107,9 @@ def _needs_enrichment(db: sqlite3.Connection, paper_id: str) -> bool:
             "SELECT 1 FROM publication_topics WHERE paper_id = ? LIMIT 1",
             (paper_id,),
         ).fetchone()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         topic_row = None
     return topic_row is None
 
@@ -180,8 +184,9 @@ def _schedule_paper_enrichment(paper_id: str, *, parent_job_id: str | None = Non
             if conn is not None:
                 try:
                     conn.close()
-                except Exception:
-                    pass
+                except sqlite3.Error as exc:
+                    # The job already ended; a failed close leaks one connection only.
+                    logger.warning("Library enrichment %s: closing its connection failed: %s", job_id, exc)
 
     # Find and publish are one step: of two saves at once, one starts the job
     # and the other joins it.
@@ -548,7 +553,9 @@ def list_paper_splits(db: sqlite3.Connection, paper_id: str) -> list[dict]:
             """,
             (paper_id, paper_id, paper_id),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return []
     return [dict(row) for row in rows]
 
@@ -798,8 +805,9 @@ def _invalidate_embedding_artifacts(db: sqlite3.Connection, paper_id: str) -> No
     """Clear embedding-derived artifacts when source text changes."""
     try:
         db.execute("DELETE FROM publication_embeddings WHERE paper_id = ?", (paper_id,))
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
 
 
 def add_to_library(

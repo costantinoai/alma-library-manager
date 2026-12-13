@@ -62,10 +62,8 @@ logger = logging.getLogger("alma.core.migrations")
 
 
 def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
-    try:
-        rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
-    except sqlite3.OperationalError:
-        return set()
+    # PRAGMA table_info returns no rows for a missing table; an error raises.
+    rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
     return {str(row[1]) for row in rows}
 
 
@@ -931,7 +929,10 @@ def _m_0028_alerted_publications_channel(conn: sqlite3.Connection) -> None:
     for row in rows:
         try:
             channels = _json.loads(row[4]) if row[4] else []
-        except Exception:
+        except ValueError:
+            # Unreadable legacy channels: the row moves with the default
+            # channel below, and the warning names it.
+            logger.warning("Legacy alert %s has unreadable channels JSON", row[1])
             channels = []
         channels = [str(c) for c in channels if str(c).strip()] or ["slack"]
         for i, channel in enumerate(channels):
@@ -972,9 +973,10 @@ def _m_0029_venue_monitor_source_id(conn: sqlite3.Connection) -> None:
     for row in rows:
         try:
             config = _json.loads(row[1]) if row[1] else {}
-            if not isinstance(config, dict):
-                config = {}
-        except Exception:
+        except ValueError:
+            logger.warning("Venue monitor %s has unreadable config_json; resolving afresh", row[0])
+            config = {}
+        if not isinstance(config, dict):
             config = {}
         if str(config.get("source_id") or "").strip():
             continue  # already resolved — forward-only shape, leave it be

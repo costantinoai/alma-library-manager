@@ -14,10 +14,13 @@ raises: malformed markup yields whatever was read before the error.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterable
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from urllib.parse import parse_qs, urljoin, urlsplit, urlunsplit
+
+logger = logging.getLogger(__name__)
 
 # Tags whose attributes the snapshot keeps. Anything else is skipped, so a
 # multi-megabyte page costs a single pass and a small result.
@@ -95,8 +98,9 @@ def parse_html(text: str) -> HtmlSnapshot:
     try:
         collector.feed(text or "")
         collector.close()
-    except Exception:  # malformed markup: keep what was read before the error
-        pass
+    except (AssertionError, ValueError) as exc:
+        # Markup html.parser refuses: keep what was read before the error.
+        logger.warning("HTML parse stopped early, keeping what was read: %s", exc)
     return HtmlSnapshot(
         metas=tuple(collector.metas),
         links=tuple(collector.links),

@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from alma.core.author_identity import author_operation_key, canonical_author_oid
-from alma.core.sql_helpers import standalone_paper_sql, table_exists
+from alma.core.sql_helpers import is_missing_table, standalone_paper_sql, table_exists
 from alma.core.time import utcnow
 from alma.core.utils import normalize_openalex_id
 
@@ -31,7 +31,9 @@ def _parse_iso_datetime(value: object) -> datetime | None:
         return None
     try:
         return datetime.fromisoformat(text)
-    except Exception:
+    except ValueError:
+        # A stored timestamp that is not ISO reads as unknown (no age, not stale).
+        logger.warning("Followed-author timestamp unreadable, read as unknown: %r", text)
         return None
 
 
@@ -94,7 +96,9 @@ def resolve_canonical_author_id(
         ).fetchone()
         if row:
             return str(row["id"] if isinstance(row, sqlite3.Row) else row[0])
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return raw
 
     normalized_oa = normalize_openalex_id(raw)
@@ -505,7 +509,9 @@ def get_followed_author_backfill_status(
                 (author_key,),
             ).fetchone()
             background_count = int((row["c"] if row else 0) or 0)
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
             background_count = int(background_publications or 0)
 
     library_count = int(library_publications or 0)
@@ -524,7 +530,9 @@ def get_followed_author_backfill_status(
                 (author_key,),
             ).fetchone()
             library_count = int((row["c"] if row else 0) or 0)
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
             library_count = 0
 
     total_works = int(works_count or 0)
@@ -535,7 +543,9 @@ def get_followed_author_backfill_status(
                 (author_key,),
             ).fetchone()
             total_works = int((row["works_count"] if row else 0) or 0)
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
             total_works = int(works_count or 0)
 
     rows: list[sqlite3.Row] = []
@@ -561,7 +571,9 @@ def get_followed_author_backfill_status(
                 """,
                 (author_key, author_operation_key("deep_refresh", author_key)),
             ).fetchall()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
             rows = []
 
     return _backfill_status_from_inputs(
@@ -588,7 +600,9 @@ def _monitor_last_pull_at(db: sqlite3.Connection, author_id: str) -> str | None:
             """,
             (author_id,),
         ).fetchone()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return None
     value = str((row["t"] if row else "") or "").strip()
     return value or None
@@ -827,7 +841,9 @@ def get_followed_author_backfill_status_map(
                 """,
                 [*author_ids, *deep_keys],
             ).fetchall()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
             rows = []
         for row in rows:
             operation_key = str(row["operation_key"] or "").strip()
@@ -856,7 +872,9 @@ def get_followed_author_backfill_status_map(
                 value = str(row["t"] or "").strip()
                 if value:
                     monitor_pulls[str(row["author_id"] or "").strip()] = value
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
             monitor_pulls = {}
 
     statuses: dict[str, dict[str, Any]] = {}

@@ -556,7 +556,10 @@ class OpenAlexClient:
             if isinstance(data, dict):
                 return data
             return None
-        except Exception:
+        except Exception as exc:
+            # A probe of the transport (network switch, credit gate, HTTP, JSON):
+            # its failure set is open. None means "unknown", said in the log.
+            logger.warning("OpenAlex rate-limit probe failed: %s", exc)
             return None
 
     def probe_credentials(self, timeout: float = 8) -> dict[str, Any]:
@@ -712,7 +715,7 @@ class OpenAlexClient:
         items = params or {}
         try:
             serialized = json.dumps(items, sort_keys=True, separators=(",", ":"), default=str)
-        except Exception:
+        except (TypeError, ValueError):  # keys of mixed types, or a cycle
             serialized = str(sorted(items.items()))
         return f"{url}?{serialized}"
 

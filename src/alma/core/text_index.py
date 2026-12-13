@@ -45,6 +45,8 @@ import re
 import sqlite3
 from collections.abc import Callable
 
+from alma.core.sql_helpers import is_missing_table
+
 logger = logging.getLogger(__name__)
 
 # `materialize`: a local, serial, DB-writer job (core/job_policy.py), not
@@ -131,7 +133,9 @@ def is_ready(conn: sqlite3.Connection) -> bool:
     """True when every paper is in the index, so the index can stand in for a scan."""
     try:
         return unindexed_count(conn) == 0
-    except sqlite3.OperationalError:  # no index: an old SQLite, or before the bootstrap
+    except sqlite3.OperationalError as exc:  # no index: an old SQLite, or before the bootstrap
+        if not is_missing_table(exc):
+            raise
         return False
 
 

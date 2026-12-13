@@ -55,6 +55,7 @@ from alma.core.resolution import (
     get_author_sample_titles as _shared_get_author_sample_titles,
 )
 from alma.core.scholar_access import ScholarIntent, scholarly_client
+from alma.core.sql_helpers import is_missing_table
 from alma.core.time import utcnow
 from alma.core.utils import (
     canonical_lookup_doi,
@@ -491,7 +492,9 @@ def _best_publication_author_match(
             """,
             (paper_id,),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return None
     if not rows:
         return None
@@ -674,8 +677,14 @@ def _refresh_author_cache_impl(
     elif mode == "incremental" and last_fetched:
         try:
             from_year = datetime.fromisoformat(last_fetched).year
-        except Exception:
-            pass
+        except ValueError:
+            # An unreadable stamp keeps the default fetch window; say so.
+            logger.warning(
+                "Author %s last_fetched %r is not ISO; using default from_year=%s",
+                author_id,
+                last_fetched,
+                from_year,
+            )
 
     if job_id:
         add_job_log(
@@ -725,8 +734,10 @@ def _refresh_author_cache_impl(
                             processed=processed,
                             total=total,
                         )
-                    except Exception:
-                        pass
+                    except sqlite3.Error as exc:
+                        # Progress text only; the refresh itself goes on. A
+                        # cancel (JobCancelled) is not caught and stops it.
+                        logger.warning("Refresh progress for %s not stored: %s", job_id, exc)
 
             if job_id:
                 add_job_log(

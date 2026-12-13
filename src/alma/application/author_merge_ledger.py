@@ -19,6 +19,7 @@ from typing import Any
 
 from alma.application.author_backfill import drop_author_centroid
 from alma.core.paper_groups import strongest_feed_status
+from alma.core.sql_helpers import is_missing_table
 from alma.core.time import utcnow
 
 _AUTHOR_MONITOR_PREFIX = "author:"
@@ -220,7 +221,9 @@ def list_author_merges(db: sqlite3.Connection, author_id: str) -> list[dict]:
             """,
             (author_id,),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return []
     return [dict(row) for row in rows]
 

@@ -45,7 +45,7 @@ from alma.core.db_write import write_section
 from alma.core.operations.batch_outcome import batch_outcome
 from alma.core.rotation import RotationWindow, load_cursor, save_cursors, take_window
 from alma.core.scoring_math import redistributed_composite
-from alma.core.sql_helpers import standalone_paper_sql, taste_paper_sql
+from alma.core.sql_helpers import is_missing_table, standalone_paper_sql, taste_paper_sql
 from alma.core.time import utcnow_aware
 from alma.core.utils import normalize_doi
 from alma.openalex import client as openalex_client
@@ -119,7 +119,9 @@ def load_cached_candidates(
             """,
             (source, cache_key),
         ).fetchone()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return None
     if not row:
         return None
@@ -281,7 +283,9 @@ def _rank_seed_authors(db: sqlite3.Connection) -> list[str]:
             """
         ).fetchall()
         followed = [str(row["oid"]) for row in rows if row["oid"]]
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         followed = []
 
     state = paper_signal.load_library_state(db)
@@ -302,7 +306,9 @@ def _rank_seed_authors(db: sqlite3.Connection) -> list[str]:
             ORDER BY oid, pa.paper_id
             """
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         authored = []
     paper_count: Counter[str] = Counter()
     strong_count: Counter[str] = Counter()
@@ -366,7 +372,9 @@ def _select_seed_dois(
               AND COALESCE(NULLIF(TRIM(doi), ''), '') <> ''
             """
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         rows = []
     state = paper_signal.load_library_state(db)
     scores = paper_signal.score_papers_batch(db, [str(r["id"]) for r in rows], state)
@@ -390,7 +398,9 @@ def _corpus_author_oids(db: sqlite3.Connection) -> set[str]:
             "SELECT lower(trim(openalex_id)) AS oid FROM authors "
             "WHERE COALESCE(TRIM(openalex_id), '') <> ''"
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return set()
     return {str(r["oid"]) for r in rows if r["oid"]}
 
@@ -479,7 +489,9 @@ def _library_venue_set(db: sqlite3.Connection) -> set[str]:
               AND COALESCE(TRIM(journal), '') <> ''
             """
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return set()
     return {str(r["v"]) for r in rows if r["v"]}
 

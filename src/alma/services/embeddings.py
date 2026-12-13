@@ -15,6 +15,7 @@ from alma.ai.embedding_sources import (
 from alma.core.db_write import write_section
 from alma.core.operations.batch_outcome import batch_outcome
 from alma.core.paper_tiers import maintained_paper_sql
+from alma.core.sql_helpers import is_missing_table
 from alma.core.time import utcnow
 from alma.core.utils import normalize_id_list
 
@@ -459,7 +460,9 @@ def run_embedding_computation(
                 (model_hf_id, FETCH_SOURCE_SEMANTIC_SCHOLAR),
             ).fetchall()
             local_fill_counts = {str(row["status"]): int(row["c"] or 0) for row in local_fill_rows}
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
             local_fill_counts = {}
 
         # On the CPU a background fill gives way to Semantic Scholar work (owner

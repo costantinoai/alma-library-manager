@@ -123,8 +123,10 @@ def _loop(db_path: str, stop: threading.Event) -> None:
             if conn is not None:
                 try:
                     conn.close()
-                except Exception:
-                    pass
+                except sqlite3.Error as exc:
+                    # The pass already failed and is logged; the next pass opens
+                    # a fresh connection.
+                    logger.warning("WAL checkpointer could not close its connection: %s", exc)
                 conn = None
         if stopping:
             break

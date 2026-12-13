@@ -25,7 +25,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from alma.core.sql_helpers import IN_ID_LIST, id_list
+from alma.core.sql_helpers import IN_ID_LIST, id_list, is_missing_table
 
 logger = logging.getLogger(__name__)
 
@@ -282,7 +282,9 @@ def decode_vectors_uniform(
                 probe_dims.append(
                     np.frombuffer(blob, dtype=STORAGE_DTYPE).shape[0]
                 )
-            except Exception:
+            except ValueError:
+                # An odd byte count is no float16 vector; the decode below
+                # drops it again and counts it in the "dropped" warning.
                 continue
         if not probe_dims:
             return np.zeros((0,), dtype=RUNTIME_DTYPE), [False] * len(blob_list)
@@ -300,7 +302,8 @@ def decode_vectors_uniform(
             continue
         try:
             vec = decode_vector(blob, expected_dim=target_dim)
-        except Exception:
+        except ValueError:
+            # Not a whole vector of the storage dtype: dropped and counted.
             kept_mask.append(False)
             dropped += 1
             continue
@@ -580,7 +583,9 @@ def migrate_blob_column_to_float16(
                 f"COUNT(*) AS c FROM {table} "
                 f"GROUP BY length({blob_col})"
             ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return 0
 
     counts: dict[tuple[str, int], int] = {
@@ -616,11 +621,9 @@ def migrate_blob_column_to_float16(
                 (target_len,),
             ).fetchall()
         for row in broken:
-            try:
-                vec = np.frombuffer(row["_blob"], dtype=np.float32)
-                new_blob = encode_vector(vec)
-            except Exception:
-                continue
+            # The length is a multiple of 4 (checked above), so it decodes.
+            vec = np.frombuffer(row["_blob"], dtype=np.float32)
+            new_blob = encode_vector(vec)
             params = (new_blob, *(row[col] for col in key_cols))
             conn.execute(
                 f"UPDATE {table} SET {blob_col} = ? WHERE {where_keys}",

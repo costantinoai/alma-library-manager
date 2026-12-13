@@ -247,7 +247,9 @@ def schedule_hydration_after_promotion(conn: sqlite3.Connection, *, reason: str)
     def _schedule() -> None:
         try:
             schedule_pending_hydration_sweep(reason=f"tier_promotion:{reason}")
-        except Exception as exc:  # noqa: BLE001 — the drain re-arms durable ledger rows
+        except Exception as exc:
+            # The promotion is committed and its ledger rows are durable: the
+            # next drain re-arms them, so a scheduling failure is a warning.
             logger.warning("hydration sweep after tier promotion not scheduled: %s", exc)
 
     run_after_gate_release(

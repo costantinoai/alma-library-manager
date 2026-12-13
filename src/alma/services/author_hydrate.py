@@ -209,9 +209,11 @@ def reconcile_author_ledger(conn: sqlite3.Connection) -> dict[str, int]:
 
 
 def _row_value(row: sqlite3.Row, key: str) -> Any:
+    """The row's ``key`` column, or None when the query did not select it."""
+
     try:
         return row[key]
-    except Exception:
+    except IndexError:  # sqlite3.Row raises IndexError for an unknown column name
         return None
 
 

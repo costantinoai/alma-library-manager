@@ -30,7 +30,10 @@ def _parse_retry_delays(env_value: str):
     try:
         parts = [int(p.strip()) for p in env_value.split(",") if p.strip()]
         return [p for p in parts if p >= 0]
-    except Exception:
+    except ValueError:
+        logger.warning(
+            "SCHOLAR_RETRY_DELAYS=%r is not a list of seconds; using the defaults", env_value
+        )
         return None
 
 # Allow overriding retry delays via environment variable, e.g. "15,30,60"

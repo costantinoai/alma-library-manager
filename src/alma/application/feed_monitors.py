@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import uuid
 from typing import Any
@@ -12,6 +13,8 @@ from alma.core.db_write import commit_unless_gated, run_write_unit
 from alma.core.redaction import redact_sensitive_data, redact_sensitive_text
 from alma.core.sql_helpers import table_exists
 from alma.core.time import utcnow
+
+logger = logging.getLogger(__name__)
 
 NON_AUTHOR_MONITOR_TYPES = {"query", "topic", "venue", "preprint", "branch"}
 AUTHOR_MONITOR_PREFIX = "author:"
@@ -28,9 +31,11 @@ def _json_loads(raw: str | None) -> dict[str, Any]:
         return {}
     try:
         value = json.loads(raw)
-        return value if isinstance(value, dict) else {}
-    except Exception:
+    except ValueError:
+        # A stored monitor field that is not JSON reads as empty.
+        logger.warning("Feed monitor JSON field unreadable, read as empty: %.80s", raw)
         return {}
+    return value if isinstance(value, dict) else {}
 
 
 def _json_dumps(value: dict[str, Any] | None) -> str | None:

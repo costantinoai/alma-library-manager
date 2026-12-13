@@ -23,6 +23,7 @@ from alma.core.sql_helpers import (
     IN_ID_LIST,
     id_list,
     is_admissible_candidate,
+    is_missing_table,
     standalone_paper_sql,
 )
 from alma.core.time import utcnow
@@ -34,10 +35,7 @@ from alma.discovery.defaults import (
     bounded_float,
     read_discovery_settings,
 )
-from alma.discovery.scoring import (
-    compute_preference_profile,
-    resolve_candidate_topics,
-)
+from alma.discovery.scoring import compute_preference_profile
 from alma.discovery.semantic_scholar import S2_SPECTER2_MODEL
 from alma.openalex.work_types import is_proposed_work_type
 from alma.services.s2_vectors import store_candidate_s2_vector
@@ -260,8 +258,10 @@ def _cache_get(db: sqlite3.Connection, cache_key: str, fingerprint: str) -> dict
         ).fetchone()
         if row and str(row["fingerprint"]) == fingerprint:
             return {"json": row["value_json"], "blob": row["value_blob"]}
-    except Exception:
-        pass
+    except sqlite3.OperationalError as exc:
+        # No cache table yet reads as a miss; any other store error raises.
+        if not is_missing_table(exc):
+            raise
     return None
 
 
@@ -295,7 +295,7 @@ try:
     import numpy as np
 
     _NUMPY_AVAILABLE = True
-except Exception:
+except ImportError:
     np = None  # type: ignore[assignment]
     _NUMPY_AVAILABLE = False
 
@@ -674,8 +674,10 @@ def _refresh_lens_recommendations(
             finally:
                 try:
                     conn.close()
-                except Exception:
-                    pass
+                except sqlite3.Error as exc:
+                    # The lane already returned; a failed close leaks one
+                    # connection but does not change the lane's result.
+                    logger.warning("Lane %s: closing its connection failed: %s", lane_name, exc)
         except Exception as exc:
             lane_errors.setdefault(lane_name, exc)
             raise
@@ -903,7 +905,9 @@ def _refresh_lens_recommendations(
             try:
                 positive_centroid = np.frombuffer(cached_pos["blob"], dtype=np.float32).copy()
                 centroid_cache_hit = True
-            except Exception:
+            except ValueError as exc:
+                # A cached blob of the wrong length is recomputed below.
+                logger.warning("Cached positive centroid unreadable, recomputing: %s", exc)
                 positive_centroid = None
         if positive_centroid is None:
             try:
@@ -918,7 +922,9 @@ def _refresh_lens_recommendations(
         if cached_neg and cached_neg["blob"]:
             try:
                 negative_centroid = np.frombuffer(cached_neg["blob"], dtype=np.float32).copy()
-            except Exception:
+            except ValueError as exc:
+                # A cached blob of the wrong length is recomputed below.
+                logger.warning("Cached negative centroid unreadable, recomputing: %s", exc)
                 negative_centroid = None
         if negative_centroid is None and negative_pubs:
             try:
@@ -936,7 +942,9 @@ def _refresh_lens_recommendations(
                 raw = np.frombuffer(cached_pos_ex["blob"], dtype=np.float32)
                 dim = positive_centroid.shape[0] if positive_centroid is not None else 384
                 positive_example_embeddings = [row.copy() for row in raw.reshape(-1, dim)]
-            except Exception:
+            except ValueError as exc:
+                # Exemplars cached at another dimension are reloaded below.
+                logger.warning("Cached positive exemplars unreadable, reloading: %s", exc)
                 positive_example_embeddings = []
         if not positive_example_embeddings:
             try:
@@ -954,7 +962,9 @@ def _refresh_lens_recommendations(
                     raw = np.frombuffer(cached_neg_ex["blob"], dtype=np.float32)
                     dim = positive_centroid.shape[0] if positive_centroid is not None else 384
                     negative_example_embeddings = [row.copy() for row in raw.reshape(-1, dim)]
-                except Exception:
+                except ValueError as exc:
+                    # Exemplars cached at another dimension are reloaded below.
+                    logger.warning("Cached negative exemplars unreadable, reloading: %s", exc)
                     negative_example_embeddings = []
             if not negative_example_embeddings:
                 try:
@@ -969,14 +979,11 @@ def _refresh_lens_recommendations(
     phase_started = perf_counter()
     candidate_text_map: dict[str, str] = {}
     for key, candidate in merged.items():
-        try:
-            candidate_text = sim_module.build_similarity_text(
-                candidate,
-                conn=db,
-                paper_topics=candidate.get("topics") or None,
-            )
-        except Exception:
-            candidate_text = ""
+        candidate_text = sim_module.build_similarity_text(
+            candidate,
+            conn=db,
+            paper_topics=candidate.get("topics") or None,
+        )
         if candidate_text.strip():
             candidate_text_map[key] = candidate_text
     timings_ms["candidate_texts"] = int(round((perf_counter() - phase_started) * 1000))
@@ -1117,7 +1124,13 @@ def _refresh_lens_recommendations(
                         continue
                     try:
                         decoded = decode_vector(row["embedding"])
-                    except Exception:
+                    except ValueError as exc:
+                        # A blob of a length no vector has: this candidate
+                        # scores without its stored vector.
+                        logger.warning(
+                            "Paper %s: stored embedding unreadable, skipped: %s",
+                            row["paper_id"], exc,
+                        )
                         continue
                     for matched_key in pid_to_keys.get(str(row["paper_id"]), []):
                         if matched_key in candidate_embedding_map:

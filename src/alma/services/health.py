@@ -113,7 +113,7 @@ def _safe_assess(label: str, fn: Callable[[], Any]) -> tuple[Any, AssessorOutcom
     """
     try:
         return fn(), AssessorOutcome(label)
-    except Exception as exc:  # noqa: BLE001 — deliberately broad: ANY failure must be loud, not silent
+    except Exception as exc:  # deliberately broad: ANY failure must be loud, not silent
         logger.error("health assessor %r failed: %s", label, exc, exc_info=True)
         return None, AssessorOutcome.failed(label, f"{type(exc).__name__}: {exc}")
 
@@ -824,7 +824,7 @@ def embedding_coverage(
             (model,),
         ).fetchone()
         emb_count = int((emb["c"] if emb else 0) or 0)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # reported as the typed `error` field below
         logger.error("embedding_coverage: embedding count failed: %s", exc, exc_info=True)
         model = ""
         emb_count = 0
@@ -834,7 +834,7 @@ def embedding_coverage(
             f"SELECT COUNT(*) AS c FROM papers p WHERE {maintained_paper_sql('p')}"
         ).fetchone()
         pub_count = int((pub["c"] if pub else 0) or 0)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # reported as the typed `error` field below
         logger.error("embedding_coverage: paper count failed: %s", exc, exc_info=True)
         pub_count = 0
         error = "paper count failed"
@@ -2008,7 +2008,6 @@ mv.register(
 # counters so the list matches the card. Always paginated (these scan papers).
 # --------------------------------------------------------------------------
 
-_SPECTER2_MODEL = "allenai/specter2_base"
 _HAS_OA = "COALESCE(NULLIF(TRIM(p.openalex_id), ''), '') <> ''"
 
 # dim key → WHERE predicate (alias ``p`` = papers). Special dims that need a
@@ -2267,12 +2266,9 @@ def dimension_items(
         """
         params = (limit, offset)
     elif key == "embeddings.coverage":
-        try:
-            from alma.discovery.similarity import get_active_embedding_model
+        from alma.discovery.similarity import get_active_embedding_model
 
-            model = get_active_embedding_model(conn)
-        except Exception:
-            model = _SPECTER2_MODEL
+        model = get_active_embedding_model(conn)
         # Same STANDALONE universe + model as embedding_coverage()'s denominator,
         # so this affected-items list == (standalone total − covered) (H-1).
         sql = f"""

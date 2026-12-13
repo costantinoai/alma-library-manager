@@ -193,7 +193,7 @@ async def test_connection() -> dict:
             results.append({"source": source.label, "address": source.label,
                             "state": f"behind a bot check — {exc}", "severity": "warning"})
             continue
-        except Exception as exc:  # noqa: BLE001 — a probe reports, never raises
+        except Exception as exc:  # a probe reports every failure as a row, never raises
             results.append({"source": source.label, "address": source.label,
                             "state": f"unreachable — {describe_transport_error(exc)}", "severity": "critical"})
             continue

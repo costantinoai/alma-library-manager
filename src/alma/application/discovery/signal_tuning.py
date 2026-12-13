@@ -266,8 +266,11 @@ def _fit(
             solver="lbfgs",
             max_iter=2000,
         ).fit(standardised, y)
-    except Exception as exc:  # noqa: BLE001 — a diagnostic must not sink a report
-        logger.warning("Signal tuning fit failed: %s", exc)
+    except ValueError as exc:
+        # The solver refuses data it cannot fit (a non-finite value, one class
+        # left after a slice). That is "no fit" for this sample, said in the
+        # log; any other failure is a bug and is raised.
+        logger.warning("Signal tuning fit refused the sample: %s", exc)
         return None
 
     betas = model.coef_[0]

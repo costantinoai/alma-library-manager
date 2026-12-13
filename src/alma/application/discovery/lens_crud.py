@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import sqlite3
 import uuid
@@ -29,9 +30,16 @@ from alma.core.db_write import commit_unless_gated, run_write_unit
 from alma.core.paper_groups import resolve_action_paper_id
 from alma.core.scoring_math import age_decay, clamp, safe_div
 from alma.core.settings_helpers import upsert_discovery_setting
-from alma.core.sql_helpers import not_rejected_sql, standalone_paper_sql, table_exists
+from alma.core.sql_helpers import (
+    is_missing_table,
+    not_rejected_sql,
+    standalone_paper_sql,
+    table_exists,
+)
 from alma.core.time import utcnow
 from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
+
+logger = logging.getLogger(__name__)
 
 _clamp = clamp  # D-3: canonical clamp under the legacy local name
 
@@ -72,7 +80,9 @@ def latest_discovery_refresh_window(
             LIMIT 1
             """
         ).fetchone()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return None, None
     if not row:
         return None, None
@@ -98,7 +108,9 @@ def count_new_discovery_recommendations(db: sqlite3.Connection) -> int:
             """,
             (start, finish),
         ).fetchone()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return 0
     return int((row["c"] if row else 0) or 0)
 
@@ -977,7 +989,9 @@ def _aggregate_branch_outcomes(
             """,
             params,
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return {}
 
     today_julian = float(utcnow().toordinal())
@@ -1270,9 +1284,12 @@ def _json_load(value: str | None) -> dict | None:
         return None
     try:
         parsed = json.loads(value)
-        return parsed if isinstance(parsed, dict) else None
-    except Exception:
+    except ValueError:
+        # A stored field that is not JSON reads as unset; the lens keeps working
+        # on its defaults for that field.
+        logger.warning("Lens JSON field unreadable, read as unset: %.80s", value)
         return None
+    return parsed if isinstance(parsed, dict) else None
 
 
 def _normalize_branch_controls(raw: dict | None) -> dict[str, Any]:

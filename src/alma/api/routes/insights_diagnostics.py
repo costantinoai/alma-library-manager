@@ -43,7 +43,7 @@ from alma.application.recommendation_outcomes import (
     count_outcomes,
 )
 from alma.core.scoring_math import safe_div
-from alma.core.sql_helpers import standalone_paper_sql, table_exists
+from alma.core.sql_helpers import is_missing_table, standalone_paper_sql, table_exists
 from alma.core.time import utcnow
 from alma.discovery.defaults import read_discovery_settings
 
@@ -164,7 +164,9 @@ def _fetch_branch_source_mix(db: sqlite3.Connection) -> dict[str, list[dict[str,
                 COALESCE(NULLIF(r.source_type, ''), 'unknown')
             """
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return {}
     by_branch: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
@@ -1333,7 +1335,6 @@ _SECTION_BUILDS: dict[str, tuple[str, Any]] = {
 }
 
 
-
 def _hour_bucket(conn: sqlite3.Connection) -> str:
     """The current hour of ALMa's clock, part of the operational fingerprint.
 
@@ -1414,7 +1415,7 @@ def get_diagnostics_section(
         )
     try:
         envelope = mv.get_stored(db, _section_view_key(section), include_rebuilding=False)
-    except Exception as exc:  # noqa: BLE001 — surface a 5xx with context
+    except Exception as exc:  # surfaced as a 5xx with context
         raise_internal(f"Failed to compute diagnostics section {section!r}", exc)
     return _envelope_to_response(envelope) if envelope is not None else None
 

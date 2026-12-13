@@ -622,8 +622,9 @@ def enqueue_rebuild(view_key: str) -> str | None:
     finally:
         try:
             conn.close()
-        except Exception:
-            pass
+        except sqlite3.Error as exc:
+            # The rebuild is already queued; a failed close leaks one connection only.
+            logger.warning("Materialized view %s: closing the enqueue connection failed: %s", view_key, exc)
 
 
 # ---------------------------------------------------------------------------
@@ -755,8 +756,9 @@ def get_or_enqueue_variant(
         finally:
             try:
                 runner_conn.close()
-            except Exception:
-                pass
+            except sqlite3.Error as exc:
+                # The build already ended; a failed close leaks one connection only.
+                logger.warning("Materialized view build: closing its connection failed: %s", exc)
 
     try:
         if schedule_immediate(job_id, _runner) is False:
@@ -835,8 +837,9 @@ def _prune_variant_rows(conn: sqlite3.Connection, base_view_key: str, *, keep: i
             (pattern, pattern, int(keep)),
         )
         commit_unless_gated(conn, label="materialized_views._prune_variant_rows")
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
 
 
 # ---------------------------------------------------------------------------
@@ -997,8 +1000,9 @@ def _enqueue_rebuild_internal(
         finally:
             try:
                 runner_conn.close()
-            except Exception:
-                pass
+            except sqlite3.Error as exc:
+                # The build already ended; a failed close leaks one connection only.
+                logger.warning("Materialized view build: closing its connection failed: %s", exc)
 
     def _runner_for(job_id: str):
         # Marked before the hand-off: the runner clears the marker when it ends.

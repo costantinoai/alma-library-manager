@@ -881,7 +881,9 @@ def _project_authors(
                     _add(out.author, openalex_id, contribution)
                 if display_name:
                     _add(out.author_name, display_name, contribution)
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return
 
 
@@ -912,7 +914,9 @@ def _project_topics(
                 # semantics (a falsy 0.0 → 0.5, so the 0.1 floor never bites).
                 score = topic_relevance(row["score"] or DEFAULT_TOPIC_SCORE)
                 _add(out.topic, term, paper_strength.get(str(row["paper_id"]), 0.0) * 0.65 * score)
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return
 
 
@@ -943,7 +947,9 @@ def _project_venues_keywords(
                     _add(out.venue, journal, signal * 0.45)
                 for keyword in parse_keywords(row["keywords"]):
                     _add(out.keyword, keyword, signal * 0.45)
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return
 
 
@@ -970,7 +976,9 @@ def _project_tags(
                 tag = str(row["name"] or "").strip()
                 if tag:
                     _add(out.tag, tag, paper_strength.get(str(row["paper_id"]), 0.0) * 0.75)
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return
 
 
@@ -1040,7 +1048,9 @@ def _project_semantic_neighbors(
                 (model,),
             ).fetchall()
         }
-    except (sqlite3.OperationalError, ValueError):
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return
     # Mixed vector lengths raise here, as the stacking reader did before.
     buffer = corpus_vector_buffer(db, model)
@@ -1163,7 +1173,9 @@ def _project_citation_neighbors(
                     str(row["neighbour_id"]),
                     paper_strength.get(str(row["seed_id"]), 0.0) * 0.30,
                 )
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return
 
 
@@ -1188,8 +1200,9 @@ def _project_author_feedback(
             author_signals[oid] += 0.75
             _add(out.author, oid, 0.75)
             _add(out.author_name, str(row["name"] or ""), 0.45)
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
 
     try:
         rows = db.execute(
@@ -1201,7 +1214,9 @@ def _project_author_feedback(
             LIMIT 1000
             """
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         rows = []
 
     now = utcnow_aware()
@@ -1306,7 +1321,9 @@ def _project_author_profiles(
             for row in tag_rows:
                 signal = author_signals.get(str(row["openalex_id"] or ""), 0.0)
                 _add(out.tag, str(row["tag_name"] or ""), signal * 0.22)
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return
 
 
@@ -1361,7 +1378,9 @@ def _project_author_coauthors(
                 coauthor_name = str(row["coauthor_name"] or "").strip()
                 if coauthor_name:
                     _add(out.author_name, coauthor_name, contribution * 0.8)
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return
 
 
@@ -1449,7 +1468,9 @@ def _project_author_institutions(
                 coauthor_id = str(row["openalex_id"] or "").strip()
                 if coauthor_id:
                     _add(out.author, coauthor_id, contribution)
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return
 
 

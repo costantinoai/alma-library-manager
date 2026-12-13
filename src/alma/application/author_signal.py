@@ -51,6 +51,7 @@ from alma.application.signal_projection import cached_projected_feedback_profile
 from alma.core.scoring_math import clamp as _clamp
 from alma.core.sql_helpers import (
     cached_taste_value,
+    is_missing_table,
     paper_taste_fingerprint,
     standalone_paper_sql,
     table_exists,
@@ -234,7 +235,9 @@ class AuthorSignalContext:
                     """,
                     (self.active_model, *wanted),
                 ).fetchall()
-            except sqlite3.OperationalError:
+            except sqlite3.OperationalError as exc:
+                if not is_missing_table(exc):
+                    raise
                 self._centroids_loaded.update(wanted)
                 return
             for row in rows:
@@ -244,7 +247,9 @@ class AuthorSignalContext:
                     continue
                 try:
                     vec = decode_vector(blob, expected_dim=self.lib_dim)
-                except Exception:
+                except ValueError as exc:
+                    # A blob of a length no vector has: this author has no centroid signal.
+                    logger.warning("Author %s: stored centroid unreadable, skipped: %s", oid, exc)
                     continue
                 if vec.shape[0] != self.lib_dim:
                     continue
@@ -489,7 +494,9 @@ def library_centroid(
             """,
             (model,),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return None, 0
     if not rows:
         return None, 0
@@ -537,7 +544,9 @@ def _load_paper_stats(
                 GROUP BY {group_expr}
                 """
             ).fetchall()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
             return
         for row in rows:
             key = str(row["k"] or "").strip()
@@ -579,8 +588,9 @@ def _load_paper_stats(
             name = str(row["name"] or "").strip()
             if oid and name:
                 names_by_oid.setdefault(oid, set()).add(name)
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
 
     return stats_by_oid, stats_by_name, names_by_oid
 
@@ -652,8 +662,9 @@ def _load_neighborhood(db: sqlite3.Connection) -> dict[str, float]:
             oid = str(row["oid"] or "").strip()
             if oid:
                 coauthor[oid] = int(row["papers"] or 0)
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
 
     cited: dict[str, int] = {}
     try:
@@ -680,8 +691,9 @@ def _load_neighborhood(db: sqlite3.Connection) -> dict[str, float]:
             oid = str(row["oid"] or "").strip()
             if oid:
                 cited[oid] = int(row["papers"] or 0)
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
 
     out: dict[str, float] = {}
     for oid in set(coauthor) | set(cited):
@@ -707,12 +719,9 @@ def build_author_signal_context(db: sqlite3.Connection) -> AuthorSignalContext:
 
 def _build_stable_author_signal_context(db: sqlite3.Connection) -> AuthorSignalContext:
     """Load the paper and embedding inputs common to author cards and Discovery."""
-    try:
-        from alma.discovery.similarity import get_active_embedding_model
+    from alma.discovery.similarity import get_active_embedding_model
 
-        model = get_active_embedding_model(db)
-    except Exception:
-        model = None
+    model = get_active_embedding_model(db)
 
     centroid, lib_dim = (None, 0)
     if model:

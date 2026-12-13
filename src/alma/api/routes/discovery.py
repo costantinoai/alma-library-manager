@@ -61,7 +61,7 @@ def _reevaluate_after_weights_change(db: sqlite3.Connection) -> None:
     the periodic scoring tick asks again."""
     try:
         request_outcome_eval_refresh(db)
-    except Exception as e:  # noqa: BLE001
+    except (RuntimeError, sqlite3.Error) as e:
         logger.warning("Could not request the ranker outcome re-evaluation: %s", e)
 
 

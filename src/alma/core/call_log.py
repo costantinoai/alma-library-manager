@@ -380,11 +380,8 @@ _ROW_RESPONSE_BYTES = 12
 _ROW_EXCERPT = 16
 
 
-def _header(headers: Any, name: str) -> str | None:
-    try:
-        value = headers.get(name)
-    except Exception:
-        return None
+def _header(headers: Mapping[str, Any], name: str) -> str | None:
+    value = headers.get(name)
     return str(value).strip() if value else None
 
 
