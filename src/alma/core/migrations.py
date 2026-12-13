@@ -2403,7 +2403,6 @@ def _m_0075_drop_s2_vector_request_batch_size(conn: sqlite3.Connection) -> None:
     )
 
 
-
 def _m_0076_drop_health_snapshot_interval_setting(conn: sqlite3.Connection) -> None:
     """Delete the stored ``schedule.health_snapshot_interval_minutes``; no control sets it now.
 
@@ -2416,6 +2415,24 @@ def _m_0076_drop_health_snapshot_interval_setting(conn: sqlite3.Connection) -> N
     conn.execute(
         "DELETE FROM discovery_settings WHERE key = 'schedule.health_snapshot_interval_minutes'"
     )
+
+
+def _m_0077_drop_monitor_search_knobs(conn: sqlite3.Connection) -> None:
+    """Delete two per-monitor search knobs that only the API could set.
+
+    A branch monitor's ``temperature`` and a preprint monitor's
+    ``semantic_scholar_enabled`` had no control; the Feed search now uses the
+    global ``monitor_defaults.search_temperature`` (with the branch floor) and
+    ``sources.semantic_scholar.enabled``. Stored configs lose the two keys.
+    """
+    if not table_exists(conn, "feed_monitors"):
+        return
+    conn.execute("""UPDATE feed_monitors
+           SET config_json = json_remove(config_json, '$.temperature', '$.semantic_scholar_enabled')
+           WHERE json_valid(config_json)
+             AND (json_type(config_json, '$.temperature') IS NOT NULL
+                  OR json_type(config_json, '$.semantic_scholar_enabled') IS NOT NULL)""")
+
 
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "papers_columns", _m_0001_papers_columns),
@@ -2494,6 +2511,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (74, "s2_requested_by_job_id", _m_0074_s2_requested_by_job_id),
     (75, "drop_s2_vector_request_batch_size", _m_0075_drop_s2_vector_request_batch_size),
     (76, "drop_health_snapshot_interval_setting", _m_0076_drop_health_snapshot_interval_setting),
+    (77, "drop_monitor_search_knobs", _m_0077_drop_monitor_search_knobs),
 ]
 
 #: The schema version a fully-migrated (or freshly-bootstrapped) DB carries.

@@ -183,20 +183,17 @@ def validate_and_migrate_storage(interactive: bool | None = None) -> None:
                         "(populate it with seed_dev_profile)", profile, new_db)
         return
 
-    # Snapshot config-file presence BEFORE touching get_db_path() — reading
-    # the `database` setting auto-creates settings.json as a side effect,
-    # which would otherwise mask a legacy-config migration.
+    # Snapshot config-file presence BEFORE anything below can create
+    # settings.json, which would otherwise mask a legacy-config migration.
     new_settings = config.get_settings_path()
     new_env = config.get_env_file_path()
     settings_existed = new_settings.exists()
     env_existed = new_env.exists()
 
-    # An explicit location override (env or, for the DB, the `database`
-    # setting) means the operator/test/Docker chose where data lives — there
-    # is no implicit "old vs new" to reconcile, so never migrate or prompt.
-    db_explicit = bool(
-        os.getenv("DB_PATH") or os.getenv("DATA_DIR") or config.get_setting("database")
-    )
+    # An explicit location override (env) means the operator/test/Docker
+    # chose where data lives — there is no implicit "old vs new" to
+    # reconcile, so never migrate or prompt.
+    db_explicit = bool(os.getenv("DB_PATH") or os.getenv("DATA_DIR"))
     config_explicit = bool(os.getenv("ALMA_CONFIG_DIR") or os.getenv("ALMA_SETTINGS_PATH"))
 
     # --- database ---------------------------------------------------------

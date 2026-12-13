@@ -287,6 +287,8 @@ export function SettingsPage() {
               <BackendCard
                 backend={formData.backend}
                 onBackendChange={(backend) => setFormData((prev) => ({ ...prev, backend }))}
+                fromYear={formData.from_year ?? null}
+                onFromYearChange={(from_year) => setFormData((prev) => ({ ...prev, from_year }))}
               />
             </Anchor>
             <Anchor id="external-apis">
