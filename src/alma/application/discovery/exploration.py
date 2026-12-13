@@ -17,6 +17,8 @@ from collections import Counter
 from collections.abc import Callable, Sequence
 from typing import Any
 
+import numpy as np
+
 from .mode_policy import ModePolicy
 from .retrieval._common import (
     _candidate_author_keys,
@@ -65,9 +67,11 @@ def _tokens(candidate: dict) -> set[str]:
             str(candidate.get("authors") or ""),
             str(candidate.get("journal") or ""),
             " ".join(
-                str(topic.get("term") or topic.get("name") or "")
-                if isinstance(topic, dict)
-                else str(topic or "")
+                (
+                    str(topic.get("term") or topic.get("name") or "")
+                    if isinstance(topic, dict)
+                    else str(topic or "")
+                )
                 for topic in candidate.get("topics") or []
             ),
         ]
@@ -134,18 +138,12 @@ def _would_exceed_caps(
     topics: Counter[str],
     caps: dict[str, int],
 ) -> bool:
-    if any(
-        authors[key] >= caps["author"]
-        for key in _candidate_author_keys(candidate)
-    ):
+    if any(authors[key] >= caps["author"] for key in _candidate_author_keys(candidate)):
         return True
     venue = _candidate_venue_key(candidate)
     if venue and venues[venue] >= caps["venue"]:
         return True
-    return any(
-        topics[key] >= caps["topic"]
-        for key in _candidate_topic_keys(candidate)[:3]
-    )
+    return any(topics[key] >= caps["topic"] for key in _candidate_topic_keys(candidate)[:3])
 
 
 def _add_to_counts(
@@ -172,47 +170,65 @@ def _mmr(
     diversity: float = 0.24,
 ) -> tuple[list[dict], Counter[str], Counter[str], Counter[str]]:
     """Greedy diversified pick. `fixed` cards are already in: they count against
-    the caps and repel similar picks, and they are not returned."""
-    remaining = [item for item in candidates if not any(item is card for card in fixed)]
+    the caps and repel similar picks, and they are not returned.
+
+    Each pick takes the open card with the best ``(1 - diversity) * score / max
+    score - diversity * nearest``, where ``nearest`` is its highest similarity to
+    a card already in (0 before any); ties go to the higher score, then the
+    higher ``candidate_key``, then the earlier card. ``nearest`` is kept per card
+    and raised by each new card, so every pair is compared once. A card the caps
+    shut out stays out: the counts only grow.
+    """
+    fixed_ids = {id(card) for card in fixed}
+    remaining = [item for item in candidates if id(item) not in fixed_ids]
     selected: list[dict] = []
     authors: Counter[str] = Counter()
     venues: Counter[str] = Counter()
     topics: Counter[str] = Counter()
     for card in fixed:
         _add_to_counts(card, authors=authors, venues=venues, topics=topics)
-    max_score = max((float(item.get("score") or 0.0) for item in remaining), default=1.0) or 1.0
-    while remaining and len(selected) < count:
-        eligible = [
-            item
-            for item in remaining
-            if not _would_exceed_caps(
-                item,
-                authors=authors,
-                venues=venues,
-                topics=topics,
-                caps=caps,
-            )
-        ]
-        if not eligible:
+    score_list = [float(item.get("score") or 0.0) for item in remaining]
+    max_score = max(score_list, default=1.0) or 1.0
+    scores = np.array(score_list, dtype=float)
+    keys = [str(item.get("candidate_key") or "") for item in remaining]
+    relevance = (1.0 - diversity) * scores / max_score
+    # Highest similarity of each card to the cards already in; open = still pickable.
+    nearest = np.zeros(len(remaining))
+    has_prior = False
+    open_ = np.ones(len(remaining), dtype=bool)
+
+    def repel(card: dict) -> None:
+        """Raise each open card's `nearest` by its similarity to ``card``."""
+        nonlocal has_prior
+        index = np.flatnonzero(open_)
+        values = np.array([similarity(remaining[i], card) for i in index], dtype=float)
+        nearest[index] = np.maximum(nearest[index], values) if has_prior else values
+        has_prior = True
+
+    for card in fixed:
+        repel(card)
+    while open_.any() and len(selected) < count:
+        # The caps can only shut a card out: skip cards already shut.
+        for i in np.flatnonzero(open_):
+            if _would_exceed_caps(
+                remaining[i], authors=authors, venues=venues, topics=topics, caps=caps
+            ):
+                open_[i] = False
+        index = np.flatnonzero(open_)
+        if not len(index):
             break
-        choice = max(
-            eligible,
-            key=lambda item: (
-                (1.0 - diversity) * float(item.get("score") or 0.0) / max_score
-                - diversity
-                * max((similarity(item, prior) for prior in [*fixed, *selected]), default=0.0),
-                float(item.get("score") or 0.0),
-                str(item.get("candidate_key") or ""),
-            ),
-        )
-        remaining.remove(choice)
+        # Best objective, then best score, then highest key; the first such card wins.
+        objective = relevance[index] - diversity * nearest[index]
+        index = index[objective == objective.max()]
+        index = index[scores[index] == scores[index].max()]
+        top_key = max(keys[i] for i in index)
+        pick = next(i for i in index if keys[i] == top_key)
+        open_[pick] = False
+        choice = remaining[pick]
         selected.append(choice)
-        _add_to_counts(
-            choice,
-            authors=authors,
-            venues=venues,
-            topics=topics,
-        )
+        _add_to_counts(choice, authors=authors, venues=venues, topics=topics)
+        if len(selected) < count:
+            repel(choice)
     return selected, authors, venues, topics
 
 
@@ -232,8 +248,7 @@ def _floor_deficit(
             (
                 item
                 for item in pool
-                if str(item.get("branch_id") or "") == branch_id
-                and id(item) not in in_deck
+                if str(item.get("branch_id") or "") == branch_id and id(item) not in in_deck
             ),
             key=lambda item: -float(item.get("score") or 0.0),
         )
