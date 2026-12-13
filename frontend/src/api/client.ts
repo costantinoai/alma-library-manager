@@ -1008,7 +1008,6 @@ export interface Settings {
   /** How far back author fetches go: null = the current year, a year = that
    *  year onward, 'all' = the full history (OpenAlex only). */
   from_year?: number | 'all' | null
-  id_resolution_semantic_scholar_enabled?: boolean
   id_resolution_scholar_scrape_auto_enabled?: boolean
   id_resolution_scholar_scrape_manual_enabled?: boolean
 }
@@ -1895,12 +1894,9 @@ export interface Lens {
   context_config?: Record<string, unknown> | null
   weights?: Record<string, number> | null
   branch_controls?: {
-    temperature?: number | null
     resolution?: number | null
     pinned?: string[]
     muted?: string[]
-    boosted?: string[]
-    custom_directions?: CustomDirection[]
   } | null
   created_at: string
   last_refreshed_at?: string | null
@@ -1970,9 +1966,8 @@ export interface LensBranchItem {
   explore_topics: string[]
   direction_hint?: string | null
   sample_papers: LensBranchSeedSample[]
-  control_state?: 'normal' | 'pinned' | 'boosted' | 'muted' | null
+  control_state?: 'normal' | 'pinned' | 'muted' | null
   is_pinned?: boolean
-  is_boosted?: boolean
   is_muted?: boolean
   is_active?: boolean
   recommendation_count?: number
@@ -2062,18 +2057,11 @@ export interface DiscoveryWeights {
 
 export interface DiscoveryLimits {
   min_score: number
-  max_candidates_per_strategy: number
-  recency_window_years: number
 }
 
 export interface DiscoverySchedule {
   refresh_enabled: boolean
   refresh_interval_hours: number
-  graph_maintenance_interval_hours: number
-}
-
-export interface DiscoveryCache {
-  similarity_ttl_hours: number
 }
 
 export interface DiscoverySourcePolicy {
@@ -2081,35 +2069,23 @@ export interface DiscoverySourcePolicy {
 }
 
 export interface DiscoverySources {
-  openalex: DiscoverySourcePolicy
-  semantic_scholar: DiscoverySourcePolicy
-  crossref: DiscoverySourcePolicy
   arxiv: DiscoverySourcePolicy
   biorxiv: DiscoverySourcePolicy
   europe_pmc: DiscoverySourcePolicy
 }
 
-export interface DiscoveryBranchSettings {
-  max_clusters: number
-  max_active_for_retrieval: number
-}
-
 export interface DiscoveryMonitorDefaults {
   author_per_refresh: number
   search_limit: number
-  search_temperature: number
   recency_years: number
   include_preprints: boolean
-  semantic_scholar_bulk: boolean
 }
 
 export interface DiscoverySettings {
   weights: DiscoveryWeights
   limits: DiscoveryLimits
   schedule: DiscoverySchedule
-  cache: DiscoveryCache
   sources: DiscoverySources
-  branches: DiscoveryBranchSettings
   monitor_defaults: DiscoveryMonitorDefaults
   embedding_model: string
   recommendation_mode?: string
@@ -3310,7 +3286,15 @@ export interface DiscoverySettingsUpdate extends DiscoverySettings {
   reschedule_error: string | null
 }
 
-export function updateDiscoverySettings(body: DiscoverySettings): Promise<DiscoverySettingsUpdate> {
+/** A partial update: only the sections named are written. */
+export type DiscoverySettingsPatch = Partial<
+  Pick<DiscoverySettings, 'weights' | 'limits' | 'schedule' | 'sources' | 'recommendation_mode'>
+> & {
+  /** Field-level: the server writes only the monitor fields named. */
+  monitor_defaults?: Partial<DiscoveryMonitorDefaults>
+}
+
+export function updateDiscoverySettings(body: DiscoverySettingsPatch): Promise<DiscoverySettingsUpdate> {
   return api.put<DiscoverySettingsUpdate>('/discovery/settings', body)
 }
 
@@ -3343,34 +3327,16 @@ export function refreshRankerOutcome(force = false): Promise<{ job_id: string | 
   return api.post(`/discovery/outcome-evaluation/refresh?force=${force}`)
 }
 
+/** Whether the backend's own Python can import a package, and its version. */
 export interface AIDependency {
   installed: boolean
   version: string | null
-  selected_installed?: boolean
-  selected_version?: string | null
-  runtime_importable?: boolean
-  runtime_version?: string | null
-  runtime_matches_selected?: boolean
 }
 
-export interface AIDependencyEnvironment {
-  type: 'system' | 'venv' | 'uv' | 'conda' | 'miniconda' | 'miniforge' | string
-  path: string
-  valid: boolean
-  message?: string | null
-  detected_type?: string | null
-  resolved_path?: string | null
-  selected_python_executable?: string | null
-  selected_python_version?: string | null
-  using_fallback?: boolean
-  fallback_reason?: string | null
-  effective_python_executable?: string | null
-  effective_python_version?: string | null
-  backend_python_executable?: string | null
-  backend_python_version?: string | null
-  selected_site_packages?: string[]
-  active_site_packages?: string[]
-  python_version_match?: boolean
+/** The interpreter the backend runs in (the AI imports come from it alone). */
+export interface AIRuntimePython {
+  python_executable: string
+  python_version: string
 }
 
 export interface AIFeatureStatus {
@@ -3464,30 +3430,17 @@ export interface AIStatus {
   }
   local_model: string
   dependencies: Record<string, AIDependency>
-  dependency_environment: AIDependencyEnvironment
-  dependency_check_warning?: string | null
+  dependency_environment: AIRuntimePython
   dependency_setup_suggestions?: string[]
 }
 
 export interface AIConfig {
   provider?: string
   local_model?: string
-  python_env_type?: 'system' | 'venv' | 'uv' | 'conda' | 'miniconda' | 'miniforge' | string
-  python_env_path?: string
 }
 
 // ── Graph types ──
 
-/** An adopted map region on a lens (task 47 §8). Member IDS are stored, not
- * vectors, so the centroid is recomputed live at every refresh. */
-export interface CustomDirection {
-  id: string
-  label: string
-  terms: string[]
-  member_paper_ids: string[]
-  mode: 'boost' | 'pin'
-  created_at?: string
-}
 // ── Import types ──
 
 export interface ImportPreflight {
@@ -3816,12 +3769,9 @@ export function updateLens(
     context_config?: Record<string, unknown>
     weights?: Record<string, number>
     branch_controls?: {
-      temperature?: number | null
       resolution?: number | null
       pinned?: string[]
       muted?: string[]
-      boosted?: string[]
-      custom_directions?: CustomDirection[]
     }
     is_active?: boolean
   },
@@ -3869,7 +3819,6 @@ export function listLensRecommendations(
 
 export interface BranchPreviewOptions {
   max_branches?: number
-  temperature?: number
   resolution?: number
 }
 

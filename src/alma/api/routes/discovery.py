@@ -11,8 +11,6 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from alma.api.deps import get_current_user, get_db, open_db_connection
 from alma.api.helpers import raise_internal
 from alma.api.models import (
-    DiscoveryBranchSettings,
-    DiscoveryCache,
     DiscoveryImpressionBatch,
     DiscoveryImpressionBatchResponse,
     DiscoveryLimits,
@@ -46,6 +44,10 @@ from alma.discovery.defaults import DEFAULT_SIGNAL_WEIGHTS
 
 logger = logging.getLogger(__name__)
 
+#: How long a Discover similar result is reused (a constant since the settings
+#: audit of 2026-12-13; no measure set it).
+SIMILARITY_CACHE_TTL_HOURS = 24
+
 router = APIRouter(
     dependencies=[Depends(get_current_user)],
     responses={401: {"description": "Unauthorized"}},
@@ -78,18 +80,10 @@ def _read_settings(db: sqlite3.Connection) -> DiscoverySettingsResponse:
         weights=DiscoveryWeights(
             **{name: float(kv[f"weights.{name}"]) for name in DEFAULT_SIGNAL_WEIGHTS}
         ),
-        limits=DiscoveryLimits(
-            min_score=float(kv["limits.min_score"]),
-            max_candidates_per_strategy=int(kv["limits.max_candidates_per_strategy"]),
-            recency_window_years=int(kv["limits.recency_window_years"]),
-        ),
+        limits=DiscoveryLimits(min_score=float(kv["limits.min_score"])),
         schedule=DiscoverySchedule(
             refresh_enabled=kv["schedule.refresh_enabled"].lower() == "true",
             refresh_interval_hours=int(kv["schedule.refresh_interval_hours"]),
-            graph_maintenance_interval_hours=int(kv["schedule.graph_maintenance_interval_hours"]),
-        ),
-        cache=DiscoveryCache(
-            similarity_ttl_hours=int(kv["cache.similarity_ttl_hours"]),
         ),
         sources=DiscoverySources(
             **{
@@ -97,17 +91,11 @@ def _read_settings(db: sqlite3.Connection) -> DiscoverySettingsResponse:
                 for name in DiscoverySources.model_fields
             }
         ),
-        branches=DiscoveryBranchSettings(
-            max_clusters=int(kv["branches.max_clusters"]),
-            max_active_for_retrieval=int(kv["branches.max_active_for_retrieval"]),
-        ),
         monitor_defaults=DiscoveryMonitorDefaults(
             author_per_refresh=int(kv["monitor_defaults.author_per_refresh"]),
             search_limit=int(kv["monitor_defaults.search_limit"]),
-            search_temperature=float(kv["monitor_defaults.search_temperature"]),
             recency_years=int(kv["monitor_defaults.recency_years"]),
             include_preprints=kv["monitor_defaults.include_preprints"].lower() == "true",
-            semantic_scholar_bulk=kv["monitor_defaults.semantic_scholar_bulk"].lower() == "true",
         ),
         embedding_model=kv["embedding_model"],
         recommendation_mode=normalize_mode(kv.get("recommendation_mode")),
@@ -215,12 +203,6 @@ def update_discovery_settings(
         if body.limits is not None:
             lim = body.limits
             upsert_discovery_setting(db, "limits.min_score", str(lim.min_score))
-            upsert_discovery_setting(
-                db, "limits.max_candidates_per_strategy", str(lim.max_candidates_per_strategy)
-            )
-            upsert_discovery_setting(
-                db, "limits.recency_window_years", str(lim.recency_window_years)
-            )
         if body.schedule is not None:
             upsert_discovery_setting(
                 db, "schedule.refresh_enabled", str(body.schedule.refresh_enabled).lower()
@@ -228,28 +210,8 @@ def update_discovery_settings(
             upsert_discovery_setting(
                 db, "schedule.refresh_interval_hours", str(body.schedule.refresh_interval_hours)
             )
-            upsert_discovery_setting(
-                db,
-                "schedule.graph_maintenance_interval_hours",
-                str(body.schedule.graph_maintenance_interval_hours),
-            )
-        if body.cache is not None:
-            upsert_discovery_setting(
-                db, "cache.similarity_ttl_hours", str(body.cache.similarity_ttl_hours)
-            )
         if body.sources is not None:
             sources = body.sources
-            upsert_discovery_setting(
-                db, "sources.openalex.enabled", str(sources.openalex.enabled).lower()
-            )
-            upsert_discovery_setting(
-                db,
-                "sources.semantic_scholar.enabled",
-                str(sources.semantic_scholar.enabled).lower(),
-            )
-            upsert_discovery_setting(
-                db, "sources.crossref.enabled", str(sources.crossref.enabled).lower()
-            )
             upsert_discovery_setting(
                 db, "sources.arxiv.enabled", str(sources.arxiv.enabled).lower()
             )
@@ -259,36 +221,15 @@ def update_discovery_settings(
             upsert_discovery_setting(
                 db, "sources.europe_pmc.enabled", str(sources.europe_pmc.enabled).lower()
             )
-        if body.branches is not None:
-            branches = body.branches
-            upsert_discovery_setting(db, "branches.max_clusters", str(branches.max_clusters))
-            upsert_discovery_setting(
-                db, "branches.max_active_for_retrieval", str(branches.max_active_for_retrieval)
-            )
         if body.monitor_defaults is not None:
+            # Only the fields the request names: the Feed page writes the
+            # window and preprints, the Settings card the refresh limits, and
+            # neither may reset what the other holds.
             monitor_defaults = body.monitor_defaults
-            upsert_discovery_setting(
-                db, "monitor_defaults.author_per_refresh", str(monitor_defaults.author_per_refresh)
-            )
-            upsert_discovery_setting(
-                db, "monitor_defaults.search_limit", str(monitor_defaults.search_limit)
-            )
-            upsert_discovery_setting(
-                db, "monitor_defaults.search_temperature", str(monitor_defaults.search_temperature)
-            )
-            upsert_discovery_setting(
-                db, "monitor_defaults.recency_years", str(monitor_defaults.recency_years)
-            )
-            upsert_discovery_setting(
-                db,
-                "monitor_defaults.include_preprints",
-                str(monitor_defaults.include_preprints).lower(),
-            )
-            upsert_discovery_setting(
-                db,
-                "monitor_defaults.semantic_scholar_bulk",
-                str(monitor_defaults.semantic_scholar_bulk).lower(),
-            )
+            for name in sorted(monitor_defaults.model_fields_set):
+                value = getattr(monitor_defaults, name)
+                stored = str(value).lower() if isinstance(value, bool) else str(value)
+                upsert_discovery_setting(db, f"monitor_defaults.{name}", stored)
         if body.recommendation_mode is not None:
             upsert_discovery_setting(db, "recommendation_mode", body.recommendation_mode)
 
@@ -306,17 +247,12 @@ def update_discovery_settings(
         )
         reschedule_error: str | None = None
         try:
-            from alma.api.scheduler import (
-                reschedule_citation_graph_maintenance,
-                reschedule_discovery_refresh,
-            )
+            from alma.api.scheduler import reschedule_discovery_refresh
+
             kv = discovery_app.read_settings(db)
             reschedule_discovery_refresh(
                 kv["schedule.refresh_enabled"].strip().lower() == "true",
                 int(kv["schedule.refresh_interval_hours"]),
-            )
-            reschedule_citation_graph_maintenance(
-                int(kv["schedule.graph_maintenance_interval_hours"])
             )
         except Exception as exc:
             logger.warning("Could not reschedule the Discovery periodic jobs: %s", exc)
@@ -413,12 +349,11 @@ def _write_similarity_cache(
     sorted_ids: list[str],
     items: list[SimilarityResultItem],
 ) -> None:
-    """Persist similarity results into the cache with settings-driven TTL."""
+    """Persist similarity results into the cache for ``SIMILARITY_CACHE_TTL_HOURS``."""
     try:
         from datetime import timedelta
-        ttl_hours = int(discovery_app.read_settings(db)["cache.similarity_ttl_hours"])
         now = utcnow()
-        expires_at = now + timedelta(hours=ttl_hours)
+        expires_at = now + timedelta(hours=SIMILARITY_CACHE_TTL_HOURS)
         cache_data = [item.model_dump() for item in items]
         # Gated write-behind cache store (best-effort; lock escapes are
         # swallowed since the caller already has the live results).

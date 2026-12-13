@@ -141,8 +141,6 @@ ORACLE_UP = 3.0  # the oracle grid scales one family by this, or by 0
 EPOCH = "1970-01-01 00:00:00"  # every feedback event is later than this
 # Owner taste the reset removes beyond the verdicts: follows, their centroids, the accumulator.
 OWNER_TASTE_TABLES = ("followed_authors", "author_centroids", "preference_profiles")
-# The laptop runs ALMa from this checkout's interpreter, not the Pi image's /opt/venv.
-LAPTOP_SETTINGS = {"ai.python_env_type": "system"}
 DRAIN_TIMEOUT_S = 600  # a round's background work must end within this
 RANDOM_NOISE = 0.5  # the random control user: a verdict flipped with even odds ignores the taste
 RECOVERY_TOLERANCE = 0.05  # recall counts as recovered within this of its pre-drift mean
@@ -1057,7 +1055,6 @@ def reset_copy(conn: sqlite3.Connection) -> dict[str, int]:
     SystemExit
         When a feedback event survives (one without a readable time).
     """
-    from alma.application.discovery.lens_crud import upsert_setting
 
     # Every paper is "hidden" as of the epoch: no membership, rating, event or deck row stays.
     ids = [r[0] for r in conn.execute("SELECT id FROM papers")]
@@ -1068,8 +1065,6 @@ def reset_copy(conn: sqlite3.Connection) -> dict[str, int]:
     counts["weight_settings"] = conn.execute(
         "DELETE FROM discovery_settings WHERE key LIKE 'weights.%' OR key = 'recommendation_mode'"
     ).rowcount
-    for key, value in LAPTOP_SETTINGS.items():
-        upsert_setting(conn, key, value)
     # Fail loudly if any verdict could still teach the ranker the owner's taste.
     left = conn.execute("SELECT COUNT(*) FROM feedback_events").fetchone()[0]
     if left:

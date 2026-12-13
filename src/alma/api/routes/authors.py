@@ -222,10 +222,10 @@ def _sync_follow_state(db: sqlite3.Connection, author_id: str, *, followed: bool
 
 
 def _id_resolution_settings() -> dict[str, bool]:
-    """Identifier resolution toggles from settings.json (with safe defaults)."""
+    """The Google Scholar opt-ins from settings.json (D14). The Semantic Scholar
+    author-id rung has no switch: the identity lookup always asks it."""
     cfg = get_all_settings()
     return {
-        "semantic_scholar_enabled": bool(cfg.get("id_resolution_semantic_scholar_enabled", True)),
         "scholar_scrape_auto_enabled": bool(cfg.get("id_resolution_scholar_scrape_auto_enabled", False)),
         "scholar_scrape_manual_enabled": bool(cfg.get("id_resolution_scholar_scrape_manual_enabled", False)),
     }
@@ -283,11 +283,8 @@ def _resolve_and_persist_author_identity(
     before_scholar = str(row["scholar_id"] or "").strip() or None
     before_orcid = normalize_orcid(str(row["orcid"] or "")) or None
 
-    _id_settings = _id_resolution_settings()
     semantic_scholar_enabled = (
-        _id_settings["semantic_scholar_enabled"]
-        if use_semantic_scholar_evidence is None
-        else bool(use_semantic_scholar_evidence)
+        True if use_semantic_scholar_evidence is None else bool(use_semantic_scholar_evidence)
     )
     if job_id and not semantic_scholar_enabled:
         add_job_log(
@@ -1425,13 +1422,11 @@ def _follow_author_from_paper_lookup(
         )
         return out.model_dump()
 
-    settings = _id_resolution_settings()
     resolution = resolve_author_identity(
         db,
         author_name=author_name,
         orcid=str((authorship["orcid"] if authorship else "") or "").strip() or None,
         sample_titles=[str(paper_row["title"] or "").strip()],
-        use_semantic_scholar=settings["semantic_scholar_enabled"],
     )
     add_job_log(job_id, f"Author identity: {resolution.status} ({resolution.method})", step="identity_resolution",
                 data=resolution.to_dict())
@@ -2604,7 +2599,6 @@ def _resolve_identifiers_bulk_optimized(
                 author_id=author_id,
                 author_name=author_name,
                 sample_titles=_get_author_sample_titles(db, author_id, limit=4),
-                use_semantic_scholar=_id_resolution_settings()["semantic_scholar_enabled"],
             )
 
             # Gate this author's write window (BEGIN IMMEDIATE + writer gate);
@@ -3061,7 +3055,6 @@ def repair_author(
             "orcid": current_orcid,
             "name": current_name,
         }
-        settings = _id_resolution_settings()
         resolution = resolve_author_identity(
             db,
             author_id=author_id,
@@ -3070,7 +3063,6 @@ def repair_author(
             scholar_id=current_scholar,
             orcid=current_orcid,
             sample_titles=_get_author_sample_titles(db, author_id, limit=6),
-            use_semantic_scholar=settings["semantic_scholar_enabled"],
             )
 
         # Persist the resolution in its own gated unit BEFORE the refresh:

@@ -11,6 +11,7 @@ from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import as_completed
 from datetime import datetime, timedelta
+from typing import NamedTuple
 
 from alma.application.feed_query_language import (
     FeedQuerySyntaxError,
@@ -31,9 +32,6 @@ from alma.core.paper_tiers import promote_to_full
 from alma.core.redaction import redact_sensitive_data, redact_sensitive_text
 from alma.core.settings_helpers import (
     setting_bool as _setting_bool,
-)
-from alma.core.settings_helpers import (
-    setting_float as _setting_float,
 )
 from alma.core.settings_helpers import (
     setting_int as _setting_int,
@@ -481,9 +479,12 @@ def _filter_monitor_candidates(
 
 
 def _resolve_feed_from_year(settings: dict[str, str]) -> int:
-    from alma.config import get_fetch_year
+    """The first publication year the Feed keeps: the last ``recency_years`` years.
 
-    current_year = utcnow().year
+    ``monitor_defaults.recency_years`` is the one owner of the Feed's age
+    window. ``from_year`` says how far back author fetches go and does not
+    narrow the Feed (owner decision 2026-12-13, ASK-1).
+    """
     recency_years = _setting_int(
         settings,
         "monitor_defaults.recency_years",
@@ -491,14 +492,7 @@ def _resolve_feed_from_year(settings: dict[str, str]) -> int:
         0,
         10,
     )
-    recent_floor = current_year - recency_years
-    global_fetch_year = get_fetch_year()
-    if global_fetch_year is None:
-        return recent_floor
-    try:
-        return max(recent_floor, int(global_fetch_year))
-    except (TypeError, ValueError):
-        return recent_floor
+    return utcnow().year - recency_years
 
 
 def _fetch_monitor_works(
@@ -1942,18 +1936,43 @@ def score_feed_items(
     return scored
 
 
+#: How far a monitor search trusts provider rank over title match when merging
+#: a query's results (`source_search._merge_candidates_from_sources`). A
+#: constant since the settings audit of 2026-12-13: no measure in ALMa set it,
+#: and the per-type caps and floors below override it for every non-author
+#: monitor but topics.
+MONITOR_SEARCH_TEMPERATURE = 0.22
+
+
+class MonitorSearchPlan(NamedTuple):
+    """How one monitor searches: its query, the settings and spread of the
+    search, and the sources it may ask (None = every enabled source)."""
+
+    monitor_query: str
+    search_query: str
+    settings: dict[str, str]
+    temperature: float
+    only_sources: frozenset[str] | None
+
+
+#: A preprint monitor asks the preprint sources and Semantic Scholar, never
+#: OpenAlex or Crossref (it narrows its own search; no user switch turns a
+#: core source off).
+PREPRINT_MONITOR_SOURCES = frozenset({"semantic_scholar", "arxiv", "biorxiv", "europe_pmc"})
+
+
 def _monitor_search_plan(
     monitor: dict,
     *,
     base_settings: dict[str, str],
-    search_temperature: float,
-) -> tuple[str, str, dict[str, str], float]:
+) -> MonitorSearchPlan:
     monitor_type = str(monitor.get("monitor_type") or "").strip().lower()
     config = monitor.get("config") if isinstance(monitor.get("config"), dict) else {}
     monitor_query = monitor_app.get_monitor_query(monitor)
     search_query = monitor_query
     settings = dict(base_settings)
-    temperature = search_temperature
+    temperature = MONITOR_SEARCH_TEMPERATURE
+    only_sources: frozenset[str] | None = None
 
     if monitor_type == "venue":
         # Venue monitors do NOT fan out across free-text sources; they fetch by
@@ -1963,24 +1982,21 @@ def _monitor_search_plan(
         search_query = str((config or {}).get("query") or monitor.get("label") or monitor_query).strip()
     elif monitor_type == "query":
         search_query = keyword_retrieval_query(monitor_query)
-        temperature = min(search_temperature, 0.12)
+        temperature = min(MONITOR_SEARCH_TEMPERATURE, 0.12)
     elif monitor_type == "preprint":
-        settings["sources.openalex.enabled"] = "false"
-        settings["sources.crossref.enabled"] = "false"
-        # Semantic Scholar follows its global source switch
-        # (`sources.semantic_scholar.enabled`); a monitor has no own switch.
+        only_sources = PREPRINT_MONITOR_SOURCES
         settings["sources.arxiv.enabled"] = "true"
         settings["sources.biorxiv.enabled"] = "true"
-        temperature = max(search_temperature, 0.32)
+        temperature = max(MONITOR_SEARCH_TEMPERATURE, 0.32)
     elif monitor_type == "branch":
         branch_query = str((config or {}).get("query") or monitor_query).strip()
         branch_label = str((config or {}).get("branch_label") or monitor.get("label") or "").strip()
         search_query = f"{branch_query} {branch_label}".strip()
-        # A branch explores wider than the global search temperature, never
+        # A branch explores wider than the monitor search temperature, never
         # narrower; the floor is a constant, not a per-monitor setting.
-        temperature = max(search_temperature, 0.34)
+        temperature = max(MONITOR_SEARCH_TEMPERATURE, 0.34)
 
-    return monitor_query, search_query, settings, temperature
+    return MonitorSearchPlan(monitor_query, search_query, settings, temperature, only_sources)
 
 
 def _run_monitor_source_search(
@@ -1991,7 +2007,7 @@ def _run_monitor_source_search(
     settings: dict[str, str],
     temperature: float,
     search_limit: int,
-    semantic_scholar_bulk: bool,
+    only_sources: frozenset[str] | None = None,
     diagnostics: dict | None = None,
 ) -> list[dict]:
     """Fetch raw candidates for one monitor.
@@ -2032,9 +2048,11 @@ def _run_monitor_source_search(
         limit=search_limit,
         from_year=from_year,
         settings=settings,
+        only_sources=only_sources,
         mode="core",
         temperature=temperature,
-        semantic_scholar_mode="bulk" if semantic_scholar_bulk else "interactive",
+        # Bulk is the only Semantic Scholar mode with field filters.
+        semantic_scholar_mode="bulk",
         diagnostics=diagnostics,
     )
 
@@ -2053,8 +2071,8 @@ def _redacted_failed_sources(search_diagnostics: dict) -> list[dict[str, str]]:
 
 def _read_monitor_refresh_settings(discovery_settings: dict):
     """Resolve the monitor-defaults config shared by the full-inbox and
-    single-monitor feed refresh paths (was copy-pasted verbatim). Returns a
-    6-tuple unpacked into the legacy local names."""
+    single-monitor feed refresh paths: papers per author, papers per search,
+    and the search settings with preprint sources off unless included."""
     # An unset key takes its default from the one Discovery defaults table.
     defaults = DISCOVERY_SETTINGS_DEFAULTS
     author_per_refresh = _setting_int(
@@ -2071,35 +2089,16 @@ def _read_monitor_refresh_settings(discovery_settings: dict):
         1,
         50,
     )
-    search_temperature = _setting_float(
-        discovery_settings,
-        "monitor_defaults.search_temperature",
-        float(defaults["monitor_defaults.search_temperature"]),
-        0.0,
-        1.0,
-    )
     include_preprints = _setting_bool(
         discovery_settings,
         "monitor_defaults.include_preprints",
         defaults["monitor_defaults.include_preprints"] == "true",
     )
-    semantic_scholar_bulk = _setting_bool(
-        discovery_settings,
-        "monitor_defaults.semantic_scholar_bulk",
-        defaults["monitor_defaults.semantic_scholar_bulk"] == "true",
-    )
     monitor_search_settings = dict(discovery_settings)
     if not include_preprints:
         monitor_search_settings["sources.arxiv.enabled"] = "false"
         monitor_search_settings["sources.biorxiv.enabled"] = "false"
-    return (
-        author_per_refresh,
-        search_limit,
-        search_temperature,
-        include_preprints,
-        semantic_scholar_bulk,
-        monitor_search_settings,
-    )
+    return author_per_refresh, search_limit, monitor_search_settings
 
 
 def _normalize_author_work_to_candidate(work: dict) -> dict:
@@ -2210,14 +2209,9 @@ def refresh_feed_inbox(db: sqlite3.Connection, *, ctx=None) -> dict:
     ready_monitors = [m for m in monitors if m.get("health") == "ready"]
     degraded_monitors = [m for m in monitors if m.get("health") != "ready"]
     discovery_settings = read_discovery_settings(db)
-    (
-        author_per_refresh,
-        search_limit,
-        search_temperature,
-        include_preprints,
-        semantic_scholar_bulk,
-        monitor_search_settings,
-    ) = _read_monitor_refresh_settings(discovery_settings)
+    author_per_refresh, search_limit, monitor_search_settings = _read_monitor_refresh_settings(
+        discovery_settings
+    )
     from_year = _resolve_feed_from_year(discovery_settings)
     now = utcnow().isoformat()
 
@@ -2378,11 +2372,8 @@ def refresh_feed_inbox(db: sqlite3.Connection, *, ctx=None) -> dict:
             must touch neither ``db`` nor shared mutable state. Returns a result
             dict (or ``{'error_reason': ...}``) drained sequentially below."""
             try:
-                monitor_query, search_query, search_settings, monitor_temperature = _monitor_search_plan(
-                    monitor,
-                    base_settings=monitor_search_settings,
-                    search_temperature=search_temperature,
-                )
+                plan = _monitor_search_plan(monitor, base_settings=monitor_search_settings)
+                monitor_query, search_query = plan.monitor_query, plan.search_query
             except FeedQuerySyntaxError as exc:
                 return {"error_reason": redact_sensitive_text(str(exc))}
             if not monitor_query or not search_query:
@@ -2394,10 +2385,10 @@ def refresh_feed_inbox(db: sqlite3.Connection, *, ctx=None) -> dict:
                     monitor,
                     search_query,
                     from_year=from_year,
-                    settings=search_settings,
-                    temperature=monitor_temperature,
+                    settings=plan.settings,
+                    temperature=plan.temperature,
+                    only_sources=plan.only_sources,
                     search_limit=search_limit_for_monitor,
-                    semantic_scholar_bulk=semantic_scholar_bulk,
                     diagnostics=search_diagnostics,
                 )
             except Exception as exc:
@@ -2644,14 +2635,9 @@ def refresh_feed_monitor(
     # S-4: collect hydration targets for one post-refresh sweep (see refresh_feed_inbox).
     pending_hydration_ids: set[str] = set()
     discovery_settings = read_discovery_settings(db)
-    (
-        author_per_refresh,
-        search_limit,
-        search_temperature,
-        include_preprints,
-        semantic_scholar_bulk,
-        monitor_search_settings,
-    ) = _read_monitor_refresh_settings(discovery_settings)
+    author_per_refresh, search_limit, monitor_search_settings = _read_monitor_refresh_settings(
+        discovery_settings
+    )
 
     if not monitor.get("enabled", True):
         diag = {
@@ -2764,11 +2750,8 @@ def refresh_feed_monitor(
             }
         else:
             try:
-                monitor_query, search_query, search_settings, monitor_temperature = _monitor_search_plan(
-                    monitor,
-                    base_settings=monitor_search_settings,
-                    search_temperature=search_temperature,
-                )
+                plan = _monitor_search_plan(monitor, base_settings=monitor_search_settings)
+                monitor_query, search_query = plan.monitor_query, plan.search_query
             except FeedQuerySyntaxError as exc:
                 error_text = redact_sensitive_text(str(exc))
                 diag = {
@@ -2820,10 +2803,10 @@ def refresh_feed_monitor(
                     monitor,
                     search_query,
                     from_year=from_year,
-                    settings=search_settings,
-                    temperature=monitor_temperature,
+                    settings=plan.settings,
+                    temperature=plan.temperature,
+                    only_sources=plan.only_sources,
                     search_limit=search_limit_for_monitor,
-                    semantic_scholar_bulk=semantic_scholar_bulk,
                     diagnostics=search_diagnostics,
                 )
             except Exception as exc:

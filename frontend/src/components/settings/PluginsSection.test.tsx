@@ -102,7 +102,7 @@ describe('PluginsSection', () => {
     expect(await screen.findByText('Slack')).toBeInTheDocument()
     expect(await screen.findByText('Off')).toBeInTheDocument()
     expect(screen.queryByLabelText('Bot token')).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: /save plugin settings/i })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /save connection settings/i })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /^check$/i })).not.toBeInTheDocument()
     // Configuration of an inactive plugin is not even read.
     expect(getPluginConfig).not.toHaveBeenCalled()
@@ -125,7 +125,7 @@ describe('PluginsSection', () => {
     renderCatalogue()
 
     expect(await screen.findByLabelText('Bot token')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /save plugin settings/i })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /save connection settings/i })).toBeInTheDocument()
     expect(await screen.findByRole('button', { name: /^check$/i })).toBeInTheDocument()
     expect(screen.getByRole('link', { name: /guide/i })).toHaveAttribute(
       'href',

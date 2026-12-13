@@ -379,7 +379,7 @@ $$
 \mathrm{clip}_{[0,1]}\!\left(1 - \frac{\text{current\_year} - \text{year}(c)}{R}\right)
 $$
 
-where $R$ is `discovery.limits.recency_window_years` (default 10). It counts
+where $R$ is the constant `scoring.RECENCY_WINDOW_YEARS` (10). It counts
 calendar years: with the default window a paper from this year reads 1, one
 from last year 0.9, and a forthcoming one is clipped to 1. The year comes from
 `year`, else from the first four digits of `publication_date`; a paper with

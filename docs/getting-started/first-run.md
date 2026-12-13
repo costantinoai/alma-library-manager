@@ -33,36 +33,43 @@ It runs in this order:
    email (the fast lane), and optionally a Semantic Scholar key. Same
    keys as **Settings → Connections**; see step 1 of the manual
    reference below for why they matter.
-5. **You're at the centre** — resolve **your own** author identity from
+5. **What ALMa may do on its own** — asked once, with the usual choices
+   pre-filled: check the Feed every 6 hours (on), refresh Discovery (off: a
+   refresh is heavier and the deck should not change under you), keep your
+   library data repaired while you are idle (on), and find open-access PDFs
+   (on). Nothing runs by itself until you say so; **Skip** keeps everything
+   manual. Each choice lives on its own page afterwards (Feed, Discovery,
+   Health, Settings).
+6. **You're at the centre** — resolve **your own** author identity from
    an ORCID or OpenAlex ID. ALMa confirms the matched profile, then
    follows you, marks you as the single *owner*
    (`followed_authors.is_owner`), schedules a historical backfill of
    your publications, and promotes those papers into your Library. This
    keeps running in the background while you continue.
-6. **Follow a few authors** — suggestions drawn from your own work and
+7. **Follow a few authors** — suggestions drawn from your own work and
    the people around it. Following an author tracks them: their new
    papers land in your Feed and their back catalogue is pulled in to
    learn from.
-7. **React to your authors' best work** — the most-cited papers from the
+8. **React to your authors' best work** — the most-cited papers from the
    people you follow. Save the keepers and react to the rest. This
    applies the same rating contract as Feed/Discovery (Save keeps the
    paper; Like and Love are stronger positive signals that do not save; Dislike is a
    quiet "not for me"; Dismiss hides it), so it teaches the ranker right
    away.
-8. **Keyword monitors** — phrases ALMa should watch for in new
+9. **Keyword monitors** — phrases ALMa should watch for in new
    publications; matches surface in your Feed. Editable later in
    Settings.
-9. **Create your first lens** — a library lens built from your whole
-   library, the broadest view Discovery can take.
-10. **Branches** — a quick look at how that lens carves your library
+10. **Create your first lens** — a library lens built from your whole
+    library, the broadest view Discovery can take.
+11. **Branches** — a quick look at how that lens carves your library
     into clusters ("branches") that steer Discovery.
-11. **The first Discovery run** — kicks off a real Discovery pass against
+12. **The first Discovery run** — kicks off a real Discovery pass against
     your lens. It runs in the background and can take a minute or two.
-12. **Triage your first batch** — react to the fresh recommendations
+13. **Triage your first batch** — react to the fresh recommendations
     Discovery just produced (none of them already in your library),
     again applying the rating contract so the next refresh leans toward
     what you kept.
-13. **All set** — a summary and a few signposts (Health, Library →
+14. **All set** — a summary and a few signposts (Health, Library →
     Analytics, Settings), then you land on **Home**, the daily brief you
     will open every day afterwards.
 

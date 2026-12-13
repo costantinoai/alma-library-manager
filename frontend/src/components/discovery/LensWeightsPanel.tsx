@@ -74,7 +74,8 @@ export function LensWeightsPanel({ lens, onSave, enabled = true }: LensWeightsPa
       </div>
       <p className="text-xs text-slate-500">
         Override. The learner adapts this lens&apos;s ranking to your verdicts; change these only to
-        set how much each channel fetches.
+        set how much each channel&apos;s ranking counts in the score: the heaviest channel keeps its
+        full reading, a channel at 0 adds none.
       </p>
       {isError && (
         <div role="alert" className="space-y-2 text-sm text-critical-700">

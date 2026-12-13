@@ -1003,7 +1003,7 @@ def _build_operational_snapshot(
     degraded_monitor_count = sum(1 for monitor in monitors if monitor.get("health") == "degraded")
     disabled_sources = [
         source
-        for source in ("openalex", "semantic_scholar", "crossref", "arxiv", "biorxiv")
+        for source in ("arxiv", "biorxiv")
         if not _bool_setting(discovery_settings.get(f"sources.{source}.enabled"), True)
     ]
 

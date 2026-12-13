@@ -81,7 +81,7 @@ new suggestion.
 ## Refreshing
 
 New works from the authors you follow arrive through their Feed monitors
-(refresh the Feed, or switch on Feed auto-refresh in Settings). For one
+(refresh the Feed, or switch on auto-refresh in the Feed page header). For one
 author, **deep refresh** re-pulls the full bibliography: use it after schema
 changes or if you suspect drift. Followed authors that need it are refreshed
 in bulk by the Health author tasks.

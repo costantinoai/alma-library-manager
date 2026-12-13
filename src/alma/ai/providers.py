@@ -10,7 +10,6 @@ import logging
 import sqlite3
 from dataclasses import dataclass
 
-from alma.ai.environment import activate_dependency_environment
 from alma.core.settings_helpers import upsert_discovery_setting
 from alma.core.vector_blob import MODEL_DIMS
 
@@ -146,14 +145,12 @@ def sync_embedding_model(conn: sqlite3.Connection) -> None:
 def get_active_provider(conn: sqlite3.Connection) -> LocalEmbeddingProvider | None:
     """Return the local provider when it is selected and can run, else None.
 
-    With no local provider selected this is one settings read: it activates no
-    dependency environment and imports nothing (task 100). Callers on hot paths
-    (scoring, Health) reach it once per candidate or per rebuild.
+    With no local provider selected this is one settings read that imports
+    nothing (task 100). Callers on hot paths (scoring, Health) reach it once per
+    candidate or per rebuild.
     """
     if configured_provider_name(conn) != "local":
         return None
-    # Keep optional imports aligned with the dependency env selected in Settings.
-    activate_dependency_environment(conn)
 
     provider = LocalEmbeddingProvider(
         model_key=_read_setting(conn, "ai.local_model", DEFAULT_LOCAL_MODEL)
@@ -175,9 +172,6 @@ def list_available_providers(
     - available: Whether the provider can be used right now.
     - reason: Human-readable explanation when not available.
     """
-    if conn is not None:
-        activate_dependency_environment(conn)
-
     providers_info: list[dict] = []
 
     # Local SPECTER2 stack

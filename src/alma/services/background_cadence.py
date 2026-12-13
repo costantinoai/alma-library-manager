@@ -20,8 +20,6 @@ import sqlite3
 from dataclasses import dataclass
 from typing import Literal
 
-from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
-
 logger = logging.getLogger(__name__)
 
 
@@ -77,11 +75,9 @@ CADENCES: dict[str, Cadence] = {
     # Ranking calibration and outcome fit: numpy sampling + scipy fit over the corpus.
     "scoring_calibration_refresh": Cadence(unit="hours", default=12),
     # Reference backfill, frontier coupling and S2 vectors (network + DB).
-    "maintain_citation_graph": Cadence(
-        unit="hours",
-        default=int(DISCOVERY_SETTINGS_DEFAULTS["schedule.graph_maintenance_interval_hours"]),
-        setting="schedule.graph_maintenance_interval_hours",
-    ),
+    # A constant since the settings audit of 2026-12-13: a user who set 0
+    # silently starved Discovery of new frontier leads.
+    "maintain_citation_graph": Cadence(unit="hours", default=24),
     # Rebuilds the cached author and feedback signals after your library, ratings or the corpus changed, so a lens
     # refresh does not build them cold (78.6 s on a Pi). A read-only check when nothing changed.
     "warm_taste_caches": Cadence(unit="minutes", default=10),

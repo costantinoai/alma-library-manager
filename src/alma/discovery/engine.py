@@ -46,6 +46,11 @@ DEFAULTS: dict[str, str] = dict(DISCOVERY_SETTINGS_DEFAULTS)
 #: (unjudged, outside the Library) beside the network results, scored together.
 SIMILAR_CORPUS_NEIGHBOURS = 10
 
+#: Discover similar keeps at most this many candidates from each strategy (a
+#: constant since the settings audit of 2026-12-13: one action reads it and no
+#: measure set it).
+MAX_CANDIDATES_PER_STRATEGY = 20
+
 
 def connect(db_path: str) -> sqlite3.Connection:
     """Open a SQLite connection with row-factory enabled."""
@@ -544,8 +549,7 @@ def _discover_similar_with_meta_and_conn(
     """
     settings = load_settings(conn)
     # `load_settings` merges the defaults table, so every key is present.
-    per_strategy = int(settings["limits.max_candidates_per_strategy"])
-    s2_source_enabled = settings["sources.semantic_scholar.enabled"].lower() == "true"
+    per_strategy = MAX_CANDIDATES_PER_STRATEGY
 
     seed_papers: list[dict] = []
     for paper_id in paper_ids:
@@ -660,7 +664,7 @@ def _discover_similar_with_meta_and_conn(
 
         # THE owner of a paper's S2 lookup id (native paperId first).
         seed_id = s2_mod.best_s2_lookup_id({"s2": s2_id, "doi": doi, "corpus_id": corpus_id})
-        if s2_source_enabled and seed_id:
+        if seed_id:
             # CS papers of all years: measured to re-find Library papers even
             # for non-CS seeds (ledger 104 item 8); OpenAlex lanes above
             # cover the other fields.

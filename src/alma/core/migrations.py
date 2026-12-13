@@ -2526,6 +2526,136 @@ def _m_0081_feed_items_seen(conn: sqlite3.Connection) -> None:
     )
 
 
+def _m_0082_drop_lens_temperature(conn: sqlite3.Connection) -> None:
+    """Delete each lens's stored ``branch_controls.temperature``; the mode sets the spread.
+
+    Branch Studio's Exploration Temperature slider and presets went (owner
+    decision 2026-12-13, ASK-3): the global Recommendation Mode is the one
+    control of how far Discovery wanders, and no code reads a lens's value.
+    Number 81 is left to the Feed seen-tracking branch.
+    """
+    if not table_exists(conn, "discovery_lenses"):
+        return
+    conn.execute("""UPDATE discovery_lenses
+           SET branch_controls = json_remove(branch_controls, '$.temperature')
+           WHERE json_valid(branch_controls)
+             AND json_type(branch_controls, '$.temperature') IS NOT NULL""")
+
+
+def _m_0083_boost_into_pin(conn: sqlite3.Connection) -> None:
+    """Turn each lens's boosted branches into pinned ones; Boost is gone.
+
+    Boost was Pin one sort place lower: both kept a branch ahead of normal
+    ones and out of auto-rotate and auto-mute, and neither added budget (owner
+    decision 2026-12-13, ASK-7). A pin keeps that behaviour; only the order
+    among the pinned branches changes. A muted branch stays muted, the same
+    rule the controls normalisation applies.
+    """
+    if not table_exists(conn, "discovery_lenses"):
+        return
+    rows = conn.execute(
+        """SELECT id, branch_controls FROM discovery_lenses
+           WHERE json_valid(branch_controls)
+             AND json_type(branch_controls, '$.boosted') IS NOT NULL"""
+    ).fetchall()
+    for lens_id, raw in rows:
+        controls = json.loads(raw)
+        boosted = controls.pop("boosted") or []
+        muted = set(controls.get("muted") or [])
+        pinned = list(controls.get("pinned") or [])
+        controls["pinned"] = pinned + [
+            branch_id for branch_id in dict.fromkeys(boosted)
+            if branch_id not in muted and branch_id not in pinned
+        ]
+        conn.execute(
+            "UPDATE discovery_lenses SET branch_controls = ? WHERE id = ?",
+            (json.dumps(controls), lens_id),
+        )
+
+
+def _m_0084_drop_custom_directions(conn: sqlite3.Connection) -> None:
+    """Delete each lens's stored ``branch_controls.custom_directions``; nothing makes one now.
+
+    Adopted map regions came from the map, which left with D24, and the panel
+    could only remove them (settings audit 2026-12-13, PL7). Their readers in
+    vector and lexical retrieval went with them, so a stored value is dead.
+    """
+    if not table_exists(conn, "discovery_lenses"):
+        return
+    conn.execute("""UPDATE discovery_lenses
+           SET branch_controls = json_remove(branch_controls, '$.custom_directions')
+           WHERE json_valid(branch_controls)
+             AND json_type(branch_controls, '$.custom_directions') IS NOT NULL""")
+
+
+def _m_0085_drop_lens_preference_profile(conn: sqlite3.Connection) -> None:
+    """Drop ``discovery_lenses.preference_profile``: no code reads or writes it (PL13).
+
+    The preference profile lives in ``preference_profiles`` and the derived
+    cache; this per-lens column was never filled.
+    """
+    if not table_exists(conn, "discovery_lenses"):
+        return
+    if "preference_profile" in _table_columns(conn, "discovery_lenses"):
+        conn.execute("ALTER TABLE discovery_lenses DROP COLUMN preference_profile")
+
+
+def _m_0086_drop_settings_made_constant(conn: sqlite3.Connection) -> None:
+    """Delete eight stored Discovery settings; each is a constant in its owner now.
+
+    Settings audit 2026-12-13 (G2): candidates per Discover-similar strategy,
+    the recency window, the branch ceiling, the active branches per refresh,
+    the monitor search temperature, the Semantic Scholar bulk switch, the
+    citation graph interval and the similarity cache age. Their controls went,
+    and a stored value no code reads is removed.
+    """
+    if not table_exists(conn, "discovery_settings"):
+        return
+    conn.execute(
+        """DELETE FROM discovery_settings WHERE key IN (
+               'limits.max_candidates_per_strategy',
+               'limits.recency_window_years',
+               'branches.max_clusters',
+               'branches.max_active_for_retrieval',
+               'monitor_defaults.search_temperature',
+               'monitor_defaults.semantic_scholar_bulk',
+               'schedule.graph_maintenance_interval_hours',
+               'cache.similarity_ttl_hours'
+           )"""
+    )
+
+
+def _m_0087_drop_core_source_switches(conn: sqlite3.Connection) -> None:
+    """Delete the stored OpenAlex, Semantic Scholar and Crossref switches; they are always on.
+
+    Owner decision 2026-12-13 (ASK-5), D27 amendment rule 3: the core sources
+    have no on/off switch. External network access still stops every source.
+    """
+    if not table_exists(conn, "discovery_settings"):
+        return
+    conn.execute(
+        """DELETE FROM discovery_settings WHERE key IN (
+               'sources.openalex.enabled',
+               'sources.semantic_scholar.enabled',
+               'sources.crossref.enabled'
+           )"""
+    )
+
+
+def _m_0088_drop_ai_python_env(conn: sqlite3.Connection) -> None:
+    """Delete the stored ``ai.python_env_type`` and ``ai.python_env_path``.
+
+    The AI imports come from the backend's own Python (owner decision
+    2026-12-13, ASK-6): the selector that put another interpreter's
+    site-packages on ``sys.path`` is gone, and no code reads the two keys.
+    """
+    if not table_exists(conn, "discovery_settings"):
+        return
+    conn.execute(
+        "DELETE FROM discovery_settings WHERE key IN ('ai.python_env_type', 'ai.python_env_path')"
+    )
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "papers_columns", _m_0001_papers_columns),
     (2, "papers_status_relabels", _m_0002_papers_status_relabels),
@@ -2608,6 +2738,13 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (79, "drop_branches_temperature", _m_0079_drop_branches_temperature),
     (80, "drop_branch_query_variants", _m_0080_drop_branch_query_variants),
     (81, "feed_items_seen", _m_0081_feed_items_seen),
+    (82, "drop_lens_temperature", _m_0082_drop_lens_temperature),
+    (83, "boost_into_pin", _m_0083_boost_into_pin),
+    (84, "drop_custom_directions", _m_0084_drop_custom_directions),
+    (85, "drop_lens_preference_profile", _m_0085_drop_lens_preference_profile),
+    (86, "drop_settings_made_constant", _m_0086_drop_settings_made_constant),
+    (87, "drop_core_source_switches", _m_0087_drop_core_source_switches),
+    (88, "drop_ai_python_env", _m_0088_drop_ai_python_env),
 ]
 
 #: The schema version a fully-migrated (or freshly-bootstrapped) DB carries.

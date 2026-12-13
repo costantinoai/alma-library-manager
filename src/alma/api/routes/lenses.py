@@ -241,7 +241,6 @@ def list_lens_recommendations(
 def preview_lens_branches(
     lens_id: str,
     max_branches: int = Query(default=6, ge=2, le=12),
-    temperature: float | None = Query(default=None, ge=0.0, le=1.0),
     resolution: float | None = Query(default=None, ge=0.5, le=3.0),
     db: sqlite3.Connection = Depends(get_db),
 ):
@@ -249,7 +248,7 @@ def preview_lens_branches(
         from alma.application.discovery.branch_preview import read_preview
 
         return read_preview(db, lens_id, dict(
-            max_branches=max_branches, temperature=temperature, resolution=resolution,
+            max_branches=max_branches, resolution=resolution,
         ))
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Lens not found") from exc
@@ -299,7 +298,6 @@ def reset_lens_adaptation(lens_id: str, db: sqlite3.Connection = Depends(get_db)
 def refresh_lens_branches(
     lens_id: str,
     max_branches: int = Query(default=6, ge=2, le=12),
-    temperature: float | None = Query(default=None, ge=0.0, le=1.0),
     resolution: float | None = Query(default=None, ge=0.5, le=3.0),
     force: bool = False,
     db: sqlite3.Connection = Depends(get_db),
@@ -308,7 +306,7 @@ def refresh_lens_branches(
 
     try:
         return request_preview(db, lens_id, dict(
-            max_branches=max_branches, temperature=temperature, resolution=resolution,
+            max_branches=max_branches, resolution=resolution,
         ), force=force)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Lens not found") from exc

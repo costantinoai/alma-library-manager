@@ -11731,24 +11731,6 @@
             }
           },
           {
-            "name": "temperature",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "number",
-                  "maximum": 1.0,
-                  "minimum": 0.0
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Temperature"
-            }
-          },
-          {
             "name": "resolution",
             "in": "query",
             "required": false,
@@ -11850,24 +11832,6 @@
               "minimum": 2,
               "default": 6,
               "title": "Max Branches"
-            }
-          },
-          {
-            "name": "temperature",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "number",
-                  "maximum": 1.0,
-                  "minimum": 0.0
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Temperature"
             }
           },
           {
@@ -18452,30 +18416,6 @@
             ],
             "title": "Local Model",
             "description": "Local embedding model key (specter2-base)"
-          },
-          "python_env_type": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Python Env Type",
-            "description": "Dependency environment type (system, venv, uv, conda, miniconda, miniforge)"
-          },
-          "python_env_path": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Python Env Path",
-            "description": "Path to dependency environment folder or python executable"
           }
         },
         "type": "object",
@@ -20199,11 +20139,6 @@
             "title": "Is Pinned",
             "default": false
           },
-          "is_boosted": {
-            "type": "boolean",
-            "title": "Is Boosted",
-            "default": false
-          },
           "is_muted": {
             "type": "boolean",
             "title": "Is Muted",
@@ -20758,41 +20693,6 @@
         "title": "DeleteInactiveEmbeddingsResponse",
         "description": "Response body for DELETE /embeddings/inactive."
       },
-      "DiscoveryBranchSettings": {
-        "properties": {
-          "max_clusters": {
-            "type": "integer",
-            "maximum": 6.0,
-            "minimum": 2.0,
-            "title": "Max Clusters",
-            "default": 6
-          },
-          "max_active_for_retrieval": {
-            "type": "integer",
-            "maximum": 12.0,
-            "minimum": 1.0,
-            "title": "Max Active For Retrieval",
-            "default": 4
-          }
-        },
-        "type": "object",
-        "title": "DiscoveryBranchSettings",
-        "description": "Global branch-behavior defaults used by branch-aware retrieval."
-      },
-      "DiscoveryCache": {
-        "properties": {
-          "similarity_ttl_hours": {
-            "type": "integer",
-            "maximum": 168.0,
-            "minimum": 1.0,
-            "title": "Similarity Ttl Hours",
-            "default": 24
-          }
-        },
-        "type": "object",
-        "title": "DiscoveryCache",
-        "description": "Cache settings for similarity searches."
-      },
       "DiscoveryImpressionBatch": {
         "properties": {
           "items": {
@@ -20878,20 +20778,6 @@
             "minimum": 0.0,
             "title": "Min Score",
             "default": 0.0
-          },
-          "max_candidates_per_strategy": {
-            "type": "integer",
-            "maximum": 50.0,
-            "minimum": 5.0,
-            "title": "Max Candidates Per Strategy",
-            "default": 20
-          },
-          "recency_window_years": {
-            "type": "integer",
-            "maximum": 20.0,
-            "minimum": 1.0,
-            "title": "Recency Window Years",
-            "default": 10
           }
         },
         "type": "object",
@@ -20914,13 +20800,6 @@
             "title": "Search Limit",
             "default": 15
           },
-          "search_temperature": {
-            "type": "number",
-            "maximum": 1.0,
-            "minimum": 0.0,
-            "title": "Search Temperature",
-            "default": 0.22
-          },
           "recency_years": {
             "type": "integer",
             "maximum": 10.0,
@@ -20931,11 +20810,6 @@
           "include_preprints": {
             "type": "boolean",
             "title": "Include Preprints",
-            "default": true
-          },
-          "semantic_scholar_bulk": {
-            "type": "boolean",
-            "title": "Semantic Scholar Bulk",
             "default": true
           }
         },
@@ -20956,18 +20830,11 @@
             "minimum": 0.0,
             "title": "Refresh Interval Hours",
             "default": 6
-          },
-          "graph_maintenance_interval_hours": {
-            "type": "integer",
-            "maximum": 168.0,
-            "minimum": 0.0,
-            "title": "Graph Maintenance Interval Hours",
-            "default": 24
           }
         },
         "type": "object",
         "title": "DiscoverySchedule",
-        "description": "Schedule settings for automatic recommendation refresh.\n\nAuto-refresh is opt-in: the periodic job registers only when\n``refresh_enabled`` is true AND ``refresh_interval_hours`` > 0. The\nDiscovery page toggle drives ``refresh_enabled``; the interval lives in\nSettings."
+        "description": "Schedule settings for automatic recommendation refresh.\n\nAuto-refresh is opt-in: the periodic job registers only when\n``refresh_enabled`` is true AND ``refresh_interval_hours`` > 0. Both live\nin the Discovery page header, the interval beside the switch."
       },
       "DiscoverySettingsResponse": {
         "properties": {
@@ -20980,14 +20847,8 @@
           "schedule": {
             "$ref": "#/components/schemas/DiscoverySchedule"
           },
-          "cache": {
-            "$ref": "#/components/schemas/DiscoveryCache"
-          },
           "sources": {
             "$ref": "#/components/schemas/DiscoverySources"
-          },
-          "branches": {
-            "$ref": "#/components/schemas/DiscoveryBranchSettings"
           },
           "monitor_defaults": {
             "$ref": "#/components/schemas/DiscoveryMonitorDefaults"
@@ -21051,30 +20912,10 @@
               }
             ]
           },
-          "cache": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/DiscoveryCache"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "sources": {
             "anyOf": [
               {
                 "$ref": "#/components/schemas/DiscoverySources"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "branches": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/DiscoveryBranchSettings"
               },
               {
                 "type": "null"
@@ -21123,14 +20964,8 @@
           "schedule": {
             "$ref": "#/components/schemas/DiscoverySchedule"
           },
-          "cache": {
-            "$ref": "#/components/schemas/DiscoveryCache"
-          },
           "sources": {
             "$ref": "#/components/schemas/DiscoverySources"
-          },
-          "branches": {
-            "$ref": "#/components/schemas/DiscoveryBranchSettings"
           },
           "monitor_defaults": {
             "$ref": "#/components/schemas/DiscoveryMonitorDefaults"
@@ -21189,15 +21024,6 @@
       },
       "DiscoverySources": {
         "properties": {
-          "openalex": {
-            "$ref": "#/components/schemas/DiscoverySourcePolicy"
-          },
-          "semantic_scholar": {
-            "$ref": "#/components/schemas/DiscoverySourcePolicy"
-          },
-          "crossref": {
-            "$ref": "#/components/schemas/DiscoverySourcePolicy"
-          },
           "arxiv": {
             "$ref": "#/components/schemas/DiscoverySourcePolicy"
           },
@@ -21210,7 +21036,7 @@
         },
         "type": "object",
         "title": "DiscoverySources",
-        "description": "Source control plane for external discovery retrieval."
+        "description": "The switchable search sources. OpenAlex, Semantic Scholar and Crossref\nare always on and have no switch (D27 amendment rule 3)."
       },
       "DiscoveryWeights": {
         "properties": {
@@ -21703,7 +21529,7 @@
         },
         "type": "object",
         "title": "FeedSettings",
-        "description": "Opt-in auto-refresh settings for the feed inbox.\n\nPersisted in the shared ``discovery_settings`` KV store under the\n``schedule.feed_refresh_*`` keys. The Feed page toggle drives\n``auto_refresh_enabled``; the interval lives in Settings. Default OFF — the\nperiodic job registers only when enabled AND interval > 0."
+        "description": "Opt-in auto-refresh settings for the feed inbox.\n\nPersisted in the shared ``discovery_settings`` KV store under the\n``schedule.feed_refresh_*`` keys. The switch and the interval beside it\nlive in the Feed page header. Default OFF — the periodic job registers only\nwhen enabled AND interval > 0."
       },
       "FeedSettingsUpdateResponse": {
         "properties": {
@@ -24387,19 +24213,6 @@
             ],
             "title": "Semantic Scholar Api Key",
             "description": "Semantic Scholar API key (strongly recommended — avoids shared-pool 429s)"
-          },
-          "id_resolution_semantic_scholar_enabled": {
-            "anyOf": [
-              {
-                "type": "boolean"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Id Resolution Semantic Scholar Enabled",
-            "description": "Use the Semantic Scholar author-id step of the identity lookup (one batch of the author's papers)",
-            "default": true
           },
           "id_resolution_scholar_scrape_auto_enabled": {
             "anyOf": [

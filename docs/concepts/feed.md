@@ -183,9 +183,9 @@ Two different bounds apply, and they are not the same:
 
 * **Download bound.** Each refresh pulls up to the monitor's
   `search_limit` (default **15**, per-monitor override allowed) most-recent
-  works published on or after `from_year`, where
-  `from_year = max(current_year − monitor_defaults.recency_years, global
-  fetch year)` and `recency_years` defaults to **2**. Because the sort is
+  works published on or after `current_year − monitor_defaults.recency_years`
+  (default **2** years). The global `from_year` setting governs author fetches
+  only and does not narrow this window. Because the sort is
   `publication_date:desc`, successive refreshes keep pulling the newest works.
 * **Display bound.** The Feed view — Inbox *and* Journals — is bounded to the
   **last 60 days** by publication date (falling back to `fetched_at` when the

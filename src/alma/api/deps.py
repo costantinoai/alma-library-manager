@@ -83,26 +83,6 @@ API_KEY = _api_key_raw.strip() if _api_key_raw else None
 # ============================================================================
 
 
-def _detect_default_python_env() -> tuple[str, str]:
-    """Pick a sensible default Python environment for AI dependencies.
-
-    The Docker images bundle a fully-populated venv at ``/opt/venv``;
-    when that's present, point the AI dependency resolver at it so the
-    UI shows a green-light environment out of the box. Bare-metal
-    source installs default to the repo-local ``.venv`` documented in
-    the install guide, so Settings points at the same environment users
-    create for onnxruntime and tokenizers.
-    """
-    docker_venv = "/opt/venv"
-    if os.path.isfile(os.path.join(docker_venv, "bin", "python")):
-        return ("venv", docker_venv)
-    repo_root = Path(__file__).resolve().parents[3]
-    return ("venv", str(repo_root / ".venv"))
-
-
-_default_env_type, _default_env_path = _detect_default_python_env()
-
-
 def default_ai_provider() -> str:
     """Environment-aware default for ``ai.provider``.
 
@@ -139,8 +119,6 @@ _DEFAULT_DISCOVERY_SETTINGS.update(
         # tasks/PRODUCT_DECISIONS.md D19. Users can still set "none" in
         # Settings → AI & embeddings (a one-time migration won't re-flip it).
         "ai.provider": default_ai_provider(),
-        "ai.python_env_type": _default_env_type,
-        "ai.python_env_path": _default_env_path,
     }
 )
 
@@ -784,7 +762,6 @@ def init_db_schema() -> None:
                     weights TEXT,
                     branch_controls TEXT,
                     branch_structure TEXT,
-                    preference_profile TEXT,
                     created_at TEXT DEFAULT (datetime('now')),
                     last_refreshed_at TEXT,
                     is_active INTEGER DEFAULT 1,
@@ -1352,34 +1329,6 @@ def init_db_schema() -> None:
                     "INSERT OR IGNORE INTO discovery_settings (key, value, updated_at) "
                     "VALUES (?, ?, datetime(?))",
                     (k, v, utcnow_iso()),
-                )
-            # Source installs used to inherit Docker's `/opt/venv`
-            # default when settings were created in a container, then
-            # later run from the clone. If `/opt/venv` is not present,
-            # repoint that stale default to the source-install default
-            # (`<repo>/.venv`) without disturbing explicit user choices.
-            if _default_env_path != "/opt/venv" and not os.path.isfile("/opt/venv/bin/python"):
-                conn.execute(
-                    """
-                    UPDATE discovery_settings
-                    SET value = ?
-                    WHERE key = 'ai.python_env_path'
-                      AND value = '/opt/venv'
-                    """,
-                    (_default_env_path,),
-                )
-                conn.execute(
-                    """
-                    UPDATE discovery_settings
-                    SET value = ?
-                    WHERE key = 'ai.python_env_type'
-                      AND EXISTS (
-                          SELECT 1 FROM discovery_settings p
-                          WHERE p.key = 'ai.python_env_path'
-                            AND p.value = ?
-                      )
-                    """,
-                    (_default_env_type, _default_env_path),
                 )
             # Generalised cache for any expensive read view (Insights,
             # graphs, …). Lookup is keyed by the view name; the

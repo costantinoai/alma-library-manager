@@ -216,22 +216,12 @@ _PAPER_DISMISS_SUPPRESSION_THRESHOLD = -0.18
 
 
 DEFAULT_BRANCH_CONTROLS: dict[str, Any] = {
-    "temperature": None,
     # Cluster-granularity knob ("Cluster detail").
     # None → engine default 1.0. >1 finer (more branches); <1 coarser.
     "resolution": None,
     "pinned": [],
     "muted": [],
-    "boosted": [],
-    # Adopted map regions (task 47 §8). Each: {id, label, terms,
-    # member_paper_ids, mode: 'boost'|'pin', created_at}. Member IDS are stored
-    # (never raw vectors) so the direction centroid is recomputed from live
-    # embeddings at every refresh and can't go stale.
-    "custom_directions": [],
 }
-
-# Valid adoption modes for a custom direction.
-_DIRECTION_MODES = ("boost", "pin")
 
 
 def read_settings(db: sqlite3.Connection) -> dict[str, str]:
@@ -728,7 +718,7 @@ def apply_branch_control_action(
 
     if action == "cool":
         action = "mute"
-    if action not in {"pin", "boost", "mute", "reset"}:
+    if action not in {"pin", "mute", "reset"}:
         raise ValueError(f"Unsupported branch action: {action}")
 
     # The identity table owns "which lens has this branch". Recommendations alone
@@ -757,20 +747,16 @@ def apply_branch_control_action(
             continue
         controls = _normalize_branch_controls(lens.get("branch_controls"))
         pinned = [item for item in controls.get("pinned") or [] if item != branch_id]
-        boosted = [item for item in controls.get("boosted") or [] if item != branch_id]
         muted = [item for item in controls.get("muted") or [] if item != branch_id]
 
         if action == "pin":
             pinned.append(branch_id)
-        elif action == "boost":
-            boosted.append(branch_id)
         elif action == "mute":
             muted.append(branch_id)
 
         next_controls = {
             **controls,
             "pinned": pinned,
-            "boosted": boosted,
             "muted": muted,
         }
         update_lens(db, lens_id, branch_controls=next_controls)
@@ -818,7 +804,7 @@ _AUTO_WEIGHT_HALF_LIFE_DAYS = 30.0
 #     receives no budget for it. The cluster's seeds still influence
 #     ranking (centroid + author / topic affinity carry through), but
 #     the system stops asking external APIs for more like it.
-# The user can override with an explicit pin/boost; manual mute is
+# The user can override with an explicit pin; manual mute is
 # still respected. These thresholds are advisory, not a kill switch.
 _AUTO_WEIGHT_ROTATE_THRESHOLD = 0.65
 
@@ -1305,13 +1291,6 @@ def _normalize_branch_controls(raw: dict | None) -> dict[str, Any]:
     value = raw if isinstance(raw, dict) else {}
     out: dict[str, Any] = dict(DEFAULT_BRANCH_CONTROLS)
 
-    temp_raw = value.get("temperature")
-    if temp_raw is not None:
-        try:
-            out["temperature"] = round(_clamp(float(temp_raw), 0.0, 1.0), 3)
-        except (TypeError, ValueError):
-            out["temperature"] = None
-
     res_raw = value.get("resolution")
     if res_raw is not None:
         try:
@@ -1319,7 +1298,7 @@ def _normalize_branch_controls(raw: dict | None) -> dict[str, Any]:
         except (TypeError, ValueError):
             out["resolution"] = None
 
-    for key in ("pinned", "muted", "boosted"):
+    for key in ("pinned", "muted"):
         seen: set[str] = set()
         normalized: list[str] = []
         items = value.get(key) if isinstance(value.get(key), list) else []
@@ -1331,52 +1310,9 @@ def _normalize_branch_controls(raw: dict | None) -> dict[str, Any]:
             normalized.append(branch_id)
         out[key] = normalized
 
-    if out["pinned"]:
-        out["boosted"] = [bid for bid in out["boosted"] if bid not in set(out["pinned"])]
     if out["muted"]:
         muted = set(out["muted"])
         out["pinned"] = [bid for bid in out["pinned"] if bid not in muted]
-        out["boosted"] = [bid for bid in out["boosted"] if bid not in muted]
-
-    # Custom directions (task 47 §8): normalize each adopted region, dropping
-    # malformed / empty entries. `created_at` is preserved verbatim when present
-    # (never fabricated); ids dedupe so a re-adopt doesn't stack duplicates.
-    directions_raw = value.get("custom_directions")
-    directions: list[dict[str, Any]] = []
-    seen_dir_ids: set[str] = set()
-    if isinstance(directions_raw, list):
-        for entry in directions_raw:
-            if not isinstance(entry, dict):
-                continue
-            did = str(entry.get("id") or "").strip()
-            members = [
-                str(m).strip()
-                for m in (entry.get("member_paper_ids") or [])
-                if str(m or "").strip()
-            ]
-            if not did or did in seen_dir_ids or not members:
-                continue
-            seen_dir_ids.add(did)
-            terms = [
-                str(t).strip()
-                for t in (entry.get("terms") or [])
-                if str(t or "").strip()
-            ]
-            mode = str(entry.get("mode") or "boost").strip().lower()
-            if mode not in _DIRECTION_MODES:
-                mode = "boost"
-            direction = {
-                "id": did,
-                "label": str(entry.get("label") or "").strip() or "Direction",
-                "terms": terms,
-                "member_paper_ids": list(dict.fromkeys(members)),
-                "mode": mode,
-            }
-            created_at = entry.get("created_at")
-            if created_at:
-                direction["created_at"] = str(created_at)
-            directions.append(direction)
-    out["custom_directions"] = directions
 
     return out
 
@@ -1408,15 +1344,15 @@ def _apply_branch_auto_lifecycle(branches: list[dict]) -> list[dict]:
     every branch has its `auto_weight`, but before retrieval so the
     rotated topics actually shape the external query plan.
 
-    User-set pin / boost / mute take precedence. A pinned or boosted
-    branch isn't auto-rotated (the user explicitly said it's good).
+    User-set pin / mute take precedence. A pinned branch isn't
+    auto-rotated (the user explicitly said it's good).
     A user-muted branch stays muted. Rotation only fires when the
     branch is otherwise normal AND auto_weight crossed the rotate
     threshold.
     """
     out: list[dict] = []
     for branch in branches:
-        if branch.get("is_pinned") or branch.get("is_boosted"):
+        if branch.get("is_pinned"):
             out.append(branch)
             continue
         if branch.get("is_muted"):
@@ -1469,8 +1405,6 @@ def _branch_control_state(branch_id: str, controls: dict[str, Any]) -> str:
         return "muted"
     if branch_id in set(controls.get("pinned") or []):
         return "pinned"
-    if branch_id in set(controls.get("boosted") or []):
-        return "boosted"
     return "normal"
 
 
@@ -1480,20 +1414,17 @@ def _apply_branch_controls(
 ) -> list[dict]:
     pinned = set(controls.get("pinned") or [])
     muted = set(controls.get("muted") or [])
-    boosted = set(controls.get("boosted") or [])
 
     annotated: list[dict] = []
     for branch in branches:
         branch_id = str(branch.get("id") or "").strip()
         state = _branch_control_state(branch_id, controls)
         is_pinned = branch_id in pinned
-        is_boosted = branch_id in boosted
         is_muted = branch_id in muted
         item = {
             **branch,
             "control_state": state,
             "is_pinned": is_pinned,
-            "is_boosted": is_boosted,
             "is_muted": is_muted,
             "is_active": not is_muted,
         }
@@ -1501,7 +1432,7 @@ def _apply_branch_controls(
 
     def _sort_key(branch: dict) -> tuple[int, int, float, int]:
         state = str(branch.get("control_state") or "normal")
-        state_rank = {"pinned": 0, "boosted": 1, "normal": 2, "muted": 3}.get(state, 2)
+        state_rank = {"pinned": 0, "normal": 1, "muted": 2}.get(state, 1)
         active_rank = 0 if branch.get("is_active") else 1
         return (
             active_rank,

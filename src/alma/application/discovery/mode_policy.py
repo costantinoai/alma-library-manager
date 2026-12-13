@@ -40,7 +40,7 @@ class ModePolicy:
     edge_share : float
         Fraction of the deck reserved for edge cards; the rest is core.
     branch_temperature : float
-        Branch spread in [0, 1] when the lens sets no Temperature of its own.
+        Branch spread in [0, 1]; a lens has no Temperature of its own.
     """
 
     mode: str

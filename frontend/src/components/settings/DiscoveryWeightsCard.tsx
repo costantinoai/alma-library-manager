@@ -18,7 +18,6 @@ import {
   SettingsSection,
   SettingsSections,
   OptionCard,
-  ToggleRow,
 } from '@/components/settings/primitives'
 import { RANKER_OUTCOME_KEY, RankerOutcomeLine } from '@/components/settings/RankerOutcomeLine'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -58,9 +57,6 @@ const WEIGHT_LABELS: {
 ]
 
 const SOURCE_LABELS: Array<{ key: keyof DiscoverySettings['sources']; label: string; description: string }> = [
-  { key: 'openalex', label: 'OpenAlex', description: 'Primary scholarly metadata and graph source.' },
-  { key: 'semantic_scholar', label: 'Semantic Scholar', description: 'Alternative discovery index and metadata enrichment.' },
-  { key: 'crossref', label: 'Crossref', description: 'Broad DOI-oriented metadata fallback.' },
   { key: 'arxiv', label: 'arXiv', description: 'Preprint lane for arXiv.' },
   { key: 'biorxiv', label: 'bioRxiv', description: 'Preprint lane for bioRxiv and medRxiv-style freshness.' },
   { key: 'europe_pmc', label: 'Europe PMC', description: 'Biomedical articles, preprints, and full abstracts.' },
@@ -92,34 +88,15 @@ const discoverySchema = z.object({
   }),
   limits: z.object({
     min_score: z.number().min(0).max(100),
-    max_candidates_per_strategy: z.number().int().min(5).max(50),
-    recency_window_years: z.number().int().min(1).max(20),
   }),
-  schedule: z.object({
-    refresh_enabled: z.boolean(),
-    refresh_interval_hours: z.number().int().min(0).max(168),
-    graph_maintenance_interval_hours: z.number().int().min(0).max(168),
-  }),
-  cache: z.object({ similarity_ttl_hours: z.number().int().min(1).max(168) }),
   sources: z.object({
-    openalex: sourcePolicy,
-    semantic_scholar: sourcePolicy,
-    crossref: sourcePolicy,
     arxiv: sourcePolicy,
     biorxiv: sourcePolicy,
     europe_pmc: sourcePolicy,
   }),
-  branches: z.object({
-    max_clusters: z.number().int().min(2).max(6),
-    max_active_for_retrieval: z.number().int().min(1).max(12),
-  }),
   monitor_defaults: z.object({
     author_per_refresh: z.number().int().min(1).max(100),
     search_limit: z.number().int().min(1).max(50),
-    search_temperature: z.number().min(0).max(1),
-    recency_years: z.number().int().min(0).max(10),
-    include_preprints: z.boolean(),
-    semantic_scholar_bulk: z.boolean(),
   }),
   embedding_model: z.string(),
   recommendation_mode: z.string(),
@@ -236,7 +213,7 @@ function DiscoverySettingsForm({ saved }: { saved: DiscoverySettings }) {
     <SettingsCard
       icon={Sparkles}
       title="Discovery Settings"
-      description="Tune retrieval quality, source usage, branch behavior, and Feed monitor defaults from one control plane."
+      description="The defaults work out of the box. Everything here is an advanced override of how Discovery ranks and searches, and of how much each Feed refresh fetches."
       roomy
     >
       <Form {...form}>
@@ -245,8 +222,13 @@ function DiscoverySettingsForm({ saved }: { saved: DiscoverySettings }) {
           onSubmit={form.handleSubmit((data) => discSaveMutation.mutate(data))}
         >
           <SettingsSections>
-            {/* Source control */}
-            <SettingsSection title="Source Control">
+            {/* Source control: few users should switch a source off. OpenAlex,
+                Semantic Scholar and Crossref are always on (D27). */}
+            <SettingsSection
+              title="Sources (Advanced)"
+              defaultOpen={false}
+              description="OpenAlex, Semantic Scholar and Crossref are always on. These extra sources can be switched off for Discovery search."
+            >
               <div className="grid gap-3">
                 {SOURCE_LABELS.map((source) => (
                   <div key={source.key} className="">
@@ -273,32 +255,6 @@ function DiscoverySettingsForm({ saved }: { saved: DiscoverySettings }) {
                     </div>
                   </div>
                 ))}
-              </div>
-            </SettingsSection>
-
-            {/* Branch tuning — advanced knobs that reshape the branch
-                explorer's retrieval budget. Defaults are tuned; collapse
-                so only power users see them. */}
-            <SettingsSection title="Branch Behavior" defaultOpen={false}>
-              <div className="space-y-3">
-                <SettingsNumberField
-                  label="Max Branches"
-                  description="How many clusters a rebuild keeps. Existing branches stay until the next rebuild."
-                  value={values.branches.max_clusters}
-                  min={2}
-                  max={6}
-                  onChange={(v) => form.setValue('branches.max_clusters', v, { shouldDirty: true })}
-                />
-                <SettingsNumberField
-                  label="Active Retrieval Branches"
-                  description="How many active branches can consume retrieval budget."
-                  value={values.branches.max_active_for_retrieval}
-                  min={1}
-                  max={12}
-                  onChange={(v) =>
-                    form.setValue('branches.max_active_for_retrieval', v, { shouldDirty: true })
-                  }
-                />
               </div>
             </SettingsSection>
 
@@ -378,13 +334,12 @@ function DiscoverySettingsForm({ saved }: { saved: DiscoverySettings }) {
               </p>
             </SettingsSection>
 
-            {/* Feed monitor defaults — apply to new monitors, not existing
-                ones. Power-user tuning; collapse. */}
-            <SettingsSection title="Feed Monitor Defaults" defaultOpen={false}>
+            {/* How much each Feed refresh fetches. Power-user tuning; closed. */}
+            <SettingsSection title="Feed Refresh Limits (Advanced)" defaultOpen={false}>
               <div className="space-y-3">
                 <SettingsNumberField
-                  label="Author Papers Per Refresh"
-                  description="How many recent papers to pull per monitored author."
+                  label="Papers per author check"
+                  description="How many of each followed author's newest papers a Feed refresh fetches."
                   value={values.monitor_defaults.author_per_refresh}
                   min={1}
                   max={100}
@@ -393,8 +348,8 @@ function DiscoverySettingsForm({ saved }: { saved: DiscoverySettings }) {
                   }
                 />
                 <SettingsNumberField
-                  label="Non-author Search Limit"
-                  description="Candidate cap per topic and keyword monitor refresh."
+                  label="Papers per topic or journal check"
+                  description="How many of the newest matches a Feed refresh fetches for each topic, keyword or journal monitor."
                   value={values.monitor_defaults.search_limit}
                   min={1}
                   max={50}
@@ -402,127 +357,21 @@ function DiscoverySettingsForm({ saved }: { saved: DiscoverySettings }) {
                     form.setValue('monitor_defaults.search_limit', v, { shouldDirty: true })
                   }
                 />
-                <SettingsNumberField
-                  label="Monitor Search Temperature"
-                  description="How exploratory topic and keyword monitor search should be before Feed applies strict matching."
-                  value={values.monitor_defaults.search_temperature}
-                  min={0}
-                  max={1}
-                  step="0.01"
-                  onChange={(v) =>
-                    form.setValue('monitor_defaults.search_temperature', v, { shouldDirty: true })
-                  }
-                />
-                <SettingsNumberField
-                  label="Feed Recency Window (Years)"
-                  description="Maximum paper age for Feed monitor refreshes. Feed stays recent even if full-history fetching is enabled elsewhere."
-                  value={values.monitor_defaults.recency_years}
-                  min={0}
-                  max={10}
-                  onChange={(v) =>
-                    form.setValue('monitor_defaults.recency_years', v, { shouldDirty: true })
-                  }
-                />
-                <ToggleRow
-                  title="Include Preprints"
-                  description="Allow arXiv and bioRxiv in topic and keyword monitor refreshes."
-                  checked={!!values.monitor_defaults.include_preprints}
-                  onCheckedChange={(value) =>
-                    form.setValue('monitor_defaults.include_preprints', value, { shouldDirty: true })
-                  }
-                />
-                <ToggleRow
-                  title="Semantic Scholar Bulk Search"
-                  description="Use the non-interactive bulk endpoint for monitor refreshes."
-                  checked={!!values.monitor_defaults.semantic_scholar_bulk}
-                  onCheckedChange={(value) =>
-                    form.setValue('monitor_defaults.semantic_scholar_bulk', value, { shouldDirty: true })
-                  }
-                />
               </div>
             </SettingsSection>
 
-            {/* Limits + schedule */}
-            <SettingsSection title="Limits, Refresh & Cache" defaultOpen={false}>
-              <div className="grid gap-6 lg:grid-cols-2">
-                <div className="space-y-3">
-                  <h5 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-                    Limits
-                  </h5>
-                  <SettingsNumberField
-                    label="Min Relevance Score"
-                    description="Drop recommendations scoring below this (0-100). 0 keeps everything; raise it to hide weak, off-topic matches at the tail of the feed."
-                    value={values.limits.min_score}
-                    min={0}
-                    max={100}
-                    step={5}
-                    onChange={(v) => form.setValue('limits.min_score', v, { shouldDirty: true })}
-                  />
-                  <SettingsNumberField
-                    label="Max Candidates / Strategy"
-                    value={values.limits.max_candidates_per_strategy}
-                    min={5}
-                    max={50}
-                    onChange={(v) =>
-                      form.setValue('limits.max_candidates_per_strategy', v, { shouldDirty: true })
-                    }
-                  />
-                  <SettingsNumberField
-                    label="Recency Window (Years)"
-                    value={values.limits.recency_window_years}
-                    min={1}
-                    max={20}
-                    onChange={(v) =>
-                      form.setValue('limits.recency_window_years', v, { shouldDirty: true })
-                    }
-                  />
-                </div>
-                <div className="space-y-3">
-                  <h5 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-                    Refresh &amp; Cache
-                  </h5>
-                  <ToggleRow
-                    title="Auto-refresh recommendations"
-                    description="Opt in to refresh Discovery in the background on the interval below. Off by default; runs without blocking the page."
-                    checked={!!values.schedule.refresh_enabled}
-                    onCheckedChange={(value) =>
-                      form.setValue('schedule.refresh_enabled', value, { shouldDirty: true })
-                    }
-                  />
-                  <SettingsNumberField
-                    label="Auto-refresh Interval (Hours)"
-                    description="How often to refresh Discovery when auto-refresh is enabled."
-                    value={values.schedule.refresh_interval_hours}
-                    min={0}
-                    max={168}
-                    onChange={(v) =>
-                      form.setValue('schedule.refresh_interval_hours', v, { shouldDirty: true })
-                    }
-                  />
-                  <SettingsNumberField
-                    label="Graph Maintenance Interval (Hours)"
-                    description="0 disables scheduled reference-edge backfill."
-                    value={values.schedule.graph_maintenance_interval_hours}
-                    min={0}
-                    max={168}
-                    onChange={(v) =>
-                      form.setValue('schedule.graph_maintenance_interval_hours', v, {
-                        shouldDirty: true,
-                      })
-                    }
-                  />
-                  <SettingsNumberField
-                    label="Similarity Cache TTL (Hours)"
-                    description="How long seeded similarity results stay cached."
-                    value={values.cache.similarity_ttl_hours}
-                    min={1}
-                    max={168}
-                    onChange={(v) =>
-                      form.setValue('cache.similarity_ttl_hours', v, { shouldDirty: true })
-                    }
-                  />
-                </div>
-              </div>
+            {/* The one Discovery limit a user may want. The refresh schedule
+                lives on the Discovery page (settings audit 2026-12-13, G3). */}
+            <SettingsSection title="Limits (Advanced)" defaultOpen={false}>
+              <SettingsNumberField
+                label="Hide suggestions scoring below"
+                description="Discovery drops suggestions under this score (0-100). 0 keeps everything; raise it to hide weak, off-topic matches at the end of the deck."
+                value={values.limits.min_score}
+                min={0}
+                max={100}
+                step={5}
+                onChange={(v) => form.setValue('limits.min_score', v, { shouldDirty: true })}
+              />
             </SettingsSection>
           </SettingsSections>
 

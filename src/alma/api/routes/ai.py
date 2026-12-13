@@ -2,7 +2,6 @@
 
 import sqlite3
 from functools import partial
-from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -12,11 +11,7 @@ from alma.ai.embedding_sources import (
     EMBEDDING_SOURCE_SEMANTIC_SCHOLAR,
     EMBEDDING_SOURCE_UNKNOWN,
 )
-from alma.ai.environment import (
-    activate_dependency_environment,
-    check_packages_in_environment,
-    resolve_dependency_environment,
-)
+from alma.ai.environment import check_packages, runtime_python
 from alma.api.deps import get_current_user, get_db
 from alma.core.db_write import run_write_unit
 from alma.core.operations.activity import record_foreground_action
@@ -44,14 +39,6 @@ class AIConfigureRequest(BaseModel):
     )
     local_model: str | None = Field(
         None, description="Local embedding model key (specter2-base)"
-    )
-    python_env_type: str | None = Field(
-        None,
-        description="Dependency environment type (system, venv, uv, conda, miniconda, miniforge)",
-    )
-    python_env_path: str | None = Field(
-        None,
-        description="Path to dependency environment folder or python executable",
     )
 
 
@@ -109,69 +96,34 @@ def _read_setting(conn: sqlite3.Connection, key: str, default: str = "") -> str:
 
 
 def _build_dependency_setup_suggestions(
-    env_type: str,
     dependencies: dict[str, dict],
-    env_valid: bool,
     provider_name: str,
 ) -> list[str]:
-    """Return actionable setup steps for missing dependencies."""
+    """Return actionable setup steps for packages the backend cannot import.
+
+    ALMa runs from one environment, so every step installs into the Python
+    the backend was started from.
+    """
     missing = [
         pkg
         for pkg, info in dependencies.items()
         if not isinstance(info, dict) or not bool(info.get("installed"))
     ]
     if not missing:
-        return ["All AI dependencies are available in the active environment."]
+        return ["All AI dependencies are available in the backend's Python."]
 
-    suggestions: list[str] = []
-    if not env_valid and env_type != "system":
-        suggestions.append(
-            "Fix the environment path/type first so checks stop falling back to the server environment."
-        )
-
-    provider = (provider_name or "none").strip().lower()
-    # Provider-specific install guidance (more reliable than piecemeal installs).
-    if provider == "local":
-        provider_install_line = "pip install -r requirements-onnx.txt"
-        suggestions.append(
-            "Selected provider is 'local': install the SPECTER2 runtime (ONNX Runtime and tokenizers) in ONE "
-            "command, and put the converted model where ALMA_ONNX_MODEL_DIR points (docs: AI and embeddings)."
-        )
-    else:
-        missing_pkg_list = " ".join(sorted(missing))
-        provider_install_line = f"pip install {missing_pkg_list}"
-
-    if env_type in {"conda", "miniconda", "miniforge"}:
-        suggestions.extend(
-            [
-                "Create a clean env: conda create -n alma-ai python=3.11 -y",
-                "Activate it: conda activate alma-ai",
-                f"Install packages: {provider_install_line}",
-                "Set this env folder in Settings (e.g., <conda_base>/envs/alma-ai).",
-                "Restart backend after install so Python reloads compiled dependencies from this env.",
-            ]
-        )
-    elif env_type == "uv":
-        suggestions.extend(
-            [
-                "Create a clean env: uv venv .venv",
-                "Activate it: source .venv/bin/activate",
-                f"Install packages: uv {provider_install_line}",
-                "Set the .venv folder in Settings.",
-                "Restart backend after install so Python reloads compiled dependencies from this env.",
-            ]
-        )
-    else:
-        suggestions.extend(
-            [
-                "Create a clean env: python -m venv .venv",
-                "Activate it: source .venv/bin/activate",
-                f"Install packages: {provider_install_line}",
-                "Set the .venv folder in Settings.",
-                "Restart backend after install so Python reloads compiled dependencies from this env.",
-            ]
-        )
-    return suggestions
+    if (provider_name or "none").strip().lower() == "local":
+        return [
+            "Selected provider is 'local': install the SPECTER2 runtime (ONNX Runtime and "
+            "tokenizers) into the backend's environment, and put the converted model where "
+            "ALMA_ONNX_MODEL_DIR points (docs: AI and embeddings).",
+            "Install packages: pip install -r requirements-onnx.txt",
+            "Restart the backend so Python loads the new compiled packages.",
+        ]
+    return [
+        f"Install packages into the backend's environment: pip install {' '.join(sorted(missing))}",
+        "Restart the backend so Python loads the new compiled packages.",
+    ]
 
 
 def _feature(
@@ -511,29 +463,6 @@ def _build_s2_backfill_status(conn: sqlite3.Connection, model: str) -> dict:
     }
 
 
-def _infer_env_type_from_path(env_path: str) -> str:
-    """Infer dependency environment type from a configured path."""
-    normalized = (env_path or "").strip()
-    if not normalized:
-        return "system"
-
-    candidate = Path(normalized).expanduser()
-    candidate_str = str(candidate).lower()
-
-    # Strong markers first.
-    if candidate.is_dir():
-        if (candidate / "conda-meta").is_dir():
-            return "conda"
-        if (candidate / "pyvenv.cfg").is_file():
-            return "venv"
-
-    # Heuristic fallback when marker files are unavailable.
-    if any(token in candidate_str for token in ("miniforge", "miniconda", "anaconda", "conda")):
-        return "conda"
-
-    return "venv"
-
-
 def _embedding_source_counts(conn: sqlite3.Connection, model: str) -> dict[str, int]:
     rows = conn.execute(
         f"""
@@ -620,12 +549,7 @@ def _compute_ai_status(db: sqlite3.Connection) -> dict:
     from alma.discovery.semantic_scholar import S2_SPECTER2_MODEL
     from alma.discovery.similarity import get_active_embedding_model
 
-    dependency_env = activate_dependency_environment(db)
-    dependencies, dependency_check_warning = check_packages_in_environment(
-        _DEPENDENCY_PACKAGES,
-        _DIST_NAME_MAP,
-        dependency_env,
-    )
+    dependencies = check_packages(_DEPENDENCY_PACKAGES, _DIST_NAME_MAP)
 
     # Providers
     providers_info = list_available_providers(db)
@@ -877,13 +801,9 @@ def _compute_ai_status(db: sqlite3.Connection) -> dict:
         "features": features,
         "local_model": _read_setting(db, "ai.local_model", DEFAULT_LOCAL_MODEL),
         "dependencies": dependencies,
-        "dependency_environment": dependency_env.as_dict(),
-        "dependency_check_warning": dependency_check_warning,
+        "dependency_environment": runtime_python(),
         "dependency_setup_suggestions": _build_dependency_setup_suggestions(
-            dependency_env.configured_type,
-            dependencies,
-            dependency_env.valid,
-            configured_provider,
+            dependencies, configured_provider
         ),
     }
 
@@ -895,28 +815,6 @@ def ai_configure(
     _user: dict = Depends(get_current_user),
 ) -> dict:
     """Update AI/ML configuration settings and return the updated status."""
-    env_type_updated = body.python_env_type is not None
-    env_path_updated = body.python_env_path is not None
-
-    if env_type_updated or env_path_updated:
-        current_type = _read_setting(db, "ai.python_env_type", "system")
-        current_path = _read_setting(db, "ai.python_env_path", "")
-
-        resolved_path = (body.python_env_path or "").strip() if env_path_updated else current_path
-        inferred_type = _infer_env_type_from_path(resolved_path)
-        resolved_type = (
-            (body.python_env_type or "").strip().lower() if env_type_updated else inferred_type
-        ) or current_type
-
-        env_check = resolve_dependency_environment(resolved_type, resolved_path)
-        if not env_check.valid:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"Invalid dependency environment: {env_check.message} "
-                    "Use a valid folder before saving."
-                ),
-            )
 
     # All settings writes run inside ONE gated unit (writer gate + BEGIN
     # IMMEDIATE + retry). They must stay in one transaction because later
@@ -954,25 +852,6 @@ def ai_configure(
         if body.provider is not None or body.local_model is not None:
             sync_embedding_model(db)
 
-        if env_type_updated or env_path_updated:
-            next_path = (
-                (body.python_env_path or "").strip()
-                if env_path_updated
-                else _read_setting(db, "ai.python_env_path", "")
-            )
-            next_type = (
-                (body.python_env_type or "").strip().lower()
-                if env_type_updated
-                else _infer_env_type_from_path(next_path)
-            )
-            if not next_type:
-                next_type = "system"
-            if next_type == "system":
-                next_path = ""
-
-            upsert_discovery_setting(db, "ai.python_env_type", next_type)
-            upsert_discovery_setting(db, "ai.python_env_path", next_path)
-
     run_write_unit(db, _persist_ai_settings, label="ai_configure")
 
     return ai_status(db=db, _user=_user)
@@ -983,15 +862,15 @@ def recheck_environment(
     db: sqlite3.Connection = Depends(get_db),
     _user: dict = Depends(get_current_user),
 ) -> dict:
-    """Refresh dependency import caches and return current AI status."""
+    """Forget cached imports and the cached status, then return the current AI status.
+
+    Run after installing a package into the backend's environment.
+    """
     import importlib
 
-    from alma.ai.environment import clear_environment_caches
     from alma.core.derived_cache import DERIVED
 
-    clear_environment_caches()
     DERIVED.invalidate(_ai_status_key(db))
-    activate_dependency_environment(db)
     importlib.invalidate_caches()
     return ai_status(db=db, _user=_user)
 

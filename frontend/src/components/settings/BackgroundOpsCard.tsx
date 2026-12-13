@@ -11,6 +11,7 @@ import {
   AsyncButton,
   SettingsCard,
   SettingsNumberField,
+  SettingsSection,
 } from '@/components/settings/primitives'
 import { ConceptCallout } from '@/components/ui/concept-callout'
 import { invalidateQueries } from '@/lib/queryHelpers'
@@ -91,35 +92,38 @@ export function BackgroundOpsCard() {
         floor a sweep stops and the Health page tells you.
       </ConceptCallout>
 
-      <SettingsNumberField
-        label="Wait for idle (minutes)"
-        description="How long the app must be idle before a background sweep may run. 0 = run as soon as nothing else is active."
-        value={idleWaitMinutes}
-        min={0}
-        max={120}
-        onChange={setIdleWaitMinutes}
-      />
+      {/* Not a first-day choice: the defaults yield to you already. */}
+      <SettingsSection title="Advanced" defaultOpen={false}>
+        <SettingsNumberField
+          label="Wait for idle (minutes)"
+          description="How long the app must be idle before a background sweep may run. 0 = run as soon as nothing else is active."
+          value={idleWaitMinutes}
+          min={0}
+          max={120}
+          onChange={setIdleWaitMinutes}
+        />
 
-      <SettingsNumberField
-        label="Reserve API calls for you"
-        description="Calls a background sweep always leaves for your manual operations (OpenAlex daily quota)."
-        value={reservedApiCalls}
-        min={0}
-        max={100000}
-        onChange={setReservedApiCalls}
-      />
+        <SettingsNumberField
+          label="Reserve API calls for you"
+          description="Calls a background sweep always leaves for your manual operations (OpenAlex daily quota)."
+          value={reservedApiCalls}
+          min={0}
+          max={100000}
+          onChange={setReservedApiCalls}
+        />
 
-      <div className="flex justify-end">
-        <AsyncButton
-          type="button"
-          icon={<Save className="h-4 w-4" />}
-          pending={saveMutation.isPending}
-          disabled={!dirty || settingsQuery.isLoading}
-          onClick={() => saveMutation.mutate()}
-        >
-          Save
-        </AsyncButton>
-      </div>
+        <div className="flex justify-end">
+          <AsyncButton
+            type="button"
+            icon={<Save className="h-4 w-4" />}
+            pending={saveMutation.isPending}
+            disabled={!dirty || settingsQuery.isLoading}
+            onClick={() => saveMutation.mutate()}
+          >
+            Save
+          </AsyncButton>
+        </div>
+      </SettingsSection>
     </SettingsCard>
   )
 }

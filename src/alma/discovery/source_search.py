@@ -61,6 +61,9 @@ SOURCE_KEYS = (
     "europe_pmc",
 )
 PREPRINT_SOURCE_KEYS = frozenset({"arxiv", "biorxiv"})
+#: Always on, with no switch (D27 amendment rule 3; owner decision 2026-12-13,
+#: ASK-5). Only External network access stops them.
+CORE_SOURCE_KEYS = frozenset({"openalex", "semantic_scholar", "crossref"})
 def _merge_unique_list(existing: object, incoming: object) -> list:
     merged: list = []
     seen: set[str] = set()
@@ -134,8 +137,14 @@ def _merge_candidate_metadata(best: dict, other: dict) -> dict:
 
 def resolve_source_policy(
     settings: dict[str, str] | None,
+    *,
+    only: frozenset[str] | None = None,
 ) -> dict[str, bool]:
-    """Resolve source enable flags; API identity never supplies rank weight."""
+    """Which sources a search may ask; API identity never supplies rank weight.
+
+    The core sources are always on. The others follow their switch. ``only``
+    narrows one search to a subset (a preprint monitor), never widens it.
+    """
 
     from alma.core.network_policy import network_access_enabled
 
@@ -145,14 +154,14 @@ def resolve_source_policy(
     cfg = settings or {}
     enabled: dict[str, bool] = {}
     for source in SOURCE_KEYS:
+        if source in CORE_SOURCE_KEYS:
+            enabled[source] = True
+            continue
         # An unset switch takes its default from the one Discovery defaults table.
         key = f"sources.{source}.enabled"
-        enabled[source] = _setting_bool(
-            cfg,
-            key,
-            DISCOVERY_SETTINGS_DEFAULTS[key] == "true",
-        )
-
+        enabled[source] = _setting_bool(cfg, key, DISCOVERY_SETTINGS_DEFAULTS[key] == "true")
+    if only is not None:
+        enabled = {source: on and source in only for source, on in enabled.items()}
     return enabled
 
 
@@ -394,6 +403,7 @@ def search_across_sources(
     limit: int,
     from_year: int | None,
     settings: dict[str, str] | None = None,
+    only_sources: frozenset[str] | None = None,
     mode: str = "core",
     temperature: float = 0.28,
     semantic_scholar_mode: str = "interactive",
@@ -437,7 +447,7 @@ def search_across_sources(
         return []
 
     require_network_access("discovery source search")
-    enabled = resolve_source_policy(settings)
+    enabled = resolve_source_policy(settings, only=only_sources)
     if not any(enabled.values()):
         return []
 

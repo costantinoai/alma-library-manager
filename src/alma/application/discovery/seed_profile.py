@@ -32,7 +32,7 @@ from alma.core.sql_helpers import (
 )
 from alma.core.time import utcnow
 from alma.discovery import similarity as sim_module
-from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
+from alma.discovery.defaults import MAX_LENS_BRANCHES
 
 from .branch_identity import (
     FIT_FLOOR_QUANTILE,
@@ -926,13 +926,8 @@ def _candidate_negative_preference_penalty(
     return _clamp(penalty, 0.0, 0.95)
 
 
-def _resolve_branch_temperature(
-    settings: dict[str, str] | None = None,
-    override: float | None = None,
-) -> float:
-    """Branch spread: the lens's own Temperature, else the Recommendation Mode's."""
-    if override is not None:
-        return _clamp(float(override), 0.0, 1.0)
+def _resolve_branch_temperature(settings: dict[str, str] | None = None) -> float:
+    """Branch spread: the Recommendation Mode's, the one control of how far Discovery wanders."""
     return resolve_mode_policy(settings).branch_temperature
 
 
@@ -1393,7 +1388,6 @@ def _build_seed_branches(
     *,
     settings: dict[str, str] | None = None,
     max_branches: int = 6,
-    temperature: float | None = None,
     resolution: float | None = None,
     lens_id: str | None = None,
 ) -> list[dict]:
@@ -1401,7 +1395,7 @@ def _build_seed_branches(
     if not seeds:
         return []
     effective_max = max(2, min(12, int(max_branches or 6)))
-    effective_temp = _resolve_branch_temperature(settings, temperature)
+    effective_temp = _resolve_branch_temperature(settings)
     effective_resolution = _resolve_branch_resolution(resolution)
     vectors = _fetch_seed_embedding_vectors(db, seeds)
     clusters = _cluster_seeds(seeds, vectors, effective_max, effective_resolution)
@@ -1584,24 +1578,12 @@ class BranchPlan(NamedTuple):
     structure: dict[str, Any]
 
 
-def lens_branch_cap(settings: dict[str, str]) -> int:
-    """The ceiling on branches a build keeps, shared by refresh and preview.
-
-    The stored setting is the ceiling: the settings model bounds it by
-    ``MAX_LENS_BRANCHES`` and migration 70 brought older values within it.
-    """
-    return int(
-        settings.get("branches.max_clusters", DISCOVERY_SETTINGS_DEFAULTS["branches.max_clusters"])
-    )
-
-
 def resolve_lens_branches(
     db: sqlite3.Connection,
     lens: dict,
     seeds: list[dict],
     *,
     max_branches: int = 6,
-    temperature: float | None = None,
     resolution: float | None = None,
     rebuild: bool = False,
 ) -> BranchPlan:
@@ -1613,10 +1595,7 @@ def resolve_lens_branches(
     lens_id = str(lens["id"])
     settings = read_settings(db)
     controls = _resolve_lens_branch_controls(lens)
-    effective_temp = _resolve_branch_temperature(
-        settings,
-        temperature if temperature is not None else controls.get("temperature"),
-    )
+    effective_temp = _resolve_branch_temperature(settings)
     effective_resolution = _resolve_branch_resolution(
         resolution if resolution is not None else controls.get("resolution")
     )
@@ -1684,7 +1663,6 @@ def preview_lens_branches(
     lens_id: str,
     *,
     max_branches: int = 6,
-    temperature: float | None = None,
     resolution: float | None = None,
 ) -> dict | None:
     """Read-only view of the exact branch plan a refresh would start from."""
@@ -1696,8 +1674,7 @@ def preview_lens_branches(
         db,
         lens,
         seeds,
-        max_branches=min(max_branches, lens_branch_cap(read_settings(db))),
-        temperature=temperature,
+        max_branches=min(max_branches, MAX_LENS_BRANCHES),
         resolution=resolution,
     )
     built = lens.get("branch_structure") or {}

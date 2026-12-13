@@ -29,7 +29,7 @@ from alma.core.sql_helpers import (
 from alma.core.time import utcnow
 from alma.core.vector_blob import vector_generation
 from alma.discovery import similarity as sim_module
-from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
+from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS, MAX_LENS_BRANCHES
 from alma.discovery.scoring import (
     compute_preference_profile,
     resolve_candidate_topics,
@@ -161,7 +161,6 @@ from .seed_profile import (
     _tokenize_for_keywords,
     _top_preferred_authors,
     _top_profile_terms,
-    lens_branch_cap,
     load_library_preference_inputs,
     preview_lens_branches,
     resolve_lens_branches,
@@ -420,12 +419,11 @@ def _refresh_lens_recommendations(
     # because no fallback exists for a first build and a thread cannot be stopped.
     _log("branches", f"Lens '{lens_name}': resolving branches for {len(seeds)} seeds")
     phase_started = perf_counter()
-    branch_settings = read_settings(db)
     branch_plan = resolve_lens_branches(
         db,
         lens,
         seeds,
-        max_branches=lens_branch_cap(branch_settings),
+        max_branches=MAX_LENS_BRANCHES,
         rebuild=rebuild_branches,
     )
     timings_ms["branch_plan"] = int(round((perf_counter() - phase_started) * 1000))

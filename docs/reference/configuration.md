@@ -52,7 +52,7 @@ and Node environments.
 ### AI
 
 Local SPECTER2 is configured through **Settings → Intelligence → AI
-provider**, including the dependency environment path.
+provider**. Its packages come from the backend's own Python.
 
 ### Slack
 
@@ -175,7 +175,6 @@ Auto-created on first run. The committed example is
   "openalex_email": null,
   "from_year": null,
   "slack_channel": null,
-  "id_resolution_semantic_scholar_enabled": true,
   "id_resolution_scholar_scrape_auto_enabled": false,
   "id_resolution_scholar_scrape_manual_enabled": false
 }
@@ -195,8 +194,8 @@ Settings page.
 | UI surface | Storage |
 |---|---|
 | Settings → External APIs | `.env`, `settings.json` (`openalex_email`), and the secret store |
-| Settings → Intelligence → AI provider | `discovery_settings` keys (`ai.provider`, `ai.local_model`, `ai.python_env_path`, …) |
-| Settings → Discovery weights | `discovery_settings` (`weights.*`, `limits.*`, `sources.*`, `schedule.refresh_*`, `schedule.graph_maintenance_interval_hours`, `cache.*`, `recommendation_mode`) |
+| Settings → Intelligence → AI provider | `discovery_settings` keys (`ai.provider`, `ai.local_model`, …) |
+| Settings → Discovery weights | `discovery_settings` (`weights.*`, `limits.*`, `sources.*`, `schedule.refresh_*`, `recommendation_mode`) |
 | Settings → Discovery weights → Branch behaviour | `discovery_settings` (`branches.*`) |
 | Settings → Discovery weights → Feed monitor defaults | `discovery_settings` (`monitor_defaults.*`) |
 | None, written by jobs | `discovery_settings` (`rotation.*`): the ring position of each rotating network budget, see `core/rotation.py` |

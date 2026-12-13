@@ -2,68 +2,35 @@ import { Globe } from 'lucide-react'
 
 import { type Settings } from '@/api/client'
 import { ConnectionLine } from '@/components/settings/ConnectionStatus'
-import { SettingsCard, SettingsSections, ToggleRow } from '@/components/settings/primitives'
+import { SettingsCard, SettingsSections } from '@/components/settings/primitives'
 import { OpenAlexSection } from '@/components/settings/OpenAlexSection'
 import { SemanticScholarSection } from '@/components/settings/SemanticScholarSection'
-import { Switch } from '@/components/ui/switch'
 
 interface ExternalApisCardProps {
   formData: Settings
   onFormDataChange: (updater: (prev: Settings) => Settings) => void
-  onSave: () => void
-  isSaving: boolean
-  saveSuccess: boolean
 }
 
 /**
  * External APIs panel — the single home for the upstream metadata sources
- * ALMa queries. Replaces the previously separate OpenAlex and Semantic
- * Scholar cards: each is now a collapsible `SettingsSection` so the two
- * connections read as one group with one save scope (the Connections
- * section's "Save connection settings" footer persists both).
+ * ALMa queries. Each is a collapsible `SettingsSection`, saved by the one
+ * "Save connection settings" button of the Connections section. The OpenAlex
+ * section opens by itself while its key or contact address is missing: that is
+ * the one input a new user must not miss.
  *
  * The OpenAlex section hides itself when the active backend isn't OpenAlex
  * (see `OpenAlexSection`), so this panel collapses to just Semantic Scholar
- * in that case.
+ * in that case. Network access lives in the Advanced fold and on Health.
  */
-export function ExternalApisCard({
-  formData,
-  onFormDataChange,
-  onSave,
-  isSaving,
-  saveSuccess,
-}: ExternalApisCardProps) {
+export function ExternalApisCard({ formData, onFormDataChange }: ExternalApisCardProps) {
   return (
     <SettingsCard
       icon={Globe}
       title="External APIs"
-      description="Upstream metadata sources ALMa queries. OpenAlex is the active backend's primary source; Semantic Scholar adds SPECTER2 vectors and paper/author recommendations."
+      description="Upstream metadata sources ALMa queries. OpenAlex is the primary source; Semantic Scholar adds SPECTER2 vectors and paper/author recommendations. Both are always on."
     >
-      <ToggleRow
-        title="External network access"
-        description={
-          formData.network_access_enabled
-            ? 'On — ALMa may contact configured publication APIs and integration transports.'
-            : 'Off — outbound API and Slack calls are blocked at their transports.'
-        }
-        control={
-          <Switch
-            checked={formData.network_access_enabled}
-            onCheckedChange={(checked) =>
-              onFormDataChange((prev) => ({ ...prev, network_access_enabled: checked }))
-            }
-            aria-label="Allow external network access"
-          />
-        }
-      />
       <SettingsSections>
-        <OpenAlexSection
-          formData={formData}
-          onFormDataChange={onFormDataChange}
-          onSave={onSave}
-          isSaving={isSaving}
-          saveSuccess={saveSuccess}
-        />
+        <OpenAlexSection formData={formData} onFormDataChange={onFormDataChange} />
         <SemanticScholarSection formData={formData} onFormDataChange={onFormDataChange} />
       </SettingsSections>
       <div className="space-y-3">
