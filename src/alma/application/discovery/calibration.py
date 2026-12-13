@@ -424,6 +424,6 @@ def ensure_calibration(conn: sqlite3.Connection) -> ScoringCalibration:
     """
     try:
         return _from_envelope(mv.get(conn, CALIBRATION_VIEW_KEY))
-    except Exception as exc:  # noqa: BLE001 — scoring must not die on a calibration hiccup
+    except Exception as exc:  # scoring must not die on a calibration hiccup
         logger.warning("scoring calibration unavailable, scoring uncalibrated: %s", exc)
         return load_calibration(conn)

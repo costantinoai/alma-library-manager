@@ -131,7 +131,7 @@ def absolute_url(raw: str, base_url: str) -> str:
     try:
         resolved = urljoin(base_url, value) if base_url else value
         parts = urlsplit(resolved)
-        parts.port  # noqa: B018 — raises ValueError on a malformed port
+        parts.port  # raises ValueError on a malformed port
     except ValueError:  # "http://[x", ":99999" — a hostile page's malformed link
         return ""
     if parts.scheme not in ("http", "https") or not parts.netloc or "@" in parts.netloc:

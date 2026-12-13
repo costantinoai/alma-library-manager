@@ -842,7 +842,7 @@ def stream_online_sources(
     # NOT reorder the list. A failure here costs the chips, never the list.
     try:
         scored = _personal_fit(db, raw_query, ranked_raw, ranked)
-    except Exception as exc:  # noqa: BLE001 - the ranked list is already out
+    except Exception as exc:  # the ranked list is already out
         logger.warning("Find & Add personal fit failed: %s", exc, exc_info=True)
         yield {"type": "personal_fit_error", "error": str(exc)}
         return

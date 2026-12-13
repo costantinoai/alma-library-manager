@@ -49,7 +49,6 @@ from typing import Any
 from alma.core.author_identity import canonical_author_oid
 from alma.core.author_record import AuthorRecord
 from alma.core.db_write import (
-    NestedWriteUnitError,
     commit_unless_gated,
     gate_held_by_current_thread,
     write_in_timed_sections,
@@ -255,8 +254,8 @@ def refresh_author_centroid(
     Returns True when a row was written (author had ≥1 embedded paper),
     False otherwise. Safe to call during hot paths — fails silently if
     numpy is unavailable or the tables are missing. One author only: a batch
-    goes through :func:`refresh_centroids_for_papers`, which computes first
-    and writes in one short section.
+    goes through :func:`refresh_centroids_after_write`, which computes first
+    and writes in short sections.
 
     Owns its write window: called with the writer gate free, it reads and
     averages with the gate free and writes in one short section (release audit
@@ -276,7 +275,7 @@ def refresh_author_centroid(
 
 CENTROID_WRITE_CHUNK_AUTHORS = 100
 """Most author centroids one write section stores, and the batch size above
-which :func:`refresh_centroids_for_papers` writes in chunks.
+which :func:`_refresh_centroids_for_oids` writes in chunks.
 
 Every co-author of an embedded paper keeps a centroid ("keep all, cap big
 papers", from the offline Discovery evaluation). A consortium paper
@@ -284,54 +283,6 @@ lists thousands of authors (2,932 on one), so its centroids are computed and
 written a chunk at a time: the gate is held for one chunk's upserts, never for
 the whole author list.
 """
-
-
-def refresh_centroids_for_papers(
-    conn: sqlite3.Connection,
-    paper_ids: list[str],
-    *,
-    model: str | None = None,
-) -> int:
-    """Recompute the centroid of every author of these papers.
-
-    Call this after a batch `publication_embeddings` insert, after the vector
-    write section, so the cached centroids stay in lock-step with the embedding
-    corpus. Returns the count of centroids updated. The authors are coalesced
-    over the batch: one compute per author, however many of the papers list them.
-
-    Owns its write window (golden rule 1): every centroid is read and averaged
-    with the writer gate free, then stored in a short section. Up to
-    :data:`CENTROID_WRITE_CHUNK_AUTHORS` authors that is one section; a larger
-    batch (a consortium paper) computes and writes one chunk at a time, each
-    chunk its own section. Do not wrap it in a section: that would hold the gate
-    across the whole batch again (7.6 s in 117 item 5e) and raises
-    ``NestedWriteUnitError``.
-    """
-
-    if not paper_ids:
-        return 0
-    if gate_held_by_current_thread():
-        raise NestedWriteUnitError(
-            "refresh_centroids_for_papers opens its own short write section; "
-            "call it after your unit, not inside it"
-        )
-    placeholders = ",".join("?" * len(paper_ids))
-    try:
-        rows = conn.execute(
-            f"""
-            SELECT DISTINCT lower(trim(openalex_id)) AS oid
-            FROM publication_authors
-            WHERE paper_id IN ({placeholders})
-              AND COALESCE(TRIM(openalex_id), '') <> ''
-            """,
-            paper_ids,
-        ).fetchall()
-    except sqlite3.OperationalError as exc:
-        if not is_missing_table(exc):
-            raise
-        return 0
-    resolved = _centroid_model(conn, model)
-    return _refresh_centroids_for_oids(conn, {str(row["oid"]) for row in rows if row["oid"]}, model=resolved)
 
 
 def _refresh_centroids_for_oids(conn: sqlite3.Connection, author_oids: set[str], *, model: str) -> int:
@@ -1143,7 +1094,7 @@ def seed_papers_for_author(
         page = openalex_client.fetch_works_page_for_author(
             oid_norm, per_page=_SEED_SCAN_PER_PAGE, sort="cited_by_count:desc"
         )
-    except Exception as exc:  # noqa: BLE001 — seeding never raises on upstream failure
+    except Exception as exc:  # seeding never raises on upstream failure
         # RETRYABLE: no seed attempt is recorded, so the author stays pending
         # with the cause in the summary.
         logger.warning("seed: OpenAlex works fetch failed for %s: %s", oid_norm, exc)
@@ -1260,7 +1211,7 @@ def seed_papers_for_author(
                 sort="cited_by_count:desc",
                 cursor=next_cursor,
             )
-        except Exception as exc:  # noqa: BLE001 — keep what landed; not terminal
+        except Exception as exc:  # keep what landed; not terminal
             # `catalogue_walked` stays False, so the outcome below is retryable.
             logger.warning(
                 "seed: OpenAlex page %d failed for %s: %s", pages_read + 1, oid_norm, exc
@@ -1329,7 +1280,7 @@ def seed_papers_for_author(
         summary["centroid_updated"] = refresh_author_centroid(
             conn, oid_norm, model=semantic_scholar.S2_SPECTER2_MODEL
         )
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         logger.warning("seed: centroid refresh failed for %s: %s", oid_norm, exc)
 
     return summary
@@ -1532,7 +1483,6 @@ __all__ = [
     "refresh_author_centroid",
     "refresh_centroids_after_write",
     "take_centroid_refresh_counts",
-    "refresh_centroids_for_papers",
     "seed_papers_for_author",
     "count_local_papers_for_author",
     "SEED_TARGET_PAPERS",

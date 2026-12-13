@@ -461,8 +461,3 @@ def admit_maintenance_continue(user_facing_active: int, *, app_idle: bool) -> tu
     if not app_idle:
         return (False, "app not idle yet")
     return (True, "continue")
-
-
-DESTRUCTIVE_NAMESPACES: frozenset[str] = frozenset(
-    ns for ns, p in JOB_POLICIES.items() if p.destructive
-)

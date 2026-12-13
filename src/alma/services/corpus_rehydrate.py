@@ -1559,8 +1559,11 @@ def run_corpus_metadata_rehydration(
             sink=_yield_sink,
         )
 
-        def is_cancellation_requested(_jid: str) -> bool:  # noqa: F811 - intentional wrap
+        def _cancel_or_yield(_jid: str) -> bool:
             return _bg_check()
+
+        # Every phase below reads the wrapped check under the caller's name.
+        is_cancellation_requested = _cancel_or_yield
 
         # Phase 0: identifier resolution for title-only papers. Runs
         # FIRST because a successful resolution lands an openalex_id /

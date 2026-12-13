@@ -1045,7 +1045,7 @@ def _run_check(connection: Connection, reading: Reading, stamp: str | None) -> d
         outcome = dict(connection.check(reading))  # type: ignore[misc]
     except NetworkAccessDisabledError as exc:
         outcome = {"ok": None, "message": str(exc)}
-    except Exception as exc:  # noqa: BLE001 - an external boundary reports, never raises
+    except Exception as exc:  # an external boundary reports, never raises
         logger.warning("Check of %s did not finish: %s", connection.id, redact_sensitive_text(str(exc)))
         outcome = {"ok": None, "message": f"The check did not finish: {exc}"}
     outcome = {key: _clean(value) for key, value in outcome.items()}

@@ -30,7 +30,7 @@ class PluginRegistry:
 
     def __init__(self, manifests: tuple[PluginManifest, ...] | None = None):
         self._fixed = manifests
-        self._manifests  # noqa: B018 -- a duplicate id should fail at construction
+        self._manifests  # a duplicate id should fail at construction
 
     @property
     def _manifests(self) -> tuple[PluginManifest, ...]:

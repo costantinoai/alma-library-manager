@@ -172,7 +172,7 @@ class _PaperStats:
 class AuthorSignalContext:
     """Shared, batch-loaded inputs for computing many author signals cheaply.
 
-    Build once via :func:`build_author_signal_context`, then call
+    Build once via :func:`cached_author_signal_context`, then call
     :meth:`signal_for` per author. ``centroid_by_oid`` and
     ``neighborhood_by_oid`` start empty; callers that want the similarity /
     neighborhood components populate them for the OpenAlex IDs they care about
@@ -219,8 +219,7 @@ class AuthorSignalContext:
             if not wanted:
                 return
             try:
-                import numpy as np  # noqa: F401  (presence check; used in decode)
-
+                # The decoder imports numpy, so a missing numpy fails here.
                 from alma.core.vector_blob import decode_vector
             except ImportError:
                 self._centroids_loaded.update(wanted)
@@ -262,7 +261,7 @@ class AuthorSignalContext:
         """Populate ``neighborhood_by_oid`` for the whole corpus, once.
 
         Lazy by design: the graph relations are NOT loaded by
-        :func:`build_author_signal_context` (so a caller that doesn't render
+        :func:`_build_stable_author_signal_context` (so a caller that doesn't render
         the neighborhood component never pays for them). The corrected queries
         ride the schema indexes, so a single corpus-wide pass is a few
         milliseconds — cheaper and simpler than per-oid scoping, and the result
@@ -708,13 +707,6 @@ def _load_neighborhood(db: sqlite3.Connection) -> dict[str, float]:
         if value > 0:
             out[oid] = value
     return out
-
-
-def build_author_signal_context(db: sqlite3.Connection) -> AuthorSignalContext:
-    """Load the shared inputs needed to compute author signals in batch."""
-    ctx = _build_stable_author_signal_context(db)
-    projected = cached_projected_feedback_profile(db)
-    return replace(ctx, projected_author=projected.author, projected_author_name=projected.author_name)
 
 
 def _build_stable_author_signal_context(db: sqlite3.Connection) -> AuthorSignalContext:

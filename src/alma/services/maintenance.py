@@ -2505,31 +2505,6 @@ def describe_task(
     }
 
 
-def estimate_task(
-    conn: sqlite3.Connection,
-    task: MaintenanceTask,
-    health_payload: dict[str, Any],
-    *,
-    params: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Recompute just the pending count + ETA for chosen ``params`` (e.g. a
-    different scope), so the UI can refresh the ETA live without re-listing
-    every operation."""
-    budget = _task_budget(
-        conn,
-        task,
-        health_payload=health_payload,
-        params=params,
-    )
-    return {
-        "key": task.key,
-        "params": budget["params"],
-        "candidates_pending": budget["candidates_pending"],
-        "eta": budget["eta"],
-        "quota": budget["quota"],
-    }
-
-
 def background_api_budget(conn: sqlite3.Connection) -> dict[str, Any]:
     """Live external-API budget + last credit-limit abort, for the Health card
     (task 37 B/C).

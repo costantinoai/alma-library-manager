@@ -59,20 +59,6 @@ def _db_path() -> str:
     return str(get_db_path())
 
 
-def normalize_author_id(raw_id: str | None) -> str | None:
-    """Normalize an OpenAlex author ID to bare canonical form (``A1234567890``).
-
-    Delegates to the single canonical normalizer (43.4). This weak local copy
-    used to only strip the two URL prefixes — no case-fold, no bare
-    ``openalex.org/`` strip, no ``%3A`` repair — so an under-normalized id could
-    reach ``POST /authors`` and later spawn a duplicate profile. Returns ``None``
-    for empty/invalid input (this call site's strict contract).
-    """
-    from alma.core.utils import normalize_openalex_id
-
-    return normalize_openalex_id(raw_id) or None
-
-
 # API key for authentication (None or empty = no auth required)
 _api_key_raw = os.getenv("API_KEY", "")
 API_KEY = _api_key_raw.strip() if _api_key_raw else None

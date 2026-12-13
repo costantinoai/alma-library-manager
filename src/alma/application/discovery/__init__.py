@@ -138,7 +138,6 @@ from .seed_profile import (
     _KEYWORD_STOP_WORDS,
     _attach_signal_scores_to_seeds,
     _build_recent_win_queries,
-    _build_seed_branches,
     _build_topic_keyword_cold_start_summary,
     _candidate_negative_preference_penalty,
     _cluster_seed_papers_lexical,

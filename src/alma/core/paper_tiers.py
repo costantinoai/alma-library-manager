@@ -19,7 +19,7 @@ What lives here, and nowhere else:
   migration);
 - the SQL predicates: :func:`full_tier_sql` and :func:`maintained_paper_sql`
   (standalone AND full: the universe of every upkeep selector and Health count);
-- the read API for ledger 108: :func:`tiers_of`, :func:`light_papers_for_author`;
+- the read API for ledger 108: :func:`light_papers_for_author`;
 - the one promotion writer: :func:`promote_to_full`, called by the owner of
   each event (follow: ``followed_authors.apply_follow_state``; save:
   ``library.add_to_library``; Inbox capture: ``paper_actions.promote_to_inbox``;
@@ -117,19 +117,6 @@ def maintained_paper_sql(alias: str = "p") -> str:
 # ---------------------------------------------------------------------------
 # Read API (ledger 108)
 # ---------------------------------------------------------------------------
-
-
-def tiers_of(conn: sqlite3.Connection, paper_ids: Iterable[str]) -> dict[str, Tier]:
-    """Tier of each known paper id. Unknown ids are absent from the result."""
-    ids = normalize_id_list(list(paper_ids))
-    out: dict[str, Tier] = {}
-    for chunk in chunked(ids, _CHUNK):
-        for row in conn.execute(
-            f"SELECT id, ingest_tier FROM papers WHERE id IN ({_placeholders(chunk)})",
-            chunk,
-        ):
-            out[str(row[0])] = str(row[1])  # type: ignore[assignment]
-    return out
 
 
 def light_papers_for_author(conn: sqlite3.Connection, author_openalex_id: str | None) -> list[str]:

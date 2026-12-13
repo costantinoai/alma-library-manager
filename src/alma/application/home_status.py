@@ -44,10 +44,6 @@ logger = logging.getLogger(__name__)
 FEED_STALE_AFTER = timedelta(days=2)
 #: Lenses are refreshed deliberately, not nightly, so the bar is a week.
 LENS_STALE_AFTER = timedelta(days=7)
-#: Papers with a vector but no place on the map, as a share of the embedded set,
-#: before the map is worth complaining about.
-MAP_GAP_TOLERANCE_PCT = 5.0
-
 PillState = Literal["ok", "warning", "failed", "running", "unknown", "off"]
 PillTier = Literal["always", "problem"]
 

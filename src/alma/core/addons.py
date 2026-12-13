@@ -502,7 +502,7 @@ def footprint(conn: sqlite3.Connection, addon_id: str) -> dict[str, Any]:
         {
             "name": table,
             # Table names come from the manifest and pass `_SQL_NAME`.
-            "rows": int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]),  # noqa: S608
+            "rows": int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]),
         }
         for table in addon.tables
         if table in existing
@@ -524,7 +524,7 @@ def footprint(conn: sqlite3.Connection, addon_id: str) -> dict[str, Any]:
                 "table": rows.table,
                 "rows": int(
                     conn.execute(
-                        f"SELECT COUNT(*) FROM {rows.table} WHERE {rows.where}",  # noqa: S608
+                        f"SELECT COUNT(*) FROM {rows.table} WHERE {rows.where}",
                         rows.params,
                     ).fetchone()[0]
                 ),
@@ -545,7 +545,7 @@ def drop_tables(conn: sqlite3.Connection, addon_id: str) -> list[str]:
     dropped = []
     for table in addon.tables:
         if table in existing:
-            conn.execute(f"DROP TABLE {table}")  # noqa: S608 -- manifest, `_SQL_NAME`
+            conn.execute(f"DROP TABLE {table}")  # manifest, `_SQL_NAME`
             dropped.append(table)
     delete_discovery_settings(conn, schema_key(addon_id))
     return dropped
@@ -556,7 +556,7 @@ def delete_core_rows(conn: sqlite3.Connection, addon_id: str) -> dict[str, int]:
     addon = get(addon_id)
     deleted = {
         rows.label: conn.execute(
-            f"DELETE FROM {rows.table} WHERE {rows.where}",  # noqa: S608 -- manifest
+            f"DELETE FROM {rows.table} WHERE {rows.where}",  # manifest
             rows.params,
         ).rowcount
         for rows in addon.core_rows

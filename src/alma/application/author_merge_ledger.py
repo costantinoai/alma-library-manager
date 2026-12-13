@@ -240,7 +240,7 @@ def _restore_primary_fields(db: sqlite3.Connection, snapshot: dict[str, Any]) ->
     ]
     if changed:
         db.execute(
-            f"UPDATE authors SET {', '.join(f'{field} = ?' for field in changed)} WHERE id = ?",  # noqa: S608
+            f"UPDATE authors SET {', '.join(f'{field} = ?' for field in changed)} WHERE id = ?",
             [*(before.get(field) for field in changed), primary_id],
         )
 
@@ -292,14 +292,14 @@ def undo_author_merge(db: sqlite3.Connection, merge_id: str) -> dict:
     for start in range(0, len(moved), 400):
         chunk = moved[start:start + 400]
         db.execute(
-            f"UPDATE OR IGNORE publication_authors SET openalex_id = ? "  # noqa: S608
+            f"UPDATE OR IGNORE publication_authors SET openalex_id = ? "
             f"WHERE lower(openalex_id) = lower(?) AND paper_id IN ({','.join('?' for _ in chunk)})",
             (alt_oid, primary_oid, *chunk),
         )
     for authorship in snapshot["dropped_authorships"]:
         columns = list(authorship)
         db.execute(
-            f"INSERT OR IGNORE INTO publication_authors ({', '.join(columns)}) "  # noqa: S608
+            f"INSERT OR IGNORE INTO publication_authors ({', '.join(columns)}) "
             f"VALUES ({', '.join('?' for _ in columns)})",
             list(authorship.values()),
         )
@@ -348,7 +348,7 @@ def undo_author_merge(db: sqlite3.Connection, merge_id: str) -> dict:
     for item in snapshot.get("feed_dropped", []):
         columns = list(item)
         db.execute(
-            f"INSERT OR IGNORE INTO feed_items ({', '.join(columns)}) "  # noqa: S608
+            f"INSERT OR IGNORE INTO feed_items ({', '.join(columns)}) "
             f"VALUES ({', '.join('?' for _ in columns)})",
             list(item.values()),
         )

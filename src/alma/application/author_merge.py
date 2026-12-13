@@ -484,7 +484,7 @@ def _carried_follow(
         return None
     placeholders = ",".join("?" for _ in alt_ids)
     rows = db.execute(
-        f"SELECT is_owner FROM followed_authors WHERE author_id IN ({placeholders})",  # noqa: S608
+        f"SELECT is_owner FROM followed_authors WHERE author_id IN ({placeholders})",
         alt_ids,
     ).fetchall()
     if not rows:

@@ -775,52 +775,6 @@ def _load_active_statuses_from_db(operation_key: str) -> list[dict]:
         return []
 
 
-def _load_job_logs_from_db(job_id: str, limit: int = 100) -> list[dict]:
-    try:
-        conn = _activity_conn()
-        try:
-            rows = conn.execute(
-                """
-                SELECT job_id, timestamp, level, step, message, data_json
-                FROM operation_logs
-                WHERE job_id = ?
-                ORDER BY id DESC
-                LIMIT ?
-                """,
-                (job_id, max(1, min(limit, 500))),
-            ).fetchall()
-            out: list[dict] = []
-            for r in reversed(rows):
-                data = {}
-                if r["data_json"]:
-                    try:
-                        parsed = json.loads(r["data_json"])
-                        if isinstance(parsed, dict):
-                            data = parsed
-                    except ValueError:
-                        logger.warning(
-                            "Log row of %s has unreadable data_json; shown without data",
-                            r["job_id"],
-                        )
-                out.append(
-                    {
-                        "job_id": r["job_id"],
-                        "timestamp": r["timestamp"],
-                        "level": r["level"],
-                        "step": r["step"],
-                        "message": redact_sensitive_text(r["message"] or ""),
-                        "data": redact_sensitive_data(data),
-                    }
-                )
-            return out
-        finally:
-            conn.close()
-    except sqlite3.OperationalError as exc:
-        if not is_missing_table(exc):
-            raise
-        return []
-
-
 def _load_job_logs_page_from_db(
     job_id: str,
     *,

@@ -68,7 +68,7 @@ def merged_author_redirects(conn: sqlite3.Connection) -> dict[str, str]:
             JOIN authors author ON author.id = alias.primary_author_id
             WHERE alias.source IN ({marks})
               AND COALESCE(TRIM(author.openalex_id), '') <> ''
-            """,  # noqa: S608 — placeholders only
+            """,  # placeholders only
             MERGED_ALIAS_SOURCES,
         ).fetchall()
     except sqlite3.OperationalError as exc:

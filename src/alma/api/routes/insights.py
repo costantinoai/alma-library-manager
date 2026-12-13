@@ -29,7 +29,7 @@ from alma.core.sql_helpers import standalone_paper_sql, table_exists
 from alma.core.time import utcnow
 from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
 from alma.discovery.source_search import PREPRINT_SOURCE_KEYS
-from alma.services import health as health_service  # noqa: F401 — registers the health:corpus MV
+from alma.services import health as health_service
 
 logger = logging.getLogger(__name__)
 

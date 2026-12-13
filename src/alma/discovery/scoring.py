@@ -441,20 +441,6 @@ def compute_preference_profile(
     }
 
 
-def _normalize_weights(weights: dict[str, float]) -> dict[str, float]:
-    """Scale weight dict so the maximum absolute value is 1.0.
-
-    Preserves relative rankings and sign (for negative weights from
-    dismissed papers). Returns empty dict unchanged.
-    """
-    if not weights:
-        return weights
-    max_abs = max(abs(v) for v in weights.values())
-    if max_abs <= 0:
-        return weights
-    return {k: v / max_abs for k, v in weights.items()}
-
-
 def _incorporate_feedback(
     conn: sqlite3.Connection, verdicts: dict[str, float]
 ) -> tuple[Any, Any]:

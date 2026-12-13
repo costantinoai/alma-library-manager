@@ -1798,7 +1798,7 @@ def _validated_manual_identifiers(
               AND id != ?
               AND COALESCE(status, 'active') != 'removed'
             LIMIT 1
-            """,  # noqa: S608 — column comes from the literal tuple above
+            """,  # column comes from the literal tuple above
             (value, author_id),
         ).fetchone()
         if owner:
@@ -1839,7 +1839,7 @@ def _release_from_removed(db: sqlite3.Connection, author_id: str, clean: dict[st
                 f"""
                 UPDATE authors SET {column} = NULL
                 WHERE lower(trim({column})) = lower(?) AND id != ? AND status = 'removed'
-                """,  # noqa: S608 — column comes from the literal tuple above
+                """,  # column comes from the literal tuple above
                 (value, author_id),
             )
 
@@ -2172,7 +2172,7 @@ def resolve_merge_conflict(
             _release_from_removed(db, str(row["primary_author_id"]), {"orcid": new_value})
         if target_field is not None:
             db.execute(
-                f"UPDATE authors SET {target_field} = ? WHERE id = ?",  # noqa: S608 — allowlist above
+                f"UPDATE authors SET {target_field} = ? WHERE id = ?",  # allowlist above
                 (new_value, row["primary_author_id"]),
             )
         db.execute(
@@ -2226,7 +2226,7 @@ def not_same_person(
     known = {
         row["id"]
         for row in db.execute(
-            f"SELECT id FROM authors WHERE id IN ({placeholders})",  # noqa: S608 — placeholders only
+            f"SELECT id FROM authors WHERE id IN ({placeholders})",  # placeholders only
             (author_id, *alt_ids),
         ).fetchall()
     }

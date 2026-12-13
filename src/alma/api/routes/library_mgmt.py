@@ -446,7 +446,7 @@ def _run_reset(job_id: str) -> dict:
         with write_section(conn, label="library reset clear-tables"):
             for table in (*_RESET_TABLES, *addons.data_tables()):
                 if table in existing_tables:
-                    conn.execute(f"DELETE FROM {table}")  # noqa: S608 -- hardcoded allowlist
+                    conn.execute(f"DELETE FROM {table}")  # hardcoded allowlist
                     tables_cleared.append(table)
     finally:
         conn.close()
@@ -521,7 +521,7 @@ def reset_embeddings(
                 continue
             count_row = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
             count = int(count_row[0] if count_row else 0)
-            conn.execute(f"DELETE FROM {table}")  # noqa: S608 — hardcoded allowlist
+            conn.execute(f"DELETE FROM {table}")  # hardcoded allowlist
             cleared[table] = count
         return cleared
 

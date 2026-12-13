@@ -57,7 +57,7 @@ def identifier_owner(db: sqlite3.Connection, column: str, value: str, author_id:
     if column not in IDENTIFIER_COLUMNS:
         raise ValueError(f"not an identifier column: {column}")
     row = db.execute(
-        f"SELECT id FROM authors WHERE lower(trim({column})) = lower(?) AND id != ? LIMIT 1",  # noqa: S608 (fixed set)
+        f"SELECT id FROM authors WHERE lower(trim({column})) = lower(?) AND id != ? LIMIT 1",  # fixed set
         (value, author_id),
     ).fetchone()
     return (row["id"] if isinstance(row, sqlite3.Row) else row[0]) if row else None
@@ -94,7 +94,7 @@ def claim_record_identifiers(db: sqlite3.Connection, author_id: str, record: Aut
     fields = _record_identifier_fields(db, author_id, record)
     if fields:
         sets = ", ".join(f"{column} = COALESCE(NULLIF(TRIM({column}), ''), ?)" for column, _ in fields)
-        db.execute(f"UPDATE authors SET {sets} WHERE id = ?", [v for _, v in fields] + [author_id])  # noqa: S608
+        db.execute(f"UPDATE authors SET {sets} WHERE id = ?", [v for _, v in fields] + [author_id])
     return [column for column, _ in fields]
 
 

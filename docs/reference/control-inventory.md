@@ -393,7 +393,6 @@ Registered in `setup_scheduler`. Network jobs also pass `scheduled_network_refus
 | `_PROJECTED_FEEDBACK_CAP` | `src/alma/discovery/scoring.py` | `0.6` | `measure_candidate` | Bound on the structured feedback adjustment. | Signal impact report. | nowhere | live |
 | `_FEEDBACK_SEMANTIC_SHARE` | `src/alma/discovery/scoring.py` | `0.6` | `measure_candidate` | Split of Feedback between the semantic and structured estimates. | Signal impact report. | nowhere | live |
 | `TITLE_FALLBACK_TOPIC_SCORE` | `src/alma/discovery/scoring.py` | `0.3` | `resolve_candidate_topics` | Weight of title words when a paper has no topics. | no measure | nowhere | live |
-| `TOPIC_SIGNAL_MIN_SCORE` | `src/alma/core/topics.py` | `0.2` | `topic_confidence_sql`, `topic_signal_relevance` | Weakest topic row allowed to affect ranking. | no measure | nowhere | live |
 | `DEFAULT_TOPIC_SCORE` | `src/alma/core/topics.py` | `0.5` | `compute_preference_profile`, `topic_relevance` | Relevance of a topic row with no stored score. | no measure | nowhere | live |
 | `RRF_K` | `src/alma/core/scoring_math.py` | `60` | `rrf_weight`, `rrf_score_normalized` | Rank fusion smoothing. Higher flattens the gap between ranks. | no measure | nowhere | live |
 | `CITATION_CURVE_E_INF` | `src/alma/core/scoring_math.py` | `2.95` | `expected_log_citations`, `impact_for_age` | Plateau of the expected log1p citation count by age, about 18 citations: what an old paper needs to read 0.5 on "Citations for its age". Higher reads every old paper as less cited for its age. | no measure in ALMa. Fitted in ledger 109 on OpenAlex `counts_by_year` of 3,052 papers; refit the same way. | nowhere | live |
@@ -504,8 +503,8 @@ Registered in `setup_scheduler`. Network jobs also pass `scheduled_network_refus
 <!-- inventory: constant -->
 | Control | Defined in | Default | Read by | Controls | Calibrate | Exposed | Status |
 |---|---|---|---|---|---|---|---|
-| `_EVENT_HALF_LIFE_DAYS` | `src/alma/application/signal_projection.py` | `180.0` | `compute_paper_signal_map`, `load_projected_paper_signals` | Half-life of feedback. The real decay behind the two no-op decay settings. | Signal impact report `tuning` drift. | nowhere | live |
-| `_EVENT_MAX_AGE_DAYS` | `src/alma/application/signal_projection.py` | `730.0` | `compute_paper_signal_map`, `load_projected_paper_signals` | Oldest feedback counted. | Signal impact report. | nowhere | live |
+| `_EVENT_HALF_LIFE_DAYS` | `src/alma/application/signal_projection.py` | `180.0` | `compute_paper_signal_map`, `cached_projected_paper_signals` | Half-life of feedback. The real decay behind the two no-op decay settings. | Signal impact report `tuning` drift. | nowhere | live |
+| `_EVENT_MAX_AGE_DAYS` | `src/alma/application/signal_projection.py` | `730.0` | `compute_paper_signal_map`, `cached_projected_paper_signals` | Oldest feedback counted. | Signal impact report. | nowhere | live |
 | `SKIP_VERDICT` | `src/alma/application/signal_projection.py` | `-0.05` | `load_paper_verdict_sources` (step 6) | Verdict of a paper whose only statement is a skip: a card seen and left with no action (a Discovery deck replaced, or the next Feed visit). A tenth of a Dislike, and a tenth of its weight as a negative taste document. The lowest rung: every other statement wins; time-decayed like an event; no label for the weight learner. | no measure | nowhere | live |
 | `_POSITION_WEIGHTS` | `src/alma/application/signal_projection.py` | `{'first': 1.25, 'last': 1.25, 'corresponding': 1.35}` | `_project_authors` | Extra credit to lead authors. | no measure | nowhere | live |
 | `ACTION_RATINGS` | `src/alma/application/paper_actions.py` | `{'add': 3, 'like': 4, 'love': 5, 'dislike': 1}` | `apply_valence` | Rating each action writes. | no measure | nowhere | live |
@@ -674,7 +673,7 @@ Registered in `setup_scheduler`. Network jobs also pass `scheduled_network_refus
 | `DOWNLOAD_DEADLINE` | `src/alma/application/pdfs/download.py` | `180.0` | `download_candidate` | Time budget of one candidate. | PDF attempts in Activity. | nowhere | live |
 | `HTML_HOP_LINKS` | `src/alma/application/pdfs/download.py` | `3` | `_follow_landing_page` | PDF links followed from a landing page. | PDF attempts in Activity. | nowhere | live |
 | `MIN_PDF_BYTES` | `src/alma/application/pdfs/verify.py` | `10000` | `download_candidate` | Files below this are rejected. | PDF attempts in Activity. | nowhere | live |
-| `VERIFY_PAGES` | `src/alma/application/pdfs/verify.py` | `2` | `read_facts` | Pages read to identify a PDF. | PDF attempts in Activity. | nowhere | live |
+| `VERIFY_PAGES` | `src/alma/application/pdfs/verify.py` | `2` | `inspect_pdf` | Pages read to identify a PDF. | PDF attempts in Activity. | nowhere | live |
 | `_TOKEN_CONTAINMENT` | `src/alma/application/pdfs/verify.py` | `0.8` | `title_matches` | Share of title words a PDF must contain. | Right PDFs rejected means lower. | nowhere | live |
 | `ORPHAN_GRACE_SECONDS` | `src/alma/application/pdfs/store.py` | `3600` | `prune_orphan_files` | Age before an unreferenced file may be pruned. | no measure | nowhere | live |
 | `STAGING_TTL_SECONDS` | `src/alma/application/pdfs/store.py` | `24 * 3600` | `prune_orphan_files` | How long a staged upload waits. | no measure | nowhere | live |

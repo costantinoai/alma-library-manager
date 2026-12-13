@@ -107,7 +107,7 @@ class RateEstimate:
     """A binomial rate with its sample size and Wilson uncertainty band.
 
     Carries enough to render "12/40 (30%, 95% CI 18–45%)" and to gate advice:
-    :meth:`confidently_above` / :meth:`confidently_below` require BOTH a
+    :meth:`confidently_above` requires BOTH a
     sufficient sample AND the conservative Wilson bound to clear the threshold,
     so a lucky 2-of-2 can never trigger a "boost" verdict.
     """
@@ -131,10 +131,6 @@ class RateEstimate:
     def confidently_above(self, threshold: float) -> bool:
         """Sufficient sample AND even the lower CI bound beats ``threshold``."""
         return self.sufficient and self.ci[0] >= threshold
-
-    def confidently_below(self, threshold: float) -> bool:
-        """Sufficient sample AND even the upper CI bound is under ``threshold``."""
-        return self.sufficient and self.ci[1] <= threshold
 
 
 @dataclass(frozen=True)

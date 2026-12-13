@@ -313,7 +313,7 @@ still depends on enough recommendations being persisted with `branch_id`.
 
 #### How branches are built
 
-`_build_seed_branches` runs at a build, which is not every refresh:
+`resolve_lens_branches` builds the branches at a build, which is not every refresh:
 
 1. **Cluster the seeds.** When ≥ 4 of the lens's seed papers carry a
    SPECTER2 vector, they are reduced with UMAP and clustered with

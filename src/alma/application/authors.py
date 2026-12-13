@@ -3695,7 +3695,7 @@ def seed_thin_suggestion_authors(
             attempted += 1
             try:
                 result = seed_papers_for_author(conn, openalex_id, parent_job_id=job_id_of(ctx))
-            except Exception as exc:  # noqa: BLE001 — one author must not sink the batch
+            except Exception as exc:  # one author must not sink the batch
                 logger.warning("suggestion seed failed for %s (%s): %s", name, openalex_id, exc)
                 summary["failures"] += 1
                 log_job_step(ctx, "seed_failed", f"{name}: {type(exc).__name__}: {exc}")

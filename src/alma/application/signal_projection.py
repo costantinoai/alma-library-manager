@@ -581,7 +581,7 @@ def compute_paper_signal_map(
 ) -> dict[str, float]:
     """Each standalone paper's current verdict (:func:`load_paper_verdicts`).
 
-    Both the discovery signal fan-out (:func:`load_projected_paper_signals`),
+    Both the discovery signal fan-out (:func:`cached_projected_paper_signals`),
     the feedback centroid, the negative taste documents and the Insights
     outcome projection (:mod:`alma.application.recommendation_outcomes`)
     consume THIS map, so "positive"/"negative" means the same thing everywhere.
@@ -671,36 +671,6 @@ def _build_standalone_verdict_sources(
         )
     }
     return {paper_id: source for paper_id, source in sources.items() if paper_id in standalone_ids}
-
-
-def load_projected_paper_signals(
-    db: sqlite3.Connection,
-    *,
-    half_life_days: float = _EVENT_HALF_LIFE_DAYS,
-    max_age_days: float = _EVENT_MAX_AGE_DAYS,
-    author_only: bool = False,
-) -> ProjectedPaperSignals:
-    """Load paper feedback and project it onto adjacent ranking signals.
-
-    Each paper enters with its one current verdict
-    (:func:`compute_paper_signal_map`: its events, else its rating, else a
-    legacy recommendation action). The downstream per-paper projections
-    (authors / topics / venues / keywords / tags / semantic / citation
-    neighbours) fan out automatically; no per-source duplication.
-
-    ``author_only`` skips the paper/topic/venue/tag/semantic/citation
-    projections and computes ONLY the author + author-name maps. The
-    semantic-neighbour pass is an O(seeds × embedded-papers) numpy loop
-    (~0.7s on a few-thousand-paper corpus), so a caller that consumes
-    only ``.author`` / ``.author_name`` (the author signal) should not pay
-    for the paper-level fan-out it then throws away.
-    """
-
-    paper_events = compute_paper_signal_map(
-        db, half_life_days=half_life_days, max_age_days=max_age_days
-    )
-    profile = _project_feedback_profile(db, paper_events, author_only=author_only)
-    return profile if author_only else _with_paper_neighbors(db, paper_events, profile)
 
 
 def _project_feedback_profile(

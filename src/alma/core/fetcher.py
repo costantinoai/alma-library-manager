@@ -53,7 +53,6 @@ def _get_default_db_dir():
         return "./data"
 
 DEFAULT_DB_DIR = _get_default_db_dir()
-DEFAULT_DB_PATH = os.path.join(DEFAULT_DB_DIR, DB_NAME)
 
 def get_scholarly_client():
     """Return the one :mod:`scholarly` client (``core.scholar_access``).

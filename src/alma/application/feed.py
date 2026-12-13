@@ -178,26 +178,6 @@ def _parse_json_dict(raw: object) -> dict:
     return {}
 
 
-def _candidate_publication_date(candidate: dict) -> str | None:
-    """Return a real YYYY-MM-DD publication date, or None.
-
-    We deliberately do NOT fall back to ``{year}-01-01`` when only a
-    publication_year is known. Storing a fabricated Jan-1 date makes every
-    downstream date filter (the Feed's chronological window, "recent" sort)
-    silently wrong. Consumers should fall back to ``feed_items.fetched_at``
-    or ``papers.fetched_at`` when ``publication_date`` is empty — that is
-    the historical fetch log the system already maintains.
-
-    The ONE date owner (``core.time``) reads it: ``2024-06`` or ``2024`` is a
-    month or a year, not 1 June or 1 January (release audit 2026-11-28).
-    """
-    for partial in _candidate_partial_dates(candidate):
-        day = partial.iso_day()
-        if day:
-            return day
-    return None
-
-
 def _candidate_partial_dates(candidate: dict) -> list:
     from alma.core.time import partial_date_from_text
 

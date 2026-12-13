@@ -19,15 +19,11 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
-# The similarity calibration lives in `core.scoring_math` — one curve for the
-# composite signal, the feedback comparison AND the ranker's atoms. Re-exported
-# here because this module is the historical import path (`sim_module.calibrate_
-# similarity_score`); it is a re-export, not a second implementation.
 from alma.core.author_names import parse_author_names
-from alma.core.scoring_math import (
-    calibrate_similarity_score,  # noqa: F401
-    clamp,
-)
+
+# The similarity calibration lives in `core.scoring_math`: one curve for the
+# composite signal, the feedback comparison and the ranker's atoms.
+from alma.core.scoring_math import calibrate_similarity_score, clamp
 from alma.core.sql_helpers import is_missing_table, standalone_paper_sql_for_db
 from alma.core.vector_blob import cosine_similarity as _cosine_similarity_np
 

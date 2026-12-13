@@ -63,38 +63,6 @@ SEED_LIBRARY = "library"
 SEED_LOVED = "loved"
 
 
-def compute_ppr(
-    db: sqlite3.Connection,
-    *,
-    seed_scope: str = SEED_LIBRARY,
-    alpha: float = DEFAULT_ALPHA,
-    top_k: int = 2000,
-) -> dict[str, float]:
-    """Return ``{paper_id: ppr_score}`` for the top ``top_k`` non-seed papers.
-
-    Scores are normalised so the highest is 1.0, which makes them directly
-    usable as a retrieval score without the caller needing to know the graph's
-    size. Seeds themselves are excluded — a paper you already have is not a
-    recommendation.
-
-    Args:
-        db: Open connection.
-        seed_scope: :data:`SEED_LIBRARY` or :data:`SEED_LOVED`.
-        alpha: Probability of following an edge rather than restarting.
-        top_k: How many scored papers to return.
-
-    Returns:
-        ``{paper_id: score}``, empty when the graph is empty or there are no
-        seeds.
-    """
-    return compute_ppr_variants(
-        db,
-        seed_scopes=(seed_scope,),
-        alpha=alpha,
-        top_k=top_k,
-    )[seed_scope]
-
-
 def _ppr_inputs_stamp(db: sqlite3.Connection) -> tuple:
     """Stamp the graph substrate the cached walk read, beyond corpus growth.
 

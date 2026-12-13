@@ -24,8 +24,7 @@ from alma.core.author_names import (
     _person_name_tokens,
 )
 from alma.core.fetch_outcome import SourceRequestError
-from alma.core.identifier_resolution import normalize_orcid
-from alma.core.utils import normalize_doi, normalize_openalex_id
+from alma.core.utils import normalize_doi, normalize_openalex_id, normalize_orcid
 from alma.core.utils import normalize_text as _normalize_text
 from alma.openalex.client import (
     fetch_authors_outcome,

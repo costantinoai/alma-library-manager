@@ -435,7 +435,7 @@ def _guarded_connection(base: type) -> type:
             release_socket(self.sock)
             super().close()
 
-        def _new_conn(self):  # noqa: ANN202 — urllib3's own signature
+        def _new_conn(self):  # urllib3's own signature
             from alma.core.url_safety import public_addresses
 
             # Resolve, check EVERY address, connect to a checked one: no

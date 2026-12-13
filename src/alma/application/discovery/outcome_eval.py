@@ -94,39 +94,6 @@ def auc_with_interval(
     return {**out, "auc": round(value, 4), "ci95": [round(low, 4), round(high, 4)], "verdict": verdict}
 
 
-def auc_delta_with_interval(
-    base: tuple[list[float], list[float]], alt: tuple[list[float], list[float]], *, seed: int = 0
-) -> dict[str, Any]:
-    """``AUC(alt) − AUC(base)`` over the SAME papers, with a paired bootstrap.
-
-    Two AUC intervals that overlap say nothing about their difference: both
-    rankings are scored on the same papers, so most of their noise is shared.
-    Resampling the papers once per draw and scoring both rankings on that draw
-    keeps the shared part out of the interval. ``base[i]`` and ``alt[i]`` must
-    be the same paper under two rankings. The verdict is ``improves`` /
-    ``worsens`` only when the interval excludes 0.
-    """
-    (base_pos, base_neg), (alt_pos, alt_neg) = base, alt
-    if len(base_pos) != len(alt_pos) or len(base_neg) != len(alt_neg):
-        raise ValueError("paired comparison needs the same papers under both rankings")
-    before, after = auc(base_pos, base_neg), auc(alt_pos, alt_neg)
-    out: dict[str, Any] = {"n_pos": len(base_pos), "n_neg": len(base_neg)}
-    if before is None or after is None:
-        return {**out, "delta": None, "verdict": "no_data"}
-    bp, bn, ap, an = (np.asarray(x, dtype=np.float64) for x in (base_pos, base_neg, alt_pos, alt_neg))
-    rng = np.random.default_rng(seed)
-    draws = []
-    for _ in range(BOOTSTRAP_DRAWS):
-        i, j = rng.integers(0, bp.size, bp.size), rng.integers(0, bn.size, bn.size)
-        draws.append(auc(list(ap[i]), list(an[j])) - auc(list(bp[i]), list(bn[j])))
-    low, high = (float(x) for x in np.percentile(draws, [2.5, 97.5]))
-    if min(bp.size, bn.size) < MIN_GROUP or low <= 0.0 <= high:
-        verdict = "no_measurable_effect"
-    else:
-        verdict = "improves" if after > before else "worsens"
-    return {**out, "delta": round(after - before, 4), "ci95": [round(low, 4), round(high, 4)], "verdict": verdict}
-
-
 FIT_FOLDS = 5
 FIT_L2 = (0.001, 0.01, 0.1, 1.0)
 
