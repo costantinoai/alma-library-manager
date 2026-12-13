@@ -481,9 +481,12 @@ def _filter_monitor_candidates(
 
 
 def _resolve_feed_from_year(settings: dict[str, str]) -> int:
-    from alma.config import get_fetch_year
+    """The first publication year the Feed keeps: the last ``recency_years`` years.
 
-    current_year = utcnow().year
+    ``monitor_defaults.recency_years`` is the one owner of the Feed's age
+    window. ``from_year`` says how far back author fetches go and does not
+    narrow the Feed (owner decision 2026-12-13, ASK-1).
+    """
     recency_years = _setting_int(
         settings,
         "monitor_defaults.recency_years",
@@ -491,14 +494,7 @@ def _resolve_feed_from_year(settings: dict[str, str]) -> int:
         0,
         10,
     )
-    recent_floor = current_year - recency_years
-    global_fetch_year = get_fetch_year()
-    if global_fetch_year is None:
-        return recent_floor
-    try:
-        return max(recent_floor, int(global_fetch_year))
-    except (TypeError, ValueError):
-        return recent_floor
+    return utcnow().year - recency_years
 
 
 def _fetch_monitor_works(
