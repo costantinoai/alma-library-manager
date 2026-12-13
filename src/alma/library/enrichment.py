@@ -23,6 +23,7 @@ from alma.core.author_names import same_person_name
 from alma.core.db_write import write_section
 from alma.core.operations.batch_outcome import batch_outcome
 from alma.core.resolution import pick_same_person
+from alma.core.sql_helpers import is_missing_table
 from alma.core.time import utcnow, utcnow_iso
 from alma.core.utils import normalize_openalex_id
 from alma.openalex.client import (
@@ -536,7 +537,9 @@ def resolve_imported_authors(
                 """,
                 (paper_id,),
             ).fetchall()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
             authorship_rows = []
 
         for arow in authorship_rows:
@@ -719,12 +722,8 @@ def _rewire_publication_authorship_owner(
     if not pid or not old_id or not new_id or old_id == new_id:
         return 0
 
-    # Since we migrated to paper_id, no need to change keys - just verify it exists
-    try:
-        return 0  # No rows to rewire since we use paper_id directly now
-    except sqlite3.OperationalError:
-        # Table may not exist yet on older/partial databases.
-        return 0
+    # Since we migrated to paper_id, no need to change keys.
+    return 0  # No rows to rewire since we use paper_id directly now
 
 
 def _find_author_by_name(conn: sqlite3.Connection, name: str) -> sqlite3.Row | None:
@@ -762,19 +761,16 @@ def _find_author_by_name(conn: sqlite3.Connection, name: str) -> sqlite3.Row | N
 
 
 def _set_job_progress(job_id: str, **kwargs) -> None:
-    """Update job status via the scheduler, if available."""
-    try:
-        from alma.api.scheduler import add_job_log, set_job_status
+    """Update job status via the scheduler; a cancel (JobCancelled) propagates."""
+    from alma.api.scheduler import add_job_log, set_job_status
 
-        set_job_status(job_id, **kwargs)
-        msg = kwargs.get("message")
-        if msg:
-            add_job_log(
-                job_id,
-                str(msg),
-                step="enrichment_progress",
-                level="INFO",
-                data={"processed": kwargs.get("processed"), "total": kwargs.get("total")},
-            )
-    except Exception:
-        pass
+    set_job_status(job_id, **kwargs)
+    msg = kwargs.get("message")
+    if msg:
+        add_job_log(
+            job_id,
+            str(msg),
+            step="enrichment_progress",
+            level="INFO",
+            data={"processed": kwargs.get("processed"), "total": kwargs.get("total")},
+        )
