@@ -219,6 +219,39 @@ async def test_connection() -> dict:
     }
 
 
+def _notice() -> str:
+    """What a fetch through this plugin sends, and to which hosts, in plain words.
+
+    Built from the constants the sources use, so the hosts and counts it names
+    are the ones the code contacts (``sources.SciHubSource.candidates``).
+    """
+    from urllib.parse import urlsplit
+
+    from alma.plugins.shadow_libraries.sources import (
+        _MAX_DISCOVERED_MIRRORS,
+        _SCIHUB_SEED_MIRRORS,
+        SCIHUB_DIRECTORY_URL,
+    )
+
+    directory = urlsplit(SCIHUB_DIRECTORY_URL).netloc
+    seeds = [urlsplit(url).netloc for url in _SCIHUB_SEED_MIRRORS]
+    return (
+        "When you ask for a PDF that no open-access source has, ALMa sends the paper's DOI, inside "
+        "the web address it requests, to each Anna's Archive address you added (with your member "
+        "key, if set), then to Sci-Hub mirrors one by one until one serves the file; Check sends "
+        f"the test DOI {PROBE_DOI} the same way. "
+        f"The mirrors are yours first, then up to {_MAX_DISCOVERED_MIRRORS} sci-hub.* or sci-net.* "
+        f"sites named on {directory}, and only if both give none {', '.join(seeds[:-1])} and "
+        f"{seeds[-1]}: without your own list, that third-party page decides who gets your DOIs. "
+        f"{directory} gets no DOI; a site a mirror redirects to or names as the PDF gets the "
+        "request too, with the mirror's page address (which holds the DOI) as Referer. "
+        "Requests carry a Chrome browser's usual headers, not the title, your name or an email "
+        "address, and every site sees your IP address (or your proxy's). "
+        "Downloading copyrighted papers this way may be illegal where you live; that is your "
+        "responsibility."
+    )
+
+
 def secret_values() -> tuple[str, ...]:
     return (_settings()[2],)
 
@@ -243,6 +276,7 @@ SHADOW_LIBRARIES_PLUGIN = PluginManifest(
     pdf_source_factory=_sources,
     action_ids=("test",),
     secret_values=secret_values,
+    notice=_notice(),
 )
 
 __all__ = ["SHADOW_LIBRARIES_PLUGIN", "ShadowLibrariesConfig"]

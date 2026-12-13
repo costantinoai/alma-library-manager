@@ -135,6 +135,21 @@ describe('PluginsSection', () => {
     await waitFor(() => expect(getPluginConfig).toHaveBeenCalledWith('slack'))
   })
 
+  it('shows what a plugin sends, and to whom, under its switch while it is still off', async () => {
+    const notice = 'ALMa sends the paper\'s DOI to each mirror; every site sees your IP address.'
+    listPlugins.mockResolvedValue([
+      plugin({ id: 'shadow_libraries', display_name: 'Shadow libraries', notice }),
+    ])
+    renderCatalogue()
+
+    const warning = await screen.findByText(notice)
+    const toggle = screen.getByLabelText('Switch on Shadow libraries')
+    // Always visible (not a tooltip), and placed after the switch in reading order.
+    expect(warning).toBeVisible()
+    expect(toggle.compareDocumentPosition(warning) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(getPluginConfig).not.toHaveBeenCalled()
+  })
+
   it('says a plugin that is on but not working yet needs setting up', async () => {
     listPlugins.mockResolvedValue([
       plugin({ enabled: true, configured: false, can_send: false, can_receive: false }),

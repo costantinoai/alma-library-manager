@@ -2798,6 +2798,8 @@ export interface PluginInfo {
   display_name: string
   version: string
   description: string
+  /** What switching it on sends, and to whom; empty when there is nothing to warn about. */
+  notice?: string
   kind: 'integration'
   capabilities: string[]
   enabled: boolean
