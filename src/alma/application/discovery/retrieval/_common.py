@@ -240,18 +240,6 @@ def attach_hits(
     return items
 
 
-def _candidate_source_bucket(candidate: dict) -> str:
-    source_type = str(candidate.get("source_type") or "").strip()
-    if source_type:
-        return source_type
-    if str(candidate.get("branch_id") or "").strip():
-        return "branch"
-    source_api = str(candidate.get("source_api") or "").strip()
-    if source_api:
-        return f"external:{source_api}"
-    return "lens_retrieval"
-
-
 def _candidate_author_keys(candidate: dict) -> list[str]:
     names = parse_author_names(str(candidate.get("authors") or ""))
     out: list[str] = []

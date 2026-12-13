@@ -1576,65 +1576,6 @@ def apply_corpus_paper_feedback(
     }
 
 
-def list_papers(
-    db: sqlite3.Connection,
-    *,
-    status: str | None = None,
-    search: str | None = None,
-    year: int | None = None,
-    min_year: int | None = None,
-    max_year: int | None = None,
-    min_citations: int | None = None,
-    order: str = "citations",
-    limit: int = 100,
-    offset: int = 0,
-) -> list[dict]:
-    """Query papers with filters."""
-    parts = [f"SELECT * FROM papers WHERE {standalone_paper_sql('papers')}"]
-    params: list = []
-
-    if status:
-        parts.append("AND status = ?")
-        params.append(status)
-
-    if search:
-        parts.append("AND (title LIKE ? OR abstract LIKE ?)")
-        pattern = f"%{search}%"
-        params.extend([pattern, pattern])
-
-    if year:
-        parts.append("AND year = ?")
-        params.append(year)
-    if min_year:
-        parts.append("AND year >= ?")
-        params.append(min_year)
-    if max_year:
-        parts.append("AND year <= ?")
-        params.append(max_year)
-    if min_citations is not None:
-        parts.append("AND cited_by_count >= ?")
-        params.append(min_citations)
-
-    ord_map = {
-        "citations": "cited_by_count DESC, year DESC",
-        "recent": "year DESC, cited_by_count DESC",
-        "title": "title COLLATE NOCASE ASC",
-        "added": "added_at DESC",
-        "rating": "rating DESC, added_at DESC",
-    }
-    parts.append(f"ORDER BY {ord_map.get(order, ord_map['citations'])}")
-    parts.append("LIMIT ? OFFSET ?")
-    params.extend([limit, offset])
-
-    rows = db.execute(" ".join(parts), params).fetchall()
-    return [dict(r) for r in rows]
-
-
-def get_library_papers(db: sqlite3.Connection, **kwargs) -> list[dict]:
-    """Get papers in the library."""
-    return list_papers(db, status="library", **kwargs)
-
-
 # ============================================================================
 # Collections
 # ============================================================================

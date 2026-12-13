@@ -373,31 +373,6 @@ def import_bibtex(
     return result
 
 
-def import_bibtex_file(
-    file_path: str,
-    conn: sqlite3.Connection,
-    collection_name: str | None = None,
-) -> ImportResult:
-    """Import papers from a .bib file.
-
-    Args:
-        file_path: Path to the .bib file.
-        conn: Active SQLite connection.
-        collection_name: Optional collection name for grouping.
-
-    Returns:
-        ImportResult.
-    """
-    try:
-        with open(file_path, encoding="utf-8") as fh:
-            content = fh.read()
-    except Exception as exc:
-        result = ImportResult()
-        result.errors.append(f"Cannot read file: {exc}")
-        return result
-    return import_bibtex(content, conn, collection_name)
-
-
 # ---------------------------------------------------------------------------
 # Zotero import
 # ---------------------------------------------------------------------------

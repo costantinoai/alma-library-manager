@@ -128,11 +128,6 @@ def _topic_id_from_normalized(normalized: str) -> str:
     return f"topic_{h}"
 
 
-def _token_set(text: str) -> set[str]:
-    """Split normalized text into token set for similarity."""
-    return {t for t in text.split() if len(t) >= 2}
-
-
 # ============================================================================
 # Build canonical topics from existing data
 # ============================================================================

@@ -106,11 +106,6 @@ except ImportError:
     _NUMPY_AVAILABLE = False
 
 
-def is_available() -> bool:
-    """Return True if scikit-learn is installed and similarity features work."""
-    return _SKLEARN_AVAILABLE
-
-
 def has_active_embeddings(conn: sqlite3.Connection, *, min_count: int = 1) -> bool:
     """Return True when cached vectors exist for the active model.
 

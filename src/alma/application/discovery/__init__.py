@@ -119,7 +119,6 @@ from .ranker import RANKER_VERSION, apply_repaired_prior
 # --- D-9: re-exported from .retrieval (moved out of this god-module) ---
 from .retrieval import (
     _candidate_author_keys,
-    _candidate_source_bucket,
     _candidate_topic_keys,
     _candidate_venue_key,
     _merge_channel_candidates,

@@ -92,12 +92,6 @@ AUTHOR_SUGGESTION_CACHE_TTL_HOURS = 24.0
 
 # -- cache I/O -------------------------------------------------------
 
-def _cache_key(seed_ids: Any = None) -> str:
-    """Cache slot is constant — signature kept for test back-compat."""
-
-    return _CACHE_SLOT
-
-
 def load_cached_candidates(
     db: sqlite3.Connection,
     source: str,

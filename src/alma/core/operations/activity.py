@@ -191,42 +191,6 @@ def last_completed_result(db: sqlite3.Connection, operation_key: str) -> dict | 
     return json.loads(row[0])
 
 
-def last_completed_finished_at(
-    db: sqlite3.Connection,
-    operation_key: str,
-    *,
-    prefix: bool = False,
-) -> str | None:
-    """Return MAX(finished_at) across completed rows for an operation key.
-
-    When ``prefix=True``, match any row whose ``operation_key`` starts with
-    the given value (e.g. ``feed.monitor.refresh:`` to cover every monitor).
-    """
-    if prefix:
-        pattern = f"{operation_key}%"
-        row = db.execute(
-            """
-            SELECT MAX(finished_at)
-            FROM operation_status
-            WHERE status = 'completed' AND operation_key LIKE ?
-            """,
-            (pattern,),
-        ).fetchone()
-    else:
-        row = db.execute(
-            """
-            SELECT MAX(finished_at)
-            FROM operation_status
-            WHERE status = 'completed' AND operation_key = ?
-            """,
-            (operation_key,),
-        ).fetchone()
-    if not row:
-        return None
-    value = row[0]
-    return str(value) if value else None
-
-
 def persist_operation_log(
     db: sqlite3.Connection,
     *,
