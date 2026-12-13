@@ -1742,7 +1742,7 @@ def set_task_user_pause(
     conn: sqlite3.Connection, task: MaintenanceTask, *, hours: int = USER_PAUSE_HOURS
 ) -> datetime:
     """Hold the automation off ``task`` for ``hours``; returns the expiry."""
-    from alma.application.discovery import upsert_setting
+    from alma.application.discovery.lens_crud import upsert_setting
     from alma.core.db_write import run_write_unit
 
     until = utcnow() + timedelta(hours=max(1, int(hours)))
@@ -1758,7 +1758,7 @@ def set_task_user_pause(
 
 def clear_task_user_pause(conn: sqlite3.Connection, task: MaintenanceTask) -> None:
     """Re-arm the automation for ``task`` (explicit Resume, or a manual run)."""
-    from alma.application.discovery import upsert_setting
+    from alma.application.discovery.lens_crud import upsert_setting
     from alma.core.db_write import run_write_unit
 
     if read_discovery_setting(conn, _setting_key(task.key, "paused_by_user_until")) is None:
@@ -1805,7 +1805,7 @@ def get_auto_repair_enabled(conn: sqlite3.Connection) -> bool:
 
 def set_auto_repair_enabled(conn: sqlite3.Connection, enabled: bool) -> None:
     """Turn "Keep my data repaired" on or off; per-task overrides stay."""
-    from alma.application.discovery import upsert_setting
+    from alma.application.discovery.lens_crud import upsert_setting
     from alma.core.db_write import run_write_unit
 
     run_write_unit(
@@ -1892,7 +1892,7 @@ def set_task_config(
     ``auto_override`` sets the task's own on/off over the master switch;
     ``clear_auto_override`` removes it, so the task follows the master again.
     """
-    from alma.application.discovery import upsert_setting
+    from alma.application.discovery.lens_crud import upsert_setting
     from alma.core.db_write import run_write_unit
     from alma.core.settings_helpers import delete_discovery_settings
 
@@ -1940,7 +1940,7 @@ def migrate_maintenance_config(conn: sqlite3.Connection) -> list[dict[str, Any]]
     a frozen, versioned migration would stop seeding a task added later. Its
     writes go through the one ``discovery_settings`` writer.
     """
-    from alma.application.discovery import upsert_setting
+    from alma.application.discovery.lens_crud import upsert_setting
     from alma.core.settings_helpers import delete_discovery_settings
 
     corrections: list[dict[str, Any]] = []

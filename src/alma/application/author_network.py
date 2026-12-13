@@ -37,7 +37,7 @@ import logging
 import sqlite3
 import statistics
 from collections import Counter
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from alma.application import paper_signal
@@ -152,7 +152,7 @@ def is_cache_stale(
     except ValueError:
         return True
     if exp.tzinfo is None:
-        exp = exp.replace(tzinfo=timezone.utc)
+        exp = exp.replace(tzinfo=UTC)
     return utcnow_aware() >= exp
 
 
@@ -987,7 +987,7 @@ def _is_recent(pub_date: str, now: datetime, *, years: int = 2) -> bool:
     except ValueError:
         return False
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
+        dt = dt.replace(tzinfo=UTC)
     return (now - dt) <= timedelta(days=365 * years)
 
 

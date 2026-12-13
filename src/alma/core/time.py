@@ -22,7 +22,7 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from typing import Literal
 
 DatePrecision = Literal["year", "month", "day"]
@@ -147,7 +147,7 @@ def machine_now() -> datetime:
     ALMa stores or compares reads :func:`utcnow`, which a test or the
     simulator may move; this one never moves.
     """
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _machine_naive() -> datetime:
@@ -172,7 +172,7 @@ def utcnow() -> datetime:
 
 def utcnow_aware() -> datetime:
     """Return :func:`utcnow` as an aware UTC ``datetime`` (for offset-aware arithmetic)."""
-    return utcnow().replace(tzinfo=timezone.utc)
+    return utcnow().replace(tzinfo=UTC)
 
 
 def localnow() -> datetime:
@@ -186,7 +186,7 @@ def localnow() -> datetime:
 
 def _naive_utc(at: datetime) -> datetime:
     """``at`` as naive UTC: an aware value is converted, a naive one is taken as UTC."""
-    return at.astimezone(timezone.utc).replace(tzinfo=None) if at.tzinfo else at
+    return at.astimezone(UTC).replace(tzinfo=None) if at.tzinfo else at
 
 
 @contextmanager
@@ -235,7 +235,7 @@ def parse_utc(stamp: object) -> datetime | None:
         parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
     except ValueError:
         return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
 def utcnow_iso() -> str:

@@ -617,28 +617,11 @@ def init_db_schema() -> None:
 
             for statement in AUTHOR_ENRICHMENT_STATUS_DDL:
                 conn.execute(statement)
-            conn.execute(
-                """CREATE TABLE IF NOT EXISTS author_affiliation_evidence (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    author_id TEXT NOT NULL REFERENCES authors(id) ON DELETE CASCADE,
-                    source TEXT NOT NULL,
-                    institution_openalex_id TEXT,
-                    institution_ror TEXT,
-                    institution_name TEXT NOT NULL,
-                    role TEXT,
-                    start_date TEXT NOT NULL DEFAULT '',
-                    end_date TEXT,
-                    is_current INTEGER DEFAULT 0,
-                    evidence_url TEXT,
-                    confidence REAL,
-                    observed_at TEXT NOT NULL,
-                    UNIQUE (author_id, source, institution_name, role, start_date)
-                )"""
+            from alma.application.author_affiliation import (
+                ensure_author_affiliation_evidence_table,
             )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_author_affiliation_evidence_author "
-                "ON author_affiliation_evidence(author_id, is_current DESC, observed_at DESC)"
-            )
+
+            ensure_author_affiliation_evidence_table(conn)
             # Durable merge-conflict state (a merge that kept a conflicting hard
             # identifier). Bootstrapped here — not only lazily in author_merge —
             # so the health:authors fingerprint can safely COUNT it (H-3) on a

@@ -15,13 +15,13 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
-from enum import Enum
+from enum import StrEnum
 from typing import Any, Generic, TypeVar
 
 T = TypeVar("T")
 
 
-class Presence(str, Enum):
+class Presence(StrEnum):
     """What a source said about one field (see the module docstring)."""
 
     NOT_REQUESTED = "not_requested"

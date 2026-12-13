@@ -40,7 +40,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from weakref import WeakValueDictionary
 
 from apscheduler.jobstores.base import JobLookupError
@@ -431,7 +431,7 @@ def _parse_activity_time(value: object) -> datetime | None:
         except ValueError:
             return None
     if parsed.tzinfo is not None:
-        parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+        parsed = parsed.astimezone(UTC).replace(tzinfo=None)
     return parsed
 
 
@@ -1325,7 +1325,7 @@ class _CatchUpLane:
 
     def enqueue(self, sched, job_id: str, interval: timedelta) -> datetime:
         """When the overdue ``job_id`` is due: soon if the lane is free, else at its backstop."""
-        now = utcnow().replace(tzinfo=timezone.utc)
+        now = utcnow().replace(tzinfo=UTC)
         with self._lock:
             if sched is not self._sched:
                 self._sched, self._head, self._waiting = sched, None, []
@@ -1353,7 +1353,7 @@ class _CatchUpLane:
         if released is None:
             return
         try:
-            sched.modify_job(released, next_run_time=utcnow().replace(tzinfo=timezone.utc))  # type: ignore[union-attr]
+            sched.modify_job(released, next_run_time=utcnow().replace(tzinfo=UTC))  # type: ignore[union-attr]
             logger.info("Catch-up of %s released after %s", released, job_id)
         except Exception as exc:
             # Removed meanwhile (switched off): nothing to run, go on to the next.
@@ -1434,7 +1434,7 @@ def anchored_next_run(
         logger.warning("%s: run history unavailable (%s); scheduling a catch-up", job_id, type(exc).__name__)
     if last_run is None or last_run + interval <= now:
         return None
-    return (last_run + interval).replace(tzinfo=timezone.utc)
+    return (last_run + interval).replace(tzinfo=UTC)
 
 
 # ---------------------------------------------------------------------------
@@ -2599,11 +2599,8 @@ def refresh_recommendations_periodic() -> None:
     logger.info("Starting periodic recommendation refresh via lens system")
     try:
         from alma.api.deps import open_db_connection
-        from alma.application.discovery import (
-            create_lens,
-            list_lenses,
-            refresh_lens_recommendations,
-        )
+        from alma.application.discovery import refresh_lens_recommendations
+        from alma.application.discovery.lens_crud import create_lens, list_lenses
 
         conn = open_db_connection()
 

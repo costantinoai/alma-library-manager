@@ -26,7 +26,7 @@ from alma.api.models import (
     SimilarityResponse,
     SimilarityResultItem,
 )
-from alma.application import discovery as discovery_app
+from alma.application.discovery import lens_crud, observations
 from alma.application.discovery.mode_policy import normalize_mode
 from alma.application.discovery.outcome_eval import (
     load_outcome_summary,
@@ -262,7 +262,7 @@ def reset_discovery_settings(
         # Gated, atomic restore of every default setting.
         run_write_unit(
             db,
-            lambda: discovery_app.reset_settings_to_defaults(db),
+            lambda: lens_crud.reset_settings_to_defaults(db),
             label="discovery_settings_reset",
         )
         return OperationOutcome(status="completed", message="Discovery settings reset to defaults")
@@ -560,7 +560,7 @@ def record_discovery_impressions(
     try:
         result = run_write_unit(
             db,
-            lambda: discovery_app.record_impressions(
+            lambda: observations.record_impressions(
                 db,
                 [item.model_dump() for item in body.items],
             ),

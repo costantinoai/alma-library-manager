@@ -71,7 +71,7 @@ function isOversized(el: Element): boolean {
  * Controlled: parent owns `open` and `onClose`. `onClose` receives 'done' when
  * the last step is confirmed and 'skipped' for every other way out.
  */
-export function OnboardingTour({
+function OnboardingTour({
   steps,
   open,
   onClose,

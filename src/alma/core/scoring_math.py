@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Set
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from alma.core.utils import normalize_text
 
@@ -283,12 +283,12 @@ def days_since(raw, now: datetime) -> float | None:
     except ValueError:
         return None
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
+        dt = dt.replace(tzinfo=UTC)
     # `core.time.utcnow()` is naive UTC (ALMa's storage contract): read a naive
     # `now` as UTC too, rather than failing on the subtraction.
     if now.tzinfo is None:
-        now = now.replace(tzinfo=timezone.utc)
-    return max(0.0, (now - dt.astimezone(timezone.utc)).total_seconds() / 86400.0)
+        now = now.replace(tzinfo=UTC)
+    return max(0.0, (now - dt.astimezone(UTC)).total_seconds() / 86400.0)
 
 
 # -- Citations for a paper's age (ledger 109) ---------------------------------

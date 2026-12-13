@@ -48,14 +48,13 @@ import sqlite3
 import subprocess
 import sys
 import time
+import tomllib
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-
-import tomllib
 
 REPO = Path(__file__).resolve().parents[1]
 HEAVY_MODULES = ("onnxruntime", "umap", "numba")
@@ -817,7 +816,7 @@ def check_consumed_state(conn: sqlite3.Connection, started: datetime) -> dict[st
     from alma.application.discovery.calibration import CALIBRATION_VIEW_KEY
 
     def as_utc(moment: datetime) -> datetime:
-        return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+        return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
 
     rows = conn.execute("SELECT COUNT(*) FROM preference_profiles").fetchone()[0]
     if rows:

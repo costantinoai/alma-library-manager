@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 from alma.application import connection_status
@@ -551,7 +551,7 @@ def assess(db: sqlite3.Connection, *, now: datetime | None = None) -> list[dict[
 
     moment = now or utcnow_aware()
     if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=timezone.utc)
+        moment = moment.replace(tzinfo=UTC)
 
     pills: list[dict[str, Any]] = [
         _automation(db),

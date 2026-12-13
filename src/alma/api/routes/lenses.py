@@ -19,6 +19,7 @@ from alma.api.models import (
     ReorderRequest,
 )
 from alma.application import discovery as discovery_app
+from alma.application.discovery import lens_crud
 from alma.core.db_write import run_write_unit
 from alma.core.operations import OperationOutcome, OperationRunner
 from alma.core.time import utcnow
@@ -39,7 +40,7 @@ def list_lenses(
     db: sqlite3.Connection = Depends(get_db),
 ):
     try:
-        return discovery_app.list_lenses(db, is_active=is_active, limit=limit, offset=offset)
+        return lens_crud.list_lenses(db, is_active=is_active, limit=limit, offset=offset)
     except Exception as exc:
         raise_internal("Failed to list discovery lenses", exc)
 
@@ -53,7 +54,7 @@ def create_lens(
     runner = OperationRunner(db)
 
     def _handler(_ctx):
-        lens = discovery_app.create_lens(
+        lens = lens_crud.create_lens(
             db,
             name=body.name,
             context_type=body.context_type,
@@ -100,7 +101,7 @@ def reorder_lenses(
     """Persist a new lens display order. Defined BEFORE /{lens_id} so the
     literal 'order' path is not captured as a lens id."""
     try:
-        discovery_app.reorder_lenses(db, body.ordered_ids)
+        lens_crud.reorder_lenses(db, body.ordered_ids)
         return {"success": True, "count": len(body.ordered_ids)}
     except Exception as exc:
         raise_internal("Failed to reorder discovery lenses", exc)
@@ -124,7 +125,7 @@ def mark_lens_seen(
     try:
         stamp = run_write_unit(
             db,
-            lambda: discovery_app.mark_lens_seen(db, lens_id),
+            lambda: lens_crud.mark_lens_seen(db, lens_id),
             label="discovery_lens_seen",
         )
     except Exception as exc:
@@ -142,7 +143,7 @@ def update_lens(
     runner = OperationRunner(db)
 
     def _handler(_ctx):
-        lens = discovery_app.update_lens(
+        lens = lens_crud.update_lens(
             db,
             lens_id,
             name=body.name,
@@ -185,7 +186,7 @@ def delete_lens(
     runner = OperationRunner(db)
 
     def _handler(_ctx):
-        deleted = discovery_app.delete_lens(db, lens_id)
+        deleted = lens_crud.delete_lens(db, lens_id)
         if not deleted:
             return OperationOutcome(status="noop", message="Lens not found", result={"deleted": False})
         return OperationOutcome(status="completed", message="Lens deleted", result={"deleted": True})
@@ -223,7 +224,7 @@ def list_lens_recommendations(
         lens = discovery_app.get_lens(db, lens_id)
         if lens is None:
             raise HTTPException(status_code=404, detail="Lens not found")
-        rows = discovery_app.list_lens_recommendations(
+        rows = lens_crud.list_lens_recommendations(
             db, lens_id, limit=limit, offset=offset, hide_library=hide_library
         )
         return [RecommendationResponse(**r) for r in rows]
