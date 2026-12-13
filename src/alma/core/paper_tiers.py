@@ -25,7 +25,9 @@ What lives here, and nowhere else:
   ``library.add_to_library``; Inbox capture: ``paper_actions.promote_to_inbox``;
   shown: ``feed._insert_feed_item`` and ``discovery._materialize_slate``);
 - the declared one-time operation that marks the background-only works LIGHT
-  (:func:`schedule_mark_background_works_light`).
+  (:func:`schedule_mark_background_works_light`);
+- the one demotion writer, :func:`demote_to_light`, which that operation and
+  ``authors.delete_author`` (a skip-only paper kept as its skip's anchor) use.
 
 Dedup, sidecars and same-work settling keep seeing LIGHT rows (they use
 ``standalone_paper_sql`` / ``is_standalone_paper``, not the predicate here):
@@ -345,11 +347,39 @@ def _mark_light_chunk(conn: sqlite3.Connection, ids: list[str]) -> tuple[int, in
     The selection is re-checked in the UPDATE: a paper shown, saved or followed
     between the read and this write stays FULL.
     """
+    return demote_to_light(conn, ids, where=background_only_works_sql("papers"))
+
+
+def demote_to_light(
+    conn: sqlite3.Connection, ids: list[str], *, where: str = "1=1"
+) -> tuple[int, int]:
+    """Mark the given papers LIGHT inside the caller's unit: the one demotion writer.
+
+    A LIGHT paper keeps its row and its vector but has no upkeep, so its
+    never-run ``pending`` / ``queued`` hydration ledger rows are removed in the
+    same unit. Promotion (:func:`promote_to_full`) reverses it.
+
+    Parameters
+    ----------
+    conn : sqlite3.Connection
+        The database, inside the caller's write unit.
+    ids : list of str
+        The papers to demote.
+    where : str
+        An extra SQL condition on ``papers`` that each paper must still meet.
+
+    Returns
+    -------
+    tuple of (int, int)
+        The papers marked LIGHT and the ledger rows removed.
+    """
+    if not ids:
+        return 0, 0
     marked = [
         str(row[0])
         for row in conn.execute(
             f"UPDATE papers SET ingest_tier = ? "
-            f"WHERE id IN ({_placeholders(ids)}) AND {background_only_works_sql('papers')} "
+            f"WHERE id IN ({_placeholders(ids)}) AND ({where}) "
             f"RETURNING id",
             (LIGHT, *ids),
         ).fetchall()

@@ -53,15 +53,16 @@ SOURCE_BUCKETS = tuple(SOURCE_BUCKET_WEIGHTS.keys())
 #: reading-list rung reads it instead (``signal_projection.READING_LIST_VERDICT``,
 #: ledger 117 item 13), so it is a verdict event for every fingerprint.
 READING_STATUS_EVENT = "reading_status"
-#: A Discovery card that was seen and got no action before its deck was
-#: replaced (Andrea, 2026-12-13). Written by the refresh's swap
-#: (``observations.record_deck_skips``) with the card's context and no value,
-#: so the verdict normaliser reads it as 0; the resolver's skip rung reads it
-#: instead (``signal_projection.SKIP_VERDICT``), so it is a verdict event for
-#: every fingerprint.
-SKIP_EVENT = "discovery_skip"
+#: A card that was seen and got no action (Andrea, 2026-12-13): a Discovery
+#: card when its deck is replaced (``observations.record_deck_skips``), a Feed
+#: paper at the next Feed visit (``observations.record_feed_skips``). One event
+#: for both; its context names the surface and the card. It has no value, so the
+#: verdict normaliser reads it as 0; the resolver's skip rung reads it instead
+#: (``signal_projection.SKIP_VERDICT``), so it is a verdict event for every
+#: fingerprint.
+SKIP_EVENT = "skip"
 #: SQL condition: a ``feedback_events`` row the user made. A skip is recorded
-#: by ALMa when a deck is replaced, so Insights does not count it as an
+#: by ALMa, not done by the user, so Insights does not count it as an
 #: interaction (Andrea, 2026-12-13).
 _USER_EVENT_SQL = f"event_type <> '{SKIP_EVENT}'"
 #: Engagement event types, sent by the UI through ``POST /feedback/track``: the

@@ -26,6 +26,7 @@ from alma.application.signal_projection import (
 )
 from alma.core.keywords import parse_keywords
 from alma.core.operations.batch_outcome import batch_outcome
+from alma.core.paper_tiers import demote_to_light
 from alma.core.scoring_math import (
     consensus_bonus as _shared_consensus_bonus,
 )
@@ -43,6 +44,7 @@ from alma.core.sql_helpers import (
 )
 from alma.core.time import utcnow
 from alma.core.utils import normalize_openalex_id, normalize_orcid
+from alma.services.feedback_substrate import SKIP_EVENT
 
 from . import feed_monitors as monitor_app
 
@@ -3441,8 +3443,10 @@ def _diversify_final(
 
 # A paper nothing depends on: a plain corpus row with no membership, no opinion,
 # no organisation and no group hanging off it. Deleting a row cascades to every
-# table below, so each one is a thing the user would lose (alias `p`).
-_PAPER_IS_DISPOSABLE_SQL = """
+# table below, so each one is a thing the user would lose (alias `p`). A skip
+# claims no paper (Andrea, 2026-12-13): a paper whose only event is a skip is
+# disposable, but `delete_author` keeps it LIGHT as the skip's anchor.
+_PAPER_IS_DISPOSABLE_SQL = f"""
     p.status = 'tracked'
     AND COALESCE(p.rating, 0) = 0
     AND COALESCE(TRIM(p.reading_status), '') = ''
@@ -3462,6 +3466,7 @@ _PAPER_IS_DISPOSABLE_SQL = """
     AND NOT EXISTS (
         SELECT 1 FROM feedback_events x
         WHERE x.entity_type IN ('publication', 'paper') AND x.entity_id = p.id
+          AND x.event_type <> '{SKIP_EVENT}'
     )
     AND NOT EXISTS (
         SELECT 1 FROM papers child
@@ -3477,7 +3482,10 @@ def delete_author(db: sqlite3.Connection, author_id: str) -> dict | None:
     depends on: no other author in the corpus, and no trace of the user. Anything
     the user touched survives with its authorship intact, because D3 forbids
     hard-deleting those rows and a cascade from `papers` would take collections,
-    tags, PDFs and verdicts with them.
+    tags, PDFs and verdicts with them. A paper whose only event is a skip is
+    not deleted but demoted to LIGHT (``paper_tiers.demote_to_light``): the
+    skip's negative signal is a place in embedding space, so its row and vector
+    stay as the anchor (Andrea, 2026-12-13).
 
     Side effects: drops the follow and the author monitor, which have no foreign
     key and would otherwise outlive the author as a ghost Feed monitor, and
@@ -3492,10 +3500,11 @@ def delete_author(db: sqlite3.Connection, author_id: str) -> dict | None:
         return None
     openalex_id = str((row["openalex_id"] if isinstance(row, sqlite3.Row) else "") or "").strip()
     if openalex_id:
-        db.execute(
-            f"""
-            DELETE FROM papers WHERE id IN (
-                SELECT p.id
+        disposable = [
+            str(r[0])
+            for r in db.execute(
+                f"""
+                SELECT DISTINCT p.id
                 FROM publication_authors pa
                 JOIN papers p ON p.id = pa.paper_id
                 WHERE lower(pa.openalex_id) = lower(?)
@@ -3506,10 +3515,29 @@ def delete_author(db: sqlite3.Connection, author_id: str) -> dict | None:
                       JOIN authors a2 ON lower(a2.openalex_id) = lower(pa2.openalex_id)
                       WHERE pa2.paper_id = pa.paper_id AND a2.id != ?
                   )
+                """,
+                (openalex_id, author_id),
+            ).fetchall()
+        ]
+        # A skipped paper stays, LIGHT, as its skip's anchor; the rest are deleted.
+        anchors: set[str] = set()
+        if disposable:
+            anchors = {
+                str(r[0])
+                for r in db.execute(
+                    f"SELECT DISTINCT entity_id FROM feedback_events "
+                    f"WHERE event_type = ? AND entity_type IN ('publication', 'paper') "
+                    f"AND entity_id IN ({','.join('?' for _ in disposable)})",
+                    (SKIP_EVENT, *disposable),
+                ).fetchall()
+            }
+        demote_to_light(db, sorted(anchors))
+        deleted = [pid for pid in disposable if pid not in anchors]
+        if deleted:
+            db.execute(
+                f"DELETE FROM papers WHERE id IN ({','.join('?' for _ in deleted)})",
+                deleted,
             )
-            """,
-            (openalex_id, author_id),
-        )
 
         # Record the hard suppression BEFORE removing the author row —
         # `missing_author_feedback` is keyed only by openalex_id so it

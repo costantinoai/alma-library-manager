@@ -459,7 +459,7 @@ _DISLIKE_MAGNITUDE = abs(
 def negative_document_weight(verdict: float) -> float:
     """How much one negative taste document counts: its verdict over a Dislike's.
 
-    A fresh Dislike counts 1 and a skip (``SKIP_VERDICT``) a fifth; an aged
+    A fresh Dislike counts 1 and a skip (``SKIP_VERDICT``) a tenth; an aged
     verdict counts what is left of it. Capped at 1, so a stronger negative (a
     Remove) counts once, as every negative did before weights existed.
 

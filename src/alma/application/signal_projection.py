@@ -1459,10 +1459,10 @@ SAVE_VERDICT = 0.25
 #: The verdict of a paper whose only statement is a recorded reading-list add
 #: ('reading' or 'done'): the Save rung until it is measured (ledger 117 item 13).
 READING_LIST_VERDICT = 0.25
-#: The verdict of a paper whose only statement is a skip: a Discovery card seen
-#: and left with no action when its deck was replaced (Andrea, 2026-12-13). A
-#: weak negative and the lowest rung, until measured.
-SKIP_VERDICT = -0.10
+#: The verdict of a paper whose only statement is a skip: a card seen and left
+#: with no action (a Discovery deck replaced, or the next Feed visit). A tenth
+#: of a Dislike and the lowest rung (Andrea, 2026-12-13).
+SKIP_VERDICT = -0.05
 
 
 def _rating_to_signal(rating: float) -> float:
