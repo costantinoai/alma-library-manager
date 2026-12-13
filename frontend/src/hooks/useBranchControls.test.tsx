@@ -15,15 +15,15 @@ const wrapper = ({ children }: { children: ReactNode }) =>
   createElement(QueryClientProvider, { client: new QueryClient() }, children)
 
 describe('useBranchControls', () => {
-  it('leaves a temperature nobody set unset when a pin is saved', async () => {
-    const lens = { id: 'l', branch_controls: { temperature: null, resolution: null, pinned: [] } } as unknown as Lens
+  it('leaves a Cluster detail nobody set unset when a pin is saved', async () => {
+    const lens = { id: 'l', branch_controls: { resolution: null, pinned: [] } } as unknown as Lens
     const { result } = renderHook(() => useBranchControls(lens), { wrapper })
 
     result.current.setBranchState('b1', 'pinned')
 
     await waitFor(() => expect(updateLens).toHaveBeenCalled())
     const sent = vi.mocked(updateLens).mock.calls[0][1] as { branch_controls: Record<string, unknown> }
-    expect(sent.branch_controls.temperature).toBeNull()
+    expect(sent.branch_controls).not.toHaveProperty('temperature')
     expect(sent.branch_controls.resolution).toBeNull()
     expect(sent.branch_controls.pinned).toEqual(['b1'])
   })

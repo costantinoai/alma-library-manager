@@ -2492,6 +2492,22 @@ def _m_0080_drop_branch_query_variants(conn: sqlite3.Connection) -> None:
     )
 
 
+def _m_0082_drop_lens_temperature(conn: sqlite3.Connection) -> None:
+    """Delete each lens's stored ``branch_controls.temperature``; the mode sets the spread.
+
+    Branch Studio's Exploration Temperature slider and presets went (owner
+    decision 2026-12-13, ASK-3): the global Recommendation Mode is the one
+    control of how far Discovery wanders, and no code reads a lens's value.
+    Number 81 is left to the Feed seen-tracking branch.
+    """
+    if not table_exists(conn, "discovery_lenses"):
+        return
+    conn.execute("""UPDATE discovery_lenses
+           SET branch_controls = json_remove(branch_controls, '$.temperature')
+           WHERE json_valid(branch_controls)
+             AND json_type(branch_controls, '$.temperature') IS NOT NULL""")
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "papers_columns", _m_0001_papers_columns),
     (2, "papers_status_relabels", _m_0002_papers_status_relabels),
@@ -2573,6 +2589,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (78, "discovery_weight_state", _m_0078_discovery_weight_state),
     (79, "drop_branches_temperature", _m_0079_drop_branches_temperature),
     (80, "drop_branch_query_variants", _m_0080_drop_branch_query_variants),
+    (82, "drop_lens_temperature", _m_0082_drop_lens_temperature),
 ]
 
 #: The schema version a fully-migrated (or freshly-bootstrapped) DB carries.

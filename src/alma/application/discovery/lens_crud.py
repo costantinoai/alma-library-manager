@@ -216,7 +216,6 @@ _PAPER_DISMISS_SUPPRESSION_THRESHOLD = -0.18
 
 
 DEFAULT_BRANCH_CONTROLS: dict[str, Any] = {
-    "temperature": None,
     # Cluster-granularity knob ("Cluster detail").
     # None → engine default 1.0. >1 finer (more branches); <1 coarser.
     "resolution": None,
@@ -1304,13 +1303,6 @@ def _json_load(value: str | None) -> dict | None:
 def _normalize_branch_controls(raw: dict | None) -> dict[str, Any]:
     value = raw if isinstance(raw, dict) else {}
     out: dict[str, Any] = dict(DEFAULT_BRANCH_CONTROLS)
-
-    temp_raw = value.get("temperature")
-    if temp_raw is not None:
-        try:
-            out["temperature"] = round(_clamp(float(temp_raw), 0.0, 1.0), 3)
-        except (TypeError, ValueError):
-            out["temperature"] = None
 
     res_raw = value.get("resolution")
     if res_raw is not None:

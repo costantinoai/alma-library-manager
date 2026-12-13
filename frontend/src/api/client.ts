@@ -1893,7 +1893,6 @@ export interface Lens {
   context_config?: Record<string, unknown> | null
   weights?: Record<string, number> | null
   branch_controls?: {
-    temperature?: number | null
     resolution?: number | null
     pinned?: string[]
     muted?: string[]
@@ -3801,7 +3800,6 @@ export function updateLens(
     context_config?: Record<string, unknown>
     weights?: Record<string, number>
     branch_controls?: {
-      temperature?: number | null
       resolution?: number | null
       pinned?: string[]
       muted?: string[]
@@ -3854,7 +3852,6 @@ export function listLensRecommendations(
 
 export interface BranchPreviewOptions {
   max_branches?: number
-  temperature?: number
   resolution?: number
 }
 

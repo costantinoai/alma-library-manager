@@ -11599,24 +11599,6 @@
             }
           },
           {
-            "name": "temperature",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "number",
-                  "maximum": 1.0,
-                  "minimum": 0.0
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Temperature"
-            }
-          },
-          {
             "name": "resolution",
             "in": "query",
             "required": false,
@@ -11718,24 +11700,6 @@
               "minimum": 2,
               "default": 6,
               "title": "Max Branches"
-            }
-          },
-          {
-            "name": "temperature",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "number",
-                  "maximum": 1.0,
-                  "minimum": 0.0
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Temperature"
             }
           },
           {

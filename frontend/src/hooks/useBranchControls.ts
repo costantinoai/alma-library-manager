@@ -8,7 +8,6 @@ export type BranchState = 'normal' | 'pinned' | 'boosted' | 'muted'
 
 /** The lens's saved branch controls, with every field defaulted. */
 export interface ResolvedBranchControls {
-  temperature: number
   resolution: number
   pinned: string[]
   muted: string[]
@@ -16,13 +15,11 @@ export interface ResolvedBranchControls {
   custom_directions: CustomDirection[]
 }
 
-export const BRANCH_TEMPERATURE_DEFAULT = 0.28
 export const BRANCH_RESOLUTION_DEFAULT = 1.0
 
 export function resolveBranchControls(lens: Lens | null | undefined): ResolvedBranchControls {
   const c = lens?.branch_controls ?? null
   return {
-    temperature: c?.temperature ?? BRANCH_TEMPERATURE_DEFAULT,
     resolution: c?.resolution ?? BRANCH_RESOLUTION_DEFAULT,
     pinned: c?.pinned ?? [],
     muted: c?.muted ?? [],
@@ -37,7 +34,7 @@ export function resolveBranchControls(lens: Lens | null | undefined): ResolvedBr
  * Branch state is editable from two places — Branch Studio and the frontier
  * map's legend chips — and the backend accepts the WHOLE control object on
  * every write. So a partial write from either surface would silently wipe
- * whatever the other one owns (this is exactly how a temperature save used to
+ * whatever the other one owns (this is exactly how a slider save used to
  * drop adopted directions). Routing both through `saveControls` means the
  * merge happens once, here, and neither surface can forget a field.
  */
@@ -49,7 +46,7 @@ export function useBranchControls(lens: Lens | null | undefined) {
     mutationFn: (patch: Partial<ResolvedBranchControls>) => {
       if (!lens?.id) throw new Error('No lens')
       // Merge over the CURRENT saved controls, never over defaults: a pin must
-      // not store the default temperature as if someone had chosen it.
+      // not store the default Cluster detail as if someone had chosen it.
       return updateLens(lens.id, { branch_controls: { ...lens.branch_controls, ...patch } })
     },
     onSuccess: (updated) => {

@@ -24,11 +24,7 @@ import { StatusBadge } from '@/components/ui/status-badge'
 import { JargonHint, MetricTile } from '@/components/shared'
 import { cn } from '@/lib/utils'
 import { useToast } from '@/hooks/useToast'
-import {
-  BRANCH_RESOLUTION_DEFAULT,
-  BRANCH_TEMPERATURE_DEFAULT,
-  useBranchControls,
-} from '@/hooks/useBranchControls'
+import { BRANCH_RESOLUTION_DEFAULT, useBranchControls } from '@/hooks/useBranchControls'
 import { BranchStructureStatus } from './BranchStructureStatus'
 import { BRANCH_COLORS } from '@/lib/palette'
 
@@ -44,13 +40,6 @@ interface BranchExplorerPanelProps {
   bare?: boolean
 }
 
-const BRANCH_PRESETS = [
-  { id: 'steady', label: 'Steady', description: 'Tight continuity around core taste.', temperature: 0.12 },
-  { id: 'balanced', label: 'Balanced', description: 'Stable mix of continuity and exploration.', temperature: 0.28 },
-  { id: 'broaden', label: 'Broaden', description: 'Widen retrieval without going fully exploratory.', temperature: 0.46 },
-  { id: 'serendipity', label: 'Serendipity', description: 'Push lateral discovery and exploratory variants.', temperature: 0.7 },
-] as const
-
 /** A slider left at its default on a lens that never set it stays unset. */
 function changedOrUnset(saved: number | null | undefined, draft: number, fallback: number) {
   return saved == null && Math.abs(draft - fallback) < 0.001 ? undefined : draft
@@ -58,7 +47,6 @@ function changedOrUnset(saved: number | null | undefined, draft: number, fallbac
 
 function normalizeControls(lens: Lens | null) {
   return {
-    temperature: lens?.branch_controls?.temperature ?? 0.28,
     resolution: lens?.branch_controls?.resolution ?? BRANCH_RESOLUTION_DEFAULT,
     pinned: lens?.branch_controls?.pinned ?? [],
     muted: lens?.branch_controls?.muted ?? [],
@@ -81,17 +69,8 @@ function branchTone(state: 'normal' | 'pinned' | 'boosted' | 'muted') {
   return ''
 }
 
-function closestPreset(temperature: number) {
-  return BRANCH_PRESETS.reduce((best, preset) => {
-    const currentDistance = Math.abs((best?.temperature ?? 0.28) - temperature)
-    const nextDistance = Math.abs(preset.temperature - temperature)
-    return nextDistance < currentDistance ? preset : best
-  }, BRANCH_PRESETS[1])
-}
-
 export function BranchExplorerPanel({ lens, bare = false, enabled = true }: BranchExplorerPanelProps) {
   const { toast } = useToast()
-  const [temperature, setTemperature] = useState(0.28)
   const [resolution, setResolution] = useState(() => normalizeControls(lens).resolution)
   const [pinned, setPinned] = useState<string[]>([])
   const [muted, setMuted] = useState<string[]>([])
@@ -99,7 +78,6 @@ export function BranchExplorerPanel({ lens, bare = false, enabled = true }: Bran
 
   useEffect(() => {
     const controls = normalizeControls(lens)
-    setTemperature(controls.temperature)
     setResolution(controls.resolution)
     setPinned(controls.pinned)
     setMuted(controls.muted)
@@ -116,7 +94,6 @@ export function BranchExplorerPanel({ lens, bare = false, enabled = true }: Bran
   const saveControlsMutation = useMutation({
     mutationFn: () =>
       branchControls.saveControls.mutateAsync({
-        temperature: changedOrUnset(lens?.branch_controls?.temperature, temperature, BRANCH_TEMPERATURE_DEFAULT),
         resolution: changedOrUnset(lens?.branch_controls?.resolution, resolution, BRANCH_RESOLUTION_DEFAULT),
         pinned,
         muted,
@@ -156,13 +133,12 @@ export function BranchExplorerPanel({ lens, bare = false, enabled = true }: Bran
       return left.length === right.length && left.every((value, index) => value === right[index])
     }
     return (
-      Math.abs((savedControls.temperature ?? 0.28) - temperature) > 0.001
-      || Math.abs((savedControls.resolution ?? BRANCH_RESOLUTION_DEFAULT) - resolution) > 0.001
+      Math.abs((savedControls.resolution ?? BRANCH_RESOLUTION_DEFAULT) - resolution) > 0.001
       || !sameArray(savedControls.pinned, pinned)
       || !sameArray(savedControls.muted, muted)
       || !sameArray(savedControls.boosted, boosted)
     )
-  }, [boosted, muted, pinned, savedControls, temperature, resolution])
+  }, [boosted, muted, pinned, savedControls, resolution])
 
   const setBranchState = (branchId: string, state: 'normal' | 'pinned' | 'boosted' | 'muted') => {
     const nextPinned = pinned.filter((value) => value !== branchId)
@@ -195,7 +171,6 @@ export function BranchExplorerPanel({ lens, bare = false, enabled = true }: Bran
       autoTunedCount,
     }
   }, [branches, boosted, muted, pinned])
-  const activePreset = useMemo(() => closestPreset(temperature), [temperature])
 
   if (!lens?.id) {
     const emptyLine = (
@@ -281,8 +256,7 @@ export function BranchExplorerPanel({ lens, bare = false, enabled = true }: Bran
               variant="outline"
               onClick={() => {
                 const controls = normalizeControls(lens)
-                setTemperature(controls.temperature)
-                setResolution(controls.resolution)
+                            setResolution(controls.resolution)
                 setPinned(controls.pinned)
                 setMuted(controls.muted)
                 setBoosted(controls.boosted)
@@ -389,71 +363,14 @@ export function BranchExplorerPanel({ lens, bare = false, enabled = true }: Bran
 
         <BranchStructureStatus lensId={lens.id} preview={branchQuery.data} branches={branches} />
 
-        <div className="grid gap-4 xl:grid-cols-[1.2fr_0.8fr]">
-          <div className="">
-            <div className="flex items-center justify-between gap-4">
-              <div>
-                <div className="flex items-center gap-1.5">
-                  <p className="font-brand text-sm font-semibold text-alma-800">Exploration Temperature</p>
-                  <JargonHint
-                    title="Exploration Temperature"
-                    description={
-                      <>
-                        Controls how far the next refresh wanders from what the lens already knows
-                        about. <strong>Low</strong> (≈0.1–0.25) keeps search tight and
-                        continuity-focused — same topics, same authors, same venues. <strong>High</strong>
-                        (≈0.5–0.8) pushes broader query variants and lateral expansion, at the cost
-                        of lower average precision. The presets below are reasonable starting
-                        points; tune live and Apply Controls to persist.
-                      </>
-                    }
-                  />
-                </div>
-                <p className="mt-0.5 text-xs text-slate-500">Low keeps refresh tight around core continuity. High pushes more lateral search and exploratory query variants.</p>
-              </div>
-              <div className="rounded-control border border-divider bg-surface-2 px-3 py-1 font-brand text-sm font-semibold text-alma-800 tabular-nums">
-                {temperature.toFixed(2)}
-              </div>
-            </div>
-            <div className="mt-4 space-y-2">
-              <input
-                type="range"
-                min={0}
-                max={1}
-                step={0.05}
-                value={temperature}
-                onChange={(e) => setTemperature(Number(e.target.value))}
-                className="w-full accent-alma-folio"
-              />
-              <div className="flex items-center justify-between text-caption font-medium uppercase tracking-wide text-slate-500">
-                <span>Focused continuity</span>
-                <span>Exploratory expansion</span>
-              </div>
-              <div className="flex flex-wrap gap-2 pt-2">
-                {BRANCH_PRESETS.map((preset) => {
-                  const active = activePreset.id === preset.id && Math.abs(temperature - preset.temperature) < 0.08
-                  return (
-                    <Button
-                      key={preset.id}
-                      type="button"
-                      size="sm"
-                      variant={active ? 'default' : 'outline'}
-                      onClick={() => setTemperature(preset.temperature)}
-                    >
-                      {preset.label}
-                    </Button>
-                  )
-                })}
-              </div>
-              <p className="text-xs text-slate-500">
-                Active preset: <span className="font-medium text-alma-800">{activePreset.label}</span>. {activePreset.description}
-              </p>
-            </div>
-          </div>
+        <p className="text-xs text-slate-500">
+          How far Discovery wanders from what this lens already knows is the Recommendation
+          Mode (Exploit, Balanced or Explore) in Settings; it applies to every lens.
+        </p>
 
+        <div>
           {/* Cluster detail — branch granularity. Same shared clustering engine
-              as the Insights graph's "Cluster detail" knob (temperature is
-              orthogonal: it steers topic spread, this steers branch COUNT). */}
+              as the Insights graph's "Cluster detail" knob. */}
           <div className="">
             <div className="flex items-center justify-between gap-4">
               <div>
@@ -466,8 +383,7 @@ export function BranchExplorerPanel({ lens, bare = false, enabled = true }: Bran
                         How finely the lens's own papers are split into branches. <strong>Higher</strong>{' '}
                         (&gt;1) splits into more, tighter branches; <strong>lower</strong> (&lt;1) merges into
                         fewer, broader ones. Tune live to preview it; Apply Controls and the next refresh
-                        rebuilds the branches at this detail. (Distinct from Temperature, which steers
-                        topic spread, not branch count.)
+                        rebuilds the branches at this detail.
                       </>
                     }
                   />

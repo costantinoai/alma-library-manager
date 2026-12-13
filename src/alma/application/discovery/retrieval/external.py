@@ -176,10 +176,7 @@ def _retrieve_external_channel(
 
     settings = read_settings(db)
     controls = _resolve_lens_branch_controls(lens)
-    temperature = _resolve_branch_temperature(
-        settings,
-        controls.get("temperature"),
-    )
+    temperature = _resolve_branch_temperature(settings)
     resolution = _resolve_branch_resolution(controls.get("resolution"))
 
     runs: list[tuple[str, str, list[dict], dict[str, Any]]] = []
@@ -191,7 +188,6 @@ def _retrieve_external_channel(
             lens,
             seeds,
             max_branches=lens_branch_cap(settings),
-            temperature=temperature,
             resolution=resolution,
         ).branches
     )

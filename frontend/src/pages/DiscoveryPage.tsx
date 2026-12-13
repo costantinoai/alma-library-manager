@@ -1281,7 +1281,7 @@ export function DiscoveryPage() {
                       labelSuffix={
                         <JargonHint
                           title="Exploration Temperature"
-                          description="How far afield this lens roams. 0 = tight, conservative, focused on continuity with what you've already saved. 1 = broad, speculative, more lateral / exploratory queries. Defaults around 0.28 for most lenses."
+                          description="How far afield the last refresh roamed. 0 = tight, focused on continuity with what you've already saved. 1 = broad, more lateral / exploratory queries. The Recommendation Mode in Settings sets it for every lens: Exploit 0.12, Balanced 0.28, Explore 0.55."
                           side="bottom"
                         />
                       }
