@@ -37,6 +37,7 @@ import {
   listLensRecommendations,
   listLenses,
   markLensSeen,
+  recordDiscoveryImpressions,
   refreshLens,
   updateLens,
   type BranchCoverage,
@@ -78,7 +79,7 @@ import { Card, CardContent } from '@/components/ui/card'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { errorToast, useToast } from '@/hooks/useToast'
 import { useOfferUndo, usePaperUndo } from '@/hooks/usePaperUndo'
-import { useDiscoveryImpressions } from '@/hooks/useDiscoveryImpressions'
+import { useImpressions } from '@/hooks/useImpressions'
 import { describeJobLaunch } from '@/lib/activity'
 import { navigateTo, useHashRoute } from '@/lib/hashRoute'
 import { reactionFromRating } from '@/lib/reactions'
@@ -270,7 +271,7 @@ export function DiscoveryPage() {
   // List view state: sort (slate order, score or publication date)
   // and density (compact / normal / extended).
   const [sort, setSort] = useState<DiscoverySort>('suggested')
-  const observeCardImpression = useDiscoveryImpressions('discovery_card', IMPRESSION_SORT_MODE[sort])
+  const observeCardImpression = useImpressions(recordDiscoveryImpressions)
   // "Show all" toggle for the rec list. False -> only the first
   // DEFAULT_VISIBLE_RECS are rendered; true -> full list.
   const [showAllRecs, setShowAllRecs] = useState(false)
@@ -1495,7 +1496,14 @@ export function DiscoveryPage() {
               return (
                 <div
                   key={rec.id}
-                  ref={(element) => observeCardImpression(element, rec.id, recIdx + 1)}
+                  ref={(element) =>
+                    observeCardImpression(element, rec.id, {
+                      recommendation_id: rec.id,
+                      position: recIdx + 1,
+                      surface: 'discovery_card',
+                      sort_mode: IMPRESSION_SORT_MODE[sort],
+                    })
+                  }
                   id={`rec-card-${rec.paper_id}`}
                   className="rounded-card transition-shadow"
                 >

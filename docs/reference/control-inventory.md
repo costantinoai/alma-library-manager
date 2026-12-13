@@ -525,6 +525,7 @@ Registered in `setup_scheduler`. Network jobs also pass `scheduled_network_refus
 |---|---|---|---|---|---|---|---|
 | `_EVENT_HALF_LIFE_DAYS` | `src/alma/application/signal_projection.py` | `180.0` | `compute_paper_signal_map`, `load_projected_paper_signals` | Half-life of feedback. The real decay behind the two no-op decay settings. | Signal impact report `tuning` drift. | nowhere | live |
 | `_EVENT_MAX_AGE_DAYS` | `src/alma/application/signal_projection.py` | `730.0` | `compute_paper_signal_map`, `load_projected_paper_signals` | Oldest feedback counted. | Signal impact report. | nowhere | live |
+| `SKIP_VERDICT` | `src/alma/application/signal_projection.py` | `-0.05` | `load_paper_verdict_sources` (step 6) | Verdict of a paper whose only statement is a skip: a card seen and left with no action (a Discovery deck replaced, or the next Feed visit). A tenth of a Dislike, and a tenth of its weight as a negative taste document. The lowest rung: every other statement wins; time-decayed like an event; no label for the weight learner. | no measure | nowhere | live |
 | `_POSITION_WEIGHTS` | `src/alma/application/signal_projection.py` | `{'first': 1.25, 'last': 1.25, 'corresponding': 1.35}` | `_project_authors` | Extra credit to lead authors. | no measure | nowhere | live |
 | `ACTION_RATINGS` | `src/alma/application/paper_actions.py` | `{'add': 3, 'like': 4, 'love': 5, 'dislike': 1}` | `apply_valence` | Rating each action writes. | no measure | nowhere | live |
 | `_PAPER_DISMISS_SIGNAL_SOFT` | `src/alma/application/discovery/lens_crud.py` | `-0.38` | `_paper_dismissal_scores` | Suppression of one dismissal. | no measure | nowhere | live |
@@ -620,7 +621,6 @@ Registered in `setup_scheduler`. Network jobs also pass `scheduled_network_refus
 <!-- inventory: constant -->
 | Control | Defined in | Default | Read by | Controls | Calibrate | Exposed | Status |
 |---|---|---|---|---|---|---|---|
-| `FEED_NEW_LOOKBACK_HOURS` | `src/alma/application/feed.py` | `24` | `feed_new_window` | What counts as new in the Feed the first time. | no measure | nowhere | live |
 | `ZERO_YIELD_WARNING_RUNS` | `src/alma/application/feed_monitors.py` | `3` | `_monitor_health`, `feed_refresh_outcome` | Empty runs before a monitor warns. | Feed refresh result. | nowhere | live |
 | `FEED_INBOX_DAYS` | `src/alma/application/feed.py` | `60` | `home._window`, `GET /feed` default `since_days`, `count_new_feed_items`, `feed_view_cutoff` (stale-score rescore) | The Feed's view window, and the window of the Home counts. The Feed page still sends `since_days: 60` itself (`FeedPage.tsx`). | no measure | nowhere | live |
 | `RECENT_DAYS` | `src/alma/application/home.py` | `7` | `home._window` | Window of the Home recent counts. | no measure | nowhere | live |

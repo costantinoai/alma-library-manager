@@ -53,6 +53,18 @@ SOURCE_BUCKETS = tuple(SOURCE_BUCKET_WEIGHTS.keys())
 #: reading-list rung reads it instead (``signal_projection.READING_LIST_VERDICT``,
 #: ledger 117 item 13), so it is a verdict event for every fingerprint.
 READING_STATUS_EVENT = "reading_status"
+#: A card that was seen and got no action (Andrea, 2026-12-13): a Discovery
+#: card when its deck is replaced (``observations.record_deck_skips``), a Feed
+#: paper at the next Feed visit (``observations.record_feed_skips``). One event
+#: for both; its context names the surface and the card. It has no value, so the
+#: verdict normaliser reads it as 0; the resolver's skip rung reads it instead
+#: (``signal_projection.SKIP_VERDICT``), so it is a verdict event for every
+#: fingerprint.
+SKIP_EVENT = "skip"
+#: SQL condition: a ``feedback_events`` row the user made. A skip is recorded
+#: by ALMa, not done by the user, so Insights does not count it as an
+#: interaction (Andrea, 2026-12-13).
+_USER_EVENT_SQL = f"event_type <> '{SKIP_EVENT}'"
 #: Engagement event types, sent by the UI through ``POST /feedback/track``: the
 #: details popup opened, an external link (DOI, publisher, PDF) clicked, the
 #: inline abstract read. They record what the user did with a paper and when,
@@ -779,19 +791,23 @@ def compute_signal_stats(conn: sqlite3.Connection) -> dict:
         # "today" and "last N days" windows end at ALMa's clock.
         now = utcnow().isoformat()
         stats["total_interactions"] = int(
-            conn.execute("SELECT COUNT(*) AS c FROM feedback_events").fetchone()["c"] or 0
+            conn.execute(
+                f"SELECT COUNT(*) AS c FROM feedback_events WHERE {_USER_EVENT_SQL}"
+            ).fetchone()["c"]
+            or 0
         )
         stats["today_interactions"] = int(
             conn.execute(
-                "SELECT COUNT(*) AS c FROM feedback_events WHERE date(created_at) = date(?)",
+                f"SELECT COUNT(*) AS c FROM feedback_events "
+                f"WHERE {_USER_EVENT_SQL} AND date(created_at) = date(?)",
                 (now,),
             ).fetchone()["c"]
             or 0
         )
         stats["week_interactions"] = int(
             conn.execute(
-                "SELECT COUNT(*) AS c FROM feedback_events "
-                "WHERE datetime(created_at) >= datetime(?, '-7 days')",
+                f"SELECT COUNT(*) AS c FROM feedback_events "
+                f"WHERE {_USER_EVENT_SQL} AND datetime(created_at) >= datetime(?, '-7 days')",
                 (now,),
             ).fetchone()["c"]
             or 0
@@ -799,7 +815,8 @@ def compute_signal_stats(conn: sqlite3.Connection) -> dict:
         event_breakdown: dict[str, int] = {
             str(r["event_type"]): int(r["c"] or 0)
             for r in conn.execute(
-                "SELECT event_type, COUNT(*) AS c FROM feedback_events GROUP BY event_type"
+                f"SELECT event_type, COUNT(*) AS c FROM feedback_events "
+                f"WHERE {_USER_EVENT_SQL} GROUP BY event_type"
             ).fetchall()
         }
         stats["event_breakdown"] = event_breakdown
@@ -899,7 +916,7 @@ def compute_signal_stats(conn: sqlite3.Connection) -> dict:
         # (S-AUDIT-5); legacy events without the key fall back to the raw
         # context.source_type / lens_id chain inlined in COALESCE.
         diversity_row = conn.execute(
-            """
+            f"""
             SELECT COUNT(DISTINCT
                 COALESCE(
                     NULLIF(json_extract(context_json, '$.source_key'), ''),
@@ -909,6 +926,7 @@ def compute_signal_stats(conn: sqlite3.Connection) -> dict:
             ) AS n
             FROM feedback_events
             WHERE entity_type = 'publication'
+              AND {_USER_EVENT_SQL}
               AND datetime(created_at) >= datetime(?, '-7 days')
             """,
             (now,),
@@ -1093,12 +1111,13 @@ def _safe_json_loads(raw: Any) -> dict[str, Any]:
 
 
 def _iter_feedback_events(conn: sqlite3.Connection) -> list[dict]:
-    """Load feedback events with parsed value/context payloads."""
+    """Load the user's feedback events (skips excluded) with parsed payloads."""
     try:
         rows = conn.execute(
-            """
+            f"""
             SELECT event_type, entity_type, entity_id, value, context_json, created_at
             FROM feedback_events
+            WHERE {_USER_EVENT_SQL}
             ORDER BY created_at DESC
             """
         ).fetchall()

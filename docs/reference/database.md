@@ -97,7 +97,7 @@ sqlite3 data/scholar.db .schema > docs/_internal/schema.sql
 
 | Table | Purpose |
 |---|---|
-| `feed_items` | One row per (monitor, paper) pair the monitor surfaced. `status='new'` means untriaged; the UI's New marker is narrower and is derived from `status='new'` plus `fetched_at` inside the latest completed Feed refresh window. |
+| `feed_items` | One row per (monitor, paper) pair the monitor surfaced. `status='new'` means untriaged. `seen_at` is when the paper's card was first on screen (every row of the paper); the UI's New marker is a paper with no seen row. `skip_checked_at` is when a seen paper's skip was decided (at the next Feed visit). |
 | `feed_monitors` | Active author / topic / query monitors. |
 
 ### Inbox capture

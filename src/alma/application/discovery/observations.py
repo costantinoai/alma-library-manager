@@ -14,7 +14,9 @@ from alma.application.signal_projection import (
     load_paper_verdict_sources,
     normalize_feedback_event_value,
 )
+from alma.core.paper_groups import resolve_action_paper_id
 from alma.core.time import utcnow
+from alma.services.feedback_substrate import SKIP_EVENT, record_feedback
 
 from .exploration import POLICY_VERSION, SELECTION_LOG_FIELDS
 from .features import FEATURE_SCHEMA_VERSION
@@ -115,15 +117,93 @@ def insert_ranking_candidates(db: sqlite3.Connection, rows: list[tuple]) -> None
     )
 
 
+#: The Feed card surface: its impressions mark the card's paper seen.
+FEED_SURFACE = "feed_card"
+
+
 def record_impressions(
     db: sqlite3.Connection,
     items: list[dict[str, Any]],
     *,
     seen_at: str | None = None,
 ) -> dict[str, int]:
-    """Record first actual visibility per recommendation/surface idempotently."""
+    """Record the first actual visibility of each card, idempotently.
 
+    The one owner of "a card was seen" (at least half visible for 500 ms, the
+    frontend's ``useImpressions``), for both surfaces. A Discovery item names
+    its ``recommendation_id`` and is logged against its ranking row
+    (``discovery_impressions``). A Feed item (``surface`` ``feed_card``) names
+    its ``feed_item_id``: the card is one paper, so every row of that paper is
+    marked seen, which takes it out of Feed New (``feed.new_feed_paper_sql``).
+    Inside the caller's write unit.
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        The database, inside the caller's write unit.
+    items : list of dict
+        The impressions; an unknown id or a malformed item raises ValueError.
+    seen_at : str, optional
+        The time to record; now by default.
+
+    Returns
+    -------
+    dict of str to int
+        ``received`` items and ``inserted`` first sightings (Feed: papers).
+    """
     stamp = seen_at or utcnow().isoformat()
+    feed_items: list[dict[str, Any]] = []
+    discovery_items: list[dict[str, Any]] = []
+    for item in items:
+        is_feed = str(item.get("surface") or "").strip().lower() == FEED_SURFACE
+        (feed_items if is_feed else discovery_items).append(item)
+    feed = _record_feed_impressions(db, feed_items, stamp)
+    discovery = _record_discovery_impressions(db, discovery_items, stamp)
+    return {key: feed[key] + discovery[key] for key in ("received", "inserted")}
+
+
+def _record_feed_impressions(
+    db: sqlite3.Connection, items: list[dict[str, Any]], stamp: str
+) -> dict[str, int]:
+    """Mark the papers of the seen Feed cards seen (every row of each paper)."""
+    item_ids = sorted({str(item.get("feed_item_id") or "").strip() for item in items})
+    if not item_ids:
+        return {"received": 0, "inserted": 0}
+    if "" in item_ids:
+        raise ValueError("Every Feed impression requires feed_item_id")
+    placeholders = ",".join("?" for _ in item_ids)
+    papers = {
+        str(row[0]): str(row[1])
+        for row in db.execute(
+            f"SELECT id, paper_id FROM feed_items WHERE id IN ({placeholders})", item_ids
+        ).fetchall()
+    }
+    missing = sorted(set(item_ids) - set(papers))
+    if missing:
+        raise ValueError(f"Unknown feed item id(s): {', '.join(missing[:5])}")
+    paper_ids = sorted(set(papers.values()))
+    marks = ",".join("?" for _ in paper_ids)
+    # A paper seen before stays seen at its first time.
+    already = {
+        str(row[0])
+        for row in db.execute(
+            f"SELECT DISTINCT paper_id FROM feed_items WHERE paper_id IN ({marks}) AND seen_at IS NOT NULL",
+            paper_ids,
+        ).fetchall()
+    }
+    fresh = [pid for pid in paper_ids if pid not in already]
+    if fresh:
+        db.execute(
+            f"UPDATE feed_items SET seen_at = ? WHERE paper_id IN ({','.join('?' for _ in fresh)})",
+            (stamp, *fresh),
+        )
+    return {"received": len(item_ids), "inserted": len(fresh)}
+
+
+def _record_discovery_impressions(
+    db: sqlite3.Connection, items: list[dict[str, Any]], stamp: str
+) -> dict[str, int]:
+    """Log each seen Discovery card against its ranking row, once per surface."""
     normalized: dict[tuple[str, str], tuple[int, str]] = {}
     for item in items:
         recommendation_id = str(item.get("recommendation_id") or "").strip()
@@ -209,6 +289,167 @@ def record_impressions(
         "received": len(normalized),
         "inserted": db.total_changes - before,
     }
+
+
+def _acted_since(db: sqlite3.Connection, paper_ids: tuple[str, ...], since: Any) -> bool:
+    """Whether the paper has any event since ``since`` other than a skip.
+
+    The one rule for "the user acted on it" shared by Discovery and Feed skips:
+    a verdict, a rating, a reading-list change or an opened paper all count.
+    """
+    marks = ",".join("?" for _ in paper_ids)
+    return (
+        db.execute(
+            f"""
+            SELECT 1 FROM feedback_events
+            WHERE entity_type IN ('publication', 'paper') AND entity_id IN ({marks})
+              AND event_type <> ?
+              AND substr(replace(created_at, ' ', 'T'), 1, 19) >= ?
+            LIMIT 1
+            """,
+            (*paper_ids, SKIP_EVENT, _second(since)),
+        ).fetchone()
+        is not None
+    )
+
+
+def record_feed_skips(db: sqlite3.Connection, *, before: str) -> int:
+    """Decide the skips of the Feed papers seen before this visit, once each.
+
+    Called when a Feed visit starts (``feed.mark_feed_seen``), so a paper seen
+    during a visit is decided at the next one and the user can still act in the
+    same look (Andrea, 2026-12-13). A seen paper is skipped when none of its
+    Feed rows left ``new`` (Save, Like, Dislike, Dismiss) and it has no event
+    since it reached the Feed other than a skip (:func:`_acted_since`). The
+    skip is one ``SKIP_EVENT`` on the paper's group root with the card's Feed
+    context. Every decided row gets ``skip_checked_at``, skipped or not.
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        The database, inside the caller's write unit.
+    before : str
+        The visit's start; only papers seen before it are decided.
+
+    Returns
+    -------
+    int
+        The number of skips recorded.
+    """
+    rows = db.execute(
+        """
+        SELECT fi.id, fi.paper_id, fi.monitor_id, fi.fetched_at, fi.status, fi.seen_at
+        FROM feed_items fi
+        WHERE fi.paper_id IN (
+            SELECT paper_id FROM feed_items
+            WHERE seen_at IS NOT NULL AND seen_at < ? AND skip_checked_at IS NULL
+        )
+        ORDER BY fi.paper_id, fi.fetched_at, fi.id
+        """,
+        (before,),
+    ).fetchall()
+    by_paper: dict[str, list[Any]] = {}
+    for row in rows:
+        by_paper.setdefault(str(row[1]), []).append(row)
+    recorded = 0
+    for paper_id, paper_rows in by_paper.items():
+        root_id = resolve_action_paper_id(db, paper_id)
+        acted = any(str(row[4] or "new") != "new" for row in paper_rows)
+        # The card is the paper's earliest seen row.
+        card = next(row for row in paper_rows if row[5] is not None)
+        reached = min(str(row[3] or "") for row in paper_rows)
+        if root_id is None or acted or _acted_since(db, (root_id, paper_id), reached):
+            continue
+        record_feedback(
+            db,
+            SKIP_EVENT,
+            "publication",
+            root_id,
+            context={
+                "paper_id": root_id,
+                "feed_item_id": str(card[0]),
+                "monitor_id": str(card[2] or ""),
+                "seen_at": card[5],
+                "surface": "feed",
+            },
+        )
+        recorded += 1
+    if by_paper:
+        marks = ",".join("?" for _ in by_paper)
+        db.execute(
+            f"""
+            UPDATE feed_items SET skip_checked_at = ?
+            WHERE paper_id IN ({marks}) AND seen_at IS NOT NULL AND seen_at < ?
+              AND skip_checked_at IS NULL
+            """,
+            (before, *by_paper, before),
+        )
+    return recorded
+
+
+def record_deck_skips(db: sqlite3.Connection, lens_id: str) -> int:
+    """Record a skip for every seen card of the lens's deck that got no action.
+
+    Called by the refresh's swap, inside its write unit, just before it deletes
+    the deck's unresolved recommendation rows (Andrea, 2026-12-13). A card
+    counts when it has an impression (it was seen), its row is unresolved (no
+    Save, Read or Dismiss stamp) and its paper has no feedback event since the
+    deck was built other than an earlier skip: a Like, a rating or an opened
+    paper is an action. The skip is one ``SKIP_EVENT`` on the paper's group
+    root, with the card's context as a Discovery action stamps it, so the one
+    resolver reads it as its lowest rung after the row is gone.
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        The database, inside the caller's write unit.
+    lens_id : str
+        The lens whose deck is being replaced.
+
+    Returns
+    -------
+    int
+        The number of skips recorded.
+    """
+    cards = db.execute(
+        """
+        SELECT r.id, r.paper_id, r.suggestion_set_id, r.branch_id, r.created_at,
+               MIN(di.seen_at), MIN(di.ranking_candidate_id)
+        FROM recommendations r
+        JOIN discovery_impressions di ON di.recommendation_id = r.id
+        WHERE r.lens_id = ? AND r.user_action IS NULL
+        GROUP BY r.id
+        ORDER BY r.rank
+        """,
+        (lens_id,),
+    ).fetchall()
+    recorded = 0
+    for rec_id, paper_id, set_id, branch_id, deck_at, seen_at, candidate_id in cards:
+        root_id = resolve_action_paper_id(db, str(paper_id))
+        if root_id is None:
+            # A paper that is gone or an orphan component takes no verdict,
+            # as it takes no action (`resolve_action_paper_id`).
+            continue
+        if _acted_since(db, (root_id, str(paper_id)), deck_at):
+            continue
+        record_feedback(
+            db,
+            SKIP_EVENT,
+            "publication",
+            root_id,
+            context={
+                "paper_id": root_id,
+                "recommendation_id": rec_id,
+                "lens_id": lens_id,
+                "suggestion_set_id": set_id,
+                "branch_id": branch_id or "",
+                "ranking_candidate_id": candidate_id or "",
+                "seen_at": seen_at,
+                "surface": "discovery",
+            },
+        )
+        recorded += 1
+    return recorded
 
 
 def load_ltr_observations(
@@ -372,7 +613,10 @@ def load_judged_cards(db: sqlite3.Connection, lens_id: str) -> list[JudgedCard]:
       so this card loses its label instead of being relabelled, and an undone
       event is gone, so whatever wins after it decides;
     * that statement has a valence and a provenance (a stored rating alone has
-      none), and it was given after the card was seen and scored.
+      none), and it was given after the card was seen and scored;
+    * it is explicit: a skip (a card seen and left, the resolver's lowest rung)
+      is no label, because the learner pairs explicit verdicts only
+      (``tasks/132/learner_spec.md`` section 2, rule 4).
 
     Parameters
     ----------
@@ -415,6 +659,7 @@ def load_judged_cards(db: sqlite3.Connection, lens_id: str) -> list[JudgedCard]:
             source is None
             or source.recommendation_id != recommendation_id
             or source.value == 0.0
+            or source.kind == "skip"
             or not source.created_at
         ):
             continue

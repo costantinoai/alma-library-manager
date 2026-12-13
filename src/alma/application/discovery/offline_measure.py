@@ -67,7 +67,7 @@ def build_profile_inputs(
 
     settings = read_settings(conn)
     positive_texts = [t for t in (sim.build_similarity_text(p, conn=conn) for p in positive_pubs) if t]
-    negative_texts = [t for t in (sim.build_similarity_text(p, conn=conn) for p in negative_pubs) if t]
+    negative_texts, negative_weights = sim.taste_texts(negative_pubs, conn)
     profile = compute_preference_profile(
         conn,
         positive_pubs,
@@ -90,7 +90,11 @@ def build_profile_inputs(
             if negative_pubs
             else []
         ),
-        lexical_profile=sim.build_lexical_profile(positive_texts, negative_texts) if positive_texts else None,
+        lexical_profile=(
+            sim.build_lexical_profile(positive_texts, negative_texts, negative_weights)
+            if positive_texts
+            else None
+        ),
         model=sim.get_active_embedding_model(conn),
         preference_maps=preference_maps(profile["projected_feedback"]),
     )

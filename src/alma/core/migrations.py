@@ -2492,6 +2492,40 @@ def _m_0080_drop_branch_query_variants(conn: sqlite3.Connection) -> None:
     )
 
 
+def _m_0081_feed_items_seen(conn: sqlite3.Connection) -> None:
+    """``feed_items.seen_at`` and ``skip_checked_at``: Feed New is "not seen yet".
+
+    Andrea, 2026-12-13: a Feed paper leaves New only when its card has been on
+    screen (``observations.record_impressions``), and a seen paper with no
+    action is a skip, decided once at the next Feed visit (``skip_checked_at``).
+    Before this, nothing recorded what was seen. The last Feed visit
+    (``feed.last_seen_at``) is the best record there is: every row fetched by
+    then was in the Feed the user last opened, so it is marked seen and its
+    skip decided (no skip: it was never observed). Rows fetched after it stay
+    New. Without a recorded visit nothing is marked. Number 81: 80 is taken on
+    ``main``.
+    """
+    from alma.application.feed import FEED_LAST_SEEN_KEY
+
+    _add_columns(conn, "feed_items", {"seen_at": "TEXT", "skip_checked_at": "TEXT"})
+    if not table_exists(conn, "feed_items") or not table_exists(conn, "discovery_settings"):
+        return
+    row = conn.execute(
+        "SELECT value FROM discovery_settings WHERE key = ?", (FEED_LAST_SEEN_KEY,)
+    ).fetchone()
+    stamp = str((row[0] if row else "") or "").strip()
+    if not stamp:
+        return
+    conn.execute(
+        """
+        UPDATE feed_items SET seen_at = ?, skip_checked_at = ?
+        WHERE seen_at IS NULL
+          AND substr(replace(fetched_at, ' ', 'T'), 1, 19) <= substr(replace(?, ' ', 'T'), 1, 19)
+        """,
+        (stamp, stamp, stamp),
+    )
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "papers_columns", _m_0001_papers_columns),
     (2, "papers_status_relabels", _m_0002_papers_status_relabels),
@@ -2573,6 +2607,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (78, "discovery_weight_state", _m_0078_discovery_weight_state),
     (79, "drop_branches_temperature", _m_0079_drop_branches_temperature),
     (80, "drop_branch_query_variants", _m_0080_drop_branch_query_variants),
+    (81, "feed_items_seen", _m_0081_feed_items_seen),
 ]
 
 #: The schema version a fully-migrated (or freshly-bootstrapped) DB carries.

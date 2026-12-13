@@ -34,7 +34,7 @@ from alma.core.sql_helpers import (
 from alma.core.time import utcnow_aware
 from alma.core.topics import DEFAULT_TOPIC_SCORE, topic_relevance
 from alma.core.utils import float_or_none
-from alma.services.feedback_substrate import READING_STATUS_EVENT
+from alma.services.feedback_substrate import READING_STATUS_EVENT, SKIP_EVENT
 
 _POSITIVE_ACTIONS = {
     "add",
@@ -95,8 +95,9 @@ class VerdictSource:
 
     ``kind`` names the resolver step that stated it: ``event`` (a feedback
     event), ``rating`` (the stored stars), ``legacy`` (a recommendation row's
-    action), ``save`` (membership alone) or ``reading_list`` (a recorded
-    reading-list add). The provenance fields name the
+    action), ``save`` (membership alone), ``reading_list`` (a recorded
+    reading-list add) or ``skip`` (a Discovery card seen and left). The
+    provenance fields name the
     winning record when it carries them: the event's or row's id and time, and
     the Discovery card it was given on (lens, branch, recommendation). A
     verdict given outside Discovery, or one from a rating or membership, has
@@ -228,7 +229,7 @@ def load_paper_verdict_sources(
 ) -> dict[str, VerdictSource]:
     """One current verdict per paper, from the first source that states one.
 
-    The single owner of "how does the user feel about this paper". Five
+    The single owner of "how does the user feel about this paper". Six
     sources are read in order and the first that states a verdict wins; a later
     source is never added, because one action is often stored in all three
     places (a Love writes an event, sets 5 stars and, from Discovery, may leave
@@ -240,6 +241,8 @@ def load_paper_verdict_sources(
     4. Else membership alone (:func:`_save_verdicts`): :data:`SAVE_VERDICT`.
     5. Else a recorded reading-list add (:func:`_reading_list_verdicts`):
        :data:`READING_LIST_VERDICT`.
+    6. Else the newest skip (a Discovery card seen and left with no action
+       when its deck was replaced): :data:`SKIP_VERDICT`, time-decayed.
 
     Parameters
     ----------
@@ -263,7 +266,7 @@ def load_paper_verdict_sources(
         deleted, so the winner is then whatever stood before it.
     """
     now = utcnow_aware()
-    verdicts, settled, saved, listed = _event_verdicts(
+    verdicts, settled, saved, listed, skipped = _event_verdicts(
         db, paper_ids, now=now, half_life_days=half_life_days, max_age_days=max_age_days
     )
     rated = _rating_verdicts(db, paper_ids, skip=settled)
@@ -281,6 +284,9 @@ def load_paper_verdict_sources(
     )
     verdicts.update(_save_verdicts(db, paper_ids, saved=saved, skip=settled | set(verdicts)))
     verdicts.update(_reading_list_verdicts(db, listed=listed, skip=settled | set(verdicts)))
+    # Step 6: a skip is negative, so a hidden or removed paper keeps it (D3 bars
+    # only positives); every earlier step wins over it.
+    verdicts.update({pid: source for pid, source in skipped.items() if pid not in verdicts})
     return verdicts
 
 
@@ -313,7 +319,13 @@ def _event_verdicts(
     now: datetime,
     half_life_days: float,
     max_age_days: float,
-) -> tuple[dict[str, VerdictSource], set[str], dict[str, VerdictSource], dict[str, VerdictSource]]:
+) -> tuple[
+    dict[str, VerdictSource],
+    set[str],
+    dict[str, VerdictSource],
+    dict[str, VerdictSource],
+    dict[str, VerdictSource],
+]:
     """Step 1: the newest feedback event that states a verdict, time-decayed.
 
     Rows are read newest first, so a repeated Like is one label and a changed
@@ -327,18 +339,22 @@ def _event_verdicts(
     with no verdict. It leaves a positive verdict alone. A verdict past
     ``max_age_days`` still stands as the newest, it has simply expired. A
     reading-list change has no valence either; the newest one of each paper is
-    kept for step 5.
+    kept for step 5. So does a skip: the newest one of each paper, decayed
+    like an event and expired past ``max_age_days``, is kept for step 6, so
+    repeated skips are one verdict, not a sum.
 
     Returns
     -------
     tuple of (dict of str to VerdictSource, set of str, dict of str to VerdictSource, \
-dict of str to VerdictSource)
+dict of str to VerdictSource, dict of str to VerdictSource)
         The verdicts; every paper whose events settled the question (a
         verdict, a neutral rating, a negative ended by a Save, or an expired
         verdict), for which no later source may speak; every unsettled paper
         with a Save event, with its newest Save, whose membership step 4
         reads; and every unsettled paper whose newest reading-list change put
-        it on the list, with that change, which step 5 reads.
+        it on the list, with that change, which step 5 reads; and every
+        unsettled paper whose newest skip has not expired, with that skip
+        at its decayed value, which step 6 reads.
     """
     rows = _scoped_rows(
         db,
@@ -356,6 +372,8 @@ dict of str to VerdictSource)
     saved_since: dict[str, VerdictSource] = {}
     # Each paper's newest reading-list change: on the list, or None when it left it.
     listed: dict[str, VerdictSource | None] = {}
+    # Each paper's newest skip, or None when that skip has expired.
+    skipped: dict[str, VerdictSource | None] = {}
     for row in rows:
         paper_id = str(row[0] or "").strip()
         if not paper_id or paper_id in settled:
@@ -372,21 +390,44 @@ dict of str to VerdictSource)
                     if state in LISTED_READING_STATUSES
                     else None
                 )
+            if row[1] == SKIP_EVENT and paper_id not in skipped:
+                skipped[paper_id] = _aged_source(
+                    SKIP_VERDICT, "skip", row, now, half_life_days, max_age_days
+                )
             continue
         settled.add(paper_id)
         if signal == 0.0 or (signal < 0.0 and paper_id in saved_since):
             continue
-        age_days = _days_since(row[3], now)
-        if age_days is not None and age_days > max_age_days:
-            continue
-        value = signal * age_decay(age_days, half_life_days=half_life_days)
-        verdicts[paper_id] = _event_source(value, "event", row[4], row[3], row[5])
+        source = _aged_source(signal, "event", row, now, half_life_days, max_age_days)
+        if source is not None:
+            verdicts[paper_id] = source
     return (
         verdicts,
         settled,
         {pid: save for pid, save in saved_since.items() if pid not in settled},
         {pid: add for pid, add in listed.items() if add is not None and pid not in settled},
+        {pid: skip for pid, skip in skipped.items() if skip is not None and pid not in settled},
     )
+
+
+def _aged_source(
+    signal: float,
+    kind: str,
+    row: Any,
+    now: datetime,
+    half_life_days: float,
+    max_age_days: float,
+) -> VerdictSource | None:
+    """An event row's verdict at its age, or None once past ``max_age_days``.
+
+    ``row`` is a step-1 row (``entity_id, event_type, value, created_at, id,
+    context_json``); the one age discount applies to every dated verdict.
+    """
+    age_days = _days_since(row[3], now)
+    if age_days is not None and age_days > max_age_days:
+        return None
+    value = signal * age_decay(age_days, half_life_days=half_life_days)
+    return _event_source(value, kind, row[4], row[3], row[5])
 
 
 def _rating_verdicts(
@@ -1418,6 +1459,10 @@ SAVE_VERDICT = 0.25
 #: The verdict of a paper whose only statement is a recorded reading-list add
 #: ('reading' or 'done'): the Save rung until it is measured (ledger 117 item 13).
 READING_LIST_VERDICT = 0.25
+#: The verdict of a paper whose only statement is a skip: a card seen and left
+#: with no action (a Discovery deck replaced, or the next Feed visit). A tenth
+#: of a Dislike and the lowest rung (Andrea, 2026-12-13).
+SKIP_VERDICT = -0.05
 
 
 def _rating_to_signal(rating: float) -> float:

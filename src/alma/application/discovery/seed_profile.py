@@ -17,7 +17,10 @@ import sqlite3
 from collections import defaultdict
 from typing import Any, NamedTuple
 
-from alma.application.signal_projection import compute_paper_signal_map
+from alma.application.signal_projection import (
+    compute_paper_signal_map,
+    normalize_feedback_event_value,
+)
 from alma.core.scoring_math import clamp
 from alma.core.sql_helpers import (
     IN_ID_LIST,
@@ -441,8 +444,63 @@ def load_library_preference_inputs(
     ).fetchall()
     library_pubs = [dict(r) for r in rows]
     positive_pubs, _ = split_preference_pubs(library_pubs)
-    negative_ids = [pid for pid, value in compute_paper_signal_map(db).items() if value < 0.0]
-    return library_pubs, positive_pubs, load_taste_documents(db, negative_ids)
+    return library_pubs, positive_pubs, load_negative_documents(db, compute_paper_signal_map(db))
+
+
+#: The verdict of a fresh Dislike: the strength a negative taste document has at
+#: weight 1. Read from the one normaliser, so it follows the Dislike's value.
+_DISLIKE_MAGNITUDE = abs(
+    normalize_feedback_event_value(
+        "paper_action", {"action": "dislike", "rating": 1, "signal_value": -1}
+    )
+)
+
+
+def negative_document_weight(verdict: float) -> float:
+    """How much one negative taste document counts: its verdict over a Dislike's.
+
+    A fresh Dislike counts 1 and a skip (``SKIP_VERDICT``) a tenth; an aged
+    verdict counts what is left of it. Capped at 1, so a stronger negative (a
+    Remove) counts once, as every negative did before weights existed.
+
+    Parameters
+    ----------
+    verdict : float
+        The paper's negative verdict from the one resolver.
+
+    Returns
+    -------
+    float
+        The weight in (0, 1].
+    """
+    return min(1.0, abs(float(verdict)) / _DISLIKE_MAGNITUDE)
+
+
+def load_negative_documents(db: sqlite3.Connection, verdicts: dict[str, float]) -> list[dict]:
+    """The negatively judged papers as taste documents, each with its weight.
+
+    The one owner of negative taste documents (Andrea, 2026-12-13: a negative
+    counts in proportion to its strength). Every reader of negatives (the
+    preference profile, the negative centroid and exemplars, the lexical
+    profile) reads ``taste_weight`` (:func:`negative_document_weight`).
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        The database to read.
+    verdicts : dict of str to float
+        Paper verdicts from the one resolver; the negative ones are loaded.
+
+    Returns
+    -------
+    list of dict
+        One document per negatively judged paper found, newest-added first.
+    """
+    negative = {pid: value for pid, value in verdicts.items() if value < 0.0}
+    documents = load_taste_documents(db, sorted(negative))
+    for document in documents:
+        document["taste_weight"] = negative_document_weight(negative[str(document["id"])])
+    return documents
 
 
 #: The columns a taste document carries (text, identity, rating, recency).

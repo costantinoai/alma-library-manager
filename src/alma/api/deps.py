@@ -734,6 +734,8 @@ def init_db_schema() -> None:
                     status TEXT NOT NULL DEFAULT 'new',
                     signal_value INTEGER DEFAULT 0,
                     score_breakdown TEXT DEFAULT NULL,
+                    seen_at TEXT DEFAULT NULL,
+                    skip_checked_at TEXT DEFAULT NULL,
                     UNIQUE(paper_id, author_id)
                 )"""
             )

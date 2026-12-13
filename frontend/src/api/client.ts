@@ -1945,6 +1945,13 @@ export interface DiscoveryImpression {
   sort_mode: 'relevance' | 'recent' | 'custom'
 }
 
+/** A Feed card that was seen: its paper leaves Feed New. */
+export interface FeedImpression {
+  feed_item_id: string
+  position: number
+  surface: 'feed_card'
+}
+
 export interface LensBranchSeedSample {
   paper_id?: string | null
   title: string
@@ -3783,6 +3790,12 @@ export function recordDiscoveryImpressions(
   items: DiscoveryImpression[],
 ): Promise<{ received: number; inserted: number }> {
   return api.post('/discovery/impressions', { items })
+}
+
+export function recordFeedImpressions(
+  items: FeedImpression[],
+): Promise<{ received: number; inserted: number }> {
+  return api.post('/feed/impressions', { items })
 }
 
 export function createLens(body: {

@@ -283,8 +283,10 @@ def compute_preference_profile(
     # Only filled for a profile scoped to its own verdicts (see ``verdicts``).
     author_counts: dict[str, float] = {}
 
-    def _accumulate(pubs: list[dict], weight: float) -> None:
+    def _accumulate(pubs: list[dict], sign: float) -> None:
+        # Each document counts by its weight (a skipped paper less than a disliked one).
         for pub in pubs:
+            weight = sign * sim_module.document_weight(pub)
             paper_id = pub.get("id", "")
             if paper_id:
                 try:
