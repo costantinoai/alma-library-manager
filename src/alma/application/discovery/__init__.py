@@ -12,6 +12,8 @@ from threading import Event, Lock
 from time import perf_counter
 from typing import Any
 
+import numpy as np
+
 from alma.core.components import classify_component
 from alma.core.concurrency import bounded_thread_pool
 from alma.core.db_write import write_in_timed_sections, write_section
@@ -26,7 +28,7 @@ from alma.core.sql_helpers import (
 )
 from alma.core.time import utcnow
 from alma.core.utils import chunked
-from alma.core.vector_blob import vector_generation
+from alma.core.vector_blob import RUNTIME_DTYPE, corpus_vector_buffer, vector_generation
 from alma.discovery import similarity as sim_module
 from alma.discovery.defaults import (
     MAX_LENS_BRANCHES,
@@ -287,6 +289,46 @@ def refresh_lens_recommendations(
             ctx=ctx,
             rebuild_branches=rebuild_branches,
         )
+
+
+def standalone_stored_vectors(
+    db: sqlite3.Connection, model: str, paper_ids: list[str]
+) -> dict[str, np.ndarray]:
+    """The stored ``model`` vector of each standalone paper among ``paper_ids``.
+
+    Vectors come from the shared buffer of the model
+    (`core.vector_blob.corpus_vector_buffer`), decoded once per vector
+    generation. Only a standalone paper lends its vector: a component or a
+    merged twin is not the candidate itself.
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        Open connection.
+    model : str
+        The active embedding model key.
+    paper_ids : list of str
+        Local paper ids of the candidates.
+
+    Returns
+    -------
+    dict
+        ``{paper_id: float32 vector}`` for the standalone papers with a vector.
+    """
+    buffer = corpus_vector_buffer(db, model)
+    out: dict[str, np.ndarray] = {}
+    # Only papers with a buffer row are asked whether they stand alone.
+    for chunk in chunked([pid for pid in paper_ids if pid in buffer.rows], 200):
+        placeholders = ", ".join("?" for _ in chunk)
+        rows = db.execute(
+            f"SELECT p.id FROM papers p WHERE p.id IN ({placeholders}) AND {standalone_paper_sql('p')}",
+            list(chunk),
+        ).fetchall()
+        # Each kept row upcast from the storage dtype, as `decode_vector` returns it.
+        for row in rows:
+            paper_id = str(row["id"])
+            out[paper_id] = buffer.matrix[buffer.rows[paper_id]].astype(RUNTIME_DTYPE)
+    return out
 
 
 def _refresh_lens_recommendations(
@@ -1020,38 +1062,13 @@ def _refresh_lens_recommendations(
             pid_to_keys: dict[str, list[str]] = defaultdict(list)
             for key, pid in candidate_paper_ids.items():
                 pid_to_keys[pid].append(key)
-            for chunk in chunked(list(pid_to_keys.keys()), 200):
-                placeholders = ", ".join("?" for _ in chunk)
-                rows = db.execute(
-                    f"""
-                    SELECT pe.paper_id, pe.embedding
-                    FROM publication_embeddings pe
-                    JOIN papers p ON p.id = pe.paper_id
-                    WHERE pe.model = ?
-                      AND pe.paper_id IN ({placeholders})
-                      AND {standalone_paper_sql('p')}
-                    """,
-                    [active_embedding_model, *chunk],
-                ).fetchall()
-                from alma.core.vector_blob import decode_vector
-                for row in rows:
-                    if not row["embedding"]:
+            stored = standalone_stored_vectors(db, active_embedding_model, list(pid_to_keys))
+            for paper_id, decoded in stored.items():
+                for matched_key in pid_to_keys[paper_id]:
+                    if matched_key in candidate_embedding_map:
                         continue
-                    try:
-                        decoded = decode_vector(row["embedding"])
-                    except ValueError as exc:
-                        # A blob of a length no vector has: this candidate
-                        # scores without its stored vector.
-                        logger.warning(
-                            "Paper %s: stored embedding unreadable, skipped: %s",
-                            row["paper_id"], exc,
-                        )
-                        continue
-                    for matched_key in pid_to_keys.get(str(row["paper_id"]), []):
-                        if matched_key in candidate_embedding_map:
-                            continue
-                        candidate_embedding_map[matched_key] = decoded
-                        reused_embedding_count += 1
+                    candidate_embedding_map[matched_key] = decoded
+                    reused_embedding_count += 1
 
     # Batched, local-only citation-fabric strengths for every candidate that
     # resolved to a local paper — coupling (shared references) + co-citation

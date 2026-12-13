@@ -1772,21 +1772,15 @@ def score_feed_items(
     # is stale and the rescore operation measures it again (`_vector_arrived_sql`).
     candidate_embeddings: dict = {}
     try:
-        from alma.core.vector_blob import decode_vector
+        from alma.core.vector_blob import RUNTIME_DTYPE, corpus_vector_buffer
 
-        active_model = versions["embedding_model"]
-        paper_ids = [str(fr["id"]) for fr in feed_rows if fr["id"]]
-        for start in range(0, len(paper_ids), 400):
-            chunk = paper_ids[start:start + 400]
-            placeholders = ",".join("?" * len(chunk))
-            for row in db.execute(
-                f"SELECT paper_id, embedding FROM publication_embeddings "
-                f"WHERE model = ? AND paper_id IN ({placeholders})",
-                [active_model, *chunk],
-            ):
-                vector = decode_vector(row["embedding"])
-                if vector is not None:
-                    candidate_embeddings[str(row["paper_id"])] = vector
+        # The shared buffer of the model's vectors, decoded once per vector
+        # generation; each Feed paper's row is upcast to the runtime dtype.
+        buffer = corpus_vector_buffer(db, versions["embedding_model"])
+        for fr in feed_rows:
+            row_index = buffer.rows.get(str(fr["id"] or ""))
+            if row_index is not None:
+                candidate_embeddings[str(fr["id"])] = buffer.matrix[row_index].astype(RUNTIME_DTYPE)
     except Exception:
         logger.warning(
             "Feed candidate-embedding preload failed; items are scored without their vector",

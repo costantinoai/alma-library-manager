@@ -55,7 +55,7 @@ from alma.core.sql_helpers import (
     standalone_paper_sql,
 )
 from alma.core.time import utcnow
-from alma.core.utils import candidate_paper_id
+from alma.core.utils import candidate_paper_id, chunked
 from alma.discovery import similarity as sim_module
 from alma.discovery.defaults import read_discovery_settings
 from alma.services.feedback_substrate import get_preference_affinity_signal
@@ -209,6 +209,45 @@ def resolve_candidate_topics(
     ]
 
 
+def _paper_topic_terms(
+    conn: sqlite3.Connection, paper_ids: list[str]
+) -> dict[str, list[tuple[str, float | None]]]:
+    """Each paper's stored topics as ``(term, score)``, read in chunked ``IN`` lists.
+
+    The term is the topic's canonical name when it has one, else the stored
+    term, trimmed and lower-cased; blank terms are left out.
+
+    Parameters
+    ----------
+    conn : sqlite3.Connection
+        Open connection.
+    paper_ids : list of str
+        Paper ids; blanks and repeats are ignored.
+
+    Returns
+    -------
+    dict
+        ``{paper_id: [(term, score), ...]}`` for the papers that have topics.
+    """
+    wanted = sorted({paper_id for paper_id in paper_ids if paper_id})
+    out: dict[str, list[tuple[str, float | None]]] = {}
+    for chunk in chunked(wanted):
+        placeholders = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            "SELECT pt.paper_id, pt.term, pt.score, t.canonical_name "
+            "FROM publication_topics pt "
+            "LEFT JOIN topics t ON pt.topic_id = t.topic_id "
+            f"WHERE pt.paper_id IN ({placeholders})",
+            list(chunk),
+        ).fetchall()
+        for row in rows:
+            # The canonical name merges spellings of one topic; a blank term carries nothing.
+            term = (row["canonical_name"] or row["term"] or "").strip().lower()
+            if term:
+                out.setdefault(row["paper_id"], []).append((term, row["score"]))
+    return out
+
+
 def compute_preference_profile(
     conn: sqlite3.Connection,
     positive_pubs: list[dict],
@@ -249,29 +288,20 @@ def compute_preference_profile(
     topic_weights: dict[str, float] = {}
     journal_affinity: dict[str, float] = {}
 
+    # Every rated paper's stored topics in one chunked read, not one query per paper.
+    rated_topics = _paper_topic_terms(
+        conn, [pub.get("id", "") for pub in (*positive_pubs, *negative_pubs)]
+    )
+
     def _accumulate(pubs: list[dict], sign: float) -> None:
         # Each document counts by its weight (a skipped paper less than a disliked one).
         for pub in pubs:
             weight = sign * sim_module.document_weight(pub)
-            paper_id = pub.get("id", "")
-            if paper_id:
-                try:
-                    topic_rows = conn.execute(
-                        "SELECT pt.term, pt.score, t.canonical_name "
-                        "FROM publication_topics pt "
-                        "LEFT JOIN topics t ON pt.topic_id = t.topic_id "
-                        "WHERE pt.paper_id = ?",
-                        (paper_id,),
-                    ).fetchall()
-                    for tr in topic_rows:
-                        term = (tr["canonical_name"] or tr["term"] or "").strip().lower()
-                        if term:
-                            # 44.1: only the magic 0.5 → the shared default. NO
-                            # topic_relevance() here — its 0.1 floor/clamp is a
-                            # signal change gated on an A/B (task 10).
-                            topic_weights[term] = topic_weights.get(term, 0) + weight * (tr["score"] or topics.DEFAULT_TOPIC_SCORE)
-                except sqlite3.OperationalError:
-                    logger.warning("publication_topics table not available for preference profile")
+            for term, score in rated_topics.get(pub.get("id", ""), ()):
+                # 44.1: only the magic 0.5 → the shared default. NO
+                # topic_relevance() here — its 0.1 floor/clamp is a
+                # signal change gated on an A/B (task 10).
+                topic_weights[term] = topic_weights.get(term, 0) + weight * (score or topics.DEFAULT_TOPIC_SCORE)
 
             journal = (pub.get("journal") or "").strip().lower()
             if journal:
