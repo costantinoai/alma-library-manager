@@ -201,7 +201,10 @@ def load_last_save_rowids(db: sqlite3.Connection) -> dict[str, int]:
             """,
             SAVE_ACTIONS,
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        # Only a store without the events table reads as "no saves yet".
+        if not is_missing_table(exc):
+            raise
         return {}
     return {str(row[0]): int(row[1]) for row in rows}
 
