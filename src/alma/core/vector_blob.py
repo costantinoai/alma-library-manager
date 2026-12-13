@@ -64,6 +64,37 @@ def cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.dot(a, b) / (norm_a * norm_b))
 
 
+def unit_vector(vec: np.ndarray, *, reject_infinite: bool = False) -> np.ndarray | None:
+    """Scale a vector to unit length, or return None when it has no direction.
+
+    The one owner of "divide by the norm". A vector has no direction when its
+    norm is not positive: the zero vector, or a NaN entry (a NaN norm). Each
+    caller decides what such a vector means for it (skip it, keep it as it is,
+    score it 0).
+
+    Parameters
+    ----------
+    vec : numpy.ndarray
+        A 1-D vector; its dtype is kept.
+    reject_infinite : bool
+        Also return None when the norm is infinite (an infinite entry), for a
+        caller that must only hand on finite unit vectors.
+
+    Returns
+    -------
+    numpy.ndarray or None
+        ``vec / ||vec||``, or None as above.
+    """
+    norm = float(np.linalg.norm(vec))
+    # Zero or NaN norm: no direction to keep.
+    if not norm > 0.0:
+        return None
+    # An infinite norm, when the caller refuses one.
+    if reject_infinite and not math.isfinite(norm):
+        return None
+    return vec / norm
+
+
 #: Dimension of the vectors of each embedding model the database stores. The one
 #: owner of this table: a writer names its model and the dimension is read here.
 #: SPECTER2 (Semantic Scholar's ``embedding.specter_v2`` and the local ONNX

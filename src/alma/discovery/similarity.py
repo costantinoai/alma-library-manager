@@ -26,6 +26,7 @@ from alma.core.author_names import parse_author_names
 from alma.core.scoring_math import calibrate_similarity_score, clamp
 from alma.core.sql_helpers import is_missing_table, standalone_paper_sql_for_db
 from alma.core.vector_blob import cosine_similarity as _cosine_similarity_np
+from alma.core.vector_blob import unit_vector
 
 logger = logging.getLogger(__name__)
 
@@ -273,10 +274,8 @@ def build_lexical_profile(
 def _normalize_embedding_vector(vec: numpy.ndarray | None) -> numpy.ndarray | None:
     if vec is None:
         return None
-    norm = float(np.linalg.norm(vec))
-    if not np.isfinite(norm) or norm <= 0.0:
-        return None
-    return (vec / norm).astype(np.float32)
+    unit = unit_vector(vec, reject_infinite=True)
+    return None if unit is None else unit.astype(np.float32)
 
 
 def prepare_text_specter2(title: str, abstract: str) -> str:
@@ -672,11 +671,9 @@ def feedback_semantic_signal(
     """
     if candidate_embedding is None or positive_centroid is None or not _NUMPY_AVAILABLE:
         return 0.0
-    cand = numpy.asarray(candidate_embedding, dtype=numpy.float32)
-    norm = float(numpy.linalg.norm(cand))
-    if norm <= 0.0:
+    cand = unit_vector(numpy.asarray(candidate_embedding, dtype=numpy.float32))
+    if cand is None:
         return 0.0
-    cand = cand / norm
     positive = calibrate_similarity_score(
         _cosine_similarity_np(cand, positive_centroid), points
     )

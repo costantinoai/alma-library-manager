@@ -33,6 +33,7 @@ from alma.core.sql_helpers import (
     id_list,
     standalone_paper_sql,
 )
+from alma.core.vector_blob import unit_vector
 from alma.discovery import similarity as sim_module
 
 from ..branch_attribution import branch_can_retrieve
@@ -193,7 +194,7 @@ def _branch_centroids(
             ]
             if not vectors:
                 continue
-            centroid = _unit(np.mean(np.vstack(vectors), axis=0))
+            centroid = unit_vector(np.mean(np.vstack(vectors), axis=0))
             if centroid is not None:
                 centroids.append((str(branch["id"]), centroid))
     else:
@@ -220,7 +221,7 @@ def _branch_centroids(
     # lens-wide and train nothing.
     if not centroids:
         stacked = np.vstack(list(seed_vectors.values()))
-        unit = _unit(np.mean(stacked, axis=0))
+        unit = unit_vector(np.mean(stacked, axis=0))
         if unit is None:
             return []
         centroids = [("vector_global", unit)]
@@ -252,7 +253,7 @@ def _spherical_branch_centroids(
     desired = max(2, int(round(math.sqrt(len(matrix) / 8.0))))
     cluster_count = min(max(1, int(max_centroids)), desired, len(matrix))
 
-    global_centroid = _unit(np.mean(matrix, axis=0))
+    global_centroid = unit_vector(np.mean(matrix, axis=0))
     if global_centroid is None:
         return []
     first = int(np.argmin(matrix @ global_centroid))
@@ -272,7 +273,7 @@ def _spherical_branch_centroids(
         updated: list[Any] = []
         for cluster_idx in range(cluster_count):
             members = matrix[assignments == cluster_idx]
-            centroid = _unit(np.mean(members, axis=0)) if len(members) else None
+            centroid = unit_vector(np.mean(members, axis=0)) if len(members) else None
             updated.append(
                 centroid
                 if centroid is not None
@@ -346,7 +347,7 @@ def _load_search_pool(
     frontier_vectors: list[Any] = []
     frontier_metadata: list[dict] = []
     for frontier_key, vector, meta in load_frontier_vectors(db, model=active_model):
-        unit = _unit(vector)
+        unit = unit_vector(vector)
         if unit is None:
             continue
         keys.append(f"frontier:{frontier_key}")
@@ -522,11 +523,3 @@ def _ranked_hits(scores: Any, hits: list[tuple[str, int]], metadata: dict[str, d
             }
         )
     return out
-
-
-def _unit(vector: Any) -> Any | None:
-    """Return ``vector`` scaled to unit length, or None when degenerate."""
-    if vector is None:
-        return None
-    norm = float(np.linalg.norm(vector))
-    return vector / norm if norm > 0.0 else None

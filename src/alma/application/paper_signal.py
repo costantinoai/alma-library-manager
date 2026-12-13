@@ -186,7 +186,7 @@ def _load_author_centroid_similarities(
         if not is_missing_table(exc):
             raise
         return {}
-    from alma.core.vector_blob import decode_vector
+    from alma.core.vector_blob import decode_vector, unit_vector
 
     # We know the canonical dim — it's whatever the library centroid
     # came back at. Pass it through so legacy float32 author-centroid
@@ -213,10 +213,9 @@ def _load_author_centroid_similarities(
                 oid, vec.shape[0], expected_dim,
             )
             continue
-        norm = float(np.linalg.norm(vec))
-        if norm <= 0.0:
+        vec = unit_vector(vec)
+        if vec is None:
             continue
-        vec = vec / norm
         sim = float(np.dot(lib_centroid, vec))  # both unit-normed
         out[oid] = (sim + 1.0) / 2.0  # map [-1, 1] → [0, 1]
     return out
@@ -299,16 +298,14 @@ def score_papers_batch(
             if not is_missing_table(exc):
                 raise
             emb_rows = []
-        from alma.core.vector_blob import decode_vector
+        from alma.core.vector_blob import decode_vector, unit_vector
         for row in emb_rows:
             blob = row["embedding"]
             if not blob:
                 continue
-            vec = decode_vector(blob)
-            norm = float(np.linalg.norm(vec))
-            if norm <= 0.0:
+            vec = unit_vector(decode_vector(blob))
+            if vec is None:
                 continue
-            vec = vec / norm
             sim = float(np.dot(state.centroid, vec))
             embed_sim[str(row["paper_id"])] = (sim + 1.0) / 2.0
 

@@ -989,7 +989,7 @@ def _project_semantic_neighbors(
     except ImportError:
         return
     try:
-        from alma.core.vector_blob import corpus_vector_buffer, decode_vector
+        from alma.core.vector_blob import corpus_vector_buffer, decode_vector, unit_vector
         from alma.discovery.similarity import get_active_embedding_model
 
         model = get_active_embedding_model(db)
@@ -1031,11 +1031,10 @@ def _project_semantic_neighbors(
         paper_id = str(row["paper_id"] or "")
         if paper_strength.get(paper_id, 0.0) == 0.0:
             continue
-        vec = decode_vector(row["embedding"])
-        norm = float(np.linalg.norm(vec))
-        if norm > 0.0:
+        unit = unit_vector(decode_vector(row["embedding"]))
+        if unit is not None:
             seed_ids.append(paper_id)
-            seed_vectors.append(vec / norm)
+            seed_vectors.append(unit)
     # Candidates: standalone buffer rows without feedback of their own.
     candidate_rows = np.asarray(
         [

@@ -479,7 +479,7 @@ def library_centroid(
     try:
         import numpy as np
 
-        from alma.core.vector_blob import decode_vectors_uniform
+        from alma.core.vector_blob import decode_vectors_uniform, unit_vector
     except ImportError:
         return None, 0
     try:
@@ -502,11 +502,9 @@ def library_centroid(
     matrix, _ = decode_vectors_uniform(row["embedding"] for row in rows)
     if matrix.size == 0:
         return None, 0
-    centroid = np.mean(matrix, axis=0)
-    norm = float(np.linalg.norm(centroid))
-    if norm <= 0.0:
+    centroid = unit_vector(np.mean(matrix, axis=0))
+    if centroid is None:
         return None, 0
-    centroid = centroid / norm
     return centroid, int(centroid.shape[0])
 
 
