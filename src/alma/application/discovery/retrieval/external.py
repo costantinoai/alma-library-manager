@@ -179,10 +179,7 @@ def _retrieve_external_channel(
         settings,
         controls.get("temperature"),
     )
-    resolution = _resolve_branch_resolution(
-        controls.get("resolution"),
-        settings,
-    )
+    resolution = _resolve_branch_resolution(controls.get("resolution"))
 
     runs: list[tuple[str, str, list[dict], dict[str, Any]]] = []
     branches = (

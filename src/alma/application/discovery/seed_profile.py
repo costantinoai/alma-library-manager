@@ -879,29 +879,19 @@ BRANCH_RESOLUTION_MIN = 0.5
 BRANCH_RESOLUTION_MAX = 3.0
 
 
-def _resolve_branch_resolution(
-    override: float | None = None,
-    settings: dict[str, str] | None = None,
-) -> float:
+def _resolve_branch_resolution(override: float | None = None) -> float:
     """Resolve the branch cluster-granularity (>1 finer, <1 coarser).
 
     Priority: explicit ``override`` (live slider / persisted lens control) →
-    ``branches.resolution`` setting → engine default 1.0. Clamped to the same
-    [0.5, 3.0] band as the graph so the two surfaces share one contract."""
+    engine default 1.0. The lens's control is the only one: there is no global
+    setting. Clamped to the same [0.5, 3.0] band as the graph so the two
+    surfaces share one contract."""
     if override is not None:
         try:
             return _clamp(float(override), BRANCH_RESOLUTION_MIN, BRANCH_RESOLUTION_MAX)
         except (TypeError, ValueError):
             pass
-    raw = (settings or {}).get("branches.resolution")
-    try:
-        return (
-            _clamp(float(raw), BRANCH_RESOLUTION_MIN, BRANCH_RESOLUTION_MAX)
-            if raw is not None
-            else BRANCH_RESOLUTION_DEFAULT
-        )
-    except (TypeError, ValueError):
-        return BRANCH_RESOLUTION_DEFAULT
+    return BRANCH_RESOLUTION_DEFAULT
 
 
 def _seed_strength(seed: dict) -> float:
@@ -1348,7 +1338,7 @@ def _build_seed_branches(
         return []
     effective_max = max(2, min(12, int(max_branches or 6)))
     effective_temp = _resolve_branch_temperature(settings, temperature)
-    effective_resolution = _resolve_branch_resolution(resolution, settings)
+    effective_resolution = _resolve_branch_resolution(resolution)
     vectors = _fetch_seed_embedding_vectors(db, seeds)
     clusters = _cluster_seeds(seeds, vectors, effective_max, effective_resolution)
     return _describe_seed_branches(
@@ -1564,8 +1554,7 @@ def resolve_lens_branches(
         temperature if temperature is not None else controls.get("temperature"),
     )
     effective_resolution = _resolve_branch_resolution(
-        resolution if resolution is not None else controls.get("resolution"),
-        settings,
+        resolution if resolution is not None else controls.get("resolution")
     )
     built = lens.get("branch_structure")
     stored = load_stored_branches(db, lens_id=lens_id)
