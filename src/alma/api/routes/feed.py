@@ -22,10 +22,10 @@ from alma.api.models import (
 )
 from alma.application import feed as feed_app
 from alma.application import feed_monitors as monitor_app
-from alma.application.discovery import lens_crud
 from alma.application.discovery.observations import record_impressions
 from alma.core.db_write import run_write_unit
 from alma.core.operations.activity import record_foreground_action
+from alma.core.settings_helpers import upsert_discovery_setting
 from alma.core.time import utcnow
 from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS, read_discovery_settings
 
@@ -94,8 +94,8 @@ def update_feed_settings(
     still runs the old interval until the next restart or save.
     """
     def _apply() -> None:
-        lens_crud.upsert_setting(db, "schedule.feed_refresh_enabled", str(body.auto_refresh_enabled).lower())
-        lens_crud.upsert_setting(db, "schedule.feed_refresh_interval_hours", str(body.refresh_interval_hours))
+        upsert_discovery_setting(db, "schedule.feed_refresh_enabled", str(body.auto_refresh_enabled).lower())
+        upsert_discovery_setting(db, "schedule.feed_refresh_interval_hours", str(body.refresh_interval_hours))
 
     run_write_unit(db, _apply, label="feed_settings_update")
 

@@ -176,7 +176,6 @@ def bind_origin(origin: CallOrigin) -> None:
 
 _queue_lock = threading.Lock()
 _pending: deque[tuple] = deque()
-_stats = {"recorded": 0, "written": 0, "dropped": 0}
 _dropped_unreported = 0
 
 
@@ -285,16 +284,8 @@ def _enqueue(row: tuple) -> None:
             # The database is slower than the calls. Keep the newest rows and
             # count the loss; the HTTP call must never wait for the log.
             _pending.popleft()
-            _stats["dropped"] += 1
             _dropped_unreported += 1
         _pending.append(row)
-        _stats["recorded"] += 1
-
-
-def stats() -> dict[str, int]:
-    """Counters since the process started: recorded, written, dropped, pending."""
-    with _queue_lock:
-        return {**_stats, "pending": len(_pending)}
 
 
 def _build_row(
@@ -510,13 +501,9 @@ def flush(*, db_path: str | None = None) -> int:
             try:
                 _write_batch(batch, db_path)
             except Exception:
-                with _queue_lock:
-                    _stats["dropped"] += len(batch)
                 logger.warning("Outgoing-call log could not write %d row(s)", len(batch), exc_info=True)
                 return written
             written += len(batch)
-            with _queue_lock:
-                _stats["written"] += len(batch)
 
 
 def _take_batch() -> tuple[list[tuple], int]:

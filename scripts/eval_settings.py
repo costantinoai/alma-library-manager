@@ -929,9 +929,9 @@ def run_child(spec: dict[str, Any]) -> None:
     """Runs inside the variant's own process: env is already set, the database is a fresh copy."""
     from alma.api.deps import init_db_schema, open_db_connection
     from alma.application.discovery import refresh_lens_recommendations
-    from alma.application.discovery.lens_crud import upsert_setting
     from alma.application.discovery.outcome_eval import evaluate_ranker_outcomes
     from alma.core.db_write import run_write_unit
+    from alma.core.settings_helpers import upsert_discovery_setting
     from alma.core.time import utcnow
     from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
     from alma.discovery.similarity import get_active_embedding_model
@@ -956,7 +956,7 @@ def run_child(spec: dict[str, Any]) -> None:
 
     def _prepare() -> dict[str, Any]:
         for key, value in spec["settings"].items():
-            upsert_setting(conn, key, value)
+            upsert_discovery_setting(conn, key, value)
         return {name: TRANSFORMS[name](conn) for name in spec["transforms"]}
 
     transforms = run_write_unit(conn, _prepare, label="eval_settings.prepare")
