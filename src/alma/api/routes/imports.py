@@ -1377,3 +1377,198 @@ def _run_online_save_job(job_id: str, req: OnlineSearchSaveRequest, action: str)
     )
     result["message"] = f"Saved from search: {result['title'] or result['paper_id']}"
     return result
+
+
+# ── Batch import by identifier ──────────────────────────────────────────────
+
+_IDENTIFIER_IMPORT_OPERATION_KEY = "imports.identifiers"
+#: The actions an identifier import offers: the online-save contract without dislike.
+_IDENTIFIER_IMPORT_ACTIONS = ("add", "like", "love", "track")
+
+
+class IdentifierImportOptions(BaseModel):
+    """What to do with every identifier: the options of `/import/search/save`."""
+
+    action: str = Field(
+        "add",
+        description=(
+            "add | like | love (shared 3/4/5 contract; only add lands in Library) or track: "
+            "bring the paper in with no verdict and no membership change."
+        ),
+    )
+    collection_name: str | None = Field(
+        default=None,
+        description="Local collection to create/find and file every saved paper in (add/like/love).",
+    )
+    collection_ids: list[str] = Field(
+        default_factory=list, description="Existing collection ids to file every saved paper in."
+    )
+    reading_status: str | None = Field(
+        default=None,
+        description="Put each paper on the reading list with this state (reading | done | excluded) when it has none.",
+    )
+
+
+class IdentifierListImportRequest(IdentifierImportOptions):
+    identifiers: list[str] = Field(
+        ...,
+        min_length=1,
+        max_length=5000,
+        description="DOIs (bare, doi:, doi.org links), arXiv ids or OpenAlex work ids; one per entry.",
+    )
+
+
+class IdentifierTextImportRequest(IdentifierImportOptions):
+    content: str = Field(
+        ...,
+        max_length=500_000,
+        description="Pasted text or a .txt file's content: one identifier per line, # comments allowed.",
+    )
+
+
+@router.post(
+    "/import/identifiers",
+    summary="Import a list of DOIs, arXiv ids or OpenAlex ids as one background job",
+    description=(
+        "Reads the identifiers in the request (DOI prefixes stripped, DOIs lower-cased, "
+        "duplicates dropped; every unreadable entry is returned in `rejected` with its reason), "
+        "then queues ONE Activity job that saves each through the `/import/search/save` owner "
+        "with the same options. A second request for the same identifier set and destination "
+        "joins the running job. The job's `result` has `counts` and one outcome per identifier: "
+        "imported | already_in_library | not_resolved | failed, with a reason. 400 when no "
+        "entry is an identifier."
+    ),
+)
+def import_identifier_list(
+    req: IdentifierListImportRequest,
+    db: sqlite3.Connection = Depends(get_db),
+):
+    from alma.application.import_identifiers import parse_identifier_lines
+
+    return _queue_identifier_import(db, parse_identifier_lines(req.identifiers), req)
+
+
+@router.post(
+    "/import/identifiers/text",
+    summary="Import pasted text or a .txt file of identifiers, one per line",
+    description=(
+        "Same as `/import/identifiers` for a block of text: blank lines and lines starting "
+        "with `#` are skipped; `rejected` names every other line that is not an identifier "
+        "(line number, text, reason)."
+    ),
+)
+def import_identifier_text(
+    req: IdentifierTextImportRequest,
+    db: sqlite3.Connection = Depends(get_db),
+):
+    from alma.application.import_identifiers import parse_identifier_text
+
+    return _queue_identifier_import(db, parse_identifier_text(req.content), req)
+
+
+def _queue_identifier_import(db: sqlite3.Connection, parsed, req: IdentifierImportOptions) -> dict:
+    """Validate the options, queue the batch job (start or join) and return its envelope."""
+    from dataclasses import asdict
+
+    from alma.application.paper_actions import READING_STATUSES
+    from alma.core.job_envelope import schedule_with_envelope
+
+    rejected = [asdict(line) for line in parsed.rejected]
+    # Request-side checks are local reads and answer 400 at once; no provider is asked here.
+    if not parsed.identifiers:
+        examples = "; ".join(f"line {r['line']}: {r['reason']}" for r in rejected[:3])
+        message = "No DOI, arXiv id or OpenAlex work id found" + (f" ({examples})" if examples else "")
+        raise HTTPException(status_code=400, detail={"message": message, "rejected": rejected})
+    action = (req.action or "").strip().lower()
+    if action not in _IDENTIFIER_IMPORT_ACTIONS:
+        raise HTTPException(status_code=400, detail=f"Invalid action: {req.action!r}")
+    if req.reading_status and req.reading_status not in READING_STATUSES:
+        raise HTTPException(status_code=400, detail=f"Invalid reading status: {req.reading_status!r}")
+    collection_ids = [c for c in dict.fromkeys(str(c or "").strip() for c in req.collection_ids) if c]
+    if collection_ids:
+        placeholders = ",".join("?" for _ in collection_ids)
+        found = {
+            str(row["id"])
+            for row in db.execute(f"SELECT id FROM collections WHERE id IN ({placeholders})", collection_ids)
+        }
+        missing = [c for c in collection_ids if c not in found]
+        if missing:
+            raise HTTPException(status_code=400, detail=f"Collection not found: {', '.join(missing)}")
+
+    identifiers = list(parsed.identifiers)
+    # One job per identifier set and destination, whatever the order or spelling.
+    operation_key = _import_operation_key(
+        _IDENTIFIER_IMPORT_OPERATION_KEY,
+        source={
+            "action": action,
+            "reading_status": req.reading_status,
+            "identifiers": _content_sha1("\n".join(sorted(item.value for item in identifiers))),
+        },
+        collection_name=req.collection_name,
+        collection_ids=collection_ids,
+    )
+    queued_message = f"Importing {len(identifiers)} identifiers ({action})"
+    job_id = schedule_with_envelope(
+        operation_key=operation_key,
+        job_id_prefix="import_identifiers",
+        trigger_source="user",
+        queued_message=queued_message,
+        runner_factory=lambda jid: partial(
+            _run_identifier_import_job,
+            jid,
+            identifiers,
+            action=action,
+            collection_name=(req.collection_name or "").strip() or None,
+            collection_ids=collection_ids,
+            reading_status=req.reading_status,
+            rejected=rejected,
+            duplicates=parsed.duplicates,
+        ),
+        log_message=f"Queued identifier import: {len(identifiers)} identifiers, {len(rejected)} lines rejected",
+        log_data={"total": len(identifiers), "rejected": len(rejected), "duplicates": parsed.duplicates},
+        extra_status_fields={"started_at": utcnow().isoformat(), "processed": 0, "total": len(identifiers)},
+    )
+    if not job_id:
+        raise HTTPException(status_code=500, detail="Could not queue the identifier import job")
+    from alma.api.scheduler import activity_envelope
+
+    return activity_envelope(
+        job_id,
+        status="queued",
+        operation_key=operation_key,
+        message=queued_message,
+        total=len(identifiers),
+        duplicates=parsed.duplicates,
+        rejected=rejected,
+    )
+
+
+def _run_identifier_import_job(
+    job_id: str,
+    identifiers: list,
+    *,
+    action: str,
+    collection_name: str | None,
+    collection_ids: list[str],
+    reading_status: str | None,
+    rejected: list[dict],
+    duplicates: int,
+) -> dict:
+    """The batch job: each identifier resolves (network) then saves in its own write unit."""
+    from alma.application.import_identifiers import import_identifiers
+
+    conn = open_db_connection()
+    try:
+        result = import_identifiers(
+            conn,
+            identifiers,
+            job_id=job_id,
+            action=action,
+            collection_name=collection_name,
+            collection_ids=collection_ids,
+            reading_status=reading_status,
+        )
+    finally:
+        conn.close()
+    # The lines the request could not read travel with the result, so Activity shows them too.
+    return {**result, "rejected": rejected, "duplicates": duplicates}

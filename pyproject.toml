@@ -64,7 +64,7 @@ dependencies = [
 [project.optional-dependencies]
 # BibTeX/Zotero import support
 import = [
-    "bibtexparser>=1.4.0",
+    "bibtexparser>=1.4.0,<2",
     "pyzotero>=1.5.0",
 ]
 # Local SPECTER2: ONNX Runtime and the tokenizer that run the converted model

@@ -101,8 +101,10 @@ async function request<T>(path: string, options?: RequestOptions): Promise<T> {
     let message = response.statusText
     if (errorType.includes('application/json')) {
       const error = await response.json().catch(() => ({ detail: response.statusText }))
+      // A structured detail (`{message, ...}`, e.g. the rejected lines of an
+      // identifier import) still reads as its message.
       message =
-        error?.detail ||
+        (typeof error?.detail === 'object' && error.detail !== null ? error.detail.message : error?.detail) ||
         error?.message ||
         (Array.isArray(error?.errors) ? error.errors.join(', ') : '') ||
         response.statusText
@@ -4328,6 +4330,63 @@ export function importBibtexText(
       collection_name: collectionName,
     },
   )
+}
+
+export type IdentifierImportAction = 'add' | 'like' | 'love' | 'track'
+
+/** The options of a batch import by identifier: those of `/import/search/save`. */
+export interface IdentifierImportOptions {
+  action: IdentifierImportAction
+  collection_name?: string
+  collection_ids?: string[]
+  reading_status?: 'reading' | null
+}
+
+/** A line the identifier reader refused, with why. */
+export interface RejectedIdentifierLine {
+  line: number
+  text: string
+  reason: string
+}
+
+export interface IdentifierImportEnvelope extends ImportOperationEnvelope {
+  total: number
+  duplicates: number
+  rejected: RejectedIdentifierLine[]
+}
+
+export type IdentifierImportOutcome = 'imported' | 'already_in_library' | 'not_resolved' | 'failed'
+
+/** What happened to one identifier of the batch. */
+export interface IdentifierImportItem {
+  line: number
+  text: string
+  kind: 'doi' | 'arxiv' | 'openalex'
+  value: string
+  outcome: IdentifierImportOutcome
+  reason?: string
+  paper_id?: string
+  title?: string
+}
+
+/** The batch job's result. */
+export interface IdentifierImportResult {
+  total: number
+  counts: Record<IdentifierImportOutcome, number>
+  outcomes: IdentifierImportItem[]
+  rejected: RejectedIdentifierLine[]
+  duplicates: number
+  message: string
+}
+
+/** Import pasted text or a .txt file's content, one DOI / arXiv id / OpenAlex id
+ *  per line. The server reads the lines (rejected ones come back in the
+ *  envelope) and runs one background job; wait on it with `waitForActionJob`. */
+export function importIdentifierText(
+  content: string,
+  options: IdentifierImportOptions,
+): Promise<IdentifierImportEnvelope> {
+  return api.post<IdentifierImportEnvelope>('/library/import/identifiers/text', { content, ...options })
 }
 
 /** Import papers from a Zotero library (a background job: Zotero is never

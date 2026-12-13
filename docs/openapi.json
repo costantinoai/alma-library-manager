@@ -9470,6 +9470,138 @@
         }
       }
     },
+    "/api/v1/library/import/identifiers": {
+      "post": {
+        "tags": [
+          "library-import"
+        ],
+        "summary": "Import a list of DOIs, arXiv ids or OpenAlex ids as one background job",
+        "description": "Reads the identifiers in the request (DOI prefixes stripped, DOIs lower-cased, duplicates dropped; every unreadable entry is returned in `rejected` with its reason), then queues ONE Activity job that saves each through the `/import/search/save` owner with the same options. A second request for the same identifier set and destination joins the running job. The job's `result` has `counts` and one outcome per identifier: imported | already_in_library | not_resolved | failed, with a reason. 400 when no entry is an identifier.",
+        "operationId": "import_identifier_list_api_v1_library_import_identifiers_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "x-api-key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IdentifierListImportRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/library/import/identifiers/text": {
+      "post": {
+        "tags": [
+          "library-import"
+        ],
+        "summary": "Import pasted text or a .txt file of identifiers, one per line",
+        "description": "Same as `/import/identifiers` for a block of text: blank lines and lines starting with `#` are skipped; `rejected` names every other line that is not an identifier (line number, text, reason).",
+        "operationId": "import_identifier_text_api_v1_library_import_identifiers_text_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "x-api-key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IdentifierTextImportRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/discovery/settings": {
       "get": {
         "tags": [
@@ -21675,6 +21807,116 @@
           "scheduler"
         ],
         "title": "HealthResponse"
+      },
+      "IdentifierListImportRequest": {
+        "properties": {
+          "action": {
+            "type": "string",
+            "title": "Action",
+            "description": "add | like | love (shared 3/4/5 contract; only add lands in Library) or track: bring the paper in with no verdict and no membership change.",
+            "default": "add"
+          },
+          "collection_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Collection Name",
+            "description": "Local collection to create/find and file every saved paper in (add/like/love)."
+          },
+          "collection_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Collection Ids",
+            "description": "Existing collection ids to file every saved paper in."
+          },
+          "reading_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reading Status",
+            "description": "Put each paper on the reading list with this state (reading | done | excluded) when it has none."
+          },
+          "identifiers": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "maxItems": 5000,
+            "minItems": 1,
+            "title": "Identifiers",
+            "description": "DOIs (bare, doi:, doi.org links), arXiv ids or OpenAlex work ids; one per entry."
+          }
+        },
+        "type": "object",
+        "required": [
+          "identifiers"
+        ],
+        "title": "IdentifierListImportRequest"
+      },
+      "IdentifierTextImportRequest": {
+        "properties": {
+          "action": {
+            "type": "string",
+            "title": "Action",
+            "description": "add | like | love (shared 3/4/5 contract; only add lands in Library) or track: bring the paper in with no verdict and no membership change.",
+            "default": "add"
+          },
+          "collection_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Collection Name",
+            "description": "Local collection to create/find and file every saved paper in (add/like/love)."
+          },
+          "collection_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Collection Ids",
+            "description": "Existing collection ids to file every saved paper in."
+          },
+          "reading_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reading Status",
+            "description": "Put each paper on the reading list with this state (reading | done | excluded) when it has none."
+          },
+          "content": {
+            "type": "string",
+            "maxLength": 500000,
+            "title": "Content",
+            "description": "Pasted text or a .txt file's content: one identifier per line, # comments allowed."
+          }
+        },
+        "type": "object",
+        "required": [
+          "content"
+        ],
+        "title": "IdentifierTextImportRequest"
       },
       "ImportPreflightResponse": {
         "properties": {
