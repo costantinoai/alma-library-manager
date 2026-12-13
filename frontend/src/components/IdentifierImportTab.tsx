@@ -7,6 +7,7 @@ import { Alert } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { DialogFooter } from '@/components/ui/dialog'
 import { StatusBadge } from '@/components/ui/status-badge'
+import { SubPanel } from '@/components/ui/sub-panel'
 import { Textarea } from '@/components/ui/textarea'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import {
@@ -183,7 +184,7 @@ export function IdentifierImportTab({ onImportComplete }: { onImportComplete?: (
       )}
 
       {result && (
-        <div className="rounded-card border border-accent-edge bg-accent-soft p-4" data-testid="identifier-import-result">
+        <SubPanel data-testid="identifier-import-result">
           <div className="mb-2 flex flex-wrap items-center gap-2">
             <CheckCircle className="h-5 w-5 text-alma-700" />
             <span className="font-medium text-alma-900">Import finished</span>
@@ -205,7 +206,7 @@ export function IdentifierImportTab({ onImportComplete }: { onImportComplete?: (
               ))}
             </ul>
           )}
-        </div>
+        </SubPanel>
       )}
 
       <DialogFooter>
