@@ -470,11 +470,10 @@ def update_settings(updates: dict[str, Any]) -> None:
     # switch landing together cannot lose each other's keys.
     with _SETTINGS_WRITE_LOCK:
         settings_path = ensure_settings_file()
-        try:
-            with open(settings_path, encoding="utf-8") as f:
-                settings = json.load(f)
-        except Exception:
-            settings = {}
+        # A file that does not parse raises: read as {}, the write below would
+        # replace every setting the user has with only these updates.
+        with open(settings_path, encoding="utf-8") as f:
+            settings = json.load(f)
 
         settings.update(updates)
         _write_settings_file(settings_path, settings)
@@ -490,11 +489,8 @@ def delete_settings_keys(keys: list[str]) -> None:
         return
     with _SETTINGS_WRITE_LOCK:
         settings_path = ensure_settings_file()
-        try:
-            with open(settings_path, encoding="utf-8") as f:
-                settings = json.load(f)
-        except Exception:
-            settings = {}
+        with open(settings_path, encoding="utf-8") as f:
+            settings = json.load(f)
         removed: list[str] = []
         for key in keys:
             if key in settings:
@@ -757,13 +753,10 @@ def get_openalex_api_key() -> str | None:
     if raw and raw.strip():
         return raw.strip()
 
-    try:
-        from alma.core.secrets import SECRET_OPENALEX_API_KEY, get_secret
+    from alma.core.secrets import SECRET_OPENALEX_API_KEY, get_secret
 
-        stored = get_secret(SECRET_OPENALEX_API_KEY)
-        return stored if stored else None
-    except Exception:
-        return None
+    stored = get_secret(SECRET_OPENALEX_API_KEY)
+    return stored if stored else None
 
 
 def get_contact_email() -> str | None:
@@ -809,12 +802,9 @@ def get_semantic_scholar_api_key() -> str | None:
     env_key = os.getenv("SEMANTIC_SCHOLAR_API_KEY")
     if env_key:
         return env_key
-    try:
-        from alma.core.secrets import SECRET_SEMANTIC_SCHOLAR_API_KEY, get_secret
+    from alma.core.secrets import SECRET_SEMANTIC_SCHOLAR_API_KEY, get_secret
 
-        return get_secret(SECRET_SEMANTIC_SCHOLAR_API_KEY)
-    except Exception:
-        return None
+    return get_secret(SECRET_SEMANTIC_SCHOLAR_API_KEY)
 
 
 def get_slack_token() -> str | None:
@@ -830,12 +820,9 @@ def get_slack_token() -> str | None:
     token = os.getenv("SLACK_TOKEN") or os.getenv("SLACK_API_TOKEN")
     if token:
         return token
-    try:
-        from alma.core.secrets import SECRET_SLACK_BOT_TOKEN, get_secret
+    from alma.core.secrets import SECRET_SLACK_BOT_TOKEN, get_secret
 
-        return get_secret(SECRET_SLACK_BOT_TOKEN)
-    except Exception:
-        return None
+    return get_secret(SECRET_SLACK_BOT_TOKEN)
 
 
 def get_slack_channel() -> str | None:

@@ -14,7 +14,6 @@ Configuration is resolved via:
 
 import json
 import logging
-import os
 import re
 import threading
 import time
@@ -383,7 +382,7 @@ class SlackNotifier:
             }
         except NetworkAccessDisabledError:
             raise
-        except Exception as exc:  # noqa: BLE001 - never reached is not a refusal
+        except Exception as exc:  # never reached is not a refusal: an explicit unknown
             return {
                 "ok": None,
                 "error": "slack_unreachable",
@@ -808,15 +807,10 @@ def get_slack_notifier() -> SlackNotifier:
         A configured :class:`SlackNotifier`. If no token is found the
         notifier is returned in dry-run mode (``is_configured == False``).
     """
-    token = None
-    channel = None
-    try:
-        from alma.config import get_slack_channel, get_slack_token
-        token = get_slack_token()
-        channel = get_slack_channel()
-    except Exception:
-        token = os.getenv("SLACK_TOKEN")
-        channel = os.getenv("SLACK_CHANNEL")
+    from alma.config import get_slack_channel, get_slack_token
+
+    token = get_slack_token()
+    channel = get_slack_channel()
 
     return SlackNotifier(token=token, default_channel=channel)
 
