@@ -240,6 +240,19 @@ def _normalize_doi_value(doi_val: str | None) -> str:
     return _normalize_doi_core(doi_val) or ""
 
 
+def parse_bibtex_entries(content: str) -> list[dict]:
+    """Parse BibTeX text into bibtexparser 1.x entry dicts.
+
+    The one BibTeX parser of ALMa: the importer and the import preview both call
+    it. bibtexparser is pinned below 2 (``pyproject.toml``) because 2.x has a
+    different API (no ``loads``, entries are objects), so a 2.x install fails
+    here loudly instead of importing nothing.
+    """
+    import bibtexparser  # lazy: only imports need it
+
+    return bibtexparser.loads(content).entries
+
+
 def import_bibtex(
     bibtex_content: str,
     conn: sqlite3.Connection,
@@ -261,18 +274,10 @@ def import_bibtex(
     Returns:
         ImportResult with counts and imported items.
     """
-    import bibtexparser  # lazy import to avoid hard dependency at module level
-
     result = ImportResult()
 
-    # Parse — support both bibtexparser v1 (.loads) and v2 (.parse)
     try:
-        if hasattr(bibtexparser, "parse"):
-            library = bibtexparser.parse(bibtex_content)
-            entries = library.entries
-        else:
-            library = bibtexparser.loads(bibtex_content)
-            entries = library.entries
+        entries = parse_bibtex_entries(bibtex_content)
     except Exception as exc:
         result.errors.append(f"BibTeX parse error: {exc}")
         return result

@@ -45,7 +45,7 @@ cryptography>=42
 curl_cffi>=0.7; platform_machine == "x86_64" or platform_machine == "aarch64"
 
 # --- Library imports (BibTeX / Zotero) ---
-bibtexparser>=1.4.0
+bibtexparser>=1.4.0,<2
 pyzotero>=1.5.0
 
 # --- Text similarity and clustering:
