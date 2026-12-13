@@ -101,7 +101,7 @@ def _planner_sanitize_queries(values: list[Any], max_items: int) -> list[str]:
 
 
 # How many queries the planner writes per branch: the shipped defaults of the
-# former sliders. Constants, not settings (owner 2026-12-13): the planner builds
+# former sliders. Constants, not settings: the planner builds
 # at most 2 core and 3 explore queries, so the sliders' upper values did nothing.
 # A third explore query would change retrieval and needs a yardstick run first.
 BRANCH_CORE_QUERIES = 2
@@ -473,8 +473,8 @@ def negative_document_weight(verdict: float) -> float:
 def load_negative_documents(db: sqlite3.Connection, verdicts: dict[str, float]) -> list[dict]:
     """The negatively judged papers as taste documents, each with its weight.
 
-    The one owner of negative taste documents (Andrea, 2026-12-13: a negative
-    counts in proportion to its strength). Every reader of negatives (the
+    The one owner of negative taste documents (a negative counts in proportion
+    to its strength). Every reader of negatives (the
     preference profile, the negative centroid and exemplars, the lexical
     profile) reads ``taste_weight`` (:func:`negative_document_weight`).
 

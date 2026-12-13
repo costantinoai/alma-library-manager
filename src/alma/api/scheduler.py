@@ -1024,7 +1024,7 @@ def register_cadence_job(sched, job_id: str, *, conn=None, next_run_time: dateti
 
 
 # ---------------------------------------------------------------------------
-# Every periodic run is an Activity operation (owner 2026-11-07, task 113)
+# Every periodic run is an Activity operation
 # ---------------------------------------------------------------------------
 
 #: Operation-key namespace of the row each periodic run gets.
@@ -3126,7 +3126,7 @@ def run_db_housekeeping(conn: sqlite3.Connection, *, job_id: str | None = None) 
     except sqlite3.OperationalError as exc:
         logger.warning("operation_logs prune skipped: %s", exc)
 
-    # Outgoing-call ledger retention (owner, 2026-11-08: 14 days).
+    # Outgoing-call ledger retention (14 days).
     try:
         from alma.core.call_log import SOURCE_CALL_RETENTION_DAYS, prune_source_calls
 

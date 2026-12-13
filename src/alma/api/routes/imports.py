@@ -1075,7 +1075,7 @@ def author_top_cited_works(
 
     if not req.openalex_ids:
         return {}
-    # Interactive exception (owner decision E, 2026-11-08): stays in the
+    # Interactive exception: stays in the
     # request. No local catch-all: a provider failure reaches the app's
     # handlers (SourceRequestError -> 502 naming OpenAlex, a network-off
     # refusal -> 409) instead of answering an empty map. The UI already treats

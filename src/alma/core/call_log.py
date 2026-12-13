@@ -86,7 +86,7 @@ SOURCE_CALLS_DDL: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_source_calls_source_at ON source_calls(source, at)",
 )
 
-#: Rows older than this are deleted by the housekeeping pass (owner, 2026-11-08).
+#: Rows older than this are deleted by the housekeeping pass.
 SOURCE_CALL_RETENTION_DAYS = 14
 #: A failed call keeps at most this much of its response body.
 EXCERPT_MAX_BYTES = 2048

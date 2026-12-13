@@ -53,7 +53,7 @@ SOURCE_BUCKETS = tuple(SOURCE_BUCKET_WEIGHTS.keys())
 #: reading-list rung reads it instead (``signal_projection.READING_LIST_VERDICT``,
 #: ledger 117 item 13), so it is a verdict event for every fingerprint.
 READING_STATUS_EVENT = "reading_status"
-#: A card that was seen and got no action (Andrea, 2026-12-13): a Discovery
+#: A card that was seen and got no action: a Discovery
 #: card when its deck is replaced (``observations.record_deck_skips``), a Feed
 #: paper at the next Feed visit (``observations.record_feed_skips``). One event
 #: for both; its context names the surface and the card. It has no value, so the
@@ -63,7 +63,7 @@ READING_STATUS_EVENT = "reading_status"
 SKIP_EVENT = "skip"
 #: SQL condition: a ``feedback_events`` row the user made. A skip is recorded
 #: by ALMa, not done by the user, so Insights does not count it as an
-#: interaction (Andrea, 2026-12-13).
+#: interaction.
 _USER_EVENT_SQL = f"event_type <> '{SKIP_EVENT}'"
 #: Engagement event types, sent by the UI through ``POST /feedback/track``: the
 #: details popup opened, an external link (DOI, publisher, PDF) clicked, the

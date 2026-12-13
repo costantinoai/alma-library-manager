@@ -18,12 +18,11 @@ interface BackgroundChoice {
 }
 
 /**
- * What ALMa may do on its own — asked once (owner decisions 2026-12-13, ASK-2
- * and ASK-8). Every default in the app stays off; this step pre-fills the
- * choices most people want: check the Feed, keep the data repaired, find
- * open-access PDFs. Discovery stays manual: a refresh is heavier and the deck
- * should not change under the reader. Continue writes the choices through the
- * same owners the pages use; Skip writes nothing.
+ * What ALMa may do on its own — asked once. Every default in the app stays off;
+ * this step pre-fills the choices most people want: check the Feed, keep the
+ * data repaired, find open-access PDFs. Discovery stays manual: a refresh is
+ * heavier and the deck should not change under the reader. Continue writes the
+ * choices through the same owners the pages use; Skip writes nothing.
  */
 export function StepBackground({ next, back }: StepContext) {
   const feed = useAutoRefreshSchedule('feed', { quiet: true })

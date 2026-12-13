@@ -20,7 +20,7 @@ const YEARS = DISCOVERY_SETTING_BOUNDS['monitor_defaults.recency_years']
 /**
  * What the Feed shows: how far back its papers go and whether topic and
  * keyword monitors include preprints. Hosted by Feed > Tune monitors, next to
- * the Feed it changes (settings audit 2026-12-13, G4). Each change saves at
+ * the Feed it changes. Each change saves at
  * once and names only its own field, so it never resets a refresh limit the
  * Settings card holds.
  */

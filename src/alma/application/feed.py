@@ -484,7 +484,7 @@ def _resolve_feed_from_year(settings: dict[str, str]) -> int:
 
     ``monitor_defaults.recency_years`` is the one owner of the Feed's age
     window. ``from_year`` says how far back author fetches go and does not
-    narrow the Feed (owner decision 2026-12-13, ASK-1).
+    narrow the Feed.
     """
     return utcnow().year - bounded_int(settings, "monitor_defaults.recency_years")
 
@@ -742,7 +742,7 @@ def latest_feed_fetch_window(db: sqlite3.Connection) -> tuple[str | None, str | 
 
 
 def new_feed_paper_sql(item_alias: str) -> str:
-    """SQL condition: the row's paper is New in the Feed (Andrea, 2026-12-13).
+    """SQL condition: the row's paper is New in the Feed.
 
     The one owner of Feed New. A paper is New until its card has been on
     screen (``observations.record_impressions`` marks every row of the paper
@@ -1929,9 +1929,8 @@ def score_feed_items(
 
 #: How far a monitor search trusts provider rank over title match when merging
 #: a query's results (`source_search._merge_candidates_from_sources`). A
-#: constant since the settings audit of 2026-12-13: no measure in ALMa set it,
-#: and the per-type caps and floors below override it for every non-author
-#: monitor but topics.
+#: constant: no measure in ALMa sets it, and the per-type caps and floors below
+#: override it for every non-author monitor but topics.
 MONITOR_SEARCH_TEMPERATURE = 0.22
 
 

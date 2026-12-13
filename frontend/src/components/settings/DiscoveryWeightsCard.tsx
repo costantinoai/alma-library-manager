@@ -364,7 +364,7 @@ function DiscoverySettingsForm({ saved }: { saved: DiscoverySettings }) {
             </SettingsSection>
 
             {/* The one Discovery limit a user may want. The refresh schedule
-                lives on the Discovery page (settings audit 2026-12-13, G3). */}
+                lives on the Discovery page. */}
             <SettingsSection title="Limits (Advanced)" defaultOpen={false}>
               <SettingsNumberField
                 label="Hide suggestions scoring below"

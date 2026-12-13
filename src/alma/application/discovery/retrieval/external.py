@@ -36,8 +36,8 @@ from .vector import _PROBE_SHARE_DIVISOR
 _LENS_WIDE_QUEUE = ""
 
 #: Active branches that run external searches per refresh, pinned ones first
-#: (probing branches run beside them). A constant since the settings audit of
-#: 2026-12-13: no lens has more than six branches, so a larger value did nothing.
+#: (probing branches run beside them). A constant: no lens has more than six
+#: branches, so a larger value would do nothing.
 MAX_ACTIVE_BRANCHES_FOR_RETRIEVAL = 4
 
 

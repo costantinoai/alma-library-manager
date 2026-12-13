@@ -3444,7 +3444,7 @@ def _diversify_final(
 # A paper nothing depends on: a plain corpus row with no membership, no opinion,
 # no organisation and no group hanging off it. Deleting a row cascades to every
 # table below, so each one is a thing the user would lose (alias `p`). A skip
-# claims no paper (Andrea, 2026-12-13): a paper whose only event is a skip is
+# claims no paper: a paper whose only event is a skip is
 # disposable, but `delete_author` keeps it LIGHT as the skip's anchor.
 _PAPER_IS_DISPOSABLE_SQL = f"""
     p.status = 'tracked'
@@ -3485,7 +3485,7 @@ def delete_author(db: sqlite3.Connection, author_id: str) -> dict | None:
     tags, PDFs and verdicts with them. A paper whose only event is a skip is
     not deleted but demoted to LIGHT (``paper_tiers.demote_to_light``): the
     skip's negative signal is a place in embedding space, so its row and vector
-    stay as the anchor (Andrea, 2026-12-13).
+    stay as the anchor.
 
     Side effects: drops the follow and the author monitor, which have no foreign
     key and would otherwise outlive the author as a ghost Feed monitor, and

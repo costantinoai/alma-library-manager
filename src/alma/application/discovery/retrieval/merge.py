@@ -313,7 +313,7 @@ def _merge_channel_candidates(
     weight_total = sum(positive_weights.values()) or float(len(positive_weights) or 1)
     # The lens's heaviest channel: the ranker reads each family's rank scaled
     # by its channel weight over this one (`lens_rrf`), so the lens weights act
-    # on the final score (Andrea 2026-12-06, task 127 finding 6). A channel at
+    # on the final score. A channel at
     # the top weight keeps its full rank reading; a channel at weight 0 adds none.
     top_channel_weight = max(
         (max(0.0, float(w or 0.0)) for w in channel_weights.values()), default=0.0

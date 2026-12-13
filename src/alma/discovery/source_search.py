@@ -61,8 +61,8 @@ SOURCE_KEYS = (
     "europe_pmc",
 )
 PREPRINT_SOURCE_KEYS = frozenset({"arxiv", "biorxiv"})
-#: Always on, with no switch (D27 amendment rule 3; owner decision 2026-12-13,
-#: ASK-5). Only External network access stops them.
+#: Always on, with no switch (D27 amendment rule 3). Only External network
+#: access stops them.
 CORE_SOURCE_KEYS = frozenset({"openalex", "semantic_scholar", "crossref"})
 def _merge_unique_list(existing: object, incoming: object) -> list:
     merged: list = []

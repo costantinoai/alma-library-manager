@@ -268,7 +268,7 @@ def update_saved_paper(
 
     run_write_unit(db, _persist, label="library_update_saved")
     # No signal rescore here: like/add and this rating all leave the stored
-    # score to the periodic refresh (117 item 5e, owner 2026-11-27).
+    # score to the periodic refresh.
     updated = db.execute(
         "SELECT * FROM papers WHERE id = ?",
         (root_id,),

@@ -15,7 +15,7 @@ const HINT: Record<AutoRefreshKind, string> = {
 /**
  * The one auto-refresh control of a page header: a switch, and the interval
  * beside it while the switch is on. The Feed and Discovery pages each host one;
- * the schedule has no other control in the app (settings audit 2026-12-13, G3).
+ * the schedule has no other control in the app.
  */
 export function AutoRefreshControl({ kind }: { kind: AutoRefreshKind }) {
   const { schedule, save, isPending } = useAutoRefreshSchedule(kind)

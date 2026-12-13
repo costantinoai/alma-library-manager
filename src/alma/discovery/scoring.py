@@ -160,8 +160,8 @@ def compute_centroid_from_ids(
 # ---------------------------------------------------------------------------
 
 #: Years over which the recency reading falls from 1 to 0. The Recency weight
-#: (`weights.recency_boost`) was measured at this window (ledger 109); a
-#: constant since the settings audit of 2026-12-13.
+#: (`weights.recency_boost`) was measured at this window (ledger 109), so the
+#: window is a constant.
 RECENCY_WINDOW_YEARS = 10
 
 TITLE_FALLBACK_TOPIC_SCORE = 0.3

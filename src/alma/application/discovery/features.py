@@ -26,7 +26,7 @@ from .value_keys import candidate_value_keys
 # evaluation. The exposure-only `branch_attribution`, `branch_evidence` and
 # `value_keys` did not bump; a v6 row may simply lack them.
 # v7 (2026-12-06, ledger 127): the `retrieval_rrf_*` reward keys now carry the
-# lens's channel weight (Andrea: the weight acts on the final score), and every
+# lens's channel weight (the weight acts on the final score), and every
 # candidate is hydrated from the corpus whatever lane found it, so a v6 row and a
 # v7 row measure different things under the same names.
 FEATURE_SCHEMA_VERSION = "discovery-features-v7"

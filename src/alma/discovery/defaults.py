@@ -25,7 +25,7 @@ from alma.discovery.semantic_scholar import S2_SPECTER2_MODEL
 #     way against rejected papers.
 # Zero is a fitted value, not an omission: the sliders bring any family back.
 #
-# Recency 0.05 (ledger 109, owner 2026-11-08): the fit above set recency to 0
+# Recency 0.05 (ledger 109): the fit above set recency to 0
 # because the papers you rejected came from Feed and Discovery, which show new
 # papers, so "recent" looked like "rejected": an artefact of what ALMa showed.
 # Against exposure-free ground truth (your Library adds from outside ALMa and the
@@ -51,9 +51,8 @@ DEFAULT_SIGNAL_WEIGHTS: dict[str, float] = {
 TEXT_SIMILARITY_SEMANTIC_SHARE = 0.87
 
 # The most branches a lens build keeps: more clusters than this split one
-# Library into themes too small to retrieve for. A constant since the settings
-# audit of 2026-12-13 (the Max Branches setting could only lower it; Cluster
-# detail is the knob for branch count).
+# Library into themes too small to retrieve for. A constant: a setting could
+# only lower it, and Cluster detail is the knob for branch count.
 MAX_LENS_BRANCHES = 6
 
 DISCOVERY_SETTINGS_DEFAULTS: dict[str, str] = {

@@ -59,11 +59,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # validator before any plugin can be consumed.
     "settings_schema_version": 8,
     "plugins.slack.enabled": False,
-    # Paper-PDF sources (task 81). Open-access finding is on for a new install
-    # (owner decision 2026-12-13, ASK-8: free, legal sources; onboarding shows
-    # the choice). An upgrade keeps what a profile stored. The OpenAlex-content
-    # option spends credits and stays off; the shadow libraries are a separate,
-    # explicit opt-in.
+    # Paper-PDF sources. Open-access finding is on for a new install (free,
+    # legal sources; onboarding shows the choice). An upgrade keeps what a
+    # profile stored. The OpenAlex-content option spends credits and stays off;
+    # the shadow libraries are a separate, explicit opt-in.
     "plugins.open_access.enabled": True,
     "plugins.open_access.use_openalex_content": False,
     "plugins.shadow_libraries.enabled": False,
@@ -525,7 +524,7 @@ def migrate_settings_schema() -> None:
     Version 7 folds ``fetch_full_history`` into ``from_year``: a stored ``true``
     becomes ``from_year: "all"``, and the key is deleted. Version 8 deletes
     ``id_resolution_semantic_scholar_enabled``: the identity lookup always asks
-    Semantic Scholar for the author id (settings audit 2026-12-13, S5).
+    Semantic Scholar for the author id.
     """
     raw = get_all_settings()
     try:

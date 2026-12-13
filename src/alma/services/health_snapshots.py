@@ -234,7 +234,7 @@ def rebuild_all(
     costs only the fingerprints. Two rebuilds never run at the same time
     (the periodic floor and the debounced refresh used to).
 
-    Every rebuild shows in Activity while it runs (owner 2026-11-07): its own
+    Every rebuild shows in Activity while it runs: its own
     row (operation ``materialize.health.rebuild``, ``trigger_source`` auto for
     the debounced refresh, scheduler for the periodic floor), ``completed`` when
     a view was rebuilt, ``noop`` when every view was current (the newest

@@ -45,8 +45,7 @@ logger = logging.getLogger(__name__)
 SIMILAR_CORPUS_NEIGHBOURS = 10
 
 #: Discover similar keeps at most this many candidates from each strategy (a
-#: constant since the settings audit of 2026-12-13: one action reads it and no
-#: measure set it).
+#: constant: one action reads it and no measure sets it).
 MAX_CANDIDATES_PER_STRATEGY = 20
 
 

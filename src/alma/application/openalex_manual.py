@@ -987,7 +987,7 @@ def _not_asked(source: str, branch: str) -> str:
 
 
 def asked_doi_aliases(doi: str | None, match_source: str, *, source: str = "openalex") -> tuple[str, ...]:
-    """The asked DOI to keep as an alias, or nothing. THE rule (owner decision 2026-11-29, ledger 118).
+    """The asked DOI to keep as an alias, or nothing. THE rule.
 
     Only a DOI OpenAlex itself answered (``/works/doi:<doi>`` -> match source
     `ASKED_DOI_SOURCE`) with an OpenAlex record (not a candidate fallback). The
