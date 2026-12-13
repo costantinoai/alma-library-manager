@@ -2499,26 +2499,13 @@ def refresh_author_suggestions_periodic() -> None:
             message="Refreshing author suggestions in the background",
         )
 
-        class _PeriodicSuggestionCtx:
-            def __init__(self):
-                # The run's job id (`ingest.job_id_of`): the parent of the S2
-                # work the seeds hand to the dispatcher.
-                self.job_id = job_id
+        from alma.core.operations.models import ActivityJobContext
 
-            def log_step(
-                self,
-                step,
-                *,
-                message=None,
-                processed=None,
-                total=None,
-                **_,
-            ):
-                add_job_log(
-                    job_id,
-                    message or str(step),
-                    step=f"suggestion_{step}",
-                )
+        def _suggestion_ctx() -> ActivityJobContext:
+            # This loop owns the row's progress over the sources; each source
+            # only adds log lines, and its job id (`ingest.job_id_of`) is the
+            # parent of the S2 work the seeds hand to the dispatcher.
+            return ActivityJobContext(job_id, row_update="none", step_prefix="suggestion_")
 
         results: dict[str, dict] = {}
         for index, (source, runner) in enumerate(stale, start=1):
@@ -2529,7 +2516,7 @@ def refresh_author_suggestions_periodic() -> None:
                 total=len(stale) + 1,
                 message=f"Refreshing {source}",
             )
-            results[source] = runner(str(_db_path()), ctx=_PeriodicSuggestionCtx())
+            results[source] = runner(str(_db_path()), ctx=_suggestion_ctx())
 
         from alma.application.authors import seed_thin_suggestion_authors
 
@@ -2541,7 +2528,7 @@ def refresh_author_suggestions_periodic() -> None:
             message="Seeding under-covered suggested authors",
         )
         results["suggestion_seed"] = seed_thin_suggestion_authors(
-            str(_db_path()), ctx=_PeriodicSuggestionCtx()
+            str(_db_path()), ctx=_suggestion_ctx()
         )
         # Each source's summary carries its own batch; `set_job_status`
         # combines them (`settle_batch_fields`), so a run where every seed
@@ -2622,7 +2609,7 @@ def refresh_recommendations_periodic() -> None:
                 conn.close()
                 raise
 
-        from alma.api.helpers import ActivityJobContext
+        from alma.core.operations.models import ActivityJobContext
 
         total_inserted = 0
         lens_results = []
@@ -2964,8 +2951,8 @@ def refresh_feed_inbox_periodic() -> None:
     logger.info("Starting periodic feed inbox refresh")
     try:
         from alma.api.deps import open_db_connection
-        from alma.api.helpers import ActivityJobContext
         from alma.application import feed as feed_app
+        from alma.core.operations.models import ActivityJobContext
 
         conn = open_db_connection()
         try:

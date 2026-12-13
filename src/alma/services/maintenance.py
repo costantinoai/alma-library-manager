@@ -49,6 +49,7 @@ from alma.application.discovery.frontier import DEFAULT_BUILD_LIMIT as FRONTIER_
 from alma.application.followed_authors import LIBRARY_UPKEEP_MIN_SAVED_PAPERS
 from alma.core.author_identity import author_operation_key
 from alma.core.operations.batch_outcome import batch_outcome
+from alma.core.operations.models import ActivityJobContext
 from alma.core.sql_helpers import is_missing_table
 from alma.core.time import utcnow, utcnow_aware
 from alma.discovery.defaults import read_discovery_setting
@@ -344,26 +345,6 @@ def _run_collapse_duplicate_identity(job_id: str, cap: int, target_paper_ids=Non
 # existing service function — no logic is duplicated here.
 
 
-class _ProgressCtx:
-    """Minimal ``ctx`` adapter forwarding a service's ``log_step`` progress to
-    the Activity row, so batch runners written for the route layer report
-    processed/total under the maintenance envelope without bespoke wiring.
-    ``job_id`` is public: work the service hands on names this job as its
-    parent (`ingest.job_id_of`)."""
-
-    def __init__(self, job_id: str):
-        self.job_id = job_id
-
-    def log_step(self, step: str, *, message: str | None = None, processed=None, total=None, **_: Any) -> None:
-        from alma.api.scheduler import add_job_log, set_job_status
-
-        fields = {k: v for k, v in {"processed": processed, "total": total}.items() if v is not None}
-        if fields:
-            set_job_status(self.job_id, **fields)
-        if message:
-            add_job_log(self.job_id, message, step=step)
-
-
 def _run_author_works(job_id: str, cap: int, target_paper_ids=None, params=None):
     """Author works expansion (step 3): paginate + upsert each resolved author's
     OpenAlex works (and the centroid they imply; their S2 vectors go to the S2
@@ -372,7 +353,9 @@ def _run_author_works(job_id: str, cap: int, target_paper_ids=None, params=None)
     from alma.api.deps import _db_path
     from alma.application.author_backfill import backfill_all_resolved_authors
 
-    return backfill_all_resolved_authors(_db_path(), ctx=_ProgressCtx(job_id), limit=cap)
+    # The maintenance envelope owns the row's message; the batch reports counts.
+    ctx = ActivityJobContext(job_id, row_update="counts")
+    return backfill_all_resolved_authors(_db_path(), ctx=ctx, limit=cap)
 
 
 def _run_author_seed_thin(job_id: str, cap: int, target_paper_ids=None, params=None):
@@ -393,7 +376,7 @@ def _run_author_seed_thin(job_id: str, cap: int, target_paper_ids=None, params=N
     return seed_thin_suggestion_authors(
         _db_path(),
         max_seeds=max(1, cap),
-        ctx=_ProgressCtx(job_id),
+        ctx=ActivityJobContext(job_id, row_update="counts"),
     )
 
 

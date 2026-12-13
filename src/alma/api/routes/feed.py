@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
 from alma.api.deps import get_current_user, get_db, open_db_connection
-from alma.api.helpers import ActivityJobContext, raise_internal
+from alma.api.helpers import raise_internal
 from alma.api.models import (
     DiscoveryImpressionBatchResponse,
     FeedImpressionBatch,
@@ -25,6 +25,7 @@ from alma.application import feed_monitors as monitor_app
 from alma.application.discovery.observations import record_impressions
 from alma.core.db_write import run_write_unit
 from alma.core.operations.activity import record_foreground_action
+from alma.core.operations.models import ActivityJobContext
 from alma.core.settings_helpers import upsert_discovery_setting
 from alma.core.time import utcnow
 from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS, read_discovery_settings

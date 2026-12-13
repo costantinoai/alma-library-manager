@@ -9,7 +9,7 @@ from functools import partial
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from alma.api.deps import get_current_user, get_db
-from alma.api.helpers import ActivityJobContext, raise_internal
+from alma.api.helpers import raise_internal
 from alma.api.models import (
     LensBranchPreviewResponse,
     LensCreate,
@@ -22,6 +22,7 @@ from alma.application import discovery as discovery_app
 from alma.application.discovery import lens_crud
 from alma.core.db_write import run_write_unit
 from alma.core.operations import OperationOutcome, OperationRunner
+from alma.core.operations.models import ActivityJobContext
 from alma.core.time import utcnow
 
 logger = logging.getLogger(__name__)
