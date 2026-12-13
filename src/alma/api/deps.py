@@ -782,7 +782,6 @@ def init_db_schema() -> None:
                     weights TEXT,
                     branch_controls TEXT,
                     branch_structure TEXT,
-                    preference_profile TEXT,
                     created_at TEXT DEFAULT (datetime('now')),
                     last_refreshed_at TEXT,
                     is_active INTEGER DEFAULT 1,

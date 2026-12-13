@@ -1,9 +1,11 @@
 import { useQuery } from '@tanstack/react-query'
-import { Compass, Volume2 } from 'lucide-react'
-import { BranchExplorerPanel } from '@/components/discovery/BranchExplorerPanel'
+import { Compass, Loader2, Volume2 } from 'lucide-react'
 import { ConceptCallout } from '@/components/ui/concept-callout'
 import { SubPanel } from '@/components/ui/sub-panel'
-import { listLenses } from '@/api/client'
+import { listLenses, type Lens } from '@/api/client'
+import { resolveBranchControls } from '@/hooks/useBranchControls'
+import { useBranchPreview } from '@/hooks/useBranchPreview'
+import { BRANCH_COLORS } from '@/lib/palette'
 import { StepShell, StepNav } from '../StepShell'
 import type { StepContext } from '../types'
 
@@ -51,7 +53,7 @@ export function StepBranches({ state, next, back }: StepContext) {
         </ConceptCallout>
 
         {lens ? (
-          <BranchExplorerPanel lens={lens} />
+          <BranchList lens={lens} />
         ) : (
           <SubPanel className="text-sm text-slate-600">
             No lens yet — go back a step to create your library lens, and your branches will appear here.
@@ -59,5 +61,56 @@ export function StepBranches({ state, next, back }: StepContext) {
         )}
       </div>
     </StepShell>
+  )
+}
+
+
+/**
+ * The lens's branches, read-only: a first-run user sees what they are before
+ * meeting any control. Steering (pin, mute, Cluster detail) lives in Branch
+ * Studio on the Discovery page.
+ */
+function BranchList({ lens }: { lens: Lens }) {
+  const preview = useBranchPreview(lens, resolveBranchControls(lens).resolution, true)
+  const branches = preview.data?.branches ?? []
+
+  if (preview.isLoading || (preview.building && !preview.data)) {
+    return (
+      <SubPanel className="flex items-center gap-2 text-sm text-slate-600">
+        <Loader2 className="h-4 w-4 animate-spin" /> Finding your branches…
+      </SubPanel>
+    )
+  }
+  if (branches.length === 0) {
+    return (
+      <SubPanel className="text-sm text-slate-600">
+        No branches yet: they appear once your library papers have embeddings or enough
+        distinctive terms. Branch Studio on the Discovery page shows them as they grow.
+      </SubPanel>
+    )
+  }
+  return (
+    <div className="space-y-2">
+      <ul className="space-y-1.5">
+        {branches.map((branch, idx) => (
+          <li key={branch.id} className="flex items-start gap-3 text-sm">
+            <span
+              className="mt-1.5 h-2.5 w-2.5 shrink-0 rounded-full ring-1 ring-divider"
+              style={{ backgroundColor: BRANCH_COLORS[idx % BRANCH_COLORS.length] }}
+              aria-hidden
+            />
+            <span className="min-w-0">
+              <span className="font-medium text-alma-800">{branch.label}</span>
+              {branch.core_topics.length > 0 && (
+                <span className="text-slate-500"> · {branch.core_topics.slice(0, 3).join(', ')}</span>
+              )}
+            </span>
+          </li>
+        ))}
+      </ul>
+      <p className="text-xs text-slate-500">
+        To pin or mute a branch later, open Branch Studio on the Discovery page.
+      </p>
+    </div>
   )
 }

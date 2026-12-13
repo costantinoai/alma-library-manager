@@ -47,10 +47,6 @@ except Exception:
     _NUMPY_AVAILABLE = False
 
 
-# Per-mode pull strength when blending an adopted direction into a centroid.
-# `pin` commits to the region harder than a `boost` nudge.
-_DIRECTION_BLEND_WEIGHT = {"pin": 0.5, "boost": 0.3}
-
 # Ceiling on branch centroids searched per refresh. Each is a full scan of the
 # vector matrix; at ~10k rows that is milliseconds, but the cap keeps a
 # pathological cluster count from multiplying the work.
@@ -111,10 +107,7 @@ def _retrieve_vector_channel(
     if not seed_vectors:
         return []
 
-    centroids = _branch_centroids(
-        db, lens, seeds, seed_vectors, active_model,
-        resolved_branches=resolved_branches,
-    )
+    centroids = _branch_centroids(seeds, seed_vectors, resolved_branches=resolved_branches)
     if not centroids:
         return []
 
@@ -207,11 +200,8 @@ def _load_seed_vectors(
 
 
 def _branch_centroids(
-    db: sqlite3.Connection,
-    lens: dict,
     seeds: list[dict],
     seed_vectors: dict[str, Any],
-    active_model: str,
     *,
     resolved_branches: list[dict] | None = None,
 ) -> list[tuple[str, Any]]:
@@ -264,14 +254,6 @@ def _branch_centroids(
         if unit is None:
             return []
         centroids = [("vector_global", unit)]
-
-    # Adopted custom directions (task 47 §8) pull EVERY centroid toward the
-    # region the user adopted from the map. Members are stored, never raw
-    # vectors, so the direction is recomputed from live embeddings each refresh
-    # and cannot go stale.
-    directions = _direction_centroids(db, lens, active_model)
-    if directions:
-        centroids = [(bid, _blend(vec, directions)) for bid, vec in centroids]
     return centroids
 
 
@@ -328,54 +310,6 @@ def _spherical_branch_centroids(
             )
         centroid_matrix = np.vstack(updated)
     return [row for row in centroid_matrix]
-
-
-def _direction_centroids(
-    db: sqlite3.Connection, lens: dict, active_model: str
-) -> list[tuple[float, Any]]:
-    """``(weight, unit centroid)`` for each adopted custom direction."""
-    try:
-        from ..lens_crud import _resolve_lens_branch_controls
-
-        directions = _resolve_lens_branch_controls(lens).get("custom_directions") or []
-    except Exception:
-        return []
-    if not directions:
-        return []
-
-    from alma.core.vector_blob import decode_vector
-
-    out: list[tuple[float, Any]] = []
-    for direction in directions:
-        members = [str(m).strip() for m in (direction.get("member_paper_ids") or []) if str(m or "").strip()]
-        if not members:
-            continue
-        rows = db.execute(
-            f"""
-            SELECT pe.embedding
-            FROM publication_embeddings pe
-            JOIN papers p ON p.id = pe.paper_id
-            WHERE pe.model = ? AND pe.paper_id {IN_ID_LIST}
-              AND {standalone_paper_sql('p')}
-            """,
-            [active_model, id_list(members)],
-        ).fetchall()
-        vecs = []
-        for row in rows:
-            try:
-                unit = _unit(decode_vector(row["embedding"]))
-                if unit is not None:
-                    vecs.append(unit)
-            except Exception:
-                continue
-        if not vecs:
-            continue
-        centroid = _unit(np.mean(np.vstack(vecs), axis=0))
-        if centroid is None:
-            continue
-        weight = _DIRECTION_BLEND_WEIGHT.get(str(direction.get("mode") or "boost"), 0.3)
-        out.append((weight, centroid))
-    return out
 
 
 def _load_search_pool(
@@ -626,14 +560,3 @@ def _unit(vector: Any) -> Any | None:
         return None
     norm = float(np.linalg.norm(vector))
     return vector / norm if norm > 0.0 else None
-
-
-def _blend(centroid: Any, directions: list[tuple[float, Any]]) -> Any:
-    """Pull ``centroid`` toward each adopted direction and re-normalise."""
-    combined = centroid.copy()
-    for weight, direction in directions:
-        combined = combined + (weight * direction)
-    blended = _unit(combined)
-    # Explicit None check: `x or y` on a numpy array raises
-    # "truth value of an array with more than one element is ambiguous".
-    return centroid if blended is None else blended

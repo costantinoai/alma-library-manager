@@ -7,7 +7,6 @@ import {
   Loader2,
   Pin,
   RefreshCw,
-  Sparkles,
   Volume2,
   VolumeX,
 } from 'lucide-react'
@@ -17,6 +16,7 @@ import { useBranchPreview } from '@/hooks/useBranchPreview'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { ConceptCallout } from '@/components/ui/concept-callout'
+import { DisclosurePanel } from '@/components/ui/disclosure-panel'
 import { EmptyState } from '@/components/ui/empty-state'
 import { EyebrowLabel } from '@/components/ui/eyebrow-label'
 import { StatusBadge } from '@/components/ui/status-badge'
@@ -80,10 +80,9 @@ export function BranchExplorerPanel({ lens, bare = false, enabled = true }: Bran
 
   const branchQuery = useBranchPreview(lens, resolution, enabled)
 
-  // Both writers go through the shared hook so the merge rule (never drop a
-  // field the other surface owns) lives in exactly one place.
+  // The write goes through the shared hook so the merge rule (never drop a
+  // saved field) lives in exactly one place.
   const branchControls = useBranchControls(lens)
-  const customDirections = branchControls.controls.custom_directions
 
   const saveControlsMutation = useMutation({
     mutationFn: () =>
@@ -98,14 +97,6 @@ export function BranchExplorerPanel({ lens, bare = false, enabled = true }: Bran
         description: 'Saved controls will shape the next discovery refresh for this lens.',
       })
     },
-  })
-
-  // Adopted map regions (task 47 §8). Removing one deletes just that entry.
-  const removeDirectionMutation = useMutation({
-    mutationFn: (directionId: string) =>
-      branchControls.saveControls.mutateAsync({
-        custom_directions: customDirections.filter((d) => d.id !== directionId),
-      }),
   })
 
   const branches = useMemo(() => branchQuery.data?.branches ?? [], [branchQuery.data?.branches])
@@ -349,10 +340,15 @@ export function BranchExplorerPanel({ lens, bare = false, enabled = true }: Bran
           Mode (Exploit, Balanced or Explore) in Settings; it applies to every lens.
         </p>
 
-        <div>
-          {/* Cluster detail — branch granularity. Same shared clustering engine
-              as the Insights graph's "Cluster detail" knob. */}
-          <div className="">
+        {/* Cluster detail — branch granularity. Same shared clustering engine
+            as the Insights graph's "Cluster detail" knob. Folded: changing it
+            rebuilds the branches and costs their identities. */}
+        <DisclosurePanel
+          title="Advanced"
+          description="Cluster detail: how finely this lens's papers split into branches. A change rebuilds the branches."
+          meta={<span className="text-xs tabular-nums text-slate-500">Cluster detail {resolution.toFixed(2)}×</span>}
+        >
+          <div>
             <div className="flex items-center justify-between gap-4">
               <div>
                 <div className="flex items-center gap-1.5">
@@ -391,8 +387,7 @@ export function BranchExplorerPanel({ lens, bare = false, enabled = true }: Bran
               </div>
             </div>
           </div>
-
-        </div>
+        </DisclosurePanel>
 
         {coldStart ? (
           <div className="rounded-card border border-gold-300 bg-[color-mix(in_srgb,_var(--color-gold-400)_8%,_var(--color-alma-cream))] p-4">
@@ -410,50 +405,6 @@ export function BranchExplorerPanel({ lens, bare = false, enabled = true }: Bran
             </div>
           </div>
         ) : null}
-
-        {/* Adopted directions (task 47 §8): map regions the user explored,
-            shown as branch-like rows. Adoption is the only branches↔clusters
-            crossing (47-H) — explicit and user-driven; removing deletes it. */}
-        {customDirections.length > 0 && (
-          <div className="space-y-2">
-            <EyebrowLabel tone="muted" className="flex items-center gap-1.5">
-              <Sparkles className="h-3.5 w-3.5 text-alma-folio" />
-              Adopted directions
-            </EyebrowLabel>
-            <div className="grid gap-2 xl:grid-cols-2">
-              {customDirections.map((direction) => (
-                <div
-                  key={direction.id}
-                  className="flex items-center justify-between gap-2 "
-                >
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5">
-                      <span className="truncate text-sm font-medium capitalize text-alma-800">
-                        {direction.label}
-                      </span>
-                      <StatusBadge tone={direction.mode === 'pin' ? 'accent' : 'neutral'}>
-                        {direction.mode}
-                      </StatusBadge>
-                    </div>
-                    <p className="mt-0.5 truncate text-caption text-slate-500">
-                      {direction.member_paper_ids.length} papers
-                      {direction.terms.length > 0 ? ` · ${direction.terms.slice(0, 4).join(', ')}` : ''}
-                    </p>
-                  </div>
-                  <Button
-                    variant="muted"
-                    size="sm"
-                    className="shrink-0"
-                    onClick={() => removeDirectionMutation.mutate(direction.id)}
-                    disabled={removeDirectionMutation.isPending}
-                  >
-                    Remove
-                  </Button>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
 
         {(branchQuery.buildError || branchQuery.isError) && (
           <p role="alert" className="text-sm text-critical-600">

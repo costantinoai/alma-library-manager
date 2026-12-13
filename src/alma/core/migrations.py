@@ -2539,6 +2539,33 @@ def _m_0083_boost_into_pin(conn: sqlite3.Connection) -> None:
         )
 
 
+def _m_0084_drop_custom_directions(conn: sqlite3.Connection) -> None:
+    """Delete each lens's stored ``branch_controls.custom_directions``; nothing makes one now.
+
+    Adopted map regions came from the map, which left with D24, and the panel
+    could only remove them (settings audit 2026-12-13, PL7). Their readers in
+    vector and lexical retrieval went with them, so a stored value is dead.
+    """
+    if not table_exists(conn, "discovery_lenses"):
+        return
+    conn.execute("""UPDATE discovery_lenses
+           SET branch_controls = json_remove(branch_controls, '$.custom_directions')
+           WHERE json_valid(branch_controls)
+             AND json_type(branch_controls, '$.custom_directions') IS NOT NULL""")
+
+
+def _m_0085_drop_lens_preference_profile(conn: sqlite3.Connection) -> None:
+    """Drop ``discovery_lenses.preference_profile``: no code reads or writes it (PL13).
+
+    The preference profile lives in ``preference_profiles`` and the derived
+    cache; this per-lens column was never filled.
+    """
+    if not table_exists(conn, "discovery_lenses"):
+        return
+    if "preference_profile" in _table_columns(conn, "discovery_lenses"):
+        conn.execute("ALTER TABLE discovery_lenses DROP COLUMN preference_profile")
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "papers_columns", _m_0001_papers_columns),
     (2, "papers_status_relabels", _m_0002_papers_status_relabels),
@@ -2622,6 +2649,8 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (80, "drop_branch_query_variants", _m_0080_drop_branch_query_variants),
     (82, "drop_lens_temperature", _m_0082_drop_lens_temperature),
     (83, "boost_into_pin", _m_0083_boost_into_pin),
+    (84, "drop_custom_directions", _m_0084_drop_custom_directions),
+    (85, "drop_lens_preference_profile", _m_0085_drop_lens_preference_profile),
 ]
 
 #: The schema version a fully-migrated (or freshly-bootstrapped) DB carries.

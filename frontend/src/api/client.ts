@@ -1896,7 +1896,6 @@ export interface Lens {
     resolution?: number | null
     pinned?: string[]
     muted?: string[]
-    custom_directions?: CustomDirection[]
   } | null
   created_at: string
   last_refreshed_at?: string | null
@@ -3466,16 +3465,6 @@ export interface AIConfig {
 
 // ── Graph types ──
 
-/** An adopted map region on a lens (task 47 §8). Member IDS are stored, not
- * vectors, so the centroid is recomputed live at every refresh. */
-export interface CustomDirection {
-  id: string
-  label: string
-  terms: string[]
-  member_paper_ids: string[]
-  mode: 'boost' | 'pin'
-  created_at?: string
-}
 // ── Import types ──
 
 export interface ImportPreflight {
@@ -3801,7 +3790,6 @@ export function updateLens(
       resolution?: number | null
       pinned?: string[]
       muted?: string[]
-      custom_directions?: CustomDirection[]
     }
     is_active?: boolean
   },

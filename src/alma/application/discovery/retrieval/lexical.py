@@ -107,16 +107,6 @@ def _lexical_query_terms(lens: dict, seeds: list[dict]) -> list[str]:
         keyword = str(config.get("keyword") or config.get("query") or "").strip()
         explicit_topics = [keyword] if keyword else []
     topics = _extract_keywords(seeds, explicit=explicit_topics, max_keywords=10)
-
-    from ..lens_crud import _resolve_lens_branch_controls
-
-    for direction in _resolve_lens_branch_controls(lens).get(
-        "custom_directions"
-    ) or []:
-        for term in direction.get("terms") or []:
-            term = str(term).strip()
-            if term and term not in topics:
-                topics.append(term)
     return topics[:_MAX_TOPIC_QUERIES]
 
 
