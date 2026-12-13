@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import sqlite3
 
+from alma.core.sql_helpers import is_missing_table
+
 AUTHOR_MERGES_DDL = """
     CREATE TABLE IF NOT EXISTS author_merges (
         id TEXT PRIMARY KEY,
@@ -69,7 +71,9 @@ def merged_author_redirects(conn: sqlite3.Connection) -> dict[str, str]:
             """,  # noqa: S608 — placeholders only
             MERGED_ALIAS_SOURCES,
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return {}
 
     step: dict[str, tuple[str, str]] = {}

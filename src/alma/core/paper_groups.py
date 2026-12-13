@@ -21,6 +21,7 @@ from typing import Any
 from alma.core import addons
 from alma.core.author_names import parse_author_names, same_person_name, surname
 from alma.core.paper_updates import hand_edited_columns
+from alma.core.sql_helpers import is_missing_table, standalone_paper_sql
 from alma.core.time import utcnow
 from alma.core.utils import bare_openalex_work_id, doi_version, doi_work_stem, normalize_title_key
 
@@ -316,10 +317,6 @@ def is_standalone_paper(conn: sqlite3.Connection, paper_id: str) -> bool:
     A merged version or a component is inert: writers skip it, or the repair
     deletes what they wrote and the next refresh writes it again.
     """
-    # Local import: `core.sql_helpers` imports `core.components`, which imports
-    # THIS module.
-    from alma.core.sql_helpers import standalone_paper_sql
-
     row = conn.execute(
         f"SELECT {standalone_paper_sql('p')} AS standalone FROM papers p WHERE p.id = ?",
         (paper_id,),
@@ -468,10 +465,7 @@ def install_paper_group_pointer_guards(conn: sqlite3.Connection) -> None:
 
 def table_has_paper_id(conn: sqlite3.Connection, table: str) -> bool:
     """True when the table exists with a ``paper_id``: add-on tables may not."""
-    try:
-        return any(str(row[1]) == "paper_id" for row in conn.execute(f"PRAGMA table_info({table})"))
-    except sqlite3.OperationalError:
-        return False
+    return any(str(row[1]) == "paper_id" for row in conn.execute(f"PRAGMA table_info({table})"))
 
 
 #: A version merge that adds more new author names than this is logged: real
@@ -656,7 +650,9 @@ def _delete_table_rows(conn: sqlite3.Connection, table: str, paper_id: str) -> i
                 or 0
             ),
         )
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return 0
 
 
@@ -668,7 +664,9 @@ def _merge_feedback(conn: sqlite3.Connection, loser_id: str, root_id: str) -> in
             (root_id, loser_id),
         )
         return max(0, int(cursor.rowcount or 0))
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return 0
 
 
@@ -729,7 +727,9 @@ def _merge_preference_profile(conn: sqlite3.Connection, loser_id: str, root_id: 
             (loser_id,),
         )
         return 1
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return 0
 
 
@@ -841,8 +841,9 @@ def _repoint_capture_ledger(conn: sqlite3.Connection, loser_id: str, root_id: st
     """A capture points at the paper it became. The ledger keeps messages, never drops one."""
     try:
         conn.execute("UPDATE inbox_messages SET paper_id = ? WHERE paper_id = ?", (root_id, loser_id))
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
 
 
 def _invalidate_paper_caches(conn: sqlite3.Connection, paper_id: str) -> int:
@@ -862,8 +863,9 @@ def _discard_group_derived_views(conn: sqlite3.Connection) -> int:
     cleaned = 0
     try:
         cleaned += max(0, int(conn.execute("DELETE FROM similarity_cache").rowcount or 0))
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
     try:
         cleaned += max(
             0,
@@ -875,8 +877,9 @@ def _discard_group_derived_views(conn: sqlite3.Connection) -> int:
                 or 0
             ),
         )
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
     return cleaned
 
 
@@ -943,7 +946,9 @@ def _group_is_normalized(
                 subordinate_ids,
             ).fetchone():
                 return False
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
             continue
     try:
         if conn.execute(
@@ -952,8 +957,9 @@ def _group_is_normalized(
             subordinate_ids,
         ).fetchone():
             return False
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
     try:
         if conn.execute(
             f"SELECT 1 FROM preference_profiles WHERE entity_type IN ('publication', 'paper') "
@@ -961,8 +967,9 @@ def _group_is_normalized(
             subordinate_ids,
         ).fetchone():
             return False
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
     return True
 
 
@@ -1011,8 +1018,9 @@ def purge_orphan_subordinate_state(conn: sqlite3.Connection, paper_id: str) -> i
         )
         cleaned += deleted
         signal += deleted
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
     try:
         deleted = max(
             0,
@@ -1027,8 +1035,9 @@ def purge_orphan_subordinate_state(conn: sqlite3.Connection, paper_id: str) -> i
         )
         cleaned += deleted
         signal += deleted
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
     if cleaned:
         cleaned += _invalidate_paper_caches(conn, paper_id)
     if signal:
@@ -1104,7 +1113,9 @@ def rejected_paper_pairs(conn: sqlite3.Connection) -> set[tuple[str, str]]:
     """Every pair the user split, in canonical order."""
     try:
         rows = conn.execute("SELECT paper_id_lo, paper_id_hi FROM paper_group_rejections").fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return set()
     return {(str(row[0]), str(row[1])) for row in rows}
 
@@ -1116,7 +1127,9 @@ def is_split(conn: sqlite3.Connection, first_id: str, second_id: str) -> bool:
             "SELECT 1 FROM paper_group_rejections WHERE paper_id_lo = ? AND paper_id_hi = ?",
             _ordered_pair(first_id, second_id),
         ).fetchone() is not None
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return False
 
 
@@ -1126,7 +1139,9 @@ def not_component_ids(conn: sqlite3.Connection) -> set[str]:
         rows = conn.execute(
             "SELECT child_id FROM paper_group_rejections WHERE kind = 'not_component'"
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return set()
     return {str(row[0]) for row in rows}
 
@@ -1405,8 +1420,6 @@ def _shortened_title_journal(
     Same authors and a publication year that fits, or nothing: two such works
     are a person's call, never a tie to break.
     """
-    from alma.core.sql_helpers import standalone_paper_sql
-
     words = _title_words(preprint["title"])
     if len(words) < SHORT_TITLE_MIN_WORDS or preprint["year"] is None:
         return None
@@ -1444,8 +1457,6 @@ def promote_shortened_title_preprints(
     preprint or the journal row just written. Ingest only (`settle_new_paper_group`
     with ``is_new``); the caller holds the write unit. Returns the merges.
     """
-    from alma.core.sql_helpers import standalone_paper_sql
-
     row = conn.execute(f"SELECT {_PREPRINT_INDEX_COLUMNS} FROM papers WHERE id = ?", (paper_id,)).fetchone()
     if row is None or row["year"] is None or is_component_row(row):
         return 0
@@ -1522,8 +1533,6 @@ def _settle_same_work(conn: sqlite3.Connection, paper_id: str) -> int:
     cheap inside a write section. The title rung is `promote_matching_preprints`;
     the corpus-wide pass is `library.deduplication.plan_same_work`.
     """
-    from alma.core.sql_helpers import standalone_paper_sql
-
     row = conn.execute(
         "SELECT id, doi, title, authors, year, journal, work_type, preprint_source, component_type, "
         "semantic_scholar_id FROM papers WHERE id = ?",
@@ -1733,7 +1742,9 @@ def paper_group_defect_map(
                 f"WHERE paper_id IN ({placeholders}) GROUP BY paper_id",
                 subordinate_ids,
             ).fetchall()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
             continue
         for sidecar in sidecar_rows:
             flag(str(sidecar["paper_id"]), "subordinate_sidecars", int(sidecar["c"] or 0))
@@ -1862,8 +1873,6 @@ class PreprintTitleIndex:
 
 def build_preprint_title_index(conn: sqlite3.Connection) -> PreprintTitleIndex:
     """Read the complete eligible pool once, before any matching mutation."""
-    from alma.core.sql_helpers import standalone_paper_sql
-
     rows = conn.execute(
         f"SELECT {_PREPRINT_INDEX_COLUMNS} FROM papers p WHERE {standalone_paper_sql('p')}"
     ).fetchall()
@@ -1934,8 +1943,6 @@ def preprint_index_for_paper(
     Almost no ingest has a twin, so the first query reads only the few rows that
     could share the title and returns empty when none does.
     """
-    from alma.core.sql_helpers import standalone_paper_sql
-
     empty = PreprintTitleIndex([])
     row = conn.execute(
         f"SELECT {_PREPRINT_INDEX_COLUMNS} FROM papers WHERE id = ?", (paper_id,)

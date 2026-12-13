@@ -58,12 +58,9 @@ def _legacy_roots() -> list[Path]:
     """Directories the pre-relocation code wrote into: a ``./data`` next to
     the project root and next to the current working directory."""
     roots: list[Path] = []
-    try:
-        from alma.config import get_project_root
+    from alma.config import get_project_root
 
-        roots.append(get_project_root())
-    except Exception:  # pragma: no cover - defensive
-        pass
+    roots.append(get_project_root())
     roots.append(Path.cwd())
     # de-dup while preserving order
     seen: set[Path] = set()
