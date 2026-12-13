@@ -31,7 +31,7 @@ export interface ConnectorPing {
   alma_version?: string | null
 }
 
-export type ConnectorNoticeKind = 'connector_outdated' | 'alma_outdated'
+type ConnectorNoticeKind = 'connector_outdated' | 'alma_outdated'
 
 export interface ConnectorNotice {
   kind: ConnectorNoticeKind

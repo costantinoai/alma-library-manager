@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { INITIAL_STATE, type OnboardingState } from './types'
 
-export const ONBOARDING_STORAGE_KEY = 'alma.onboarding.state'
+const ONBOARDING_STORAGE_KEY = 'alma.onboarding.state'
 
 export function clearPersistedOnboardingState() {
   try {

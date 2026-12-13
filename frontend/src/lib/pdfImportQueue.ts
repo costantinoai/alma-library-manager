@@ -24,7 +24,7 @@ import {
  * durable truth.
  */
 
-export type PdfImportRowStatus = 'waiting' | 'working' | 'done' | 'unresolved' | 'failed'
+type PdfImportRowStatus = 'waiting' | 'working' | 'done' | 'unresolved' | 'failed'
 
 export interface PdfImportRow {
   /** Stable identity of the row (a local drop key, or the upload token when seeded). */
@@ -103,7 +103,7 @@ function outcomeLine(result: PdfImportResult): string {
 }
 
 /** What the user typed: a DOI / doi.org link / arXiv id, or else a title. */
-export function hintFrom(value: string): { doi?: string; title?: string } {
+function hintFrom(value: string): { doi?: string; title?: string } {
   const text = value.trim()
   const looksLikeId = /10\.\d{4,9}\/\S+/.test(text) || /arxiv|^\d{4}\.\d{4,5}(v\d+)?$/i.test(text)
   return looksLikeId ? { doi: text } : { title: text }

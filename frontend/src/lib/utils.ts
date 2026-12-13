@@ -193,7 +193,7 @@ export function formatMonitorTypeLabel(monitorType?: string | null): string {
  * object URL itself so call sites don't have to keep track of it. Used by
  * the settings cards that hand out backups, BibTeX exports, and JSON dumps.
  */
-export function downloadBlob(blob: Blob, filename: string): void {
+function downloadBlob(blob: Blob, filename: string): void {
   const objectUrl = URL.createObjectURL(blob)
   const anchor = document.createElement('a')
   anchor.href = objectUrl

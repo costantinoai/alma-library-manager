@@ -13,10 +13,6 @@ import { authorActionFailed } from '@/lib/authorActions'
 import { invalidateQueries } from '@/lib/queryHelpers'
 import { normalizeAuthorName } from '@/lib/utils'
 
-// Re-export so existing callers that imported the helper from this hook
-// continue to work. Canonical implementation lives in `lib/utils.ts`.
-export { normalizeAuthorName }
-
 export function usePaperAuthorFollow() {
   const queryClient = useQueryClient()
   const { toast } = useToast()

@@ -387,7 +387,7 @@ export function SettingsNumberField({
 // (mapped to MetricTile's `hint`) — no migration needed.
 // ---------------------------------------------------------------------------
 
-export type StatTileTone =
+type StatTileTone =
   | 'neutral'
   | 'positive'
   | 'negative'
@@ -576,7 +576,7 @@ export function SettingsSections({
 // SettingsSaveBar — the save affordance for cards that persist on demand.
 // ---------------------------------------------------------------------------
 
-export interface SettingsSaveBarProps {
+interface SettingsSaveBarProps {
   /** Persist the whole settings form. Every card shares ONE mutation upstream;
    *  this is just the button that triggers it. */
   onSave: () => void

@@ -29,7 +29,7 @@ type Phase = 'loading' | 'opening' | 'working' | 'not-found' | 'no-source' | 'er
  * - earlier looks failed → says what each source said, with Try again and
  *   Attach — never re-fetching on its own, so a restored tab stays quiet.
  */
-export function PdfReaderPage({ paperId }: { paperId: string }) {
+function PdfReaderPage({ paperId }: { paperId: string }) {
   const [phase, setPhase] = useState<Phase>('loading')
   const pdfQuery = usePaperPdf(paperId)
   const { refetch } = pdfQuery
