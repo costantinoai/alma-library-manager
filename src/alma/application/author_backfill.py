@@ -554,9 +554,6 @@ def recompute_author_centroids(
     limit: int,
     model: str | None = None,
     job_id: str | None = None,
-    set_job_status: Callable[..., Any] | None = None,
-    add_job_log: Callable[..., Any] | None = None,
-    is_cancellation_requested: Callable[[str], bool] | None = None,
 ) -> dict:
     """Recompute stale/missing author centroids from EXISTING local embeddings.
 
@@ -565,7 +562,10 @@ def recompute_author_centroids(
     drifted from their embedding set. Each author's recompute is its own short
     writer-gated section (no I/O inside), so a long run never holds the write
     lock across the loop and cancellation lands cleanly on an author boundary.
+    With ``job_id``, progress and the final count go to that job's Activity row.
     """
+    from alma.api.scheduler import add_job_log, is_cancellation_requested, set_job_status
+
     cap = max(1, int(limit))
     resolved = _centroid_model(conn, model)
     # Gather the work list first (read-only), then write per author.
@@ -576,10 +576,10 @@ def recompute_author_centroids(
     oids = [str(r["author_oid"]) for r in rows if r["author_oid"]]
     total = len(oids)
     summary = {"selected": total, "processed": 0, "updated": 0, "cancelled": False}
-    if set_job_status and job_id:
+    if job_id:
         set_job_status(job_id, status="running", total=total, processed=0)
     for idx, oid in enumerate(oids, start=1):
-        if is_cancellation_requested and job_id and is_cancellation_requested(job_id):
+        if job_id and is_cancellation_requested(job_id):
             summary["cancelled"] = True
             break
         try:
@@ -588,9 +588,9 @@ def recompute_author_centroids(
         except Exception as exc:  # one bad author never aborts the sweep
             logger.warning("centroid recompute failed for %s: %s", oid, exc)
         summary["processed"] = idx
-        if set_job_status and job_id and (idx % 25 == 0 or idx == total):
+        if job_id and (idx % 25 == 0 or idx == total):
             set_job_status(job_id, processed=idx, total=total)
-    if add_job_log and job_id:
+    if job_id:
         add_job_log(
             job_id,
             f"Recomputed {summary['updated']} author centroid(s) of {total} stale "
@@ -1293,10 +1293,11 @@ def backfill_all_resolved_authors(
     *,
     ctx: Any | None = None,
     limit: int | None = None,
-    is_cancellation_requested: Callable[[], bool] | None = None,
 ) -> dict:
     """Run `refresh_author_works_and_vectors` over every resolved author with no
     settled OpenAlex works-fetch outcome.
+
+    When ``ctx`` names a job, a cancel of that job lands between authors.
 
     Selection goes through `authors_needing_works_sql` — the SAME selector the
     Health card's pending count uses — so the number shown and the set walked
@@ -1304,6 +1305,7 @@ def backfill_all_resolved_authors(
     """
 
     from alma.api.deps import open_db_connection
+    from alma.api.scheduler import is_cancellation_requested
     from alma.application.ingest import job_id_of
     from alma.services.author_hydrate import (
         authors_needing_works_params,
@@ -1354,8 +1356,10 @@ def backfill_all_resolved_authors(
     }
     _log_batch_step(ctx, "start", f"Backfilling {total} authors", processed=0, total=total)
 
+    # The batch's Activity job, if any: its cancel flag is read between authors.
+    job_id = job_id_of(ctx)
     for idx, oid in enumerate(candidates, start=1):
-        if is_cancellation_requested and is_cancellation_requested():
+        if job_id and is_cancellation_requested(job_id):
             summary["cancelled"] = True
             break
         try:

@@ -735,7 +735,6 @@ def run_slice(
     rows: list[sqlite3.Row],
     *,
     job_id: str,
-    add_job_log: Callable[..., None],
     is_cancelled: Callable[[], bool],
 ) -> Counter[str]:
     """Send ``rows`` to S2 in at most `SLICE_MAX_REQUESTS` batch requests and apply the answers.
@@ -748,6 +747,7 @@ def run_slice(
     papers not sent get the same clock without a request. Papers not sent
     because the slice ran out of time stay due.
     """
+    from alma.api.scheduler import add_job_log
     from alma.application.author_backfill import take_centroid_refresh_counts
     from alma.discovery.semantic_scholar import SemanticScholarBatchError
     from alma.services.s2_vectors import (
@@ -774,7 +774,6 @@ def run_slice(
         fetched, terminal, retryable, stopped = fetch_lookup_ids_resilient(
             ids,
             job_id=job_id,
-            add_job_log=add_job_log,
             batch_label=f"s2_dispatch:{start}",
         )
         summary["requests"] += 1 if ids else 0
@@ -854,9 +853,6 @@ def run_dispatch(
     *,
     target_paper_ids: list[str] | tuple[str, ...] | None = None,
     cap: int | None = None,
-    set_job_status: Callable[..., None],
-    add_job_log: Callable[..., None],
-    is_cancellation_requested: Callable[[str], bool],
 ) -> dict[str, Any]:
     """Ask S2 about the due papers, slice after slice, until none is due. Returns the summary.
 
@@ -867,7 +863,13 @@ def run_dispatch(
     a paper is asked at most once per run. The caller ends the job's row.
     """
     from alma.api.deps import open_db_connection
-    from alma.api.scheduler import get_job_trigger_source, make_background_cancel_check
+    from alma.api.scheduler import (
+        add_job_log,
+        get_job_trigger_source,
+        is_cancellation_requested,
+        make_background_cancel_check,
+        set_job_status,
+    )
 
     conn = open_db_connection()
     try:
@@ -903,7 +905,6 @@ def run_dispatch(
                     conn,
                     rows,
                     job_id=job_id,
-                    add_job_log=add_job_log,
                     is_cancelled=is_cancelled,
                 )
             slices += 1
@@ -1049,12 +1050,7 @@ def _start_locked(
 def _run_automatic(job_id: str) -> dict[str, Any]:
     """The automatic dispatch job: admission, the run, then its own ending under the lock."""
     from alma.api.deps import open_db_connection
-    from alma.api.scheduler import (
-        add_job_log,
-        is_cancellation_requested,
-        scheduled_network_refusal,
-        set_job_status,
-    )
+    from alma.api.scheduler import scheduled_network_refusal
 
     result: dict[str, Any] = {}
     try:
@@ -1069,12 +1065,7 @@ def _run_automatic(job_id: str) -> dict[str, Any]:
                 "refused": refusal[0],
             }
         else:
-            result = run_dispatch(
-                job_id,
-                set_job_status=set_job_status,
-                add_job_log=add_job_log,
-                is_cancellation_requested=is_cancellation_requested,
-            )
+            result = run_dispatch(job_id)
     finally:
         _end_automatic(job_id, result)
     return result

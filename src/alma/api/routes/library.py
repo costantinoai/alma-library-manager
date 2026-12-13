@@ -33,7 +33,12 @@ from alma.core.db_write import run_write_unit
 from alma.core.operations.activity import record_foreground_action
 from alma.core.paper_groups import resolve_action_paper_id
 from alma.core.scoring_math import safe_div
-from alma.core.sql_helpers import paper_date_sort_expr, standalone_paper_sql, table_exists
+from alma.core.sql_helpers import (
+    paper_date_sort_expr,
+    paper_row,
+    standalone_paper_sql,
+    table_exists,
+)
 from alma.core.time import utcnow
 from alma.library.topic_deduplication import add_topic_alias, ensure_topic, link_unclaimed_terms
 from alma.services import health as health_service
@@ -269,10 +274,7 @@ def update_saved_paper(
     run_write_unit(db, _persist, label="library_update_saved")
     # No signal rescore here: like/add and this rating all leave the stored
     # score to the periodic refresh.
-    updated = db.execute(
-        "SELECT * FROM papers WHERE id = ?",
-        (root_id,),
-    ).fetchone()
+    updated = paper_row(db, root_id)
     return row_to_paper_response(updated)
 
 
@@ -1532,7 +1534,7 @@ def update_reading_status(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not root_id:
         raise HTTPException(status_code=404, detail="Paper not found")
-    row = db.execute("SELECT * FROM papers WHERE id = ?", (root_id,)).fetchone()
+    row = paper_row(db, root_id)
     return row_to_paper_response(row)
 
 

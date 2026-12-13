@@ -410,11 +410,6 @@ def _schedule_local_run(
         }
 
     def _runner_factory(job_id: str) -> Callable[[], Any]:
-        from alma.api.scheduler import (
-            add_job_log,
-            is_cancellation_requested,
-            set_job_status,
-        )
         from alma.services.embeddings import run_embedding_computation
 
         def _run() -> Any:
@@ -423,9 +418,6 @@ def _schedule_local_run(
                 scope=scope,
                 limit=local_limit,
                 target_paper_ids=target_ids,
-                set_job_status=set_job_status,
-                add_job_log=add_job_log,
-                is_cancellation_requested=is_cancellation_requested,
             )
 
         return _run

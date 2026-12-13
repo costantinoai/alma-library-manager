@@ -23,7 +23,7 @@ from alma.core.paper_groups import (
 )
 from alma.core.paper_tiers import promote_to_full, schedule_hydration_after_promotion
 from alma.core.paper_updates import record_hand_edits
-from alma.core.sql_helpers import is_missing_table, standalone_paper_sql, table_exists
+from alma.core.sql_helpers import is_missing_table, paper_row, standalone_paper_sql, table_exists
 from alma.core.time import utcnow, utcnow_aware
 from alma.core.utils import (
     normalize_doi,
@@ -204,7 +204,7 @@ def _schedule_paper_enrichment(paper_id: str, *, parent_job_id: str | None = Non
 
 def get_paper(db: sqlite3.Connection, paper_id: str) -> dict | None:
     """Get a paper by ID."""
-    row = db.execute("SELECT * FROM papers WHERE id = ?", (paper_id,)).fetchone()
+    row = paper_row(db, paper_id)
     return dict(row) if row else None
 
 

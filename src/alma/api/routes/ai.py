@@ -882,6 +882,7 @@ def compute_embeddings(
     from alma.ai.providers import get_active_provider
     from alma.api.scheduler import activity_envelope
     from alma.core.job_envelope import start_or_join
+    from alma.services.embeddings import run_embedding_computation
 
     active_provider = get_active_provider(db)
     normalized_scope = str(scope or "missing_stale").strip().lower()
@@ -912,7 +913,7 @@ def compute_embeddings(
         job_id_prefix=f"compute_embeddings_{normalized_scope}",
         trigger_source="user",
         queued_message=f"AI embedding compute queued ({normalized_scope}); may use local CPU/GPU",
-        runner_factory=lambda jid: partial(_run_embedding_computation, jid, normalized_scope),
+        runner_factory=lambda jid: partial(run_embedding_computation, jid, scope=normalized_scope),
         extra_status_fields={"started_at": utcnow().isoformat()},
     )
     if job_id is None:
@@ -981,45 +982,4 @@ def delete_inactive_embeddings(
         active_model=active_model,
         deleted=deleted,
         message=message,
-    )
-
-
-# ---------------------------------------------------------------------------
-# Background task
-# ---------------------------------------------------------------------------
-
-
-def _run_embedding_computation(job_id: str, scope: str = "missing_stale") -> None:
-    """Background wrapper for the shared embedding worker."""
-    from alma.api.scheduler import add_job_log, is_cancellation_requested, set_job_status
-    from alma.services.embeddings import run_embedding_computation
-
-    run_embedding_computation(
-        job_id,
-        scope=scope,
-        set_job_status=set_job_status,
-        add_job_log=add_job_log,
-        is_cancellation_requested=is_cancellation_requested,
-    )
-
-
-def _run_title_resolution_sweep(
-    job_id: str, limit: int = 500, continuation_depth: int = 0
-) -> None:
-    """Background wrapper for the title-resolution sweep.
-
-    ``continuation_depth`` is propagated by self-rescheduling
-    continuations queued from inside the runner — see
-    ``alma.services.title_resolution.run_title_resolution_sweep``.
-    """
-    from alma.api.scheduler import add_job_log, is_cancellation_requested, set_job_status
-    from alma.services.title_resolution import run_title_resolution_sweep
-
-    run_title_resolution_sweep(
-        job_id,
-        limit=limit,
-        set_job_status=set_job_status,
-        add_job_log=add_job_log,
-        is_cancellation_requested=is_cancellation_requested,
-        continuation_depth=continuation_depth,
     )

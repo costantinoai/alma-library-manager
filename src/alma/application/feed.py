@@ -1385,8 +1385,8 @@ def request_stale_feed_rescore(
     def _runner_factory(job_id: str):
         def _runner() -> dict:
             from alma.api.deps import open_db_connection
-            from alma.api.helpers import ActivityJobContext
             from alma.api.scheduler import is_cancellation_requested
+            from alma.core.operations.models import ActivityJobContext
 
             conn = open_db_connection()
             try:

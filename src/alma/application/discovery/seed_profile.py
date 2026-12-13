@@ -1000,7 +1000,7 @@ def fetch_seed_embedding_vectors(
         if not is_missing_table(exc):
             raise
         return {}
-    from alma.core.vector_blob import decode_vector
+    from alma.core.vector_blob import decode_vector, unit_vector
 
     out: dict[str, np.ndarray] = {}
     for row in rows:
@@ -1013,10 +1013,10 @@ def fetch_seed_embedding_vectors(
             # A blob of a length no vector has: this seed is clustered without a vector.
             logger.warning("Seed %s: stored embedding unreadable, skipped: %s", paper_id, exc)
             continue
-        norm = float(np.linalg.norm(vec))
-        if norm <= 0.0:
+        unit = unit_vector(vec)
+        if unit is None:
             continue
-        out[paper_id] = vec / norm
+        out[paper_id] = unit
     return out
 
 
@@ -1050,9 +1050,12 @@ def _cluster_seed_papers_vector(
         sid = next(iter(emb))
         return [{"seeds": list(seeds), "centroid": vectors[sid]}]
 
+    from alma.core.vector_blob import unit_vector
+
     def _unit(v: np.ndarray) -> np.ndarray:
-        n = float(np.linalg.norm(v))
-        return v / n if n > 0.0 else v
+        # A centroid with no direction is kept as it is.
+        unit = unit_vector(v)
+        return v if unit is None else unit
 
     from alma.ai.clustering import cluster_publications
 
@@ -1136,9 +1139,9 @@ def _mean_unit_vector(paper_ids: list[str], vectors: dict[str, np.ndarray]) -> n
     found = [vectors[paper_id] for paper_id in paper_ids if paper_id in vectors]
     if not found:
         return None
-    mean = np.mean(np.vstack(found), axis=0)
-    norm = float(np.linalg.norm(mean))
-    return mean / norm if norm > 0.0 else None
+    from alma.core.vector_blob import unit_vector
+
+    return unit_vector(np.mean(np.vstack(found), axis=0))
 
 
 def _assign_seeds_to_stored_branches(

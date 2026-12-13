@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 
 from alma.ai.embedding_sources import (
@@ -349,14 +349,12 @@ def run_embedding_computation(
     scope: str = "missing_stale",
     limit: int | None = None,
     target_paper_ids: list[str] | tuple[str, ...] | None = None,
-    set_job_status: Callable[..., None],
-    add_job_log: Callable[..., None],
-    is_cancellation_requested: Callable[[str], bool],
 ) -> None:
     """Compute embeddings for missing/stale publication vectors."""
     from alma.ai.environment import runtime_python
     from alma.ai.providers import get_active_provider
     from alma.api.deps import open_db_connection
+    from alma.api.scheduler import add_job_log, is_cancellation_requested, set_job_status
 
     conn = open_db_connection()
 

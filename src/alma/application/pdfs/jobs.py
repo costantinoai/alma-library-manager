@@ -66,9 +66,9 @@ def _queue(
     once, one starts the job and the other joins it.
     """
     from alma.api.deps import open_db_connection
-    from alma.api.helpers import ActivityJobContext
     from alma.api.scheduler import activity_envelope
     from alma.core.job_envelope import start_or_join
+    from alma.core.operations.models import ActivityJobContext
 
     def runner_factory(job_id: str) -> Callable[[], dict | None]:
         def _run() -> dict | None:

@@ -55,7 +55,7 @@ from alma.core.resolution import (
     get_author_sample_titles as _shared_get_author_sample_titles,
 )
 from alma.core.scholar_access import ScholarIntent, scholarly_client
-from alma.core.sql_helpers import is_missing_table
+from alma.core.sql_helpers import author_row, is_missing_table
 from alma.core.time import utcnow
 from alma.core.utils import (
     canonical_lookup_doi,
@@ -1658,7 +1658,7 @@ def create_author(
 
         author_id, was_promoted, needs_hydration_sweep = run_write_unit(db, _persist_create, label="create_author")
 
-        row = db.execute("SELECT * FROM authors WHERE id = ?", (author_id,)).fetchone()
+        row = author_row(db, author_id)
         name = str(row["name"] or author_id)
         action_job_id = f"author_action_{uuid.uuid4().hex[:10]}"
         _log_author_action(

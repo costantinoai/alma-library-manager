@@ -103,41 +103,6 @@ async def stage_pdf_upload(request: Any):
     return staged
 
 
-class ActivityJobContext:
-    """Minimal scheduler-backed progress logger with ``OperationContext`` parity."""
-
-    def __init__(self, job_id: str):
-        self.job_id = str(job_id or "").strip()
-
-    def log_step(
-        self,
-        step: str,
-        message: str,
-        *,
-        data: dict[str, Any] | None = None,
-        processed: int | None = None,
-        total: int | None = None,
-        level: str = "INFO",
-    ) -> None:
-        """Persist progress into Activity for background jobs.
-
-        ``level`` marks a step that went wrong but did not end the job (a
-        source that was down, a candidate that was rejected) so it stands out
-        in the Activity log without failing the operation.
-        """
-        if not self.job_id:
-            return
-        from alma.api.scheduler import add_job_log, set_job_status
-
-        payload: dict[str, Any] = {"message": message}
-        if processed is not None:
-            payload["processed"] = processed
-        if total is not None:
-            payload["total"] = total
-        set_job_status(self.job_id, **payload)
-        add_job_log(self.job_id, message, level=level, step=step, data=data)
-
-
 def phase_progress(job_id: str, total: int) -> Callable[..., None]:
     """A progress reporter for a job that runs ``total`` numbered phases.
 
