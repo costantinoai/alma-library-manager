@@ -66,12 +66,13 @@ mean what it looked like —
 working memory OR visual cortex      →  working AND (memory OR visual) AND cortex
 ```
 
-a conjunction of four unrelated tokens. `openalex_related.build_openalex_query`
-quotes multi-word phrases so the expression means the union it claims. Measured
-live: the old form returned 1,976,906 works headed by *"A Tutorial on Support
-Vector Machines for Pattern Recognition"* — matched purely on the loose token
-`recognition`. The quoted form returns 659,765 headed by Lowe's SIFT, CIFAR and
-Hubel & Wiesel.
+a conjunction of four unrelated tokens. Measured live: the old form returned
+1,976,906 works headed by *"A Tutorial on Support Vector Machines for Pattern
+Recognition"* — matched purely on the loose token `recognition`. The quoted
+form (`"working memory" OR "visual cortex"`) returns 659,765 headed by Lowe's
+SIFT, CIFAR and Hubel & Wiesel. No lane joins phrases now: the frontier
+(`application/discovery/frontier.py`) sends each topic phrase as its own
+query, and `openalex_related.search_works` passes it to `search` unchanged.
 
 **Author and venue lanes need filters, not free text.** OpenAlex `search`
 covers title, abstract and fulltext. It does **not** index author names or venue

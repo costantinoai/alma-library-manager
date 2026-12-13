@@ -9,7 +9,7 @@ The one owner of the mode. A mode fixes two things and nothing else:
   (`seed_profile._resolve_branch_temperature`).
 
 It never touches the ranking weights (ledger 132: weights are the configured
-baseline, later learned per branch). Every reader goes through
+ones). Every reader goes through
 :func:`resolve_mode_policy`, so no second place interprets the stored string.
 """
 
