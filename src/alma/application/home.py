@@ -21,6 +21,7 @@ from alma.application import imports as imports_app
 from alma.application import library as library_app
 from alma.application import materialized_views as mv
 from alma.application.discovery import lens_crud
+from alma.application.feed_rows import FEED_INBOX_DAYS
 from alma.core import addons
 from alma.core.sql_helpers import standalone_paper_sql, table_exists
 from alma.core.time import utcnow_aware
@@ -66,7 +67,7 @@ def _window(
         tzinfo=zone,
     )
     inbox_midnight = datetime.combine(
-        local_date - timedelta(days=feed_app.FEED_INBOX_DAYS),
+        local_date - timedelta(days=FEED_INBOX_DAYS),
         time.min,
         tzinfo=zone,
     )

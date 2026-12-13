@@ -387,8 +387,13 @@ def _hydrate_openalex_author_candidates(
     return out
 
 
-def extract_arxiv_id(text: str) -> str | None:
+def extract_arxiv_id(text: str, *, legacy_ids: bool = False) -> str | None:
     """First arXiv id in *text* (``2401.12345`` / ``1706.03762v5``), or None.
+
+    With ``legacy_ids`` a pre-2007 id with its subject class
+    (``cond-mat/0211034``, ``math.GT/0309136v2``) is found too, but only after
+    an ``arXiv:`` prefix or in an ``arxiv.org/abs|pdf/`` URL, where it cannot
+    be a path of something else. Off by default.
 
     THE owner of arXiv id extraction — `application.ingest.intent_for_paper`
     and `application.inbound_capture` both call this rather than keeping their
@@ -405,8 +410,13 @@ def extract_arxiv_id(text: str) -> str | None:
     patterns = [
         r"(?:arxiv[:/\s]+)(\d{4}\.\d{4,5}(?:v\d+)?)",
         r"(?:arxiv\.org/(?:abs|pdf)/)(\d{4}\.\d{4,5}(?:v\d+)?)",
-        r"\b(\d{4}\.\d{4,5}(?:v\d+)?)\b",
     ]
+    # A legacy id is a subject class, a slash and seven digits, after a prefix.
+    if legacy_ids:
+        patterns.append(
+            r"(?:arxiv:\s*|arxiv\.org/(?:abs|pdf)/)([a-z][a-z\-]*(?:\.[a-z]{2})?/\d{7}(?:v\d+)?)"
+        )
+    patterns.append(r"\b(\d{4}\.\d{4,5}(?:v\d+)?)\b")
     for pattern in patterns:
         match = re.search(pattern, raw, flags=re.IGNORECASE)
         if match:

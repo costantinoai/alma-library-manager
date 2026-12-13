@@ -3,20 +3,17 @@
 from __future__ import annotations
 
 import json
-import logging
 import sqlite3
 import uuid
 from typing import Any
 
-from alma.application import feed as feed_app
 from alma.application.feed_query_language import normalize_keyword_expression
+from alma.application.feed_rows import clear_feed_items_for_monitor
 from alma.core.db_write import commit_unless_gated, run_write_unit
 from alma.core.redaction import redact_sensitive_data, redact_sensitive_text
 from alma.core.sql_helpers import table_exists
 from alma.core.time import utcnow
 from alma.core.utils import json_loads
-
-logger = logging.getLogger(__name__)
 
 NON_AUTHOR_MONITOR_TYPES = {"query", "topic", "venue", "preprint", "branch"}
 AUTHOR_MONITOR_PREFIX = "author:"
@@ -192,7 +189,7 @@ def sync_author_monitors(db: sqlite3.Connection) -> None:
     for row in stale_rows:
         monitor_id = str(row["id"] or "").strip()
         if monitor_id and monitor_id not in active_ids:
-            feed_app.clear_feed_items_for_monitor(db, monitor_id)
+            clear_feed_items_for_monitor(db, monitor_id)
             db.execute("DELETE FROM feed_monitors WHERE id = ?", (monitor_id,))
 
     # Caller-owns-transaction: inside a writer-gated unit (author merge, or
@@ -375,7 +372,7 @@ def update_feed_monitor(
             # One gated unit: an enable/disable toggle (author monitors can't
             # change their definition) plus the feed-item clear on disable.
             if current_enabled != next_enabled and not next_enabled:
-                feed_app.clear_feed_items_for_monitor(db, monitor_id)
+                clear_feed_items_for_monitor(db, monitor_id)
             if current_enabled != next_enabled and next_enabled:
                 # Re-enable also clears the prior failure status so the row
                 # doesn't show a stale error after being turned back on.
@@ -462,7 +459,7 @@ def update_feed_monitor(
         # the monitor was disabled), then apply the update. The duplicate guard
         # above already raised IntegrityError outside the unit (→ route 409).
         if source_definition_changed or (current_enabled != next_enabled and not next_enabled):
-            feed_app.clear_feed_items_for_monitor(db, monitor_id)
+            clear_feed_items_for_monitor(db, monitor_id)
         if definition_changed:
             # A definition edit invalidates all prior fetch/result state.
             db.execute(
@@ -547,7 +544,7 @@ def delete_feed_monitor(db: sqlite3.Connection, monitor_id: str) -> bool:
 
     def _persist() -> None:
         # One gated unit: drop the monitor's feed rows, then the monitor row.
-        feed_app.clear_feed_items_for_monitor(db, monitor_id)
+        clear_feed_items_for_monitor(db, monitor_id)
         db.execute("DELETE FROM feed_monitors WHERE id = ?", (monitor_id,))
 
     run_write_unit(db, _persist, label="feed_monitor_delete")

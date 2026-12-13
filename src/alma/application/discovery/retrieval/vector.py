@@ -21,7 +21,6 @@ never seen.
 
 from __future__ import annotations
 
-import logging
 import math
 import sqlite3
 from dataclasses import dataclass
@@ -39,8 +38,6 @@ from ..branch_attribution import branch_can_retrieve
 from ..frontier import load_frontier_vectors
 from ..seed_profile import fetch_seed_embedding_vectors
 from ._common import FAMILY_SEMANTIC, attach_hits
-
-logger = logging.getLogger(__name__)
 
 try:
     import numpy as np

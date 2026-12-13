@@ -366,9 +366,31 @@ MIN_IDENTIFYING_TITLE_CHARS = 20
 GENERIC_TITLE_CHARS = 12
 
 
-def bare_openalex_work_id(value: str | None) -> str:
-    """``W123`` from any spelling of an OpenAlex work id. ``""`` for nothing."""
-    return str(value or "").strip().rstrip("/").rsplit("/", 1)[-1]
+def bare_openalex_work_id(value: str | None, *, keep_other_ids: bool = False) -> str:
+    """``W123`` from any spelling of an OpenAlex work id. ``""`` for nothing.
+
+    Parameters
+    ----------
+    value : str or None
+        A work id, bare (``W123``) or as a URL (``https://openalex.org/W123``).
+    keep_other_ids : bool
+        When the last path segment is not a work id (it does not start with
+        ``W``), return the whole trimmed value instead of that segment, so an
+        identifier of another kind (a DOI in the field) is kept intact.
+        Off by default.
+
+    Returns
+    -------
+    str
+        The bare work id, or with ``keep_other_ids`` the trimmed value when it
+        names no work.
+    """
+    text = str(value or "").strip().rstrip("/")
+    bare = text.rsplit("/", 1)[-1]
+    # A value whose last segment is no work id stays whole when asked.
+    if keep_other_ids and not bare.upper().startswith("W"):
+        return text
+    return bare
 
 
 def resolve_existing_paper_id(
