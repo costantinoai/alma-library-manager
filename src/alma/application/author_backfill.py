@@ -57,7 +57,7 @@ from alma.core.db_write import (
 from alma.core.fetch_outcome import SourceRequestError
 from alma.core.operations.batch_outcome import batch_outcome
 from alma.core.paper_groups import is_standalone_paper
-from alma.core.sql_helpers import standalone_paper_sql
+from alma.core.sql_helpers import is_missing_table, standalone_paper_sql
 from alma.core.time import utcnow_aware
 from alma.core.utils import (
     normalize_openalex_id,
@@ -157,12 +157,9 @@ def compute_author_centroid(
     except ImportError:
         return None
     if model is None:
-        try:
-            from alma.discovery.similarity import get_active_embedding_model
+        from alma.discovery.similarity import get_active_embedding_model
 
-            model = get_active_embedding_model(conn)
-        except Exception:
-            return None
+        model = get_active_embedding_model(conn)
     if not model:
         return None
     read_at = utcnow_aware().isoformat()
@@ -179,7 +176,9 @@ def compute_author_centroid(
             """,
             (model, oid),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return None
     from alma.core.vector_blob import VectorRefusedError, decode_vectors_uniform, encode_vector
 
@@ -325,7 +324,9 @@ def refresh_centroids_for_papers(
             """,
             paper_ids,
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return 0
     resolved = _centroid_model(conn, model)
     return _refresh_centroids_for_oids(conn, {str(row["oid"]) for row in rows if row["oid"]}, model=resolved)
@@ -1403,13 +1404,7 @@ def backfill_all_resolved_authors(
         "failures": 0,
         "cancelled": False,
     }
-    if ctx is not None:
-        try:
-            ctx.log_step(
-                "start", message=f"Backfilling {total} authors", processed=0, total=total
-            )
-        except Exception:
-            pass
+    _log_batch_step(ctx, "start", f"Backfilling {total} authors", processed=0, total=total)
 
     for idx, oid in enumerate(candidates, start=1):
         if is_cancellation_requested and is_cancellation_requested():
@@ -1440,16 +1435,7 @@ def backfill_all_resolved_authors(
             _log_batch_step(
                 ctx, "centroid_failed", f"{oid}: works fetched, centroid not refreshed — {per['centroid_error']}"
             )
-        if ctx is not None:
-            try:
-                ctx.log_step(
-                    "progress",
-                    message=f"Processed {idx}/{total}",
-                    processed=idx,
-                    total=total,
-                )
-            except Exception:
-                pass
+        _log_batch_step(ctx, "progress", f"Processed {idx}/{total}", processed=idx, total=total)
     # `processed` counts the authors that ran through, so the failures are added
     # back to get what was tried; a cancelled run stops short of `total`.
     summary["batch"] = batch_outcome(
@@ -1463,14 +1449,19 @@ def backfill_all_resolved_authors(
 
 # -- helpers ---------------------------------------------------------
 
-def _log_batch_step(ctx: Any | None, step: str, message: str) -> None:
-    """Forward one batch event to the job's Activity log (no-op without a ctx)."""
+def _log_batch_step(ctx: Any | None, step: str, message: str, **progress: int) -> None:
+    """Forward one batch event to the job's Activity log (no-op without a ctx).
+
+    ``progress`` carries the ``processed``/``total`` counts of a progress step.
+    A step that cannot be written is logged and the batch goes on: the batch's
+    own summary still reports every count.
+    """
     if ctx is None:
         return
     try:
-        ctx.log_step(step, message=message)
+        ctx.log_step(step, message=message, **progress)
     except Exception:
-        logger.debug("ctx.log_step failed on %s", step, exc_info=True)
+        logger.warning("Author backfill: Activity step %s not recorded", step, exc_info=True)
 
 
 def _upsert_work(

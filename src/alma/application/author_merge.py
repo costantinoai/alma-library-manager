@@ -57,6 +57,7 @@ from alma.core.author_names import (
 )
 from alma.core.db_write import run_after_gate_release, write_section
 from alma.core.operations.batch_outcome import batch_outcome
+from alma.core.sql_helpers import is_missing_table
 from alma.core.time import utcnow
 from alma.core.utils import normalize_openalex_id, normalize_orcid
 
@@ -436,7 +437,9 @@ def list_unresolved_conflicts(db: sqlite3.Connection) -> list[dict]:
             ORDER BY c.created_at DESC
             """
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return []
     return [dict(r) for r in rows]
 
@@ -454,7 +457,9 @@ def list_all_alt_openalex_ids(db: sqlite3.Connection) -> set[str]:
         rows = db.execute(
             "SELECT alt_openalex_id FROM author_alt_identifiers"
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return set()
     return {
         str(r["alt_openalex_id"]).strip().lower()
@@ -1801,7 +1806,9 @@ def is_pair_rejected(db: sqlite3.Connection, author_id_a: str, author_id_b: str)
             (lo, hi),
         ).fetchone()
         return row is not None
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return False
 
 
@@ -1830,7 +1837,9 @@ def rejected_merge_pairs(db: sqlite3.Connection) -> set[tuple[str, str]]:
         rows = db.execute(
             "SELECT author_id_lo, author_id_hi FROM author_merge_rejections"
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return set()
     return {(str(row["author_id_lo"]), str(row["author_id_hi"])) for row in rows}
 
@@ -2003,7 +2012,9 @@ def list_merge_candidates(
             (int(limit),),
         ).fetchall()
         return [dict(r) for r in rows]
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return []
 
 

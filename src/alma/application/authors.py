@@ -36,6 +36,7 @@ from alma.core.scoring_math import (
 from alma.core.sql_helpers import (
     IN_ID_LIST,
     id_list,
+    is_missing_table,
     paper_date_sort_expr,
     standalone_paper_sql,
     table_exists,
@@ -160,7 +161,9 @@ def _followed_author_ids(db: sqlite3.Connection) -> set[str]:
         return set()
     try:
         rows = db.execute("SELECT author_id FROM followed_authors").fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return set()
     return {
         str((row["author_id"] if isinstance(row, sqlite3.Row) else row[0]) or "").strip()
@@ -181,10 +184,8 @@ def _effective_author_type(data: dict, followed_ids: set[str]) -> str:
 
 
 def _author_monitor_map(db: sqlite3.Connection) -> dict[str, dict]:
-    try:
-        monitors = monitor_app.list_feed_monitors(db)
-    except Exception:
-        return {}
+    # list_feed_monitors reads a missing table as no monitors and raises a store error.
+    monitors = monitor_app.list_feed_monitors(db)
     out: dict[str, dict] = {}
     for monitor in monitors:
         if str(monitor.get("monitor_type") or "") != "author":
@@ -232,7 +233,13 @@ def _normalize_author_monitor_fields(
     if isinstance(last_result, str):
         try:
             last_result = json.loads(last_result)
-        except Exception:
+        except ValueError:
+            # A stored result that is not JSON shows as no result; the monitor's
+            # own status and error fields still describe the last run.
+            logger.warning(
+                "Monitor %s: last_result is not valid JSON; shown as empty",
+                monitor.get("id"),
+            )
             last_result = None
     if not isinstance(last_result, dict):
         last_result = None
@@ -256,14 +263,11 @@ def _enrich_followed_author_corpus_fields(db: sqlite3.Connection, data: dict) ->
     if not author_id or str(data.get("author_type") or "") != "followed":
         return
     works_count = data.get("works_count")
-    try:
-        backfill = get_followed_author_backfill_status(
-            db,
-            author_id,
-            works_count=int(works_count) if works_count is not None else None,
-        )
-    except Exception:
-        return
+    backfill = get_followed_author_backfill_status(
+        db,
+        author_id,
+        works_count=int(works_count) if works_count is not None else None,
+    )
     _apply_followed_author_corpus_fields(data, backfill)
 
 
@@ -920,7 +924,9 @@ def get_author_detail(db: sqlite3.Connection, author_id: str) -> dict | None:
                     for row in topic_rows
                     if str(row["term"] or "").strip()
                 ]
-            except sqlite3.OperationalError:
+            except sqlite3.OperationalError as exc:
+                if not is_missing_table(exc):
+                    raise
                 top_topics = []
 
     backfill = None
@@ -1060,7 +1066,9 @@ def annotate_external_authors_with_local_identity(
                         "author_type": row["author_type"] if isinstance(row, sqlite3.Row) else row[2],
                         "orcid": row["orcid"] if isinstance(row, sqlite3.Row) else row[3],
                     }
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
             orcid_lookup = {}
 
     # Followed-identity union — direct OpenAlex id + every followed
@@ -1085,13 +1093,10 @@ def annotate_external_authors_with_local_identity(
             canonical = normalize_orcid(row["orcid"] if isinstance(row, sqlite3.Row) else row[1])
             if canonical:
                 followed_orcids.add(canonical)
-    try:
-        from alma.application.author_merge import list_all_alt_openalex_ids
+    # A missing alias table reads as no merges inside list_all_alt_openalex_ids.
+    from alma.application.author_merge import list_all_alt_openalex_ids
 
-        followed_ids = followed_ids | list_all_alt_openalex_ids(db)
-    except Exception:
-        # Alias table missing on a fresh schema is fine — nothing merged yet.
-        pass
+    followed_ids = followed_ids | list_all_alt_openalex_ids(db)
 
     for cand in candidates:
         oid = normalize_openalex_id(str(cand.get("openalex_id") or ""))
@@ -1292,7 +1297,9 @@ def _top_topics_for_library(db: sqlite3.Connection, *, limit: int = 12) -> dict[
             """,
             (max(4, limit),),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return {}
     out: dict[str, float] = {}
     for row in rows:
@@ -1320,7 +1327,9 @@ def _top_venues_for_library(db: sqlite3.Connection, *, limit: int = 8) -> dict[s
             """,
             (max(3, limit),),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return {}
     out: dict[str, float] = {}
     for row in rows:
@@ -1406,9 +1415,10 @@ def _load_dismissal_signature(
             n = int(row["dismissed_author_count"] if isinstance(row, sqlite3.Row) else row[1] or 0)
             if term and n > 0:
                 topics[term] = n
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         # publication_topics absent on a fresh schema is fine.
-        pass
     try:
         rows = db.execute(
             """
@@ -1437,8 +1447,9 @@ def _load_dismissal_signature(
             n = int(row["dismissed_author_count"] if isinstance(row, sqlite3.Row) else row[1] or 0)
             if venue and n > 0:
                 venues[venue] = n
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
     try:
         # Coauthors of dismissed authors. The self-join finds every
         # other author on the dismissed author's papers; we count
@@ -1475,8 +1486,9 @@ def _load_dismissal_signature(
             n = int(row["shared_paper_count"] if isinstance(row, sqlite3.Row) else row[1] or 0)
             if oid and n > 0:
                 coauthors[oid] = n
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
     try:
         # Institutions reuse `publication_authors.institution` (already
         # populated by the OpenAlex enrichment path — see the schema
@@ -1510,8 +1522,9 @@ def _load_dismissal_signature(
             n = int(row["dismissed_author_count"] if isinstance(row, sqlite3.Row) else row[1] or 0)
             if inst and n > 0:
                 institutions[inst] = n
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
     return topics, venues, coauthors, institutions
 
 
@@ -1538,7 +1551,9 @@ def _candidate_top_institutions(
             """,
             (normalized, max(1, limit)),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return []
     out: list[str] = []
     for row in rows:
@@ -1738,7 +1753,9 @@ def _candidate_projection_topics(db: sqlite3.Connection, openalex_id: str, *, li
             """,
             (normalize_openalex_id(openalex_id), limit),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return []
     return [str(row["term"] or "").strip() for row in rows if str(row["term"] or "").strip()]
 
@@ -1762,7 +1779,9 @@ def _candidate_projection_venues(db: sqlite3.Connection, openalex_id: str, *, li
             """,
             (normalize_openalex_id(openalex_id), limit),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return []
     return [str(row["venue"] or "").strip() for row in rows if str(row["venue"] or "").strip()]
 
@@ -1784,7 +1803,9 @@ def _candidate_projection_keywords(db: sqlite3.Connection, openalex_id: str, *, 
             """,
             (normalize_openalex_id(openalex_id),),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return []
     # Dedupe (order-preserving) + early-limit wrapper around the shared parser
     # (alma.core.keywords.parse_keywords). The parse logic is no longer duplicated
@@ -1822,7 +1843,9 @@ def _candidate_projection_tags(db: sqlite3.Connection, openalex_id: str, *, limi
             """,
             (normalize_openalex_id(openalex_id), limit),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return []
     return [str(row["tag_name"] or "").strip() for row in rows if str(row["tag_name"] or "").strip()]
 
@@ -1859,7 +1882,9 @@ def _shared_library_authors_for_candidates(
             """,
             (id_list(openalex_ids),),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return {}
     out: dict[str, list[str]] = {}
     for oid, name in rows:
@@ -1921,7 +1946,9 @@ def _library_branch_centroids(db: sqlite3.Connection, buffer) -> list[tuple]:
               AND b.state = 'active'
             ORDER BY b.id
             """).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         rows = []
     regions: list[tuple] = []
     for row in rows:
@@ -2033,7 +2060,9 @@ def _semantic_similar_candidates(
             """,
             (model,),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return []
     papers_of: dict[str, set[int]] = {}
     for row in pairs:
@@ -2208,7 +2237,9 @@ def _cited_by_high_signal_candidates(
             """,
             (int(min_rating), max(limit * 3, 12)),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return []
 
     out: list[dict] = []
@@ -2416,7 +2447,9 @@ def _suggestion_inputs_stamp(db: sqlite3.Connection) -> tuple:
     ):
         try:
             parts.append(tuple(db.execute(sql).fetchone() or ()))
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
             parts.append(None)
     return tuple(parts)
 
@@ -2501,14 +2534,10 @@ def _compute_author_suggestions(
     # OpenAlex re-discovering A5041 in any bucket should NOT re-surface
     # them as a fresh suggestion. The alias table is small (one row
     # per merged alt) so this is a cheap UNION at request time.
-    try:
-        from alma.application.author_merge import list_all_alt_openalex_ids
+    # A missing alias table reads as no merges inside list_all_alt_openalex_ids.
+    from alma.application.author_merge import list_all_alt_openalex_ids
 
-        followed_ids = followed_ids | list_all_alt_openalex_ids(db)
-    except Exception:
-        # Alias table missing on a fresh schema is fine — no merges
-        # have happened yet, so nothing to add.
-        pass
+    followed_ids = followed_ids | list_all_alt_openalex_ids(db)
 
     # ORCID-based defense in depth. The OpenAlex-ID UNION above only
     # filters candidates whose alias was already discovered via
@@ -2654,7 +2683,9 @@ def _compute_author_suggestions(
             """,
             (current_year - 3, current_year - 3, max(limit * 4, 12)),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         library_rows = []
 
     for row in library_rows:
@@ -2838,7 +2869,9 @@ def _compute_author_suggestions(
                     (current_year - 3, max(limit * 6, 18)),
                 ).fetchall()
                 adjacent_rows.extend(dict(row) for row in rows)
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
             adjacent_rows = []
 
     if len(adjacent_rows) < max(limit * 2, 12):
@@ -2889,7 +2922,9 @@ def _compute_author_suggestions(
                 (current_year - 3, max(limit * 6, 18)),
             ).fetchall()
             adjacent_rows.extend(dict(row) for row in rows)
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
             adjacent_rows = []
 
     adjacent_coauthors = _shared_library_authors_for_candidates(
@@ -3350,7 +3385,9 @@ def _annotate_duplicate_suggestions(db: sqlite3.Connection, suggestions: list[di
             WHERE COALESCE(a.status, 'active') = 'active' AND TRIM(COALESCE(a.name, '')) <> ''
             """
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         rows = []
     # OpenAlex ids the user marked "not a duplicate" — never re-flag them, so they
     # stay in the normal follow rail.
@@ -3360,7 +3397,9 @@ def _annotate_duplicate_suggestions(db: sqlite3.Connection, suggestions: list[di
             for r in db.execute("SELECT openalex_id FROM author_suggestion_not_duplicate").fetchall()
             if r[0]
         }
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         not_dup = set()
     blocks: dict[str, list[dict]] = {}
     for r in rows:
