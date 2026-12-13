@@ -111,4 +111,6 @@ def log_job_step(ctx: OperationContext | None, step: str, message: str, **kwargs
     (``data``, ``processed``, ``total``).
     """
     if ctx is not None:
-        ctx.log_step(step, message, **kwargs)
+        # By keyword: every job context names it `message`, and some take it
+        # keyword-only (the author deep refresh).
+        ctx.log_step(step, message=message, **kwargs)

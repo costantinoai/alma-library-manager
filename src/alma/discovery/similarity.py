@@ -453,10 +453,9 @@ def get_active_embedding_model(conn: sqlite3.Connection) -> str:
     """
     from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS, read_discovery_setting
 
-    raw = read_discovery_setting(conn, "embedding_model", "").strip()
-    if not raw:
-        raw = DISCOVERY_SETTINGS_DEFAULTS["embedding_model"]
-    return raw
+    # An absent or blank row reads as the one default, from the defaults table.
+    raw = (read_discovery_setting(conn, "embedding_model") or "").strip()
+    return raw or DISCOVERY_SETTINGS_DEFAULTS["embedding_model"]
 
 
 def get_cached_embedding(
