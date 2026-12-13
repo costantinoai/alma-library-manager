@@ -595,23 +595,15 @@ def clear_similarity_cache(
     runner = OperationRunner(db)
 
     def _handler(_ctx):
-        try:
-            count = int(
-                (
-                    db.execute("SELECT COUNT(*) AS c FROM similarity_cache").fetchone()["c"]
-                )
-                or 0
-            )
-        except sqlite3.OperationalError:
-            count = 0
-        try:
-            run_write_unit(
-                db,
-                lambda: db.execute("DELETE FROM similarity_cache"),
-                label="discovery_similarity_cache_clear",
-            )
-        except sqlite3.OperationalError:
-            count = 0
+        # A failed count or delete fails the operation (and the request): the
+        # schema always has the table, so an error here is a real one, never
+        # "0 cleared".
+        count = int(db.execute("SELECT COUNT(*) AS c FROM similarity_cache").fetchone()["c"])
+        run_write_unit(
+            db,
+            lambda: db.execute("DELETE FROM similarity_cache"),
+            label="discovery_similarity_cache_clear",
+        )
         return OperationOutcome(
             status="completed",
             message=f"Cleared {count} similarity-cache entries",
