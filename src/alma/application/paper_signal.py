@@ -176,7 +176,7 @@ def _load_author_centroid_similarities(
     try:
         rows = db.execute(
             """
-            SELECT author_openalex_id AS oid, centroid_blob AS blob
+            SELECT author_openalex_id AS author_oid, centroid_blob AS blob
             FROM author_centroids
             WHERE model = ?
             """,
@@ -197,7 +197,7 @@ def _load_author_centroid_similarities(
     expected_dim = int(lib_centroid.shape[0])
     out: dict[str, float] = {}
     for row in rows:
-        oid = str(row["oid"] or "").strip().lower()
+        oid = str(row["author_oid"] or "").strip().lower()
         blob = row["blob"]
         if not oid or not blob:
             continue
@@ -355,7 +355,7 @@ def score_papers_batch(
         try:
             pa_rows = db.execute(
                 f"""
-                SELECT paper_id, lower(trim(openalex_id)) AS oid
+                SELECT paper_id, lower(trim(openalex_id)) AS author_oid
                 FROM publication_authors
                 WHERE paper_id {IN_ID_LIST}
                   AND COALESCE(TRIM(openalex_id), '') <> ''
@@ -368,7 +368,7 @@ def score_papers_batch(
             pa_rows = []
         for row in pa_rows:
             pid = str(row["paper_id"])
-            oid = str(row["oid"] or "")
+            oid = str(row["author_oid"] or "")
             sim = state.author_centroid_sim.get(oid)
             if sim is None:
                 continue

@@ -1382,16 +1382,16 @@ def _load_dismissal_signature(
         rows = db.execute(
             """
             WITH dismissed AS (
-                SELECT DISTINCT lower(openalex_id) AS oid
+                SELECT DISTINCT lower(openalex_id) AS author_oid
                 FROM missing_author_feedback
                 WHERE signal_value < 0
                   AND created_at >= ?
                   AND COALESCE(TRIM(openalex_id), '') <> ''
             )
             SELECT lower(trim(pt.term)) AS term,
-                   COUNT(DISTINCT d.oid) AS dismissed_author_count
+                   COUNT(DISTINCT d.author_oid) AS dismissed_author_count
             FROM dismissed d
-            JOIN publication_authors pa ON lower(pa.openalex_id) = d.oid
+            JOIN publication_authors pa ON lower(pa.openalex_id) = d.author_oid
             JOIN publication_topics pt ON pt.paper_id = pa.paper_id
             WHERE pt.term IS NOT NULL AND TRIM(pt.term) <> ''
             GROUP BY lower(trim(pt.term))
@@ -1414,16 +1414,16 @@ def _load_dismissal_signature(
         rows = db.execute(
             """
             WITH dismissed AS (
-                SELECT DISTINCT lower(openalex_id) AS oid
+                SELECT DISTINCT lower(openalex_id) AS author_oid
                 FROM missing_author_feedback
                 WHERE signal_value < 0
                   AND created_at >= ?
                   AND COALESCE(TRIM(openalex_id), '') <> ''
             )
             SELECT lower(trim(p.journal)) AS venue_key,
-                   COUNT(DISTINCT d.oid) AS dismissed_author_count
+                   COUNT(DISTINCT d.author_oid) AS dismissed_author_count
             FROM dismissed d
-            JOIN publication_authors pa ON lower(pa.openalex_id) = d.oid
+            JOIN publication_authors pa ON lower(pa.openalex_id) = d.author_oid
             JOIN papers p ON p.id = pa.paper_id
             WHERE COALESCE(TRIM(p.journal), '') <> ''
             GROUP BY lower(trim(p.journal))
@@ -1452,7 +1452,7 @@ def _load_dismissal_signature(
         rows = db.execute(
             """
             WITH dismissed AS (
-                SELECT DISTINCT lower(openalex_id) AS oid
+                SELECT DISTINCT lower(openalex_id) AS author_oid
                 FROM missing_author_feedback
                 WHERE signal_value < 0
                   AND created_at >= ?
@@ -1461,10 +1461,10 @@ def _load_dismissal_signature(
             SELECT lower(trim(pa2.openalex_id)) AS coauthor_oid,
                    COUNT(DISTINCT pa.paper_id) AS shared_paper_count
             FROM dismissed d
-            JOIN publication_authors pa  ON lower(pa.openalex_id)  = d.oid
+            JOIN publication_authors pa  ON lower(pa.openalex_id)  = d.author_oid
             JOIN publication_authors pa2 ON pa2.paper_id = pa.paper_id
             WHERE COALESCE(TRIM(pa2.openalex_id), '') <> ''
-              AND lower(trim(pa2.openalex_id)) <> d.oid
+              AND lower(trim(pa2.openalex_id)) <> d.author_oid
             GROUP BY lower(trim(pa2.openalex_id))
             HAVING shared_paper_count >= 1
             ORDER BY shared_paper_count DESC, coauthor_oid ASC
@@ -1490,16 +1490,16 @@ def _load_dismissal_signature(
         rows = db.execute(
             """
             WITH dismissed AS (
-                SELECT DISTINCT lower(openalex_id) AS oid
+                SELECT DISTINCT lower(openalex_id) AS author_oid
                 FROM missing_author_feedback
                 WHERE signal_value < 0
                   AND created_at >= ?
                   AND COALESCE(TRIM(openalex_id), '') <> ''
             )
             SELECT lower(trim(pa.institution)) AS institution_key,
-                   COUNT(DISTINCT d.oid) AS dismissed_author_count
+                   COUNT(DISTINCT d.author_oid) AS dismissed_author_count
             FROM dismissed d
-            JOIN publication_authors pa ON lower(pa.openalex_id) = d.oid
+            JOIN publication_authors pa ON lower(pa.openalex_id) = d.author_oid
             WHERE COALESCE(TRIM(pa.institution), '') <> ''
             GROUP BY lower(trim(pa.institution))
             HAVING dismissed_author_count >= 1
@@ -1828,7 +1828,7 @@ def _shared_library_authors_for_candidates(
             f"""
             WITH {taste_papers_cte()},
             shared AS (
-                SELECT lower(trim(pa.openalex_id)) AS oid,
+                SELECT lower(trim(pa.openalex_id)) AS author_oid,
                        COALESCE(pa2.display_name, pa2.openalex_id, '') AS name,
                        COUNT(DISTINCT tp.id) AS shared_papers
                 FROM taste_papers tp
@@ -1837,15 +1837,15 @@ def _shared_library_authors_for_candidates(
                 WHERE lower(trim(pa.openalex_id)) {IN_ID_LIST}
                   AND lower(trim(pa2.openalex_id)) <> lower(trim(pa.openalex_id))
                   AND COALESCE(TRIM(COALESCE(pa2.display_name, pa2.openalex_id, '')), '') <> ''
-                GROUP BY oid, name
+                GROUP BY author_oid, name
             ),
             ranked AS (
-                SELECT oid, name, ROW_NUMBER() OVER (
-                    PARTITION BY oid ORDER BY shared_papers DESC, name ASC
+                SELECT author_oid, name, ROW_NUMBER() OVER (
+                    PARTITION BY author_oid ORDER BY shared_papers DESC, name ASC
                 ) AS rank
                 FROM shared
             )
-            SELECT oid, name FROM ranked WHERE rank <= 3 ORDER BY oid, rank
+            SELECT author_oid, name FROM ranked WHERE rank <= 3 ORDER BY author_oid, rank
             """,
             (id_list(openalex_ids),),
         ).fetchall()
@@ -2018,7 +2018,7 @@ def _semantic_similar_candidates(
     try:
         pairs = db.execute(
             f"""
-            SELECT lower(trim(pa.openalex_id)) AS oid, pa.paper_id AS paper_id
+            SELECT lower(trim(pa.openalex_id)) AS author_oid, pa.paper_id AS paper_id
             FROM publication_authors pa
             JOIN publication_embeddings pe ON pe.paper_id = pa.paper_id AND pe.model = ?
             JOIN papers p ON p.id = pa.paper_id
@@ -2033,7 +2033,7 @@ def _semantic_similar_candidates(
         return []
     papers_of: dict[str, set[int]] = {}
     for row in pairs:
-        oid, index = row["oid"], buffer.rows.get(row["paper_id"])
+        oid, index = row["author_oid"], buffer.rows.get(row["paper_id"])
         if index is not None and oid not in exclude_ids:
             papers_of.setdefault(oid, set()).add(index)
     # Two vectors at least: one paper is a point, not an author's work. Sorted
@@ -2080,10 +2080,10 @@ def _semantic_similar_candidates(
         return []
     winners = [authors[i][0] for i in order]
     names = {
-        str(row["oid"]): str(row["name"] or "")
+        str(row["author_oid"]): str(row["name"] or "")
         for row in db.execute(
             f"""
-            SELECT lower(trim(openalex_id)) AS oid, COALESCE(MAX(display_name), '') AS name
+            SELECT lower(trim(openalex_id)) AS author_oid, COALESCE(MAX(display_name), '') AS name
             FROM publication_authors
             WHERE lower(trim(openalex_id)) {IN_ID_LIST}
             GROUP BY lower(trim(openalex_id))

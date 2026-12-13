@@ -1367,10 +1367,10 @@ def _detect_external_name_candidates(
     } | list_all_alt_openalex_ids(db)
     by_surname: dict[str, dict[str, tuple[str, int]]] = {}
     for row in db.execute(
-        "SELECT lower(openalex_id) AS oid, display_name, COUNT(*) AS n "
+        "SELECT lower(openalex_id) AS author_oid, display_name, COUNT(*) AS n "
         "FROM publication_authors GROUP BY 1, 2"
     ):
-        oid = str(row["oid"] or "")
+        oid = str(row["author_oid"] or "")
         parsed = parse_person_name(row["display_name"] or "")
         if oid and oid not in known and parsed is not None and parsed.surname:
             bucket = by_surname.setdefault(parsed.surname, {})

@@ -228,7 +228,7 @@ class AuthorSignalContext:
             try:
                 rows = self._db.execute(
                     f"""
-                    SELECT lower(trim(author_openalex_id)) AS oid, centroid_blob
+                    SELECT lower(trim(author_openalex_id)) AS author_oid, centroid_blob
                     FROM author_centroids
                     WHERE model = ? AND lower(trim(author_openalex_id)) IN ({placeholders})
                     """,
@@ -240,7 +240,7 @@ class AuthorSignalContext:
                 self._centroids_loaded.update(wanted)
                 return
             for row in rows:
-                oid = str(row["oid"] or "").strip()
+                oid = str(row["author_oid"] or "").strip()
                 blob = row["centroid_blob"]
                 if not oid or not blob:
                     continue
@@ -571,7 +571,7 @@ def _load_paper_stats(
     try:
         rows = db.execute(
             f"""
-            SELECT DISTINCT lower(trim(pa.openalex_id)) AS oid,
+            SELECT DISTINCT lower(trim(pa.openalex_id)) AS author_oid,
                             lower(trim(pa.display_name)) AS name
             FROM publication_authors pa
             JOIN papers p ON p.id = pa.paper_id
@@ -581,7 +581,7 @@ def _load_paper_stats(
             """
         ).fetchall()
         for row in rows:
-            oid = str(row["oid"] or "").strip()
+            oid = str(row["author_oid"] or "").strip()
             name = str(row["name"] or "").strip()
             if oid and name:
                 names_by_oid.setdefault(oid, set()).add(name)
@@ -633,18 +633,18 @@ def _load_neighborhood(db: sqlite3.Connection) -> dict[str, float]:
             f"""
             WITH {taste_papers_cte()},
             lib_authors AS MATERIALIZED (
-                SELECT DISTINCT lower(pa.openalex_id) AS oid
+                SELECT DISTINCT lower(pa.openalex_id) AS author_oid
                 FROM taste_papers tp
                 CROSS JOIN publication_authors pa ON pa.paper_id = tp.id
                 WHERE COALESCE(TRIM(pa.openalex_id), '') <> ''
             ),
             lib_circle_papers AS MATERIALIZED (
-                SELECT pa.paper_id, MIN(la.oid) AS first_oid, MAX(la.oid) AS last_oid
+                SELECT pa.paper_id, MIN(la.author_oid) AS first_oid, MAX(la.author_oid) AS last_oid
                 FROM lib_authors la
-                CROSS JOIN publication_authors pa ON lower(pa.openalex_id) = la.oid
+                CROSS JOIN publication_authors pa ON lower(pa.openalex_id) = la.author_oid
                 GROUP BY pa.paper_id
             )
-            SELECT lower(pa.openalex_id) AS oid,
+            SELECT lower(pa.openalex_id) AS author_oid,
                    COUNT(DISTINCT pa.paper_id) AS papers
             FROM lib_circle_papers lcp
             CROSS JOIN papers p ON p.id = lcp.paper_id
@@ -656,7 +656,7 @@ def _load_neighborhood(db: sqlite3.Connection) -> dict[str, float]:
             """
         ).fetchall()
         for row in rows:
-            oid = str(row["oid"] or "").strip()
+            oid = str(row["author_oid"] or "").strip()
             if oid:
                 coauthor[oid] = int(row["papers"] or 0)
     except sqlite3.OperationalError as exc:
@@ -674,7 +674,7 @@ def _load_neighborhood(db: sqlite3.Connection) -> dict[str, float]:
                 CROSS JOIN publication_references pr ON pr.paper_id = tp.id
                 WHERE pr.referenced_work_id IS NOT NULL
             )
-            SELECT lower(pa.openalex_id) AS oid,
+            SELECT lower(pa.openalex_id) AS author_oid,
                    COUNT(DISTINCT pa.paper_id) AS papers
             FROM lib_refs lr
             JOIN papers p ON p.openalex_id = ('W' || lr.wid)
@@ -685,7 +685,7 @@ def _load_neighborhood(db: sqlite3.Connection) -> dict[str, float]:
             """
         ).fetchall()
         for row in rows:
-            oid = str(row["oid"] or "").strip()
+            oid = str(row["author_oid"] or "").strip()
             if oid:
                 cited[oid] = int(row["papers"] or 0)
     except sqlite3.OperationalError as exc:

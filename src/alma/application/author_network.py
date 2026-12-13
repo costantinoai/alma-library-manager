@@ -270,13 +270,13 @@ def _rank_seed_authors(db: sqlite3.Connection) -> list[str]:
     try:
         rows = db.execute(
             """
-            SELECT DISTINCT lower(trim(a.openalex_id)) AS oid
+            SELECT DISTINCT lower(trim(a.openalex_id)) AS author_oid
             FROM authors a
             JOIN followed_authors fa ON fa.author_id = a.id
             WHERE COALESCE(TRIM(a.openalex_id), '') <> ''
             """
         ).fetchall()
-        followed = [str(row["oid"]) for row in rows if row["oid"]]
+        followed = [str(row["author_oid"]) for row in rows if row["author_oid"]]
     except sqlite3.OperationalError as exc:
         if not is_missing_table(exc):
             raise
@@ -291,13 +291,13 @@ def _rank_seed_authors(db: sqlite3.Connection) -> list[str]:
     try:
         authored = db.execute(
             f"""
-            SELECT DISTINCT lower(trim(pa.openalex_id)) AS oid, pa.paper_id
+            SELECT DISTINCT lower(trim(pa.openalex_id)) AS author_oid, pa.paper_id
             FROM publication_authors pa
             JOIN papers p ON p.id = pa.paper_id
             WHERE {taste_paper_sql('p')}
               AND {standalone_paper_sql('p')}
               AND COALESCE(TRIM(pa.openalex_id), '') <> ''
-            ORDER BY oid, pa.paper_id
+            ORDER BY author_oid, pa.paper_id
             """
         ).fetchall()
     except sqlite3.OperationalError as exc:
@@ -307,9 +307,9 @@ def _rank_seed_authors(db: sqlite3.Connection) -> list[str]:
     paper_count: Counter[str] = Counter()
     strong_count: Counter[str] = Counter()
     for row in authored:
-        paper_count[row["oid"]] += 1
+        paper_count[row["author_oid"]] += 1
         if scores.get(row["paper_id"], 0.0) >= _SEED_AUTHOR_SIGNAL_MIN:
-            strong_count[row["oid"]] += 1
+            strong_count[row["author_oid"]] += 1
 
     strong = list(dict.fromkeys([*followed, *(oid for oid, _ in strong_count.most_common())]))
     known = set(strong)
@@ -389,14 +389,14 @@ def _select_seed_dois(
 def _corpus_author_oids(db: sqlite3.Connection) -> set[str]:
     try:
         rows = db.execute(
-            "SELECT lower(trim(openalex_id)) AS oid FROM authors "
+            "SELECT lower(trim(openalex_id)) AS author_oid FROM authors "
             "WHERE COALESCE(TRIM(openalex_id), '') <> ''"
         ).fetchall()
     except sqlite3.OperationalError as exc:
         if not is_missing_table(exc):
             raise
         return set()
-    return {str(r["oid"]) for r in rows if r["oid"]}
+    return {str(r["author_oid"]) for r in rows if r["author_oid"]}
 
 
 def _score_from_buckets(
