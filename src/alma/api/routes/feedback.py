@@ -19,7 +19,7 @@ from alma.api.deps import get_current_user, get_db
 from alma.application.paper_actions import VALID_SURFACES
 from alma.core.db_write import run_write_unit
 from alma.core.operations.activity import record_foreground_action
-from alma.services.feedback_substrate import TRACKED_ENGAGEMENT_TYPES, record_paper_engagement
+from alma.services.feedback_substrate import ENGAGEMENT_EVENT_TYPES, record_paper_engagement
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +35,7 @@ class TrackRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    event_type: str = Field(..., description=f"One of {', '.join(TRACKED_ENGAGEMENT_TYPES)}")
+    event_type: str = Field(..., description=f"One of {', '.join(ENGAGEMENT_EVENT_TYPES)}")
     paper_id: str = Field(..., description="The paper engaged with")
     surface: str | None = Field(None, description="Where it happened (a paper-action surface)")
     duration_ms: int | None = Field(None, ge=0, description="Abstract dwell only: time spent")

@@ -48,26 +48,29 @@ SOURCE_BUCKET_WEIGHTS: dict[str, float] = {
 SOURCE_BUCKETS = tuple(SOURCE_BUCKET_WEIGHTS.keys())
 
 
-#: Engagement event types. They record what the user did with a paper and
-#: when, never a verdict: their value carries no ``action``, ``rating`` or
-#: ``signal_value``, so the verdict normaliser reads them as 0 and no scoring
-#: input counts them (``tests/test_ranking_ignores_engagement_events.py``).
+#: A reading-list change. Its value carries no ``action``, ``rating`` or
+#: ``signal_value``, so the verdict normaliser reads it as 0; the resolver's
+#: reading-list rung reads it instead (``signal_projection.READING_LIST_VERDICT``,
+#: ledger 117 item 13), so it is a verdict event for every fingerprint.
 READING_STATUS_EVENT = "reading_status"
-#: Sent by the UI through ``POST /feedback/track``: the details popup opened,
-#: an external link (DOI, publisher, PDF) clicked, the inline abstract read.
-TRACKED_ENGAGEMENT_TYPES: tuple[str, ...] = (
+#: Engagement event types, sent by the UI through ``POST /feedback/track``: the
+#: details popup opened, an external link (DOI, publisher, PDF) clicked, the
+#: inline abstract read. They record what the user did with a paper and when,
+#: never a verdict, so no scoring input counts them
+#: (``tests/test_ranking_ignores_engagement_events.py``).
+ENGAGEMENT_EVENT_TYPES: tuple[str, ...] = (
     "paper_open",
     "external_link_click",
     "abstract_engagement",
 )
-ENGAGEMENT_EVENT_TYPES: tuple[str, ...] = (READING_STATUS_EVENT, *TRACKED_ENGAGEMENT_TYPES)
 
 
 def verdict_event_sql(alias: str | None = None) -> str:
     """SQL condition: a ``feedback_events`` row that is a verdict, not engagement.
 
     Every event type outside ``ENGAGEMENT_EVENT_TYPES`` is a verdict, so a new
-    verdict type counts without a change here. A fingerprint of something
+    verdict type counts without a change here; a reading-list change
+    (``READING_STATUS_EVENT``) is one. A fingerprint of something
     scoring reads counts only these rows: an engagement event changes no score,
     so it must not rebuild one either.
 
@@ -260,7 +263,7 @@ def record_paper_engagement(
 ) -> str | None:
     """Record one tracked engagement on a paper, at most once per window.
 
-    ``event_type`` is one of ``TRACKED_ENGAGEMENT_TYPES``. The event lands on
+    ``event_type`` is one of ``ENGAGEMENT_EVENT_TYPES``. The event lands on
     the paper's group root and stores only the paper id, the surface it came
     from and, for abstract dwell, the time spent; ``created_at`` is its time.
     Inside the caller's write unit. Returns the event id, or None when the
@@ -268,7 +271,7 @@ def record_paper_engagement(
     Raises ``ValueError`` for another event type and ``LookupError`` for a
     paper that does not exist.
     """
-    if event_type not in TRACKED_ENGAGEMENT_TYPES:
+    if event_type not in ENGAGEMENT_EVENT_TYPES:
         raise ValueError(f"Unknown engagement event {event_type!r}")
     root_id = resolve_action_paper_id(conn, str(paper_id or "").strip())
     if not root_id:
