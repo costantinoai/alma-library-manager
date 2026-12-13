@@ -290,13 +290,18 @@ def background_only_works_sql(alias: str = "p") -> str:
       sets ``added_from``; Feed, Discovery and imports do);
     - at least one active background author, and no followed author;
     - never shown or judged: no Feed item, no Discovery recommendation, no Inbox
-      message, no feedback event.
+      message, no feedback event other than a skip. A skip claims no paper
+      (Andrea, 2026-12-13); its signal outlives the demotion because a LIGHT
+      paper keeps its row and vector.
 
     Set-shaped on purpose: each author / surface set is an uncorrelated ``IN``
     list SQLite builds once per statement. The join form (``lower()`` on both
     sides) could not use the authors index and took 15 s on an 18k-paper copy;
     this form takes 0.1 s there and selects the same 2,729 rows.
     """
+    # The event vocabulary lives in `services`, which imports `core`: read at call time.
+    from alma.services.feedback_substrate import SKIP_EVENT
+
     p = alias
     return f"""(
         {p}.ingest_tier = '{FULL}'
@@ -329,6 +334,7 @@ def background_only_works_sql(alias: str = "p") -> str:
         AND {p}.id NOT IN (
             SELECT entity_id FROM feedback_events
             WHERE entity_type IN ('publication', 'paper') AND entity_id IS NOT NULL
+              AND event_type <> '{SKIP_EVENT}'
         )
     )"""
 
