@@ -10,7 +10,7 @@ inputs before it (``pre_refresh.db``) and the exact input of the slate call
    weights and calibration (``ranker.repaired_prior_score``) and must equal the
    stored ``prior_score``; the staged order must follow the score; the real
    ``build_slate`` replayed on the captured input must give the stored slate
-   (positions and exploration flags by candidate key); the persisted deck must
+   (positions by candidate key); the persisted deck must
    be the selected rows in position order. Any failure stops the tool.
 2. **Funnel per target work:** found by which retrievers, staged, admitted (or
    the admission rule that dropped it), its rank by score among the admitted,
@@ -192,21 +192,18 @@ def slate_parity(conn: sqlite3.Connection, set_id: str, captured: dict) -> list[
     Raises
     ------
     SystemExit
-        When a candidate's position or exploration flag differs from the stored one.
+        When a candidate's position differs from the stored one.
     """
     slate = run_policy("current", captured)
     stored = {
-        key: (position, bool(exploration))
-        for key, position, exploration in conn.execute(
-            "SELECT candidate_key, final_position, exploration FROM discovery_ranking_candidates "
+        key: position
+        for key, position in conn.execute(
+            "SELECT candidate_key, final_position FROM discovery_ranking_candidates "
             "WHERE suggestion_set_id = ? AND selected = 1",
             (set_id,),
         )
     }
-    replayed = {
-        str(c["candidate_key"]): (c["_selection"]["final_position"], c["_selection"]["exploration"])
-        for c in slate
-    }
+    replayed = {str(c["candidate_key"]): c["_selection"]["final_position"] for c in slate}
     if replayed != stored:
         diff = sorted(set(replayed.items()) ^ set(stored.items()))[:5]
         raise SystemExit(f"replayed slate differs from the stored one, e.g. {diff}")
@@ -272,7 +269,7 @@ def run_policy(name: str, captured: dict) -> list[dict]:
         # The serving order is the score order (stable sort by score alone).
         slate = pool[: max(1, int(kwargs["limit"]))]
         for position, card in enumerate(slate, start=1):
-            card["_selection"] = {"final_position": position, "exploration": False}
+            card["_selection"] = {"final_position": position}
         return slate
     patches = {
         "current": [],
@@ -456,7 +453,6 @@ def target_funnel(
             "score_rank": pool_rank.get(work),
             "position": shown["current"]["hits"].get(work),
             "persisted_rank": held["rank"],
-            "explored": held["explored"],
         }
         if held["staged"] and work not in pool_rank:
             entry["lost_by"] = "admission: " + admission_reason(pre, held["paper_ids"])

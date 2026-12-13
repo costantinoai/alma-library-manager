@@ -501,8 +501,7 @@ def signal_impact(conn: sqlite3.Connection) -> dict[str, Any]:
         "note": (
             "Association, not causation. Compares scoring components between "
             "positively- and negatively-received impressed papers. Deterministic "
-            "positions remain subject to ranking-position selection bias; "
-            "counterfactual estimates use only randomized rows with propensities."
+            "positions remain subject to ranking-position selection bias."
         ),
         "liked_count": pos_cohort,
         "dismissed_count": neg_cohort,

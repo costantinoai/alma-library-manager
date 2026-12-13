@@ -62,7 +62,6 @@ def ranking_candidate_rows(
         # the same keys on every row; a card dropped before the slate has nulls.
         exposure["selection"] = {
             "selected": is_selected(candidate),
-            "exploration": bool(selection.get("exploration")),
             "branch_floor": bool(selection.get("branch_floor")),
             "first_screen_lift": bool(selection.get("first_screen_lift")),
             **{field: selection.get(field) for field in SELECTION_LOG_FIELDS},
@@ -86,7 +85,6 @@ def ranking_candidate_rows(
                     or created_at
                 ),
                 1 if is_selected(candidate) else 0,
-                1 if selection.get("exploration") else 0,
                 selection.get("inclusion_probability"),
                 selection.get("position_probability"),
                 selection.get("final_position"),
@@ -107,11 +105,11 @@ def insert_ranking_candidates(db: sqlite3.Connection, rows: list[tuple]) -> None
             id, suggestion_set_id, lens_id, candidate_key, paper_id,
             fused_rank, prior_score, reward_features,
             exposure_features, retrieval_hits, feature_schema_version,
-            feature_timestamp, selected, exploration,
+            feature_timestamp, selected,
             inclusion_probability, position_probability, final_position,
             policy_version, ranker_version, created_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         rows,
     )
@@ -452,11 +450,7 @@ def record_deck_skips(db: sqlite3.Connection, lens_id: str) -> int:
     return recorded
 
 
-def load_ltr_observations(
-    db: sqlite3.Connection,
-    *,
-    randomized_only: bool = True,
-) -> list[LTRObservation]:
+def load_ltr_observations(db: sqlite3.Connection) -> list[LTRObservation]:
     """Load only impressed v3 rows with recommendation-linked outcomes.
 
     Historical ranks never receive invented propensities.  Feedback is joined
@@ -502,8 +496,6 @@ def load_ltr_observations(
           AND di.sort_mode = 'relevance'
     """
     params: list[Any] = [FEATURE_SCHEMA_VERSION]
-    if randomized_only:
-        sql += " AND rc.exploration = 1"
     sql += " ORDER BY fe.created_at ASC, rc.id ASC"
 
     # One explicit outcome per recommendation. Repeated actions keep the first

@@ -348,8 +348,9 @@ def refresh_lens_recommendations(
 ) -> dict | None:
     """Queue concurrent lens refreshes behind one local-retrieval work slot.
 
-    ``exploration_seed`` fixes the random draw of the deck's exploration slots
-    (an evaluation compares settings on the same draw); None draws a fresh one.
+    ``exploration_seed`` fixes the seeded shuffle that places the deck's edge
+    cards (an evaluation compares settings on the same shuffle); None draws a
+    fresh one.
     """
     waiting_since = perf_counter()
     with _LENS_REFRESH_GATE:
@@ -1539,7 +1540,6 @@ def _refresh_lens_recommendations(
         # score-floor, and identity exclusions are deterministically
         # ineligible—not unknown.
         candidate["_selection"] = {
-            "exploration": False,
             "inclusion_probability": 0.0,
             "position_probability": None,
             "final_position": None,
@@ -1632,7 +1632,6 @@ def _refresh_lens_recommendations(
                 "core_filled",
                 "edge_requested",
                 "edge_filled",
-                "probe_filled",
                 "returned_to_core",
                 "too_far_dropped",
             )

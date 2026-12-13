@@ -865,7 +865,6 @@ def init_db_schema() -> None:
                     feature_schema_version TEXT NOT NULL,
                     feature_timestamp TEXT NOT NULL,
                     selected INTEGER NOT NULL DEFAULT 0,
-                    exploration INTEGER NOT NULL DEFAULT 0,
                     inclusion_probability REAL,
                     position_probability REAL,
                     final_position INTEGER,
