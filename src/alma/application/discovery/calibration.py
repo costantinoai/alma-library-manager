@@ -224,8 +224,8 @@ def build_scoring_calibration(conn: sqlite3.Connection) -> dict[str, Any]:
 
     model = sim.get_active_embedding_model(conn)
 
-    # Membership only (D26): every Discovery branch learns from its own verdicts,
-    # so a scale shared by all of them must not move with any verdict.
+    # Membership only: the scale every score is read through must not move with
+    # a verdict.
     _, positive_pubs, _ = load_library_preference_inputs(conn)
     if len(positive_pubs) < _MIN_LIBRARY:
         return {"ready": False, "reason": "library too small to measure against"}

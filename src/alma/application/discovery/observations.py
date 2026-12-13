@@ -550,10 +550,11 @@ def load_ltr_observations(db: sqlite3.Connection) -> list[LTRObservation]:
     return observations
 
 
-#: The first ranker generation that scored a card on its own branch's taste (C5,
-#: D26). An older card's snapshot mixes the lens's taste into it, so it cannot
-#: teach one branch.
-MIN_LEARNING_RANKER = 15
+#: The first ranker generation that scored every card on the lens's one taste
+#: again. A v15-v17 card of a branch was measured against that branch's own
+#: seeds and verdicts, a reading no current card takes, so it teaches nothing
+#: about the weights cards are ranked with now.
+MIN_LEARNING_RANKER = 18
 _RANKER_GENERATION = re.compile(r"discovery-v(\d+)")
 
 

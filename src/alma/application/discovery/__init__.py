@@ -47,7 +47,6 @@ from ..ingest import IngestItem, persist
 from .adaptive_weights import load_learned_weights, schedule_weight_update
 from .branch_attribution import attribute_candidate, branch_coverage
 from .branch_identity import branch_structure_report, persist_branch_identities
-from .branch_taste import branch_scoring_contexts, branch_tastes
 from .calibration import ensure_calibration  # also registers the scoring:calibration view
 from .citation_fabric import build_citation_fabric_maps
 from .edge_band import assign_bands
@@ -1229,38 +1228,7 @@ def _refresh_lens_recommendations(
         precomputed_lexical_map=precomputed_lexical_map,
         preloaded_preference_profile=preloaded_preference_profile,
     )
-    # D26: a candidate attributed to a branch is measured against that branch's
-    # own seeds and verdicts; ambiguous and lens-wide ones against the lens's.
-    branch_started = perf_counter()
-    tastes, lens_wide_verdicts = branch_tastes(db, lens_id, seeds, resolved_branches)
-    branch_contexts = branch_scoring_contexts(
-        db,
-        lens_context,
-        tastes,
-        merged,
-        candidate_paper_ids,
-    )
-    timings_ms["branch_taste"] = int(round((perf_counter() - branch_started) * 1000))
-    _scoring_aggregates = score_candidates(merged, lens_context, branch_contexts=branch_contexts)
-    # Which taste scored how many candidates, and whose verdicts each branch
-    # learned from, so the D26 separation is visible in Activity.
-    _log(
-        "branch_taste",
-        f"Lens '{lens_name}': {len(branch_contexts)} branches scored on their own taste, "
-        f"{sum(_scoring_aggregates.scored_on_branch_taste.values())} candidates on a branch's "
-        f"taste, {_scoring_aggregates.scored_on_lens_taste} on the lens's",
-        data={
-            "branches": len(branch_contexts),
-            "branch_taste_ms": timings_ms["branch_taste"],
-            "scored_on_branch_taste": _scoring_aggregates.scored_on_branch_taste,
-            "scored_on_lens_taste": _scoring_aggregates.scored_on_lens_taste,
-            "branch_without_taste": _scoring_aggregates.branch_without_taste,
-            "branch_verdicts": {
-                branch_id: len(taste.verdicts) for branch_id, taste in tastes.items()
-            },
-            "lens_wide_verdicts": lens_wide_verdicts,
-        },
-    )
+    _scoring_aggregates = score_candidates(merged, lens_context)
     feature_timestamp = utcnow().isoformat()
     # Each unit's learned weights (ledger 132, D26), read once for the lens.
     apply_repaired_prior(

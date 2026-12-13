@@ -237,20 +237,16 @@ def compute_preference_profile(
     and authors from the rest of the Library. ``None`` (the default) keeps the
     Library-wide behaviour used by the ``library_global`` lens.
 
-    ``verdicts`` makes the profile learn ONLY from the given papers (a
-    Discovery branch, D26): author affinity accumulates over the positive and
-    negative papers by the same rule as topics and venues, instead of reading
-    the Library-wide author signal, and the feedback centroid and the projected
-    feedback are built from these verdicts alone (an empty map learns from no
-    verdict). ``None`` (the default) reads every verdict in the database.
+    ``verdicts`` makes the profile learn ONLY from the given verdicts (the
+    calibration passes none): the feedback centroid and the projected feedback
+    are built from these verdicts alone, and no author map is built. ``None``
+    (the default) reads every verdict in the database.
     """
     if settings is None:
         settings = read_discovery_settings(conn)
 
     topic_weights: dict[str, float] = {}
     journal_affinity: dict[str, float] = {}
-    # Only filled for a profile scoped to its own verdicts (see ``verdicts``).
-    author_counts: dict[str, float] = {}
 
     def _accumulate(pubs: list[dict], sign: float) -> None:
         # Each document counts by its weight (a skipped paper less than a disliked one).
@@ -279,11 +275,6 @@ def compute_preference_profile(
             journal = (pub.get("journal") or "").strip().lower()
             if journal:
                 journal_affinity[journal] = journal_affinity.get(journal, 0) + weight
-            if verdicts is not None:
-                # Every match key of every author, so a lookup by any of them hits.
-                for name in parse_author_names(pub.get("authors") or ""):
-                    for key in author_affinity_keys(name):
-                        author_counts[key] = author_counts.get(key, 0.0) + weight
 
     _accumulate(positive_pubs, 1.0)
     _accumulate(negative_pubs, -1.0)
@@ -421,14 +412,9 @@ def compute_preference_profile(
 
     # The canonical author signal (`alma.application.author_signal`), keyed by
     # name. No score reads it: the Discovery card's "shares authors with your
-    # library" evidence (`scoring_loop`) names the authors it holds.
-    # A profile scoped to its own verdicts reads its authors from its own papers;
-    # the canonical author signal is built from the whole Library and every rating.
-    author_affinity = (
-        build_discovery_author_affinity(conn)
-        if verdicts is None
-        else log_prevalence_weights(author_counts)
-    )
+    # library" evidence (`scoring_loop`) names the authors it holds. A profile
+    # scoped to given verdicts (the calibration) shows no card, so it builds none.
+    author_affinity = build_discovery_author_affinity(conn) if verdicts is None else {}
 
     # -- Feedback centroid from the papers you rated up --
     # Structured per-author / per-topic / per-venue / per-keyword / per-tag
@@ -478,7 +464,7 @@ def _incorporate_feedback(
 
     The papers are those of ``verdicts`` whose verdict is positive: every
     standalone paper's (:func:`compute_paper_signal_map`, the one resolver),
-    wherever it was given, or a Discovery branch's own. A Like from the
+    wherever it was given. A Like from the
     Library or the Feed counts as much as one from Discovery. Each vector is weighted by its verdict, so a 5-star paper
     (1.0) weighs twice a 4-star one (0.5). A paper you removed carries a
     negative verdict (D3), so it is not here. The centroid feeds

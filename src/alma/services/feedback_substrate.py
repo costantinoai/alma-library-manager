@@ -1192,8 +1192,8 @@ def preference_maps(projection: Any) -> dict[str, Any]:
     Parameters
     ----------
     projection : ProjectedPaperSignals
-        A projection of paper verdicts: the global one, or a Discovery
-        branch's own (D26).
+        A projection of paper verdicts: the global one, or the
+        calibration's (no verdict).
 
     Returns
     -------

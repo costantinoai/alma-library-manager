@@ -85,7 +85,12 @@ if TYPE_CHECKING:
 # v17: the Topic and Author families are gone. Both sat at weight 0 by default,
 # so a default score is unchanged; a v16 score with either slider raised is not
 # comparable with a v17 one.
-RANKER_VERSION = "discovery-v17-no-topic-author"
+# v18: taste is lens-wide again. Every candidate is measured against the lens's
+# one profile, centroids, exemplars, lexical profile, projected feedback,
+# Preference maps, citation fabric and graph walks; a v15-v17 score of a branch
+# candidate (measured against its branch's own seeds and verdicts) is not
+# comparable with a v18 one.
+RANKER_VERSION = "discovery-v18-lens-wide-taste"
 
 # Bounded post-family penalty. Retraction is a verified lifecycle fact, not
 # missingness, so it sits outside the families where no signal can hide it.
