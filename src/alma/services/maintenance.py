@@ -482,15 +482,13 @@ def _run_corpus_backfill_stale(job_id: str, cap: int, target_paper_ids=None, par
     author actually leaves the stale pool. One opaque parent-only job would
     leave every author permanently stale.
     """
-    import uuid as _uuid
-
     from alma.api.deps import open_db_connection
     from alma.api.scheduler import (
         add_job_log,
-        find_active_job,
         is_cancellation_requested,
         set_job_status,
     )
+    from alma.core.job_envelope import claim_inline
     from alma.services import author_attention
 
     state_priority = {"stale": 0, "failed": 1, "unverified": 2, "thin": 3}
@@ -510,26 +508,28 @@ def _run_corpus_backfill_stale(job_id: str, cap: int, target_paper_ids=None, par
             break
         author_id = str(cand.get("author_id") or "")
         name = str(cand.get("author_name") or author_id)
-        op_key = author_operation_key("deep_refresh", author_id)
-        if find_active_job(op_key):
+        started = utcnow().isoformat()
+        # The lookup and the child row are one step under the envelope's lock,
+        # so a deep refresh started from Authors at the same moment cannot
+        # run beside this one.
+        child_id, joined = claim_inline(
+            operation_key=author_operation_key("deep_refresh", author_id),
+            job_id_prefix="author_deep_refresh",
+            status_fields={
+                "started_at": started,
+                "updated_at": started,
+                "trigger_source": "auto:maintenance",
+                # Golden rule 3: Activity nests this author's refresh under the run.
+                "parent_job_id": job_id,
+                "current_author": author_id,
+                "message": f"Historical backfill for {name} ({cand.get('state')})",
+            },
+        )
+        if joined:
             skipped += 1
             add_job_log(job_id, f"{name}: refresh already in flight — skipped", step="author_skipped")
             set_job_status(job_id, processed=idx + 1)
             continue
-        child_id = f"author_deep_refresh_{_uuid.uuid4().hex[:10]}"
-        started = utcnow().isoformat()
-        set_job_status(
-            child_id,
-            status="running",
-            started_at=started,
-            updated_at=started,
-            operation_key=op_key,
-            trigger_source="auto:maintenance",
-            # Golden rule 3: Activity nests this author's refresh under the run.
-            parent_job_id=job_id,
-            current_author=author_id,
-            message=f"Historical backfill for {name} ({cand.get('state')})",
-        )
         conn2 = open_db_connection()
         try:
             from alma.api.routes.authors import _refresh_author_cache_impl
