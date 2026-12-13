@@ -21,6 +21,7 @@ from ..lens_crud import (
     read_settings,
 )
 from ..seed_profile import (
+    BRANCH_EXPLORE_QUERIES,
     _build_recent_win_queries,
     _candidate_negative_preference_penalty,
     _negative_preference_context,
@@ -204,20 +205,6 @@ def _retrieve_external_channel(
         1,
         12,
     )
-    core_variants = setting_int(
-        settings,
-        "branches.query_core_variants",
-        int(DISCOVERY_SETTINGS_DEFAULTS["branches.query_core_variants"]),
-        1,
-        4,
-    )
-    explore_variants = setting_int(
-        settings,
-        "branches.query_explore_variants",
-        int(DISCOVERY_SETTINGS_DEFAULTS["branches.query_explore_variants"]),
-        1,
-        4,
-    )
 
     active_branches = [item for item in branches if item.get("is_active")]
     # Probing branches sit outside the cap: behind four active ones they would
@@ -228,8 +215,8 @@ def _retrieve_external_channel(
         plan = _plan_branch_queries_deterministic(
             branch,
             temperature=temperature,
-            max_core=core_variants,
-            max_explore=1 if probing else explore_variants,
+            # A probing branch tries one explore query and no core query.
+            max_explore=1 if probing else BRANCH_EXPLORE_QUERIES,
         )
         for mode, queries in (
             ("branch_core", [] if probing else plan.get("core_queries") or []),

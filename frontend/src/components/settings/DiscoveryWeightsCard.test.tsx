@@ -52,7 +52,7 @@ const SETTINGS = {
     biorxiv: { enabled: true },
     europe_pmc: { enabled: true },
   },
-  branches: { max_clusters: 6, max_active_for_retrieval: 4, query_core_variants: 2, query_explore_variants: 2 },
+  branches: { max_clusters: 6, max_active_for_retrieval: 4 },
   monitor_defaults: {
     author_per_refresh: 20,
     search_limit: 15,

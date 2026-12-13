@@ -628,10 +628,6 @@ class DiscoveryBranchSettings(BaseModel):
     max_active_for_retrieval: int = Field(
         int(_DEFAULTS["branches.max_active_for_retrieval"]), ge=1, le=12
     )
-    query_core_variants: int = Field(int(_DEFAULTS["branches.query_core_variants"]), ge=1, le=4)
-    query_explore_variants: int = Field(
-        int(_DEFAULTS["branches.query_explore_variants"]), ge=1, le=4
-    )
 
 
 class DiscoveryMonitorDefaults(BaseModel):

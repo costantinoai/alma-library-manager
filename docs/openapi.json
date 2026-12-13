@@ -9534,7 +9534,7 @@
           "discovery"
         ],
         "summary": "Update discovery settings",
-        "description": "Partially update discovery settings (only supplied fields are changed).",
+        "description": "Partially update discovery settings (only supplied fields are changed).\n\nRescheduling the periodic jobs happens after the commit, so the live\nscheduler follows the new intervals without a restart. A reschedule that\nfails leaves the settings stored and says so in ``reschedule_error`` (and\na WARNING): the scheduler runs the old interval until the next restart or\nsave.",
         "operationId": "update_discovery_settings_api_v1_discovery_settings_put",
         "security": [
           {
@@ -9575,7 +9575,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DiscoverySettingsResponse"
+                  "$ref": "#/components/schemas/DiscoverySettingsUpdateResponse"
                 }
               }
             }
@@ -10094,7 +10094,7 @@
           "feed"
         ],
         "summary": "Update feed auto-refresh settings",
-        "description": "Persist the feed auto-refresh settings and (re)register the periodic job.\n\nThe two KV upserts run in one gated write unit (SQLite write discipline);\nrescheduling happens after the commit so the live scheduler matches the new\nsetting without a restart.",
+        "description": "Persist the feed auto-refresh settings and (re)register the periodic job.\n\nThe two KV upserts run in one gated write unit (SQLite write discipline);\nrescheduling happens after the commit so the live scheduler matches the new\nsetting without a restart. A reschedule that fails leaves the settings\nstored and says so in ``reschedule_error`` (and a WARNING): the scheduler\nstill runs the old interval until the next restart or save.",
         "operationId": "update_feed_settings_api_v1_feed_settings_put",
         "security": [
           {
@@ -10135,7 +10135,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/FeedSettings"
+                  "$ref": "#/components/schemas/FeedSettingsUpdateResponse"
                 }
               }
             }
@@ -20630,13 +20630,6 @@
       },
       "DiscoveryBranchSettings": {
         "properties": {
-          "temperature": {
-            "type": "number",
-            "maximum": 1.0,
-            "minimum": 0.0,
-            "title": "Temperature",
-            "default": 0.28
-          },
           "max_clusters": {
             "type": "integer",
             "maximum": 6.0,
@@ -20650,20 +20643,6 @@
             "minimum": 1.0,
             "title": "Max Active For Retrieval",
             "default": 4
-          },
-          "query_core_variants": {
-            "type": "integer",
-            "maximum": 4.0,
-            "minimum": 1.0,
-            "title": "Query Core Variants",
-            "default": 2
-          },
-          "query_explore_variants": {
-            "type": "integer",
-            "maximum": 4.0,
-            "minimum": 1.0,
-            "title": "Query Explore Variants",
-            "default": 2
           }
         },
         "type": "object",
@@ -20982,21 +20961,15 @@
               }
             ]
           },
-          "embedding_model": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Embedding Model"
-          },
           "recommendation_mode": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "enum": [
+                  "exploit",
+                  "balanced",
+                  "explore"
+                ]
               },
               {
                 "type": "null"
@@ -21009,15 +20982,78 @@
         "title": "DiscoverySettingsUpdate",
         "description": "Partial update for discovery settings."
       },
+      "DiscoverySettingsUpdateResponse": {
+        "properties": {
+          "weights": {
+            "$ref": "#/components/schemas/DiscoveryWeights"
+          },
+          "limits": {
+            "$ref": "#/components/schemas/DiscoveryLimits"
+          },
+          "schedule": {
+            "$ref": "#/components/schemas/DiscoverySchedule"
+          },
+          "cache": {
+            "$ref": "#/components/schemas/DiscoveryCache"
+          },
+          "sources": {
+            "$ref": "#/components/schemas/DiscoverySources"
+          },
+          "branches": {
+            "$ref": "#/components/schemas/DiscoveryBranchSettings"
+          },
+          "monitor_defaults": {
+            "$ref": "#/components/schemas/DiscoveryMonitorDefaults"
+          },
+          "embedding_model": {
+            "type": "string",
+            "title": "Embedding Model",
+            "default": "allenai/specter2_base"
+          },
+          "recommendation_mode": {
+            "type": "string",
+            "title": "Recommendation Mode",
+            "default": "balanced"
+          },
+          "effective_weights": {
+            "additionalProperties": {
+              "type": "number"
+            },
+            "type": "object",
+            "title": "Effective Weights"
+          },
+          "reference_score": {
+            "type": "number",
+            "title": "Reference Score",
+            "default": 0.0
+          },
+          "reschedule_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reschedule Error"
+          }
+        },
+        "type": "object",
+        "title": "DiscoverySettingsUpdateResponse",
+        "description": "The stored settings, and why the live schedule could not follow them (else None)."
+      },
       "DiscoverySourcePolicy": {
         "properties": {
           "enabled": {
             "type": "boolean",
-            "title": "Enabled",
-            "default": true
+            "title": "Enabled"
           }
         },
         "type": "object",
+        "required": [
+          "enabled"
+        ],
         "title": "DiscoverySourcePolicy",
         "description": "One external source toggle."
       },
@@ -21088,7 +21124,7 @@
             "maximum": 1.0,
             "minimum": 0.0,
             "title": "Recency Boost",
-            "default": 0.0
+            "default": 0.05
           },
           "citation_quality": {
             "type": "number",
@@ -21538,6 +21574,36 @@
         "type": "object",
         "title": "FeedSettings",
         "description": "Opt-in auto-refresh settings for the feed inbox.\n\nPersisted in the shared ``discovery_settings`` KV store under the\n``schedule.feed_refresh_*`` keys. The Feed page toggle drives\n``auto_refresh_enabled``; the interval lives in Settings. Default OFF — the\nperiodic job registers only when enabled AND interval > 0."
+      },
+      "FeedSettingsUpdateResponse": {
+        "properties": {
+          "auto_refresh_enabled": {
+            "type": "boolean",
+            "title": "Auto Refresh Enabled",
+            "default": false
+          },
+          "refresh_interval_hours": {
+            "type": "integer",
+            "maximum": 168.0,
+            "minimum": 0.0,
+            "title": "Refresh Interval Hours",
+            "default": 6
+          },
+          "reschedule_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reschedule Error"
+          }
+        },
+        "type": "object",
+        "title": "FeedSettingsUpdateResponse",
+        "description": "The stored settings, and why the live schedule could not follow them (else None)."
       },
       "FollowAuthorRequest": {
         "properties": {

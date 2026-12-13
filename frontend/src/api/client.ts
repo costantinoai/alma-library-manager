@@ -2083,8 +2083,6 @@ export interface DiscoverySources {
 export interface DiscoveryBranchSettings {
   max_clusters: number
   max_active_for_retrieval: number
-  query_core_variants: number
-  query_explore_variants: number
 }
 
 export interface DiscoveryMonitorDefaults {

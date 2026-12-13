@@ -2460,6 +2460,21 @@ def _m_0078_drop_branches_temperature(conn: sqlite3.Connection) -> None:
     conn.execute("DELETE FROM discovery_settings WHERE key = 'branches.temperature'")
 
 
+def _m_0079_drop_branch_query_variants(conn: sqlite3.Connection) -> None:
+    """Delete the stored ``branches.query_core_variants`` and ``query_explore_variants``.
+
+    How many queries a branch writes is now the planner's own constant
+    (``seed_profile.BRANCH_CORE_QUERIES``, ``BRANCH_EXPLORE_QUERIES``): the
+    sliders went, and a stored value no code reads is removed.
+    """
+    if not table_exists(conn, "discovery_settings"):
+        return
+    conn.execute(
+        "DELETE FROM discovery_settings "
+        "WHERE key IN ('branches.query_core_variants', 'branches.query_explore_variants')"
+    )
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "papers_columns", _m_0001_papers_columns),
     (2, "papers_status_relabels", _m_0002_papers_status_relabels),
@@ -2539,6 +2554,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (76, "drop_health_snapshot_interval_setting", _m_0076_drop_health_snapshot_interval_setting),
     (77, "discovery_weight_state", _m_0077_discovery_weight_state),
     (78, "drop_branches_temperature", _m_0078_drop_branches_temperature),
+    (79, "drop_branch_query_variants", _m_0079_drop_branch_query_variants),
 ]
 
 #: The schema version a fully-migrated (or freshly-bootstrapped) DB carries.

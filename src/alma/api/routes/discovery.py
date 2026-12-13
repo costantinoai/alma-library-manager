@@ -100,8 +100,6 @@ def _read_settings(db: sqlite3.Connection) -> DiscoverySettingsResponse:
         branches=DiscoveryBranchSettings(
             max_clusters=int(kv["branches.max_clusters"]),
             max_active_for_retrieval=int(kv["branches.max_active_for_retrieval"]),
-            query_core_variants=int(kv["branches.query_core_variants"]),
-            query_explore_variants=int(kv["branches.query_explore_variants"]),
         ),
         monitor_defaults=DiscoveryMonitorDefaults(
             author_per_refresh=int(kv["monitor_defaults.author_per_refresh"]),
@@ -266,12 +264,6 @@ def update_discovery_settings(
             upsert_discovery_setting(db, "branches.max_clusters", str(branches.max_clusters))
             upsert_discovery_setting(
                 db, "branches.max_active_for_retrieval", str(branches.max_active_for_retrieval)
-            )
-            upsert_discovery_setting(
-                db, "branches.query_core_variants", str(branches.query_core_variants)
-            )
-            upsert_discovery_setting(
-                db, "branches.query_explore_variants", str(branches.query_explore_variants)
             )
         if body.monitor_defaults is not None:
             monitor_defaults = body.monitor_defaults

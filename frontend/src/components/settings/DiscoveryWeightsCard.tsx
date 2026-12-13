@@ -112,8 +112,6 @@ const discoverySchema = z.object({
   branches: z.object({
     max_clusters: z.number().int().min(2).max(6),
     max_active_for_retrieval: z.number().int().min(1).max(12),
-    query_core_variants: z.number().int().min(1).max(4),
-    query_explore_variants: z.number().int().min(1).max(4),
   }),
   monitor_defaults: z.object({
     author_per_refresh: z.number().int().min(1).max(100),
@@ -341,26 +339,6 @@ function DiscoverySettingsForm({ saved }: { saved: DiscoverySettings }) {
                   max={12}
                   onChange={(v) =>
                     form.setValue('branches.max_active_for_retrieval', v, { shouldDirty: true })
-                  }
-                />
-                <SettingsNumberField
-                  label="Core Query Variants"
-                  description="Query planner variants for core branch retrieval."
-                  value={values.branches.query_core_variants}
-                  min={1}
-                  max={4}
-                  onChange={(v) =>
-                    form.setValue('branches.query_core_variants', v, { shouldDirty: true })
-                  }
-                />
-                <SettingsNumberField
-                  label="Explore Query Variants"
-                  description="Query planner variants for exploratory branch retrieval."
-                  value={values.branches.query_explore_variants}
-                  min={1}
-                  max={4}
-                  onChange={(v) =>
-                    form.setValue('branches.query_explore_variants', v, { shouldDirty: true })
                   }
                 />
               </div>

@@ -103,12 +103,20 @@ def _planner_sanitize_queries(values: list[Any], max_items: int) -> list[str]:
     return out
 
 
+# How many queries the planner writes per branch: the shipped defaults of the
+# former sliders. Constants, not settings (owner 2026-12-13): the planner builds
+# at most 2 core and 3 explore queries, so the sliders' upper values did nothing.
+# A third explore query would change retrieval and needs a yardstick run first.
+BRANCH_CORE_QUERIES = 2
+BRANCH_EXPLORE_QUERIES = 2
+
+
 def _plan_branch_queries_deterministic(
     branch: dict,
     *,
     temperature: float,
-    max_core: int,
-    max_explore: int,
+    max_core: int = BRANCH_CORE_QUERIES,
+    max_explore: int = BRANCH_EXPLORE_QUERIES,
 ) -> dict[str, Any]:
     """Stitch a small set of branch search queries from topics + seed titles.
 
@@ -122,8 +130,6 @@ def _plan_branch_queries_deterministic(
         Bounded to `max_explore`. Temperature picks a soft modifier
         (`benchmarks` for low temp, `applications` for higher).
     """
-    max_core = max(1, min(4, int(max_core)))
-    max_explore = max(1, min(4, int(max_explore)))
     temperature = _planner_clamp(float(temperature), 0.0, 1.0)
 
     core_topics = [str(x).strip() for x in (branch.get("core_topics") or []) if str(x).strip()]

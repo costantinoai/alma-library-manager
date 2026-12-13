@@ -80,8 +80,6 @@ Stored as text in the SQLite table `discovery_settings`, seeded from `DISCOVERY_
 |---|---|---|---|---|---|---|---|
 | `branches.max_clusters` | `src/alma/discovery/defaults.py` | `6` | `seed_profile.lens_branch_cap` | Most branches a build keeps, 2 to `MAX_LENS_BRANCHES` (6); the settings model and the card accept nothing higher. | Branch panel: raise only if distinct topics are merged, and only below 6. | Settings: Discovery Settings, Branch Behavior | live |
 | `branches.max_active_for_retrieval` | `src/alma/discovery/defaults.py` | `4` | `_retrieve_external_channel` | How many active branches run frontier searches, in control order then score. Probing branches sit outside it. | Refresh summary: `lane_runs` by branch; Branch panel coverage. Raise if a branch gets no taste candidates. | Settings: Discovery Settings, Branch Behavior | live |
-| `branches.query_core_variants` | `src/alma/discovery/defaults.py` | `2` | `_retrieve_external_channel` then `_plan_branch_queries_deterministic` | Core queries per branch. The planner writes at most 2, so 3 and 4 do nothing. | Refresh summary `lane_runs`. | Settings: Discovery Settings, Branch Behavior | live |
-| `branches.query_explore_variants` | `src/alma/discovery/defaults.py` | `2` | `_retrieve_external_channel` then `_plan_branch_queries_deterministic` | Explore queries per branch. The planner writes at most 3, so 4 does nothing. | Refresh summary `lane_runs`. | Settings: Discovery Settings, Branch Behavior | live |
 
 ### Sources
 
@@ -498,6 +496,8 @@ Registered in `setup_scheduler`. Network jobs also pass `scheduled_network_refus
 | `BRANCH_RESOLUTION_DEFAULT` | `src/alma/application/discovery/seed_profile.py` | `1.0` | `_resolve_branch_resolution` | Cluster detail with no override. | Branch panel. | nowhere | live |
 | `BRANCH_RESOLUTION_MIN` | `src/alma/application/discovery/seed_profile.py` | `0.5` | `_resolve_branch_resolution` | Lowest cluster detail. | no measure | nowhere | live |
 | `BRANCH_RESOLUTION_MAX` | `src/alma/application/discovery/seed_profile.py` | `3.0` | `_resolve_branch_resolution` | Highest cluster detail. | no measure | nowhere | live |
+| `BRANCH_CORE_QUERIES` | `src/alma/application/discovery/seed_profile.py` | `2` | `_plan_branch_queries_deterministic` | Core queries per branch: the most the planner builds from a branch's topics and lead seed title. Was the `branches.query_core_variants` setting until 2026-12-13. | Refresh summary `lane_runs`. | nowhere | live |
+| `BRANCH_EXPLORE_QUERIES` | `src/alma/application/discovery/seed_profile.py` | `2` | `_plan_branch_queries_deterministic`, `_retrieve_external_channel` | Explore queries per branch (a probing branch writes 1). The planner can build 3. Was the `branches.query_explore_variants` setting until 2026-12-13. | Refresh summary `lane_runs`. | nowhere | live |
 | `TURNOVER_REBUILD` | `src/alma/application/discovery/branch_identity.py` | `1.0` | `rebuild_reason` | Turnover at which a refresh reclusters by itself. | Branch panel `turnover`. | nowhere | live |
 | `TURNOVER_RECOMMEND` | `src/alma/application/discovery/branch_identity.py` | `0.5` | `_measure_drift` | Turnover at which the panel recommends a rebuild. | Branch panel. | nowhere | live |
 | `MISFIT_RECOMMEND` | `src/alma/application/discovery/branch_identity.py` | `0.03` | `_measure_drift` | Share of ill-fitting joiners at which the panel recommends a rebuild. | Branch panel `misfit_share`. | nowhere | live |

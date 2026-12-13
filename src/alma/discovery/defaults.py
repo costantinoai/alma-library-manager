@@ -77,8 +77,6 @@ DISCOVERY_SETTINGS_DEFAULTS: dict[str, str] = {
     "limits.lane_deadline_seconds": "180",
     "branches.max_clusters": str(MAX_LENS_BRANCHES),
     "branches.max_active_for_retrieval": "4",
-    "branches.query_core_variants": "2",
-    "branches.query_explore_variants": "2",
     "sources.openalex.enabled": "true",
     "sources.semantic_scholar.enabled": "true",
     "sources.crossref.enabled": "true",
