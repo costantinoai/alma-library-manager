@@ -438,14 +438,16 @@ def _corpus_neighbour_candidates(
     from alma.application.discovery.retrieval.vector import (
         _score_pool,
         _top_hits,
-        _unit,
         _VectorPool,
     )
-    from alma.core.vector_blob import corpus_vector_buffer
+    from alma.core.vector_blob import corpus_vector_buffer, unit_vector
 
     if not sim_module.has_active_embeddings(conn):
         return []
-    centroid = _unit(sim_module.compute_embedding_centroid(seed_papers, conn))
+    # The seeds' mean vector, scaled to unit length; no seed vector, or a
+    # centroid with no direction, leaves the corpus channel empty.
+    raw_centroid = sim_module.compute_embedding_centroid(seed_papers, conn)
+    centroid = unit_vector(raw_centroid) if raw_centroid is not None else None
     if centroid is None:
         return []
 
