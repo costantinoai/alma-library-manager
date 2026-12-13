@@ -1366,9 +1366,17 @@ def _run_online_save_job(job_id: str, req: OnlineSearchSaveRequest, action: str)
         "rating": row.get("rating"),
         "status": row.get("status"),
         "match_source": row.get("match_source"),
+        "openalex_error": row.get("openalex_error"),
         "added_from": row.get("added_from"),
         "title": row.get("title"),
     }
+    if result["openalex_error"]:
+        add_job_log(
+            job_id,
+            f"OpenAlex failed; saved from the result's own metadata: {result['openalex_error']}",
+            level="WARNING",
+            step="openalex_failed",
+        )
     add_job_log(
         job_id,
         f"Saved from search ({action}, matched via {result['match_source']}): {result['title']}",
