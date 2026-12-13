@@ -9,8 +9,10 @@ import {
   AlertCircle,
   FolderOpen,
   Globe,
+  ListPlus,
 } from 'lucide-react'
 
+import { IdentifierImportTab } from '@/components/IdentifierImportTab'
 import { OnlineSearchTab } from '@/components/OnlineSearchTab'
 import { PdfImportTab } from '@/components/pdf/PdfImportTab'
 import { FileDropZone } from '@/components/shared/FileDropZone'
@@ -48,7 +50,7 @@ import { RowButton } from '@/components/ui/row-button'
 import { cn } from '@/lib/utils'
 import { Alert } from '@/components/ui/alert'
 
-type TabId = 'bibtex' | 'pdf' | 'zotero' | 'zotero-rdf' | 'online'
+type TabId = 'bibtex' | 'pdf' | 'identifiers' | 'zotero' | 'zotero-rdf' | 'online'
 
 interface ImportDialogProps {
   open: boolean
@@ -69,13 +71,13 @@ export function ImportDialog({ open, onOpenChange, onImportComplete }: ImportDia
         <DialogHeader>
           <DialogTitle>Import Papers</DialogTitle>
           <DialogDescription>
-            Import from BibTeX, PDF files or Zotero, or search across OpenAlex
+            Import from BibTeX, PDF files, a list of DOIs or Zotero, or search across OpenAlex
             and triage results directly into Saved Library.
           </DialogDescription>
         </DialogHeader>
 
         <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as TabId)}>
-          <TabsList className="grid w-full grid-cols-5">
+          <TabsList className="grid w-full grid-cols-6">
             <TabsTrigger value="bibtex">
               <FileText />
               BibTeX
@@ -83,6 +85,10 @@ export function ImportDialog({ open, onOpenChange, onImportComplete }: ImportDia
             <TabsTrigger value="pdf">
               <FileUp />
               PDF files
+            </TabsTrigger>
+            <TabsTrigger value="identifiers">
+              <ListPlus />
+              DOIs
             </TabsTrigger>
             <TabsTrigger value="zotero">
               <BookOpen />
@@ -99,6 +105,7 @@ export function ImportDialog({ open, onOpenChange, onImportComplete }: ImportDia
           </TabsList>
           <TabsContent value="bibtex"><BibtexTab onImportComplete={onImportComplete} /></TabsContent>
           <TabsContent value="pdf"><PdfImportTab onImportComplete={onImportComplete} /></TabsContent>
+          <TabsContent value="identifiers"><IdentifierImportTab onImportComplete={onImportComplete} /></TabsContent>
           <TabsContent value="zotero"><ZoteroTab onImportComplete={onImportComplete} /></TabsContent>
           <TabsContent value="zotero-rdf"><ZoteroRdfTab onImportComplete={onImportComplete} /></TabsContent>
           <TabsContent value="online"><OnlineSearchTab onImportComplete={onImportComplete} /></TabsContent>
