@@ -6,7 +6,9 @@ stores. Order (see :func:`build_sources`) puts direct, identifier-keyed hosts
 first and guesswork last:
 
 1. arXiv            — the paper (or its group's preprint) has an arXiv id
-2. PubMed Central   — PMCID via Europe PMC, file from the PMC open-access S3 bucket
+2. PubMed Central   — the stored PMCID, else OpenAlex's, else (a DOI OpenAlex
+                       does not know) Europe PMC's; file from the PMC
+                       open-access S3 bucket
 3. OpenAlex         — every location's ``pdf_url`` (free single-record lookup)
 4. Unpaywall        — every OA location's PDF (needs a contact email)
 5. Crossref         — the publisher's full-text links typed ``application/pdf``
@@ -22,7 +24,7 @@ from dataclasses import dataclass
 
 from alma.application.pdf_schema import PaperRef, PdfCandidate, SourceSkippedError
 
-_OA_SELECT = "id,doi,best_oa_location,locations,has_content,content_urls"
+_OA_SELECT = "id,doi,ids,best_oa_location,locations,has_content,content_urls"
 _VERSIONS = {"vor": "publishedVersion", "am": "acceptedVersion"}
 # Crossref full-text links on these hosts need a publisher TDM token.
 _TOKEN_ONLY_HOSTS = ("api.elsevier.com", "api.wiley.com")
@@ -65,16 +67,12 @@ class PmcSource:
 
     def candidates(self, ref: PaperRef) -> list[PdfCandidate]:
         from alma.core.http_sources import get_source_http_client
-        from alma.discovery.europe_pmc import lookup_by_doi
 
-        if not ref.doi:
-            return []
-        record = lookup_by_doi(ref.doi)
-        pmcid = str((record or {}).get("pmcid") or "").upper()
-        if not pmcid.startswith("PMC"):
+        pmcid = ref.pmcid or self._pmcid(ref)
+        if not pmcid:
             return []
         listing = get_source_http_client("pmc_oa").get(
-            "/", params={"list-type": "2", "prefix": f"metadata/{pmcid}."}, timeout=20
+            "/", params={"list-type": "2", "prefix": f"metadata/{pmcid}."}
         )
         listing.raise_for_status()
         versions = [int(v) for v in re.findall(rf"<Key>metadata/{pmcid}\.(\d+)\.json</Key>", listing.text)]
@@ -83,6 +81,26 @@ class PmcSource:
         name = f"{pmcid}.{max(versions)}"
         return [PdfCandidate(url=f"https://pmc-oa-opendata.s3.amazonaws.com/{name}/{name}.pdf",
                              source_id=self.id, version="publishedVersion", client="pmc_oa")]
+
+    @staticmethod
+    def _pmcid(ref: PaperRef) -> str | None:
+        """The paper's PMCID when ALMa does not store one.
+
+        OpenAlex's work record lists it (``ids.pmcid``) and is the same cached
+        lookup the OpenAlex source reads next, so it costs no extra call. A
+        work without one has no PMC copy. Europe PMC is asked only for a DOI
+        OpenAlex does not know: its search is slow at times (13-40 s in the
+        live run of 2026-12-13).
+        """
+        from alma.core.utils import normalize_pmcid
+        from alma.discovery.europe_pmc import lookup_by_doi
+
+        work = _openalex_work(ref)
+        if work is not None:
+            return normalize_pmcid((work.get("ids") or {}).get("pmcid"))
+        if not ref.doi:
+            return None
+        return normalize_pmcid((lookup_by_doi(ref.doi) or {}).get("pmcid"))
 
 
 @dataclass

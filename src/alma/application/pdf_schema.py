@@ -88,6 +88,7 @@ class PaperRef:
     openalex_id: str = ""
     semantic_scholar_id: str = ""
     arxiv_id: str = ""
+    pmcid: str = ""  # ``PMC<digits>`` as stored on ``papers.pmcid``
     url: str = ""
     oa_url: str = ""
     group_dois: tuple[str, ...] = ()

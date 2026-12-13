@@ -184,7 +184,7 @@ def lookup_by_doi(doi: str) -> dict | None:
         "resultType": "lite",
         "pageSize": 5,
     }
-    resp = get_source_http_client("europe_pmc").get("/search", params=params, timeout=20)
+    resp = get_source_http_client("europe_pmc").get("/search", params=params)
     resp.raise_for_status()
     rows = (((resp.json() or {}).get("resultList") or {}).get("result")) or []
     for item in rows if isinstance(rows, list) else []:

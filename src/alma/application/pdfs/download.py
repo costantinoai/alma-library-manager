@@ -46,7 +46,13 @@ from alma.core.html_meta import parse_html, pdf_urls
 from alma.core.http_deadline import HttpDeadlineExceededError, http_deadline, watch_socket
 from alma.core.http_sources import describe_transport_error, iter_body
 from alma.core.redaction import redact_sensitive_text
-from alma.core.url_safety import MAX_URL_CHARS, UnsafeUrlError, clean_remote_text, safe_charset
+from alma.core.url_safety import (
+    MAX_URL_CHARS,
+    AddressUnresolvedError,
+    UnsafeUrlError,
+    clean_remote_text,
+    safe_charset,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -159,6 +165,10 @@ def _open(candidate: PdfCandidate):
             timeout=DOWNLOAD_TIMEOUT,
             max_retries=1,
         )
+    except AddressUnresolvedError as exc:
+        # The name did not resolve: down, or a DNS that blocks it. Nothing was
+        # refused and no bot check was seen, so it is unreachable.
+        return DownloadResult(Outcome.ERROR, detail=describe_transport_error(exc), final_url=candidate.url)
     except UnsafeUrlError as exc:
         return DownloadResult(Outcome.BLOCKED, detail=str(exc), final_url=candidate.url)
     except Exception as exc:  # noqa: BLE001 — transport failure is an outcome
