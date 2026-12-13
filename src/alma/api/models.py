@@ -672,6 +672,12 @@ class DiscoverySettingsResponse(BaseModel):
     reference_score: float = 0.0
 
 
+class DiscoverySettingsUpdateResponse(DiscoverySettingsResponse):
+    """The stored settings, and why the live schedule could not follow them (else None)."""
+
+    reschedule_error: str | None = None
+
+
 class DiscoverySettingsUpdate(BaseModel):
     """Partial update for discovery settings."""
 

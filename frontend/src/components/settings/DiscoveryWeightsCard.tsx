@@ -8,6 +8,7 @@ import { AlertCircle, RotateCcw, Save, Sparkles } from 'lucide-react'
 import {
   api,
   type DiscoverySettings,
+  type DiscoverySettingsUpdate,
   type DiscoveryWeights,
 } from '@/api/client'
 import {
@@ -185,12 +186,16 @@ function DiscoverySettingsForm({ saved }: { saved: DiscoverySettings }) {
   const weightSum = Object.values(values.weights).reduce((s, v) => s + (v ?? 0), 0)
 
   const discSaveMutation = useMutation({
-    mutationFn: (data: DiscoveryForm) => api.put<DiscoverySettings>('/discovery/settings', data),
+    mutationFn: (data: DiscoveryForm) => api.put<DiscoverySettingsUpdate>('/discovery/settings', data),
     onSuccess: (data) => {
       queryClient.setQueryData(['discovery-settings'], data)
       // The backend re-measures after a weights change; show that, not the old number.
       void queryClient.invalidateQueries({ queryKey: RANKER_OUTCOME_KEY })
       form.reset(data)
+      if (data.reschedule_error) {
+        errorToast('Saved, but the schedule did not change', data.reschedule_error)
+        return
+      }
       toast({ title: 'Saved', description: 'Discovery settings saved.' })
     },
     onError: () => errorToast('Error', 'Failed to save discovery settings.'),

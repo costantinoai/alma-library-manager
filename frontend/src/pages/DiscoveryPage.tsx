@@ -494,6 +494,10 @@ export function DiscoveryPage() {
     },
     onSuccess: async (saved) => {
       await invalidateQueries(queryClient, ['discovery-settings'])
+      if (saved.reschedule_error) {
+        errorToast('Saved, but the schedule did not change', saved.reschedule_error)
+        return
+      }
       toast({
         title: saved.schedule.refresh_enabled ? 'Auto-refresh on' : 'Auto-refresh off',
         description: saved.schedule.refresh_enabled

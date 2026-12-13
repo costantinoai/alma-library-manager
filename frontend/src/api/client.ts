@@ -3298,8 +3298,13 @@ export function getDiscoverySettings(): Promise<DiscoverySettings> {
   return api.get<DiscoverySettings>('/discovery/settings')
 }
 
-export function updateDiscoverySettings(body: DiscoverySettings): Promise<DiscoverySettings> {
-  return api.put<DiscoverySettings>('/discovery/settings', body)
+/** The stored settings; `reschedule_error` says the live schedule did not follow them. */
+export interface DiscoverySettingsUpdate extends DiscoverySettings {
+  reschedule_error: string | null
+}
+
+export function updateDiscoverySettings(body: DiscoverySettings): Promise<DiscoverySettingsUpdate> {
+  return api.put<DiscoverySettingsUpdate>('/discovery/settings', body)
 }
 
 /** One bar of the ranker outcome evaluation: AUC of kept papers vs a group. */

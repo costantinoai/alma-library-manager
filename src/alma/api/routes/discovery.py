@@ -20,6 +20,7 @@ from alma.api.models import (
     DiscoverySchedule,
     DiscoverySettingsResponse,
     DiscoverySettingsUpdate,
+    DiscoverySettingsUpdateResponse,
     DiscoverySourcePolicy,
     DiscoverySources,
     DiscoveryWeights,
@@ -190,7 +191,7 @@ def refresh_outcome_evaluation(
 
 @router.put(
     "/settings",
-    response_model=DiscoverySettingsResponse,
+    response_model=DiscoverySettingsUpdateResponse,
     summary="Update discovery settings",
 )
 def update_discovery_settings(
@@ -198,7 +199,14 @@ def update_discovery_settings(
     db: sqlite3.Connection = Depends(get_db),
     user: dict = Depends(get_current_user),
 ):
-    """Partially update discovery settings (only supplied fields are changed)."""
+    """Partially update discovery settings (only supplied fields are changed).
+
+    Rescheduling the periodic jobs happens after the commit, so the live
+    scheduler follows the new intervals without a restart. A reschedule that
+    fails leaves the settings stored and says so in ``reschedule_error`` (and
+    a WARNING): the scheduler runs the old interval until the next restart or
+    save.
+    """
     runner = OperationRunner(db)
 
     def _apply_settings() -> None:
@@ -304,6 +312,7 @@ def update_discovery_settings(
             trigger_source="user",
             actor=str(user.get("username") or "api_user"),
         )
+        reschedule_error: str | None = None
         try:
             from alma.api.scheduler import (
                 reschedule_citation_graph_maintenance,
@@ -317,11 +326,14 @@ def update_discovery_settings(
             reschedule_citation_graph_maintenance(
                 int(kv["schedule.graph_maintenance_interval_hours"])
             )
-        except Exception as e:
-            logger.debug("Could not reschedule discovery maintenance jobs: %s", e)
+        except Exception as exc:
+            logger.warning("Could not reschedule the Discovery periodic jobs: %s", exc)
+            reschedule_error = str(exc)
         if body.weights is not None:
             _reevaluate_after_weights_change(db)
-        return _read_settings(db)
+        return DiscoverySettingsUpdateResponse(
+            **_read_settings(db).model_dump(), reschedule_error=reschedule_error
+        )
     except Exception as e:
         raise_internal("Failed to update discovery settings", e)
 
