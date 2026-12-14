@@ -1926,7 +1926,7 @@ export interface DiscoveryImpression {
   sort_mode: 'relevance' | 'recent' | 'custom'
 }
 
-/** A Feed card that was seen: its paper leaves Feed New. */
+/** A Feed card that was seen (read by the Feed's skip check). */
 export interface FeedImpression {
   feed_item_id: string
   position: number

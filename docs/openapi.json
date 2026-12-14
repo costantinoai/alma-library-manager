@@ -10569,7 +10569,7 @@
           "feed"
         ],
         "summary": "Record visible Feed cards",
-        "description": "Mark the papers of the Feed cards actually seen; they leave Feed New.",
+        "description": "Mark the papers of the Feed cards actually seen (read by the Feed's skip check).",
         "operationId": "record_feed_impressions_api_v1_feed_impressions_post",
         "security": [
           {

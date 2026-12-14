@@ -194,7 +194,7 @@ rest.
 |---|---|---|
 | `GET` | `/feed` | Inbox items |
 | `GET` | `/feed/status` | Refresh status plus `new_count` (papers whose card has not been seen) |
-| `POST` | `/feed/impressions` | Record Feed cards seen on screen; their papers leave New |
+| `POST` | `/feed/impressions` | Record Feed cards seen on screen (for the skip check) |
 | `POST` | `/feed/seen` | Start a Feed visit: decide the skips of papers seen earlier |
 | `POST` | `/feed/refresh` | Trigger a refresh (Activity) |
 | `POST` | `/feed/bulk-action` | Bulk save / dislike |

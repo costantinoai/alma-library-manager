@@ -108,7 +108,7 @@ def record_impressions(
     its ``recommendation_id`` and is logged against its ranking row
     (``discovery_impressions``). A Feed item (``surface`` ``feed_card``) names
     its ``feed_item_id``: the card is one paper, so every row of that paper is
-    marked seen, which takes it out of Feed New (``feed.new_feed_paper_sql``).
+    marked seen, which the Feed's skip check reads (``record_feed_skips``).
     Inside the caller's write unit.
 
     Parameters

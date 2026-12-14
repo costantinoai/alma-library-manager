@@ -304,7 +304,7 @@ def record_feed_impressions(
     body: FeedImpressionBatch,
     db: sqlite3.Connection = Depends(get_db),
 ):
-    """Mark the papers of the Feed cards actually seen; they leave Feed New."""
+    """Mark the papers of the Feed cards actually seen (read by the Feed's skip check)."""
     try:
         result = run_write_unit(
             db,

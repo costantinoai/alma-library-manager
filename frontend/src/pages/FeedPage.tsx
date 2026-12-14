@@ -109,9 +109,10 @@ const FEED_STATUS_LABELS: Record<FeedItemStatus, string> = {
   dismissed: 'Dismissed',
 }
 
-// Show the full chronological record by default. "New" is a time/fetch lens:
-// papers fetched in the latest refresh OR the rolling last 24 hours. Action
-// state does not remove that marker; only Dismiss hides a paper.
+// Show the full chronological record by default. "New" is the latest arrival
+// batch: the papers the most recent refresh that brought any added. They stay
+// New until a later refresh brings new papers. Action state does not remove
+// that marker; only Dismiss hides a paper.
 const FEED_FILTERS: readonly FeedFilter[] = ['all', 'new'] as const
 const FEED_FILTER_LABELS: Record<FeedFilter, string> = {
   new: FEED_STATUS_LABELS.new,
@@ -968,10 +969,10 @@ export function FeedPage() {
         ) : (
           <EmptyState
             icon={Search}
-            title={filter === 'new' ? 'Nothing new: you have seen every paper here' : 'No papers published in the last 60 days'}
+            title={filter === 'new' ? 'Nothing new from the last refresh' : 'No papers published in the last 60 days'}
             description={
               filter === 'new'
-                ? 'A paper stays New until its card has been on screen. Switch to Show all for your full 60-day inbox, or run Refresh Inbox.'
+                ? 'New shows the papers the latest refresh brought. They stay New until a later refresh brings more. Switch to Show all for your full 60-day inbox, or run Refresh Inbox.'
                 : 'The Feed only shows papers from the last 60 days by publication date. Run Refresh Inbox to pull new papers, or follow more authors and add monitors on this page.'
             }
           />

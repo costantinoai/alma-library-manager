@@ -711,14 +711,21 @@ def latest_feed_fetch_window(db: sqlite3.Connection) -> tuple[str | None, str | 
 def new_feed_paper_sql(item_alias: str) -> str:
     """SQL condition: the row's paper is New in the Feed.
 
-    The one owner of Feed New. A paper is New until its card has been on
-    screen (``observations.record_impressions`` marks every row of the paper
-    seen). No timer, refresh window or later monitor match changes that, and
-    actions do not either; Dismiss hides the paper by its own filter.
+    The one owner of Feed New. New is the latest arrival batch: the papers
+    that first reached the Feed in the most recent refresh that brought any.
+    Every refresh run stamps all the rows it creates with one ``fetched_at``
+    (its ``now``), so that batch is the papers whose first ``fetched_at``
+    equals the newest first ``fetched_at`` of any paper. There is no timer:
+    a batch stays New until a later refresh brings new papers, which then
+    become New in its place. A refresh that brings none, a later monitor
+    match of a paper already in the Feed, seeing a card and actions change
+    nothing; Dismiss hides the paper by its own filter.
     """
     return (
-        "NOT EXISTS (SELECT 1 FROM feed_items seen "
-        f"WHERE seen.paper_id = {item_alias}.paper_id AND seen.seen_at IS NOT NULL)"
+        f"{item_alias}.paper_id IN (SELECT arrived.paper_id FROM feed_items arrived "
+        "GROUP BY arrived.paper_id HAVING MIN(arrived.fetched_at) = ("
+        "SELECT MAX(first_at) FROM (SELECT MIN(fetched_at) AS first_at "
+        "FROM feed_items GROUP BY paper_id)))"
     )
 
 
@@ -750,9 +757,10 @@ def count_new_feed_items(
 ) -> int:
     """Count the distinct visible New papers (:func:`new_feed_paper_sql`).
 
-    Actions do not change New: a saved, liked or queued paper stays New until
-    its card has been seen. Dismiss remains the sole action that hides a Feed
-    paper. ``now`` sets the end of the ``since_days`` view.
+    Actions do not change New: a saved, liked or queued paper of the latest
+    arrival batch stays New until a later refresh brings new papers. Dismiss
+    remains the sole action that hides a Feed paper. ``now`` sets the end of
+    the ``since_days`` view.
     """
 
     inbox_cutoff = (
@@ -813,9 +821,9 @@ def home_feed_snapshot(
 
     ``today`` is historical activity: one count per standalone paper keyed on
     the paper's *first* Feed surfacing, so a second monitor cannot inflate it.
-    ``carryover`` is the New papers (:func:`new_feed_paper_sql`: card not yet
-    on screen) that first reached the Feed after ``recent_start`` and before
-    today; seeing a card is what clears it.
+    ``carryover`` is the New papers (:func:`new_feed_paper_sql`: the latest
+    arrival batch) that first reached the Feed after ``recent_start`` and
+    before today; the next refresh that brings papers clears it.
     """
 
     stats = db.execute(
@@ -935,9 +943,9 @@ def list_feed_items(
         if requested_status not in VALID_FEED_STATUSES:
             raise ValueError(f"Invalid feed status: {requested_status}")
         if requested_status == "new":
-            # New is paper-global: the paper's card has not been on screen.
-            # Save / Like / Queue do not change it; only Dismiss is hidden by
-            # the global filter above.
+            # New is paper-global: the paper arrived in the latest refresh
+            # that brought papers. Save / Like / Queue do not change it; only
+            # Dismiss is hidden by the global filter above.
             where.append(new_feed_paper_sql("fi"))
         else:
             where.append("fi.status = ?")

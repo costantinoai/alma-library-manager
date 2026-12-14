@@ -112,17 +112,17 @@ aren't awaiting a decision either.
 ## Landing view and New markers
 
 Feed opens on **Show all**: the complete chronological 60-day record is the
-default, while **New** shows the papers you have not seen yet.
+default, while **New** shows the papers the latest refresh brought.
 
-A paper is **New** until its card has been on screen: at least half of the card
-visible for half a second (the same rule as a Discovery impression,
-`POST /feed/impressions`). No timer, refresh window or later Feed refresh clears
-New, and nothing else does either.
+**New** is the latest arrival batch: the papers that first reached the Feed in
+the most recent refresh that brought any. There is no timer. They stay New
+until a later refresh brings new papers; those become New and the older ones
+lose the marker. A refresh that brings no new papers leaves New as it is.
 
 The check is **per-paper**, not per-row. A paper credited to multiple monitors
-may have several `feed_items` rows; they share one card, so seeing the card
-marks every row seen, and a later monitor match does not make the paper New
-again. Save, Like, Love, Dislike, or adding the paper to the reading list does
+may have several `feed_items` rows; it counts from its first arrival, so a
+later monitor match does not make the paper New again. Seeing a card does not
+change New either. Save, Like, Love, Dislike, or adding the paper to the reading list does
 not change New. Only **Dismiss** hides the paper.
 
 The New filter, card and journal-group pills, status endpoint, sidebar badge and
