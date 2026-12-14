@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Mapping
 
+from alma.core.settings_helpers import setting_float, setting_int
 from alma.discovery.semantic_scholar import S2_SPECTER2_MODEL
 
 # THE default signal weights — one owner. The ranker's family specs, the API
@@ -21,9 +23,10 @@ from alma.discovery.semantic_scholar import S2_SPECTER2_MODEL
 #     back-catalogue of followed authors, which the Feed already delivers;
 #   * topic overlap adds nothing beyond the embedding; recency points the wrong
 #     way against rejected papers.
-# Zero is a fitted value, not an omission: the sliders bring any family back.
+# The fit gave Topic and Author a weight of 0, so the ranker no longer measures
+# either (ranker v17).
 #
-# Recency 0.05 (ledger 109, owner 2026-11-08): the fit above set recency to 0
+# Recency 0.05 (ledger 109): the fit above set recency to 0
 # because the papers you rejected came from Feed and Discovery, which show new
 # papers, so "recent" looked like "rejected": an artefact of what ALMa showed.
 # Against exposure-free ground truth (your Library adds from outside ALMa and the
@@ -35,9 +38,7 @@ from alma.discovery.semantic_scholar import S2_SPECTER2_MODEL
 # test), so they keep their previous share.
 DEFAULT_SIGNAL_WEIGHTS: dict[str, float] = {
     "source_relevance": 0.14,
-    "topic_score": 0.0,
     "text_similarity": 0.51,
-    "author_affinity": 0.0,
     "journal_affinity": 0.05,
     "recency_boost": 0.05,
     "citation_quality": 0.12,
@@ -48,9 +49,9 @@ DEFAULT_SIGNAL_WEIGHTS: dict[str, float] = {
 # (fitted: semantic 0.444, lexical 0.068).
 TEXT_SIMILARITY_SEMANTIC_SHARE = 0.87
 
-# The most branches a lens build keeps, and so the highest Max Branches value
-# the settings accept: more clusters than this split one Library into themes too
-# small to retrieve for.
+# The most branches a lens build keeps: more clusters than this split one
+# Library into themes too small to retrieve for. A constant: a setting could
+# only lower it, and Cluster detail is the knob for branch count.
 MAX_LENS_BRANCHES = 6
 
 DISCOVERY_SETTINGS_DEFAULTS: dict[str, str] = {
@@ -61,52 +62,54 @@ DISCOVERY_SETTINGS_DEFAULTS: dict[str, str] = {
     # genuinely relevant neighbours run out. 0 = keep everything (legacy
     # behaviour); raise it to tighten the relevance floor.
     "limits.min_score": "0",
-    "limits.max_candidates_per_strategy": "20",
-    "limits.recency_window_years": "10",
-    # Seconds a single retrieval lane may take before the refresh gives up on
-    # it and builds the deck without it. Every lane is a LOCAL read (network
-    # collection belongs to scheduled maintenance), so this is a backstop
-    # against pathological computation, not a normal budget.
-    #
-    # It was a hardcoded 8.0 and that made it a binding constraint rather than
-    # a backstop: the external lane waits on the shared preference profile,
-    # which took 7.8 s, so external was cut on EVERY refresh and the deck
-    # silently lost a whole retrieval family (measured 2026-07-27). The profile
-    # is now a prerequisite completed before lane clocks begin. 60 s leaves
-    # cold-start headroom while remaining a finite pathological-work backstop.
-    "limits.lane_deadline_seconds": "180",
-    "branches.temperature": "0.28",
-    "branches.max_clusters": str(MAX_LENS_BRANCHES),
-    "branches.max_active_for_retrieval": "4",
-    "branches.query_core_variants": "2",
-    "branches.query_explore_variants": "2",
-    "sources.openalex.enabled": "true",
-    "sources.semantic_scholar.enabled": "true",
-    "sources.crossref.enabled": "true",
-    "sources.arxiv.enabled": "true",
-    "sources.biorxiv.enabled": "true",
     "sources.europe_pmc.enabled": "true",
     "monitor_defaults.author_per_refresh": "20",
     "monitor_defaults.search_limit": "15",
-    "monitor_defaults.search_temperature": "0.22",
     "monitor_defaults.recency_years": "2",
+    # The one preprint switch: whether arXiv and bioRxiv are asked, by Feed
+    # monitor searches and by Discovery searches alike.
     "monitor_defaults.include_preprints": "true",
-    "monitor_defaults.semantic_scholar_bulk": "true",
     "embedding_model": S2_SPECTER2_MODEL,
     # Auto-refresh is opt-in (default OFF). A periodic job registers only when
-    # its `*_enabled` flag is true AND its interval is > 0. The page toggle
-    # writes the `*_enabled` flag; Settings writes the interval. The interval
-    # default is a sensible 6h so flipping the toggle on "just works" without a
-    # second step. Out of the box everything stays OFF because the flags default
-    # to "false".
+    # its `*_enabled` flag is true AND its interval is > 0. Each page header
+    # (Feed, Discovery) holds the switch and the interval beside it, and
+    # onboarding asks once. The interval default is a sensible 6h so flipping
+    # the switch on "just works" without a second step. Out of the box
+    # everything stays OFF because the flags default to "false".
     "schedule.refresh_enabled": "false",
     "schedule.refresh_interval_hours": "6",
     "schedule.feed_refresh_enabled": "false",
     "schedule.feed_refresh_interval_hours": "6",
-    "schedule.graph_maintenance_interval_hours": "24",
-    "cache.similarity_ttl_hours": "24",
     "recommendation_mode": "balanced",
 }
+
+
+# The allowed range of each numeric setting, ``key -> (lowest, highest)``. The
+# API models refuse a value outside it, the runtime readers clamp a stored one
+# into it (:func:`bounded_int`, :func:`bounded_float`), and the Settings screens
+# read a copy (``frontend/src/lib/discoverySettingBounds.ts``) that a test
+# compares with this table.
+DISCOVERY_SETTING_BOUNDS: dict[str, tuple[float, float]] = {
+    **{f"weights.{key}": (0.0, 1.0) for key in DEFAULT_SIGNAL_WEIGHTS},
+    "limits.min_score": (0, 100),
+    "schedule.refresh_interval_hours": (0, 168),
+    "schedule.feed_refresh_interval_hours": (0, 168),
+    "monitor_defaults.author_per_refresh": (1, 100),
+    "monitor_defaults.search_limit": (1, 50),
+    "monitor_defaults.recency_years": (0, 10),
+}
+
+
+def bounded_int(settings: Mapping[str, str], key: str) -> int:
+    """An integer setting as stored, else its default, clamped into its bounds."""
+    lo, hi = DISCOVERY_SETTING_BOUNDS[key]
+    return setting_int(settings, key, int(DISCOVERY_SETTINGS_DEFAULTS[key]), int(lo), int(hi))
+
+
+def bounded_float(settings: Mapping[str, str], key: str) -> float:
+    """A number setting as stored, else its default, clamped into its bounds."""
+    lo, hi = DISCOVERY_SETTING_BOUNDS[key]
+    return setting_float(settings, key, float(DISCOVERY_SETTINGS_DEFAULTS[key]), lo, hi)
 
 
 def merge_discovery_defaults(values: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -116,3 +119,33 @@ def merge_discovery_defaults(values: Mapping[str, str] | None = None) -> dict[st
         for key, value in values.items():
             merged[key] = value
     return merged
+
+
+def read_discovery_settings(conn: sqlite3.Connection) -> dict[str, str]:
+    """Every ``discovery_settings`` row as text, over the defaults table.
+
+    The one reader of the store: every key of :data:`DISCOVERY_SETTINGS_DEFAULTS`
+    is present, as stored or as its default, and rows the table does not know
+    (add-on schema versions, cursors) pass through. The table is part of the
+    core schema, so a store without it is an error, never the defaults.
+    """
+    rows = conn.execute("SELECT key, value FROM discovery_settings").fetchall()
+    return merge_discovery_defaults({str(row[0]): row[1] for row in rows})
+
+
+def read_discovery_setting(
+    conn: sqlite3.Connection, key: str, default: str | None = None
+) -> str | None:
+    """One ``discovery_settings`` value as stored, else ``default``.
+
+    The single-key reader of the store, for keys read on their own (the AI
+    provider, add-on schema versions, cursors, walkthrough records, user
+    fields). It does not merge the defaults table: a caller that wants every
+    key over its default uses :func:`read_discovery_settings`. The table is part
+    of the core schema, so a store without it raises, as it does for the bulk
+    reader.
+    """
+    # Look the one key up; the first column is the value for tuple and Row rows.
+    row = conn.execute("SELECT value FROM discovery_settings WHERE key = ?", (key,)).fetchone()
+    # An absent key reads as the caller's default (the column is NOT NULL).
+    return default if row is None else str(row[0])

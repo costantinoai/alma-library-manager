@@ -26,16 +26,14 @@ from typing import Any
 
 from alma.core.author_names import parse_author_names
 from alma.core.paper_groups import resolve_action_paper_id
-from alma.core.sql_helpers import standalone_paper_sql
+from alma.core.sql_helpers import is_missing_table, standalone_paper_sql
 from alma.core.time import utcnow
+from alma.core.utils import json_loads
 
 logger = logging.getLogger(__name__)
 
 # Half-life for exponential time decay on affinity weights (days).
 DEFAULT_DECAY_HALF_LIFE_DAYS = 30
-
-# Minimum interactions before preference_profiles influence scoring.
-MIN_INTERACTIONS_FOR_SCORING = 2
 
 # Where a judged candidate came from. Every recommendation-backed feedback
 # event stamps `source_bucket ∈ SOURCE_BUCKETS` into `context_json` so stats
@@ -51,26 +49,41 @@ SOURCE_BUCKET_WEIGHTS: dict[str, float] = {
 SOURCE_BUCKETS = tuple(SOURCE_BUCKET_WEIGHTS.keys())
 
 
-#: Engagement event types. They record what the user did with a paper and
-#: when, never a verdict: their value carries no ``action``, ``rating`` or
-#: ``signal_value``, so the verdict normaliser reads them as 0 and no scoring
-#: input counts them (``tests/test_ranking_ignores_engagement_events.py``).
+#: A reading-list change. Its value carries no ``action``, ``rating`` or
+#: ``signal_value``, so the verdict normaliser reads it as 0; the resolver's
+#: reading-list rung reads it instead (``signal_projection.READING_LIST_VERDICT``,
+#: ledger 117 item 13), so it is a verdict event for every fingerprint.
 READING_STATUS_EVENT = "reading_status"
-#: Sent by the UI through ``POST /feedback/track``: the details popup opened,
-#: an external link (DOI, publisher, PDF) clicked, the inline abstract read.
-TRACKED_ENGAGEMENT_TYPES: tuple[str, ...] = (
+#: A card that was seen and got no action: a Discovery
+#: card when its deck is replaced (``observations.record_deck_skips``), a Feed
+#: paper at the next Feed visit (``observations.record_feed_skips``). One event
+#: for both; its context names the surface and the card. It has no value, so the
+#: verdict normaliser reads it as 0; the resolver's skip rung reads it instead
+#: (``signal_projection.SKIP_VERDICT``), so it is a verdict event for every
+#: fingerprint.
+SKIP_EVENT = "skip"
+#: SQL condition: a ``feedback_events`` row the user made. A skip is recorded
+#: by ALMa, not done by the user, so Insights does not count it as an
+#: interaction.
+_USER_EVENT_SQL = f"event_type <> '{SKIP_EVENT}'"
+#: Engagement event types, sent by the UI through ``POST /feedback/track``: the
+#: details popup opened, an external link (DOI, publisher, PDF) clicked, the
+#: inline abstract read. They record what the user did with a paper and when,
+#: never a verdict, so no scoring input counts them
+#: (``tests/test_ranking_ignores_engagement_events.py``).
+ENGAGEMENT_EVENT_TYPES: tuple[str, ...] = (
     "paper_open",
     "external_link_click",
     "abstract_engagement",
 )
-ENGAGEMENT_EVENT_TYPES: tuple[str, ...] = (READING_STATUS_EVENT, *TRACKED_ENGAGEMENT_TYPES)
 
 
 def verdict_event_sql(alias: str | None = None) -> str:
     """SQL condition: a ``feedback_events`` row that is a verdict, not engagement.
 
     Every event type outside ``ENGAGEMENT_EVENT_TYPES`` is a verdict, so a new
-    verdict type counts without a change here. A fingerprint of something
+    verdict type counts without a change here; a reading-list change
+    (``READING_STATUS_EVENT``) is one. A fingerprint of something
     scoring reads counts only these rows: an engagement event changes no score,
     so it must not rebuild one either.
 
@@ -162,7 +175,9 @@ def record_feedback(
                 ).fetchone()
                 if row is not None:
                     paper_target_id = resolve_action_paper_id(conn, str(row["id"] or ""))
-            except sqlite3.OperationalError:
+            except sqlite3.OperationalError as exc:
+                if not is_missing_table(exc):
+                    raise
                 paper_target_id = None
 
         # D11: stamp `source_bucket` on publication events so stats can
@@ -185,13 +200,16 @@ def record_feedback(
 
     # A Save replaces the Dislikes before it, in the profile as in the verdict.
     # Read before the insert: this Save must not stop its own walk.
-    if entity_type == "publication" and paper_target_id and _is_save_value(value):
+    # Lazy import: `signal_projection` sits in `application`, which imports this module.
+    from alma.application.signal_projection import is_save_event
+
+    if entity_type == "publication" and paper_target_id and is_save_event(value):
         _shift_open_dislikes(conn, paper_target_id, _open_dislikes(conn, paper_target_id), -1.0)
 
     conn.execute(
         """INSERT INTO feedback_events
-           (id, event_type, entity_type, entity_id, value, context_json)
-           VALUES (?, ?, ?, ?, ?, ?)""",
+           (id, event_type, entity_type, entity_id, value, context_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, datetime(?))""",
         (
             event_id,
             event_type,
@@ -199,6 +217,7 @@ def record_feedback(
             entity_id,
             json.dumps(value) if value else None,
             json.dumps(enriched_context) if enriched_context else None,
+            utcnow().isoformat(),
         ),
     )
 
@@ -262,7 +281,7 @@ def record_paper_engagement(
 ) -> str | None:
     """Record one tracked engagement on a paper, at most once per window.
 
-    ``event_type`` is one of ``TRACKED_ENGAGEMENT_TYPES``. The event lands on
+    ``event_type`` is one of ``ENGAGEMENT_EVENT_TYPES``. The event lands on
     the paper's group root and stores only the paper id, the surface it came
     from and, for abstract dwell, the time spent; ``created_at`` is its time.
     Inside the caller's write unit. Returns the event id, or None when the
@@ -270,7 +289,7 @@ def record_paper_engagement(
     Raises ``ValueError`` for another event type and ``LookupError`` for a
     paper that does not exist.
     """
-    if event_type not in TRACKED_ENGAGEMENT_TYPES:
+    if event_type not in ENGAGEMENT_EVENT_TYPES:
         raise ValueError(f"Unknown engagement event {event_type!r}")
     root_id = resolve_action_paper_id(conn, str(paper_id or "").strip())
     if not root_id:
@@ -278,8 +297,13 @@ def record_paper_engagement(
     # The window check reads the same table the insert writes, inside one unit.
     repeated = conn.execute(
         "SELECT 1 FROM feedback_events WHERE event_type = ? AND entity_type = 'publication' "
-        "AND entity_id = ? AND created_at >= datetime('now', ?) LIMIT 1",
-        (event_type, root_id, f"-{ENGAGEMENT_REPEAT_WINDOW_MINUTES} minutes"),
+        "AND entity_id = ? AND created_at >= datetime(?, ?) LIMIT 1",
+        (
+            event_type,
+            root_id,
+            utcnow().isoformat(),
+            f"-{ENGAGEMENT_REPEAT_WINDOW_MINUTES} minutes",
+        ),
     ).fetchone()
     if repeated:
         return None
@@ -309,7 +333,9 @@ def _resolve_recommendation_target(
             """,
             (rid,),
         ).fetchone()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return None
 
 
@@ -374,8 +400,9 @@ def _resolve_source_breakdown(
                 name = str(row["name"] or "").strip()
                 if name:
                     resolved[str(row["id"])] = name
-        except sqlite3.OperationalError:
-            pass
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
 
     # Batch-resolve OpenAlex author/work IDs (A123, W123). OpenAlex IDs live
     # as full URLs in `authors.openalex_id`, so match the suffix with LIKE.
@@ -389,7 +416,9 @@ def _resolve_source_breakdown(
                 "SELECT name FROM authors WHERE openalex_id LIKE ? LIMIT 1",
                 (f"%{key}",),
             ).fetchone()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
             row = None
         if row is not None:
             name = str(row["name"] or "").strip()
@@ -427,7 +456,9 @@ def _resolve_author_label(conn: sqlite3.Connection, source_key: str) -> str | No
             ).fetchone()
         else:
             return None
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return None
     if row is None:
         return None
@@ -616,14 +647,6 @@ def _apply_decay(
         return weight
 
 
-def _is_save_value(value: dict[str, Any] | None) -> bool:
-    # Lazy import: `signal_projection` sits in `application`, which imports this module.
-    from alma.application.signal_projection import SAVE_ACTIONS
-
-    action = str((value or {}).get("action") or "").strip().lower()
-    return action in SAVE_ACTIONS
-
-
 def _open_dislikes(
     conn: sqlite3.Connection, paper_id: str, *, under_last_save: bool = False
 ) -> list[sqlite3.Row]:
@@ -634,6 +657,9 @@ def _open_dislikes(
     Save instead, finding the Dislikes that Save ended; with no Save on top
     there are none, because those Dislikes are still in force.
     """
+    # Lazy import: `signal_projection` sits in `application`, which imports this module.
+    from alma.application.signal_projection import is_save_event
+
     rows = conn.execute(
         """
         SELECT event_type, value, context_json, created_at
@@ -644,21 +670,21 @@ def _open_dislikes(
         """,
         (paper_id,),
     ).fetchall()
-    events = [(row, _safe_json_loads(row["value"])) for row in rows]
+    events = [(row, json_loads(row["value"], dict_only=True)) for row in rows]
     if under_last_save:
         verdict_events = [
             pair
             for pair in events
-            if _is_save_value(pair[1]) or str(pair[1].get("action") or "").lower() == "dislike"
+            if is_save_event(pair[1]) or str(pair[1].get("action") or "").lower() == "dislike"
         ]
-        if not verdict_events or not _is_save_value(verdict_events[0][1]):
+        if not verdict_events or not is_save_event(verdict_events[0][1]):
             return []
-        while verdict_events and _is_save_value(verdict_events[0][1]):
+        while verdict_events and is_save_event(verdict_events[0][1]):
             verdict_events.pop(0)
         events = verdict_events
     dislikes: list[sqlite3.Row] = []
     for row, value in events:
-        if _is_save_value(value):
+        if is_save_event(value):
             break
         if row["event_type"] == "feed_action" and str(value.get("action") or "").lower() == "dislike":
             dislikes.append(row)
@@ -675,7 +701,7 @@ def _shift_open_dislikes(
     """
     for row in dislikes:
         delta = _affinity_delta(
-            row["event_type"], _safe_json_loads(row["value"]), _safe_json_loads(row["context_json"])
+            row["event_type"], json_loads(row["value"], dict_only=True), json_loads(row["context_json"], dict_only=True)
         )
         shift = sign * _apply_decay(delta, str(row["created_at"] or ""))
         if shift:
@@ -717,8 +743,9 @@ def _propagate_to_topics_and_authors(
                 _update_preference_profile(
                     conn, "topic", term, delta * propagation_weight
                 )
-    except Exception:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
 
     # Authors
     try:
@@ -732,8 +759,9 @@ def _propagate_to_topics_and_authors(
                 _update_preference_profile(
                     conn, "author", name, delta * propagation_weight
                 )
-    except Exception:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
 
 
 # ---------------------------------------------------------------------------
@@ -769,27 +797,36 @@ def compute_signal_stats(conn: sqlite3.Connection) -> dict:
 
     try:
         # SQL-backed aggregates: do the counting / breakdowns in SQLite rather
-        # than loading every feedback event into Python on each call.
+        # than loading every feedback event into Python on each call. The
+        # "today" and "last N days" windows end at ALMa's clock.
+        now = utcnow().isoformat()
         stats["total_interactions"] = int(
-            conn.execute("SELECT COUNT(*) AS c FROM feedback_events").fetchone()["c"] or 0
+            conn.execute(
+                f"SELECT COUNT(*) AS c FROM feedback_events WHERE {_USER_EVENT_SQL}"
+            ).fetchone()["c"]
+            or 0
         )
         stats["today_interactions"] = int(
             conn.execute(
-                "SELECT COUNT(*) AS c FROM feedback_events WHERE date(created_at) = date('now')"
+                f"SELECT COUNT(*) AS c FROM feedback_events "
+                f"WHERE {_USER_EVENT_SQL} AND date(created_at) = date(?)",
+                (now,),
             ).fetchone()["c"]
             or 0
         )
         stats["week_interactions"] = int(
             conn.execute(
-                "SELECT COUNT(*) AS c FROM feedback_events "
-                "WHERE datetime(created_at) >= datetime('now', '-7 days')"
+                f"SELECT COUNT(*) AS c FROM feedback_events "
+                f"WHERE {_USER_EVENT_SQL} AND datetime(created_at) >= datetime(?, '-7 days')",
+                (now,),
             ).fetchone()["c"]
             or 0
         )
         event_breakdown: dict[str, int] = {
             str(r["event_type"]): int(r["c"] or 0)
             for r in conn.execute(
-                "SELECT event_type, COUNT(*) AS c FROM feedback_events GROUP BY event_type"
+                f"SELECT event_type, COUNT(*) AS c FROM feedback_events "
+                f"WHERE {_USER_EVENT_SQL} GROUP BY event_type"
             ).fetchall()
         }
         stats["event_breakdown"] = event_breakdown
@@ -814,9 +851,10 @@ def compute_signal_stats(conn: sqlite3.Connection) -> dict:
                 """
                 SELECT CAST(json_extract(context_json, '$.reaction_ms') AS REAL) AS ms
                 FROM feedback_events
-                WHERE datetime(created_at) >= datetime('now', '-30 days')
+                WHERE datetime(created_at) >= datetime(?, '-30 days')
                   AND json_extract(context_json, '$.reaction_ms') IS NOT NULL
-                """
+                """,
+                (now,),
             ).fetchall()
             if r["ms"] is not None and float(r["ms"]) > 0
         ]
@@ -874,8 +912,9 @@ def compute_signal_stats(conn: sqlite3.Connection) -> dict:
             if bg_row:
                 stats["background_corpus_papers"] = int(bg_row["papers"] or 0)
                 stats["background_corpus_authors"] = int(bg_row["authors"] or 0)
-        except sqlite3.OperationalError:
-            pass
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
 
         avg_reaction = (sum(reaction_samples) / len(reaction_samples)) if reaction_samples else None
         median_reaction = _median(reaction_samples)
@@ -888,7 +927,7 @@ def compute_signal_stats(conn: sqlite3.Connection) -> dict:
         # (S-AUDIT-5); legacy events without the key fall back to the raw
         # context.source_type / lens_id chain inlined in COALESCE.
         diversity_row = conn.execute(
-            """
+            f"""
             SELECT COUNT(DISTINCT
                 COALESCE(
                     NULLIF(json_extract(context_json, '$.source_key'), ''),
@@ -898,8 +937,10 @@ def compute_signal_stats(conn: sqlite3.Connection) -> dict:
             ) AS n
             FROM feedback_events
             WHERE entity_type = 'publication'
-              AND datetime(created_at) >= datetime('now', '-7 days')
-            """
+              AND {_USER_EVENT_SQL}
+              AND datetime(created_at) >= datetime(?, '-7 days')
+            """,
+            (now,),
         ).fetchone()
         source_diversity = int((diversity_row["n"] if diversity_row else 0) or 0)
 
@@ -969,7 +1010,9 @@ def get_signal_results_summary(conn: sqlite3.Connection, days: int = 14) -> dict
             ORDER BY affinity_weight DESC
             """
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         pref_rows = []
 
     top_positive = []
@@ -1002,7 +1045,9 @@ def get_signal_results_summary(conn: sqlite3.Connection, days: int = 14) -> dict
             WHERE {standalone_paper_sql('p')}
             """
         ).fetchone()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         rec_outcome_row = None
 
     total = int(rec_outcome_row["total"] or 0) if rec_outcome_row else 0
@@ -1070,33 +1115,26 @@ def _parse_event_datetime(raw: Any) -> datetime | None:
     return None
 
 
-def _safe_json_loads(raw: Any) -> dict[str, Any]:
-    if raw is None:
-        return {}
-    try:
-        parsed = json.loads(raw)
-        return parsed if isinstance(parsed, dict) else {}
-    except Exception:
-        return {}
-
-
 def _iter_feedback_events(conn: sqlite3.Connection) -> list[dict]:
-    """Load feedback events with parsed value/context payloads."""
+    """Load the user's feedback events (skips excluded) with parsed payloads."""
     try:
         rows = conn.execute(
-            """
+            f"""
             SELECT event_type, entity_type, entity_id, value, context_json, created_at
             FROM feedback_events
+            WHERE {_USER_EVENT_SQL}
             ORDER BY created_at DESC
             """
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return []
 
     events: list[dict] = []
     for row in rows:
-        value = _safe_json_loads(row["value"])
-        context = _safe_json_loads(row["context_json"])
+        value = json_loads(row["value"], dict_only=True)
+        context = json_loads(row["context_json"], dict_only=True)
         events.append(
             {
                 "event_type": row["event_type"],
@@ -1129,64 +1167,48 @@ def _median(values: list[float]) -> float | None:
 # Preference-based scoring signal for discovery engine
 # ---------------------------------------------------------------------------
 
-def preload_preference_profile_maps(
-    conn: sqlite3.Connection,
-) -> dict[str, Any] | None:
-    """One-pass prefetch for `get_preference_affinity_signal` hot-loop callers.
+def preload_preference_profile_maps(conn: sqlite3.Connection) -> dict[str, Any]:
+    """The topic and author maps `get_preference_affinity_signal` reads, once per pass.
 
-    D-AUDIT-10a (2026-04-24). `get_preference_affinity_signal` issues
-    four DB round trips per candidate: (1) `SUM(interaction_count)`, (2)
-    topic-affinity lookup, (3) `publication_authors` fetch, (4)
-    author-affinity lookup, plus (5) source-affinity. Across 500
-    candidates that's ~2 500 trips under the writer lock — a measurable
-    tail on top of the scoring-loop topic work. This helper runs every
-    read ONCE and hands back a bundle:
+    Both come from the one current verdict per paper
+    (:func:`alma.application.signal_projection.cached_projected_feedback_profile`,
+    which carries each verdict to the paper's topics and authors), so a paper
+    judged once counts once however many events it has.
 
-    - ``total`` — sum of `interaction_count` across the whole table.
-    - ``profiles`` — `{(entity_type, entity_id): (affinity_weight,
-      confidence)}` for every `preference_profiles` row.
-    - ``authors_by_paper`` — `{paper_id: [display_name, ...]}` for a
-      supplied set of paper_ids (passed separately for batching).
+    Parameters
+    ----------
+    conn : sqlite3.Connection
+        The database to read.
 
-    Callers in the lens-refresh scoring loop pass this bundle via
-    ``preloaded`` on every `get_preference_affinity_signal(...)` call;
-    callers outside (ad-hoc scoring, tests) can omit it and fall back
-    to the per-call DB path. Returns ``None`` when
-    `preference_profiles` is missing or empty — keeps ``preloaded``
-    compatibility for the `None`-guarded hot path in `score_candidate`.
+    Returns
+    -------
+    dict
+        ``topic`` and ``author`` (lower-cased term or display name to a value
+        in [-1, 1]) and an empty ``authors_by_paper`` that a hot-loop caller
+        fills with :func:`preload_candidate_authors`.
     """
-    try:
-        row = conn.execute(
-            "SELECT SUM(interaction_count) AS total FROM preference_profiles"
-        ).fetchone()
-    except sqlite3.OperationalError:
-        return None
-    total = int((row["total"] if row and row["total"] else 0) or 0)
-    if total < MIN_INTERACTIONS_FOR_SCORING:
-        return {"total": total, "profiles": {}, "authors_by_paper": {}}
+    # Lazy import: `signal_projection` sits in `application`, which imports this module.
+    from alma.application.signal_projection import cached_projected_feedback_profile
 
-    profiles: dict[tuple[str, str], tuple[float, float]] = {}
-    try:
-        prof_rows = conn.execute(
-            "SELECT entity_type, entity_id, affinity_weight, confidence "
-            "FROM preference_profiles"
-        ).fetchall()
-        for r in prof_rows:
-            etype = str(r["entity_type"] or "").strip()
-            # Normalise entity_ids the same way the candidate lookup
-            # does — lower-case topic/author terms, raw source keys.
-            eid_raw = str(r["entity_id"] or "")
-            eid = eid_raw.strip().lower() if etype in ("topic", "author") else eid_raw.strip()
-            if not etype or not eid:
-                continue
-            profiles[(etype, eid)] = (
-                float(r["affinity_weight"] or 0.0),
-                float(r["confidence"] or 0.0),
-            )
-    except sqlite3.OperationalError:
-        return {"total": total, "profiles": {}, "authors_by_paper": {}}
+    return preference_maps(cached_projected_feedback_profile(conn))
 
-    return {"total": total, "profiles": profiles, "authors_by_paper": {}}
+
+def preference_maps(projection: Any) -> dict[str, Any]:
+    """The Preference family's topic and author maps of one verdict projection.
+
+    Parameters
+    ----------
+    projection : ProjectedPaperSignals
+        A projection of paper verdicts: the global one, or the
+        calibration's (no verdict).
+
+    Returns
+    -------
+    dict
+        ``topic`` and ``author`` (lower-cased term or display name to a value
+        in [-1, 1]) and an empty ``authors_by_paper``.
+    """
+    return {"topic": projection.topic, "author": projection.author_name, "authors_by_paper": {}}
 
 
 def preload_candidate_authors(
@@ -1216,7 +1238,9 @@ def preload_candidate_authors(
                 f"WHERE paper_id IN ({placeholders})",
                 chunk,
             ).fetchall()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
             return out
         for row in rows:
             pid = str(row["paper_id"] or "").strip()
@@ -1233,174 +1257,54 @@ def get_preference_affinity_signal(
     *,
     preloaded: dict[str, Any] | None = None,
 ) -> float:
-    """Compute a preference affinity score for a discovery candidate.
+    """How much the candidate's topics and authors carry your verdicts, in [-1, 1].
 
-    Aggregates topic and author affinity from preference_profiles.
-    Returns a value in [-1, 1] (normalised).
+    The mean of the projected verdict of every candidate topic and author that
+    has one (:func:`preload_preference_profile_maps`); 0 when none has. Each
+    paper enters those maps once, with its one current verdict.
 
-    Only produces a non-zero signal when the user has enough interactions
-    (>= MIN_INTERACTIONS_FOR_SCORING).  Uses graduated volume scaling
-    that ramps from 0.3 to 1.0 over 2-10 interactions.
+    Parameters
+    ----------
+    conn : sqlite3.Connection
+        The database to read when ``preloaded`` is not given.
+    candidate : dict
+        The candidate paper: ``id``, ``title``, ``topics`` and ``authors``.
+    preloaded : dict, optional
+        The bundle of :func:`preload_preference_profile_maps`, with
+        ``authors_by_paper`` filled, so a scoring loop reads no database per
+        candidate.
 
-    When called from `refresh_lens_recommendations`' scoring loop,
-    `preloaded` should be the bundle returned by
-    `preload_preference_profile_maps` (plus `authors_by_paper` from
-    `preload_candidate_authors`). The hot path then does dict lookups
-    only — no DB round trips per candidate. Callers outside the loop
-    can omit `preloaded` and pay the legacy per-call cost.
+    Returns
+    -------
+    float
+        The mean matched value, or 0.0.
     """
-    # Check total interaction count (from preload when available).
-    if preloaded is not None:
-        total = int(preloaded.get("total") or 0)
-    else:
-        try:
-            row = conn.execute(
-                "SELECT SUM(interaction_count) as total FROM preference_profiles"
-            ).fetchone()
-            total = int(row["total"] if row and row["total"] else 0)
-        except sqlite3.OperationalError:
-            return 0.0
+    maps = preloaded if preloaded is not None else preload_preference_profile_maps(conn)
 
-    if total < MIN_INTERACTIONS_FOR_SCORING:
-        return 0.0
-
-    # Graduated volume scaling: ramps 0.3→1.0 over 2-10 interactions
-    volume_scale = min(1.0, 0.3 + (total - 2) * 0.0875)
-
-    # Confidence is a WEIGHT, not a scale factor.
-    #
-    # `confidence` is `min(1, interaction_count / 20)` — a per-entity
-    # reliability, and on a personal corpus an individual topic or author is
-    # seen once or twice, so it sits at 0.05–0.15. The old code summed
-    # `weight * confidence` and divided by the COUNT of matches, which turned
-    # that reliability into a multiplier on the output: a strongly liked topic
-    # you had seen twice contributed 0.3 * 0.1 = 0.03. Averaged over a few
-    # matches and shifted to [0, 1], every candidate landed within ~0.015 of
-    # 0.500 — the signal carried real information and none of it survived the
-    # arithmetic (198 of 233 stored rows were exactly 0.500).
-    #
-    # Dividing by the total confidence instead makes this a confidence-weighted
-    # MEAN of affinities: a well-evidenced entity outvotes a thinly-evidenced
-    # one, the result keeps `affinity_weight`'s full [-1, 1] range, and global
-    # caution stays where it belongs — in `volume_scale`, which reads the total
-    # interaction count across the whole profile rather than one entity's.
-    score = 0.0
-    confidence_mass = 0.0
-    components = 0
-
-    profiles_map: dict[tuple[str, str], tuple[float, float]] | None = (
-        preloaded.get("profiles") if preloaded is not None else None
-    )
-
-    # Topic signal
+    # Topics: the candidate's own terms, else the longer words of its title.
     title = (candidate.get("title") or candidate.get("recommended_title") or "").strip().lower()
     topics = candidate.get("topics", [])
-    topic_terms = [t.get("term", "").lower() for t in topics if isinstance(t, dict)]
+    topic_terms = [t.get("term", "").strip().lower() for t in topics if isinstance(t, dict)]
     if not topic_terms and title:
-        # Fallback: words from title as pseudo-topics
         topic_terms = [w.strip(".,;:!?()[]{}\"'") for w in title.split() if len(w) > 3]
 
-    if topic_terms:
-        if profiles_map is not None:
-            for term in topic_terms:
-                hit = profiles_map.get(("topic", term))
-                if hit is not None:
-                    score += hit[0] * hit[1]
-                    confidence_mass += hit[1]
-                    components += 1
-        else:
-            placeholders = ",".join("?" * len(topic_terms))
-            try:
-                rows = conn.execute(
-                    f"SELECT entity_id, affinity_weight, confidence "
-                    f"FROM preference_profiles "
-                    f"WHERE entity_type = 'topic' AND entity_id IN ({placeholders})",
-                    topic_terms,
-                ).fetchall()
-                for r in rows:
-                    score += r["affinity_weight"] * r["confidence"]
-                    confidence_mass += r["confidence"]
-                    components += 1
-            except sqlite3.OperationalError:
-                pass
-
-    # Author signal — prefer structured publication_authors table
+    # Authors: the structured authorship rows, else the stored authors string.
     paper_id = candidate.get("id") or candidate.get("paper_id") or ""
     author_names: list[str] = []
     if paper_id:
         if preloaded is not None:
             author_names = list(preloaded.get("authors_by_paper", {}).get(paper_id, []))
         else:
-            try:
-                pa_rows = conn.execute(
-                    "SELECT display_name FROM publication_authors WHERE paper_id = ?",
-                    (paper_id,),
-                ).fetchall()
-                author_names = [r["display_name"].strip().lower() for r in pa_rows if r["display_name"]]
-            except (sqlite3.OperationalError, AttributeError):
-                pass
-
+            author_names = preload_candidate_authors(conn, [paper_id]).get(paper_id, [])
     if not author_names:
-        # Fallback to the stored authors string
-        authors_str = (candidate.get("authors") or candidate.get("recommended_authors") or "").strip()
+        authors_str = (
+            candidate.get("authors") or candidate.get("recommended_authors") or ""
+        ).strip()
         if authors_str:
             author_names = [a.lower() for a in parse_author_names(authors_str)]
 
-    if author_names:
-        if profiles_map is not None:
-            for name in author_names:
-                hit = profiles_map.get(("author", name))
-                if hit is not None:
-                    score += hit[0] * hit[1]
-                    confidence_mass += hit[1]
-                    components += 1
-        else:
-            placeholders = ",".join("?" * len(author_names))
-            try:
-                rows = conn.execute(
-                    f"SELECT entity_id, affinity_weight, confidence "
-                    f"FROM preference_profiles "
-                    f"WHERE entity_type = 'author' AND entity_id IN ({placeholders})",
-                    author_names,
-                ).fetchall()
-                for r in rows:
-                    score += r["affinity_weight"] * r["confidence"]
-                    confidence_mass += r["confidence"]
-                    components += 1
-            except sqlite3.OperationalError:
-                pass
-
-    # Source signal
-    source_key = str(candidate.get("source_key") or "").strip()
-    source_type = str(candidate.get("source_type") or "").strip()
-    source_entity = source_key or source_type
-    if source_entity:
-        if profiles_map is not None:
-            hit = profiles_map.get(("source", source_entity))
-            if hit is not None:
-                score += hit[0] * hit[1]
-                confidence_mass += hit[1]
-                components += 1
-        else:
-            try:
-                row = conn.execute(
-                    """
-                    SELECT affinity_weight, confidence
-                    FROM preference_profiles
-                    WHERE entity_type = 'source' AND entity_id = ?
-                    """,
-                    (source_entity,),
-                ).fetchone()
-                if row:
-                    score += float(row["affinity_weight"]) * float(row["confidence"])
-                    confidence_mass += float(row["confidence"])
-                    components += 1
-            except sqlite3.OperationalError:
-                pass
-
-    if components == 0 or confidence_mass <= 0.0:
+    matched = [maps["topic"][term] for term in topic_terms if term in maps["topic"]]
+    matched += [maps["author"][name] for name in author_names if name in maps["author"]]
+    if not matched:
         return 0.0
-
-    # Confidence-weighted mean of the matched affinities, then global caution.
-    avg = score / confidence_mass
-    return max(-1.0, min(1.0, avg * volume_scale))
+    return max(-1.0, min(1.0, sum(matched) / len(matched)))

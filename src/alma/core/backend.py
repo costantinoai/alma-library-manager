@@ -8,15 +8,12 @@ IMPORTANT: All configuration access goes through alma.config module.
 
 from __future__ import annotations
 
-import importlib
-import sys
-from datetime import datetime
-
 from alma.config import (
     get_backend,
     get_fetch_year,
 )
 from alma.core.database import _init_authors_db
+from alma.core.time import localnow
 from alma.openalex.client import fetch_works_for_author
 
 
@@ -32,25 +29,19 @@ def fetch_publications_by_id(
         from alma.config import get_data_dir
         output_folder = str(get_data_dir())
     if get_backend() == "scholar":
-        # Prefer an existing test stub if present; otherwise import normally
-        mod = sys.modules.get("alma.core.fetcher") or importlib.import_module("alma.core.fetcher")
-        try:
-            fy = from_year if from_year is not None else datetime.now().year
-            return mod.fetch_publications_by_id(
-                author_id,
-                output_folder=output_folder,
-                args=args,
-                from_year=fy,
-                exclude_not_cited_papers=exclude_not_cited_papers,
-            )
-        finally:
-            # Keep potential test stub for subsequent calls within the same test
-            pass
+        # The Scholar scraper is imported only on this backend; it defaults to
+        # the current year when the caller names none.
+        from alma.core.fetcher import fetch_publications_by_id as fetch_from_scholar
+
+        return fetch_from_scholar(
+            author_id,
+            output_folder=output_folder,
+            args=args,
+            from_year=from_year if from_year is not None else localnow().year,
+            exclude_not_cited_papers=exclude_not_cited_papers,
+        )
 
     # OpenAlex path
-    # For scholar backend, default to current year if from_year is None
-    if get_backend() == "scholar" and from_year is None:
-        from_year = datetime.now().year
     authors_db_path = f"{output_folder}/scholar.db"
     conn = _init_authors_db(authors_db_path)
     try:

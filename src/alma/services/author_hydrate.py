@@ -7,12 +7,13 @@ endpoints only inspect the ledger/evidence tables.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import logging
 import sqlite3
 import uuid
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from datetime import timedelta
 from typing import Any, Literal
 
@@ -25,6 +26,7 @@ from alma.application.author_profile import apply_author_profile_update
 from alma.core.author_record import OPENALEX_AUTHOR_SELECT, AuthorInstitution, author_from_s2
 from alma.core.db_write import write_section
 from alma.core.fetch_outcome import SourceRequestError, request_json
+from alma.core.sql_helpers import author_row, row_value
 from alma.core.utils import (
     json_dumps_sorted,
     normalize_id_list,
@@ -208,44 +210,37 @@ def reconcile_author_ledger(conn: sqlite3.Connection) -> dict[str, int]:
     return {"retired_unserved": int(retired or 0), "rearmed_old_contract": rearmed}
 
 
-def _row_value(row: sqlite3.Row, key: str) -> Any:
-    try:
-        return row[key]
-    except Exception:
-        return None
-
-
-def _ensure_author_enrichment_status_table(conn: sqlite3.Connection) -> None:
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS author_enrichment_status (
-            author_id TEXT NOT NULL REFERENCES authors(id) ON DELETE CASCADE,
-            source TEXT NOT NULL,
-            purpose TEXT NOT NULL,
-            lookup_key TEXT NOT NULL DEFAULT '',
-            fields_key TEXT NOT NULL DEFAULT '',
-            status TEXT NOT NULL,
-            reason TEXT,
-            fields_requested_json TEXT,
-            fields_filled_json TEXT,
-            attempts INTEGER NOT NULL DEFAULT 0,
-            last_attempt_at TEXT,
-            next_retry_at TEXT,
-            updated_at TEXT NOT NULL,
-            PRIMARY KEY (author_id, source, purpose)
-        )"""
-    )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_author_enrichment_status_lookup "
-        "ON author_enrichment_status(source, purpose, lookup_key, fields_key, status)"
-    )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_author_enrichment_status_retry "
-        "ON author_enrichment_status(source, purpose, status, next_retry_at)"
-    )
+#: The ``author_enrichment_status`` table and its two indexes: one outcome row
+#: per author, source and purpose. The schema bootstrap (``api/deps.py``) and
+#: :func:`ensure_author_hydration_tables` both run these statements.
+AUTHOR_ENRICHMENT_STATUS_DDL = (
+    """CREATE TABLE IF NOT EXISTS author_enrichment_status (
+        author_id TEXT NOT NULL REFERENCES authors(id) ON DELETE CASCADE,
+        source TEXT NOT NULL,
+        purpose TEXT NOT NULL,
+        lookup_key TEXT NOT NULL DEFAULT '',
+        fields_key TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL,
+        reason TEXT,
+        fields_requested_json TEXT,
+        fields_filled_json TEXT,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        last_attempt_at TEXT,
+        next_retry_at TEXT,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (author_id, source, purpose)
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_author_enrichment_status_lookup "
+    "ON author_enrichment_status(source, purpose, lookup_key, fields_key, status)",
+    "CREATE INDEX IF NOT EXISTS idx_author_enrichment_status_retry "
+    "ON author_enrichment_status(source, purpose, status, next_retry_at)",
+)
 
 
 def ensure_author_hydration_tables(conn: sqlite3.Connection) -> None:
-    _ensure_author_enrichment_status_table(conn)
+    """Create the author outcome and affiliation tables when a store lacks them."""
+    for statement in AUTHOR_ENRICHMENT_STATUS_DDL:
+        conn.execute(statement)
     ensure_author_affiliation_evidence_table(conn)
 
 
@@ -263,13 +258,13 @@ def _fields_key(source: str) -> str:
 
 def _lookup_key(source: str, row: sqlite3.Row) -> str:
     if source == OPENALEX_SOURCE:
-        oid = normalize_openalex_id(str(_row_value(row, "openalex_id") or ""))
+        oid = normalize_openalex_id(str(row_value(row, "openalex_id") or ""))
         return f"openalex:{oid.lower()}" if oid else ""
     if source in {ORCID_SOURCE, CROSSREF_SOURCE}:
-        orcid = normalize_orcid(str(_row_value(row, "orcid") or ""))
+        orcid = normalize_orcid(str(row_value(row, "orcid") or ""))
         return f"orcid:{orcid.lower()}" if orcid else ""
     if source == S2_SOURCE:
-        sid = str(_row_value(row, "semantic_scholar_id") or "").strip()
+        sid = str(row_value(row, "semantic_scholar_id") or "").strip()
         return f"s2:{sid}" if sid else ""
     return ""
 
@@ -572,10 +567,6 @@ def _write_institution_evidence(
         ):
             written += 1
     return written
-
-
-def _author_row(conn: sqlite3.Connection, author_id: str) -> sqlite3.Row | None:
-    return conn.execute("SELECT * FROM authors WHERE id = ?", (author_id,)).fetchone()
 
 
 def _hydrate_openalex(conn: sqlite3.Connection, row: sqlite3.Row, purposes: tuple[str, ...]) -> dict[str, Any]:
@@ -997,7 +988,7 @@ def hydrate_author_metadata(
     """
     ensure_author_hydration_tables(conn)
     author_key = str(author_id or "").strip()
-    row = _author_row(conn, author_key)
+    row = author_row(conn, author_key)
     if row is None:
         return {"author_id": author_key, "success": False, "message": "author_not_found"}
     if s2_outcome is None:
@@ -1097,7 +1088,7 @@ def enqueue_pending_author_hydration(
     if priority not in {"high", "low"}:
         raise ValueError("priority must be 'high' or 'low'")
     ensure_author_hydration_tables(conn)
-    row = _author_row(conn, author_id)
+    row = author_row(conn, author_id)
     if row is None:
         return False
     now = _utcnow_iso()
@@ -1300,9 +1291,6 @@ def run_author_metadata_rehydration(
     limit: int,
     force: bool = False,
     target_author_ids: list[str] | tuple[str, ...] | None = None,
-    set_job_status: Callable[..., Any] | None = None,
-    add_job_log: Callable[..., Any] | None = None,
-    is_cancellation_requested: Callable[[str], bool] | None = None,
 ) -> dict[str, Any]:
     """Activity runner for author profile/affiliation hydration.
 
@@ -1312,6 +1300,12 @@ def run_author_metadata_rehydration(
     admin route its full-sweep budget. There is no unbounded mode.
     """
     from alma.api.deps import open_db_connection
+    from alma.api.scheduler import (
+        JobCancelled,
+        add_job_log,
+        is_cancellation_requested,
+        set_job_status,
+    )
 
     conn = open_db_connection()
     close_conn = True
@@ -1327,13 +1321,12 @@ def run_author_metadata_rehydration(
             force=force,
             target_author_ids=target_ids,
         )
-        if add_job_log:
-            add_job_log(
-                jid,
-                "Prepared author hydration ledger",
-                step="prepare",
-                data={"enqueued": enqueued, "limit": bounded_limit, "target_author_ids": target_ids},
-            )
+        add_job_log(
+            jid,
+            "Prepared author hydration ledger",
+            step="prepare",
+            data={"enqueued": enqueued, "limit": bounded_limit, "target_author_ids": target_ids},
+        )
 
         phases = [
             ("openalex", OPENALEX_SOURCE),
@@ -1365,58 +1358,49 @@ def run_author_metadata_rehydration(
             total_candidates += len(rows)
             remaining = max(0, remaining - len(rows))
         processed = 0
-        if set_job_status:
-            set_job_status(
-                jid,
-                status="running",
-                processed=0,
-                total=total_candidates,
-                message=(
-                    f"Hydrating metadata for {total_candidates} author-source candidate(s)"
-                    if not target_ids
-                    else f"Hydrating metadata for {total_candidates} source candidate(s) on {len(target_ids)} target author(s)"
-                ),
-            )
+        set_job_status(
+            jid,
+            status="running",
+            processed=0,
+            total=total_candidates,
+            message=(
+                f"Hydrating metadata for {total_candidates} author-source candidate(s)"
+                if not target_ids
+                else f"Hydrating metadata for {total_candidates} source candidate(s) on {len(target_ids)} target author(s)"
+            ),
+        )
 
         for phase_name, source in phases:
             rows = source_rows[source]
-            if add_job_log:
-                add_job_log(jid, f"{phase_name} phase selected {len(rows)} author(s)", step=f"{phase_name}_phase_prepare")
+            add_job_log(jid, f"{phase_name} phase selected {len(rows)} author(s)", step=f"{phase_name}_phase_prepare")
             # Gather the whole phase's S2 ids and spend ONE request on them,
             # before the per-author loop. At S2's 1 req/s a 200-author phase
             # was 200 seconds of pure round-trip; batched it is one.
             phase_s2_outcome: IdentifierFetchOutcome | None = None
             if source == S2_SOURCE and rows:
                 phase_s2_outcome = prefetch_s2_authors(rows)
-                if add_job_log:
-                    found = len(phase_s2_outcome.rows_by_requested_id)
-                    retry = len(phase_s2_outcome.retryable_ids)
-                    add_job_log(
-                        jid,
-                        (
-                            f"Semantic Scholar: {found} author record(s) in one batch, "
-                            f"{len(phase_s2_outcome.not_found_ids)} not found, {retry} left to retry"
-                        ),
-                        step=f"{phase_name}_phase_prefetch",
-                        level="WARNING" if retry else "INFO",
-                        data={
-                            "authors": len(rows),
-                            "records": found,
-                            "not_found": len(phase_s2_outcome.not_found_ids),
-                            "retryable": retry,
-                            "requests": phase_s2_outcome.request_count,
-                        },
-                    )
+                found = len(phase_s2_outcome.rows_by_requested_id)
+                retry = len(phase_s2_outcome.retryable_ids)
+                add_job_log(
+                    jid,
+                    (
+                        f"Semantic Scholar: {found} author record(s) in one batch, "
+                        f"{len(phase_s2_outcome.not_found_ids)} not found, {retry} left to retry"
+                    ),
+                    step=f"{phase_name}_phase_prefetch",
+                    level="WARNING" if retry else "INFO",
+                    data={
+                        "authors": len(rows),
+                        "records": found,
+                        "not_found": len(phase_s2_outcome.not_found_ids),
+                        "retryable": retry,
+                        "requests": phase_s2_outcome.request_count,
+                    },
+                )
             for row in rows:
-                if is_cancellation_requested and is_cancellation_requested(jid):
-                    if set_job_status:
-                        set_job_status(jid, status="cancelling", message="Cancellation requested")
-                    try:
-                        from alma.api.scheduler import JobCancelled
-
-                        raise JobCancelled()
-                    except ImportError:
-                        raise RuntimeError("Operation cancelled")
+                if is_cancellation_requested(jid):
+                    set_job_status(jid, status="cancelling", message="Cancellation requested")
+                    raise JobCancelled()
                 author_id = str(row["id"])
                 result = hydrate_author_metadata(
                     conn, author_id, sources=(source,), s2_outcome=phase_s2_outcome
@@ -1435,17 +1419,15 @@ def run_author_metadata_rehydration(
                             summary[f"{source}.{purpose}.enriched"] += 1
                         else:
                             summary[f"{source}.{purpose}.unchanged"] += 1
-                if set_job_status:
-                    set_job_status(
-                        jid,
-                        status="running",
-                        processed=processed,
-                        total=total_candidates,
-                        current_author=str(row["name"] or author_id),
-                        message=f"Hydrated {processed}/{total_candidates} author-source candidate(s)",
-                    )
-            if add_job_log:
-                add_job_log(jid, f"{phase_name} phase completed", step=f"{phase_name}_phase_done", data=dict(summary))
+                set_job_status(
+                    jid,
+                    status="running",
+                    processed=processed,
+                    total=total_candidates,
+                    current_author=str(row["name"] or author_id),
+                    message=f"Hydrated {processed}/{total_candidates} author-source candidate(s)",
+                )
+            add_job_log(jid, f"{phase_name} phase completed", step=f"{phase_name}_phase_done", data=dict(summary))
 
         msg = (
             "Author metadata rehydration complete: "
@@ -1456,8 +1438,7 @@ def run_author_metadata_rehydration(
             f"display_changed={summary.get('display.changed', 0)}, "
             f"conflicts={summary.get('display.conflicts', 0)}"
         )
-        if add_job_log:
-            add_job_log(jid, msg, step="done", data=dict(summary))
+        add_job_log(jid, msg, step="done", data=dict(summary))
         return {
             "success": True,
             "message": msg,
@@ -1516,32 +1497,19 @@ def schedule_pending_author_hydration_sweep(
     # fresh follow alongside any other due authors — never skips it.
     operation_key = "authors.rehydrate_metadata"
 
-    def _runner_factory(job_id: str) -> Callable[[], dict[str, Any]]:
-        from alma.api.scheduler import (
-            add_job_log,
-            is_cancellation_requested,
-            set_job_status,
-        )
-
-        def _runner() -> dict[str, Any]:
-            return run_author_metadata_rehydration(
-                job_id,
-                limit=bounded_limit,
-                force=False,
-                target_author_ids=None,  # drain the ledger, not a per-call target set
-                set_job_status=set_job_status,
-                add_job_log=add_job_log,
-                is_cancellation_requested=is_cancellation_requested,
-            )
-
-        return _runner
-
     return schedule_with_envelope(
         operation_key=operation_key,
         job_id_prefix="author_metadata_rehydrate",
         trigger_source=follow_on_trigger(reason, parent_job_id=parent_job_id),
         queued_message=queued_message,
-        runner_factory=_runner_factory,
+        # The ledger is drained, not a per-call target set.
+        runner_factory=lambda job_id: functools.partial(
+            run_author_metadata_rehydration,
+            job_id,
+            limit=bounded_limit,
+            force=False,
+            target_author_ids=None,
+        ),
         parent_job_id=parent_job_id,
         log_message="Auto-queued author metadata hydration",
         log_data={
@@ -1564,7 +1532,7 @@ def schedule_pending_author_hydration_sweep(
 
 
 def list_author_affiliations(conn: sqlite3.Connection, author_id: str) -> dict[str, Any]:
-    row = _author_row(conn, author_id)
+    row = author_row(conn, author_id)
     if row is None:
         return {"author_id": author_id, "found": False, "items": []}
     items = score_affiliation_candidates(conn, author_id)

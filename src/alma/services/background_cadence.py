@@ -20,6 +20,8 @@ import sqlite3
 from dataclasses import dataclass
 from typing import Literal
 
+from alma.discovery.defaults import read_discovery_setting
+
 logger = logging.getLogger(__name__)
 
 
@@ -75,9 +77,9 @@ CADENCES: dict[str, Cadence] = {
     # Ranking calibration and outcome fit: numpy sampling + scipy fit over the corpus.
     "scoring_calibration_refresh": Cadence(unit="hours", default=12),
     # Reference backfill, frontier coupling and S2 vectors (network + DB).
-    "maintain_citation_graph": Cadence(
-        unit="hours", default=24, setting="schedule.graph_maintenance_interval_hours",
-    ),
+    # A constant: an interval of 0 would starve Discovery of new frontier
+    # leads without a word.
+    "maintain_citation_graph": Cadence(unit="hours", default=24),
     # Rebuilds the cached author and feedback signals after your library, ratings or the corpus changed, so a lens
     # refresh does not build them cold (78.6 s on a Pi). A read-only check when nothing changed.
     "warm_taste_caches": Cadence(unit="minutes", default=10),
@@ -100,8 +102,7 @@ def _parse(raw: object, *, minimum: int) -> int | None:
 
 def _read_setting(conn: sqlite3.Connection | None, key: str) -> str | None:
     if conn is not None:
-        row = conn.execute("SELECT value FROM discovery_settings WHERE key = ?", (key,)).fetchone()
-        return None if row is None else str(row[0])
+        return read_discovery_setting(conn, key)
     from alma.api.deps import open_db_connection
 
     own = open_db_connection()

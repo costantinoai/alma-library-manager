@@ -112,29 +112,32 @@ aren't awaiting a decision either.
 ## Landing view and New markers
 
 Feed opens on **Show all**: the complete chronological 60-day record is the
-default, while **New** is an optional time/fetch lens.
+default, while **New** shows the papers the latest refresh brought.
 
-A paper is **New** when any monitor fetched it:
-
-* during the **latest completed Feed refresh**, or
-* during the rolling **last 24 hours**.
-
-These windows are a union. The latest refresh remains represented even when it
-is more than 24 hours old, while papers from other manual or scheduled runs in
-the last day are included too.
+**New** is the latest arrival batch: the papers that first reached the Feed in
+the most recent refresh that brought any. There is no timer. They stay New
+until a later refresh brings new papers; those become New and the older ones
+lose the marker. A refresh that brings no new papers leaves New as it is.
 
 The check is **per-paper**, not per-row. A paper credited to multiple monitors
-may have several `feed_items` rows; if any row matches either window, its single
-Feed card is New. Save, Like, Love, Dislike, or adding the paper to the reading
-list does not change this factual recency marker. Only **Dismiss** hides it.
+may have several `feed_items` rows; it counts from its first arrival, so a
+later monitor match does not make the paper New again. Seeing a card does not
+change New either. Save, Like, Love, Dislike, or adding the paper to the reading list does
+not change New. Only **Dismiss** hides the paper.
 
-The New filter, card and journal-group pills, status endpoint, and sidebar badge
-all use that same predicate, so their paper counts cannot drift. Opening Feed
-does not clear New; papers age out naturally when they are no longer in the
-latest refresh and exceed 24 hours.
+The New filter, card and journal-group pills, status endpoint, sidebar badge and
+Home's carryover all use that same predicate (`feed.new_feed_paper_sql`), so
+their paper counts cannot drift. The New badge on a card stays until the list
+is loaded again.
 
-`POST /feed/seen` remains an owner-review stamp for Home's older carryover
-summary. It does not control Feed's New markers.
+## Seen and left: a skip
+
+A paper whose card you saw and left without any action counts as **skipped**,
+a weak negative verdict (the lowest rung of the verdict ladder; any action you
+take on the paper later replaces it). It is decided at the start of your next
+Feed visit (`POST /feed/seen`), so you can still act on it during the same look.
+Any action counts: Save, Like, Love, Dislike, Dismiss, a rating, a reading-list
+change, or opening the paper.
 
 ## Journal (venue) monitors
 
@@ -180,9 +183,9 @@ Two different bounds apply, and they are not the same:
 
 * **Download bound.** Each refresh pulls up to the monitor's
   `search_limit` (default **15**, per-monitor override allowed) most-recent
-  works published on or after `from_year`, where
-  `from_year = max(current_year − monitor_defaults.recency_years, global
-  fetch year)` and `recency_years` defaults to **2**. Because the sort is
+  works published on or after `current_year − monitor_defaults.recency_years`
+  (default **2** years). The global `from_year` setting governs author fetches
+  only and does not narrow this window. Because the sort is
   `publication_date:desc`, successive refreshes keep pulling the newest works.
 * **Display bound.** The Feed view — Inbox *and* Journals — is bounded to the
   **last 60 days** by publication date (falling back to `fetched_at` when the

@@ -1,7 +1,6 @@
 """Tag merge endpoints: find overlapping tags and fold one into another."""
 
 import logging
-import re
 import sqlite3
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -12,6 +11,7 @@ from alma.api.helpers import raise_internal
 from alma.application import library as library_app
 from alma.core.db_write import run_write_unit
 from alma.core.operations.activity import record_foreground_action
+from alma.core.utils import normalize_text
 
 logger = logging.getLogger(__name__)
 
@@ -44,20 +44,16 @@ class TagMergeRequest(BaseModel):
     target_tag_id: str
 
 
-def _normalize_tag_name(value: str) -> str:
-    return " ".join(re.sub(r"[^a-z0-9\s]+", " ", (value or "").lower()).split())
-
-
 def _token_set(value: str) -> set[str]:
-    normalized = _normalize_tag_name(value)
+    normalized = normalize_text(value)
     if not normalized:
         return set()
     return {part for part in normalized.split(" ") if part}
 
 
 def _merge_pair_score(name_a: str, name_b: str) -> tuple[float, str]:
-    norm_a = _normalize_tag_name(name_a)
-    norm_b = _normalize_tag_name(name_b)
+    norm_a = normalize_text(name_a)
+    norm_b = normalize_text(name_b)
     if not norm_a or not norm_b:
         return (0.0, "")
     if norm_a == norm_b:

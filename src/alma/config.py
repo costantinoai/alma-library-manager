@@ -57,11 +57,13 @@ FROM_YEAR_ALL = "all"
 DEFAULT_SETTINGS: dict[str, Any] = {
     # Forward-only settings schema. Startup runs the matching migrator and
     # validator before any plugin can be consumed.
-    "settings_schema_version": 7,
+    "settings_schema_version": 8,
     "plugins.slack.enabled": False,
-    # Paper-PDF sources (task 81). Off until the user switches them on; the
-    # shadow libraries are a separate, explicit opt-in.
-    "plugins.open_access.enabled": False,
+    # Paper-PDF sources. Open-access finding is on for a new install (free,
+    # legal sources; onboarding shows the choice). An upgrade keeps what a
+    # profile stored. The OpenAlex-content option spends credits and stays off;
+    # the shadow libraries are a separate, explicit opt-in.
+    "plugins.open_access.enabled": True,
     "plugins.open_access.use_openalex_content": False,
     "plugins.shadow_libraries.enabled": False,
     "plugins.shadow_libraries.scihub_mirrors": "",
@@ -90,7 +92,6 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # message with a `bot_id`, so pointing both at one channel is safe. A
     # dedicated channel is simply nicer — digests bury the links you send.
     "slack_inbox_channel": None,
-    "id_resolution_semantic_scholar_enabled": True,
     # Google Scholar scraping is opt-in and OFF by default everywhere (D14):
     # auto AND manual scrape both default False, alongside the openalex backend
     # default above. Scholar serves abstracts/identity some venues hide, but it
@@ -469,11 +470,10 @@ def update_settings(updates: dict[str, Any]) -> None:
     # switch landing together cannot lose each other's keys.
     with _SETTINGS_WRITE_LOCK:
         settings_path = ensure_settings_file()
-        try:
-            with open(settings_path, encoding="utf-8") as f:
-                settings = json.load(f)
-        except Exception:
-            settings = {}
+        # A file that does not parse raises: read as {}, the write below would
+        # replace every setting the user has with only these updates.
+        with open(settings_path, encoding="utf-8") as f:
+            settings = json.load(f)
 
         settings.update(updates)
         _write_settings_file(settings_path, settings)
@@ -489,11 +489,8 @@ def delete_settings_keys(keys: list[str]) -> None:
         return
     with _SETTINGS_WRITE_LOCK:
         settings_path = ensure_settings_file()
-        try:
-            with open(settings_path, encoding="utf-8") as f:
-                settings = json.load(f)
-        except Exception:
-            settings = {}
+        with open(settings_path, encoding="utf-8") as f:
+            settings = json.load(f)
         removed: list[str] = []
         for key in keys:
             if key in settings:
@@ -521,7 +518,9 @@ def migrate_settings_schema() -> None:
     opens anyway is deleted; one naming another file stops startup with the
     ``DB_PATH`` to set, so an upgrade never opens a different, empty database.
     Version 7 folds ``fetch_full_history`` into ``from_year``: a stored ``true``
-    becomes ``from_year: "all"``, and the key is deleted.
+    becomes ``from_year: "all"``, and the key is deleted. Version 8 deletes
+    ``id_resolution_semantic_scholar_enabled``: the identity lookup always asks
+    Semantic Scholar for the author id.
     """
     raw = get_all_settings()
     try:
@@ -635,6 +634,10 @@ def migrate_settings_schema() -> None:
                 update_settings({"from_year": read_year})
         delete_settings_keys(["fetch_full_history"])
         update_settings({"settings_schema_version": 7})
+        version = 7
+    if version == 7:
+        delete_settings_keys(["id_resolution_semantic_scholar_enabled"])
+        update_settings({"settings_schema_version": 8})
 
 
 def activation_setting_key(plugin_id: str) -> str:
@@ -703,12 +706,12 @@ def get_fetch_year() -> int | None:
     Returns:
         int: Year to fetch from (inclusive), or None for full history.
     """
-    from datetime import datetime
+    from alma.core.time import localnow
 
     year = get_setting("from_year")
     if year == FROM_YEAR_ALL:
-        return None if get_backend() == "openalex" else datetime.now().year
-    return year if year is not None else datetime.now().year
+        return None if get_backend() == "openalex" else localnow().year
+    return year if year is not None else localnow().year
 
 
 def get_openalex_email() -> str | None:
@@ -750,13 +753,10 @@ def get_openalex_api_key() -> str | None:
     if raw and raw.strip():
         return raw.strip()
 
-    try:
-        from alma.core.secrets import SECRET_OPENALEX_API_KEY, get_secret
+    from alma.core.secrets import SECRET_OPENALEX_API_KEY, get_secret
 
-        stored = get_secret(SECRET_OPENALEX_API_KEY)
-        return stored if stored else None
-    except Exception:
-        return None
+    stored = get_secret(SECRET_OPENALEX_API_KEY)
+    return stored if stored else None
 
 
 def get_contact_email() -> str | None:
@@ -802,12 +802,9 @@ def get_semantic_scholar_api_key() -> str | None:
     env_key = os.getenv("SEMANTIC_SCHOLAR_API_KEY")
     if env_key:
         return env_key
-    try:
-        from alma.core.secrets import SECRET_SEMANTIC_SCHOLAR_API_KEY, get_secret
+    from alma.core.secrets import SECRET_SEMANTIC_SCHOLAR_API_KEY, get_secret
 
-        return get_secret(SECRET_SEMANTIC_SCHOLAR_API_KEY)
-    except Exception:
-        return None
+    return get_secret(SECRET_SEMANTIC_SCHOLAR_API_KEY)
 
 
 def get_slack_token() -> str | None:
@@ -823,12 +820,9 @@ def get_slack_token() -> str | None:
     token = os.getenv("SLACK_TOKEN") or os.getenv("SLACK_API_TOKEN")
     if token:
         return token
-    try:
-        from alma.core.secrets import SECRET_SLACK_BOT_TOKEN, get_secret
+    from alma.core.secrets import SECRET_SLACK_BOT_TOKEN, get_secret
 
-        return get_secret(SECRET_SLACK_BOT_TOKEN)
-    except Exception:
-        return None
+    return get_secret(SECRET_SLACK_BOT_TOKEN)
 
 
 def get_slack_channel() -> str | None:

@@ -373,31 +373,6 @@ def import_bibtex(
     return result
 
 
-def import_bibtex_file(
-    file_path: str,
-    conn: sqlite3.Connection,
-    collection_name: str | None = None,
-) -> ImportResult:
-    """Import papers from a .bib file.
-
-    Args:
-        file_path: Path to the .bib file.
-        conn: Active SQLite connection.
-        collection_name: Optional collection name for grouping.
-
-    Returns:
-        ImportResult.
-    """
-    try:
-        with open(file_path, encoding="utf-8") as fh:
-            content = fh.read()
-    except Exception as exc:
-        result = ImportResult()
-        result.errors.append(f"Cannot read file: {exc}")
-        return result
-    return import_bibtex(content, conn, collection_name)
-
-
 # ---------------------------------------------------------------------------
 # Zotero import
 # ---------------------------------------------------------------------------
@@ -615,8 +590,12 @@ def import_zotero(
                 "name": cdata.get("name") or "",
                 "parent_key": cdata.get("parentCollection"),
             })
-    except Exception:
-        pass  # non-critical
+    except Exception as exc:
+        # pyzotero's failure set is open (HTTP, auth, its own errors). Items
+        # still import; only their Zotero collection paths are missing.
+        logger.warning(
+            "Zotero collections not read; items import without their collection paths: %s", exc
+        )
     zotero_collection_path_map: dict[str, str] = _build_zotero_collection_paths(
         zotero_collections_meta
     )

@@ -70,14 +70,6 @@ def model_dir() -> Path:
     return Path(os.environ.get(MODEL_DIR_ENV) or DEFAULT_MODEL_DIR)
 
 
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as fh:
-        for block in iter(lambda: fh.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
 def backend_status() -> tuple[bool, str]:
     """``(usable, reason)`` for the ONNX backend. Never raises, never loads the model.
 
@@ -114,7 +106,10 @@ def _check_folder(folder: Path) -> tuple[bool, str]:
             return False, f"{name} is missing in {folder}"
         if name not in expected:
             return False, f"{name} has no checksum in {sums_path}"
-        if _sha256(path) != expected[name]:
+        # Hash the file in the standard library's chunked reader.
+        with path.open("rb") as fh:
+            digest = hashlib.file_digest(fh, "sha256").hexdigest()
+        if digest != expected[name]:
             return False, f"{name} in {folder} does not match its checksum (damaged or replaced file)"
     return True, "ok"
 

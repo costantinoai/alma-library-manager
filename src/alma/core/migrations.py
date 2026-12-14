@@ -62,10 +62,8 @@ logger = logging.getLogger("alma.core.migrations")
 
 
 def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
-    try:
-        rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
-    except sqlite3.OperationalError:
-        return set()
+    # PRAGMA table_info returns no rows for a missing table; an error raises.
+    rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
     return {str(row[1]) for row in rows}
 
 
@@ -124,13 +122,14 @@ def _m_0002_papers_status_relabels(conn: sqlite3.Connection) -> None:
         UPDATE papers
         SET status = 'library',
             added_from = COALESCE(NULLIF(TRIM(added_from), ''), 'import'),
-            added_at = COALESCE(added_at, fetched_at, datetime('now'))
+            added_at = COALESCE(added_at, fetched_at, datetime(?))
         WHERE status = 'tracked'
           AND (
             added_from = 'import'
             OR notes LIKE 'Imported from %'
           )
-        """
+        """,
+        (utcnow().isoformat(),),
     )
     conn.execute("UPDATE papers SET status = 'tracked' WHERE status = 'disliked'")
     # D2 (2026-04-26): collapse the `queued` reading-state into `reading`.
@@ -930,7 +929,10 @@ def _m_0028_alerted_publications_channel(conn: sqlite3.Connection) -> None:
     for row in rows:
         try:
             channels = _json.loads(row[4]) if row[4] else []
-        except Exception:
+        except ValueError:
+            # Unreadable legacy channels: the row moves with the default
+            # channel below, and the warning names it.
+            logger.warning("Legacy alert %s has unreadable channels JSON", row[1])
             channels = []
         channels = [str(c) for c in channels if str(c).strip()] or ["slack"]
         for i, channel in enumerate(channels):
@@ -971,9 +973,10 @@ def _m_0029_venue_monitor_source_id(conn: sqlite3.Connection) -> None:
     for row in rows:
         try:
             config = _json.loads(row[1]) if row[1] else {}
-            if not isinstance(config, dict):
-                config = {}
-        except Exception:
+        except ValueError:
+            logger.warning("Venue monitor %s has unreadable config_json; resolving afresh", row[0])
+            config = {}
+        if not isinstance(config, dict):
             config = {}
         if str(config.get("source_id") or "").strip():
             continue  # already resolved — forward-only shape, leave it be
@@ -1402,11 +1405,11 @@ def _m_0038_rename_paper_signal_feedback_weight(conn: sqlite3.Connection) -> Non
         conn.execute(
             """
             INSERT INTO discovery_settings (key, value, updated_at)
-            VALUES ('paper_signal_weights.feedback_events', ?, CURRENT_TIMESTAMP)
+            VALUES ('paper_signal_weights.feedback_events', ?, datetime(?))
             ON CONFLICT(key) DO UPDATE SET
                 value = excluded.value, updated_at = excluded.updated_at
             """,
-            (row[0],),
+            (row[0], utcnow().isoformat()),
         )
     conn.execute("DELETE FROM discovery_settings WHERE key = 'paper_signal_weights.signal_lab'")
 
@@ -1596,9 +1599,9 @@ def _m_0062_discovery_lane_deadline_180(conn: sqlite3.Connection) -> None:
     """Give local retrieval three minutes on installs still using the 60 s default.
 
     On a Raspberry Pi under load the graph and offline-frontier lanes took 70-120 s
-    and were dropped at 60 s (117 Pi runs 2 and 3); owner 2026-11-28: lanes are not
-    dropped, the limit is longer. Only the exact old default moves; a value the
-    user chose stays. Fresh databases get 180 from ``DISCOVERY_SETTINGS_DEFAULTS``.
+    and were dropped at 60 s, so the limit is longer: lanes are not dropped.
+    Only the exact old default moves; a value the user chose stays. Fresh
+    databases get 180 from ``DISCOVERY_SETTINGS_DEFAULTS``.
     """
     if not table_exists(conn, "discovery_settings"):
         return
@@ -2434,6 +2437,322 @@ def _m_0077_drop_monitor_search_knobs(conn: sqlite3.Connection) -> None:
                   OR json_type(config_json, '$.semantic_scholar_enabled') IS NOT NULL)""")
 
 
+#: The learned ranking weights of each Discovery unit (ledger 132): one row per
+#: lens and unit ('' = the lens's lens-wide cards). Migration 78 creates it and
+#: migration 94 drops it with the learner.
+DISCOVERY_WEIGHT_STATE_DDL = """CREATE TABLE IF NOT EXISTS discovery_weight_state (
+    lens_id TEXT NOT NULL REFERENCES discovery_lenses(id) ON DELETE CASCADE,
+    unit TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    baseline_key TEXT NOT NULL,
+    offsets TEXT NOT NULL DEFAULT '{}',
+    deployed_at TEXT,
+    fit_evidence TEXT NOT NULL DEFAULT '[]',
+    candidate TEXT,
+    evidence_since TEXT,
+    checked_until TEXT,
+    fit_works INTEGER NOT NULL DEFAULT 0,
+    decision TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (lens_id, unit)
+)"""
+
+
+def _m_0078_discovery_weight_state(conn: sqlite3.Connection) -> None:
+    """Add the durable state of the adaptive family-weight learner (ledger 132).
+
+    A new table and nothing else: every unit starts with no row, which is the
+    configured baseline, so existing decks and scores are unchanged.
+    """
+    conn.execute(DISCOVERY_WEIGHT_STATE_DDL)
+
+
+def _m_0079_drop_branches_temperature(conn: sqlite3.Connection) -> None:
+    """Delete the stored global ``branches.temperature``; the Recommendation Mode sets it now.
+
+    The branch spread is the mode's (``mode_policy``), or a lens's own
+    Temperature. A Reset used to store the old default, so the row may exist,
+    and no code reads it.
+    """
+    if not table_exists(conn, "discovery_settings"):
+        return
+    conn.execute("DELETE FROM discovery_settings WHERE key = 'branches.temperature'")
+
+
+def _m_0080_drop_branch_query_variants(conn: sqlite3.Connection) -> None:
+    """Delete the stored ``branches.query_core_variants`` and ``query_explore_variants``.
+
+    How many queries a branch writes is now the planner's own constant
+    (``seed_profile.BRANCH_CORE_QUERIES``, ``BRANCH_EXPLORE_QUERIES``): the
+    sliders went, and a stored value no code reads is removed.
+    """
+    if not table_exists(conn, "discovery_settings"):
+        return
+    conn.execute(
+        "DELETE FROM discovery_settings "
+        "WHERE key IN ('branches.query_core_variants', 'branches.query_explore_variants')"
+    )
+
+
+def _m_0081_feed_items_seen(conn: sqlite3.Connection) -> None:
+    """``feed_items.seen_at`` and ``skip_checked_at``: Feed New is "not seen yet".
+
+    A Feed paper leaves New only when its card has been on
+    screen (``observations.record_impressions``), and a seen paper with no
+    action is a skip, decided once at the next Feed visit (``skip_checked_at``).
+    Before this, nothing recorded what was seen. The last Feed visit
+    (``feed.last_seen_at``) is the best record there is: every row fetched by
+    then was in the Feed the user last opened, so it is marked seen and its
+    skip decided (no skip: it was never observed). Rows fetched after it stay
+    New. Without a recorded visit nothing is marked.
+    """
+    from alma.application.feed import FEED_LAST_SEEN_KEY
+
+    _add_columns(conn, "feed_items", {"seen_at": "TEXT", "skip_checked_at": "TEXT"})
+    if not table_exists(conn, "feed_items") or not table_exists(conn, "discovery_settings"):
+        return
+    row = conn.execute(
+        "SELECT value FROM discovery_settings WHERE key = ?", (FEED_LAST_SEEN_KEY,)
+    ).fetchone()
+    stamp = str((row[0] if row else "") or "").strip()
+    if not stamp:
+        return
+    conn.execute(
+        """
+        UPDATE feed_items SET seen_at = ?, skip_checked_at = ?
+        WHERE seen_at IS NULL
+          AND substr(replace(fetched_at, ' ', 'T'), 1, 19) <= substr(replace(?, ' ', 'T'), 1, 19)
+        """,
+        (stamp, stamp, stamp),
+    )
+
+
+def _m_0082_drop_lens_temperature(conn: sqlite3.Connection) -> None:
+    """Delete each lens's stored ``branch_controls.temperature``; the mode sets the spread.
+
+    The global Recommendation Mode is the one control of how far Discovery
+    wanders; no code reads a lens's value.
+    """
+    if not table_exists(conn, "discovery_lenses"):
+        return
+    conn.execute("""UPDATE discovery_lenses
+           SET branch_controls = json_remove(branch_controls, '$.temperature')
+           WHERE json_valid(branch_controls)
+             AND json_type(branch_controls, '$.temperature') IS NOT NULL""")
+
+
+def _m_0083_boost_into_pin(conn: sqlite3.Connection) -> None:
+    """Turn each lens's boosted branches into pinned ones; Boost is gone.
+
+    Boost was Pin one sort place lower: both kept a branch ahead of normal
+    ones and out of auto-rotate and auto-mute, and neither added budget. A pin
+    keeps that behaviour; only the order among the pinned branches changes. A
+    muted branch stays muted, the same rule the controls normalisation applies.
+    """
+    if not table_exists(conn, "discovery_lenses"):
+        return
+    rows = conn.execute(
+        """SELECT id, branch_controls FROM discovery_lenses
+           WHERE json_valid(branch_controls)
+             AND json_type(branch_controls, '$.boosted') IS NOT NULL"""
+    ).fetchall()
+    for lens_id, raw in rows:
+        controls = json.loads(raw)
+        boosted = controls.pop("boosted") or []
+        muted = set(controls.get("muted") or [])
+        pinned = list(controls.get("pinned") or [])
+        controls["pinned"] = pinned + [
+            branch_id for branch_id in dict.fromkeys(boosted)
+            if branch_id not in muted and branch_id not in pinned
+        ]
+        conn.execute(
+            "UPDATE discovery_lenses SET branch_controls = ? WHERE id = ?",
+            (json.dumps(controls), lens_id),
+        )
+
+
+def _m_0084_drop_custom_directions(conn: sqlite3.Connection) -> None:
+    """Delete each lens's stored ``branch_controls.custom_directions``; nothing makes one now.
+
+    Adopted map regions came from the map, which left with D24, and the panel
+    could only remove them. Their readers in
+    vector and lexical retrieval went with them, so a stored value is dead.
+    """
+    if not table_exists(conn, "discovery_lenses"):
+        return
+    conn.execute("""UPDATE discovery_lenses
+           SET branch_controls = json_remove(branch_controls, '$.custom_directions')
+           WHERE json_valid(branch_controls)
+             AND json_type(branch_controls, '$.custom_directions') IS NOT NULL""")
+
+
+def _m_0085_drop_lens_preference_profile(conn: sqlite3.Connection) -> None:
+    """Drop ``discovery_lenses.preference_profile``: no code reads or writes it (PL13).
+
+    The preference profile lives in ``preference_profiles`` and the derived
+    cache; this per-lens column was never filled.
+    """
+    if not table_exists(conn, "discovery_lenses"):
+        return
+    if "preference_profile" in _table_columns(conn, "discovery_lenses"):
+        conn.execute("ALTER TABLE discovery_lenses DROP COLUMN preference_profile")
+
+
+def _m_0086_drop_settings_made_constant(conn: sqlite3.Connection) -> None:
+    """Delete eight stored Discovery settings; each is a constant in its owner now.
+
+    Candidates per Discover-similar strategy,
+    the recency window, the branch ceiling, the active branches per refresh,
+    the monitor search temperature, the Semantic Scholar bulk switch, the
+    citation graph interval and the similarity cache age. Their controls went,
+    and a stored value no code reads is removed.
+    """
+    if not table_exists(conn, "discovery_settings"):
+        return
+    conn.execute(
+        """DELETE FROM discovery_settings WHERE key IN (
+               'limits.max_candidates_per_strategy',
+               'limits.recency_window_years',
+               'branches.max_clusters',
+               'branches.max_active_for_retrieval',
+               'monitor_defaults.search_temperature',
+               'monitor_defaults.semantic_scholar_bulk',
+               'schedule.graph_maintenance_interval_hours',
+               'cache.similarity_ttl_hours'
+           )"""
+    )
+
+
+def _m_0087_drop_core_source_switches(conn: sqlite3.Connection) -> None:
+    """Delete the stored OpenAlex, Semantic Scholar and Crossref switches; they are always on.
+
+    D27 amendment rule 3: the core sources have no on/off switch. External
+    network access still stops every source.
+    """
+    if not table_exists(conn, "discovery_settings"):
+        return
+    conn.execute(
+        """DELETE FROM discovery_settings WHERE key IN (
+               'sources.openalex.enabled',
+               'sources.semantic_scholar.enabled',
+               'sources.crossref.enabled'
+           )"""
+    )
+
+
+def _m_0088_drop_ai_python_env(conn: sqlite3.Connection) -> None:
+    """Delete the stored ``ai.python_env_type`` and ``ai.python_env_path``.
+
+    The AI imports come from the backend's own Python: the selector that put another interpreter's
+    site-packages on ``sys.path`` is gone, and no code reads the two keys.
+    """
+    if not table_exists(conn, "discovery_settings"):
+        return
+    conn.execute(
+        "DELETE FROM discovery_settings WHERE key IN ('ai.python_env_type', 'ai.python_env_path')"
+    )
+
+
+def _m_0089_drop_preprint_server_switches(conn: sqlite3.Connection) -> None:
+    """Delete the stored arXiv and bioRxiv switches; "Include preprints" decides.
+
+    One switch, ``monitor_defaults.include_preprints``, says whether the
+    preprint servers are asked, by Feed monitors and Discovery alike; no code
+    reads the two per-server keys.
+    """
+    if not table_exists(conn, "discovery_settings"):
+        return
+    conn.execute(
+        "DELETE FROM discovery_settings "
+        "WHERE key IN ('sources.arxiv.enabled', 'sources.biorxiv.enabled')"
+    )
+
+
+def _m_0090_auto_repair_master(conn: sqlite3.Connection) -> None:
+    """Fold the per-task auto-repair switches into "Keep my data repaired".
+
+    ``maintenance.auto_repair_enabled`` starts on when any task was on. A task
+    whose stored ``maintenance.<key>.auto_enabled`` equals the master loses
+    the row and follows the master; one that differs keeps it as its
+    override, which beats the master.
+    """
+    if not table_exists(conn, "discovery_settings"):
+        return
+    rows = conn.execute(
+        "SELECT key, value FROM discovery_settings "
+        "WHERE key LIKE 'maintenance.%.auto_enabled'"
+    ).fetchall()
+    if not rows:
+        return
+    stored = {
+        str(key): str(value or "").strip().lower() in {"1", "true", "yes", "on"}
+        for key, value in rows
+    }
+    master = any(stored.values())
+    conn.execute(
+        """
+        INSERT INTO discovery_settings (key, value, updated_at)
+        VALUES ('maintenance.auto_repair_enabled', ?, datetime(?))
+        ON CONFLICT(key) DO UPDATE SET
+            value = excluded.value, updated_at = excluded.updated_at
+        """,
+        ("true" if master else "false", utcnow().isoformat()),
+    )
+    conn.executemany(
+        "DELETE FROM discovery_settings WHERE key = ?",
+        [(key,) for key, on in stored.items() if on == master],
+    )
+
+
+def _m_0091_drop_lane_deadline_setting(conn: sqlite3.Connection) -> None:
+    """Delete the stored ``limits.lane_deadline_seconds``; the lane cap is a constant.
+
+    ``discovery.LANE_DEADLINE_S`` (300 s) is the one value; no code reads the key.
+    """
+    if not table_exists(conn, "discovery_settings"):
+        return
+    conn.execute("DELETE FROM discovery_settings WHERE key = 'limits.lane_deadline_seconds'")
+
+
+def _m_0092_drop_topic_author_weights(conn: sqlite3.Connection) -> None:
+    """Delete the stored Topic and Author weights; the ranker has no such families.
+
+    Both families sat at weight 0 by default and were removed from Discovery
+    ranking (ranker v17), so a stored ``weights.topic_score`` or
+    ``weights.author_affinity`` is a value no code reads.
+    """
+    if not table_exists(conn, "discovery_settings"):
+        return
+    conn.execute(
+        "DELETE FROM discovery_settings "
+        "WHERE key IN ('weights.topic_score', 'weights.author_affinity')"
+    )
+
+
+def _m_0093_drop_ranking_exploration_flag(conn: sqlite3.Connection) -> None:
+    """Drop ``discovery_ranking_candidates.exploration``; no card is drawn at random.
+
+    Every edge slot of a deck is ranked now (slate policy edge-share-fixed-v2),
+    so the flag that marked a randomly drawn card would be 0 on every new row.
+    An earlier draw stays readable from the row's ``inclusion_probability``
+    (below 1 for a drawn card).
+    """
+    if "exploration" in _table_columns(conn, "discovery_ranking_candidates"):
+        conn.execute("ALTER TABLE discovery_ranking_candidates DROP COLUMN exploration")
+
+
+def _m_0094_drop_discovery_weight_state(conn: sqlite3.Connection) -> None:
+    """Drop ``discovery_weight_state``; Discovery ranks with the configured weights only.
+
+    The per-branch weight learner (ledger 132) is removed: in the simulator
+    grid it never deployed a weight change, so every lens already ranked with
+    the configured weights. Its table held the learner's own state and nothing
+    else reads it. A database that never had it skips the step.
+    """
+    conn.execute("DROP TABLE IF EXISTS discovery_weight_state")
+
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "papers_columns", _m_0001_papers_columns),
     (2, "papers_status_relabels", _m_0002_papers_status_relabels),
@@ -2512,6 +2831,23 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (75, "drop_s2_vector_request_batch_size", _m_0075_drop_s2_vector_request_batch_size),
     (76, "drop_health_snapshot_interval_setting", _m_0076_drop_health_snapshot_interval_setting),
     (77, "drop_monitor_search_knobs", _m_0077_drop_monitor_search_knobs),
+    (78, "discovery_weight_state", _m_0078_discovery_weight_state),
+    (79, "drop_branches_temperature", _m_0079_drop_branches_temperature),
+    (80, "drop_branch_query_variants", _m_0080_drop_branch_query_variants),
+    (81, "feed_items_seen", _m_0081_feed_items_seen),
+    (82, "drop_lens_temperature", _m_0082_drop_lens_temperature),
+    (83, "boost_into_pin", _m_0083_boost_into_pin),
+    (84, "drop_custom_directions", _m_0084_drop_custom_directions),
+    (85, "drop_lens_preference_profile", _m_0085_drop_lens_preference_profile),
+    (86, "drop_settings_made_constant", _m_0086_drop_settings_made_constant),
+    (87, "drop_core_source_switches", _m_0087_drop_core_source_switches),
+    (88, "drop_ai_python_env", _m_0088_drop_ai_python_env),
+    (89, "drop_preprint_server_switches", _m_0089_drop_preprint_server_switches),
+    (90, "auto_repair_master", _m_0090_auto_repair_master),
+    (91, "drop_lane_deadline_setting", _m_0091_drop_lane_deadline_setting),
+    (92, "drop_topic_author_weights", _m_0092_drop_topic_author_weights),
+    (93, "drop_ranking_exploration_flag", _m_0093_drop_ranking_exploration_flag),
+    (94, "drop_discovery_weight_state", _m_0094_drop_discovery_weight_state),
 ]
 
 #: The schema version a fully-migrated (or freshly-bootstrapped) DB carries.

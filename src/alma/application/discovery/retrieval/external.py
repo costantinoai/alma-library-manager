@@ -7,7 +7,8 @@ from collections import Counter, defaultdict, deque
 from itertools import chain, islice, zip_longest
 from typing import Any
 
-from alma.core.settings_helpers import setting_int
+from alma.core.utils import lower_collapsed
+from alma.discovery.defaults import MAX_LENS_BRANCHES, read_discovery_settings
 
 from ..frontier import (
     build_lean_frontier_index,
@@ -15,11 +16,9 @@ from ..frontier import (
     read_back_frontier_hits,
     search_frontier,
 )
-from ..lens_crud import (
-    _resolve_lens_branch_controls,
-    read_settings,
-)
+from ..lens_crud import _resolve_lens_branch_controls
 from ..seed_profile import (
+    BRANCH_EXPLORE_QUERIES,
     _build_recent_win_queries,
     _candidate_negative_preference_penalty,
     _negative_preference_context,
@@ -29,7 +28,6 @@ from ..seed_profile import (
     _top_negative_terms,
     _top_preferred_authors,
     _top_profile_terms,
-    lens_branch_cap,
     resolve_lens_branches,
 )
 from ._common import FAMILY_TASTE, attach_hits, candidate_dedup_key
@@ -37,6 +35,11 @@ from .vector import _PROBE_SHARE_DIVISOR
 
 #: The queue of hits no branch asked for: taste topics, recent wins, authors, venues.
 _LENS_WIDE_QUEUE = ""
+
+#: Active branches that run external searches per refresh, pinned ones first
+#: (probing branches run beside them). A constant: no lens has more than six
+#: branches, so a larger value would do nothing.
+MAX_ACTIVE_BRANCHES_FOR_RETRIEVAL = 4
 
 
 def _queue_of_searches(hits_by_search: dict[str, list[tuple[float, dict]]]) -> deque[dict]:
@@ -172,16 +175,10 @@ def _retrieve_external_channel(
             **taste_summary,
         }
 
-    settings = read_settings(db)
+    settings = read_discovery_settings(db)
     controls = _resolve_lens_branch_controls(lens)
-    temperature = _resolve_branch_temperature(
-        settings,
-        controls.get("temperature"),
-    )
-    resolution = _resolve_branch_resolution(
-        controls.get("resolution"),
-        settings,
-    )
+    temperature = _resolve_branch_temperature(settings)
+    resolution = _resolve_branch_resolution(controls.get("resolution"))
 
     runs: list[tuple[str, str, list[dict], dict[str, Any]]] = []
     branches = (
@@ -191,17 +188,11 @@ def _retrieve_external_channel(
             db,
             lens,
             seeds,
-            max_branches=lens_branch_cap(settings),
-            temperature=temperature,
+            max_branches=MAX_LENS_BRANCHES,
             resolution=resolution,
         ).branches
     )
-    # Branch Studio's knobs are user-facing sliders persisted through
-    # `PUT /discovery/settings`. Hard-coding their default values here made the
-    # sliders inert — the UI claimed control it did not have.
-    max_active = setting_int(settings, "branches.max_active_for_retrieval", 4, 1, 12)
-    core_variants = setting_int(settings, "branches.query_core_variants", 2, 1, 4)
-    explore_variants = setting_int(settings, "branches.query_explore_variants", 2, 1, 4)
+    max_active = MAX_ACTIVE_BRANCHES_FOR_RETRIEVAL
 
     active_branches = [item for item in branches if item.get("is_active")]
     # Probing branches sit outside the cap: behind four active ones they would
@@ -212,8 +203,8 @@ def _retrieve_external_channel(
         plan = _plan_branch_queries_deterministic(
             branch,
             temperature=temperature,
-            max_core=core_variants,
-            max_explore=1 if probing else explore_variants,
+            # A probing branch tries one explore query and no core query.
+            max_explore=1 if probing else BRANCH_EXPLORE_QUERIES,
         )
         for mode, queries in (
             ("branch_core", [] if probing else plan.get("core_queries") or []),
@@ -259,7 +250,7 @@ def _retrieve_external_channel(
         )
 
     for author, _weight in preferred_authors:
-        author_key = " ".join(author.lower().split())
+        author_key = lower_collapsed(author)
         matched = list(
             islice(
                 (
@@ -267,7 +258,7 @@ def _retrieve_external_channel(
                     for row in frontier_search
                     if author_key
                     and author_key
-                    in " ".join(str(row.candidate.get("authors") or "").lower().split())
+                    in lower_collapsed(row.candidate.get("authors"))
                 ),
                 max(8, limit // 2),
             )
@@ -275,7 +266,7 @@ def _retrieve_external_channel(
         runs.append(("taste_author", author, matched, {}))
 
     for venue, _weight in preferred_venues:
-        venue_key = " ".join(venue.lower().split())
+        venue_key = lower_collapsed(venue)
         matched = list(
             islice(
                 (
@@ -283,7 +274,7 @@ def _retrieve_external_channel(
                     for row in frontier_search
                     if venue_key
                     and venue_key
-                    in " ".join(str(row.candidate.get("journal") or "").lower().split())
+                    in lower_collapsed(row.candidate.get("journal"))
                 ),
                 max(8, limit // 2),
             )

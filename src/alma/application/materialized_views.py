@@ -40,6 +40,7 @@ from typing import Any
 
 from alma.core.db_write import commit_unless_gated, gate_held_by_current_thread, run_write_unit
 from alma.core.redaction import redact_sensitive_text
+from alma.core.sql_helpers import is_missing_table
 from alma.core.time import utcnow
 
 logger = logging.getLogger(__name__)
@@ -155,7 +156,7 @@ def _compute_fingerprint(conn: sqlite3.Connection, view: View) -> str:
     try:
         row = conn.execute(view.fingerprint_sql).fetchone()
         extra = view.fingerprint_extra(conn) if view.fingerprint_extra else None
-    except Exception as exc:  # noqa: BLE001 — surface root cause via fingerprint
+    except Exception as exc:  # surface root cause via fingerprint
         logger.warning(
             "materialized_views: fingerprint failed for %s: %s",
             view.key,
@@ -177,15 +178,6 @@ def _compute_fingerprint(conn: sqlite3.Connection, view: View) -> str:
 # ---------------------------------------------------------------------------
 # Cache row I/O
 # ---------------------------------------------------------------------------
-
-
-def _is_missing_table(exc: sqlite3.Error) -> bool:
-    """True only for a genuinely absent `materialized_views` table.
-
-    The ONE failure that legitimately means "no cache yet". Every other SQLite
-    error means the store could not answer, which is a different fact and must
-    never be rendered as an empty result."""
-    return "no such table" in str(exc).lower()
 
 
 def _read_row(conn: sqlite3.Connection, view_key: str) -> dict | None:
@@ -212,7 +204,7 @@ def _read_row(conn: sqlite3.Connection, view_key: str) -> dict | None:
             (view_key,),
         ).fetchone()
     except sqlite3.Error as exc:
-        if _is_missing_table(exc):
+        if is_missing_table(exc):
             # Schema init should always have created it; treat a genuinely
             # absent table as "no cache yet", but never silently.
             logger.warning(
@@ -433,7 +425,7 @@ def stored_version(conn: sqlite3.Connection, view_key: str) -> dict[str, Any] | 
         # Same contract as `_read_row`: a failed read is not "nothing stored".
         # This one gates conditional serves, so swallowing it silently turned a
         # broken store into "no validator" — a full re-serve on every request.
-        if _is_missing_table(exc):
+        if is_missing_table(exc):
             logger.warning(
                 "materialized_views: cache table missing while reading version of %s: %s",
                 view_key,
@@ -448,57 +440,6 @@ def stored_version(conn: sqlite3.Connection, view_key: str) -> dict[str, Any] | 
         "computed_at": str(row["computed_at"] or ""),
         "compute_ms": int(row["compute_ms"] or 0),
         "build_status": str(row["build_status"] or ""),
-    }
-
-
-def invalidate(conn: sqlite3.Connection, view_key: str) -> None:
-    """Delete the stored row for ``view_key`` so ``get_stored`` returns ``None``.
-
-    The row-lifecycle complement to ``_write_row``: callers that destroy a
-    view's *inputs* (e.g. a purge deleting every source row) must also
-    drop the derived payload in the SAME transaction, because consumers on
-    the ``get_stored`` path never check the fingerprint (task 50 ownership
-    split) and would keep serving the stale artifact until an unrelated
-    rebuild happened to land.
-
-    Caller owns the transaction — this is designed to run inside the same
-    ``run_write_unit`` as the input deletion, so evidence and derived
-    artifact vanish atomically. Standalone invalidations acquire the central
-    writer gate themselves. Unknown or
-    never-built ``view_key`` is a no-op (idempotent); the key is still
-    resolved through the registry so a typo fails loudly instead of
-    silently no-opping forever.
-    """
-    get_view(view_key)  # loud KeyError on unregistered keys
-
-    def _delete() -> None:
-        try:
-            conn.execute("DELETE FROM materialized_views WHERE view_key = ?", (view_key,))
-        except sqlite3.Error as exc:
-            if _is_missing_table(exc):
-                # Table missing — nothing stored, nothing to invalidate.
-                return
-            # A failed invalidation must NOT look like a successful one: the caller
-            # is destroying this view's inputs, and a surviving payload would be
-            # served as current forever.
-            raise MaterializedViewReadError(view_key, exc) from exc
-
-    if gate_held_by_current_thread():
-        _delete()
-        commit_unless_gated(conn, label="materialized_views.invalidate")
-    else:
-        run_write_unit(conn, _delete, label="materialized_views.invalidate")
-
-
-def stored_meta(conn: sqlite3.Connection, view_key: str) -> dict[str, Any] | None:
-    """Row metadata (no payload decode) for freshness decisions: ``computed_at``
-    + ``fingerprint``, or ``None`` when the view has never been built."""
-    row = _read_row(conn, view_key)
-    if row is None:
-        return None
-    return {
-        "computed_at": str(row.get("computed_at") or ""),
-        "fingerprint": str(row.get("fingerprint") or ""),
     }
 
 
@@ -606,7 +547,7 @@ def request_refresh_after_write(conn: sqlite3.Connection, view_key: str, *, labe
             job_id = request_refresh(probe, view_key)
             if job_id:
                 logger.info("materialized_views: %s requested a refresh of %s (%s)", label, view_key, job_id)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             logger.warning("materialized_views: %s could not request a refresh of %s: %s", label, view_key, exc)
         finally:
             probe.close()
@@ -630,8 +571,9 @@ def enqueue_rebuild(view_key: str) -> str | None:
     finally:
         try:
             conn.close()
-        except Exception:
-            pass
+        except sqlite3.Error as exc:
+            # The rebuild is already queued; a failed close leaks one connection only.
+            logger.warning("Materialized view %s: closing the enqueue connection failed: %s", view_key, exc)
 
 
 # ---------------------------------------------------------------------------
@@ -665,6 +607,21 @@ def read_variant_row(conn: sqlite3.Connection, variant_key: str) -> dict | None:
     return _read_row(conn, variant_key)
 
 
+@dataclass(frozen=True)
+class VariantRequest:
+    """What a variant request found: the fresh payload, or the build's job.
+
+    ``payload`` is the cached variant when it is fresh, else ``None``.
+    ``job_id`` names the build this request started or joined, else ``None``
+    (a fresh hit, or a build held back by ``may_enqueue``). The caller reads
+    the job from here; it never looks the job up again, because by then the
+    build may have ended.
+    """
+
+    payload: dict | None
+    job_id: str | None
+
+
 def get_or_enqueue_variant(
     conn: sqlite3.Connection,
     *,
@@ -674,14 +631,14 @@ def get_or_enqueue_variant(
     is_fresh: Callable[[str], bool],
     job_label: str,
     may_enqueue: Callable[[], bool] | None = None,
-) -> dict | None:
+) -> VariantRequest:
     """Cached variant read that NEVER builds inline.
 
     Task 50 M1 — a variant build is a full re-cluster/re-layout (the >200 s
     author-network case), so a GET must not run it in-request. A fresh cached
     row is returned as before; a miss enqueues ONE background build (deduped on
-    the variant key) and returns ``None`` so the route can answer 202
-    ``{status: 'building'}`` and the client polls. ``make_fingerprint`` takes
+    the variant key) and returns its job id with no payload, so the route can
+    answer 202 ``{status: 'building'}`` and the client polls. ``make_fingerprint`` takes
     the build connection (the request connection is gone by the time the job
     runs).
 
@@ -705,12 +662,15 @@ def get_or_enqueue_variant(
         if row is not None:
             cached = _decode_payload(row.get("payload"))
             if cached is not None and is_fresh(str(row.get("fingerprint") or "")):
-                return cached
+                return VariantRequest(payload=cached, job_id=None)
 
-        if find_active_job(operation_key) is not None:
-            return None  # already building — client keeps polling
+        active = find_active_job(operation_key)
+        if active is not None:
+            # Already building: the client keeps polling that job.
+            return VariantRequest(payload=None, job_id=str(active.get("job_id") or "") or None)
         if may_enqueue is not None and not may_enqueue():
-            return None  # something heavier is fitting; the next poll retries
+            # Something heavier is fitting; the next poll retries.
+            return VariantRequest(payload=None, job_id=None)
 
         job_id = f"materialize_variant_{uuid.uuid4().hex[:8]}"
         set_job_status(
@@ -745,8 +705,9 @@ def get_or_enqueue_variant(
         finally:
             try:
                 runner_conn.close()
-            except Exception:
-                pass
+            except sqlite3.Error as exc:
+                # The build already ended; a failed close leaks one connection only.
+                logger.warning("Materialized view build: closing its connection failed: %s", exc)
 
     try:
         if schedule_immediate(job_id, _runner) is False:
@@ -763,7 +724,7 @@ def get_or_enqueue_variant(
             error=str(exc),
         )
         raise
-    return None
+    return VariantRequest(payload=None, job_id=job_id)
 
 
 def persist_variant_payload(
@@ -825,8 +786,9 @@ def _prune_variant_rows(conn: sqlite3.Connection, base_view_key: str, *, keep: i
             (pattern, pattern, int(keep)),
         )
         commit_unless_gated(conn, label="materialized_views._prune_variant_rows")
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
 
 
 # ---------------------------------------------------------------------------
@@ -932,7 +894,7 @@ def _run_build(
 
     try:
         run_write_unit(conn, _persist, label=f"mv.publish:{view.key}")
-    except Exception:  # noqa: BLE001 — see `require_persist`
+    except Exception:  # see `require_persist`
         logger.exception("materialized_views: failed to persist payload for %s", view.key)
         if require_persist:
             raise
@@ -987,8 +949,9 @@ def _enqueue_rebuild_internal(
         finally:
             try:
                 runner_conn.close()
-            except Exception:
-                pass
+            except sqlite3.Error as exc:
+                # The build already ended; a failed close leaks one connection only.
+                logger.warning("Materialized view build: closing its connection failed: %s", exc)
 
     def _runner_for(job_id: str):
         # Marked before the hand-off: the runner clears the marker when it ends.

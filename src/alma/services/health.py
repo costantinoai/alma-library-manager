@@ -32,13 +32,13 @@ import logging
 import sqlite3
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from typing import Any
 
 from alma.ai.graph_versions import with_version
 from alma.application import materialized_views as mv
 from alma.core.paper_groups import PAPER_GROUP_DEFECT_KEYS
 from alma.core.paper_tiers import maintained_paper_sql
+from alma.core.time import utcnow_aware
 from alma.services.s2_dispatch import s2_passed_clocks_sql
 
 logger = logging.getLogger(__name__)
@@ -113,7 +113,7 @@ def _safe_assess(label: str, fn: Callable[[], Any]) -> tuple[Any, AssessorOutcom
     """
     try:
         return fn(), AssessorOutcome(label)
-    except Exception as exc:  # noqa: BLE001 — deliberately broad: ANY failure must be loud, not silent
+    except Exception as exc:  # deliberately broad: ANY failure must be loud, not silent
         logger.error("health assessor %r failed: %s", label, exc, exc_info=True)
         return None, AssessorOutcome.failed(label, f"{type(exc).__name__}: {exc}")
 
@@ -824,7 +824,7 @@ def embedding_coverage(
             (model,),
         ).fetchone()
         emb_count = int((emb["c"] if emb else 0) or 0)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # reported as the typed `error` field below
         logger.error("embedding_coverage: embedding count failed: %s", exc, exc_info=True)
         model = ""
         emb_count = 0
@@ -834,7 +834,7 @@ def embedding_coverage(
             f"SELECT COUNT(*) AS c FROM papers p WHERE {maintained_paper_sql('p')}"
         ).fetchone()
         pub_count = int((pub["c"] if pub else 0) or 0)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # reported as the typed `error` field below
         logger.error("embedding_coverage: paper count failed: %s", exc, exc_info=True)
         pub_count = 0
         error = "paper count failed"
@@ -1394,7 +1394,7 @@ def assess_corpus(conn: sqlite3.Connection) -> dict[str, Any]:
         by_severity[d["severity"]] = by_severity.get(d["severity"], 0) + 1
 
     return {
-        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "generated_at": utcnow_aware().isoformat(),
         "totals": {
             "papers_total": papers_total,
             "with_openalex_id": int(enr.get("with_openalex_id") or 0),
@@ -1455,15 +1455,21 @@ _HEALTH_CORPUS_FINGERPRINT_SQL = f"""
          JOIN papers p ON p.id = pe.paper_id WHERE {maintained_paper_sql('p')}),
       (SELECT COUNT(*) FROM publication_embedding_fetch_status),
       (SELECT COALESCE(MAX(updated_at),'') FROM publication_embedding_fetch_status),
-      (SELECT COALESCE(MAX(value),'') FROM discovery_settings WHERE key LIKE '%embedding_model%'),
-      {s2_passed_clocks_sql()}
+      (SELECT COALESCE(MAX(value),'') FROM discovery_settings WHERE key LIKE '%embedding_model%')
 """
+
+
+def _passed_clocks(conn: sqlite3.Connection) -> str:
+    """S2 clocks and rechecks passed by now, read at each fingerprint (ALMa's clock moves)."""
+    row = conn.execute(f"SELECT {s2_passed_clocks_sql()}").fetchone()
+    return "|".join(str(value) for value in row)
 
 
 mv.register(
     mv.View(
         key=HEALTH_CORPUS_VIEW_KEY,
         fingerprint_sql=_HEALTH_CORPUS_FINGERPRINT_SQL,
+        fingerprint_extra=_passed_clocks,
         build_fn=assess_corpus,
         operation_key="materialize.health.corpus",
     )
@@ -1580,6 +1586,23 @@ def assess_authors(conn: sqlite3.Connection) -> dict[str, Any]:
         return authorship_check.stacked_summary(conn)
 
     stacked, stacked_ok = _safe_assess("stacked_authorships", _count_stacked_authorships)
+
+    def _count_library_not_kept_current() -> int:
+        # Library authors the upkeep sweep leaves out: one owner, shared with
+        # the sweep's Activity log.
+        from alma.application.followed_authors import count_library_authors_not_kept_current
+
+        return count_library_authors_not_kept_current(conn)
+
+    not_kept, not_kept_ok = _safe_assess(
+        "library_not_kept_current", _count_library_not_kept_current
+    )
+    if not_kept_ok:
+        from alma.application.followed_authors import library_not_kept_current_text
+
+        not_kept_text = library_not_kept_current_text(not_kept)
+    else:
+        not_kept_text = unmeasured_reason(not_kept_ok, what="Library authors not kept current")
 
     # H-7: author buckets use ABSOLUTE-count severity, not a fraction of all
     # authors — "total authors" is dominated by co-authors, so any proportion
@@ -1773,6 +1796,21 @@ def assess_authors(conn: sqlite3.Connection) -> dict[str, Any]:
             extra_actions=_AUTHOR_REVIEW_ACTION,
         ),
         _stacked_authorship_dimension(stacked, stacked_ok),
+        _dimension(
+            key="authors.library_not_kept_current",
+            entity="author",
+            label="Library authors not kept current",
+            # A scope the owner chose, not a fault: the whole number is the
+            # known slice (`exhausted`), and nothing is outstanding.
+            count=0 if not_kept_ok else None,
+            total=total,
+            state=DIM_MEASURED if not_kept_ok else DIM_ERROR,
+            severity="ok" if not_kept_ok else "warning",
+            severity_reason=not_kept_text,
+            exhausted=(not_kept or None) if not_kept_ok else None,
+            explanation=not_kept_text,
+            impact="Their saved papers stay; their other works are not pulled.",
+        ),
     ]
 
     by_severity = {s: 0 for s in ("ok", "info", "warning", "critical")}
@@ -1796,7 +1834,7 @@ def assess_authors(conn: sqlite3.Connection) -> dict[str, Any]:
         + (affiliation_conflicts or 0)
     )
     return {
-        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "generated_at": utcnow_aware().isoformat(),
         "totals": {
             "authors_total": total,
             "issue_count": issue_count,
@@ -1961,7 +1999,9 @@ _HEALTH_AUTHORS_FINGERPRINT_SQL = """
 # 2026.11-3: `authors.needing_papers` counts thin suggestions as the known
 #             slice, not as issues; the view's fingerprint carries the
 #             suggestion rail's build stamp (118 row 17).
-_AUTHOR_HEALTH_LOGIC_VERSION = "2026.11-3"
+# 2026.12-1: `authors.library_not_kept_current` names the Library authors the
+#             upkeep sweep leaves out.
+_AUTHOR_HEALTH_LOGIC_VERSION = "2026.12-1"
 
 
 def _authors_fingerprint_extra(conn: sqlite3.Connection) -> str:
@@ -2002,7 +2042,6 @@ mv.register(
 # counters so the list matches the card. Always paginated (these scan papers).
 # --------------------------------------------------------------------------
 
-_SPECTER2_MODEL = "allenai/specter2_base"
 _HAS_OA = "COALESCE(NULLIF(TRIM(p.openalex_id), ''), '') <> ''"
 
 # dim key → WHERE predicate (alias ``p`` = papers). Special dims that need a
@@ -2261,12 +2300,9 @@ def dimension_items(
         """
         params = (limit, offset)
     elif key == "embeddings.coverage":
-        try:
-            from alma.discovery.similarity import get_active_embedding_model
+        from alma.discovery.similarity import get_active_embedding_model
 
-            model = get_active_embedding_model(conn)
-        except Exception:
-            model = _SPECTER2_MODEL
+        model = get_active_embedding_model(conn)
         # Same STANDALONE universe + model as embedding_coverage()'s denominator,
         # so this affected-items list == (standalone total − covered) (H-1).
         sql = f"""

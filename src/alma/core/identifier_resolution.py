@@ -13,10 +13,6 @@ import logging
 import re
 from urllib.parse import parse_qs, urlparse
 
-from alma.core.utils import (  # noqa: F401  (normalize_orcid re-exported for back-compat)
-    normalize_orcid,
-)
-
 logger = logging.getLogger(__name__)
 
 _SCHOLAR_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,20}$")
@@ -48,8 +44,10 @@ def extract_scholar_id(value: str | None) -> str | None:
                 sid = (user_values[0] or "").strip()
                 if _SCHOLAR_ID_RE.match(sid):
                     return sid
-    except Exception:
-        pass
+    except ValueError:
+        # urlparse refuses the text (a broken IPv6 host): the regex below
+        # still reads a `user=` id out of it.
+        logger.debug("Scholar URL %r does not parse; trying the query pattern", raw)
 
     # Query-fragment fallback
     m = re.search(r"(?:[?&]user=)([A-Za-z0-9_-]{8,20})", raw)

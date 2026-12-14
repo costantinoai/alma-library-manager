@@ -65,7 +65,7 @@ from typing import Any
 from alma.ai.embedding_sources import EMBEDDING_SOURCE_SEMANTIC_SCHOLAR
 from alma.core.db_write import write_in_timed_sections, write_section
 from alma.core.paper_tiers import maintained_paper_sql
-from alma.core.time import utcnow
+from alma.core.time import utcnow, utcnow_sql
 from alma.core.utils import normalize_id_list
 from alma.discovery.semantic_scholar import S2_SPECTER2_MODEL
 from alma.services.corpus_rehydrate import (
@@ -95,9 +95,6 @@ S2_RECHECK_INTERVAL_DAYS = 30
 # S2 where possible, nothing waits on it for a month.
 S2_NOT_FOUND_RECHECK_DAYS = 7
 S2_RECHECK_HORIZON_DAYS = 365
-
-_SQL_NOW = "strftime('%Y-%m-%dT%H:%M:%f', 'now')"
-
 
 def _sql_list(values: tuple[str, ...]) -> str:
     """Code constants as a SQL list; never used for values read from data."""
@@ -134,7 +131,7 @@ def _answer_row_sql(alias: str, statuses: tuple[str, ...], *, older_than_days: i
     if older_than_days is not None:
         age = (
             "AND s2fs.updated_at <= "
-            f"strftime('%Y-%m-%dT%H:%M:%f', 'now', '-{int(older_than_days)} days')"
+            f"strftime('%Y-%m-%dT%H:%M:%f', {utcnow_sql()}, '-{int(older_than_days)} days')"
         )
     return f"""EXISTS (
         SELECT 1 FROM publication_embedding_fetch_status s2fs
@@ -149,7 +146,10 @@ def _answer_row_sql(alias: str, statuses: tuple[str, ...], *, older_than_days: i
 
 def _recent_paper_sql(alias: str = "p") -> str:
     """Published inside the recheck horizon. No publication date: not recent."""
-    return f"COALESCE({alias}.publication_date, '') >= date('now', '-{S2_RECHECK_HORIZON_DAYS} days')"
+    return (
+        f"COALESCE({alias}.publication_date, '') >= "
+        f"date({utcnow_sql()}, '-{S2_RECHECK_HORIZON_DAYS} days')"
+    )
 
 
 def _recheck_answer_sql(alias: str, *, older_than_days: int | None = None) -> str:
@@ -226,7 +226,8 @@ def s2_passed_clocks_sql() -> str:
     """
     return f"""(SELECT COUNT(*) FROM paper_enrichment_status
         WHERE source = '{S2_SOURCE}' AND purpose = '{METADATA_PURPOSE}'
-          AND next_retry_at IS NOT NULL AND next_retry_at <= {_SQL_NOW}),
+          AND next_retry_at IS NOT NULL
+          AND next_retry_at <= strftime('%Y-%m-%dT%H:%M:%f', {utcnow_sql()})),
       (SELECT COUNT(*) FROM papers s2rp WHERE {s2_vector_recheck_due_sql('s2rp')})"""
 
 
@@ -734,7 +735,6 @@ def run_slice(
     rows: list[sqlite3.Row],
     *,
     job_id: str,
-    add_job_log: Callable[..., None],
     is_cancelled: Callable[[], bool],
 ) -> Counter[str]:
     """Send ``rows`` to S2 in at most `SLICE_MAX_REQUESTS` batch requests and apply the answers.
@@ -747,6 +747,7 @@ def run_slice(
     papers not sent get the same clock without a request. Papers not sent
     because the slice ran out of time stay due.
     """
+    from alma.api.scheduler import add_job_log
     from alma.application.author_backfill import take_centroid_refresh_counts
     from alma.discovery.semantic_scholar import SemanticScholarBatchError
     from alma.services.s2_vectors import (
@@ -773,7 +774,6 @@ def run_slice(
         fetched, terminal, retryable, stopped = fetch_lookup_ids_resilient(
             ids,
             job_id=job_id,
-            add_job_log=add_job_log,
             batch_label=f"s2_dispatch:{start}",
         )
         summary["requests"] += 1 if ids else 0
@@ -853,9 +853,6 @@ def run_dispatch(
     *,
     target_paper_ids: list[str] | tuple[str, ...] | None = None,
     cap: int | None = None,
-    set_job_status: Callable[..., None],
-    add_job_log: Callable[..., None],
-    is_cancellation_requested: Callable[[str], bool],
 ) -> dict[str, Any]:
     """Ask S2 about the due papers, slice after slice, until none is due. Returns the summary.
 
@@ -866,7 +863,13 @@ def run_dispatch(
     a paper is asked at most once per run. The caller ends the job's row.
     """
     from alma.api.deps import open_db_connection
-    from alma.api.scheduler import get_job_trigger_source, make_background_cancel_check
+    from alma.api.scheduler import (
+        add_job_log,
+        get_job_trigger_source,
+        is_cancellation_requested,
+        make_background_cancel_check,
+        set_job_status,
+    )
 
     conn = open_db_connection()
     try:
@@ -902,7 +905,6 @@ def run_dispatch(
                     conn,
                     rows,
                     job_id=job_id,
-                    add_job_log=add_job_log,
                     is_cancelled=is_cancelled,
                 )
             slices += 1
@@ -1048,12 +1050,7 @@ def _start_locked(
 def _run_automatic(job_id: str) -> dict[str, Any]:
     """The automatic dispatch job: admission, the run, then its own ending under the lock."""
     from alma.api.deps import open_db_connection
-    from alma.api.scheduler import (
-        add_job_log,
-        is_cancellation_requested,
-        scheduled_network_refusal,
-        set_job_status,
-    )
+    from alma.api.scheduler import scheduled_network_refusal
 
     result: dict[str, Any] = {}
     try:
@@ -1068,12 +1065,7 @@ def _run_automatic(job_id: str) -> dict[str, Any]:
                 "refused": refusal[0],
             }
         else:
-            result = run_dispatch(
-                job_id,
-                set_job_status=set_job_status,
-                add_job_log=add_job_log,
-                is_cancellation_requested=is_cancellation_requested,
-            )
+            result = run_dispatch(job_id)
     finally:
         _end_automatic(job_id, result)
     return result

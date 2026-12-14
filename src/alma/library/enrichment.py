@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-import time
 
 from alma.application.ingest import (
     IngestItem,
@@ -24,7 +23,8 @@ from alma.core.author_names import same_person_name
 from alma.core.db_write import write_section
 from alma.core.operations.batch_outcome import batch_outcome
 from alma.core.resolution import pick_same_person
-from alma.core.time import utcnow_iso
+from alma.core.sql_helpers import is_missing_table, paper_row
+from alma.core.time import utcnow, utcnow_iso
 from alma.core.utils import normalize_openalex_id
 from alma.openalex.client import (
     _ensure_schema,
@@ -54,7 +54,7 @@ def _set_openalex_resolution_status(
             openalex_resolution_updated_at = ?
         WHERE id = ?
         """,
-        (status, (reason or "")[:1000], time.strftime("%Y-%m-%dT%H:%M:%SZ"), paper_id),
+        (status, (reason or "")[:1000], utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"), paper_id),
     )
 
 
@@ -160,10 +160,7 @@ def enrich_publication(
         ``{"enriched": True, "source": "openalex:doi", "topics_added": 3, ...}``
         or ``{"enriched": False, "reason": "retryable"}``.
     """
-    row = conn.execute(
-        "SELECT * FROM papers WHERE id = ?",
-        (paper_id,),
-    ).fetchone()
+    row = paper_row(conn, paper_id)
     if row is None:
         return {"enriched": False, "reason": "publication_not_found"}
 
@@ -454,10 +451,7 @@ def enrich_all_unenriched(
     return summary
 
 
-def resolve_imported_authors(
-    conn: sqlite3.Connection,
-    authors_conn: sqlite3.Connection | None = None,
-) -> dict:
+def resolve_imported_authors(conn: sqlite3.Connection) -> dict:
     """Re-assign imported publications to tracked authors when possible.
 
     Finds publications where ``author_id = 'import'``, parses the
@@ -466,19 +460,12 @@ def resolve_imported_authors(
     If a match is found, updates the publication's ``author_id`` to the
     matched author's ``id``.
 
-    With the unified scholar.db, both tables live in the same database, so
-    ``authors_conn`` is no longer needed (it defaults to ``conn``).
-
     Args:
         conn: SQLite connection to the unified scholar database.
-        authors_conn: Deprecated -- ignored; kept for call-site compat.
 
     Returns:
         Summary dict, e.g. ``{"total": 5, "resolved": 3, "unresolved": 2}``.
     """
-    # Use the same connection for both tables (unified DB)
-    authors_conn = conn
-
     materialized_summary = materialize_imported_authors(conn)
 
     imports = conn.execute(
@@ -489,7 +476,7 @@ def resolve_imported_authors(
         """
     ).fetchall()
 
-    tracked_authors = authors_conn.execute(
+    tracked_authors = conn.execute(
         """
         SELECT id, name, openalex_id
         FROM authors
@@ -537,7 +524,9 @@ def resolve_imported_authors(
                 """,
                 (paper_id,),
             ).fetchall()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
             authorship_rows = []
 
         for arow in authorship_rows:
@@ -720,12 +709,8 @@ def _rewire_publication_authorship_owner(
     if not pid or not old_id or not new_id or old_id == new_id:
         return 0
 
-    # Since we migrated to paper_id, no need to change keys - just verify it exists
-    try:
-        return 0  # No rows to rewire since we use paper_id directly now
-    except sqlite3.OperationalError:
-        # Table may not exist yet on older/partial databases.
-        return 0
+    # Since we migrated to paper_id, no need to change keys.
+    return 0  # No rows to rewire since we use paper_id directly now
 
 
 def _find_author_by_name(conn: sqlite3.Connection, name: str) -> sqlite3.Row | None:
@@ -763,19 +748,16 @@ def _find_author_by_name(conn: sqlite3.Connection, name: str) -> sqlite3.Row | N
 
 
 def _set_job_progress(job_id: str, **kwargs) -> None:
-    """Update job status via the scheduler, if available."""
-    try:
-        from alma.api.scheduler import add_job_log, set_job_status
+    """Update job status via the scheduler; a cancel (JobCancelled) propagates."""
+    from alma.api.scheduler import add_job_log, set_job_status
 
-        set_job_status(job_id, **kwargs)
-        msg = kwargs.get("message")
-        if msg:
-            add_job_log(
-                job_id,
-                str(msg),
-                step="enrichment_progress",
-                level="INFO",
-                data={"processed": kwargs.get("processed"), "total": kwargs.get("total")},
-            )
-    except Exception:
-        pass
+    set_job_status(job_id, **kwargs)
+    msg = kwargs.get("message")
+    if msg:
+        add_job_log(
+            job_id,
+            str(msg),
+            step="enrichment_progress",
+            level="INFO",
+            data={"processed": kwargs.get("processed"), "total": kwargs.get("total")},
+        )

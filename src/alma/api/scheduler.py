@@ -40,9 +40,10 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from weakref import WeakValueDictionary
 
+from apscheduler.jobstores.base import JobLookupError
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
@@ -52,7 +53,8 @@ from alma.core.concurrency import enter_job_fanout
 from alma.core.db_write import save_stray_write, write_section
 from alma.core.operations.batch_outcome import settle_batch_fields
 from alma.core.redaction import redact_sensitive_data, redact_sensitive_text
-from alma.core.time import utcnow
+from alma.core.sql_helpers import is_missing_table
+from alma.core.time import machine_now, utcnow
 from alma.core.utils import json_dumps_safe
 
 logger = logging.getLogger(__name__)
@@ -429,7 +431,7 @@ def _parse_activity_time(value: object) -> datetime | None:
         except ValueError:
             return None
     if parsed.tzinfo is not None:
-        parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+        parsed = parsed.astimezone(UTC).replace(tzinfo=None)
     return parsed
 
 
@@ -596,7 +598,8 @@ def _row_to_status(row: sqlite3.Row) -> dict:
     if result_json:
         try:
             out["result"] = json.loads(result_json)
-        except Exception:
+        except ValueError:
+            # A result that is not JSON is shown as the text it is.
             out["result"] = result_json
     meta_json = row["metadata_json"]
     if meta_json:
@@ -604,8 +607,9 @@ def _row_to_status(row: sqlite3.Row) -> dict:
             meta = json.loads(meta_json)
             if isinstance(meta, dict):
                 out.update(meta)
-        except Exception:
-            pass
+        except ValueError:
+            # Metadata that is not JSON adds no fields; the row itself stands.
+            logger.warning("Job %s has metadata that is not JSON; shown without it", out.get("job_id"))
     return redact_sensitive_data(out)
 
 
@@ -625,7 +629,9 @@ def _decode_status_cursor(cursor: str | None) -> tuple[str, str] | None:
         raw = base64.urlsafe_b64decode(cursor.encode("ascii")).decode("utf-8")
         updated_at, job_id = raw.split("|", 1)
         return (updated_at, job_id)
-    except Exception:
+    except ValueError:
+        # A cursor ALMa did not write (bad base64, text or shape): first page.
+        logger.warning("Activity cursor %r is not valid; starting from the first page", cursor)
         return None
 
 
@@ -640,7 +646,9 @@ def _decode_log_cursor(cursor: str | None) -> int | None:
     try:
         raw = base64.urlsafe_b64decode(cursor.encode("ascii")).decode("utf-8")
         return int(raw.strip())
-    except Exception:
+    except ValueError:
+        # A cursor ALMa did not write (bad base64, text or number): first page.
+        logger.warning("Log cursor %r is not valid; starting from the first page", cursor)
         return None
 
 
@@ -759,48 +767,11 @@ def _load_active_statuses_from_db(operation_key: str) -> list[dict]:
             return [_row_to_status(r) for r in rows]
         finally:
             conn.close()
-    except Exception:
-        return []
-
-
-def _load_job_logs_from_db(job_id: str, limit: int = 100) -> list[dict]:
-    try:
-        conn = _activity_conn()
-        try:
-            rows = conn.execute(
-                """
-                SELECT job_id, timestamp, level, step, message, data_json
-                FROM operation_logs
-                WHERE job_id = ?
-                ORDER BY id DESC
-                LIMIT ?
-                """,
-                (job_id, max(1, min(limit, 500))),
-            ).fetchall()
-            out: list[dict] = []
-            for r in reversed(rows):
-                data = {}
-                if r["data_json"]:
-                    try:
-                        parsed = json.loads(r["data_json"])
-                        if isinstance(parsed, dict):
-                            data = parsed
-                    except Exception:
-                        pass
-                out.append(
-                    {
-                        "job_id": r["job_id"],
-                        "timestamp": r["timestamp"],
-                        "level": r["level"],
-                        "step": r["step"],
-                        "message": redact_sensitive_text(r["message"] or ""),
-                        "data": redact_sensitive_data(data),
-                    }
-                )
-            return out
-        finally:
-            conn.close()
-    except Exception:
+    except sqlite3.OperationalError as exc:
+        # No Activity table yet means no active job; a locked or broken store
+        # raises, so admission never reads it as "nothing running".
+        if not is_missing_table(exc):
+            raise
         return []
 
 
@@ -851,8 +822,11 @@ def _load_job_logs_page_from_db(
                         parsed = json.loads(r["data_json"])
                         if isinstance(parsed, dict):
                             data = parsed
-                    except Exception:
-                        pass
+                    except ValueError:
+                        logger.warning(
+                            "Log row of %s has unreadable data_json; shown without data",
+                            r["job_id"],
+                        )
                 out.append(
                     {
                         "job_id": r["job_id"],
@@ -866,7 +840,9 @@ def _load_job_logs_page_from_db(
             return (out, next_cursor, has_more)
         finally:
             conn.close()
-    except Exception:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return None
 
 
@@ -895,48 +871,38 @@ def _scheduler_enabled() -> bool:
     return os.getenv("SCHEDULER_ENABLED", "true").lower() not in ("false", "0", "no")
 
 
-def _discovery_schedule_interval_hours(key: str, default: int = 0) -> int:
-    try:
-        from alma.api.deps import open_db_connection
+def _read_schedule_settings() -> dict[str, str]:
+    """The Discovery settings, read on a connection of its own.
 
-        conn = open_db_connection()
-        try:
-            row = conn.execute(
-                "SELECT value FROM discovery_settings WHERE key = ?",
-                (key,),
-            ).fetchone()
-            if not row:
-                return default
-            return max(0, int(row["value"]))
-        finally:
-            conn.close()
-    except Exception:
-        return default
-
-
-def _schedule_flag_enabled(key: str, default: bool = False) -> bool:
-    """Read a boolean opt-in flag from the discovery_settings KV store.
-
-    Mirrors `_discovery_schedule_interval_hours` for the `*_enabled` toggles
-    that gate the opt-in auto-refresh jobs. Values are stored as the strings
-    "true"/"false"; anything else falls back to `default`.
+    A failed read raises: the scheduler start reports it instead of
+    registering the auto-refresh jobs from defaults the user may have changed.
     """
-    try:
-        from alma.api.deps import open_db_connection
+    from alma.api.deps import open_db_connection
+    from alma.discovery.defaults import read_discovery_settings
 
-        conn = open_db_connection()
-        try:
-            row = conn.execute(
-                "SELECT value FROM discovery_settings WHERE key = ?",
-                (key,),
-            ).fetchone()
-            if not row:
-                return default
-            return str(row["value"]).strip().lower() in {"1", "true", "yes", "on"}
-        finally:
-            conn.close()
-    except Exception:
-        return default
+    conn = open_db_connection()
+    try:
+        return read_discovery_settings(conn)
+    finally:
+        conn.close()
+
+
+def _discovery_schedule_interval_hours(key: str) -> int:
+    """A schedule interval (hours), as stored or its default, within its bounds."""
+    from alma.discovery.defaults import bounded_int
+
+    return bounded_int(_read_schedule_settings(), key)
+
+
+def _schedule_flag_enabled(key: str) -> bool:
+    """A boolean opt-in flag (the ``*_enabled`` auto-refresh switches).
+
+    Stored as "true"/"false"; an unset flag takes its default from
+    ``DISCOVERY_SETTINGS_DEFAULTS`` through the settings reader.
+    """
+    from alma.core.settings_helpers import setting_bool
+
+    return setting_bool(_read_schedule_settings(), key, False)
 
 
 def _cadence_jobs() -> dict[str, tuple]:
@@ -1034,7 +1000,7 @@ def register_cadence_job(sched, job_id: str, *, conn=None, next_run_time: dateti
 
 
 # ---------------------------------------------------------------------------
-# Every periodic run is an Activity operation (owner 2026-11-07, task 113)
+# Every periodic run is an Activity operation
 # ---------------------------------------------------------------------------
 
 #: Operation-key namespace of the row each periodic run gets.
@@ -1284,8 +1250,8 @@ def register_interval_job(
     """
     try:
         sched.remove_job(job_id)
-    except Exception:
-        pass
+    except JobLookupError:
+        pass  # Not registered yet: nothing to replace.
     with _job_lock:
         _job_meta.pop(job_id, None)
 
@@ -1359,7 +1325,7 @@ class _CatchUpLane:
 
     def enqueue(self, sched, job_id: str, interval: timedelta) -> datetime:
         """When the overdue ``job_id`` is due: soon if the lane is free, else at its backstop."""
-        now = utcnow().replace(tzinfo=timezone.utc)
+        now = utcnow().replace(tzinfo=UTC)
         with self._lock:
             if sched is not self._sched:
                 self._sched, self._head, self._waiting = sched, None, []
@@ -1387,7 +1353,7 @@ class _CatchUpLane:
         if released is None:
             return
         try:
-            sched.modify_job(released, next_run_time=utcnow().replace(tzinfo=timezone.utc))  # type: ignore[union-attr]
+            sched.modify_job(released, next_run_time=utcnow().replace(tzinfo=UTC))  # type: ignore[union-attr]
             logger.info("Catch-up of %s released after %s", released, job_id)
         except Exception as exc:
             # Removed meanwhile (switched off): nothing to run, go on to the next.
@@ -1468,7 +1434,7 @@ def anchored_next_run(
         logger.warning("%s: run history unavailable (%s); scheduling a catch-up", job_id, type(exc).__name__)
     if last_run is None or last_run + interval <= now:
         return None
-    return (last_run + interval).replace(tzinfo=timezone.utc)
+    return (last_run + interval).replace(tzinfo=UTC)
 
 
 # ---------------------------------------------------------------------------
@@ -1505,8 +1471,12 @@ def active_job_namespaces(
             "SELECT operation_key, status, result_json FROM operation_status "
             "WHERE status IN ('queued', 'scheduled', 'running', 'cancelling')"
         ).fetchall()
-    except sqlite3.OperationalError:
-        return set(), 0
+    except sqlite3.OperationalError as exc:
+        # No operation_status table yet: nothing is active. Any other store
+        # error raises; read as "nothing active" it would admit a second job.
+        if is_missing_table(exc):
+            return set(), 0
+        raise
     exclude = str(exclude_operation_key or "")
     now = utcnow()
     namespaces: set[str] = set()
@@ -1543,8 +1513,12 @@ def active_user_facing_jobs(
             "SELECT operation_key, trigger_source FROM operation_status "
             "WHERE status IN ('queued', 'scheduled', 'running', 'cancelling')"
         ).fetchall()
-    except sqlite3.OperationalError:
-        return 0
+    except sqlite3.OperationalError as exc:
+        # No operation_status table yet: nothing is active. Any other store
+        # error raises; read as "nothing active" it would admit a second job.
+        if is_missing_table(exc):
+            return 0
+        raise
     exclude = str(exclude_operation_key or "")
     total = 0
     for row in rows:
@@ -1907,8 +1881,10 @@ def make_background_cancel_check(
         try:
             if original(job_id):
                 return True
-        except Exception:  # a cancel probe must never crash the sweep
-            pass
+        except sqlite3.Error as exc:
+            # The probe could not read the cancel flag; the sweep goes on and
+            # asks again on its next check.
+            logger.warning("Cancel probe for %s failed: %s", job_id, exc)
         if state["yielding"]:
             return True
         now = time.monotonic()
@@ -2238,7 +2214,7 @@ def setup_scheduler() -> None:
         anchored_next_run("health_snapshot_periodic", timedelta(minutes=floor_minutes)) is None
     )
     register_cadence_job(
-        sched, "health_snapshot_periodic", next_run_time=datetime.now(timezone.utc) if floor_due else None
+        sched, "health_snapshot_periodic", next_run_time=machine_now() if floor_due else None
     )
     if not floor_due:
         request_refresh(delay_seconds=0)
@@ -2289,7 +2265,7 @@ def setup_scheduler() -> None:
     register_cadence_job(
         sched,
         "warm_taste_caches",
-        next_run_time=datetime.now(timezone.utc) + timedelta(seconds=_TASTE_WARM_START_DELAY_S),
+        next_run_time=machine_now() + timedelta(seconds=_TASTE_WARM_START_DELAY_S),
     )
     from alma.core.sql_helpers import set_taste_warm_requester
 
@@ -2301,13 +2277,13 @@ def setup_scheduler() -> None:
     register_cadence_job(
         sched,
         "library_signal_refresh",
-        next_run_time=datetime.now(timezone.utc) + timedelta(seconds=_LIBRARY_SIGNAL_START_DELAY_S),
+        next_run_time=machine_now() + timedelta(seconds=_LIBRARY_SIGNAL_START_DELAY_S),
     )
 
     # -- Discovery recommendation refresh (interval, opt-in) --------------
     # Runs only when the page/Settings toggle (schedule.refresh_enabled) is on
     # AND the interval is > 0. Default OFF.
-    refresh_hours = _discovery_schedule_interval_hours("schedule.refresh_interval_hours", 6)
+    refresh_hours = _discovery_schedule_interval_hours("schedule.refresh_interval_hours")
     register_interval_job(
         sched,
         job_id="refresh_recommendations",
@@ -2321,9 +2297,7 @@ def setup_scheduler() -> None:
     # -- Feed inbox refresh (interval, opt-in) ----------------------------
     # Symmetric to discovery: gated on schedule.feed_refresh_enabled +
     # schedule.feed_refresh_interval_hours. Default OFF.
-    feed_refresh_hours = _discovery_schedule_interval_hours(
-        "schedule.feed_refresh_interval_hours", 6
-    )
+    feed_refresh_hours = _discovery_schedule_interval_hours("schedule.feed_refresh_interval_hours")
     reschedule_feed_refresh(
         _schedule_flag_enabled("schedule.feed_refresh_enabled"), feed_refresh_hours
     )
@@ -2465,7 +2439,7 @@ def _request_taste_warm() -> None:
     try:
         if sched is None:
             raise JobLookupError("warm_taste_caches")
-        sched.modify_job("warm_taste_caches", next_run_time=datetime.now(timezone.utc))
+        sched.modify_job("warm_taste_caches", next_run_time=machine_now())
     except JobLookupError:
         # Cadence off or the scheduler is down: the read keeps the value it
         # has, and the TTL bounds how stale it can get.
@@ -2525,26 +2499,13 @@ def refresh_author_suggestions_periodic() -> None:
             message="Refreshing author suggestions in the background",
         )
 
-        class _PeriodicSuggestionCtx:
-            def __init__(self):
-                # The run's job id (`ingest.job_id_of`): the parent of the S2
-                # work the seeds hand to the dispatcher.
-                self.job_id = job_id
+        from alma.core.operations.models import ActivityJobContext
 
-            def log_step(
-                self,
-                step,
-                *,
-                message=None,
-                processed=None,
-                total=None,
-                **_,
-            ):
-                add_job_log(
-                    job_id,
-                    message or str(step),
-                    step=f"suggestion_{step}",
-                )
+        def _suggestion_ctx() -> ActivityJobContext:
+            # This loop owns the row's progress over the sources; each source
+            # only adds log lines, and its job id (`ingest.job_id_of`) is the
+            # parent of the S2 work the seeds hand to the dispatcher.
+            return ActivityJobContext(job_id, row_update="none", step_prefix="suggestion_")
 
         results: dict[str, dict] = {}
         for index, (source, runner) in enumerate(stale, start=1):
@@ -2555,7 +2516,7 @@ def refresh_author_suggestions_periodic() -> None:
                 total=len(stale) + 1,
                 message=f"Refreshing {source}",
             )
-            results[source] = runner(str(_db_path()), ctx=_PeriodicSuggestionCtx())
+            results[source] = runner(str(_db_path()), ctx=_suggestion_ctx())
 
         from alma.application.authors import seed_thin_suggestion_authors
 
@@ -2567,9 +2528,7 @@ def refresh_author_suggestions_periodic() -> None:
             message="Seeding under-covered suggested authors",
         )
         results["suggestion_seed"] = seed_thin_suggestion_authors(
-            str(_db_path()),
-            ctx=_PeriodicSuggestionCtx(),
-            is_cancellation_requested=lambda: is_cancellation_requested(job_id),
+            str(_db_path()), ctx=_suggestion_ctx()
         )
         # Each source's summary carries its own batch; `set_job_status`
         # combines them (`settle_batch_fields`), so a run where every seed
@@ -2625,11 +2584,8 @@ def refresh_recommendations_periodic() -> None:
     logger.info("Starting periodic recommendation refresh via lens system")
     try:
         from alma.api.deps import open_db_connection
-        from alma.application.discovery import (
-            create_lens,
-            list_lenses,
-            refresh_lens_recommendations,
-        )
+        from alma.application.discovery import refresh_lens_recommendations
+        from alma.application.discovery.lens_crud import create_lens, list_lenses
 
         conn = open_db_connection()
 
@@ -2653,7 +2609,7 @@ def refresh_recommendations_periodic() -> None:
                 conn.close()
                 raise
 
-        from alma.api.helpers import ActivityJobContext
+        from alma.core.operations.models import ActivityJobContext
 
         total_inserted = 0
         lens_results = []
@@ -2960,7 +2916,8 @@ def scoring_calibration_refresh_periodic() -> dict:
             return {"status": "noop", "message": "Scoring calibration, outcome evaluation and Feed scores are current"}
         finally:
             conn.close()
-    except Exception as exc:  # noqa: BLE001 — advisory freshness, never kill the tick
+    except Exception as exc:
+        # Advisory freshness: any failure ends as a failed run with its reason.
         logger.warning("Scoring calibration freshness check failed: %s", exc)
         # The tick survives; its Activity row says it failed and why.
         return {"status": "failed", "message": f"Scoring calibration freshness check failed: {exc}"}
@@ -2994,8 +2951,8 @@ def refresh_feed_inbox_periodic() -> None:
     logger.info("Starting periodic feed inbox refresh")
     try:
         from alma.api.deps import open_db_connection
-        from alma.api.helpers import ActivityJobContext
         from alma.application import feed as feed_app
+        from alma.core.operations.models import ActivityJobContext
 
         conn = open_db_connection()
         try:
@@ -3138,7 +3095,7 @@ def run_db_housekeeping(conn: sqlite3.Connection, *, job_id: str | None = None) 
     except sqlite3.OperationalError as exc:
         logger.warning("operation_logs prune skipped: %s", exc)
 
-    # Outgoing-call ledger retention (owner, 2026-11-08: 14 days).
+    # Outgoing-call ledger retention (14 days).
     try:
         from alma.core.call_log import SOURCE_CALL_RETENTION_DAYS, prune_source_calls
 
@@ -3168,7 +3125,8 @@ def run_db_housekeeping(conn: sqlite3.Connection, *, job_id: str | None = None) 
         from alma.application.pdfs.store import prune_orphan_files
 
         summary["pdf_files_pruned"] = prune_orphan_files(conn)
-    except Exception as exc:  # noqa: BLE001 — housekeeping must not fail on it
+    except (OSError, sqlite3.Error) as exc:
+        # Files only, no rows: a failed prune leaves orphans for the next run.
         logger.warning("PDF orphan prune skipped: %s", exc)
 
     # Incremental vacuum runs in autocommit and releases all currently-free
@@ -3286,8 +3244,12 @@ def drain_pending_hydration_periodic() -> dict | None:
                     ).fetchone()[0]
                     or 0
                 )
-            except sqlite3.OperationalError:
-                return 0
+            except sqlite3.OperationalError as exc:
+                # A ledger table not created yet holds no pending rows; any
+                # other store error raises instead of reading as "drained".
+                if is_missing_table(exc):
+                    return 0
+                raise
 
         # 41.4: retire pending ledger rows for papers that have nothing left to
         # hydrate BEFORE counting, so a fully-satisfied ledger stops scheduling
@@ -3328,12 +3290,9 @@ def drain_pending_hydration_periodic() -> dict | None:
         # S2→local — "abstract recovery first". Reuse the runner's own candidate
         # count (excludes the exhausted floor → reaches 0 when converged);
         # short-circuit so the fuller scan only runs once the ledger is drained.
-        try:
-            from alma.services.corpus_rehydrate import count_corpus_metadata_candidates
+        from alma.services.corpus_rehydrate import count_corpus_metadata_candidates
 
-            metadata_work = bool(papers_pending) or count_corpus_metadata_candidates(conn) > 0
-        except Exception:
-            metadata_work = bool(papers_pending)
+        metadata_work = bool(papers_pending) or count_corpus_metadata_candidates(conn) > 0
         # The paper/author sweeps and the S2 re-arm below talk to providers; the
         # local-fill convergence at the end does not. Ask the admission gate once
         # for the network branches only. No budget here: each sweep already stops
@@ -3620,7 +3579,8 @@ def get_job_logs_page(
     # In-memory fallback uses an offset cursor against newest-first slices.
     try:
         offset = int(before_id or 0)
-    except Exception:
+    except (TypeError, ValueError):
+        # A cursor that is not a number starts the page from the newest entry.
         offset = 0
     reversed_entries = list(reversed(entries))
     page_rev = reversed_entries[offset : offset + safe_limit + 1]
@@ -3897,7 +3857,15 @@ def defer_job(
                 delay = get_idle_wait_seconds(conn)
             finally:
                 conn.close()
-        except Exception:
+        except sqlite3.Error as exc:
+            # The pause must still book its resume: when the configured idle
+            # wait cannot be read, the shipped wait is used and the log says so.
+            logger.warning(
+                "Job %s: idle wait unreadable (%s); resuming after the default %ss",
+                job_id,
+                exc,
+                _DEFAULT_RESUME_DELAY_SECONDS,
+            )
             delay = _DEFAULT_RESUME_DELAY_SECONDS
     resume_at = utcnow() + timedelta(seconds=max(1.0, float(delay)))
     payload = dict(result or {})
@@ -3923,7 +3891,7 @@ def run_job_later(job_id: str, func: Callable[[], object], *, delay_seconds: flo
     (`job_envelope.schedule_with_envelope(start_after=...)`). The job's row is
     the caller's to write (``scheduled``, with ``result.resume_at``).
     """
-    run_at = datetime.now() + timedelta(seconds=max(1.0, float(delay_seconds)))
+    run_at = machine_now() + timedelta(seconds=max(1.0, float(delay_seconds)))
     get_scheduler().add_job(
         _start_after_clock,
         trigger=DateTrigger(run_date=run_at),
@@ -4075,39 +4043,38 @@ def schedule_immediate(job_id: str, func, *args, **kwargs) -> bool:
             has_batch = isinstance(result, dict) and "batch" in result
             if not done_message and not has_batch:
                 done_message = f"Completed: {job_id}"
+            # A runner that found nothing to change says so as the periodic
+            # envelope reads it (`{"status": "noop", ...}`): its row ends
+            # `noop`, which Activity folds, and older ones are pruned.
+            idle = isinstance(result, dict) and result.get("status") == "noop"
             payload = {
-                "status": "completed",
+                "status": "noop" if idle else "completed",
                 "finished_at": utcnow().isoformat(),
                 "message": done_message,
             }
             if isinstance(result, dict):
                 payload["result"] = result
             set_job_status(job_id, **payload)
+            if idle and st_after.get("operation_key"):
+                prune_noop_rows(str(st_after["operation_key"]))
 
-    if os.getenv("PYTEST_CURRENT_TEST"):
-        # Tests normally run immediate jobs inline so a single call can exercise
-        # the whole chain. Save/insert-contract tests opt OUT with
-        # ALMA_TEST_DEFER_JOBS=1: the job is left queued (exactly as a
-        # backgrounded production run would be at this instant) instead of
-        # running synchronously in the request thread — which otherwise fans out
-        # the hydration chain inline (slow + SQLite write contention). This is
-        # test-execution config, not a mock: nothing about the job is faked, it
-        # simply isn't run yet, matching prod's async scheduler.
-        if os.getenv("ALMA_TEST_DEFER_JOBS") == "1":
-            logger.info("Deferring immediate job %s (ALMA_TEST_DEFER_JOBS)", job_id)
-            return True
-        logger.info("Running immediate job %s inline under pytest", job_id)
-        _wrapped()
-        return True
+    _dispatch_immediate(sched, job_id, _wrapped)
+    return True
 
+
+def _dispatch_immediate(sched: BackgroundScheduler, job_id: str, run) -> None:
+    """Hand one immediate job's wrapped runner to the background scheduler.
+
+    The one place an immediate job leaves the caller's thread: it runs on a
+    scheduler worker as soon as one is free.
+    """
     sched.add_job(
-        _wrapped,
-        trigger=DateTrigger(run_date=datetime.now()),
+        run,
+        trigger=DateTrigger(run_date=machine_now()),
         id=job_id,
         replace_existing=True,
     )
     logger.info("Scheduled immediate job %s", job_id)
-    return True
 
 
 def reschedule_discovery_refresh(enabled: bool, interval_hours: int) -> None:
@@ -4155,13 +4122,3 @@ def reschedule_feed_refresh(enabled: bool, interval_hours: int) -> None:
         # periodic run writes no Feed row, so Feed anchors on its own rows.
         anchor_keys=FEED_REFRESH_OPERATION_KEYS,
     )
-
-
-def reschedule_citation_graph_maintenance(interval_hours: int) -> None:
-    """Re-register citation graph maintenance after its setting changed.
-
-    The interval comes from the cadence table (`background_cadence`), which
-    has just read the stored setting; ``interval_hours`` is kept for callers.
-    """
-    del interval_hours  # the cadence table reads the stored value itself
-    register_cadence_job(get_scheduler(), "maintain_citation_graph")

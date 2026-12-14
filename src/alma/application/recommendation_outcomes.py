@@ -34,7 +34,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 
 from alma.application.signal_projection import compute_paper_signal_map
-from alma.core.sql_helpers import standalone_paper_sql_for_db, table_exists
+from alma.core.sql_helpers import is_missing_table, standalone_paper_sql_for_db, table_exists
 
 # Net-signal magnitude under which an outcome is "neutral" rather than having a
 # sign forced onto float noise or a single weak event.
@@ -95,7 +95,9 @@ def build_paper_outcome_map(db: sqlite3.Connection) -> dict[str, PaperOutcome]:
             pid = str((row["id"] if isinstance(row, sqlite3.Row) else row[0]) or "").strip()
             if pid:
                 statuses[pid] = str((row["status"] if isinstance(row, sqlite3.Row) else row[1]) or "")
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         statuses = {}
 
     out: dict[str, PaperOutcome] = {}
@@ -141,7 +143,6 @@ class RecommendationOutcome:
     impression_position: int | None
     impression_surface: str | None
     impression_sort_mode: str | None
-    exploration: bool
     inclusion_probability: float | None
     position_probability: float | None
 
@@ -190,7 +191,6 @@ def build_recommendation_outcomes(
             imp.position AS impression_position,
             imp.surface AS impression_surface,
             imp.sort_mode AS impression_sort_mode,
-            COALESCE(rc.exploration, 0) AS exploration,
             rc.inclusion_probability AS inclusion_probability,
             rc.position_probability AS position_probability
         FROM recommendations r
@@ -248,7 +248,6 @@ def build_recommendation_outcomes(
                 impression_position=row["impression_position"],
                 impression_surface=row["impression_surface"],
                 impression_sort_mode=row["impression_sort_mode"],
-                exploration=bool(row["exploration"]),
                 inclusion_probability=row["inclusion_probability"],
                 position_probability=row["position_probability"],
             )

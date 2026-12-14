@@ -264,6 +264,10 @@ def restore_to_inbox(db: sqlite3.Connection, paper_id: str) -> bool:
 #: Every reading state a paper can hold. `None` means "not on the reading
 #: list". Being ON the list IS `reading` — there is no separate queued step.
 READING_STATUSES: tuple[str | None, ...] = (None, "reading", "done", "excluded")
+#: The states that keep a paper on the reading list as worth reading: the
+#: resolver's reading-list rung (`signal_projection.READING_LIST_VERDICT`).
+#: `excluded` is not one of them.
+LISTED_READING_STATUSES: tuple[str, ...] = ("reading", "done")
 
 #: Spellings that mean a listed state: ``''`` is off the list, the retired
 #: ``queued`` is ``reading``.
@@ -285,8 +289,10 @@ def set_reading_status(
     action, undo, and `add_to_library`'s reading-list default — and they
     disagreed: only two resolved the paper-group root, only three bumped
     `updated_at`, only one validated the value, and "off the list" was NULL in
-    one and `''` in another. Orthogonal to membership (D2) and valence-free: no
-    rating, and the one `reading_status` event it records carries no verdict.
+    one and `''` in another. Orthogonal to membership (D2) and sets no rating;
+    the one `reading_status` event it records is the resolver's small
+    reading-list rung (`signal_projection.READING_LIST_VERDICT`) while the
+    paper stays on the list.
 
     A change of state records that event (``feedback_substrate.
     record_reading_change``) with the state it replaced, so a later replay can
@@ -423,7 +429,7 @@ def apply_paper_action(
             raise LookupError("Feed item not found")
 
     elif surface == "discovery":
-        from alma.application.discovery import (
+        from alma.application.discovery.lens_crud import (
             mark_recommendation_action,
             undo_recommendation_dismiss,
         )

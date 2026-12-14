@@ -125,18 +125,3 @@ export function invalidateAfterCaptureMutation(qc: QueryClient): Promise<void[]>
     ['papers'],
   )
 }
-
-/**
- * After the Feed inbox has been (successfully) refreshed. Invalidates the
- * inbox list, the monitor list, the last-refresh status, and the sidebar
- * bootstrap badge.
- */
-export function invalidateAfterFeedRefresh(qc: QueryClient): Promise<void[]> {
-  return invalidateQueries(
-    qc,
-    ['feed-inbox'],
-    ['feed-monitors'],
-    ['feed-status'],
-    ['bootstrap'],
-  )
-}

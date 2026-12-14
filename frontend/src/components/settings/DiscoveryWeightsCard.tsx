@@ -7,9 +7,8 @@ import { AlertCircle, RotateCcw, Save, Sparkles } from 'lucide-react'
 
 import {
   api,
-  type DiscoveryBranchSettings,
-  type DiscoveryMonitorDefaults,
   type DiscoverySettings,
+  type DiscoverySettingsUpdate,
   type DiscoveryWeights,
 } from '@/api/client'
 import {
@@ -19,7 +18,6 @@ import {
   SettingsSection,
   SettingsSections,
   OptionCard,
-  ToggleRow,
 } from '@/components/settings/primitives'
 import { RANKER_OUTCOME_KEY, RankerOutcomeLine } from '@/components/settings/RankerOutcomeLine'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -29,6 +27,7 @@ import { RadioGroup } from '@/components/ui/radio-group'
 import { Slider } from '@/components/ui/slider'
 import { StatusBadge } from '@/components/ui/status-badge'
 import { useToast, errorToast } from '@/hooks/useToast'
+import { DISCOVERY_SETTING_BOUNDS as BOUNDS, type DiscoverySettingKey } from '@/lib/discoverySettingBounds'
 
 // ---------------------------------------------------------------------------
 // Label tables — one slider per ranking family, named for the family it drives.
@@ -48,178 +47,50 @@ const WEIGHT_LABELS: {
   families: string[]
 }[] = [
   { key: 'text_similarity', label: 'Semantic + Lexical', families: ['semantic', 'lexical'], description: 'Drives two families: embedding similarity to what you keep (87%) and terminology overlap (13%).' },
-  { key: 'topic_score', label: 'Topic', families: ['topic'], description: 'Overlap with the topics your rated papers cluster on.' },
   { key: 'source_relevance', label: 'Retrieval', families: ['retrieval'], description: 'How strongly the search channels surfaced it, and how many agreed.' },
-  { key: 'author_affinity', label: 'Author', families: ['author'], description: 'Authors you follow or repeatedly save.' },
   { key: 'recency_boost', label: 'Recency', families: ['recency'], description: 'How recently it was published.' },
   { key: 'citation_quality', label: 'Citation', families: ['citation'], description: 'Citation weight, and citation-graph proximity to your library.' },
   { key: 'feedback_adj', label: 'Feedback', families: ['feedback'], description: 'Your explicit verdicts on similar papers.' },
-  { key: 'preference_affinity', label: 'Preference', families: ['preference'], description: 'The taste profile accumulated from your ratings and history.' },
+  { key: 'preference_affinity', label: 'Preference', families: ['preference'], description: 'Your verdicts, carried to the topics and authors of the papers you judged.' },
   { key: 'journal_affinity', label: 'Venue', families: ['venue'], description: 'Journals and conferences you read.' },
 ]
 
 const SOURCE_LABELS: Array<{ key: keyof DiscoverySettings['sources']; label: string; description: string }> = [
-  { key: 'openalex', label: 'OpenAlex', description: 'Primary scholarly metadata and graph source.' },
-  { key: 'semantic_scholar', label: 'Semantic Scholar', description: 'Alternative discovery index and metadata enrichment.' },
-  { key: 'crossref', label: 'Crossref', description: 'Broad DOI-oriented metadata fallback.' },
-  { key: 'arxiv', label: 'arXiv', description: 'Preprint lane for arXiv.' },
-  { key: 'biorxiv', label: 'bioRxiv', description: 'Preprint lane for bioRxiv and medRxiv-style freshness.' },
   { key: 'europe_pmc', label: 'Europe PMC', description: 'Biomedical articles, preprints, and full abstracts.' },
 ]
 
 const RECOMMENDATION_MODES: Array<{ value: string; label: string; description: string }> = [
-  { value: 'explore', label: 'Explore', description: 'Reweights ranking towards recency and away from author, venue and citation; widens branch spread.' },
-  { value: 'balanced', label: 'Balanced', description: 'Uses your weights as set, with moderate branch spread.' },
-  { value: 'exploit', label: 'Exploit', description: 'Reweights ranking towards author, venue and learned preference, away from recency; narrows branch spread.' },
+  { value: 'explore', label: 'Explore', description: 'Widest branch spread: branch searches reach furthest into adjacent areas.' },
+  { value: 'balanced', label: 'Balanced', description: 'Medium branch spread.' },
+  { value: 'exploit', label: 'Exploit', description: 'Narrowest branch spread: branch searches stay closest to their seeds.' },
 ]
-
-// ---------------------------------------------------------------------------
-// Defaults + shape hydration.
-// ---------------------------------------------------------------------------
-
-const DEFAULT_DISCOVERY: DiscoverySettings = {
-  // Placeholder until the API answers; the backend's DEFAULT_SIGNAL_WEIGHTS
-  // (fitted 2026-09-18) is the owner and the reset route serves it.
-  weights: {
-    source_relevance: 0.14,
-    topic_score: 0,
-    text_similarity: 0.51,
-    author_affinity: 0,
-    journal_affinity: 0.05,
-    recency_boost: 0,
-    citation_quality: 0.12,
-    feedback_adj: 0.09,
-    preference_affinity: 0.09,
-  },
-  limits: {
-    min_score: 0,
-    max_candidates_per_strategy: 20,
-    recency_window_years: 10,
-  },
-  schedule: {
-    refresh_enabled: false,
-    refresh_interval_hours: 6,
-    graph_maintenance_interval_hours: 24,
-  },
-  cache: {
-    similarity_ttl_hours: 24,
-  },
-  sources: {
-    openalex: { enabled: true },
-    semantic_scholar: { enabled: true },
-    crossref: { enabled: true },
-    arxiv: { enabled: true },
-    biorxiv: { enabled: true },
-    europe_pmc: { enabled: true },
-  },
-  branches: {
-    temperature: 0.28,
-    max_clusters: 6,
-    max_active_for_retrieval: 4,
-    query_core_variants: 2,
-    query_explore_variants: 2,
-  },
-  monitor_defaults: {
-    author_per_refresh: 20,
-    search_limit: 15,
-    search_temperature: 0.22,
-    recency_years: 2,
-    include_preprints: true,
-    semantic_scholar_bulk: true,
-  },
-  embedding_model: 'allenai/specter2_base',
-  recommendation_mode: 'balanced',
-}
-
-function mergeDiscoverySettings(input?: Partial<DiscoverySettings> | null): DiscoverySettings {
-  return {
-    ...DEFAULT_DISCOVERY,
-    ...(input ?? {}),
-    weights: { ...DEFAULT_DISCOVERY.weights, ...((input?.weights ?? {}) as Partial<DiscoveryWeights>) },
-    limits: { ...DEFAULT_DISCOVERY.limits, ...((input?.limits ?? {}) as Partial<DiscoverySettings['limits']>) },
-    schedule: {
-      ...DEFAULT_DISCOVERY.schedule,
-      ...((input?.schedule ?? {}) as Partial<DiscoverySettings['schedule']>),
-    },
-    cache: { ...DEFAULT_DISCOVERY.cache, ...((input?.cache ?? {}) as Partial<DiscoverySettings['cache']>) },
-    sources: {
-      openalex: { ...DEFAULT_DISCOVERY.sources.openalex, ...(input?.sources?.openalex ?? {}) },
-      semantic_scholar: {
-        ...DEFAULT_DISCOVERY.sources.semantic_scholar,
-        ...(input?.sources?.semantic_scholar ?? {}),
-      },
-      crossref: { ...DEFAULT_DISCOVERY.sources.crossref, ...(input?.sources?.crossref ?? {}) },
-      arxiv: { ...DEFAULT_DISCOVERY.sources.arxiv, ...(input?.sources?.arxiv ?? {}) },
-      biorxiv: { ...DEFAULT_DISCOVERY.sources.biorxiv, ...(input?.sources?.biorxiv ?? {}) },
-      europe_pmc: {
-        ...DEFAULT_DISCOVERY.sources.europe_pmc,
-        ...(input?.sources?.europe_pmc ?? {}),
-      },
-    },
-    branches: {
-      ...DEFAULT_DISCOVERY.branches,
-      ...((input?.branches ?? {}) as Partial<DiscoveryBranchSettings>),
-    },
-    monitor_defaults: {
-      ...DEFAULT_DISCOVERY.monitor_defaults,
-      ...((input?.monitor_defaults ?? {}) as Partial<DiscoveryMonitorDefaults>),
-    },
-    embedding_model: input?.embedding_model ?? DEFAULT_DISCOVERY.embedding_model,
-    recommendation_mode: input?.recommendation_mode ?? DEFAULT_DISCOVERY.recommendation_mode,
-  }
-}
 
 // Zod schema — tight enough to validate numeric bounds, loose enough to
 // mirror the backend contract (extra keys are passed through). Used as the
 // resolver so the global save button is guarded by the same rules as the
 // per-field number inputs.
-const weightShape = z.number().min(0).max(1)
+// Every numeric bound comes from the one table (`discoverySettingBounds`).
+const bounded = (key: DiscoverySettingKey) => z.number().min(BOUNDS[key].min).max(BOUNDS[key].max)
 const sourcePolicy = z.object({ enabled: z.boolean() })
 const discoverySchema = z.object({
   weights: z.object({
-    source_relevance: weightShape,
-    topic_score: weightShape,
-    text_similarity: weightShape,
-    author_affinity: weightShape,
-    journal_affinity: weightShape,
-    recency_boost: weightShape,
-    citation_quality: weightShape,
-    feedback_adj: weightShape,
-    preference_affinity: weightShape,
+    source_relevance: bounded('weights.source_relevance'),
+    text_similarity: bounded('weights.text_similarity'),
+    journal_affinity: bounded('weights.journal_affinity'),
+    recency_boost: bounded('weights.recency_boost'),
+    citation_quality: bounded('weights.citation_quality'),
+    feedback_adj: bounded('weights.feedback_adj'),
+    preference_affinity: bounded('weights.preference_affinity'),
   }),
   limits: z.object({
-    min_score: z.number().min(0).max(100),
-    max_candidates_per_strategy: z.number().int().min(5).max(50),
-    recency_window_years: z.number().int().min(1).max(20),
+    min_score: bounded('limits.min_score'),
   }),
-  schedule: z.object({
-    refresh_enabled: z.boolean(),
-    refresh_interval_hours: z.number().int().min(0).max(168),
-    graph_maintenance_interval_hours: z.number().int().min(0).max(168),
-  }),
-  cache: z.object({ similarity_ttl_hours: z.number().int().min(1).max(168) }),
   sources: z.object({
-    openalex: sourcePolicy,
-    semantic_scholar: sourcePolicy,
-    crossref: sourcePolicy,
-    arxiv: sourcePolicy,
-    biorxiv: sourcePolicy,
     europe_pmc: sourcePolicy,
   }),
-  branches: z.object({
-    temperature: z.number().min(0).max(1),
-    max_clusters: z.number().int().min(2).max(6),
-    max_active_for_retrieval: z.number().int().min(1).max(12),
-    query_core_variants: z.number().int().min(1).max(4),
-    query_explore_variants: z.number().int().min(1).max(4),
-  }),
   monitor_defaults: z.object({
-    author_per_refresh: z.number().int().min(1).max(100),
-    search_limit: z.number().int().min(1).max(50),
-    search_temperature: z.number().min(0).max(1),
-    recency_years: z.number().int().min(0).max(10),
-    include_preprints: z.boolean(),
-    semantic_scholar_bulk: z.boolean(),
+    author_per_refresh: bounded('monitor_defaults.author_per_refresh').int(),
+    search_limit: bounded('monitor_defaults.search_limit').int(),
   }),
   embedding_model: z.string(),
   recommendation_mode: z.string(),
@@ -232,24 +103,49 @@ type DiscoveryForm = z.infer<typeof discoverySchema>
 // ---------------------------------------------------------------------------
 
 export function DiscoveryWeightsCard() {
-  const queryClient = useQueryClient()
-  const { toast } = useToast()
-
   const discoveryQuery = useQuery({
     queryKey: ['discovery-settings'],
     queryFn: () => api.get<DiscoverySettings>('/discovery/settings'),
     retry: 1,
   })
 
+  if (discoveryQuery.isLoading) {
+    return (
+      <SettingsCard icon={Sparkles} title="Discovery Settings">
+        <p className="text-sm text-slate-500">Loading discovery settings...</p>
+      </SettingsCard>
+    )
+  }
+
+  if (discoveryQuery.isError || !discoveryQuery.data) {
+    return (
+      <SettingsCard icon={Sparkles} title="Discovery Settings">
+        <p className="flex items-center gap-2 text-sm text-critical-600">
+          <AlertCircle className="h-4 w-4" /> Failed to load discovery settings.
+        </p>
+      </SettingsCard>
+    )
+  }
+
+  return <DiscoverySettingsForm saved={discoveryQuery.data} />
+}
+
+/** The form over the settings the API answered. The backend's
+ * DISCOVERY_SETTINGS_DEFAULTS is the only default table: this card keeps no
+ * copy, so it renders only once GET /discovery/settings has answered. */
+function DiscoverySettingsForm({ saved }: { saved: DiscoverySettings }) {
+  const queryClient = useQueryClient()
+  const { toast } = useToast()
+
   const form = useForm<DiscoveryForm>({
     resolver: zodResolver(discoverySchema),
-    defaultValues: DEFAULT_DISCOVERY,
+    defaultValues: saved,
   })
 
   useEffect(() => {
-    if (discoveryQuery.data) form.reset(mergeDiscoverySettings(discoveryQuery.data))
+    form.reset(saved)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [discoveryQuery.data])
+  }, [saved])
 
   const values = form.watch()
   // Not memoised on purpose: react-hook-form mutates `values.weights` in place,
@@ -259,13 +155,16 @@ export function DiscoveryWeightsCard() {
   const weightSum = Object.values(values.weights).reduce((s, v) => s + (v ?? 0), 0)
 
   const discSaveMutation = useMutation({
-    mutationFn: (data: DiscoveryForm) => api.put<DiscoverySettings>('/discovery/settings', data),
+    mutationFn: (data: DiscoveryForm) => api.put<DiscoverySettingsUpdate>('/discovery/settings', data),
     onSuccess: (data) => {
-      const merged = mergeDiscoverySettings(data)
-      queryClient.setQueryData(['discovery-settings'], merged)
+      queryClient.setQueryData(['discovery-settings'], data)
       // The backend re-measures after a weights change; show that, not the old number.
       void queryClient.invalidateQueries({ queryKey: RANKER_OUTCOME_KEY })
-      form.reset(merged)
+      form.reset(data)
+      if (data.reschedule_error) {
+        errorToast('Saved, but the schedule did not change', data.reschedule_error)
+        return
+      }
       toast({ title: 'Saved', description: 'Discovery settings saved.' })
     },
     onError: () => errorToast('Error', 'Failed to save discovery settings.'),
@@ -274,11 +173,10 @@ export function DiscoveryWeightsCard() {
   const discResetMutation = useMutation({
     mutationFn: () => api.post<DiscoverySettings>('/discovery/settings/reset'),
     onSuccess: (data) => {
-      const merged = mergeDiscoverySettings(data)
-      queryClient.setQueryData(['discovery-settings'], merged)
+      queryClient.setQueryData(['discovery-settings'], data)
       // The backend re-measures after a weights change; show that, not the old number.
       void queryClient.invalidateQueries({ queryKey: RANKER_OUTCOME_KEY })
-      form.reset(merged)
+      form.reset(data)
       toast({ title: 'Reset', description: 'Discovery settings restored to defaults.' })
     },
     onError: () => errorToast('Error', 'Failed to reset discovery settings.'),
@@ -292,42 +190,24 @@ export function DiscoveryWeightsCard() {
     [setValue],
   )
 
-  // The sliders are RELATIVE: the ranker rescales them to sum to 1 and applies
-  // the recommendation mode's multipliers before any score is computed. This
+  // The sliders are RELATIVE: the ranker rescales them to sum to 1 before any
+  // score is computed; the recommendation mode does not change them. This
   // badge used to warn whenever the raw numbers did not add to 1 — a rule the
   // backend never had. It now shows the one number a reader needs to interpret
   // any score: what an all-average paper scores under the saved weights.
-  const savedReference = discoveryQuery.data?.reference_score
-  const effective = discoveryQuery.data?.effective_weights ?? {}
+  const savedReference = saved.reference_score
+  const effective = saved.effective_weights ?? {}
   const headerStat = (
     <StatusBadge tone="neutral" size="sm" title="A paper that is average on every signal scores this under the saved weights. Read every score against it.">
       {savedReference != null ? `Typical paper scores ${Math.round(savedReference)}` : `Sum ${weightSum.toFixed(2)}`}
     </StatusBadge>
   )
 
-  if (discoveryQuery.isLoading) {
-    return (
-      <SettingsCard icon={Sparkles} title="Discovery Settings">
-        <p className="text-sm text-slate-500">Loading discovery settings...</p>
-      </SettingsCard>
-    )
-  }
-
-  if (discoveryQuery.isError) {
-    return (
-      <SettingsCard icon={Sparkles} title="Discovery Settings">
-        <p className="flex items-center gap-2 text-sm text-critical-600">
-          <AlertCircle className="h-4 w-4" /> Failed to load discovery settings.
-        </p>
-      </SettingsCard>
-    )
-  }
-
   return (
     <SettingsCard
       icon={Sparkles}
       title="Discovery Settings"
-      description="Tune retrieval quality, source usage, branch behavior, and Feed monitor defaults from one control plane."
+      description="The defaults work out of the box. Everything here is an advanced override of how Discovery ranks and searches, and of how much each Feed refresh fetches."
       roomy
     >
       <Form {...form}>
@@ -336,65 +216,13 @@ export function DiscoveryWeightsCard() {
           onSubmit={form.handleSubmit((data) => discSaveMutation.mutate(data))}
         >
           <SettingsSections>
-            {/* Recommendation mode */}
-            <SettingsSection title="Recommendation Mode" defaultOpen>
-              <RadioGroup
-                value={values.recommendation_mode}
-                onValueChange={(value) => form.setValue('recommendation_mode', value, { shouldDirty: true })}
-                className="grid gap-2 lg:grid-cols-3"
-              >
-                {RECOMMENDATION_MODES.map((option) => (
-                  <OptionCard
-                    key={option.value}
-                    value={option.value}
-                    selected={values.recommendation_mode === option.value}
-                    title={option.label}
-                    description={option.description}
-                  />
-                ))}
-              </RadioGroup>
-            </SettingsSection>
-
-            {/* Signal weights — sliders so the 0-1 budget is visual */}
-            <SettingsSection title="Signal Weights" trailing={headerStat}>
-              <RankerOutcomeLine />
-              <div className="grid gap-4 lg:grid-cols-2">
-                {WEIGHT_LABELS.map((item) => (
-                  <WeightSlider
-                    key={item.key}
-                    label={item.label}
-                    description={item.description}
-                    value={values.weights[item.key] ?? 0}
-                    share={
-                      weightSum > 0
-                        ? (values.weights[item.key] ?? 0) / weightSum
-                        : undefined
-                    }
-                    savedShare={item.families.reduce(
-                      (sum, family) => sum + (effective[family] ?? 0),
-                      0,
-                    )}
-                    onChange={(v) => setWeight(item.key, v)}
-                  />
-                ))}
-              </div>
-              <p className="mt-3 text-xs text-slate-500">
-                Weights are relative: the ranker rescales them to sum to 1, and the
-                Explore / Exploit modes multiply some of them on top. "Share" is what
-                each slider actually gets. Changes apply the next time a lens is
-                refreshed — already-ranked decks keep the scores they were given.
-              </p>
-              <p className="mt-2 text-xs text-slate-500">
-                The defaults are fitted to outcomes: they are the weights that best
-                ranked papers later kept above papers rejected and above the rest of
-                the corpus. Topic, Author and Recency start at 0 because they did not
-                help there — most of a monitored corpus is already by authors you
-                follow. Raise them if your library behaves differently.
-              </p>
-            </SettingsSection>
-
-            {/* Source control */}
-            <SettingsSection title="Source Control">
+            {/* Source control: few users should switch a source off. OpenAlex,
+                Semantic Scholar and Crossref are always on (D27). */}
+            <SettingsSection
+              title="Sources (Advanced)"
+              defaultOpen={false}
+              description="OpenAlex, Semantic Scholar and Crossref are always on. arXiv and bioRxiv follow Include preprints, on the Feed page under Tune monitors. Europe PMC can be switched off here."
+            >
               <div className="grid gap-3">
                 {SOURCE_LABELS.map((source) => (
                   <div key={source.key} className="">
@@ -424,206 +252,120 @@ export function DiscoveryWeightsCard() {
               </div>
             </SettingsSection>
 
-            {/* Branch tuning — advanced knobs that reshape the branch
-                explorer's retrieval budget. Defaults are tuned; collapse
-                so only power users see them. */}
-            <SettingsSection title="Branch Behavior" defaultOpen={false}>
-              <div className="space-y-3">
-                <SettingsNumberField
-                  label="Temperature"
-                  description="Global default for branch exploration intensity."
-                  value={values.branches.temperature}
-                  min={0}
-                  max={1}
-                  step="0.01"
-                  onChange={(v) => form.setValue('branches.temperature', v, { shouldDirty: true })}
-                />
-                <SettingsNumberField
-                  label="Max Branches"
-                  description="How many clusters a rebuild keeps. Existing branches stay until the next rebuild."
-                  value={values.branches.max_clusters}
-                  min={2}
-                  max={6}
-                  onChange={(v) => form.setValue('branches.max_clusters', v, { shouldDirty: true })}
-                />
-                <SettingsNumberField
-                  label="Active Retrieval Branches"
-                  description="How many active branches can consume retrieval budget."
-                  value={values.branches.max_active_for_retrieval}
-                  min={1}
-                  max={12}
-                  onChange={(v) =>
-                    form.setValue('branches.max_active_for_retrieval', v, { shouldDirty: true })
-                  }
-                />
-                <SettingsNumberField
-                  label="Core Query Variants"
-                  description="Query planner variants for core branch retrieval."
-                  value={values.branches.query_core_variants}
-                  min={1}
-                  max={4}
-                  onChange={(v) =>
-                    form.setValue('branches.query_core_variants', v, { shouldDirty: true })
-                  }
-                />
-                <SettingsNumberField
-                  label="Explore Query Variants"
-                  description="Query planner variants for exploratory branch retrieval."
-                  value={values.branches.query_explore_variants}
-                  min={1}
-                  max={4}
-                  onChange={(v) =>
-                    form.setValue('branches.query_explore_variants', v, { shouldDirty: true })
-                  }
-                />
+            {/* Signal weights: an Advanced override, closed by default. The
+                learner adapts the family weights per lens branch from the
+                user's verdicts; these sliders replace the shipped defaults it
+                starts from. Sliders so the 0-1 budget is visual. */}
+            <SettingsSection
+              title="Signal Weights (Advanced)"
+              trailing={headerStat}
+              defaultOpen={false}
+              description="Override. The learner adapts these weights for each lens branch from your verdicts; set the sliders only to override the shipped defaults it starts from."
+            >
+              <RankerOutcomeLine />
+              <div className="grid gap-4 lg:grid-cols-2">
+                {WEIGHT_LABELS.map((item) => (
+                  <WeightSlider
+                    key={item.key}
+                    bounds={BOUNDS[`weights.${item.key}`]}
+                    label={item.label}
+                    description={item.description}
+                    value={values.weights[item.key] ?? 0}
+                    share={
+                      weightSum > 0
+                        ? (values.weights[item.key] ?? 0) / weightSum
+                        : undefined
+                    }
+                    savedShare={item.families.reduce(
+                      (sum, family) => sum + (effective[family] ?? 0),
+                      0,
+                    )}
+                    onChange={(v) => setWeight(item.key, v)}
+                  />
+                ))}
               </div>
+              <p className="mt-3 text-xs text-slate-500">
+                These are the baseline weights. Each branch starts from them and moves a
+                bounded step away only when its own verdicts show a better order; a lens
+                note says when that happened, and Reset returns it here.
+              </p>
+              <p className="mt-2 text-xs text-slate-500">
+                Weights are relative: the ranker rescales them to sum to 1. "Share"
+                is what each slider actually gets. Changes apply the next time a lens is
+                refreshed — already-ranked decks keep the scores they were given.
+              </p>
+              <p className="mt-2 text-xs text-slate-500">
+                The defaults are fitted to outcomes: they are the weights that best
+                ranked papers later kept above papers rejected and above the rest of
+                the corpus. Topic, Author and Recency start at 0 because they did not
+                help there — most of a monitored corpus is already by authors you
+                follow. Raise them if your library behaves differently.
+              </p>
             </SettingsSection>
 
-            {/* Feed monitor defaults — apply to new monitors, not existing
-                ones. Power-user tuning; collapse. */}
-            <SettingsSection title="Feed Monitor Defaults" defaultOpen={false}>
+            {/* Recommendation mode: how far branches spread. Advanced: Balanced
+                is the default and the weights do not depend on it. */}
+            <SettingsSection title="Recommendation Mode (Advanced)" defaultOpen={false}>
+              <RadioGroup
+                value={values.recommendation_mode}
+                onValueChange={(value) => form.setValue('recommendation_mode', value, { shouldDirty: true })}
+                className="grid gap-2 lg:grid-cols-3"
+              >
+                {RECOMMENDATION_MODES.map((option) => (
+                  <OptionCard
+                    key={option.value}
+                    value={option.value}
+                    selected={values.recommendation_mode === option.value}
+                    title={option.label}
+                    description={option.description}
+                  />
+                ))}
+              </RadioGroup>
+              <p className="mt-3 text-xs text-slate-500">
+                The mode sets how far each branch's searches spread; the deck is
+                the ranked papers either way. Papers far from the lens's seeds
+                are never suggested.
+              </p>
+            </SettingsSection>
+
+            {/* How much each Feed refresh fetches. Power-user tuning; closed. */}
+            <SettingsSection title="Feed Refresh Limits (Advanced)" defaultOpen={false}>
               <div className="space-y-3">
                 <SettingsNumberField
-                  label="Author Papers Per Refresh"
-                  description="How many recent papers to pull per monitored author."
+                  label="Papers per author check"
+                  description="How many of each followed author's newest papers a Feed refresh fetches."
                   value={values.monitor_defaults.author_per_refresh}
-                  min={1}
-                  max={100}
+                  min={BOUNDS['monitor_defaults.author_per_refresh'].min}
+                  max={BOUNDS['monitor_defaults.author_per_refresh'].max}
                   onChange={(v) =>
                     form.setValue('monitor_defaults.author_per_refresh', v, { shouldDirty: true })
                   }
                 />
                 <SettingsNumberField
-                  label="Non-author Search Limit"
-                  description="Candidate cap per topic and keyword monitor refresh."
+                  label="Papers per topic or journal check"
+                  description="How many of the newest matches a Feed refresh fetches for each topic, keyword or journal monitor."
                   value={values.monitor_defaults.search_limit}
-                  min={1}
-                  max={50}
+                  min={BOUNDS['monitor_defaults.search_limit'].min}
+                  max={BOUNDS['monitor_defaults.search_limit'].max}
                   onChange={(v) =>
                     form.setValue('monitor_defaults.search_limit', v, { shouldDirty: true })
-                  }
-                />
-                <SettingsNumberField
-                  label="Monitor Search Temperature"
-                  description="How exploratory topic and keyword monitor search should be before Feed applies strict matching."
-                  value={values.monitor_defaults.search_temperature}
-                  min={0}
-                  max={1}
-                  step="0.01"
-                  onChange={(v) =>
-                    form.setValue('monitor_defaults.search_temperature', v, { shouldDirty: true })
-                  }
-                />
-                <SettingsNumberField
-                  label="Feed Recency Window (Years)"
-                  description="Maximum paper age for Feed monitor refreshes. Feed stays recent even if full-history fetching is enabled elsewhere."
-                  value={values.monitor_defaults.recency_years}
-                  min={0}
-                  max={10}
-                  onChange={(v) =>
-                    form.setValue('monitor_defaults.recency_years', v, { shouldDirty: true })
-                  }
-                />
-                <ToggleRow
-                  title="Include Preprints"
-                  description="Allow arXiv and bioRxiv in topic and keyword monitor refreshes."
-                  checked={!!values.monitor_defaults.include_preprints}
-                  onCheckedChange={(value) =>
-                    form.setValue('monitor_defaults.include_preprints', value, { shouldDirty: true })
-                  }
-                />
-                <ToggleRow
-                  title="Semantic Scholar Bulk Search"
-                  description="Use the non-interactive bulk endpoint for monitor refreshes."
-                  checked={!!values.monitor_defaults.semantic_scholar_bulk}
-                  onCheckedChange={(value) =>
-                    form.setValue('monitor_defaults.semantic_scholar_bulk', value, { shouldDirty: true })
                   }
                 />
               </div>
             </SettingsSection>
 
-            {/* Limits + schedule */}
-            <SettingsSection title="Limits, Refresh & Cache" defaultOpen={false}>
-              <div className="grid gap-6 lg:grid-cols-2">
-                <div className="space-y-3">
-                  <h5 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-                    Limits
-                  </h5>
-                  <SettingsNumberField
-                    label="Min Relevance Score"
-                    description="Drop recommendations scoring below this (0-100). 0 keeps everything; raise it to hide weak, off-topic matches at the tail of the feed."
-                    value={values.limits.min_score}
-                    min={0}
-                    max={100}
-                    step={5}
-                    onChange={(v) => form.setValue('limits.min_score', v, { shouldDirty: true })}
-                  />
-                  <SettingsNumberField
-                    label="Max Candidates / Strategy"
-                    value={values.limits.max_candidates_per_strategy}
-                    min={5}
-                    max={50}
-                    onChange={(v) =>
-                      form.setValue('limits.max_candidates_per_strategy', v, { shouldDirty: true })
-                    }
-                  />
-                  <SettingsNumberField
-                    label="Recency Window (Years)"
-                    value={values.limits.recency_window_years}
-                    min={1}
-                    max={20}
-                    onChange={(v) =>
-                      form.setValue('limits.recency_window_years', v, { shouldDirty: true })
-                    }
-                  />
-                </div>
-                <div className="space-y-3">
-                  <h5 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-                    Refresh &amp; Cache
-                  </h5>
-                  <ToggleRow
-                    title="Auto-refresh recommendations"
-                    description="Opt in to refresh Discovery in the background on the interval below. Off by default; runs without blocking the page."
-                    checked={!!values.schedule.refresh_enabled}
-                    onCheckedChange={(value) =>
-                      form.setValue('schedule.refresh_enabled', value, { shouldDirty: true })
-                    }
-                  />
-                  <SettingsNumberField
-                    label="Auto-refresh Interval (Hours)"
-                    description="How often to refresh Discovery when auto-refresh is enabled."
-                    value={values.schedule.refresh_interval_hours}
-                    min={0}
-                    max={168}
-                    onChange={(v) =>
-                      form.setValue('schedule.refresh_interval_hours', v, { shouldDirty: true })
-                    }
-                  />
-                  <SettingsNumberField
-                    label="Graph Maintenance Interval (Hours)"
-                    description="0 disables scheduled reference-edge backfill."
-                    value={values.schedule.graph_maintenance_interval_hours}
-                    min={0}
-                    max={168}
-                    onChange={(v) =>
-                      form.setValue('schedule.graph_maintenance_interval_hours', v, {
-                        shouldDirty: true,
-                      })
-                    }
-                  />
-                  <SettingsNumberField
-                    label="Similarity Cache TTL (Hours)"
-                    description="How long seeded similarity results stay cached."
-                    value={values.cache.similarity_ttl_hours}
-                    min={1}
-                    max={168}
-                    onChange={(v) =>
-                      form.setValue('cache.similarity_ttl_hours', v, { shouldDirty: true })
-                    }
-                  />
-                </div>
-              </div>
+            {/* The one Discovery limit a user may want. The refresh schedule
+                lives on the Discovery page. */}
+            <SettingsSection title="Limits (Advanced)" defaultOpen={false}>
+              <SettingsNumberField
+                label="Hide suggestions scoring below"
+                description="Discovery drops suggestions under this score (0-100). 0 keeps everything; raise it to hide weak, off-topic matches at the end of the deck."
+                value={values.limits.min_score}
+                min={BOUNDS['limits.min_score'].min}
+                max={BOUNDS['limits.min_score'].max}
+                step={5}
+                onChange={(v) => form.setValue('limits.min_score', v, { shouldDirty: true })}
+              />
             </SettingsSection>
           </SettingsSections>
 
@@ -665,6 +407,7 @@ export function DiscoveryWeightsCard() {
  * stays in lockstep because both drive the same `onChange` callback.
  */
 function WeightSlider({
+  bounds,
   label,
   description,
   value,
@@ -672,12 +415,13 @@ function WeightSlider({
   savedShare,
   onChange,
 }: {
+  bounds: { min: number; max: number }
   label: string
   description?: string
   value: number
   /** This slider's fraction of the current (unsaved) slider total. */
   share?: number
-  /** The fraction the ranker gives it under the SAVED settings, mode applied. */
+  /** The fraction the ranker gives it under the SAVED settings. */
   savedShare?: number
   onChange: (value: number) => void
 }) {
@@ -703,8 +447,8 @@ function WeightSlider({
         <Input
           type="number"
           className="h-8 w-20 text-right"
-          min={0}
-          max={1}
+          min={bounds.min}
+          max={bounds.max}
           step="0.01"
           value={safeValue}
           onChange={(event) => onChange(Number(event.target.value))}
@@ -712,8 +456,8 @@ function WeightSlider({
       </div>
       <Slider
         value={[safeValue]}
-        min={0}
-        max={1}
+        min={bounds.min}
+        max={bounds.max}
         step={0.01}
         onValueChange={(next) => onChange(next[0] ?? 0)}
       />

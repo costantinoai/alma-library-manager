@@ -63,38 +63,6 @@ SEED_LIBRARY = "library"
 SEED_LOVED = "loved"
 
 
-def compute_ppr(
-    db: sqlite3.Connection,
-    *,
-    seed_scope: str = SEED_LIBRARY,
-    alpha: float = DEFAULT_ALPHA,
-    top_k: int = 2000,
-) -> dict[str, float]:
-    """Return ``{paper_id: ppr_score}`` for the top ``top_k`` non-seed papers.
-
-    Scores are normalised so the highest is 1.0, which makes them directly
-    usable as a retrieval score without the caller needing to know the graph's
-    size. Seeds themselves are excluded — a paper you already have is not a
-    recommendation.
-
-    Args:
-        db: Open connection.
-        seed_scope: :data:`SEED_LIBRARY` or :data:`SEED_LOVED`.
-        alpha: Probability of following an edge rather than restarting.
-        top_k: How many scored papers to return.
-
-    Returns:
-        ``{paper_id: score}``, empty when the graph is empty or there are no
-        seeds.
-    """
-    return compute_ppr_variants(
-        db,
-        seed_scopes=(seed_scope,),
-        alpha=alpha,
-        top_k=top_k,
-    )[seed_scope]
-
-
 def _ppr_inputs_stamp(db: sqlite3.Connection) -> tuple:
     """Stamp the graph substrate the cached walk read, beyond corpus growth.
 
@@ -218,12 +186,26 @@ def _compute_ppr_variants(
         raise ValueError(f"alpha must lie strictly between 0 and 1, got {alpha!r}")
     if not seed_scopes:
         return {}
+    scopes = list(dict.fromkeys(seed_scopes))
+    return _walk(
+        db, {scope: _load_seed_ids(db, scope) for scope in scopes}, alpha=alpha, top_k=top_k
+    )
 
+
+def _walk(
+    db: sqlite3.Connection,
+    seed_sets: dict[str, list[str] | tuple[str, ...]],
+    *,
+    alpha: float,
+    top_k: int,
+) -> dict[str, dict[str, float]]:
+    """One block walk with a restart column per seed set (see ``_compute_ppr_variants``)."""
     import numpy as np
 
+    scopes = list(seed_sets)
     edges = _load_edges(db)
     if not edges:
-        return {scope: {} for scope in seed_scopes}
+        return {scope: {} for scope in scopes}
     node_by_index, transition, dangling = _transition_matrix(edges)
     index_of = {node: index for index, node in enumerate(node_by_index)}
 
@@ -232,8 +214,7 @@ def _compute_ppr_variants(
         return np.fromiter((index_of[i] for i in ids if i in index_of), dtype=np.int64)
 
     # One restart column per scope: uniform over that scope's seeds in the graph.
-    scopes = list(dict.fromkeys(seed_scopes))
-    seed_rows = {scope: rows_of(_load_seed_ids(db, scope)) for scope in scopes}
+    seed_rows = {scope: rows_of(seed_sets[scope]) for scope in scopes}
     restart = np.zeros((len(node_by_index), len(scopes)), dtype=np.float64)
     for column, scope in enumerate(scopes):
         if seed_rows[scope].size:

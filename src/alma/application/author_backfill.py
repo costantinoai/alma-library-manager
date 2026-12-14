@@ -43,13 +43,12 @@ import sqlite3
 import threading
 from collections import Counter
 from collections.abc import Callable, Mapping
-from datetime import datetime, timezone
+from functools import partial
 from typing import Any
 
 from alma.core.author_identity import canonical_author_oid
 from alma.core.author_record import AuthorRecord
 from alma.core.db_write import (
-    NestedWriteUnitError,
     commit_unless_gated,
     gate_held_by_current_thread,
     write_in_timed_sections,
@@ -57,8 +56,10 @@ from alma.core.db_write import (
 )
 from alma.core.fetch_outcome import SourceRequestError
 from alma.core.operations.batch_outcome import batch_outcome
+from alma.core.operations.models import log_job_step
 from alma.core.paper_groups import is_standalone_paper
-from alma.core.sql_helpers import standalone_paper_sql
+from alma.core.sql_helpers import is_missing_table, standalone_paper_sql
+from alma.core.time import utcnow_aware
 from alma.core.utils import (
     normalize_openalex_id,
 )
@@ -157,15 +158,12 @@ def compute_author_centroid(
     except ImportError:
         return None
     if model is None:
-        try:
-            from alma.discovery.similarity import get_active_embedding_model
+        from alma.discovery.similarity import get_active_embedding_model
 
-            model = get_active_embedding_model(conn)
-        except Exception:
-            return None
+        model = get_active_embedding_model(conn)
     if not model:
         return None
-    read_at = datetime.now(timezone.utc).isoformat()
+    read_at = utcnow_aware().isoformat()
     try:
         rows = conn.execute(
             f"""
@@ -179,7 +177,9 @@ def compute_author_centroid(
             """,
             (model, oid),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return None
     from alma.core.vector_blob import VectorRefusedError, decode_vectors_uniform, encode_vector
 
@@ -254,8 +254,8 @@ def refresh_author_centroid(
     Returns True when a row was written (author had ≥1 embedded paper),
     False otherwise. Safe to call during hot paths — fails silently if
     numpy is unavailable or the tables are missing. One author only: a batch
-    goes through :func:`refresh_centroids_for_papers`, which computes first
-    and writes in one short section.
+    goes through :func:`refresh_centroids_after_write`, which computes first
+    and writes in short sections.
 
     Owns its write window: called with the writer gate free, it reads and
     averages with the gate free and writes in one short section (release audit
@@ -275,60 +275,14 @@ def refresh_author_centroid(
 
 CENTROID_WRITE_CHUNK_AUTHORS = 100
 """Most author centroids one write section stores, and the batch size above
-which :func:`refresh_centroids_for_papers` writes in chunks.
+which :func:`_refresh_centroids_for_oids` writes in chunks.
 
-Every co-author of an embedded paper keeps a centroid (owner, 2026-11-28, after
-the offline Discovery eval of ledger 118: "keep all, cap big papers"). A consortium paper
+Every co-author of an embedded paper keeps a centroid ("keep all, cap big
+papers", from the offline Discovery evaluation). A consortium paper
 lists thousands of authors (2,932 on one), so its centroids are computed and
 written a chunk at a time: the gate is held for one chunk's upserts, never for
 the whole author list.
 """
-
-
-def refresh_centroids_for_papers(
-    conn: sqlite3.Connection,
-    paper_ids: list[str],
-    *,
-    model: str | None = None,
-) -> int:
-    """Recompute the centroid of every author of these papers.
-
-    Call this after a batch `publication_embeddings` insert, after the vector
-    write section, so the cached centroids stay in lock-step with the embedding
-    corpus. Returns the count of centroids updated. The authors are coalesced
-    over the batch: one compute per author, however many of the papers list them.
-
-    Owns its write window (golden rule 1): every centroid is read and averaged
-    with the writer gate free, then stored in a short section. Up to
-    :data:`CENTROID_WRITE_CHUNK_AUTHORS` authors that is one section; a larger
-    batch (a consortium paper) computes and writes one chunk at a time, each
-    chunk its own section. Do not wrap it in a section: that would hold the gate
-    across the whole batch again (7.6 s in 117 item 5e) and raises
-    ``NestedWriteUnitError``.
-    """
-
-    if not paper_ids:
-        return 0
-    if gate_held_by_current_thread():
-        raise NestedWriteUnitError(
-            "refresh_centroids_for_papers opens its own short write section; "
-            "call it after your unit, not inside it"
-        )
-    placeholders = ",".join("?" * len(paper_ids))
-    try:
-        rows = conn.execute(
-            f"""
-            SELECT DISTINCT lower(trim(openalex_id)) AS oid
-            FROM publication_authors
-            WHERE paper_id IN ({placeholders})
-              AND COALESCE(TRIM(openalex_id), '') <> ''
-            """,
-            paper_ids,
-        ).fetchall()
-    except sqlite3.OperationalError:
-        return 0
-    resolved = _centroid_model(conn, model)
-    return _refresh_centroids_for_oids(conn, {str(row["oid"]) for row in rows if row["oid"]}, model=resolved)
 
 
 def _refresh_centroids_for_oids(conn: sqlite3.Connection, author_oids: set[str], *, model: str) -> int:
@@ -600,9 +554,6 @@ def recompute_author_centroids(
     limit: int,
     model: str | None = None,
     job_id: str | None = None,
-    set_job_status: Callable[..., Any] | None = None,
-    add_job_log: Callable[..., Any] | None = None,
-    is_cancellation_requested: Callable[[str], bool] | None = None,
 ) -> dict:
     """Recompute stale/missing author centroids from EXISTING local embeddings.
 
@@ -611,7 +562,10 @@ def recompute_author_centroids(
     drifted from their embedding set. Each author's recompute is its own short
     writer-gated section (no I/O inside), so a long run never holds the write
     lock across the loop and cancellation lands cleanly on an author boundary.
+    With ``job_id``, progress and the final count go to that job's Activity row.
     """
+    from alma.api.scheduler import add_job_log, is_cancellation_requested, set_job_status
+
     cap = max(1, int(limit))
     resolved = _centroid_model(conn, model)
     # Gather the work list first (read-only), then write per author.
@@ -622,10 +576,10 @@ def recompute_author_centroids(
     oids = [str(r["author_oid"]) for r in rows if r["author_oid"]]
     total = len(oids)
     summary = {"selected": total, "processed": 0, "updated": 0, "cancelled": False}
-    if set_job_status and job_id:
+    if job_id:
         set_job_status(job_id, status="running", total=total, processed=0)
     for idx, oid in enumerate(oids, start=1):
-        if is_cancellation_requested and job_id and is_cancellation_requested(job_id):
+        if job_id and is_cancellation_requested(job_id):
             summary["cancelled"] = True
             break
         try:
@@ -634,9 +588,9 @@ def recompute_author_centroids(
         except Exception as exc:  # one bad author never aborts the sweep
             logger.warning("centroid recompute failed for %s: %s", oid, exc)
         summary["processed"] = idx
-        if set_job_status and job_id and (idx % 25 == 0 or idx == total):
+        if job_id and (idx % 25 == 0 or idx == total):
             set_job_status(job_id, processed=idx, total=total)
-    if add_job_log and job_id:
+    if job_id:
         add_job_log(
             job_id,
             f"Recomputed {summary['updated']} author centroid(s) of {total} stale "
@@ -762,13 +716,6 @@ def refresh_author_works_and_vectors(
         "profile": None,
     }
 
-    def _log(step: str, message: str, **progress: Any) -> None:
-        if ctx is not None:
-            try:
-                ctx.log_step(step, message=message, **progress)
-            except Exception:
-                logger.debug("ctx.log_step failed on %s", step, exc_info=True)
-
     parent_job_id = parent_job_id or job_id_of(ctx)
     conn = open_db_connection()
     # Bound before the try so the failure path below can always name the
@@ -784,10 +731,10 @@ def refresh_author_works_and_vectors(
         if isinstance(profile_cache, dict) and profile_cache:
             cached_profile = profile_cache.get(oid_norm)
         if cached_profile is not None:
-            _log("profile", "Author profile served from pre-fetched cache")
+            log_job_step(ctx, "profile", "Author profile served from pre-fetched cache")
             profile = cached_profile
         else:
-            _log("profile", "Fetching author profile")
+            log_job_step(ctx, "profile", "Fetching author profile")
             try:
                 profile = openalex_client.fetch_author_record(oid_norm)
             except SourceRequestError as exc:
@@ -817,7 +764,8 @@ def refresh_author_works_and_vectors(
             summary["skipped"] = True
             summary["declared_works"] = declared
             summary["existing_local"] = existing_count
-            _log(
+            log_job_step(
+                ctx,
                 "skip",
                 f"Already have {existing_count}/{declared} works; skipping",
                 processed=declared,
@@ -830,11 +778,11 @@ def refresh_author_works_and_vectors(
                 status=author_hydrate.WORKS_SKIPPED_STATUS,
                 reason=f"already hold {existing_count}/{declared} declared works",
                 summary=summary,
-                log=_log,
+                log=partial(log_job_step, ctx),
             )
             # Stored works still without S2 data go to the dispatcher.
             summary["s2_requested"] = _hand_s2_work_to_dispatcher(
-                conn, oid_norm, reason="author_backfill", parent_job_id=parent_job_id, log=_log
+                conn, oid_norm, reason="author_backfill", parent_job_id=parent_job_id, log=partial(log_job_step, ctx)
             )
             return summary
 
@@ -857,7 +805,8 @@ def refresh_author_works_and_vectors(
             summary["works_fetched"] += len(batch)
             if page.get("total") is not None and total_hint is None:
                 total_hint = int(page["total"])
-            _log(
+            log_job_step(
+                ctx,
                 "fetch_works",
                 f"Fetched {summary['works_fetched']} works",
                 processed=summary["works_fetched"],
@@ -877,7 +826,7 @@ def refresh_author_works_and_vectors(
         # rebuild fight this thread for the GIL (measured 2026-10-31), and the
         # gate stays held for all of it. Several authors take turns on the gate,
         # so a foreground write can wait out several windows in a row.
-        now_iso = datetime.now(timezone.utc).isoformat()
+        now_iso = utcnow_aware().isoformat()
         new_paper_ids: list[str] = []
         author_display = str((profile.value("name") if profile is not None else "") or "").strip()
 
@@ -915,23 +864,23 @@ def refresh_author_works_and_vectors(
                     parent_job_id=parent_job_id,
                 )
             except Exception as exc:
-                _log("enrich_enqueue_skipped", f"Author enrichment enqueue skipped: {exc}")
+                log_job_step(ctx, "enrich_enqueue_skipped", f"Author enrichment enqueue skipped: {exc}")
 
         # Phase 5: record the works outcome, then recompute the centroid — as
         # two separate gated units (see `_settle_works_outcome`).
-        _log("centroid", "Recomputing author centroid")
+        log_job_step(ctx, "centroid", "Recomputing author centroid")
         _settle_works_outcome(
             conn,
             oid_norm,
             status=author_hydrate.WORKS_FETCHED_STATUS,
             reason=f"fetched {summary['works_fetched']} works",
             summary=summary,
-            log=_log,
+            log=partial(log_job_step, ctx),
         )
         # Phase 6: the S2 metadata and vectors of the author's papers (new
         # works, stored works without an S2 vector) are background work.
         summary["s2_requested"] = _hand_s2_work_to_dispatcher(
-            conn, oid_norm, reason="author_backfill", parent_job_id=parent_job_id, log=_log
+            conn, oid_norm, reason="author_backfill", parent_job_id=parent_job_id, log=partial(log_job_step, ctx)
         )
         return summary
     except Exception as exc:
@@ -1031,7 +980,7 @@ def _record_seed_attempt(
                     declared_works,
                     local_papers,
                     reason[:500],
-                    datetime.now(timezone.utc).isoformat(),
+                    utcnow_aware().isoformat(),
                 ),
             )
     except sqlite3.OperationalError as exc:
@@ -1145,7 +1094,7 @@ def seed_papers_for_author(
         page = openalex_client.fetch_works_page_for_author(
             oid_norm, per_page=_SEED_SCAN_PER_PAGE, sort="cited_by_count:desc"
         )
-    except Exception as exc:  # noqa: BLE001 — seeding never raises on upstream failure
+    except Exception as exc:  # seeding never raises on upstream failure
         # RETRYABLE: no seed attempt is recorded, so the author stays pending
         # with the cause in the summary.
         logger.warning("seed: OpenAlex works fetch failed for %s: %s", oid_norm, exc)
@@ -1205,7 +1154,7 @@ def seed_papers_for_author(
     # (finding C-5, 2026-07-26). Walking the cursor also makes exhaustion
     # PROVABLE — see `catalogue_walked` below.
     needed = target_papers - existing
-    now_iso = datetime.now(timezone.utc).isoformat()
+    now_iso = utcnow_aware().isoformat()
     landed: list[str] = []
     pages_read = 0
     catalogue_walked = False
@@ -1262,7 +1211,7 @@ def seed_papers_for_author(
                 sort="cited_by_count:desc",
                 cursor=next_cursor,
             )
-        except Exception as exc:  # noqa: BLE001 — keep what landed; not terminal
+        except Exception as exc:  # keep what landed; not terminal
             # `catalogue_walked` stays False, so the outcome below is retryable.
             logger.warning(
                 "seed: OpenAlex page %d failed for %s: %s", pages_read + 1, oid_norm, exc
@@ -1331,7 +1280,7 @@ def seed_papers_for_author(
         summary["centroid_updated"] = refresh_author_centroid(
             conn, oid_norm, model=semantic_scholar.S2_SPECTER2_MODEL
         )
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         logger.warning("seed: centroid refresh failed for %s: %s", oid_norm, exc)
 
     return summary
@@ -1344,10 +1293,11 @@ def backfill_all_resolved_authors(
     *,
     ctx: Any | None = None,
     limit: int | None = None,
-    is_cancellation_requested: Callable[[], bool] | None = None,
 ) -> dict:
     """Run `refresh_author_works_and_vectors` over every resolved author with no
     settled OpenAlex works-fetch outcome.
+
+    When ``ctx`` names a job, a cancel of that job lands between authors.
 
     Selection goes through `authors_needing_works_sql` — the SAME selector the
     Health card's pending count uses — so the number shown and the set walked
@@ -1355,6 +1305,7 @@ def backfill_all_resolved_authors(
     """
 
     from alma.api.deps import open_db_connection
+    from alma.api.scheduler import is_cancellation_requested
     from alma.application.ingest import job_id_of
     from alma.services.author_hydrate import (
         authors_needing_works_params,
@@ -1403,16 +1354,12 @@ def backfill_all_resolved_authors(
         "failures": 0,
         "cancelled": False,
     }
-    if ctx is not None:
-        try:
-            ctx.log_step(
-                "start", message=f"Backfilling {total} authors", processed=0, total=total
-            )
-        except Exception:
-            pass
+    _log_batch_step(ctx, "start", f"Backfilling {total} authors", processed=0, total=total)
 
+    # The batch's Activity job, if any: its cancel flag is read between authors.
+    job_id = job_id_of(ctx)
     for idx, oid in enumerate(candidates, start=1):
-        if is_cancellation_requested and is_cancellation_requested():
+        if job_id and is_cancellation_requested(job_id):
             summary["cancelled"] = True
             break
         try:
@@ -1440,16 +1387,7 @@ def backfill_all_resolved_authors(
             _log_batch_step(
                 ctx, "centroid_failed", f"{oid}: works fetched, centroid not refreshed — {per['centroid_error']}"
             )
-        if ctx is not None:
-            try:
-                ctx.log_step(
-                    "progress",
-                    message=f"Processed {idx}/{total}",
-                    processed=idx,
-                    total=total,
-                )
-            except Exception:
-                pass
+        _log_batch_step(ctx, "progress", f"Processed {idx}/{total}", processed=idx, total=total)
     # `processed` counts the authors that ran through, so the failures are added
     # back to get what was tried; a cancelled run stops short of `total`.
     summary["batch"] = batch_outcome(
@@ -1463,14 +1401,19 @@ def backfill_all_resolved_authors(
 
 # -- helpers ---------------------------------------------------------
 
-def _log_batch_step(ctx: Any | None, step: str, message: str) -> None:
-    """Forward one batch event to the job's Activity log (no-op without a ctx)."""
+def _log_batch_step(ctx: Any | None, step: str, message: str, **progress: int) -> None:
+    """Forward one batch event to the job's Activity log (no-op without a ctx).
+
+    ``progress`` carries the ``processed``/``total`` counts of a progress step.
+    A step that cannot be written is logged and the batch goes on: the batch's
+    own summary still reports every count.
+    """
     if ctx is None:
         return
     try:
-        ctx.log_step(step, message=message)
+        ctx.log_step(step, message=message, **progress)
     except Exception:
-        logger.debug("ctx.log_step failed on %s", step, exc_info=True)
+        logger.warning("Author backfill: Activity step %s not recorded", step, exc_info=True)
 
 
 def _upsert_work(
@@ -1544,7 +1487,6 @@ __all__ = [
     "refresh_author_centroid",
     "refresh_centroids_after_write",
     "take_centroid_refresh_counts",
-    "refresh_centroids_for_papers",
     "seed_papers_for_author",
     "count_local_papers_for_author",
     "SEED_TARGET_PAPERS",

@@ -150,11 +150,11 @@ def update_governance_settings(
 ):
     """Persist the two knobs (one gated write unit; SQLite write discipline). The
     gate reads them live per check, so no restart/reschedule is needed."""
-    from alma.application.discovery import lens_crud
+    from alma.core.settings_helpers import upsert_discovery_setting
 
     def _apply() -> None:
-        lens_crud.upsert_setting(db, IDLE_WAIT_MINUTES_KEY, str(body.idle_wait_minutes))
-        lens_crud.upsert_setting(db, RESERVED_API_CALLS_KEY, str(body.reserved_api_calls))
+        upsert_discovery_setting(db, IDLE_WAIT_MINUTES_KEY, str(body.idle_wait_minutes))
+        upsert_discovery_setting(db, RESERVED_API_CALLS_KEY, str(body.reserved_api_calls))
 
     run_write_unit(db, _apply, label="background_governance_update")
     return body
@@ -276,10 +276,39 @@ def resume_operation(
     return maintenance.describe_task(db, task, _health_payload(db))
 
 
+class AutoRepairRequest(BaseModel):
+    """The "Keep my data repaired" switch."""
+
+    enabled: bool
+
+
+@router.post(
+    "/auto-repair",
+    summary="Turn Keep my data repaired on or off",
+    description=(
+        "The master switch of unattended repair. A task's own override still "
+        "beats it in both directions."
+    ),
+)
+def set_auto_repair(
+    body: AutoRepairRequest,
+    db: sqlite3.Connection = Depends(get_db),
+    _user: dict = Depends(get_current_user),
+):
+    maintenance.set_auto_repair_enabled(db, body.enabled)
+    return {"enabled": maintenance.get_auto_repair_enabled(db)}
+
+
 class MaintenanceConfigRequest(BaseModel):
     """Partial update — only provided fields change."""
 
-    auto_enabled: bool | None = Field(default=None, description="Allow safe idle repair")
+    auto_override: bool | None = Field(
+        default=None,
+        description=(
+            "The task's own on/off over 'Keep my data repaired'. Sent as null, it "
+            "removes the override and the task follows the switch again."
+        ),
+    )
     auto_daily_cap: int | None = Field(default=None, ge=1)
     remembered_manual_limit: int | None = Field(default=None, ge=1)
 
@@ -287,7 +316,7 @@ class MaintenanceConfigRequest(BaseModel):
 @router.post(
     "/operations/{key}/config",
     summary="Configure a maintenance task",
-    description="Set the auto-enable flag and/or the daily cap for one task.",
+    description="Set or clear the task's auto-repair override and/or its daily cap.",
 )
 def set_operation_config(
     key: str,
@@ -302,7 +331,11 @@ def set_operation_config(
         maintenance.set_task_config(
             db,
             task,
-            auto_enabled=body.auto_enabled,
+            auto_override=body.auto_override,
+            # Named and null: the request asks to follow the master switch.
+            clear_auto_override=(
+                "auto_override" in body.model_fields_set and body.auto_override is None
+            ),
             auto_daily_cap=body.auto_daily_cap,
             remembered_manual_limit=body.remembered_manual_limit,
         )

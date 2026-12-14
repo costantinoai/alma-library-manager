@@ -42,8 +42,9 @@ from alma.application.followed_authors import (
 from alma.core.db_write import run_write_unit
 from alma.core.operations.activity import record_foreground_action
 from alma.core.settings_helpers import delete_discovery_settings, upsert_discovery_setting
-from alma.core.sql_helpers import standalone_paper_sql
+from alma.core.sql_helpers import is_missing_table, standalone_paper_sql
 from alma.core.utils import normalize_openalex_id, normalize_orcid
+from alma.discovery.defaults import read_discovery_setting
 from alma.openalex.client import fetch_author_record
 
 logger = logging.getLogger(__name__)
@@ -61,29 +62,13 @@ _USER_NAME_KEY = "user.name"
 # --------------------------------------------------------------------------- #
 # Helpers
 # --------------------------------------------------------------------------- #
-def _get_kv(db: sqlite3.Connection, key: str) -> str | None:
-    """Read one raw ``discovery_settings`` value (no default-merge).
-
-    ``lens_crud.read_settings`` merges discovery defaults over the row set, so
-    it is the wrong reader for ``onboarding.*`` / ``user.*`` keys. A direct
-    SELECT is the contract here.
-    """
-    try:
-        row = db.execute(
-            "SELECT value FROM discovery_settings WHERE key = ?", (key,)
-        ).fetchone()
-    except sqlite3.OperationalError:
-        return None
-    if not row:
-        return None
-    value = row["value"] if isinstance(row, sqlite3.Row) else row[0]
-    return None if value is None else str(value)
-
-
 def _count(db: sqlite3.Connection, sql: str) -> int:
+    """One COUNT query; a table not created yet counts 0, any other error raises."""
     try:
         return int(db.execute(sql).fetchone()[0])
-    except Exception:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return 0
 
 
@@ -193,7 +178,7 @@ def get_onboarding_status(
             f"SELECT COUNT(*) FROM papers WHERE status = 'library' AND {standalone_paper_sql('papers')}",
         ),
         followed_count=_count(db, "SELECT COUNT(*) FROM followed_authors"),
-        user_name=_get_kv(db, _USER_NAME_KEY),
+        user_name=read_discovery_setting(db, _USER_NAME_KEY),
     )
 
 
@@ -240,7 +225,9 @@ def get_user_profile(
             LIMIT 1
             """
         ).fetchone()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         row = None
     if row is not None:
         owner = OwnerIdentity(
@@ -249,7 +236,7 @@ def get_user_profile(
             openalex_id=row["openalex_id"],
             orcid=row["orcid"],
         )
-    return UserProfileResponse(name=_get_kv(db, _USER_NAME_KEY), owner=owner)
+    return UserProfileResponse(name=read_discovery_setting(db, _USER_NAME_KEY), owner=owner)
 
 
 @router.post("/clear-owner", status_code=204)

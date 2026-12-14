@@ -21,8 +21,15 @@ from typing import Any
 from alma.core import addons
 from alma.core.author_names import parse_author_names, same_person_name, surname
 from alma.core.paper_updates import hand_edited_columns
+from alma.core.sql_helpers import is_missing_table, paper_row, row_value, standalone_paper_sql
 from alma.core.time import utcnow
-from alma.core.utils import bare_openalex_work_id, doi_version, doi_work_stem, normalize_title_key
+from alma.core.utils import (
+    bare_openalex_work_id,
+    doi_version,
+    doi_work_stem,
+    normalize_title_key,
+    ordered_pair,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -152,13 +159,6 @@ class PaperGroupIntegrityError(ValueError):
     """A relationship cannot be followed safely (cycle/dangling/wrong root)."""
 
 
-def _value(row: Mapping[str, Any] | sqlite3.Row, key: str) -> Any:
-    try:
-        return row[key]
-    except (KeyError, IndexError):
-        return None
-
-
 def classify_preprint_source(
     doi: str | None,
     *,
@@ -192,20 +192,20 @@ def classify_preprint_source(
 def is_preprint_row(row: Mapping[str, Any] | sqlite3.Row) -> bool:
     return bool(
         classify_preprint_source(
-            _value(row, "doi"),
-            preprint_source=_value(row, "preprint_source"),
-            work_type=_value(row, "work_type"),
-            journal=_value(row, "journal"),
+            row_value(row, "doi"),
+            preprint_source=row_value(row, "preprint_source"),
+            work_type=row_value(row, "work_type"),
+            journal=row_value(row, "journal"),
         )
     )
 
 
 def is_repository_row(row: Mapping[str, Any] | sqlite3.Row) -> bool:
     """A deposited copy: real, but never the version a group should show."""
-    doi = str(_value(row, "doi") or "").strip().lower()
+    doi = str(row_value(row, "doi") or "").strip().lower()
     if any(doi.startswith(prefix) for prefix in PREPRINT_DOI_PREFIXES):
         return False
-    venue = str(_value(row, "journal") or "")
+    venue = str(row_value(row, "journal") or "")
     return (
         doi.startswith(_REPOSITORY_DOI_PREFIXES)
         or bool(_INSTITUTIONAL_DEPOSIT_DOI_RE.match(doi))
@@ -214,15 +214,15 @@ def is_repository_row(row: Mapping[str, Any] | sqlite3.Row) -> bool:
 
 
 def is_meeting_abstract_row(row: Mapping[str, Any] | sqlite3.Row) -> bool:
-    return str(_value(row, "doi") or "").strip().lower().startswith(_ABSTRACT_DOI_PREFIXES)
+    return str(row_value(row, "doi") or "").strip().lower().startswith(_ABSTRACT_DOI_PREFIXES)
 
 
 def is_component_row(row: Mapping[str, Any] | sqlite3.Row) -> bool:
-    if str(_value(row, "component_type") or "").strip():
+    if str(row_value(row, "component_type") or "").strip():
         return True
     if is_preprint_row(row):
         return False
-    return str(_value(row, "work_type") or "").strip().lower() in COMPONENT_WORK_TYPES
+    return str(row_value(row, "work_type") or "").strip().lower() in COMPONENT_WORK_TYPES
 
 
 #: Who shows for a work: a journal row, a meeting abstract, a preprint server, a deposit.
@@ -268,7 +268,7 @@ def better_title(current: str | None, other: str | None) -> str | None:
 
 def _version_rank(row: Mapping[str, Any] | sqlite3.Row) -> float:
     """Within one rank the newest version shows. An unnumbered eLife DOI is the record."""
-    doi = _value(row, "doi")
+    doi = row_value(row, "doi")
     versioned = doi_version(doi)
     if versioned:
         return float(versioned[1])
@@ -316,10 +316,6 @@ def is_standalone_paper(conn: sqlite3.Connection, paper_id: str) -> bool:
     A merged version or a component is inert: writers skip it, or the repair
     deletes what they wrote and the next refresh writes it again.
     """
-    # Local import: `core.sql_helpers` imports `core.components`, which imports
-    # THIS module.
-    from alma.core.sql_helpers import standalone_paper_sql
-
     row = conn.execute(
         f"SELECT {standalone_paper_sql('p')} AS standalone FROM papers p WHERE p.id = ?",
         (paper_id,),
@@ -402,7 +398,7 @@ def choose_paper_group_root(
         ).strip()
         return (
             _root_rank(row),
-            int(not is_placeholder_title(_value(row, "title"))),
+            int(not is_placeholder_title(row_value(row, "title"))),
             _version_rank(row),
             1 if standalone else 0,
             1 if pid == preferred_id else 0,
@@ -468,10 +464,7 @@ def install_paper_group_pointer_guards(conn: sqlite3.Connection) -> None:
 
 def table_has_paper_id(conn: sqlite3.Connection, table: str) -> bool:
     """True when the table exists with a ``paper_id``: add-on tables may not."""
-    try:
-        return any(str(row[1]) == "paper_id" for row in conn.execute(f"PRAGMA table_info({table})"))
-    except sqlite3.OperationalError:
-        return False
+    return any(str(row[1]) == "paper_id" for row in conn.execute(f"PRAGMA table_info({table})"))
 
 
 #: A version merge that adds more new author names than this is logged: real
@@ -635,12 +628,23 @@ def _carry_recommendation_actions(
 def _repoint_user_state(
     conn: sqlite3.Connection, table: str, loser_id: str, root_id: str
 ) -> int:
-    """Move one table's rows to the root without losing a verdict on a collision."""
+    """Move one table's rows to the root without losing a verdict on a collision.
+
+    Feed rows that end up ``new`` on the root may carry a score measured for
+    the loser or under an older ranker; the stale ones are unscored for the
+    next Feed scoring pass (`feed_rows.unscore_stale_feed_rows`).
+    """
     if table == "feed_items":
         _settle_feed_status_before_repoint(conn, loser_id, root_id)
     elif table == "recommendations":
         _carry_recommendation_actions(conn, loser_id, root_id)
-    return _repoint_table(conn, table, loser_id, root_id)
+    moved = _repoint_table(conn, table, loser_id, root_id)
+    if table == "feed_items":
+        # Local import: application.feed_rows imports core modules at load time.
+        from alma.application.feed_rows import unscore_stale_feed_rows
+
+        unscore_stale_feed_rows(conn, root_id)
+    return moved
 
 
 def _delete_table_rows(conn: sqlite3.Connection, table: str, paper_id: str) -> int:
@@ -656,7 +660,9 @@ def _delete_table_rows(conn: sqlite3.Connection, table: str, paper_id: str) -> i
                 or 0
             ),
         )
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return 0
 
 
@@ -668,7 +674,9 @@ def _merge_feedback(conn: sqlite3.Connection, loser_id: str, root_id: str) -> in
             (root_id, loser_id),
         )
         return max(0, int(cursor.rowcount or 0))
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return 0
 
 
@@ -729,7 +737,9 @@ def _merge_preference_profile(conn: sqlite3.Connection, loser_id: str, root_id: 
             (loser_id,),
         )
         return 1
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return 0
 
 
@@ -753,32 +763,32 @@ def _carry_user_scalars(
     """
     updates: dict[str, Any] = {}
     for field in ("notes", "reading_status"):
-        root_value = _value(live_root, field)
-        loser_value = _value(loser, field)
+        root_value = row_value(live_root, field)
+        loser_value = row_value(loser, field)
         if (root_value is None or str(root_value).strip() == "") and loser_value not in (None, ""):
             updates[field] = loser_value
-    root_notes = str(_value(live_root, "notes") or "").strip()
-    loser_notes = str(_value(loser, "notes") or "").strip()
+    root_notes = str(row_value(live_root, "notes") or "").strip()
+    loser_notes = str(row_value(loser, "notes") or "").strip()
     if root_notes and loser_notes and loser_notes not in root_notes:
         updates["notes"] = root_notes + "\n\n" + loser_notes
-    updates["rating"] = max(int(_value(live_root, "rating") or 0), int(_value(loser, "rating") or 0))
+    updates["rating"] = max(int(row_value(live_root, "rating") or 0), int(row_value(loser, "rating") or 0))
 
-    root_status = str(_value(live_root, "status") or "")
-    loser_status = str(_value(loser, "status") or "")
+    root_status = str(row_value(live_root, "status") or "")
+    loser_status = str(row_value(loser, "status") or "")
     status = _strongest({root_status, loser_status}, _MEMBERSHIP_RANK)
     saved_earlier = (
         status == root_status == loser_status == "library"
-        and str(_value(loser, "added_at") or "9") < str(_value(live_root, "added_at") or "9")
+        and str(row_value(loser, "added_at") or "9") < str(row_value(live_root, "added_at") or "9")
     )
     if status != root_status:
         updates["status"] = status
     if status != root_status or saved_earlier:
         for field in ("added_at", "added_from"):
-            if _value(loser, field):
-                updates[field] = _value(loser, field)
+            if row_value(loser, field):
+                updates[field] = row_value(loser, field)
     # Ingest tier (ledger 106 step 1b, `core.paper_tiers`): FULL wins, so a group
     # never loses upkeep because a LIGHT row became its root.
-    if _value(loser, "ingest_tier") == "full" and _value(live_root, "ingest_tier") == "light":
+    if row_value(loser, "ingest_tier") == "full" and row_value(live_root, "ingest_tier") == "light":
         updates["ingest_tier"] = "full"
     return updates
 
@@ -794,16 +804,16 @@ def merged_metadata(
     """What a twin fills in on the root. The root's own values stand, year included,
     and a column the user edited by hand on the root is never written."""
     updates: dict[str, Any] = {}
-    title = better_title(_value(live_root, "title"), _value(loser, "title"))
-    if title != _value(live_root, "title"):
+    title = better_title(row_value(live_root, "title"), row_value(loser, "title"))
+    if title != row_value(live_root, "title"):
         updates["title"] = title
     same_standing = _root_rank(loser) == _root_rank(live_root)
     for field in _FILLED_FROM_TWIN:
         # A deposit's DOI or venue would make a journal paper read as the deposit.
         if field in ("doi", "journal") and not same_standing:
             continue
-        value = _value(loser, field)
-        if value not in (None, "") and _value(live_root, field) in (None, ""):
+        value = row_value(loser, field)
+        if value not in (None, "") and row_value(live_root, field) in (None, ""):
             updates[field] = value
     hand_edited = hand_edited_columns(live_root)
     return {field: value for field, value in updates.items() if field not in hand_edited}
@@ -814,18 +824,18 @@ def _upgrade_root_scalars(
 ) -> None:
     """Consolidate a child's user state, and a preprint's evidence, into the root."""
     root_id = str(root["id"])
-    live_root = conn.execute("SELECT * FROM papers WHERE id = ?", (root_id,)).fetchone() or root
+    live_root = paper_row(conn, root_id) or root
     updates: dict[str, Any] = {}
     if _is_duplicate_of_root(loser, root) or _absorbs_into_root(loser, root):
         updates.update(merged_metadata(live_root, loser))
     if _absorbs_into_root(loser, root):
         for field in ("added_at", "added_from"):
-            root_value = _value(live_root, field)
-            loser_value = _value(loser, field)
+            root_value = row_value(live_root, field)
+            loser_value = row_value(loser, field)
             if (root_value is None or str(root_value).strip() == "") and loser_value not in (None, ""):
                 updates[field] = loser_value
         for field in ("cited_by_count", "influential_citation_count"):
-            updates[field] = max(int(_value(live_root, field) or 0), int(_value(loser, field) or 0))
+            updates[field] = max(int(row_value(live_root, field) or 0), int(row_value(loser, field) or 0))
     elif not _is_duplicate_of_root(loser, root):
         return
     updates.update(_carry_user_scalars(live_root, loser))
@@ -841,8 +851,9 @@ def _repoint_capture_ledger(conn: sqlite3.Connection, loser_id: str, root_id: st
     """A capture points at the paper it became. The ledger keeps messages, never drops one."""
     try:
         conn.execute("UPDATE inbox_messages SET paper_id = ? WHERE paper_id = ?", (root_id, loser_id))
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
 
 
 def _invalidate_paper_caches(conn: sqlite3.Connection, paper_id: str) -> int:
@@ -862,8 +873,9 @@ def _discard_group_derived_views(conn: sqlite3.Connection) -> int:
     cleaned = 0
     try:
         cleaned += max(0, int(conn.execute("DELETE FROM similarity_cache").rowcount or 0))
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
     try:
         cleaned += max(
             0,
@@ -875,8 +887,9 @@ def _discard_group_derived_views(conn: sqlite3.Connection) -> int:
                 or 0
             ),
         )
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
     return cleaned
 
 
@@ -916,10 +929,10 @@ def _group_is_normalized(
         if pid == root_id:
             continue
         subordinate_ids.append(pid)
-        if (str(_value(row, "status") or "") != "tracked"
-                or int(_value(row, "rating") or 0)
-                or str(_value(row, "reading_status") or "").strip()
-                or str(_value(row, "notes") or "").strip()):
+        if (str(row_value(row, "status") or "") != "tracked"
+                or int(row_value(row, "rating") or 0)
+                or str(row_value(row, "reading_status") or "").strip()
+                or str(row_value(row, "notes") or "").strip()):
             return False
         if is_component_row(row):
             if str(row["parent_paper_id"] or "").strip() != root_id:
@@ -943,7 +956,9 @@ def _group_is_normalized(
                 subordinate_ids,
             ).fetchone():
                 return False
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
             continue
     try:
         if conn.execute(
@@ -952,8 +967,9 @@ def _group_is_normalized(
             subordinate_ids,
         ).fetchone():
             return False
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
     try:
         if conn.execute(
             f"SELECT 1 FROM preference_profiles WHERE entity_type IN ('publication', 'paper') "
@@ -961,8 +977,9 @@ def _group_is_normalized(
             subordinate_ids,
         ).fetchone():
             return False
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
     return True
 
 
@@ -1011,8 +1028,9 @@ def purge_orphan_subordinate_state(conn: sqlite3.Connection, paper_id: str) -> i
         )
         cleaned += deleted
         signal += deleted
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
     try:
         deleted = max(
             0,
@@ -1027,8 +1045,9 @@ def purge_orphan_subordinate_state(conn: sqlite3.Connection, paper_id: str) -> i
         )
         cleaned += deleted
         signal += deleted
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
     if cleaned:
         cleaned += _invalidate_paper_caches(conn, paper_id)
     if signal:
@@ -1096,15 +1115,13 @@ def record_paper_relations(
     return written
 
 
-def _ordered_pair(first: str, second: str) -> tuple[str, str]:
-    return (first, second) if first <= second else (second, first)
-
-
 def rejected_paper_pairs(conn: sqlite3.Connection) -> set[tuple[str, str]]:
     """Every pair the user split, in canonical order."""
     try:
         rows = conn.execute("SELECT paper_id_lo, paper_id_hi FROM paper_group_rejections").fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return set()
     return {(str(row[0]), str(row[1])) for row in rows}
 
@@ -1114,9 +1131,11 @@ def is_split(conn: sqlite3.Connection, first_id: str, second_id: str) -> bool:
     try:
         return conn.execute(
             "SELECT 1 FROM paper_group_rejections WHERE paper_id_lo = ? AND paper_id_hi = ?",
-            _ordered_pair(first_id, second_id),
+            ordered_pair(first_id, second_id),
         ).fetchone() is not None
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return False
 
 
@@ -1126,7 +1145,9 @@ def not_component_ids(conn: sqlite3.Connection) -> set[str]:
         rows = conn.execute(
             "SELECT child_id FROM paper_group_rejections WHERE kind = 'not_component'"
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return set()
     return {str(row[0]) for row in rows}
 
@@ -1135,7 +1156,7 @@ def record_paper_split(
     conn: sqlite3.Connection, child_id: str, root_id: str, *, kind: str
 ) -> None:
     """Remember "these are not one work". Every matcher and `absorb` honours it."""
-    lo, hi = _ordered_pair(child_id, root_id)
+    lo, hi = ordered_pair(child_id, root_id)
     conn.execute(
         "INSERT OR REPLACE INTO paper_group_rejections "
         "(id, paper_id_lo, paper_id_hi, child_id, kind, created_at) VALUES (?, ?, ?, ?, ?, ?)",
@@ -1145,7 +1166,7 @@ def record_paper_split(
 
 def remove_paper_split(conn: sqlite3.Connection, first_id: str, second_id: str) -> bool:
     """Take the verdict back. The next repair may join the two again."""
-    lo, hi = _ordered_pair(first_id, second_id)
+    lo, hi = ordered_pair(first_id, second_id)
     return bool(
         conn.execute(
             "DELETE FROM paper_group_rejections WHERE paper_id_lo = ? AND paper_id_hi = ?", (lo, hi)
@@ -1371,7 +1392,7 @@ def settle_new_paper_group(
     root_doi = str(doi or "").strip()
     if root_id != pid or not root_doi:
         row = conn.execute("SELECT doi FROM papers WHERE id = ?", (root_id,)).fetchone()
-        root_doi = str((_value(row, "doi") if row is not None else "") or "").strip()
+        root_doi = str((row_value(row, "doi") if row is not None else "") or "").strip()
     if root_doi:
         link_orphan_components(conn, parent_paper_id=root_id, parent_doi=root_doi)
     return root_id
@@ -1405,8 +1426,6 @@ def _shortened_title_journal(
     Same authors and a publication year that fits, or nothing: two such works
     are a person's call, never a tie to break.
     """
-    from alma.core.sql_helpers import standalone_paper_sql
-
     words = _title_words(preprint["title"])
     if len(words) < SHORT_TITLE_MIN_WORDS or preprint["year"] is None:
         return None
@@ -1444,8 +1463,6 @@ def promote_shortened_title_preprints(
     preprint or the journal row just written. Ingest only (`settle_new_paper_group`
     with ``is_new``); the caller holds the write unit. Returns the merges.
     """
-    from alma.core.sql_helpers import standalone_paper_sql
-
     row = conn.execute(f"SELECT {_PREPRINT_INDEX_COLUMNS} FROM papers WHERE id = ?", (paper_id,)).fetchone()
     if row is None or row["year"] is None or is_component_row(row):
         return 0
@@ -1508,7 +1525,7 @@ EDITION_GAP_YEARS = 5
 
 def s2_edition_gap(first: Mapping[str, Any] | sqlite3.Row, second: Mapping[str, Any] | sqlite3.Row) -> bool:
     """Two published rows years apart: a person decides. Encyclopedias reissue entries."""
-    one, two = _value(first, "year"), _value(second, "year")
+    one, two = row_value(first, "year"), row_value(second, "year")
     return (
         bool(one) and bool(two) and abs(int(one) - int(two)) >= EDITION_GAP_YEARS
         and _root_rank(first) == RANK_PUBLISHED and _root_rank(second) == RANK_PUBLISHED
@@ -1522,8 +1539,6 @@ def _settle_same_work(conn: sqlite3.Connection, paper_id: str) -> int:
     cheap inside a write section. The title rung is `promote_matching_preprints`;
     the corpus-wide pass is `library.deduplication.plan_same_work`.
     """
-    from alma.core.sql_helpers import standalone_paper_sql
-
     row = conn.execute(
         "SELECT id, doi, title, authors, year, journal, work_type, preprint_source, component_type, "
         "semantic_scholar_id FROM papers WHERE id = ?",
@@ -1733,7 +1748,9 @@ def paper_group_defect_map(
                 f"WHERE paper_id IN ({placeholders}) GROUP BY paper_id",
                 subordinate_ids,
             ).fetchall()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
             continue
         for sidecar in sidecar_rows:
             flag(str(sidecar["paper_id"]), "subordinate_sidecars", int(sidecar["c"] or 0))
@@ -1788,7 +1805,7 @@ class PreprintTitleIndex:
                     return
 
     def _fits(self, preprint: Any, published: Any, year_tolerance: int) -> bool:
-        if _ordered_pair(str(preprint["id"]), str(published["id"])) in self._rejected:
+        if ordered_pair(str(preprint["id"]), str(published["id"])) in self._rejected:
             return False
         if preprint["year"] is None or published["year"] is None:
             return False
@@ -1840,7 +1857,7 @@ class PreprintTitleIndex:
                     "canonical_doi": j["doi"] if j is not None else None,
                     "preprint_source": classify_preprint_source(
                         p["doi"], preprint_source=p["preprint_source"], work_type=p["work_type"],
-                        journal=_value(p, "journal")),
+                        journal=row_value(p, "journal")),
                     "title": str(p["title"] or "")[:240],
                     "year": int(p["year"]),
                     "confidence": round(1 - abs(int(p["year"]) - int(j["year"])) * .05, 3)
@@ -1862,8 +1879,6 @@ class PreprintTitleIndex:
 
 def build_preprint_title_index(conn: sqlite3.Connection) -> PreprintTitleIndex:
     """Read the complete eligible pool once, before any matching mutation."""
-    from alma.core.sql_helpers import standalone_paper_sql
-
     rows = conn.execute(
         f"SELECT {_PREPRINT_INDEX_COLUMNS} FROM papers p WHERE {standalone_paper_sql('p')}"
     ).fetchall()
@@ -1934,8 +1949,6 @@ def preprint_index_for_paper(
     Almost no ingest has a twin, so the first query reads only the few rows that
     could share the title and returns empty when none does.
     """
-    from alma.core.sql_helpers import standalone_paper_sql
-
     empty = PreprintTitleIndex([])
     row = conn.execute(
         f"SELECT {_PREPRINT_INDEX_COLUMNS} FROM papers WHERE id = ?", (paper_id,)

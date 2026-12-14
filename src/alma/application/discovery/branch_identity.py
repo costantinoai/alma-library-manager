@@ -9,7 +9,7 @@ refresh persists the plan in its existing gated write unit.
 
 At a rebuild, a strong, unambiguous one-to-one seed overlap carries an old
 identity forward with its history. Anything else starts cold (D26), and the
-retired row names its successors. A pin, boost or mute is an instruction rather
+retired row names its successors. A pin or mute is an instruction rather
 than learned taste, so it follows the majority of the branch's papers; when no
 branch holds that majority the plan reports it as dropped.
 """
@@ -40,7 +40,7 @@ _SUCCESSOR_SHARE = 0.10
 #: A control follows the old branch's papers only into a branch with their majority.
 _CONTROL_MAJORITY = 0.5
 
-_CONTROL_KEYS = ("muted", "pinned", "boosted")
+_CONTROL_KEYS = ("muted", "pinned")
 
 
 class StoredBranch(NamedTuple):

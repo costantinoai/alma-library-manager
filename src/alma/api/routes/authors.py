@@ -55,9 +55,11 @@ from alma.core.resolution import (
     get_author_sample_titles as _shared_get_author_sample_titles,
 )
 from alma.core.scholar_access import ScholarIntent, scholarly_client
+from alma.core.sql_helpers import author_row, is_missing_table
 from alma.core.time import utcnow
 from alma.core.utils import (
     canonical_lookup_doi,
+    lower_collapsed,
     normalize_openalex_id,
     normalize_orcid,
     repair_display_text,
@@ -222,10 +224,10 @@ def _sync_follow_state(db: sqlite3.Connection, author_id: str, *, followed: bool
 
 
 def _id_resolution_settings() -> dict[str, bool]:
-    """Identifier resolution toggles from settings.json (with safe defaults)."""
+    """The Google Scholar opt-ins from settings.json (D14). The Semantic Scholar
+    author-id rung has no switch: the identity lookup always asks it."""
     cfg = get_all_settings()
     return {
-        "semantic_scholar_enabled": bool(cfg.get("id_resolution_semantic_scholar_enabled", True)),
         "scholar_scrape_auto_enabled": bool(cfg.get("id_resolution_scholar_scrape_auto_enabled", False)),
         "scholar_scrape_manual_enabled": bool(cfg.get("id_resolution_scholar_scrape_manual_enabled", False)),
     }
@@ -283,11 +285,8 @@ def _resolve_and_persist_author_identity(
     before_scholar = str(row["scholar_id"] or "").strip() or None
     before_orcid = normalize_orcid(str(row["orcid"] or "")) or None
 
-    _id_settings = _id_resolution_settings()
     semantic_scholar_enabled = (
-        _id_settings["semantic_scholar_enabled"]
-        if use_semantic_scholar_evidence is None
-        else bool(use_semantic_scholar_evidence)
+        True if use_semantic_scholar_evidence is None else bool(use_semantic_scholar_evidence)
     )
     if job_id and not semantic_scholar_enabled:
         add_job_log(
@@ -404,10 +403,6 @@ def _apply_author_profile_from_openalex(
     return profile_summary
 
 
-def _normalize_text(s: str) -> str:
-    return " ".join((s or "").strip().lower().split())
-
-
 def _parse_interests(raw: Any) -> list[str] | None:
     """Parse interests from JSON or legacy comma-separated storage."""
     if raw is None:
@@ -494,7 +489,9 @@ def _best_publication_author_match(
             """,
             (paper_id,),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return None
     if not rows:
         return None
@@ -677,8 +674,14 @@ def _refresh_author_cache_impl(
     elif mode == "incremental" and last_fetched:
         try:
             from_year = datetime.fromisoformat(last_fetched).year
-        except Exception:
-            pass
+        except ValueError:
+            # An unreadable stamp keeps the default fetch window; say so.
+            logger.warning(
+                "Author %s last_fetched %r is not ISO; using default from_year=%s",
+                author_id,
+                last_fetched,
+                from_year,
+            )
 
     if job_id:
         add_job_log(
@@ -728,8 +731,10 @@ def _refresh_author_cache_impl(
                             processed=processed,
                             total=total,
                         )
-                    except Exception:
-                        pass
+                    except sqlite3.Error as exc:
+                        # Progress text only; the refresh itself goes on. A
+                        # cancel (JobCancelled) is not caught and stops it.
+                        logger.warning("Refresh progress for %s not stored: %s", job_id, exc)
 
             if job_id:
                 add_job_log(
@@ -1215,8 +1220,8 @@ def mark_suggestion_not_duplicate_endpoint(
     def _persist() -> None:
         db.execute(
             "INSERT OR IGNORE INTO author_suggestion_not_duplicate (openalex_id, created_at) "
-            "VALUES (?, datetime('now'))",
-            (oid,),
+            "VALUES (?, datetime(?))",
+            (oid, utcnow().isoformat()),
         )
 
     run_write_unit(db, _persist, label="suggestion_not_duplicate")
@@ -1353,7 +1358,7 @@ def _schedule_follow_from_paper_lookup(paper_id: str, author_name: str) -> dict[
         finally:
             conn.close()
 
-    operation_key = f"authors.follow_from_paper:{paper_id}:{_normalize_text(author_name)}"
+    operation_key = f"authors.follow_from_paper:{paper_id}:{lower_collapsed(author_name)}"
     job_id, joined = _start_or_join_author_job(
         operation_key=operation_key,
         job_id_prefix="author_follow",
@@ -1425,13 +1430,11 @@ def _follow_author_from_paper_lookup(
         )
         return out.model_dump()
 
-    settings = _id_resolution_settings()
     resolution = resolve_author_identity(
         db,
         author_name=author_name,
         orcid=str((authorship["orcid"] if authorship else "") or "").strip() or None,
         sample_titles=[str(paper_row["title"] or "").strip()],
-        use_semantic_scholar=settings["semantic_scholar_enabled"],
     )
     add_job_log(job_id, f"Author identity: {resolution.status} ({resolution.method})", step="identity_resolution",
                 data=resolution.to_dict())
@@ -1655,7 +1658,7 @@ def create_author(
 
         author_id, was_promoted, needs_hydration_sweep = run_write_unit(db, _persist_create, label="create_author")
 
-        row = db.execute("SELECT * FROM authors WHERE id = ?", (author_id,)).fetchone()
+        row = author_row(db, author_id)
         name = str(row["name"] or author_id)
         action_job_id = f"author_action_{uuid.uuid4().hex[:10]}"
         _log_author_action(
@@ -1795,7 +1798,7 @@ def _validated_manual_identifiers(
               AND id != ?
               AND COALESCE(status, 'active') != 'removed'
             LIMIT 1
-            """,  # noqa: S608 — column comes from the literal tuple above
+            """,  # column comes from the literal tuple above
             (value, author_id),
         ).fetchone()
         if owner:
@@ -1836,7 +1839,7 @@ def _release_from_removed(db: sqlite3.Connection, author_id: str, clean: dict[st
                 f"""
                 UPDATE authors SET {column} = NULL
                 WHERE lower(trim({column})) = lower(?) AND id != ? AND status = 'removed'
-                """,  # noqa: S608 — column comes from the literal tuple above
+                """,  # column comes from the literal tuple above
                 (value, author_id),
             )
 
@@ -2169,7 +2172,7 @@ def resolve_merge_conflict(
             _release_from_removed(db, str(row["primary_author_id"]), {"orcid": new_value})
         if target_field is not None:
             db.execute(
-                f"UPDATE authors SET {target_field} = ? WHERE id = ?",  # noqa: S608 — allowlist above
+                f"UPDATE authors SET {target_field} = ? WHERE id = ?",  # allowlist above
                 (new_value, row["primary_author_id"]),
             )
         db.execute(
@@ -2223,7 +2226,7 @@ def not_same_person(
     known = {
         row["id"]
         for row in db.execute(
-            f"SELECT id FROM authors WHERE id IN ({placeholders})",  # noqa: S608 — placeholders only
+            f"SELECT id FROM authors WHERE id IN ({placeholders})",  # placeholders only
             (author_id, *alt_ids),
         ).fetchall()
     }
@@ -2604,7 +2607,6 @@ def _resolve_identifiers_bulk_optimized(
                 author_id=author_id,
                 author_name=author_name,
                 sample_titles=_get_author_sample_titles(db, author_id, limit=4),
-                use_semantic_scholar=_id_resolution_settings()["semantic_scholar_enabled"],
             )
 
             # Gate this author's write window (BEGIN IMMEDIATE + writer gate);
@@ -3061,7 +3063,6 @@ def repair_author(
             "orcid": current_orcid,
             "name": current_name,
         }
-        settings = _id_resolution_settings()
         resolution = resolve_author_identity(
             db,
             author_id=author_id,
@@ -3070,7 +3071,6 @@ def repair_author(
             scholar_id=current_scholar,
             orcid=current_orcid,
             sample_titles=_get_author_sample_titles(db, author_id, limit=6),
-            use_semantic_scholar=settings["semantic_scholar_enabled"],
             )
 
         # Persist the resolution in its own gated unit BEFORE the refresh:

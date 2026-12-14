@@ -19,7 +19,7 @@ import { usePdfFetchEnabled } from '@/hooks/usePdfSources'
 import { usePaperPdf } from '@/hooks/usePaperPdf'
 import { usePdfJob } from '@/hooks/usePdfJob'
 import { errorToast, useToast } from '@/hooks/useToast'
-import { pdfChip, pdfSourceLabel } from '@/lib/pdf'
+import { hasUnreachableAttempt, pdfChip, pdfSourceLabel } from '@/lib/pdf'
 
 interface PaperPdfSectionProps {
   paperId: string
@@ -92,6 +92,10 @@ export function PaperPdfSection({ paperId, pdf }: PaperPdfSectionProps) {
   const available = Boolean(stored && state?.url)
   const attempts = state?.attempts ?? []
   const chip = stored ? pdfChip(stored) : null
+  // No PDF and a source could not be reached: open the fold, so the reason
+  // for each attempt is on screen without a click. Keyed on it, so a later
+  // fetch that ends in an error opens the fold again.
+  const showReasons = !available && hasUnreachableAttempt(attempts)
 
   return (
     <section>
@@ -152,6 +156,8 @@ export function PaperPdfSection({ paperId, pdf }: PaperPdfSectionProps) {
 
       {(attempts.length > 0 || (available && stored)) && (
         <DisclosurePanel
+          key={showReasons ? 'reasons' : 'summary'}
+          defaultOpen={showReasons}
           className="mt-3"
           title={available ? 'Where this PDF came from' : 'What was tried'}
           meta={

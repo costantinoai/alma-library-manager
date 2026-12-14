@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import re
 import sqlite3
@@ -10,7 +9,8 @@ import uuid
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import as_completed
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
+from typing import NamedTuple
 
 from alma.application.feed_query_language import (
     FeedQuerySyntaxError,
@@ -26,26 +26,32 @@ from alma.core.http_sources import (
     openalex_usage_snapshot,
     source_diagnostics_scope,
 )
-from alma.core.operations.activity import last_completed_result
+from alma.core.operations.activity import last_completed_result, latest_completed_window
+from alma.core.operations.models import log_job_step
 from alma.core.paper_tiers import promote_to_full
 from alma.core.redaction import redact_sensitive_data, redact_sensitive_text
-from alma.core.settings_helpers import (
-    setting_bool as _setting_bool,
-)
-from alma.core.settings_helpers import (
-    setting_float as _setting_float,
-)
-from alma.core.settings_helpers import (
-    setting_int as _setting_int,
-)
 from alma.core.settings_helpers import upsert_discovery_setting
 from alma.core.sql_helpers import standalone_paper_sql, table_exists
 from alma.core.time import utcnow
+from alma.core.utils import json_loads
+from alma.discovery.defaults import bounded_int, read_discovery_setting, read_discovery_settings
 from alma.openalex.work_types import proposed_work_type_sql
 
 from . import feed_monitors as monitor_app
 from . import library as library_app
 from . import paper_actions
+from .feed_rows import (
+    _SCORED_CALIBRATION_SQL,
+    _SCORED_RANKER_SQL,
+    FEED_INBOX_DAYS,
+    _in_view_sql,
+    _stale_score_params,
+    _stale_score_sql,
+    _vector_arrived_sql,
+    feed_score_versions,
+    feed_view_cutoff,
+    unscore_stale_feed_rows,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -80,76 +86,12 @@ VALID_FEED_ACTIONS = {
 # other action settles to a status that matches its own name.
 VALID_FEED_STATUSES = {"new", "dismissed", *(VALID_FEED_ACTIONS - {"dismiss"})}
 
-#: How far back the Feed shows a paper, in days: by its publication date, else
-#: by when a monitor first fetched it. The list route, Home and the stale-score
-#: rescore read this one number.
-FEED_INBOX_DAYS = 60
-
 #: Activity operation key of the background rescore of stale Feed scores.
 FEED_RESCORE_OPERATION_KEY = "feed.rescore_stale"
 
 #: Feed items scored and written per batch; a stop asked in Activity takes
 #: effect between batches.
 FEED_SCORE_BATCH = 50
-
-# What a stored Feed score was computed with, read from its own breakdown
-# (`ranker.apply_repaired_prior` stamps both). NULL for an unscored row or one
-# whose breakdown is not JSON.
-_SCORED_RANKER_SQL = (
-    "(CASE WHEN json_valid(fi.score_breakdown) "
-    "THEN json_extract(fi.score_breakdown, '$.ranker_version') END)"
-)
-_SCORED_CALIBRATION_SQL = (
-    "(CASE WHEN json_valid(fi.score_breakdown) "
-    "THEN json_extract(fi.score_breakdown, '$.explanation.calibration.version') END)"
-)
-# A stored score measured without the paper's own vector: the scoring pass ran
-# before the vector was stored, or none exists (`measure_candidate` writes
-# `candidate_embedding_ready`). False only for a JSON breakdown that says so.
-_SCORED_WITHOUT_VECTOR_SQL = (
-    "(CASE WHEN json_valid(fi.score_breakdown) "
-    "THEN json_extract(fi.score_breakdown, '$.candidate_embedding_ready') END) = 0"
-)
-
-
-def _vector_arrived_sql() -> str:
-    """A Feed row scored without its paper's vector, whose vector of the active
-    model is stored now. One ``?``: the active embedding model."""
-    return (
-        f"({_SCORED_WITHOUT_VECTOR_SQL} AND EXISTS (SELECT 1 FROM publication_embeddings pe "
-        "WHERE pe.paper_id = fi.paper_id AND pe.model = ?))"
-    )
-
-
-def feed_view_cutoff(days: int = FEED_INBOX_DAYS) -> str:
-    """The oldest timestamp still in the Feed's view (see :func:`_in_view_sql`)."""
-    return (utcnow() - timedelta(days=int(days))).isoformat()
-
-
-def _in_view_sql(paper_alias: str = "p", item_alias: str = "fi") -> str:
-    """The Feed's time window as SQL, one ``?`` for :func:`feed_view_cutoff`.
-
-    By publication date when known, else by when the monitor first saw the
-    paper. Deliberately no year-only fallback: stamping papers with YYYY-01-01
-    corrupts chronological filters for every paper without a full date.
-    """
-    return f"COALESCE(NULLIF({paper_alias}.publication_date, ''), {item_alias}.fetched_at) >= ?"
-
-
-def clear_feed_items_for_monitor(db: sqlite3.Connection, monitor_id: str) -> int:
-    """Delete the unjudged feed rows owned by one monitor definition.
-
-    A row the user judged is their record, not the monitor's: it stays when the
-    monitor, or the author behind it, goes away.
-    """
-    if not table_exists(db, "feed_items"):
-        return 0
-    cursor = db.execute(
-        "DELETE FROM feed_items WHERE COALESCE(monitor_id, '') = ? AND status = 'new'",
-        (str(monitor_id or "").strip(),),
-    )
-    return int(cursor.rowcount or 0)
-
 
 def prune_feed_items_for_missing_monitors(db: sqlite3.Connection) -> int:
     """Remove unjudged feed rows whose monitor definition no longer exists."""
@@ -168,38 +110,6 @@ def prune_feed_items_for_missing_monitors(db: sqlite3.Connection) -> int:
         """
     )
     return int(cursor.rowcount or 0)
-
-
-def _parse_json_dict(raw: object) -> dict:
-    if isinstance(raw, dict):
-        return raw
-    if isinstance(raw, str) and raw.strip():
-        try:
-            value = json.loads(raw)
-            return value if isinstance(value, dict) else {}
-        except Exception:
-            return {}
-    return {}
-
-
-def _candidate_publication_date(candidate: dict) -> str | None:
-    """Return a real YYYY-MM-DD publication date, or None.
-
-    We deliberately do NOT fall back to ``{year}-01-01`` when only a
-    publication_year is known. Storing a fabricated Jan-1 date makes every
-    downstream date filter (the Feed's chronological window, "recent" sort)
-    silently wrong. Consumers should fall back to ``feed_items.fetched_at``
-    or ``papers.fetched_at`` when ``publication_date`` is empty — that is
-    the historical fetch log the system already maintains.
-
-    The ONE date owner (``core.time``) reads it: ``2024-06`` or ``2024`` is a
-    month or a year, not 1 June or 1 January (release audit 2026-11-28).
-    """
-    for partial in _candidate_partial_dates(candidate):
-        day = partial.iso_day()
-        if day:
-            return day
-    return None
 
 
 def _candidate_partial_dates(candidate: dict) -> list:
@@ -480,18 +390,13 @@ def _filter_monitor_candidates(
 
 
 def _resolve_feed_from_year(settings: dict[str, str]) -> int:
-    from alma.config import get_fetch_year
+    """The first publication year the Feed keeps: the last ``recency_years`` years.
 
-    current_year = utcnow().year
-    recency_years = _setting_int(settings, "monitor_defaults.recency_years", 2, 0, 10)
-    recent_floor = current_year - recency_years
-    global_fetch_year = get_fetch_year()
-    if global_fetch_year is None:
-        return recent_floor
-    try:
-        return max(recent_floor, int(global_fetch_year))
-    except (TypeError, ValueError):
-        return recent_floor
+    ``monitor_defaults.recency_years`` is the one owner of the Feed's age
+    window. ``from_year`` says how far back author fetches go and does not
+    narrow the Feed.
+    """
+    return utcnow().year - bounded_int(settings, "monitor_defaults.recency_years")
 
 
 def _fetch_monitor_works(
@@ -643,6 +548,81 @@ def _source_counts(candidates: list[dict]) -> dict[str, int]:
     return counts
 
 
+def _store_author_monitor_works(
+    db: sqlite3.Connection,
+    monitor: dict,
+    works: list[dict],
+    *,
+    openalex_id: str,
+    now: str,
+    pending_hydration_ids: set[str],
+) -> dict:
+    """Normalise one author monitor's fetched works, write them, and describe the run.
+
+    Gather first, then write (golden rule 1): the works were fetched before this
+    call and normalising them is CPU only, so it runs with the gate free; the
+    writes go through :func:`_write_monitor_candidates`. Both author refresh
+    routes (the whole Feed and one monitor) store their works here.
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        Open connection; the caller holds no write unit.
+    monitor : dict
+        The author monitor row (``id``, ``label``, ``author_id``).
+    works : list of dict
+        Raw OpenAlex works fetched for the monitor's author.
+    openalex_id : str
+        The author's OpenAlex id.
+    now : str
+        The refresh timestamp, ISO 8601.
+    pending_hydration_ids : set of str
+        Papers that still need hydration; filled by the writes.
+
+    Returns
+    -------
+    dict
+        The monitor's diagnostic: status ``completed`` or ``noop``, papers
+        found, feed items created and the per-outcome counts.
+    """
+    from alma.openalex.client import _normalize_work
+
+    candidate_outcomes: dict[str, int] = {}
+    candidates: list[dict] = []
+    for raw_work in works:
+        try:
+            work = _normalize_work(raw_work)
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            # A malformed OpenAlex work is counted as a drop; the monitor's
+            # health reads the count.
+            logger.warning("Feed monitor %s: unparseable work skipped: %s", monitor["id"], exc)
+            candidate_outcomes["unparseable_work"] = candidate_outcomes.get("unparseable_work", 0) + 1
+            continue
+        candidates.append(_normalize_author_work_to_candidate(work))
+    found = len(candidates)
+    items_created = _write_monitor_candidates(
+        db,
+        monitor,
+        candidates,
+        feed_author_id=str(monitor.get("author_id") or monitor.get("id") or openalex_id),
+        now=now,
+        pending_hydration_ids=pending_hydration_ids,
+        candidate_outcomes=candidate_outcomes,
+    )
+    # A run that found papers but created no new item is still a completed run.
+    return {
+        "monitor_id": monitor["id"],
+        "monitor_type": "author",
+        "label": monitor["label"],
+        "status": "completed" if items_created > 0 or found > 0 else "noop",
+        "reason": None,
+        "papers_found": found,
+        "items_created": items_created,
+        "candidate_outcomes": candidate_outcomes,
+        "openalex_id": openalex_id,
+    }
+
+
 def _write_monitor_candidates(
     db: sqlite3.Connection,
     monitor: dict,
@@ -720,92 +700,39 @@ def latest_feed_fetch_window(db: sqlite3.Connection) -> tuple[str | None, str | 
     """Return window for latest successful Feed fetch, including no-op runs.
 
     Every way a Feed refresh runs counts: the Refresh button, one monitor, and
-    the scheduled run. ``started_at`` bounds Feed's New list, so each run must
-    own its row (see `refresh_feed_inbox_periodic`).
+    the scheduled run. Each run owns its row (see `refresh_feed_inbox_periodic`),
+    so "last refreshed" names this run's window.
     """
-    try:
-        row = db.execute(
-            """
-            SELECT started_at, finished_at
-            FROM operation_status
-            WHERE status IN ('completed', 'noop')
-              AND (
-                operation_key IN ('feed.refresh_inbox', 'feed.refresh_periodic')
-                OR operation_key LIKE 'feed.monitor.refresh:%'
-              )
-              AND COALESCE(started_at, '') <> ''
-              AND COALESCE(finished_at, '') <> ''
-            ORDER BY finished_at DESC
-            LIMIT 1
-            """
-        ).fetchone()
-    except sqlite3.OperationalError:
-        return None, None
-    if not row:
-        return None, None
-    return str(row["started_at"] or "").strip() or None, str(row["finished_at"] or "").strip() or None
+    return latest_completed_window(
+        db, ("feed.refresh_inbox", "feed.refresh_periodic"), ("feed.monitor.refresh:",)
+    )
 
 
-FEED_NEW_LOOKBACK_HOURS = 24
+def new_feed_paper_sql(item_alias: str) -> str:
+    """SQL condition: the row's paper is New in the Feed.
 
-
-def feed_new_window(
-    db: sqlite3.Connection,
-    *,
-    now: datetime | None = None,
-) -> tuple[str, str, str]:
-    """Return the two windows whose union defines Feed ``New``.
-
-    A paper is new when any of its Feed rows was fetched either:
-
-    * during the latest completed/no-op Feed refresh; or
-    * within the rolling last 24 hours.
-
-    The latest refresh may be older than 24 hours, so it remains a separate
-    bounded interval rather than being folded into one overly broad cutoff.
+    The one owner of Feed New. New is the latest arrival batch: the papers
+    that first reached the Feed in the most recent refresh that brought any.
+    Every refresh run stamps all the rows it creates with one ``fetched_at``
+    (its ``now``), so that batch is the papers whose first ``fetched_at``
+    equals the newest first ``fetched_at`` of any paper. There is no timer:
+    a batch stays New until a later refresh brings new papers, which then
+    become New in its place. A refresh that brings none, a later monitor
+    match of a paper already in the Feed, seeing a card and actions change
+    nothing; Dismiss hides the paper by its own filter.
     """
-    recent_cutoff = (
-        (now or datetime.now(timezone.utc).replace(tzinfo=None))
-        - timedelta(hours=FEED_NEW_LOOKBACK_HOURS)
-    ).isoformat()
-    latest_start, latest_finish = latest_feed_fetch_window(db)
-    return recent_cutoff, latest_start or "", latest_finish or ""
+    return (
+        f"{item_alias}.paper_id IN (SELECT arrived.paper_id FROM feed_items arrived "
+        "GROUP BY arrived.paper_id HAVING MIN(arrived.fetched_at) = ("
+        "SELECT MAX(first_at) FROM (SELECT MIN(fetched_at) AS first_at "
+        "FROM feed_items GROUP BY paper_id)))"
+    )
 
 
-def _new_feed_time_predicate(alias: str) -> str:
-    """SQL predicate shared by the New list, card pills, and nav count."""
-    return f"""(
-        {alias}.fetched_at >= ?
-        OR (
-            ? <> ''
-            AND {alias}.fetched_at >= ?
-            AND {alias}.fetched_at <= ?
-        )
-    )"""
-
-
-def _new_feed_window_params(
-    db: sqlite3.Connection,
-    *,
-    now: datetime | None = None,
-) -> tuple[str, str, str, str]:
-    recent_cutoff, latest_start, latest_finish = feed_new_window(db, now=now)
-    return recent_cutoff, latest_start, latest_start, latest_finish
-
-
-def _new_feed_paper_ids(
-    db: sqlite3.Connection,
-    *,
-    now: datetime | None = None,
-) -> set[str]:
-    """Distinct paper ids matching the canonical New time predicate."""
+def _new_feed_paper_ids(db: sqlite3.Connection) -> set[str]:
+    """Distinct paper ids that are New (:func:`new_feed_paper_sql`)."""
     rows = db.execute(
-        f"""
-        SELECT DISTINCT fi.paper_id
-        FROM feed_items fi
-        WHERE {_new_feed_time_predicate("fi")}
-        """,
-        _new_feed_window_params(db, now=now),
+        f"SELECT DISTINCT fi.paper_id FROM feed_items fi WHERE {new_feed_paper_sql('fi')}"
     ).fetchall()
     return {str(row["paper_id"]) for row in rows if row["paper_id"]}
 
@@ -817,14 +744,8 @@ FEED_LAST_SEEN_KEY = "feed.last_seen_at"
 
 
 def get_feed_last_seen(db: sqlite3.Connection) -> str | None:
-    """When the user last opened the Feed, or None if they never have."""
-    try:
-        row = db.execute(
-            "SELECT value FROM discovery_settings WHERE key = ?", (FEED_LAST_SEEN_KEY,)
-        ).fetchone()
-    except sqlite3.OperationalError:
-        return None
-    value = str((row["value"] if row else "") or "").strip()
+    """When the user last opened the Feed (the latest visit), or None if never."""
+    value = (read_discovery_setting(db, FEED_LAST_SEEN_KEY) or "").strip()
     return value or None
 
 
@@ -834,15 +755,17 @@ def count_new_feed_items(
     since_days: int = FEED_INBOX_DAYS,
     now: datetime | None = None,
 ) -> int:
-    """Count distinct visible papers in the canonical New time windows.
+    """Count the distinct visible New papers (:func:`new_feed_paper_sql`).
 
-    Action state does not change recency: saving, liking, or queueing a paper
-    leaves it New until it ages out of both windows. Dismiss remains the sole
-    action that hides a Feed paper.
+    Actions do not change New: a saved, liked or queued paper of the latest
+    arrival batch stays New until a later refresh brings new papers. Dismiss
+    remains the sole action that hides a Feed paper. ``now`` sets the end of
+    the ``since_days`` view.
     """
 
     inbox_cutoff = (
-        (now or datetime.now(timezone.utc).replace(tzinfo=None)) - timedelta(days=int(since_days))
+        (now or utcnow())
+        - timedelta(days=int(since_days))
     ).isoformat()
     # A failed read raises: the caller answers a failed request, never "0 new".
     row = db.execute(
@@ -851,10 +774,6 @@ def count_new_feed_items(
             SELECT
                 fi.paper_id,
                 MIN(fi.fetched_at) AS earliest,
-                MAX(
-                    CASE WHEN {_new_feed_time_predicate("fi")}
-                    THEN 1 ELSE 0 END
-                ) AS is_new,
                 MAX(
                     CASE WHEN COALESCE(fi.status, 'new') <> 'dismissed'
                     THEN 1 ELSE 0 END
@@ -865,19 +784,28 @@ def count_new_feed_items(
         SELECT COUNT(*) AS c
         FROM per_paper pp
         LEFT JOIN papers p ON p.id = pp.paper_id
-        WHERE pp.is_new = 1
+        WHERE {new_feed_paper_sql("pp")}
           AND pp.is_visible = 1
           AND COALESCE(NULLIF(p.publication_date, ''), pp.earliest) >= ?
           AND {standalone_paper_sql("p")}
         """,
-        (*_new_feed_window_params(db, now=now), inbox_cutoff),
+        (inbox_cutoff,),
     ).fetchone()
     return int((row["c"] if row else 0) or 0)
 
 
 def mark_feed_seen(db: sqlite3.Connection, *, when: str | None = None) -> str:
-    """Stamp "the user has now looked at the Feed". Caller owns the write unit."""
+    """Start a Feed visit: decide the earlier visits' skips, then stamp it.
+
+    A paper seen during an earlier visit and left without an action is a skip
+    (``observations.record_feed_skips``); one seen during this visit is decided
+    at the next, so the user can still act on it now. The stamp is the visit's
+    time. Caller owns the write unit.
+    """
+    from alma.application.discovery.observations import record_feed_skips
+
     stamp = when or utcnow().isoformat()
+    record_feed_skips(db, before=stamp)
     upsert_discovery_setting(db, FEED_LAST_SEEN_KEY, stamp)
     return stamp
 
@@ -893,13 +821,10 @@ def home_feed_snapshot(
 
     ``today`` is historical activity: one count per standalone paper keyed on
     the paper's *first* Feed surfacing, so a second monitor cannot inflate it.
-    ``carryover`` is different from Feed's time-based New marker on purpose:
-    it represents still-untriaged papers first seen after the Feed owner's
-    review stamp and before today. Home only reads that stamp;
-    :func:`mark_feed_seen` remains the sole owner of clearing the carryover.
+    ``carryover`` is the New papers (:func:`new_feed_paper_sql`: the latest
+    arrival batch) that first reached the Feed after ``recent_start`` and
+    before today; the next refresh that brings papers clears it.
     """
-    last_seen = get_feed_last_seen(db) or recent_start
-    carryover_start = max(last_seen, recent_start)
 
     stats = db.execute(
         f"""
@@ -907,7 +832,6 @@ def home_feed_snapshot(
             SELECT
                 fi.paper_id,
                 MIN(fi.fetched_at) AS first_seen,
-                MAX(CASE WHEN fi.status = 'new' THEN 1 ELSE 0 END) AS has_new,
                 MAX(CASE WHEN COALESCE(fi.monitor_type, fm.monitor_type) = 'author' THEN 1 ELSE 0 END) AS via_author,
                 MAX(CASE WHEN COALESCE(fi.monitor_type, fm.monitor_type) = 'venue' THEN 1 ELSE 0 END) AS via_venue
             FROM feed_items fi
@@ -920,7 +844,7 @@ def home_feed_snapshot(
             COUNT(DISTINCT CASE WHEN pp.first_seen >= ? AND pp.via_author = 0 AND pp.via_venue = 1 THEN pp.paper_id END) AS journals,
             COUNT(DISTINCT CASE WHEN pp.first_seen >= ? AND pp.via_author = 0 AND pp.via_venue = 0 THEN pp.paper_id END) AS other,
             COUNT(DISTINCT CASE
-                WHEN pp.first_seen > ? AND pp.first_seen < ? AND pp.has_new = 1
+                WHEN pp.first_seen > ? AND pp.first_seen < ? AND {new_feed_paper_sql("pp")}
                 THEN pp.paper_id
             END) AS carryover
         FROM per_paper pp
@@ -933,7 +857,7 @@ def home_feed_snapshot(
             day_start,
             day_start,
             day_start,
-            carryover_start,
+            recent_start,
             day_start,
             inbox_cutoff,
         ),
@@ -1019,16 +943,10 @@ def list_feed_items(
         if requested_status not in VALID_FEED_STATUSES:
             raise ValueError(f"Invalid feed status: {requested_status}")
         if requested_status == "new":
-            # New is the union of the latest refresh and the rolling last 24h.
-            # The subquery is deliberately paper-global: if any monitor fetched
-            # the paper in either window, every Feed view renders the same New
-            # state. Save / Like / Queue do not alter recency; only Dismiss is
-            # hidden by the global filter above.
-            where.append(
-                "fi.paper_id IN (SELECT paper_id FROM feed_items "
-                f"WHERE {_new_feed_time_predicate('feed_items')})"
-            )
-            params.extend(_new_feed_window_params(db))
+            # New is paper-global: the paper arrived in the latest refresh
+            # that brought papers. Save / Like / Queue do not change it; only
+            # Dismiss is hidden by the global filter above.
+            where.append(new_feed_paper_sql("fi"))
         else:
             where.append("fi.status = ?")
             params.append(requested_status)
@@ -1275,6 +1193,9 @@ def undo_feed_dismiss(db: sqlite3.Connection, feed_item_id: str) -> dict | None:
     dismissed feed row for the paper is restored to ``new`` so the card
     reappears in the chronological inbox.
 
+    A restored row whose stored score is not current comes back unscored
+    (:func:`unscore_stale_feed_rows`).
+
     Returns ``None`` when the feed item no longer exists.
     """
     row = db.execute(
@@ -1299,6 +1220,8 @@ def undo_feed_dismiss(db: sqlite3.Connection, feed_item_id: str) -> dict | None:
             """,
             (paper_id,),
         )
+        # A restored row may carry the score of an older ranker or calibration.
+        unscore_stale_feed_rows(db, paper_id)
 
     # Shared write helper: reachable standalone (its own route) AND nested inside
     # the canonical paper-action unit (`POST /papers/{id}/action` wraps
@@ -1316,49 +1239,6 @@ def undo_feed_dismiss(db: sqlite3.Connection, feed_item_id: str) -> dict | None:
 
 #: The rows the Feed scoring pass owns: new Feed rows of a known paper.
 _SCORABLE_SQL = "fi.status = 'new' AND p.title IS NOT NULL"
-
-
-def feed_score_versions(db: sqlite3.Connection) -> dict[str, str | None]:
-    """The ranker and calibration versions a Feed score computed now would carry,
-    and the embedding model whose vectors it would read.
-
-    Pure read. The calibration is the STORED one (`load_calibration`), which is
-    what a scoring pass reads: comparing against the code's
-    `CALIBRATION_VERSION` while its rebuild is still running would select every
-    item on every pass and stamp the old version again each time.
-    """
-    from alma.application.discovery.calibration import load_calibration
-    from alma.application.discovery.ranker import RANKER_VERSION
-    from alma.discovery.similarity import get_active_embedding_model
-
-    generation = load_calibration(db).generation or {}
-    return {
-        "ranker_version": RANKER_VERSION,
-        "calibration_version": generation.get("version"),
-        "embedding_model": get_active_embedding_model(db),
-    }
-
-
-def _stale_score_sql() -> str:
-    """A Feed row in view whose stored score names another ranker or calibration
-    version, or was measured without the paper's vector that is stored now.
-    Four ``?`` (:func:`_stale_score_params`); ``IS NOT`` is NULL-safe, so an
-    uncalibrated score is current while the install is uncalibrated."""
-    return (
-        f"({_in_view_sql()} AND ({_SCORED_RANKER_SQL} IS NOT ? "
-        f"OR {_SCORED_CALIBRATION_SQL} IS NOT ? OR {_vector_arrived_sql()}))"
-    )
-
-
-def _stale_score_params(
-    versions: dict[str, str | None],
-) -> tuple[str, str | None, str | None, str | None]:
-    return (
-        feed_view_cutoff(),
-        versions["ranker_version"],
-        versions["calibration_version"],
-        versions["embedding_model"],
-    )
 
 
 def _stale_reason(versions: dict[str, str | None], origins: list[dict]) -> str:
@@ -1465,10 +1345,12 @@ def request_stale_feed_rescore(
     refresh names itself as ``parent_job_id``.
 
     Capped: when the last completed rescore left exactly this stale set (same
-    versions, same counts per old version), scoring those items failed under
-    the same tables, and a new pass would fail the same way on every call.
-    Nothing is queued until the set changes (a version moves, an item is
-    rescored or leaves the view).
+    versions, same counts per old version), those items could not be scored
+    under the same tables (their measurement raised), and a new pass would
+    fail the same way on every call. Nothing is queued until the set changes
+    (a version moves, an item is rescored or leaves the view). A failure that
+    may pass (the items could not be read, a write failed) raises in the
+    scoring pass, so that rescore ends failed, not completed, and caps nothing.
 
     A vector's arrival is a change too: an item scored before its paper's
     vector was stored is stale once the vector is (:func:`_vector_arrived_sql`),
@@ -1511,8 +1393,8 @@ def request_stale_feed_rescore(
     def _runner_factory(job_id: str):
         def _runner() -> dict:
             from alma.api.deps import open_db_connection
-            from alma.api.helpers import ActivityJobContext
             from alma.api.scheduler import is_cancellation_requested
+            from alma.core.operations.models import ActivityJobContext
 
             conn = open_db_connection()
             try:
@@ -1690,19 +1572,12 @@ def score_feed_items(
     """
     import json as _json
 
-    try:
-        from alma.application.discovery.ranker import rank_candidate
-        from alma.discovery.scoring import (
-            compute_centroid_from_ids,
-            compute_preference_profile,
-            measure_candidate,
-        )
-        from alma.discovery.scoring import (
-            load_settings as load_scoring_settings,
-        )
-    except Exception:
-        logger.debug("Could not import scoring module; skipping feed scoring")
-        return 0
+    from alma.application.discovery.ranker import rank_candidate
+    from alma.discovery.scoring import (
+        compute_centroid_from_ids,
+        compute_preference_profile,
+        measure_candidate,
+    )
 
     # Every caller (the two Feed refreshes, the stale rescore) writes only inside
     # writer-gated sections, so normally no implicit transaction is open here; a
@@ -1715,33 +1590,32 @@ def score_feed_items(
     # Unscored new rows, or with `stale` the scored new rows in view scored
     # under another ranker or calibration version (`_stale_score_sql`). The
     # `scored_*` columns only name what a stale row carried, for the Activity
-    # line below.
-    try:
-        versions = feed_score_versions(db)
-        feed_rows = db.execute(
-            f"""SELECT fi.id AS feed_item_id, fi.author_id, fi.monitor_type, fi.monitor_id, fi.monitor_label,
-                      p.id, p.title, p.authors, p.year, p.journal,
-                      p.abstract, p.doi, p.url, p.publication_date,
-                      p.cited_by_count, p.influential_citation_count,
-                      -- How many DISTINCT monitors surfaced this paper. Feed's
-                      -- analogue of Discovery's cross-channel agreement: two
-                      -- monitors independently matching one paper is the same
-                      -- kind of evidence as two retrieval channels doing so.
-                      (SELECT COUNT(DISTINCT sib.author_id) FROM feed_items sib
-                        WHERE sib.paper_id = fi.paper_id) AS monitor_match_count,
-                      fi.signal_value AS scored_signal,
-                      {_vector_arrived_sql()} AS scored_vector_arrived,
-                      {_SCORED_RANKER_SQL} AS scored_ranker_version,
-                      {_SCORED_CALIBRATION_SQL} AS scored_calibration_version
-               FROM feed_items fi
-               LEFT JOIN papers p ON p.id = fi.paper_id
-               WHERE {_SCORABLE_SQL}
-                 AND {f"fi.signal_value <> 0 AND {_stale_score_sql()}" if stale else "fi.signal_value = 0"}""",
-            (versions["embedding_model"], *(_stale_score_params(versions) if stale else ())),
-        ).fetchall()
-    except Exception:
-        logger.warning("Feed scoring could not read the items to score; nothing scored", exc_info=True)
-        return 0
+    # line below. A read that fails raises: it is a failure that may pass, so
+    # the rescore operation ends failed and is asked again, instead of
+    # completing with every item left as it was (which caps the next request,
+    # `request_stale_feed_rescore`).
+    versions = feed_score_versions(db)
+    feed_rows = db.execute(
+        f"""SELECT fi.id AS feed_item_id, fi.author_id, fi.monitor_type, fi.monitor_id, fi.monitor_label,
+                  p.id, p.title, p.authors, p.year, p.journal,
+                  p.abstract, p.doi, p.url, p.publication_date,
+                  p.cited_by_count, p.influential_citation_count,
+                  -- How many DISTINCT monitors surfaced this paper. Feed's
+                  -- analogue of Discovery's cross-channel agreement: two
+                  -- monitors independently matching one paper is the same
+                  -- kind of evidence as two retrieval channels doing so.
+                  (SELECT COUNT(DISTINCT sib.author_id) FROM feed_items sib
+                    WHERE sib.paper_id = fi.paper_id) AS monitor_match_count,
+                  fi.signal_value AS scored_signal,
+                  {_vector_arrived_sql()} AS scored_vector_arrived,
+                  {_SCORED_RANKER_SQL} AS scored_ranker_version,
+                  {_SCORED_CALIBRATION_SQL} AS scored_calibration_version
+           FROM feed_items fi
+           LEFT JOIN papers p ON p.id = fi.paper_id
+           WHERE {_SCORABLE_SQL}
+             AND {f"fi.signal_value <> 0 AND {_stale_score_sql()}" if stale else "fi.signal_value = 0"}""",
+        (versions["embedding_model"], *(_stale_score_params(versions) if stale else ())),
+    ).fetchall()
 
     if not feed_rows:
         # Nothing new or stale: skip the whole preamble (preference profile,
@@ -1785,7 +1659,7 @@ def score_feed_items(
                 data={"from": origins, **versions},
             )
 
-    settings = load_scoring_settings(db)
+    settings = read_discovery_settings(db)
 
     # ── Gather positive / negative library papers ──
     # The one Library taste rule: a paper is an endorsement unless rated down.
@@ -1806,24 +1680,32 @@ def score_feed_items(
     calibration = ensure_calibration(db)
 
     # ── Embedding centroids ──
-    pos_ids = [p["id"] for p in positive_pubs if p.get("id")]
-    neg_ids = [p["id"] for p in negative_pubs if p.get("id")]
-    try:
-        positive_centroid = compute_centroid_from_ids(db, pos_ids)
-    except Exception:
-        positive_centroid = None
-    try:
-        negative_centroid = compute_centroid_from_ids(db, neg_ids) if neg_ids else None
-    except Exception:
-        negative_centroid = None
-
-    # ── Texts for lexical fallback ──
     from alma.discovery import similarity as sim_module
 
+    pos_ids = [p["id"] for p in positive_pubs if p.get("id")]
+    neg_ids = [p["id"] for p in negative_pubs if p.get("id")]
+    # None when no paper has a vector; a store that cannot answer raises, and the
+    # refresh records "new items stay unscored" (score_refreshed_feed).
+    positive_centroid = compute_centroid_from_ids(db, pos_ids)
+    # Each negative counts by its weight (`seed_profile.load_negative_documents`).
+    negative_centroid = (
+        compute_centroid_from_ids(
+            db, neg_ids, weights={p["id"]: sim_module.document_weight(p) for p in negative_pubs}
+        )
+        if neg_ids
+        else None
+    )
+
+    # ── Texts for lexical fallback, and their profile built once ──
     positive_texts = [sim_module.build_similarity_text(p, conn=db) for p in positive_pubs]
     positive_texts = [text for text in positive_texts if text] or None
-    negative_texts = [sim_module.build_similarity_text(p, conn=db) for p in negative_pubs]
-    negative_texts = [text for text in negative_texts if text] or None
+    negative_texts, negative_text_weights = sim_module.taste_texts(negative_pubs, db)
+    lexical_profile = (
+        sim_module.build_lexical_profile(positive_texts, negative_texts, negative_text_weights)
+        if positive_texts
+        else None
+    )
+    negative_texts = negative_texts or None
 
     # ── Pre-load followed author IDs for source_relevance ──
     # Pure read of the followed set for source_relevance. Legacy-row
@@ -1843,21 +1725,15 @@ def score_feed_items(
     # is stale and the rescore operation measures it again (`_vector_arrived_sql`).
     candidate_embeddings: dict = {}
     try:
-        from alma.core.vector_blob import decode_vector
+        from alma.core.vector_blob import RUNTIME_DTYPE, corpus_vector_buffer
 
-        active_model = versions["embedding_model"]
-        paper_ids = [str(fr["id"]) for fr in feed_rows if fr["id"]]
-        for start in range(0, len(paper_ids), 400):
-            chunk = paper_ids[start:start + 400]
-            placeholders = ",".join("?" * len(chunk))
-            for row in db.execute(
-                f"SELECT paper_id, embedding FROM publication_embeddings "
-                f"WHERE model = ? AND paper_id IN ({placeholders})",
-                [active_model, *chunk],
-            ):
-                vector = decode_vector(row["embedding"])
-                if vector is not None:
-                    candidate_embeddings[str(row["paper_id"])] = vector
+        # The shared buffer of the model's vectors, decoded once per vector
+        # generation; each Feed paper's row is upcast to the runtime dtype.
+        buffer = corpus_vector_buffer(db, versions["embedding_model"])
+        for fr in feed_rows:
+            row_index = buffer.rows.get(str(fr["id"] or ""))
+            if row_index is not None:
+                candidate_embeddings[str(fr["id"])] = buffer.matrix[row_index].astype(RUNTIME_DTYPE)
     except Exception:
         logger.warning(
             "Feed candidate-embedding preload failed; items are scored without their vector",
@@ -1901,6 +1777,7 @@ def score_feed_items(
                     settings=settings,
                     candidate_embedding=candidate_embeddings.get(str(fr["id"])),
                     calibration=calibration,
+                    lexical_profile=lexical_profile,
                 )
                 score, breakdown = rank_candidate(
                     candidate,
@@ -1968,18 +1845,42 @@ def score_feed_items(
     return scored
 
 
+#: How far a monitor search trusts provider rank over title match when merging
+#: a query's results (`source_search._merge_candidates_from_sources`). A
+#: constant: no measure in ALMa sets it, and the per-type values below replace
+#: it for every non-author monitor but topics.
+MONITOR_SEARCH_TEMPERATURE = 0.22
+
+
+class MonitorSearchPlan(NamedTuple):
+    """How one monitor searches: its query, the settings and spread of the
+    search, and the sources it may ask (None = every enabled source)."""
+
+    monitor_query: str
+    search_query: str
+    settings: dict[str, str]
+    temperature: float
+    only_sources: frozenset[str] | None
+
+
+#: A preprint monitor asks the preprint sources and Semantic Scholar, never
+#: OpenAlex or Crossref (it narrows its own search; no user switch turns a
+#: core source off).
+PREPRINT_MONITOR_SOURCES = frozenset({"semantic_scholar", "arxiv", "biorxiv", "europe_pmc"})
+
+
 def _monitor_search_plan(
     monitor: dict,
     *,
     base_settings: dict[str, str],
-    search_temperature: float,
-) -> tuple[str, str, dict[str, str], float]:
+) -> MonitorSearchPlan:
     monitor_type = str(monitor.get("monitor_type") or "").strip().lower()
     config = monitor.get("config") if isinstance(monitor.get("config"), dict) else {}
     monitor_query = monitor_app.get_monitor_query(monitor)
     search_query = monitor_query
     settings = dict(base_settings)
-    temperature = search_temperature
+    temperature = MONITOR_SEARCH_TEMPERATURE
+    only_sources: frozenset[str] | None = None
 
     if monitor_type == "venue":
         # Venue monitors do NOT fan out across free-text sources; they fetch by
@@ -1989,24 +1890,22 @@ def _monitor_search_plan(
         search_query = str((config or {}).get("query") or monitor.get("label") or monitor_query).strip()
     elif monitor_type == "query":
         search_query = keyword_retrieval_query(monitor_query)
-        temperature = min(search_temperature, 0.12)
+        # A keyword query trusts title match more than the monitor search does.
+        temperature = 0.12
     elif monitor_type == "preprint":
-        settings["sources.openalex.enabled"] = "false"
-        settings["sources.crossref.enabled"] = "false"
-        # Semantic Scholar follows its global source switch
-        # (`sources.semantic_scholar.enabled`); a monitor has no own switch.
-        settings["sources.arxiv.enabled"] = "true"
-        settings["sources.biorxiv.enabled"] = "true"
-        temperature = max(search_temperature, 0.32)
+        only_sources = PREPRINT_MONITOR_SOURCES
+        # A preprint monitor asks the preprint servers whatever the switch says.
+        settings["monitor_defaults.include_preprints"] = "true"
+        temperature = 0.32
     elif monitor_type == "branch":
         branch_query = str((config or {}).get("query") or monitor_query).strip()
         branch_label = str((config or {}).get("branch_label") or monitor.get("label") or "").strip()
         search_query = f"{branch_query} {branch_label}".strip()
-        # A branch explores wider than the global search temperature, never
-        # narrower; the floor is a constant, not a per-monitor setting.
-        temperature = max(search_temperature, 0.34)
+        # A branch explores wider than the monitor search temperature; a
+        # constant, not a per-monitor setting.
+        temperature = 0.34
 
-    return monitor_query, search_query, settings, temperature
+    return MonitorSearchPlan(monitor_query, search_query, settings, temperature, only_sources)
 
 
 def _run_monitor_source_search(
@@ -2017,7 +1916,7 @@ def _run_monitor_source_search(
     settings: dict[str, str],
     temperature: float,
     search_limit: int,
-    semantic_scholar_bulk: bool,
+    only_sources: frozenset[str] | None = None,
     diagnostics: dict | None = None,
 ) -> list[dict]:
     """Fetch raw candidates for one monitor.
@@ -2058,9 +1957,11 @@ def _run_monitor_source_search(
         limit=search_limit,
         from_year=from_year,
         settings=settings,
+        only_sources=only_sources,
         mode="core",
         temperature=temperature,
-        semantic_scholar_mode="bulk" if semantic_scholar_bulk else "interactive",
+        # Bulk is the only Semantic Scholar mode with field filters.
+        semantic_scholar_mode="bulk",
         diagnostics=diagnostics,
     )
 
@@ -2079,25 +1980,12 @@ def _redacted_failed_sources(search_diagnostics: dict) -> list[dict[str, str]]:
 
 def _read_monitor_refresh_settings(discovery_settings: dict):
     """Resolve the monitor-defaults config shared by the full-inbox and
-    single-monitor feed refresh paths (was copy-pasted verbatim). Returns a
-    6-tuple unpacked into the legacy local names."""
-    author_per_refresh = _setting_int(discovery_settings, "monitor_defaults.author_per_refresh", 20, 1, 100)
-    search_limit = _setting_int(discovery_settings, "monitor_defaults.search_limit", 15, 1, 50)
-    search_temperature = _setting_float(discovery_settings, "monitor_defaults.search_temperature", 0.22, 0.0, 1.0)
-    include_preprints = _setting_bool(discovery_settings, "monitor_defaults.include_preprints", True)
-    semantic_scholar_bulk = _setting_bool(discovery_settings, "monitor_defaults.semantic_scholar_bulk", True)
-    monitor_search_settings = dict(discovery_settings)
-    if not include_preprints:
-        monitor_search_settings["sources.arxiv.enabled"] = "false"
-        monitor_search_settings["sources.biorxiv.enabled"] = "false"
-    return (
-        author_per_refresh,
-        search_limit,
-        search_temperature,
-        include_preprints,
-        semantic_scholar_bulk,
-        monitor_search_settings,
-    )
+    single-monitor feed refresh paths: papers per author, papers per search,
+    and the search settings (the source policy reads "Include preprints" from
+    them, as Discovery does)."""
+    author_per_refresh = bounded_int(discovery_settings, "monitor_defaults.author_per_refresh")
+    search_limit = bounded_int(discovery_settings, "monitor_defaults.search_limit")
+    return author_per_refresh, search_limit, dict(discovery_settings)
 
 
 def _normalize_author_work_to_candidate(work: dict) -> dict:
@@ -2154,8 +2042,6 @@ def refresh_feed_inbox(db: sqlite3.Connection, *, ctx=None) -> dict:
     gathered, so no network call or phase runs with the SQLite write lock
     held. This is an outermost writer: it must not run inside a write unit.
     """
-    from alma.application.discovery import read_settings as read_discovery_settings
-    from alma.openalex.client import _normalize_work
     from alma.openalex.http import get_client as get_openalex_client
 
     monitors_total = 0
@@ -2208,14 +2094,9 @@ def refresh_feed_inbox(db: sqlite3.Connection, *, ctx=None) -> dict:
     ready_monitors = [m for m in monitors if m.get("health") == "ready"]
     degraded_monitors = [m for m in monitors if m.get("health") != "ready"]
     discovery_settings = read_discovery_settings(db)
-    (
-        author_per_refresh,
-        search_limit,
-        search_temperature,
-        include_preprints,
-        semantic_scholar_bulk,
-        monitor_search_settings,
-    ) = _read_monitor_refresh_settings(discovery_settings)
+    author_per_refresh, search_limit, monitor_search_settings = _read_monitor_refresh_settings(
+        discovery_settings
+    )
     from_year = _resolve_feed_from_year(discovery_settings)
     now = utcnow().isoformat()
 
@@ -2293,49 +2174,23 @@ def refresh_feed_inbox(db: sqlite3.Connection, *, ctx=None) -> dict:
                 _log("author_fetch_error", f"Feed refresh: author monitor batch fetch failed: {redact_sensitive_text(str(exc))}")
             else:
                 for oa_author_id, monitor in author_by_openalex.items():
-                    # Gather first, then write (golden rule 1, 117 item 5e). The works were
-                    # fetched before the loop; normalising them is CPU only, so it runs with
-                    # the gate free.
-                    works = author_works.get(oa_author_id) or []
-                    candidate_outcomes: dict[str, int] = {}
-                    candidates: list[dict] = []
-                    for raw_work in works:
-                        try:
-                            work = _normalize_work(raw_work)
-                        except Exception:
-                            candidate_outcomes["unparseable_work"] = candidate_outcomes.get("unparseable_work", 0) + 1
-                            continue
-                        candidates.append(_normalize_author_work_to_candidate(work))
-                    found = len(candidates)
-                    papers_found += found
-                    author_items = _write_monitor_candidates(
+                    # The works were fetched before the loop (golden rule 1, 117 item 5e).
+                    diag = _store_author_monitor_works(
                         db,
                         monitor,
-                        candidates,
-                        feed_author_id=str(monitor.get("author_id") or monitor.get("id") or oa_author_id),
+                        author_works.get(oa_author_id) or [],
+                        openalex_id=oa_author_id,
                         now=now,
                         pending_hydration_ids=pending_hydration_ids,
-                        candidate_outcomes=candidate_outcomes,
                     )
-                    items_created += author_items
-                    status_value = "completed" if author_items > 0 or found > 0 else "noop"
-                    diag = {
-                        "monitor_id": monitor["id"],
-                        "monitor_type": "author",
-                        "label": monitor["label"],
-                        "status": status_value,
-                        "reason": None,
-                        "papers_found": found,
-                        "items_created": author_items,
-                        "candidate_outcomes": candidate_outcomes,
-                        "openalex_id": oa_author_id,
-                    }
+                    papers_found += diag["papers_found"]
+                    items_created += diag["items_created"]
                     monitor_diagnostics.append(diag)
-                    _record_monitor_result(db, str(monitor["id"]), status=status_value, result=diag, error=None)
+                    _record_monitor_result(db, str(monitor["id"]), status=diag["status"], result=diag, error=None)
                     monitor_idx += 1
                     _log(
                         "author_monitor_done",
-                        f"Feed refresh: {monitor['label']} produced {author_items} new items",
+                        f"Feed refresh: {monitor['label']} produced {diag['items_created']} new items",
                         data=diag,
                     )
 
@@ -2376,11 +2231,8 @@ def refresh_feed_inbox(db: sqlite3.Connection, *, ctx=None) -> dict:
             must touch neither ``db`` nor shared mutable state. Returns a result
             dict (or ``{'error_reason': ...}``) drained sequentially below."""
             try:
-                monitor_query, search_query, search_settings, monitor_temperature = _monitor_search_plan(
-                    monitor,
-                    base_settings=monitor_search_settings,
-                    search_temperature=search_temperature,
-                )
+                plan = _monitor_search_plan(monitor, base_settings=monitor_search_settings)
+                monitor_query, search_query = plan.monitor_query, plan.search_query
             except FeedQuerySyntaxError as exc:
                 return {"error_reason": redact_sensitive_text(str(exc))}
             if not monitor_query or not search_query:
@@ -2392,10 +2244,10 @@ def refresh_feed_inbox(db: sqlite3.Connection, *, ctx=None) -> dict:
                     monitor,
                     search_query,
                     from_year=from_year,
-                    settings=search_settings,
-                    temperature=monitor_temperature,
+                    settings=plan.settings,
+                    temperature=plan.temperature,
+                    only_sources=plan.only_sources,
                     search_limit=search_limit_for_monitor,
-                    semantic_scholar_bulk=semantic_scholar_bulk,
                     diagnostics=search_diagnostics,
                 )
             except Exception as exc:
@@ -2437,6 +2289,10 @@ def refresh_feed_inbox(db: sqlite3.Connection, *, ctx=None) -> dict:
                     try:
                         plan_by_monitor[mid] = future.result()
                     except Exception as exc:  # defensive; _plan_and_search already guards
+                        # The monitor is marked failed with this reason in phase B.
+                        logger.warning(
+                            "Feed monitor %s planning failed: %s", mid, redact_sensitive_text(str(exc)), exc_info=True
+                        )
                         plan_by_monitor[mid] = {"error_reason": redact_sensitive_text(str(exc))}
 
         # Phase B — sequential DB writes, original monitor order preserved so
@@ -2613,13 +2469,6 @@ def refresh_feed_monitor(
     ctx=None,
 ) -> dict | None:
     """Refresh one feed monitor and return a monitor-scoped summary."""
-    from alma.application.discovery import read_settings as read_discovery_settings
-    from alma.openalex.client import _normalize_work
-
-    def _log(step: str, message: str, **kwargs) -> None:
-        if ctx is not None:
-            ctx.log_step(step, message, **kwargs)
-
     # S-11: a single non-author monitor (query/venue/preprint/branch) already
     # exists in feed_monitors without the author-mirror sync, and the corpus-wide
     # orphan prune is pure waste for it. Only sync+prune when the target is an
@@ -2642,14 +2491,9 @@ def refresh_feed_monitor(
     # S-4: collect hydration targets for one post-refresh sweep (see refresh_feed_inbox).
     pending_hydration_ids: set[str] = set()
     discovery_settings = read_discovery_settings(db)
-    (
-        author_per_refresh,
-        search_limit,
-        search_temperature,
-        include_preprints,
-        semantic_scholar_bulk,
-        monitor_search_settings,
-    ) = _read_monitor_refresh_settings(discovery_settings)
+    author_per_refresh, search_limit, monitor_search_settings = _read_monitor_refresh_settings(
+        discovery_settings
+    )
 
     if not monitor.get("enabled", True):
         diag = {
@@ -2695,7 +2539,7 @@ def refresh_feed_monitor(
                 return diag
 
             openalex_id = str(monitor.get("openalex_id") or "").strip()
-            _log("refresh_author_monitor", f"Refreshing author monitor '{monitor['label']}'", data={"monitor_id": monitor["id"]})
+            log_job_step(ctx, "refresh_author_monitor", f"Refreshing author monitor '{monitor['label']}'", data={"monitor_id": monitor["id"]})
             try:
                 works = _fetch_monitor_works(
                     db,
@@ -2728,45 +2572,19 @@ def refresh_feed_monitor(
                     error=error_text,
                 )
                 return diag
-            # Gather first (normalising is CPU only), then write in gated sections.
-            candidate_outcomes = {}
-            candidates = []
-            for raw_work in works:
-                try:
-                    work = _normalize_work(raw_work)
-                except Exception:
-                    candidate_outcomes["unparseable_work"] = candidate_outcomes.get("unparseable_work", 0) + 1
-                    continue
-                candidates.append(_normalize_author_work_to_candidate(work))
-            found = len(candidates)
-            items_created = _write_monitor_candidates(
+            # The works were fetched above; normalise and write them in gated sections.
+            diag = _store_author_monitor_works(
                 db,
                 monitor,
-                candidates,
-                feed_author_id=str(monitor.get("author_id") or monitor.get("id") or openalex_id),
+                works,
+                openalex_id=openalex_id,
                 now=now,
                 pending_hydration_ids=pending_hydration_ids,
-                candidate_outcomes=candidate_outcomes,
             )
-
-            diag = {
-                "monitor_id": monitor["id"],
-                "monitor_type": "author",
-                "label": monitor["label"],
-                "status": "completed" if items_created > 0 or found > 0 else "noop",
-                "reason": None,
-                "papers_found": found,
-                "items_created": items_created,
-                "candidate_outcomes": candidate_outcomes,
-                "openalex_id": openalex_id,
-            }
         else:
             try:
-                monitor_query, search_query, search_settings, monitor_temperature = _monitor_search_plan(
-                    monitor,
-                    base_settings=monitor_search_settings,
-                    search_temperature=search_temperature,
-                )
+                plan = _monitor_search_plan(monitor, base_settings=monitor_search_settings)
+                monitor_query, search_query = plan.monitor_query, plan.search_query
             except FeedQuerySyntaxError as exc:
                 error_text = redact_sensitive_text(str(exc))
                 diag = {
@@ -2806,7 +2624,8 @@ def refresh_feed_monitor(
                 )
                 return diag
 
-            _log(
+            log_job_step(
+                ctx,
                 "refresh_monitor",
                 f"Refreshing {monitor['monitor_type']} monitor '{monitor['label']}'",
                 data={"monitor_id": monitor["id"], "query": monitor_query, "search_query": search_query},
@@ -2818,10 +2637,10 @@ def refresh_feed_monitor(
                     monitor,
                     search_query,
                     from_year=from_year,
-                    settings=search_settings,
-                    temperature=monitor_temperature,
+                    settings=plan.settings,
+                    temperature=plan.temperature,
+                    only_sources=plan.only_sources,
                     search_limit=search_limit_for_monitor,
-                    semantic_scholar_bulk=semantic_scholar_bulk,
                     diagnostics=search_diagnostics,
                 )
             except Exception as exc:
@@ -2952,7 +2771,7 @@ def _map_feed_row(
         "status": row["status"],
         "signal_value": int(row["signal_value"] or 0),
         "is_new": is_new,
-        "score_breakdown": _parse_json_dict(row["score_breakdown"]),
+        "score_breakdown": json_loads(row["score_breakdown"], dict_only=True),
         "paper": {
             "id": row["p_id"],
             "title": row["p_title"] or "",

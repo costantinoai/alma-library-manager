@@ -37,15 +37,16 @@ import logging
 import sqlite3
 import statistics
 from collections import Counter
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from alma.application import paper_signal
 from alma.core.db_write import write_section
 from alma.core.operations.batch_outcome import batch_outcome
 from alma.core.rotation import RotationWindow, load_cursor, save_cursors, take_window
-from alma.core.scoring_math import redistributed_composite
-from alma.core.sql_helpers import standalone_paper_sql, taste_paper_sql
+from alma.core.scoring_math import clamp, redistributed_composite
+from alma.core.sql_helpers import is_missing_table, standalone_paper_sql, taste_paper_sql
+from alma.core.time import utcnow_aware
 from alma.core.utils import normalize_doi
 from alma.openalex import client as openalex_client
 
@@ -91,12 +92,6 @@ AUTHOR_SUGGESTION_CACHE_TTL_HOURS = 24.0
 
 # -- cache I/O -------------------------------------------------------
 
-def _cache_key(seed_ids: Any = None) -> str:
-    """Cache slot is constant — signature kept for test back-compat."""
-
-    return _CACHE_SLOT
-
-
 def load_cached_candidates(
     db: sqlite3.Connection,
     source: str,
@@ -118,7 +113,9 @@ def load_cached_candidates(
             """,
             (source, cache_key),
         ).fetchone()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return None
     if not row:
         return None
@@ -155,8 +152,8 @@ def is_cache_stale(
     except ValueError:
         return True
     if exp.tzinfo is None:
-        exp = exp.replace(tzinfo=timezone.utc)
-    return datetime.now(timezone.utc) >= exp
+        exp = exp.replace(tzinfo=UTC)
+    return utcnow_aware() >= exp
 
 
 def _write_cache(
@@ -176,7 +173,7 @@ def _write_cache(
     `lessons.md` "Background jobs must release writer lock").
     """
 
-    now = datetime.now(timezone.utc)
+    now = utcnow_aware()
     expires = now + timedelta(hours=ttl_hours)
     db.execute(
         """
@@ -273,14 +270,16 @@ def _rank_seed_authors(db: sqlite3.Connection) -> list[str]:
     try:
         rows = db.execute(
             """
-            SELECT DISTINCT lower(trim(a.openalex_id)) AS oid
+            SELECT DISTINCT lower(trim(a.openalex_id)) AS author_oid
             FROM authors a
             JOIN followed_authors fa ON fa.author_id = a.id
             WHERE COALESCE(TRIM(a.openalex_id), '') <> ''
             """
         ).fetchall()
-        followed = [str(row["oid"]) for row in rows if row["oid"]]
-    except sqlite3.OperationalError:
+        followed = [str(row["author_oid"]) for row in rows if row["author_oid"]]
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         followed = []
 
     state = paper_signal.load_library_state(db)
@@ -292,23 +291,25 @@ def _rank_seed_authors(db: sqlite3.Connection) -> list[str]:
     try:
         authored = db.execute(
             f"""
-            SELECT DISTINCT lower(trim(pa.openalex_id)) AS oid, pa.paper_id
+            SELECT DISTINCT lower(trim(pa.openalex_id)) AS author_oid, pa.paper_id
             FROM publication_authors pa
             JOIN papers p ON p.id = pa.paper_id
             WHERE {taste_paper_sql('p')}
               AND {standalone_paper_sql('p')}
               AND COALESCE(TRIM(pa.openalex_id), '') <> ''
-            ORDER BY oid, pa.paper_id
+            ORDER BY author_oid, pa.paper_id
             """
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         authored = []
     paper_count: Counter[str] = Counter()
     strong_count: Counter[str] = Counter()
     for row in authored:
-        paper_count[row["oid"]] += 1
+        paper_count[row["author_oid"]] += 1
         if scores.get(row["paper_id"], 0.0) >= _SEED_AUTHOR_SIGNAL_MIN:
-            strong_count[row["oid"]] += 1
+            strong_count[row["author_oid"]] += 1
 
     strong = list(dict.fromkeys([*followed, *(oid for oid, _ in strong_count.most_common())]))
     known = set(strong)
@@ -365,7 +366,9 @@ def _select_seed_dois(
               AND COALESCE(NULLIF(TRIM(doi), ''), '') <> ''
             """
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         rows = []
     state = paper_signal.load_library_state(db)
     scores = paper_signal.score_papers_batch(db, [str(r["id"]) for r in rows], state)
@@ -386,12 +389,14 @@ def _select_seed_dois(
 def _corpus_author_oids(db: sqlite3.Connection) -> set[str]:
     try:
         rows = db.execute(
-            "SELECT lower(trim(openalex_id)) AS oid FROM authors "
+            "SELECT lower(trim(openalex_id)) AS author_oid FROM authors "
             "WHERE COALESCE(TRIM(openalex_id), '') <> ''"
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return set()
-    return {str(r["oid"]) for r in rows if r["oid"]}
+    return {str(r["author_oid"]) for r in rows if r["author_oid"]}
 
 
 def _score_from_buckets(
@@ -440,7 +445,7 @@ def _score_from_buckets(
 
         recent_ratio = float(ctx.get("recent_ratio") or 0.0)
         if ctx.get("has_activity_info"):
-            components["recency_activity"] = max(0.0, min(1.0, recent_ratio))
+            components["recency_activity"] = clamp(recent_ratio, 0.0, 1.0)
             present["recency_activity"] = True
 
         h_index = ctx.get("h_index")
@@ -478,7 +483,9 @@ def _library_venue_set(db: sqlite3.Connection) -> set[str]:
               AND COALESCE(TRIM(journal), '') <> ''
             """
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return set()
     return {str(r["v"]) for r in rows if r["v"]}
 
@@ -507,7 +514,7 @@ def refresh_openalex_related_network(
         window = _select_seed_authors(conn)
         seeds = list(window.picked)
         ttl = AUTHOR_SUGGESTION_CACHE_TTL_HOURS
-        now_dt = datetime.now(timezone.utc)
+        now_dt = utcnow_aware()
 
         if not seeds:
             with write_section(conn, label="author network: openalex empty cache"):
@@ -669,7 +676,7 @@ def refresh_s2_related_network(
         window = _select_seed_dois(conn)
         seeds = list(window.picked)
         ttl = AUTHOR_SUGGESTION_CACHE_TTL_HOURS
-        now_dt = datetime.now(timezone.utc)
+        now_dt = utcnow_aware()
 
         if not seeds:
             with write_section(conn, label="author network: s2 empty cache"):
@@ -980,7 +987,7 @@ def _is_recent(pub_date: str, now: datetime, *, years: int = 2) -> bool:
     except ValueError:
         return False
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
+        dt = dt.replace(tzinfo=UTC)
     return (now - dt) <= timedelta(days=365 * years)
 
 

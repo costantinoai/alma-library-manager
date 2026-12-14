@@ -6,7 +6,7 @@ import { cn } from '@/lib/utils'
 export interface IdentityChipProps {
   /**
    * The identity fill, taken from a `lib/palette.ts` map
-   * (`MONITOR_TYPE_CHIP`, `SOURCE_COLORS`, `CAPTURE_CHANNEL_CHIP`, …).
+   * (`MONITOR_TYPE_CHIP`, `SOURCE_COLORS`, …).
    *
    * Empty string is the documented "no hue for this one" value in every such
    * map, and it falls through to the shell's own neutral tone — never a

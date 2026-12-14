@@ -117,7 +117,7 @@ export function BranchStructureStatus({
             <AlertDialogDescription>
               Clustering runs again on every paper, and most branches come back different. A
               branch that keeps its papers keeps its history. Any other branch starts with no
-              outcomes. A pin, boost or mute follows the majority of its papers, and the rest are
+              outcomes. A pin or mute follows the majority of its papers, and the rest are
               listed here afterwards. This also refreshes the lens.
             </AlertDialogDescription>
           </AlertDialogHeader>

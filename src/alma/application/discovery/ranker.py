@@ -28,6 +28,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
+from alma.core.scoring_math import clamp
 from alma.discovery.defaults import (
     DEFAULT_SIGNAL_WEIGHTS,
     TEXT_SIMILARITY_SEMANTIC_SHARE,
@@ -56,7 +57,37 @@ from .features import build_feature_snapshot
 # v9: the Citation family's count atom reads citations FOR THE PAPER'S AGE
 # (`core.scoring_math.impact_for_age`, ledger 109): 0.5 = as expected for its
 # age, where v8 read log(count)/log(1000) and gave every new paper 0.
-RANKER_VERSION = "discovery-v9-citations-for-age"
+# v12: one current verdict per paper (`signal_projection.load_paper_verdicts`):
+# its events, else its rating, else a legacy recommendation action, never their
+# sum; the feedback centroid and the negative taste documents read the same
+# verdicts. The Feedback family of a v11 and a v12 score are not comparable.
+# v13: membership alone is a small positive verdict (`SAVE_VERDICT`, the last
+# step of the resolver), so a plain Save now moves the Feedback family.
+# v14: the Preference family reads the one verdict per paper carried to its
+# topics and authors (`feedback_substrate.get_preference_affinity_signal`),
+# not the per-event `preference_profiles` accumulator.
+# v15: taste is branch-local (D26). A candidate attributed to a branch is
+# measured against that branch's own seeds and verdicts (profile, centroids,
+# exemplars, lexical profile, projected feedback, Preference maps, citation
+# fabric, seed support, graph proximity); an ambiguous or lens-wide one against
+# the lens's. Calibration reads no verdict. A v14 and a v15 score of a branch
+# candidate are not comparable.
+# v15c: a penalty is contrastive and never a bonus when unknown. It costs only
+# what the negative reading exceeds the family's reward reading, and an
+# unmeasured negative is read at the family prior (a branch with no passed-on
+# papers no longer escapes the penalty that a lens-wide candidate pays).
+# v16: Recommendation Mode no longer multiplies family weights; it sets the
+# deck's edge share (`mode_policy`). Explore and Exploit scores of a v15 and a
+# v16 card are not comparable; Balanced scores are unchanged.
+# v17: the Topic and Author families are gone. Both sat at weight 0 by default,
+# so a default score is unchanged; a v16 score with either slider raised is not
+# comparable with a v17 one.
+# v18: taste is lens-wide again. Every candidate is measured against the lens's
+# one profile, centroids, exemplars, lexical profile, projected feedback,
+# Preference maps, citation fabric and graph walks; a v15-v17 score of a branch
+# candidate (measured against its branch's own seeds and verdicts) is not
+# comparable with a v18 one.
+RANKER_VERSION = "discovery-v18-lens-wide-taste"
 
 # Bounded post-family penalty. Retraction is a verified lifecycle fact, not
 # missingness, so it sits outside the families where no signal can hide it.
@@ -74,8 +105,11 @@ class Atom:
       ``weight * max(member values)`` once.  Used where two views of the same
       evidence would otherwise be double-paid (three similarity views of one
       embedding, two graph views of one citation neighbourhood).
-    * ``penalty`` — subtracts ``weight * value``, and never makes a family
-      "available" on its own.
+    * ``penalty`` — subtracts ``weight * max(0, value - reward)``, where
+      ``reward`` is the family's reward reading: it costs only where the paper
+      is closer to what was passed on than to what is kept. An unmeasured
+      penalty is read at the family prior. It never makes a family "available"
+      on its own.
 
     ``curve`` says HOW the raw value is mapped into [0, 1], and ``scale`` is
     that curve's parameter:
@@ -147,7 +181,7 @@ class FamilySpec:
     #:   [0, 1] and monotone, so it still cannot exceed the group's weight.
     combine: dict[str, str] = field(default_factory=dict)
 
-# The ten families, in default-weight order. Every number that reaches a score
+# The eight families, in default-weight order. Every number that reaches a score
 # is declared here — there is no second place to look.
 #
 # `prior_mean` values were measured 2026-09-06 on 800 RANDOM corpus papers
@@ -180,15 +214,6 @@ FAMILY_SPECS: tuple[FamilySpec, ...] = (
         ),
     ),
     FamilySpec(
-        key="topic",
-        label="Topic",
-        description="Overlap with the topics your rated papers cluster on.",
-        weight_setting="weights.topic_score",
-        weight_default=DEFAULT_SIGNAL_WEIGHTS["topic_score"],
-        prior_mean=0.688,
-        atoms=(Atom("topic_score", "Topic overlap", 1.0),),
-    ),
-    FamilySpec(
         key="retrieval",
         label="Retrieval",
         description="How strongly the search channels surfaced it, and how many agreed.",
@@ -202,15 +227,6 @@ FAMILY_SPECS: tuple[FamilySpec, ...] = (
             Atom("retrieval_rrf_taste", "Taste channel rank", 0.75, "max", "rrf"),
             Atom("retrieval_family_count", "Channels that agreed", 0.25, "sum", scale=4.0),
         ),
-    ),
-    FamilySpec(
-        key="author",
-        label="Author",
-        description="Authors you follow or repeatedly save.",
-        weight_setting="weights.author_affinity",
-        weight_default=DEFAULT_SIGNAL_WEIGHTS["author_affinity"],
-        prior_mean=0.588,
-        atoms=(Atom("author_affinity", "Author affinity", 1.0),),
     ),
     FamilySpec(
         key="lexical",
@@ -259,6 +275,7 @@ FAMILY_SPECS: tuple[FamilySpec, ...] = (
             Atom("fwci", "Field-weighted impact", 0.10, scale=2.0, curve="log_ratio"),
             Atom("coupling_strength", "Shared references with your library", 0.20, "max", "graph"),
             Atom("cocitation_strength", "Cited alongside your library", 0.20, "max", "graph"),
+            Atom("seed_support", "Cited by your library papers", 0.20, "max", "graph"),
             Atom("ppr_library_raw", "Graph proximity to library", 0.20, "max", "ppr"),
             Atom("ppr_loved_raw", "Graph proximity to loved papers", 0.20, "max", "ppr"),
         ),
@@ -275,7 +292,7 @@ FAMILY_SPECS: tuple[FamilySpec, ...] = (
     FamilySpec(
         key="preference",
         label="Preference",
-        description="The taste profile accumulated from your ratings and history.",
+        description="Your verdicts, carried to the topics and authors of the papers you judged.",
         weight_setting="weights.preference_affinity",
         weight_default=DEFAULT_SIGNAL_WEIGHTS["preference_affinity"],
         prior_mean=0.513,
@@ -293,20 +310,6 @@ FAMILY_SPECS: tuple[FamilySpec, ...] = (
 )
 
 _SPEC_BY_KEY = {spec.key: spec for spec in FAMILY_SPECS}
-
-
-# Explore / exploit reweighting. Ported from the retired composite stage so the
-# Settings control keeps reweighting the ranking it claims to reweight. Applied
-# to family weights BEFORE renormalisation, so the modes stay zero-sum.
-_MODE_MULTIPLIERS: dict[str, dict[str, float]] = {
-    "explore": {"recency": 1.5, "citation": 0.5, "author": 0.5, "venue": 0.5},
-    "exploit": {"author": 1.5, "venue": 1.5, "preference": 1.5, "recency": 0.5},
-    "balanced": {},
-}
-
-
-def _clip(value: float, low: float = 0.0, high: float = 1.0) -> float:
-    return max(low, min(high, float(value)))
 
 
 def _atom_reading(snapshot: dict, atom: Atom, calibration: ScoringCalibration) -> tuple[float, bool]:
@@ -327,7 +330,7 @@ def _atom_reading(snapshot: dict, atom: Atom, calibration: ScoringCalibration) -
         reading = 0.5 + 0.5 * math.log10(max(raw, 1e-3)) / atom.scale
     else:
         reading = raw / atom.scale
-    return _clip(reading), True
+    return clamp(reading, 0.0, 1.0), True
 
 
 def _family_reading(
@@ -336,18 +339,37 @@ def _family_reading(
     """Derive one family's value, availability and per-atom explanation.
 
     A family is *available* when at least one of its non-penalty atoms was
-    measured. An unavailable family is dropped from the score entirely (see
-    :func:`repaired_prior_score`) rather than being credited a neutral value —
-    a paper with no journal must not collect half the venue weight for free.
+    measured. Unknown costs nothing and buys nothing, at every level: a family
+    with no measured reward atom takes its calibrated prior, and inside a
+    measured family an unmeasured atom (or a group with no measured member)
+    is imputed at that same prior instead of adding 0, so a paper is never
+    ranked by how completely it happens to be measured.
+
+    A penalty always applies and is contrastive: it subtracts
+    ``weight * max(0, n - R)``, with ``R`` the reward part (measured or
+    imputed, on [0, 1] because a family's reward weights sum to 1) and ``n``
+    the penalty's reading, in the same calibrated units. An unmeasured penalty
+    is read at the prior too, so having no negative evidence neither rewards
+    nor punishes a paper against one whose negatives were measured.
+
+    Returns
+    -------
+    tuple[float, bool, list[dict]]
+        The family value in [0, 1] (what the score uses), whether any reward
+        atom was measured, and one explanation entry per atom (``imputed``
+        marks an atom filled at the prior).
     """
 
     calibration = calibration or UNCALIBRATED
+    prior = calibration.prior(spec.key, spec.prior_mean)
     atoms: list[dict] = []
-    total = 0.0
+    reward = 0.0
+    penalties: list[tuple[float, float]] = []
     available = False
     # `max`-role atoms share a group; the group pays its weight ONCE, combined
-    # by the family's declared policy (`FamilySpec.combine`).
-    max_groups: dict[str, tuple[float, float]] = {}
+    # by the family's declared policy (`FamilySpec.combine`) over its measured
+    # members; a group with none is imputed at the prior.
+    max_groups: dict[str, tuple[float, float, bool]] = {}
     group_best: dict[str, tuple[str, float]] = {}
 
     for atom in spec.atoms:
@@ -363,6 +385,7 @@ def _family_reading(
                 "role": atom.role,
                 "group": atom.group or None,
                 "available": atom_available,
+                "imputed": not atom_available,
                 # Filled in below for grouped atoms: did THIS atom's value reach
                 # the score? Published rather than left for the reader to infer,
                 # because the answer now depends on the group's combine policy
@@ -372,20 +395,25 @@ def _family_reading(
         )
         if atom.role == "max":
             mode = spec.combine.get(atom.group, "max")
-            best_weight, best_value = max_groups.get(atom.group, (atom.weight, 0.0))
+            group_weight, best_value, measured = max_groups.get(
+                atom.group, (atom.weight, 0.0, False)
+            )
+            if not atom_available:
+                max_groups[atom.group] = (group_weight, best_value, measured)
+                continue
             if mode == "noisy_or":
-                combined = 1.0 - (1.0 - _clip(best_value)) * (1.0 - _clip(value))
+                combined = 1.0 - (1.0 - clamp(best_value, 0.0, 1.0)) * (1.0 - clamp(value, 0.0, 1.0))
             else:
                 combined = max(best_value, value)
-            max_groups[atom.group] = (best_weight, combined)
-            if atom_available:
-                leader_key, leader_value = group_best.get(atom.group, ("", -1.0))
-                if value > leader_value:
-                    group_best[atom.group] = (atom.key, value)
+            max_groups[atom.group] = (group_weight, combined, True)
+            leader_key, leader_value = group_best.get(atom.group, ("", -1.0))
+            if value > leader_value:
+                group_best[atom.group] = (atom.key, value)
         elif atom.role == "penalty":
-            total -= atom.weight * value
+            # Applied once the reward part is known; unknown is read at the prior.
+            penalties.append((atom.weight, value if atom_available else prior))
         else:
-            total += atom.weight * value
+            reward += atom.weight * (value if atom_available else prior)
 
     # Under `max` only the strongest member is paid; under `noisy_or` every
     # measured member contributes.
@@ -398,10 +426,17 @@ def _family_reading(
         elif spec.combine.get(group, "max") == "max":
             entry["counted"] = group_best.get(group, ("", 0.0))[0] == entry["key"]
 
-    for group_weight, group_value in max_groups.values():
-        total += group_weight * group_value
+    for group_weight, group_value, measured in max_groups.values():
+        reward += group_weight * (group_value if measured else prior)
 
-    return _clip(total), available, atoms
+    # No reward atom measured: the whole reward part is the prior.
+    if not available:
+        reward = prior
+    # Each penalty costs only what its reading exceeds the reward reading: a paper
+    # closer to what was passed on than to what is kept. A constant closeness to
+    # the negatives (they sit near everything in one corpus) then costs nothing.
+    penalty = sum(weight * max(0.0, value - reward) for weight, value in penalties)
+    return clamp(reward - penalty, 0.0, 1.0), available, atoms
 
 
 def repaired_prior_score(
@@ -444,11 +479,12 @@ def repaired_prior_score(
     points_total = 0.0
     for spec in FAMILY_SPECS:
         measured_value, available, atoms = readings[spec.key]
-        # Imputed when unmeasured. `value` is what the score actually used, so
-        # the arithmetic on screen always reconciles; `available` tells the UI
-        # to label it as an estimate rather than an observation.
+        # The reading already imputes every unmeasured part at the prior. `value`
+        # is what the score actually used, so the arithmetic on screen always
+        # reconciles; `available` tells the UI to label a wholly unmeasured
+        # family as an estimate rather than an observation.
         prior = calibration.prior(spec.key, spec.prior_mean)
-        value = measured_value if available else prior
+        value = measured_value
         weight = max(0.0, configured.get(spec.key, 0.0))
         points = 100.0 * weight * value
         points_total += points
@@ -483,7 +519,7 @@ def repaired_prior_score(
     ]
 
     raw_total = points_total + retraction_points
-    score = _clip(raw_total, 0.0, 100.0)
+    score = clamp(raw_total, 0.0, 100.0)
     explanation = {
         "ranker_version": RANKER_VERSION,
         "final_score": round(score, 6),
@@ -512,7 +548,7 @@ def typical_prior_score(
     calibration: ScoringCalibration | None = None,
 ) -> float:
     """The score a paper at every family's corpus prior would get, under the
-    active weights and mode. THE reference point for reading a score.
+    active weights. THE reference point for reading a score.
 
     The scale runs 0..100, but a paper that is average on everything does not
     score 50 — it scores whatever the weighted priors sum to (about 58 at the
@@ -562,24 +598,23 @@ def apply_repaired_prior(
 ) -> None:
     """Attach immutable features and write the ranking score in place."""
 
-    active_weights = resolve_family_weights(scoring_settings)
+    weights = resolve_family_weights(scoring_settings)
     calibration = calibration or UNCALIBRATED
     calibration_record = calibration.as_dict()
     for candidate in candidates.values():
         reward, exposure = build_feature_snapshot(candidate, timestamp=timestamp)
-        score, explanation = repaired_prior_score(
-            reward, weights=active_weights, calibration=calibration
-        )
+        score, explanation = repaired_prior_score(reward, weights=weights, calibration=calibration)
         # What the score was computed WITH, next to what it was computed FROM,
         # so an immutable observation can be replayed under the same settings
         # and any later drift in weights or model generation is visible.
-        exposure["ranking_weights"] = {
+        ranking_weights = {
             "ranker_version": RANKER_VERSION,
-            "families": dict(active_weights),
+            "families": dict(weights),
             # The derived tables and priors this score was read through, so a
             # replay is exact even after the calibration has been rebuilt.
             "calibration": calibration_record,
         }
+        exposure["ranking_weights"] = ranking_weights
         candidate["reward_features"] = reward
         candidate["exposure_features"] = exposure
         candidate["score"] = score
@@ -591,10 +626,8 @@ def apply_repaired_prior(
         candidate["score_breakdown"] = breakdown
 
 
-def resolve_family_weights(
-    settings: dict[str, str] | None,
-) -> dict[str, float]:
-    """Map the user-visible weight sliders + mode onto family weights.
+def resolve_family_weights(settings: dict[str, str] | None) -> dict[str, float]:
+    """Map the user-visible weight sliders onto family weights.
 
     Each family declares which setting drives it and what share of it it takes
     (``FamilySpec.weight_setting`` / ``weight_share``), so adding a family is a
@@ -610,15 +643,8 @@ def resolve_family_weights(
             raw = spec.weight_default
         return max(0.0, raw) * spec.weight_share
 
-    mode = str(settings.get("recommendation_mode", "balanced") or "balanced").strip().lower()
-    multipliers = _MODE_MULTIPLIERS.get(mode, {})
-
-    raw = {
-        spec.key: configured(spec) * multipliers.get(spec.key, 1.0)
-        for spec in FAMILY_SPECS
-    }
+    raw = {spec.key: configured(spec) for spec in FAMILY_SPECS}
     total = sum(raw.values())
     if total <= 0.0:
         raise ValueError("At least one Discovery ranking weight must be positive")
     return {family: weight / total for family, weight in raw.items()}
-

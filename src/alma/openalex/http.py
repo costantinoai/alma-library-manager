@@ -39,7 +39,6 @@ import contextlib
 import dataclasses
 import json
 import logging
-import os
 import re
 import threading
 import time
@@ -267,7 +266,7 @@ class OpenAlexClient:
         api_key: str | None | object = _UNSET,
         mailto: str | None = None,
     ) -> None:
-        self._api_key = _resolve_api_key() if api_key is _UNSET else api_key
+        self._api_key = get_openalex_api_key() if api_key is _UNSET else api_key
         self._mailto = mailto or get_openalex_email()
 
         # Guards the counters below against lost updates when several fetch
@@ -556,7 +555,10 @@ class OpenAlexClient:
             if isinstance(data, dict):
                 return data
             return None
-        except Exception:
+        except Exception as exc:
+            # A probe of the transport (network switch, credit gate, HTTP, JSON):
+            # its failure set is open. None means "unknown", said in the log.
+            logger.warning("OpenAlex rate-limit probe failed: %s", exc)
             return None
 
     def probe_credentials(self, timeout: float = 8) -> dict[str, Any]:
@@ -712,7 +714,7 @@ class OpenAlexClient:
         items = params or {}
         try:
             serialized = json.dumps(items, sort_keys=True, separators=(",", ":"), default=str)
-        except Exception:
+        except (TypeError, ValueError):  # keys of mixed types, or a cycle
             serialized = str(sorted(items.items()))
         return f"{url}?{serialized}"
 
@@ -891,20 +893,3 @@ def reset_client() -> None:
         _client = None
     logger.debug("OpenAlexClient singleton reset")
 
-
-# ----------------------------------------------------------------------
-# Internal helpers
-# ----------------------------------------------------------------------
-
-
-def _resolve_api_key() -> str | None:
-    """Read the OpenAlex API key from environment or settings.
-
-    Priority:
-    1. ``OPENALEX_API_KEY`` environment variable
-    2. OpenAlex key from the unified secret store
-    """
-    env_key = os.getenv("OPENALEX_API_KEY")
-    if env_key:
-        return env_key
-    return get_openalex_api_key()

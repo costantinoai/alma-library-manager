@@ -30,6 +30,7 @@ from alma.config import (
     get_semantic_scholar_api_key,
 )
 from alma.core.call_log import (
+    REFUSAL_CAUSES,
     HeldAttempt,
     connection_failure_cause,
     record_attempt,
@@ -81,6 +82,11 @@ class SourcePolicy:
     max_concurrency: int = 1
     max_retries: int = 3
     default_timeout: float = 20.0
+    # False: a read timeout (the server took the request and did not answer
+    # in time) ends the request at once, as "timed out". For a provider whose
+    # slowness is its overload signal, a second wait only doubles the cost; a
+    # connection that never opened is still retried.
+    retry_read_timeouts: bool = True
     default_headers: tuple[tuple[str, str], ...] = ()
     auth_header_factory: Callable[[], dict[str, str]] | None = None
     auth_param_factory: Callable[[], dict[str, str]] | None = None
@@ -265,7 +271,12 @@ def _route_session(session: Any, proxy: str | None) -> None:
     None: the session connects directly. Either way the environment proxy
     variables are never read (``trust_env`` off), so every source leaves the
     same way and a stale ``HTTPS_PROXY`` cannot block some sources while
-    others go straight out.
+    others go straight out. For ``requests``, ``trust_env`` off also skips
+    ``REQUESTS_CA_BUNDLE``, ``CURL_CA_BUNDLE`` and ``.netrc``: ALMa sets and
+    reads none of them (certificates come from the default bundle, keys ride
+    each source's own headers or parameters), so nothing is lost. A setup
+    behind a TLS-intercepting proxy with its own CA would need it passed here
+    explicitly.
 
     ``requests`` follows ``proxies``. libcurl reads the proxy variables itself
     whatever curl_cffi's ``trust_env`` says, and curl_cffi applies a session's
@@ -430,7 +441,7 @@ def _guarded_connection(base: type) -> type:
             release_socket(self.sock)
             super().close()
 
-        def _new_conn(self):  # noqa: ANN202 — urllib3's own signature
+        def _new_conn(self):  # urllib3's own signature
             from alma.core.url_safety import public_addresses
 
             # Resolve, check EVERY address, connect to a checked one: no
@@ -915,7 +926,14 @@ _POLICIES: dict[str, SourcePolicy] = {
         # minute) stays under both; kept.
         min_interval_seconds=0.2,
         max_concurrency=2,
-        max_retries=3,
+        # Fail fast (live run 2026-12-13, tasks/137): a DOI search that
+        # usually answers in ~0.2 s sometimes took 13 s, or timed out at 20 s
+        # twice before answering. Its own staff name timeouts as the overload
+        # signal, so a read timeout is final and 8 s is the most one call
+        # waits; one retry covers a connection that never opened, a 429, a 5xx.
+        default_timeout=8.0,
+        max_retries=1,
+        retry_read_timeouts=False,
         # The documented window is a minute.
         rate_limit_retry_window_seconds=60.0,
         default_headers=(("Accept", "application/json"),),
@@ -934,6 +952,11 @@ _POLICIES: dict[str, SourcePolicy] = {
         min_interval_seconds=0.2,
         max_concurrency=2,
         max_retries=2,
+        # A listing answers in ~0.4 s (live run 2026-12-13); a slow one ends
+        # as "timed out" after 8 s instead of 20 s, three times. The PDF
+        # download sets its own read timeout (`pdfs.download.DOWNLOAD_TIMEOUT`).
+        default_timeout=8.0,
+        retry_read_timeouts=False,
         rate_limit_retry_window_seconds=600.0,
         default_headers=(("Accept", "*/*"),),
     ),
@@ -966,7 +989,32 @@ _POLICIES: dict[str, SourcePolicy] = {
         default_headers=(("Accept", "application/json"),),
         auth_header_factory=_orcid_headers,
     ),
+    # Google Scholar pages, read for the opt-in Scholar backend and identity
+    # lookups (`core.scholar_access` hands every page `scholarly` asks for to
+    # this client). Scholar has no API and documents no limit; it answers a
+    # burst with a captcha page or a block, which `scholar_access` reports.
+    "google_scholar": SourcePolicy(
+        name="google_scholar",
+        base_url="https://scholar.google.com",
+        # No provider figure; ALMa choice: one page every 2 s, one at a time,
+        # the upper end of the 1-2 s pause `scholarly` kept before each page.
+        min_interval_seconds=2.0,
+        max_concurrency=1,
+        max_retries=2,
+        # No provider figure; ALMa choice: 10 minutes after a rate limit.
+        rate_limit_retry_window_seconds=600.0,
+        # English pages: `scholarly`'s parsers read English labels.
+        default_headers=(
+            ("Accept", "text/html,application/xhtml+xml,application/xml"),
+            ("Accept-Language", "en-US,en"),
+        ),
+    ),
 }
+
+
+#: The names of the built-in sources, the providers ALMa itself calls. A
+#: plugin's source has its own policy outside this table (`client_for_policy`).
+BUILT_IN_SOURCES: frozenset[str] = frozenset(_POLICIES)
 
 
 def seconds_to_next_utc_midnight(now: float | None = None) -> float:
@@ -1006,7 +1054,9 @@ def _daily_budget_spent(response: Any) -> bool:
         pass
     try:
         body = response.json()
-    except Exception:  # noqa: BLE001 — no body, a streamed body or not JSON: no reason given
+    except (ValueError, RuntimeError):
+        # No body, a body already streamed (RuntimeError) or not JSON
+        # (ValueError): the answer gives no reason, so it is not the budget.
         return False
     return isinstance(body, dict) and body.get("reason") == "daily_budget"
 
@@ -1057,7 +1107,7 @@ def provider_retry_after_seconds(source: str, response: Any = None) -> float | N
             reset_at = _reset_at(headers.get("X-RateLimit-Reset")) if hasattr(headers, "get") else None
             now = time.time()
             return reset_at - now if reset_at is not None and reset_at > now else seconds_to_next_utc_midnight(now)
-        retry_after = _retry_after_seconds(response)
+        retry_after = retry_after_seconds(getattr(response, "headers", None))
         if retry_after is not None:
             return retry_after
     policy = _policy_named(source)
@@ -1068,10 +1118,18 @@ def provider_retry_after_seconds(source: str, response: Any = None) -> float | N
     return client.daily_budget_reset_seconds() if client is not None else None
 
 
-def _retry_after_seconds(response: Any) -> float | None:
-    """The provider's ``Retry-After`` in seconds (number or HTTP date), uncapped; None without one."""
-    headers = getattr(response, "headers", None) or {}
-    retry_after = headers.get("retry-after") if hasattr(headers, "get") else None
+def retry_after_seconds(headers: Any) -> float | None:
+    """A ``Retry-After`` header in seconds (number or HTTP date), uncapped; None without one.
+
+    ``headers`` is any mapping of response headers: the name matches in any
+    case, and a list value (Slack's client keeps them so) reads its first item.
+    """
+    # Find the header whatever its case, unwrapping a list value.
+    retry_after = None
+    for name, value in dict(headers or {}).items():
+        if str(name).lower() == "retry-after":
+            retry_after = value[0] if isinstance(value, (list, tuple)) and value else value
+            break
     if not retry_after:
         return None
     try:
@@ -1079,7 +1137,10 @@ def _retry_after_seconds(response: Any) -> float | None:
     except (TypeError, ValueError):
         try:
             return max(0.0, parsedate_to_datetime(retry_after).timestamp() - time.time())
-        except Exception:
+        except (TypeError, ValueError):
+            logger.warning(
+                "Retry-After %r is neither seconds nor an HTTP date; ignored", retry_after
+            )
             return None
 
 
@@ -1087,16 +1148,16 @@ def is_connection_refusal(exc: BaseException) -> bool:
     """Whether ``exc`` says the connection was refused, by a proxy or the host.
 
     A refusal is answered at once by a closed port (an egress proxy that is
-    stopped, a host with nothing listening), so an attempt a second later meets
-    the same closed port: unlike a 503, a reset or a timeout, it is not worth a
-    retry. ``ProxyError`` is any failure to go through the proxy; otherwise the
-    error text is read by :func:`core.call_log.connection_failure_cause`, the
-    one reader of connection-failure texts (``requests``: ``[Errno 111]
-    Connection refused``; curl: ``(7) Failed to connect ... Connection refused``).
+    stopped, a host with nothing listening) or by a proxy rule that denies the
+    host (its CONNECT answered 403), so an attempt a second later meets the
+    same answer: unlike a 503, a reset or a timeout, it is not worth a retry.
+    Every other connection failure (a proxy that could not reach the host, a
+    name that did not resolve, no route to the host) may pass and goes through
+    the retries. The error text is read by
+    :func:`core.call_log.connection_failure_cause`, the one reader of
+    connection-failure texts; its ``REFUSAL_CAUSES`` are the refusals.
     """
-    if isinstance(exc, requests.exceptions.ProxyError):
-        return True
-    return connection_failure_cause(str(exc)) in {"proxy refused", "connection refused"}
+    return connection_failure_cause(str(exc)) in REFUSAL_CAUSES
 
 
 class SourceHttpClient:
@@ -1178,10 +1239,7 @@ class SourceHttpClient:
         """The policy's spacing between two requests on ``pacer``'s key (a 429 floor is the pacer's)."""
         if self._policy.min_interval_factory is not None:
             keyed = (pacer or self._default_pacer()).fingerprint != NO_KEY
-            try:
-                return max(0.0, float(self._policy.min_interval_factory(keyed)))
-            except Exception:
-                pass
+            return max(0.0, float(self._policy.min_interval_factory(keyed)))
         return max(0.0, float(self._policy.min_interval_seconds))
 
     def pacer_for(
@@ -1219,10 +1277,7 @@ class SourceHttpClient:
     def _current_max_concurrency(self, pacer: KeyPacer | None = None) -> int:
         if self._policy.max_concurrency_factory is not None:
             keyed = (pacer or self._default_pacer()).fingerprint != NO_KEY
-            try:
-                return max(1, int(self._policy.max_concurrency_factory(keyed)))
-            except Exception:
-                pass
+            return max(1, int(self._policy.max_concurrency_factory(keyed)))
         return max(1, int(self._policy.max_concurrency))
 
     @contextmanager
@@ -1268,7 +1323,7 @@ class SourceHttpClient:
 
     def _retry_wait(self, response: requests.Response | None, attempt: int) -> float:
         if response is not None:
-            wait = _retry_after_seconds(response)
+            wait = retry_after_seconds(response.headers)
             if wait is not None:
                 # 42.2: honor Retry-After but CAP it. A throttled provider can
                 # send minutes; an uncapped sleep would sit past a background
@@ -1289,7 +1344,7 @@ class SourceHttpClient:
         arms the policy's floor (``adaptive_throttle_floor_seconds`` for
         ``adaptive_cooldown_seconds``).
         """
-        retry_after = _retry_after_seconds(response)
+        retry_after = retry_after_seconds(response.headers)
         status = int(response.status_code)
         floor = status in self._policy.rate_limit_statuses
         if retry_after is None and not floor:
@@ -1492,10 +1547,7 @@ class SourceHttpClient:
             # Queued in memory: never a database write on the call path. The
             # session's own headers count too, so a key a policy puts there is
             # still seen as sent.
-            try:
-                sent_headers = {**dict(getattr(session, "headers", None) or {}), **request_headers}
-            except Exception:  # noqa: BLE001 — a header view must never fail the call
-                sent_headers = request_headers
+            sent_headers = {**dict(getattr(session, "headers", None) or {}), **request_headers}
             row = record_attempt(
                 source=self._policy.name,
                 method=method.upper(),
@@ -1584,6 +1636,11 @@ class SourceHttpClient:
                         self._note_refusal(exc, path_label)
                         raise
                     if attempt >= retry_budget:
+                        raise
+                    if not self._policy.retry_read_timeouts and isinstance(
+                        exc, requests.exceptions.ReadTimeout
+                    ):
+                        # The provider is slow, not unreachable (see the policy field).
                         raise
                     self._count("retries")
                     wait = self._retry_wait(None, attempt)
@@ -1816,7 +1873,8 @@ _TRANSPORT_FAILURES: tuple[tuple[tuple[str, ...], str], ...] = (
     (("certificate", "ssl", "tls"),
      "secure connection refused — the address's certificate is invalid or expired, "
      "or your network is blocking it"),
-    (("could not resolve", "name resolution", "nameresolution", "getaddrinfo", "name or service not known"),
+    (("could not resolve", "name resolution", "nameresolution", "getaddrinfo", "name or service not known",
+      "addressunresolvederror"),
      "the address does not resolve — it is down, or your DNS blocks it"),
     (("timed out", "timeout"), "timed out"),
     (("connection refused", "failed to connect", "newconnectionerror", "connection reset", "remotedisconnected"),
@@ -1831,7 +1889,15 @@ def describe_transport_error(exc: BaseException) -> str:
     line, a stored attempt), so every source reports the same failure the same
     way instead of leaking a raw curl / urllib3 message.
     """
+    from alma.core.url_safety import AddressUnresolvedError, UnsafeUrlError
+
     raw = redact_sensitive_text(str(exc)).strip()
+    if isinstance(exc, UnsafeUrlError) and not isinstance(exc, AddressUnresolvedError):
+        # ALMa's own address check refused the request before anything was
+        # sent (a private address, an unusual port, a malformed URL). Its
+        # message is ALMa's own words, never the URL, so the reason is kept.
+        reason = raw.removeprefix("Refused:").strip()
+        return f"refused — the address is private or not allowed ({reason})"
     lowered = f"{type(exc).__name__} {raw}".lower()
     for needles, words in _TRANSPORT_FAILURES:
         if any(needle in lowered for needle in needles):
@@ -1841,35 +1907,22 @@ def describe_transport_error(exc: BaseException) -> str:
 
 def openalex_usage_snapshot() -> dict[str, Any]:
     """Capture current OpenAlex client usage counters."""
-    try:
-        from alma.openalex.http import get_client as get_openalex_client
+    from alma.openalex.http import get_client as get_openalex_client
 
-        client = get_openalex_client()
-        return {
-            "request_count": int(client.request_count or 0),
-            "retry_count": int(client.retry_count or 0),
-            "rate_limited_events": int(client.rate_limited_events or 0),
-            "calls_saved_by_cache": int(client.calls_saved_by_cache or 0),
-            "credits_used": client.credits_used,
-            "credits_remaining": client.rate_remaining,
-            # Per-pricing-class upstream calls this process + the $ they imply
-            # (singleton free / list $0.10/1k / search $1.00/1k).
-            "calls_by_class": client.class_counts,
-            "estimated_spend_usd": client.estimated_spend_usd,
-            "summary": client.credits_summary(),
-        }
-    except Exception:
-        return {
-            "request_count": 0,
-            "retry_count": 0,
-            "rate_limited_events": 0,
-            "calls_saved_by_cache": 0,
-            "credits_used": None,
-            "credits_remaining": None,
-            "calls_by_class": {},
-            "estimated_spend_usd": 0.0,
-            "summary": "unavailable",
-        }
+    client = get_openalex_client()
+    return {
+        "request_count": int(client.request_count or 0),
+        "retry_count": int(client.retry_count or 0),
+        "rate_limited_events": int(client.rate_limited_events or 0),
+        "calls_saved_by_cache": int(client.calls_saved_by_cache or 0),
+        "credits_used": client.credits_used,
+        "credits_remaining": client.rate_remaining,
+        # Per-pricing-class upstream calls this process + the $ they imply
+        # (singleton free / list $0.10/1k / search $1.00/1k).
+        "calls_by_class": client.class_counts,
+        "estimated_spend_usd": client.estimated_spend_usd,
+        "summary": client.credits_summary(),
+    }
 
 
 # --- Background-op credit reservation (task 37 B) -----------------------------
@@ -2006,7 +2059,9 @@ def record_sdk_call(
             answer_error=answer_error,
             key_rejected=key_rejected,
         )
-    except Exception:  # noqa: BLE001 — the ledger never fails the call it describes
+    except Exception:
+        # The ledger never fails the call it describes: any failure to build
+        # its row is logged with the traceback instead.
         logger.warning("Outgoing-call log could not describe a %s call", source, exc_info=True)
 
 

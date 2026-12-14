@@ -18,11 +18,10 @@ the app with no embedding provider at all, but enabling one improves:
 Open **Settings → Intelligence → AI provider** (the *AI & Embeddings*
 card).
 
-That card controls three things:
-
-1. the active embedding provider
-2. the local model selection for the `local` provider
-3. the dependency environment ALMa should probe for heavy AI packages
+The card opens on its status: the provider that runs, whether it runs on
+the GPU or the CPU, and how much of the corpus has a vector. Its one choice,
+the active embedding provider, sits in the closed **Advanced** fold, beside a
+read-only list of which AI packages the backend's Python can import.
 
 ## Provider modes
 
@@ -60,50 +59,18 @@ once the model has been loaded in the running process, and a "Full
 precision" badge. Without a visible GPU, ONNX Runtime runs on the CPU and
 everything else works the same.
 
-Then set the dependency environment in the Settings card so ALMa knows
-which Python installation should be probed and used.
+## Dependencies
 
-## Dependency environment
+ALMa imports its AI packages from the one environment the backend runs in:
+the repository `.venv` on a source install, the image's own environment in
+Docker. There is no separate environment to point at (the selector was
+retired on 2026-12-13). The card persists `ai.provider` only.
 
-The Settings card can point ALMa at a dedicated Python interpreter or
-environment path. This is most useful on non-Docker installs where the
-backend environment is intentionally slim.
-
-The card persists:
-
-* `ai.provider`
-* `ai.local_model`
-* `ai.python_env_path`
-
-and probes the selected environment for the packages ALMa needs.
-
-### How the card is laid out
-
-The **Dependencies & Environment** section (collapsed by default; the
-header shows a status badge — `Ready` / `Using fallback` / `Restart
-needed` / `N missing` — so the verdict is visible without expanding it)
-splits the question of "does AI work?" into two independent parts:
-
-1. **Configured** — the path you typed in. Either validates (`Validated`),
-   sits empty (`Not set`), or fails to resolve (`Unreachable`, e.g. when
-   you set a host path while running ALMa in Docker).
-2. **Active runtime** — the Python ALMa is actually importing from. When
-   the configured path is unreachable, ALMa transparently falls back to
-   the backend's own Python so AI features keep working; the runtime
-   card shows the executable being used and how many packages it could
-   import.
-
-A single derived verdict at the top names the resulting state in plain
-English (e.g. *"AI is working — but your configured environment is
-unreachable"*). Below that, the path input + **Recheck** button, the
-package chips for the active runtime, and a collapsible **Show
-diagnostics** drawer with the raw executables / versions / detected
-layout for troubleshooting.
-
-The card never reports "all dependency checks passed" *and* "environment
-invalid" at the same time — those used to be presented as parallel
-chips but they answer different questions, so a fallback (config bad,
-runtime fine) reads as one warning instead of a contradiction.
+The **Dependencies** section (collapsed by default; its header shows
+`Ready` or `N missing`) lists `numpy`, `scikit-learn`, `umap-learn`,
+`onnxruntime`, `tokenizers` and `requests` with their versions, the backend's
+Python, and setup steps when something is missing. Install a missing package
+into the backend's environment and press **Recheck**.
 
 ## Background actions
 

@@ -24,8 +24,7 @@ from alma.core.author_names import (
     _person_name_tokens,
 )
 from alma.core.fetch_outcome import SourceRequestError
-from alma.core.identifier_resolution import normalize_orcid
-from alma.core.utils import normalize_doi, normalize_openalex_id
+from alma.core.utils import normalize_doi, normalize_openalex_id, normalize_orcid
 from alma.core.utils import normalize_text as _normalize_text
 from alma.openalex.client import (
     fetch_authors_outcome,
@@ -85,42 +84,36 @@ def get_author_sample_titles(
 
     rows: list[sqlite3.Row | tuple] = []
     if resolved_openalex:
-        try:
-            rows = db.execute(
-                """
-                SELECT p.title
-                FROM papers p
-                JOIN publication_authors pa ON p.id = pa.paper_id
-                WHERE lower(pa.openalex_id) = lower(trim(?))
-                  AND COALESCE(trim(p.title), '') <> ''
-                ORDER BY COALESCE(p.cited_by_count, 0) DESC,
-                         COALESCE(p.publication_date, '') DESC,
-                         COALESCE(p.year, 0) DESC
-                LIMIT ?
-                """,
-                (resolved_openalex, max(1, int(limit or 4))),
-            ).fetchall()
-        except Exception:
-            rows = []
+        rows = db.execute(
+            """
+            SELECT p.title
+            FROM papers p
+            JOIN publication_authors pa ON p.id = pa.paper_id
+            WHERE lower(pa.openalex_id) = lower(trim(?))
+              AND COALESCE(trim(p.title), '') <> ''
+            ORDER BY COALESCE(p.cited_by_count, 0) DESC,
+                     COALESCE(p.publication_date, '') DESC,
+                     COALESCE(p.year, 0) DESC
+            LIMIT ?
+            """,
+            (resolved_openalex, max(1, int(limit or 4))),
+        ).fetchall()
 
     if not rows and resolved_name:
-        try:
-            rows = db.execute(
-                """
-                SELECT p.title
-                FROM papers p
-                JOIN publication_authors pa ON p.id = pa.paper_id
-                WHERE lower(trim(pa.display_name)) = lower(trim(?))
-                  AND COALESCE(trim(p.title), '') <> ''
-                ORDER BY COALESCE(p.cited_by_count, 0) DESC,
-                         COALESCE(p.publication_date, '') DESC,
-                         COALESCE(p.year, 0) DESC
-                LIMIT ?
-                """,
-                (resolved_name, max(1, int(limit or 4))),
-            ).fetchall()
-        except Exception:
-            rows = []
+        rows = db.execute(
+            """
+            SELECT p.title
+            FROM papers p
+            JOIN publication_authors pa ON p.id = pa.paper_id
+            WHERE lower(trim(pa.display_name)) = lower(trim(?))
+              AND COALESCE(trim(p.title), '') <> ''
+            ORDER BY COALESCE(p.cited_by_count, 0) DESC,
+                     COALESCE(p.publication_date, '') DESC,
+                     COALESCE(p.year, 0) DESC
+            LIMIT ?
+            """,
+            (resolved_name, max(1, int(limit or 4))),
+        ).fetchall()
 
     return [str(row["title"] if isinstance(row, sqlite3.Row) else row[0] or "").strip() for row in rows if str(row["title"] if isinstance(row, sqlite3.Row) else row[0] or "").strip()]
 
@@ -281,58 +274,49 @@ def _local_authorship_candidates(
     normalized_openalex = normalize_openalex_id(str(known_openalex_id or ""))
 
     if normalized_openalex:
-        try:
-            rows = db.execute(
-                """
-                SELECT pa.openalex_id, pa.display_name, pa.orcid, pa.institution, COUNT(*) AS pub_count
-                FROM publication_authors pa
-                WHERE lower(pa.openalex_id) = lower(trim(?))
-                  AND COALESCE(TRIM(pa.openalex_id), '') <> ''
-                GROUP BY pa.openalex_id, pa.display_name, pa.orcid, pa.institution
-                ORDER BY pub_count DESC
-                LIMIT 12
-                """,
-                (normalized_openalex,),
-            ).fetchall()
-        except Exception:
-            rows = []
+        rows = db.execute(
+            """
+            SELECT pa.openalex_id, pa.display_name, pa.orcid, pa.institution, COUNT(*) AS pub_count
+            FROM publication_authors pa
+            WHERE lower(pa.openalex_id) = lower(trim(?))
+              AND COALESCE(TRIM(pa.openalex_id), '') <> ''
+            GROUP BY pa.openalex_id, pa.display_name, pa.orcid, pa.institution
+            ORDER BY pub_count DESC
+            LIMIT 12
+            """,
+            (normalized_openalex,),
+        ).fetchall()
 
     if not rows and author_name:
-        try:
-            rows = db.execute(
-                """
-                SELECT pa.openalex_id, pa.display_name, pa.orcid, pa.institution, COUNT(*) AS pub_count
-                FROM publication_authors pa
-                WHERE lower(trim(pa.display_name)) = lower(trim(?))
-                  AND COALESCE(TRIM(pa.openalex_id), '') <> ''
-                GROUP BY pa.openalex_id, pa.display_name, pa.orcid, pa.institution
-                ORDER BY pub_count DESC
-                LIMIT 12
-                """,
-                (author_name.strip(),),
-            ).fetchall()
-        except Exception:
-            rows = []
+        rows = db.execute(
+            """
+            SELECT pa.openalex_id, pa.display_name, pa.orcid, pa.institution, COUNT(*) AS pub_count
+            FROM publication_authors pa
+            WHERE lower(trim(pa.display_name)) = lower(trim(?))
+              AND COALESCE(TRIM(pa.openalex_id), '') <> ''
+            GROUP BY pa.openalex_id, pa.display_name, pa.orcid, pa.institution
+            ORDER BY pub_count DESC
+            LIMIT 12
+            """,
+            (author_name.strip(),),
+        ).fetchall()
 
     if not rows and author_name:
         name_tokens = _person_name_tokens(author_name)
         name_last = name_tokens[-1] if name_tokens else ""
         if name_last:
-            try:
-                rows = db.execute(
-                    """
-                    SELECT pa.openalex_id, pa.display_name, pa.orcid, pa.institution, COUNT(*) AS pub_count
-                    FROM publication_authors pa
-                    WHERE lower(trim(pa.display_name)) LIKE ?
-                      AND COALESCE(TRIM(pa.openalex_id), '') <> ''
-                    GROUP BY pa.openalex_id, pa.display_name, pa.orcid, pa.institution
-                    ORDER BY pub_count DESC
-                    LIMIT 40
-                    """,
-                    (f"%{name_last}%",),
-                ).fetchall()
-            except Exception:
-                rows = []
+            rows = db.execute(
+                """
+                SELECT pa.openalex_id, pa.display_name, pa.orcid, pa.institution, COUNT(*) AS pub_count
+                FROM publication_authors pa
+                WHERE lower(trim(pa.display_name)) LIKE ?
+                  AND COALESCE(TRIM(pa.openalex_id), '') <> ''
+                GROUP BY pa.openalex_id, pa.display_name, pa.orcid, pa.institution
+                ORDER BY pub_count DESC
+                LIMIT 40
+                """,
+                (f"%{name_last}%",),
+            ).fetchall()
 
     candidates = score_authorship_candidates(author_name, rows)
     for candidate in candidates:
@@ -403,8 +387,13 @@ def _hydrate_openalex_author_candidates(
     return out
 
 
-def extract_arxiv_id(text: str) -> str | None:
+def extract_arxiv_id(text: str, *, legacy_ids: bool = False) -> str | None:
     """First arXiv id in *text* (``2401.12345`` / ``1706.03762v5``), or None.
+
+    With ``legacy_ids`` a pre-2007 id with its subject class
+    (``cond-mat/0211034``, ``math.GT/0309136v2``) is found too, but only after
+    an ``arXiv:`` prefix or in an ``arxiv.org/abs|pdf/`` URL, where it cannot
+    be a path of something else. Off by default.
 
     THE owner of arXiv id extraction — `application.ingest.intent_for_paper`
     and `application.inbound_capture` both call this rather than keeping their
@@ -421,8 +410,13 @@ def extract_arxiv_id(text: str) -> str | None:
     patterns = [
         r"(?:arxiv[:/\s]+)(\d{4}\.\d{4,5}(?:v\d+)?)",
         r"(?:arxiv\.org/(?:abs|pdf)/)(\d{4}\.\d{4,5}(?:v\d+)?)",
-        r"\b(\d{4}\.\d{4,5}(?:v\d+)?)\b",
     ]
+    # A legacy id is a subject class, a slash and seven digits, after a prefix.
+    if legacy_ids:
+        patterns.append(
+            r"(?:arxiv:\s*|arxiv\.org/(?:abs|pdf)/)([a-z][a-z\-]*(?:\.[a-z]{2})?/\d{7}(?:v\d+)?)"
+        )
+    patterns.append(r"\b(\d{4}\.\d{4,5}(?:v\d+)?)\b")
     for pattern in patterns:
         match = re.search(pattern, raw, flags=re.IGNORECASE)
         if match:

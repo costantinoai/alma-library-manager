@@ -24,9 +24,9 @@ import json
 import logging
 import sqlite3
 import time
-from collections.abc import Callable
 
 from alma.ai.embedding_sources import EMBEDDING_SOURCE_SEMANTIC_SCHOLAR
+from alma.core.sql_helpers import paper_row
 from alma.core.time import utcnow
 from alma.core.utils import (
     canonical_lookup_doi,
@@ -453,7 +453,7 @@ def apply_s2_answer(
     # The DOI S2 gave may have folded this row into the paper that already had it
     # (`persist` merge mode): the vector belongs to the paper that stays.
     if merged.root_id and merged.root_id != str(row["id"]):
-        row = conn.execute("SELECT * FROM papers WHERE id = ?", (merged.root_id,)).fetchone() or row
+        row = paper_row(conn, merged.root_id) or row
     return filled, store_s2_vector_answer(conn, row=row, paper=paper, lookup_ids=lookup_ids)
 
 
@@ -470,7 +470,6 @@ def fetch_lookup_ids_resilient(
     lookup_ids: list[str],
     *,
     job_id: str,
-    add_job_log: Callable[..., None],
     batch_label: str,
 ) -> tuple[dict[str, dict], dict[str, str], dict[str, semantic_scholar.SemanticScholarBatchError], str | None]:
     """Fetch lookup ids and isolate per-id failures.
@@ -490,6 +489,8 @@ def fetch_lookup_ids_resilient(
     primitive"). What stays here is the job-log narration, which is a service
     concern the transport must not know about.
     """
+    from alma.api.scheduler import add_job_log
+
     deduped = [item for item in dict.fromkeys(lookup_ids) if item]
     if not deduped:
         return {}, {}, {}, None

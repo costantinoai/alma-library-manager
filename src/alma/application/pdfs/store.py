@@ -31,7 +31,7 @@ import unicodedata
 import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from alma.core.author_names import parse_author_names, surname
@@ -351,7 +351,7 @@ def list_staged() -> list[StagedUpload]:
                 filename=filename,
                 sha256=staged.sha256,
                 bytes=staged.bytes,
-                staged_at=datetime.fromtimestamp(mtime, tz=timezone.utc).replace(tzinfo=None).isoformat(),
+                staged_at=datetime.fromtimestamp(mtime, tz=UTC).replace(tzinfo=None).isoformat(),
             ),
         ))
     return [upload for _, upload in sorted(uploads, key=lambda pair: pair[0], reverse=True)]

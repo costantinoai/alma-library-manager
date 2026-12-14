@@ -13,13 +13,13 @@ import logging
 import sqlite3
 import threading
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from functools import partial
 from typing import Any
 
 from alma.api.scheduler import BOOKKEEPING_OPERATION_PREFIXES, owns_job_thread
 from alma.application import materialized_views as mv
-from alma.core.time import utcnow
+from alma.core.time import machine_now, utcnow
 from alma.services import health as health_service
 
 logger = logging.getLogger(__name__)
@@ -131,8 +131,7 @@ mv.register(
                   WHERE key LIKE 'maintenance.%'
                      OR key IN ('background.idle_wait_minutes',
                                 'background.reserved_api_calls',
-                                'ai.provider', 'ai.local_model',
-                                'ai.python_env_type', 'ai.python_env_path')
+                                'ai.provider', 'ai.local_model')
                   ORDER BY key
                 )
               ), '')
@@ -193,9 +192,21 @@ def stored_operations(conn: sqlite3.Connection) -> dict[str, Any]:
 
     envelope = stored_envelope(conn, HEALTH_OPERATIONS_VIEW_KEY)
     payload = dict(envelope.get("payload") or {})
-    from alma.services.maintenance import finalize_operation_plan
+    from alma.services.maintenance import (
+        REGISTRY,
+        finalize_operation_plan,
+        get_auto_repair_enabled,
+        get_task_auto_enabled,
+        get_task_auto_override,
+    )
 
     operations = [dict(row) for row in (payload.get("operations") or [])]
+    # The auto-repair switches change without a plan rebuild: read them live.
+    for row in operations:
+        task = REGISTRY.get(str(row.get("key") or ""))
+        if task is not None:
+            row["auto_enabled"] = get_task_auto_enabled(conn, task)
+            row["auto_override"] = get_task_auto_override(conn, task)
     recommended = finalize_operation_plan(operations)
     budget = dict(payload.get("api_budget") or {})
     budget["openalex_credits_remaining"] = provider_remaining_credits("openalex")
@@ -205,6 +216,7 @@ def stored_operations(conn: sqlite3.Connection) -> dict[str, Any]:
         "recommended_next": recommended,
         "stages": payload.get("stages") or [],
         "operations": operations,
+        "auto_repair_enabled": get_auto_repair_enabled(conn),
         "api_budget": budget,
         "stale": not payload or not mv.is_current(conn, HEALTH_OPERATIONS_VIEW_KEY),
         "rebuilding": bool(envelope.get("rebuilding")),
@@ -213,14 +225,11 @@ def stored_operations(conn: sqlite3.Connection) -> dict[str, Any]:
 
 
 def refresh_in_flight() -> bool:
-    try:
-        from alma.api.scheduler import has_active_job_in_memory
+    from alma.api.scheduler import has_active_job_in_memory
 
-        return has_active_job_in_memory(HEALTH_REFRESH_OPERATION_KEY) or has_active_job_in_memory(
-            HEALTH_REBUILD_OPERATION_KEY
-        )
-    except Exception:
-        return False
+    return has_active_job_in_memory(HEALTH_REFRESH_OPERATION_KEY) or has_active_job_in_memory(
+        HEALTH_REBUILD_OPERATION_KEY
+    )
 
 
 def rebuild_all(
@@ -235,7 +244,7 @@ def rebuild_all(
     costs only the fingerprints. Two rebuilds never run at the same time
     (the periodic floor and the debounced refresh used to).
 
-    Every rebuild shows in Activity while it runs (owner 2026-11-07): its own
+    Every rebuild shows in Activity while it runs: its own
     row (operation ``materialize.health.rebuild``, ``trigger_source`` auto for
     the debounced refresh, scheduler for the periodic floor), ``completed`` when
     a view was rebuilt, ``noop`` when every view was current (the newest
@@ -262,7 +271,7 @@ def rebuild_all(
         finally:
             with _rebuild_state_lock:
                 _rebuild_running = False
-                _last_rebuild_finished_at = datetime.now(timezone.utc)
+                _last_rebuild_finished_at = machine_now()
                 run_again = _rebuild_requested_again
                 _rebuild_requested_again = False
             if run_again:
@@ -392,7 +401,7 @@ def request_refresh(*, delay_seconds: int = 2) -> None:
             return
         if scheduler.get_job(HEALTH_REFRESH_JOB_ID) is not None:
             return  # one is already pending; it will see this change too
-        run_at = datetime.now(timezone.utc) + timedelta(seconds=max(0, int(delay_seconds)))
+        run_at = machine_now() + timedelta(seconds=max(0, int(delay_seconds)))
         # The gap coalesces bursts of mutations and job ends (delay > 0). A
         # refresh asked for now (startup warm-up, delay 0) does not wait.
         if last_finished is not None and delay_seconds > 0:

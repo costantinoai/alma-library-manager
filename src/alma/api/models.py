@@ -7,8 +7,9 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from alma.discovery.defaults import DEFAULT_SIGNAL_WEIGHTS, MAX_LENS_BRANCHES
-from alma.discovery.semantic_scholar import S2_SPECTER2_MODEL
+from alma.application.discovery.mode_policy import RecommendationMode
+from alma.discovery.defaults import DISCOVERY_SETTING_BOUNDS
+from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS as _DEFAULTS
 
 # ============================================================================
 # Author Models
@@ -408,7 +409,6 @@ class BranchPreviewItem(BaseModel):
     sample_papers: list[BranchSeedSample] = Field(default_factory=list)
     control_state: str | None = None
     is_pinned: bool = False
-    is_boosted: bool = False
     is_muted: bool = False
     is_active: bool = True
     recommendation_count: int = 0
@@ -480,6 +480,20 @@ class DiscoveryImpressionBatch(BaseModel):
     items: list[DiscoveryImpressionItem] = Field(..., min_length=1, max_length=200)
 
 
+class FeedImpressionItem(BaseModel):
+    """One Feed card that was actually visible (its paper leaves Feed New)."""
+
+    feed_item_id: str = Field(..., min_length=1)
+    position: int = Field(..., ge=1)
+    surface: Literal["feed_card"]
+
+
+class FeedImpressionBatch(BaseModel):
+    """Idempotent batch of first-visibility observations of Feed cards."""
+
+    items: list[FeedImpressionItem] = Field(..., min_length=1, max_length=200)
+
+
 class DiscoveryImpressionBatchResponse(BaseModel):
     received: int
     inserted: int
@@ -543,97 +557,79 @@ class RecommendationExplainResponse(BaseModel):
     explanation: str | None = None
 
 
+def discovery_setting_field(key: str, cast: type[int] | type[float]) -> Any:
+    """A model field for one numeric Discovery setting: its default and bounds.
+
+    Both come from the defaults owner (``DISCOVERY_SETTINGS_DEFAULTS`` and
+    ``DISCOVERY_SETTING_BOUNDS``), so a value outside the bounds is a 422.
+    """
+    lo, hi = DISCOVERY_SETTING_BOUNDS[key]
+    return Field(cast(_DEFAULTS[key]), ge=cast(lo), le=cast(hi))
+
+
 class DiscoveryWeights(BaseModel):
     """Relative weights for the scoring signals; the ranker rescales them to 1.
 
     Defaults come from the one owner, ``discovery.defaults.DEFAULT_SIGNAL_WEIGHTS``.
     """
 
-    source_relevance: float = Field(DEFAULT_SIGNAL_WEIGHTS["source_relevance"], ge=0.0, le=1.0)
-    topic_score: float = Field(DEFAULT_SIGNAL_WEIGHTS["topic_score"], ge=0.0, le=1.0)
-    text_similarity: float = Field(DEFAULT_SIGNAL_WEIGHTS["text_similarity"], ge=0.0, le=1.0)
-    author_affinity: float = Field(DEFAULT_SIGNAL_WEIGHTS["author_affinity"], ge=0.0, le=1.0)
-    journal_affinity: float = Field(DEFAULT_SIGNAL_WEIGHTS["journal_affinity"], ge=0.0, le=1.0)
-    recency_boost: float = Field(DEFAULT_SIGNAL_WEIGHTS["recency_boost"], ge=0.0, le=1.0)
-    citation_quality: float = Field(DEFAULT_SIGNAL_WEIGHTS["citation_quality"], ge=0.0, le=1.0)
-    feedback_adj: float = Field(DEFAULT_SIGNAL_WEIGHTS["feedback_adj"], ge=0.0, le=1.0)
-    preference_affinity: float = Field(DEFAULT_SIGNAL_WEIGHTS["preference_affinity"], ge=0.0, le=1.0)
+    source_relevance: float = discovery_setting_field("weights.source_relevance", float)
+    text_similarity: float = discovery_setting_field("weights.text_similarity", float)
+    journal_affinity: float = discovery_setting_field("weights.journal_affinity", float)
+    recency_boost: float = discovery_setting_field("weights.recency_boost", float)
+    citation_quality: float = discovery_setting_field("weights.citation_quality", float)
+    feedback_adj: float = discovery_setting_field("weights.feedback_adj", float)
+    preference_affinity: float = discovery_setting_field("weights.preference_affinity", float)
 
 
 class DiscoveryLimits(BaseModel):
     """Numeric limits for the discovery engine."""
 
-    min_score: float = Field(0.0, ge=0.0, le=100.0)
-    max_candidates_per_strategy: int = Field(20, ge=5, le=50)
-    recency_window_years: int = Field(10, ge=1, le=20)
+    min_score: float = discovery_setting_field("limits.min_score", float)
 
 
 class DiscoverySchedule(BaseModel):
     """Schedule settings for automatic recommendation refresh.
 
     Auto-refresh is opt-in: the periodic job registers only when
-    ``refresh_enabled`` is true AND ``refresh_interval_hours`` > 0. The
-    Discovery page toggle drives ``refresh_enabled``; the interval lives in
-    Settings.
+    ``refresh_enabled`` is true AND ``refresh_interval_hours`` > 0. Both live
+    in the Discovery page header, the interval beside the switch.
     """
 
-    refresh_enabled: bool = False
-    refresh_interval_hours: int = Field(6, ge=0, le=168)
-    graph_maintenance_interval_hours: int = Field(24, ge=0, le=168)
-
-
-class DiscoveryCache(BaseModel):
-    """Cache settings for similarity searches."""
-
-    similarity_ttl_hours: int = Field(24, ge=1, le=168)
+    refresh_enabled: bool = _DEFAULTS["schedule.refresh_enabled"] == "true"
+    refresh_interval_hours: int = discovery_setting_field("schedule.refresh_interval_hours", int)
 
 
 class DiscoverySourcePolicy(BaseModel):
     """One external source toggle."""
 
-    enabled: bool = True
+    enabled: bool
+
+
+def _source_default(name: str) -> Any:
+    """A source switch defaulting to its ``sources.<name>.enabled`` entry."""
+    return Field(
+        default_factory=lambda: DiscoverySourcePolicy(
+            enabled=_DEFAULTS[f"sources.{name}.enabled"] == "true"
+        )
+    )
 
 
 class DiscoverySources(BaseModel):
-    """Source control plane for external discovery retrieval."""
+    """The switchable search sources. OpenAlex, Semantic Scholar and Crossref
+    are always on and have no switch (D27 amendment rule 3); arXiv and bioRxiv
+    follow ``monitor_defaults.include_preprints``."""
 
-    openalex: DiscoverySourcePolicy = Field(default_factory=DiscoverySourcePolicy)
-    semantic_scholar: DiscoverySourcePolicy = Field(
-        default_factory=DiscoverySourcePolicy
-    )
-    crossref: DiscoverySourcePolicy = Field(
-        default_factory=DiscoverySourcePolicy
-    )
-    arxiv: DiscoverySourcePolicy = Field(
-        default_factory=DiscoverySourcePolicy
-    )
-    biorxiv: DiscoverySourcePolicy = Field(
-        default_factory=DiscoverySourcePolicy
-    )
-    europe_pmc: DiscoverySourcePolicy = Field(
-        default_factory=DiscoverySourcePolicy
-    )
-
-
-class DiscoveryBranchSettings(BaseModel):
-    """Global branch-behavior defaults used by branch-aware retrieval."""
-
-    temperature: float = Field(0.28, ge=0.0, le=1.0)
-    max_clusters: int = Field(MAX_LENS_BRANCHES, ge=2, le=MAX_LENS_BRANCHES)
-    max_active_for_retrieval: int = Field(4, ge=1, le=12)
-    query_core_variants: int = Field(2, ge=1, le=4)
-    query_explore_variants: int = Field(2, ge=1, le=4)
+    europe_pmc: DiscoverySourcePolicy = _source_default("europe_pmc")
 
 
 class DiscoveryMonitorDefaults(BaseModel):
     """Default retrieval behavior for Feed monitors."""
 
-    author_per_refresh: int = Field(20, ge=1, le=100)
-    search_limit: int = Field(15, ge=1, le=50)
-    search_temperature: float = Field(0.22, ge=0.0, le=1.0)
-    recency_years: int = Field(2, ge=0, le=10)
-    include_preprints: bool = True
-    semantic_scholar_bulk: bool = True
+    author_per_refresh: int = discovery_setting_field("monitor_defaults.author_per_refresh", int)
+    search_limit: int = discovery_setting_field("monitor_defaults.search_limit", int)
+    recency_years: int = discovery_setting_field("monitor_defaults.recency_years", int)
+    include_preprints: bool = _DEFAULTS["monitor_defaults.include_preprints"] == "true"
 
 
 class DiscoverySettingsResponse(BaseModel):
@@ -642,15 +638,13 @@ class DiscoverySettingsResponse(BaseModel):
     weights: DiscoveryWeights = Field(default_factory=DiscoveryWeights)
     limits: DiscoveryLimits = Field(default_factory=DiscoveryLimits)
     schedule: DiscoverySchedule = Field(default_factory=DiscoverySchedule)
-    cache: DiscoveryCache = Field(default_factory=DiscoveryCache)
     sources: DiscoverySources = Field(default_factory=DiscoverySources)
-    branches: DiscoveryBranchSettings = Field(default_factory=DiscoveryBranchSettings)
     monitor_defaults: DiscoveryMonitorDefaults = Field(default_factory=DiscoveryMonitorDefaults)
-    embedding_model: str = S2_SPECTER2_MODEL
-    recommendation_mode: str = "balanced"
+    embedding_model: str = _DEFAULTS["embedding_model"]
+    recommendation_mode: str = _DEFAULTS["recommendation_mode"]
     # What the ranker will ACTUALLY use, derived by the ranker itself: the
-    # sliders rescaled to sum to 1 with the recommendation mode's multipliers
-    # applied, keyed by ranking family (one slider can drive two). Read-only;
+    # sliders rescaled to sum to 1, keyed by ranking family (one slider can
+    # drive two). The recommendation mode does not change them. Read-only;
     # ignored on update. Published so the Settings card describes the weights
     # the score uses, not the raw numbers the user typed.
     effective_weights: dict[str, float] = Field(default_factory=dict)
@@ -659,18 +653,24 @@ class DiscoverySettingsResponse(BaseModel):
     reference_score: float = 0.0
 
 
+class DiscoverySettingsUpdateResponse(DiscoverySettingsResponse):
+    """The stored settings, and why the live schedule could not follow them (else None)."""
+
+    reschedule_error: str | None = None
+
+
 class DiscoverySettingsUpdate(BaseModel):
     """Partial update for discovery settings."""
 
     weights: DiscoveryWeights | None = None
     limits: DiscoveryLimits | None = None
     schedule: DiscoverySchedule | None = None
-    cache: DiscoveryCache | None = None
     sources: DiscoverySources | None = None
-    branches: DiscoveryBranchSettings | None = None
     monitor_defaults: DiscoveryMonitorDefaults | None = None
-    embedding_model: str | None = None
-    recommendation_mode: str | None = None
+    # No `embedding_model`: it follows the AI provider
+    # (`ai.providers.sync_embedding_model`); a value sent here is ignored.
+    # A typo or a retired value is a 422, never a silent rewrite to the default.
+    recommendation_mode: RecommendationMode | None = None
 
 
 class SimilarityRequest(BaseModel):
@@ -803,6 +803,7 @@ class PluginInfo(BaseModel):
     display_name: str
     version: str
     description: str
+    notice: str = ""
     kind: Literal["integration"]
     config_schema: dict
     capabilities: list[Literal["send", "receive", "pdf_source"]] = Field(default_factory=list)

@@ -29,6 +29,7 @@ import logging
 import re
 
 from alma.application.preprint_dedup import classify_preprint_source
+from alma.core.resolution import extract_arxiv_id
 from alma.core.utils import normalize_doi
 from alma.discovery import arxiv, biorxiv
 
@@ -36,9 +37,9 @@ logger = logging.getLogger(__name__)
 
 # arXiv DOIs are `10.48550/arXiv.<id>`; the registrant prefix is fixed.
 _ARXIV_DOI_PREFIX = "10.48550/arxiv"
-# `arxiv.org/abs/<id>` or `arxiv.org/pdf/<id>` (id may carry a `vN` suffix or,
-# for legacy ids, a category slash like `cond-mat/0211034`).
-_ARXIV_URL_RE = re.compile(r"arxiv\.org/(?:abs|pdf)/(.+)$", re.IGNORECASE)
+# An arXiv abstract or PDF page, `arxiv.org/abs/<id>` or `arxiv.org/pdf/<id>`;
+# only such a URL names an arXiv id.
+_ARXIV_PAGE_RE = re.compile(r"arxiv\.org/(?:abs|pdf)/", re.IGNORECASE)
 # bioRxiv/medRxiv content URL → (server, DOI). The DOI keeps the `10.1101/...`
 # stem; the trailing `vN`/`.full`/`.pdf` is stripped by the caller.
 _BIORXIV_URL_RE = re.compile(
@@ -54,17 +55,6 @@ def _arxiv_id_from_doi(doi: str | None) -> str | None:
     normalized = (normalize_doi(doi) or "").lower()
     rest = normalized[len(_ARXIV_DOI_PREFIX):].lstrip(".:").strip()
     return rest or None
-
-
-def _arxiv_id_from_url(url: str) -> str | None:
-    """Extract the arXiv id from an `arxiv.org/abs|pdf/<id>` URL, else None."""
-    match = _ARXIV_URL_RE.search(url or "")
-    if not match:
-        return None
-    raw = match.group(1).split("?")[0].split("#")[0].strip()
-    if raw.lower().endswith(".pdf"):
-        raw = raw[:-4]
-    return raw.strip("/") or None
 
 
 def _biorxiv_ref_from_url(url: str) -> tuple[str, str] | None:
@@ -87,7 +77,10 @@ def arxiv_id_from_identifiers(doi: str | None, urls: list[str]) -> str | None:
     if from_doi:
         return from_doi
     for url in urls:
-        from_url = _arxiv_id_from_url(url)
+        # Only an arXiv page names an id; legacy ids keep their subject class.
+        if not _ARXIV_PAGE_RE.search(url or ""):
+            continue
+        from_url = extract_arxiv_id(url, legacy_ids=True)
         if from_url:
             return from_url
     return None

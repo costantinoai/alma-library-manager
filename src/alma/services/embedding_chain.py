@@ -51,6 +51,7 @@ from typing import Any
 
 from alma.core.job_envelope import target_scoped_operation_key
 from alma.core.paper_tiers import maintained_paper_sql
+from alma.core.sql_helpers import is_missing_table
 from alma.core.utils import normalize_id_list
 
 logger = logging.getLogger(__name__)
@@ -73,18 +74,15 @@ def _hop_trigger(reason: str, parent_trigger_source: str | None) -> str:
 
 def _has_local_specter2_provider(conn: sqlite3.Connection) -> bool:
     """True iff the active provider can compute SPECTER2 locally."""
-    try:
-        from alma.ai.providers import get_active_provider
+    from alma.ai.providers import get_active_provider
 
-        provider = get_active_provider(conn)
-        if provider is None:
-            return False
-        return (
-            getattr(provider, "name", "") == "local"
-            and getattr(provider, "model_name", "") == "allenai/specter2_base"
-        )
-    except Exception:
+    provider = get_active_provider(conn)
+    if provider is None:
         return False
+    return (
+        getattr(provider, "name", "") == "local"
+        and getattr(provider, "model_name", "") == "allenai/specter2_base"
+    )
 
 
 def count_s2_fetch_terminal(conn: sqlite3.Connection) -> int:
@@ -106,7 +104,9 @@ def count_s2_fetch_terminal(conn: sqlite3.Connection) -> int:
             """
         ).fetchone()
         return int((row["c"] if row else 0) or 0)
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return 0
 
 
@@ -125,7 +125,9 @@ def count_s2_recheck_waiting(conn: sqlite3.Connection) -> int:
             """
         ).fetchone()
         return int((row["c"] if row else 0) or 0)
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return 0
 
 
@@ -408,11 +410,6 @@ def _schedule_local_run(
         }
 
     def _runner_factory(job_id: str) -> Callable[[], Any]:
-        from alma.api.scheduler import (
-            add_job_log,
-            is_cancellation_requested,
-            set_job_status,
-        )
         from alma.services.embeddings import run_embedding_computation
 
         def _run() -> Any:
@@ -421,9 +418,6 @@ def _schedule_local_run(
                 scope=scope,
                 limit=local_limit,
                 target_paper_ids=target_ids,
-                set_job_status=set_job_status,
-                add_job_log=add_job_log,
-                is_cancellation_requested=is_cancellation_requested,
             )
 
         return _run

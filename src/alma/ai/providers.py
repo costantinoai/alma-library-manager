@@ -10,9 +10,9 @@ import logging
 import sqlite3
 from dataclasses import dataclass
 
-from alma.ai.environment import activate_dependency_environment
 from alma.core.settings_helpers import upsert_discovery_setting
 from alma.core.vector_blob import MODEL_DIMS
+from alma.discovery.defaults import read_discovery_setting
 
 logger = logging.getLogger(__name__)
 
@@ -110,53 +110,39 @@ class LocalEmbeddingProvider:
 # Provider resolution helpers
 # ---------------------------------------------------------------------------
 
-def _read_setting(conn: sqlite3.Connection, key: str, default: str = "") -> str:
-    """Read a single value from the discovery_settings table."""
-    try:
-        row = conn.execute(
-            "SELECT value FROM discovery_settings WHERE key = ?", (key,)
-        ).fetchone()
-        if row is not None:
-            return row["value"] if isinstance(row, sqlite3.Row) else row[0]
-    except sqlite3.OperationalError:
-        pass
-    return default
-
-
 def configured_provider_name(conn: sqlite3.Connection) -> str:
     """The stored choice, whether or not that provider can run."""
-    return _read_setting(conn, "ai.provider", "none").strip().lower() or "none"
-
-
-def expected_embedding_model(conn: sqlite3.Connection) -> str:
-    """The model readers filter by: the local model's, or SPECTER2 with no provider."""
-    from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
-
-    if configured_provider_name(conn) == "local":
-        model_key = _read_setting(conn, "ai.local_model", DEFAULT_LOCAL_MODEL)
-        return (LOCAL_MODELS.get(model_key) or LOCAL_MODELS[DEFAULT_LOCAL_MODEL]).hf_id
-    return DISCOVERY_SETTINGS_DEFAULTS["embedding_model"]
+    return read_discovery_setting(conn, "ai.provider", "none").strip().lower() or "none"
 
 
 def sync_embedding_model(conn: sqlite3.Connection) -> None:
-    """Make ``embedding_model`` follow the provider. The caller owns the unit."""
-    upsert_discovery_setting(conn, "embedding_model", expected_embedding_model(conn))
+    """Make the stored ``embedding_model`` follow the provider. The caller owns the unit.
+
+    The stored setting is the one answer to "which model": every reader goes
+    through ``similarity.get_active_embedding_model``. This writer keeps it in
+    step: the local model's id with the local provider, SPECTER2 without one.
+    """
+    from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
+
+    model = DISCOVERY_SETTINGS_DEFAULTS["embedding_model"]
+    if configured_provider_name(conn) == "local":
+        model_key = read_discovery_setting(conn, "ai.local_model", DEFAULT_LOCAL_MODEL)
+        model = (LOCAL_MODELS.get(model_key) or LOCAL_MODELS[DEFAULT_LOCAL_MODEL]).hf_id
+    upsert_discovery_setting(conn, "embedding_model", model)
 
 
 def get_active_provider(conn: sqlite3.Connection) -> LocalEmbeddingProvider | None:
     """Return the local provider when it is selected and can run, else None.
 
-    With no local provider selected this is one settings read: it activates no
-    dependency environment and imports nothing (task 100). Callers on hot paths
-    (scoring, Health) reach it once per candidate or per rebuild.
+    With no local provider selected this is one settings read that imports
+    nothing (task 100). Callers on hot paths (scoring, Health) reach it once per
+    candidate or per rebuild.
     """
     if configured_provider_name(conn) != "local":
         return None
-    # Keep optional imports aligned with the dependency env selected in Settings.
-    activate_dependency_environment(conn)
 
     provider = LocalEmbeddingProvider(
-        model_key=_read_setting(conn, "ai.local_model", DEFAULT_LOCAL_MODEL)
+        model_key=read_discovery_setting(conn, "ai.local_model", DEFAULT_LOCAL_MODEL)
     )
     if not provider.is_available():
         logger.warning("Embedding provider 'local' is configured but not available")
@@ -175,15 +161,12 @@ def list_available_providers(
     - available: Whether the provider can be used right now.
     - reason: Human-readable explanation when not available.
     """
-    if conn is not None:
-        activate_dependency_environment(conn)
-
     providers_info: list[dict] = []
 
     # Local SPECTER2 stack
     current_model_key = DEFAULT_LOCAL_MODEL
     if conn is not None:
-        current_model_key = _read_setting(conn, "ai.local_model", DEFAULT_LOCAL_MODEL)
+        current_model_key = read_discovery_setting(conn, "ai.local_model", DEFAULT_LOCAL_MODEL)
     local_provider = LocalEmbeddingProvider(model_key=current_model_key)
     local_available = local_provider.is_available()
     if local_available:

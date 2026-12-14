@@ -29,7 +29,6 @@ import logging
 import os
 import re
 import sqlite3
-from datetime import datetime, timezone
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -66,7 +65,7 @@ from alma.core.secrets import (
     set_secret,
 )
 from alma.core.sql_helpers import table_exists
-from alma.core.time import utcnow
+from alma.core.time import utcnow, utcnow_aware
 from alma.openalex.http import get_client as get_openalex_client
 from alma.openalex.http import reset_client as reset_openalex_client
 
@@ -95,7 +94,7 @@ def _archive_timestamp() -> str:
     archive keys — two rotations in the same wall-clock second otherwise
     share a key and silently lose the intermediate value.
     """
-    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+    return utcnow_aware().strftime("%Y%m%dT%H%M%S_%fZ")
 
 
 def _try_write_dotenv_rotation(env_key: str, new_value: str, previous: str) -> None:
@@ -239,10 +238,6 @@ class SettingsModel(BaseModel):
         description="Semantic Scholar API key (strongly recommended — avoids shared-pool 429s)",
     )
     # Identifier resolution strategy settings
-    id_resolution_semantic_scholar_enabled: bool | None = Field(
-        True,
-        description="Use the Semantic Scholar author-id step of the identity lookup (one batch of the author's papers)",
-    )
     id_resolution_scholar_scrape_auto_enabled: bool | None = Field(
         False,
         description="Allow automatic Google Scholar scraping fallback in pipelines",
@@ -331,9 +326,6 @@ def get_settings():
         from_year=raw.get("from_year"),
         openalex_api_key=openalex_api_key_masked,
         semantic_scholar_api_key=semantic_scholar_api_key_masked,
-        id_resolution_semantic_scholar_enabled=bool(
-            raw.get("id_resolution_semantic_scholar_enabled", True)
-        ),
         id_resolution_scholar_scrape_auto_enabled=bool(
             raw.get("id_resolution_scholar_scrape_auto_enabled", False)
         ),
@@ -490,16 +482,18 @@ def get_openalex_usage():
     """Return current OpenAlex credit/rate usage from the shared client."""
     try:
         client = get_openalex_client()
-        # Interactive exception (owner decision E): a live probe in the request,
+        # Interactive exception: a live probe in the request,
         # bounded by an explicit short timeout.
         rate = client.get_rate_limit_status(timeout=10)
 
         def _to_int(v):
+            if v is None:
+                return None
             try:
-                if v is None:
-                    return None
                 return int(v)
-            except Exception:
+            except (TypeError, ValueError):
+                # OpenAlex sent a field that is not a number: shown as unknown.
+                logger.warning("OpenAlex rate-limit field is not a number: %r", v)
                 return None
 
         # OpenAlex /rate-limit response nests data under "rate_limit" key:

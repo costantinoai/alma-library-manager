@@ -7,8 +7,6 @@ import {
   Loader2,
   Pin,
   RefreshCw,
-  Rocket,
-  Sparkles,
   Volume2,
   VolumeX,
 } from 'lucide-react'
@@ -18,17 +16,14 @@ import { useBranchPreview } from '@/hooks/useBranchPreview'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { ConceptCallout } from '@/components/ui/concept-callout'
+import { DisclosurePanel } from '@/components/ui/disclosure-panel'
 import { EmptyState } from '@/components/ui/empty-state'
 import { EyebrowLabel } from '@/components/ui/eyebrow-label'
 import { StatusBadge } from '@/components/ui/status-badge'
 import { JargonHint, MetricTile } from '@/components/shared'
 import { cn } from '@/lib/utils'
 import { useToast } from '@/hooks/useToast'
-import {
-  BRANCH_RESOLUTION_DEFAULT,
-  BRANCH_TEMPERATURE_DEFAULT,
-  useBranchControls,
-} from '@/hooks/useBranchControls'
+import { BRANCH_RESOLUTION_DEFAULT, useBranchControls } from '@/hooks/useBranchControls'
 import { BranchStructureStatus } from './BranchStructureStatus'
 import { BRANCH_COLORS } from '@/lib/palette'
 
@@ -44,13 +39,6 @@ interface BranchExplorerPanelProps {
   bare?: boolean
 }
 
-const BRANCH_PRESETS = [
-  { id: 'steady', label: 'Steady', description: 'Tight continuity around core taste.', temperature: 0.12 },
-  { id: 'balanced', label: 'Balanced', description: 'Stable mix of continuity and exploration.', temperature: 0.28 },
-  { id: 'broaden', label: 'Broaden', description: 'Widen retrieval without going fully exploratory.', temperature: 0.46 },
-  { id: 'serendipity', label: 'Serendipity', description: 'Push lateral discovery and exploratory variants.', temperature: 0.7 },
-] as const
-
 /** A slider left at its default on a lens that never set it stays unset. */
 function changedOrUnset(saved: number | null | undefined, draft: number, fallback: number) {
   return saved == null && Math.abs(draft - fallback) < 0.001 ? undefined : draft
@@ -58,11 +46,9 @@ function changedOrUnset(saved: number | null | undefined, draft: number, fallbac
 
 function normalizeControls(lens: Lens | null) {
   return {
-    temperature: lens?.branch_controls?.temperature ?? 0.28,
     resolution: lens?.branch_controls?.resolution ?? BRANCH_RESOLUTION_DEFAULT,
     pinned: lens?.branch_controls?.pinned ?? [],
     muted: lens?.branch_controls?.muted ?? [],
-    boosted: lens?.branch_controls?.boosted ?? [],
   }
 }
 
@@ -70,57 +56,40 @@ function normalizeControls(lens: Lens | null) {
 // lens/navigation controls. So branch tiles use the chrome ladder:
 // chrome-elev fill (lighter than the chrome BranchExplorerPanel host
 // card, so a stack reads as "well lit on bound page"). Pinned tints
-// Folio-blue, boosted tints gold, muted dims back to canvas.
-function branchTone(state: 'normal' | 'pinned' | 'boosted' | 'muted') {
+// Folio-blue, muted dims back to canvas.
+function branchTone(state: 'normal' | 'pinned' | 'muted') {
   if (state === 'pinned')
     return 'border-alma-folio/40 text-alma-folio'
-  if (state === 'boosted')
-    return 'border-gold-300'
   if (state === 'muted')
     return 'opacity-75'
   return ''
 }
 
-function closestPreset(temperature: number) {
-  return BRANCH_PRESETS.reduce((best, preset) => {
-    const currentDistance = Math.abs((best?.temperature ?? 0.28) - temperature)
-    const nextDistance = Math.abs(preset.temperature - temperature)
-    return nextDistance < currentDistance ? preset : best
-  }, BRANCH_PRESETS[1])
-}
-
 export function BranchExplorerPanel({ lens, bare = false, enabled = true }: BranchExplorerPanelProps) {
   const { toast } = useToast()
-  const [temperature, setTemperature] = useState(0.28)
   const [resolution, setResolution] = useState(() => normalizeControls(lens).resolution)
   const [pinned, setPinned] = useState<string[]>([])
   const [muted, setMuted] = useState<string[]>([])
-  const [boosted, setBoosted] = useState<string[]>([])
 
   useEffect(() => {
     const controls = normalizeControls(lens)
-    setTemperature(controls.temperature)
     setResolution(controls.resolution)
     setPinned(controls.pinned)
     setMuted(controls.muted)
-    setBoosted(controls.boosted)
   }, [lens])
 
   const branchQuery = useBranchPreview(lens, resolution, enabled)
 
-  // Both writers go through the shared hook so the merge rule (never drop a
-  // field the other surface owns) lives in exactly one place.
+  // The write goes through the shared hook so the merge rule (never drop a
+  // saved field) lives in exactly one place.
   const branchControls = useBranchControls(lens)
-  const customDirections = branchControls.controls.custom_directions
 
   const saveControlsMutation = useMutation({
     mutationFn: () =>
       branchControls.saveControls.mutateAsync({
-        temperature: changedOrUnset(lens?.branch_controls?.temperature, temperature, BRANCH_TEMPERATURE_DEFAULT),
         resolution: changedOrUnset(lens?.branch_controls?.resolution, resolution, BRANCH_RESOLUTION_DEFAULT),
         pinned,
         muted,
-        boosted,
       }),
     onSuccess: () => {
       toast({
@@ -128,14 +97,6 @@ export function BranchExplorerPanel({ lens, bare = false, enabled = true }: Bran
         description: 'Saved controls will shape the next discovery refresh for this lens.',
       })
     },
-  })
-
-  // Adopted map regions (task 47 §8). Removing one deletes just that entry.
-  const removeDirectionMutation = useMutation({
-    mutationFn: (directionId: string) =>
-      branchControls.saveControls.mutateAsync({
-        custom_directions: customDirections.filter((d) => d.id !== directionId),
-      }),
   })
 
   const branches = useMemo(() => branchQuery.data?.branches ?? [], [branchQuery.data?.branches])
@@ -156,23 +117,18 @@ export function BranchExplorerPanel({ lens, bare = false, enabled = true }: Bran
       return left.length === right.length && left.every((value, index) => value === right[index])
     }
     return (
-      Math.abs((savedControls.temperature ?? 0.28) - temperature) > 0.001
-      || Math.abs((savedControls.resolution ?? BRANCH_RESOLUTION_DEFAULT) - resolution) > 0.001
+      Math.abs((savedControls.resolution ?? BRANCH_RESOLUTION_DEFAULT) - resolution) > 0.001
       || !sameArray(savedControls.pinned, pinned)
       || !sameArray(savedControls.muted, muted)
-      || !sameArray(savedControls.boosted, boosted)
     )
-  }, [boosted, muted, pinned, savedControls, temperature, resolution])
+  }, [muted, pinned, savedControls, resolution])
 
-  const setBranchState = (branchId: string, state: 'normal' | 'pinned' | 'boosted' | 'muted') => {
+  const setBranchState = (branchId: string, state: 'normal' | 'pinned' | 'muted') => {
     const nextPinned = pinned.filter((value) => value !== branchId)
-    const nextBoosted = boosted.filter((value) => value !== branchId)
     const nextMuted = muted.filter((value) => value !== branchId)
     if (state === 'pinned') nextPinned.push(branchId)
-    if (state === 'boosted') nextBoosted.push(branchId)
     if (state === 'muted') nextMuted.push(branchId)
     setPinned(nextPinned)
-    setBoosted(nextBoosted)
     setMuted(nextMuted)
   }
 
@@ -190,12 +146,10 @@ export function BranchExplorerPanel({ lens, bare = false, enabled = true }: Bran
       activeCount,
       // A control can name a branch that ended; only a live branch counts.
       pinnedCount: branches.filter((branch) => pinned.includes(branch.id)).length,
-      boostedCount: branches.filter((branch) => boosted.includes(branch.id)).length,
       mutedCount: branches.filter((branch) => muted.includes(branch.id)).length,
       autoTunedCount,
     }
-  }, [branches, boosted, muted, pinned])
-  const activePreset = useMemo(() => closestPreset(temperature), [temperature])
+  }, [branches, muted, pinned])
 
   if (!lens?.id) {
     const emptyLine = (
@@ -255,9 +209,8 @@ export function BranchExplorerPanel({ lens, bare = false, enabled = true }: Bran
                       <>
                         Each lens keeps a set of <strong>branches</strong> — clusters of related
                         papers, authors, and topics that Discovery pursues independently. A branch
-                        is <strong>pinned</strong> to guarantee continued coverage,
-                        <strong> boosted</strong> to expand its surface area in the next refresh,
-                        or <strong>muted</strong> to stop spending retrieval budget on it. The
+                        is <strong>pinned</strong> to guarantee continued coverage, or{' '}
+                        <strong>muted</strong> to stop spending retrieval budget on it. The
                         Studio is where you steer those choices for this lens.
                       </>
                     }
@@ -266,7 +219,7 @@ export function BranchExplorerPanel({ lens, bare = false, enabled = true }: Bran
                 </CardTitle>
                 <p className="mt-1 max-w-3xl text-sm text-slate-600">
                   Steer where Discovery spends retrieval budget for <span className="font-medium text-alma-800">{lens.name}</span>.
-                  Pin keeps a branch alive, boost gives it more surface area, mute removes it from refresh.
+                  Pin keeps a branch alive and first in line, mute removes it from refresh.
                 </p>
               </div>
             )}
@@ -281,11 +234,9 @@ export function BranchExplorerPanel({ lens, bare = false, enabled = true }: Bran
               variant="outline"
               onClick={() => {
                 const controls = normalizeControls(lens)
-                setTemperature(controls.temperature)
-                setResolution(controls.resolution)
+                            setResolution(controls.resolution)
                 setPinned(controls.pinned)
                 setMuted(controls.muted)
-                setBoosted(controls.boosted)
               }}
               disabled={!isDirty}
             >
@@ -323,9 +274,8 @@ export function BranchExplorerPanel({ lens, bare = false, enabled = true }: Bran
           </p>
           <p>
             <strong className="text-alma-800">Pin</strong> a branch to guarantee continued
-            coverage; <strong className="text-alma-800">Boost</strong> to give it more
-            surface area; <strong className="text-alma-800">Mute</strong> to stop spending
-            budget on it. Changes apply on the next Discovery refresh.
+            coverage and keep it first in line; <strong className="text-alma-800">Mute</strong>{' '}
+            to stop spending budget on it. Changes apply on the next Discovery refresh.
           </p>
           <p>
             <strong className="text-alma-800">Branches stay put.</strong> A paper you save joins
@@ -344,10 +294,6 @@ export function BranchExplorerPanel({ lens, bare = false, enabled = true }: Bran
             { label: 'Seeds', value: branchQuery.data?.seed_count ?? 0 },
             { label: 'Branches', value: summary.branchCount },
             { label: 'Active', value: summary.activeCount },
-            // v3 simplification: just "Pinned" instead of the v2
-            // "Pinned / Boosted" combined cluster — boost still has
-            // its own per-branch state badge, so the summary doesn't
-            // need to double-count it.
             { label: 'Pinned', value: summary.pinnedCount },
             { label: 'Muted', value: summary.mutedCount },
             {
@@ -369,7 +315,7 @@ export function BranchExplorerPanel({ lens, bare = false, enabled = true }: Bran
                       the neutral <strong>1.0×</strong> baseline — up if you have been saving from
                       it, down if you have been dismissing it. Each branch tile below shows its
                       live weight and the reason behind it, and manual{' '}
-                      <strong>Pin / Boost / Mute</strong> always overrides.
+                      <strong>Pin / Mute</strong> always overrides.
                     </>
                   }
                   side="bottom"
@@ -389,72 +335,20 @@ export function BranchExplorerPanel({ lens, bare = false, enabled = true }: Bran
 
         <BranchStructureStatus lensId={lens.id} preview={branchQuery.data} branches={branches} />
 
-        <div className="grid gap-4 xl:grid-cols-[1.2fr_0.8fr]">
-          <div className="">
-            <div className="flex items-center justify-between gap-4">
-              <div>
-                <div className="flex items-center gap-1.5">
-                  <p className="font-brand text-sm font-semibold text-alma-800">Exploration Temperature</p>
-                  <JargonHint
-                    title="Exploration Temperature"
-                    description={
-                      <>
-                        Controls how far the next refresh wanders from what the lens already knows
-                        about. <strong>Low</strong> (≈0.1–0.25) keeps search tight and
-                        continuity-focused — same topics, same authors, same venues. <strong>High</strong>
-                        (≈0.5–0.8) pushes broader query variants and lateral expansion, at the cost
-                        of lower average precision. The presets below are reasonable starting
-                        points; tune live and Apply Controls to persist.
-                      </>
-                    }
-                  />
-                </div>
-                <p className="mt-0.5 text-xs text-slate-500">Low keeps refresh tight around core continuity. High pushes more lateral search and exploratory query variants.</p>
-              </div>
-              <div className="rounded-control border border-divider bg-surface-2 px-3 py-1 font-brand text-sm font-semibold text-alma-800 tabular-nums">
-                {temperature.toFixed(2)}
-              </div>
-            </div>
-            <div className="mt-4 space-y-2">
-              <input
-                type="range"
-                min={0}
-                max={1}
-                step={0.05}
-                value={temperature}
-                onChange={(e) => setTemperature(Number(e.target.value))}
-                className="w-full accent-alma-folio"
-              />
-              <div className="flex items-center justify-between text-caption font-medium uppercase tracking-wide text-slate-500">
-                <span>Focused continuity</span>
-                <span>Exploratory expansion</span>
-              </div>
-              <div className="flex flex-wrap gap-2 pt-2">
-                {BRANCH_PRESETS.map((preset) => {
-                  const active = activePreset.id === preset.id && Math.abs(temperature - preset.temperature) < 0.08
-                  return (
-                    <Button
-                      key={preset.id}
-                      type="button"
-                      size="sm"
-                      variant={active ? 'default' : 'outline'}
-                      onClick={() => setTemperature(preset.temperature)}
-                    >
-                      {preset.label}
-                    </Button>
-                  )
-                })}
-              </div>
-              <p className="text-xs text-slate-500">
-                Active preset: <span className="font-medium text-alma-800">{activePreset.label}</span>. {activePreset.description}
-              </p>
-            </div>
-          </div>
+        <p className="text-xs text-slate-500">
+          How far Discovery wanders from what this lens already knows is the Recommendation
+          Mode (Exploit, Balanced or Explore) in Settings; it applies to every lens.
+        </p>
 
-          {/* Cluster detail — branch granularity. Same shared clustering engine
-              as the Insights graph's "Cluster detail" knob (temperature is
-              orthogonal: it steers topic spread, this steers branch COUNT). */}
-          <div className="">
+        {/* Cluster detail — branch granularity. Same shared clustering engine
+            as the Insights graph's "Cluster detail" knob. Folded: changing it
+            rebuilds the branches and costs their identities. */}
+        <DisclosurePanel
+          title="Advanced"
+          description="Cluster detail: how finely this lens's papers split into branches. A change rebuilds the branches."
+          meta={<span className="text-xs tabular-nums text-slate-500">Cluster detail {resolution.toFixed(2)}×</span>}
+        >
+          <div>
             <div className="flex items-center justify-between gap-4">
               <div>
                 <div className="flex items-center gap-1.5">
@@ -466,8 +360,7 @@ export function BranchExplorerPanel({ lens, bare = false, enabled = true }: Bran
                         How finely the lens's own papers are split into branches. <strong>Higher</strong>{' '}
                         (&gt;1) splits into more, tighter branches; <strong>lower</strong> (&lt;1) merges into
                         fewer, broader ones. Tune live to preview it; Apply Controls and the next refresh
-                        rebuilds the branches at this detail. (Distinct from Temperature, which steers
-                        topic spread, not branch count.)
+                        rebuilds the branches at this detail.
                       </>
                     }
                   />
@@ -494,8 +387,7 @@ export function BranchExplorerPanel({ lens, bare = false, enabled = true }: Bran
               </div>
             </div>
           </div>
-
-        </div>
+        </DisclosurePanel>
 
         {coldStart ? (
           <div className="rounded-card border border-gold-300 bg-[color-mix(in_srgb,_var(--color-gold-400)_8%,_var(--color-alma-cream))] p-4">
@@ -513,50 +405,6 @@ export function BranchExplorerPanel({ lens, bare = false, enabled = true }: Bran
             </div>
           </div>
         ) : null}
-
-        {/* Adopted directions (task 47 §8): map regions the user explored,
-            shown as branch-like rows. Adoption is the only branches↔clusters
-            crossing (47-H) — explicit and user-driven; removing deletes it. */}
-        {customDirections.length > 0 && (
-          <div className="space-y-2">
-            <EyebrowLabel tone="muted" className="flex items-center gap-1.5">
-              <Sparkles className="h-3.5 w-3.5 text-alma-folio" />
-              Adopted directions
-            </EyebrowLabel>
-            <div className="grid gap-2 xl:grid-cols-2">
-              {customDirections.map((direction) => (
-                <div
-                  key={direction.id}
-                  className="flex items-center justify-between gap-2 "
-                >
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5">
-                      <span className="truncate text-sm font-medium capitalize text-alma-800">
-                        {direction.label}
-                      </span>
-                      <StatusBadge tone={direction.mode === 'pin' ? 'accent' : 'neutral'}>
-                        {direction.mode}
-                      </StatusBadge>
-                    </div>
-                    <p className="mt-0.5 truncate text-caption text-slate-500">
-                      {direction.member_paper_ids.length} papers
-                      {direction.terms.length > 0 ? ` · ${direction.terms.slice(0, 4).join(', ')}` : ''}
-                    </p>
-                  </div>
-                  <Button
-                    variant="muted"
-                    size="sm"
-                    className="shrink-0"
-                    onClick={() => removeDirectionMutation.mutate(direction.id)}
-                    disabled={removeDirectionMutation.isPending}
-                  >
-                    Remove
-                  </Button>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
 
         {(branchQuery.buildError || branchQuery.isError) && (
           <p role="alert" className="text-sm text-critical-600">
@@ -583,9 +431,7 @@ export function BranchExplorerPanel({ lens, bare = false, enabled = true }: Bran
                 ? 'muted'
                 : pinned.includes(branch.id)
                   ? 'pinned'
-                  : boosted.includes(branch.id)
-                    ? 'boosted'
-                    : 'normal'
+                  : 'normal'
               const stateClass = branchTone(localState)
               const corePreview = branch.core_topics.slice(0, 3).join(' · ')
               return (
@@ -706,9 +552,6 @@ export function BranchExplorerPanel({ lens, bare = false, enabled = true }: Bran
                     <div className="flex flex-wrap items-center gap-1.5">
                       <Button type="button" size="sm" variant={localState === 'pinned' ? 'default' : 'outline'} onClick={() => setBranchState(branch.id, 'pinned')}>
                         <Pin className="mr-1 h-3 w-3" /> Pin
-                      </Button>
-                      <Button type="button" size="sm" variant={localState === 'boosted' ? 'default' : 'outline'} onClick={() => setBranchState(branch.id, 'boosted')}>
-                        <Rocket className="mr-1 h-3 w-3" /> Boost
                       </Button>
                       <Button type="button" size="sm" variant={localState === 'muted' ? 'default' : 'outline'} onClick={() => setBranchState(branch.id, 'muted')}>
                         <VolumeX className="mr-1 h-3 w-3" /> Mute

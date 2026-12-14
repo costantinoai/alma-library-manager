@@ -27,7 +27,7 @@ from __future__ import annotations
 import sqlite3
 from datetime import timedelta
 
-from alma.core.time import utcnow
+from alma.core.time import utcnow, utcnow_sql
 from alma.services.retry_policy import TRANSIENT_RETRY_AFTER
 
 AUTHORSHIPS_SOURCE = "openalex"
@@ -115,9 +115,11 @@ def authorships_incomplete(conn: sqlite3.Connection, paper_id: str) -> bool:
 def authorships_due_sql(alias: str = "p") -> str:
     """EXISTS predicate (papers alias ``alias``): an open mark whose clock has passed.
 
-    Param-free so a selector can OR it in without touching its bind order.
-    ``next_retry_at`` is naive-UTC ISO (`core.time.utcnow`), which compares as
-    text against SQLite's ``strftime`` of the same shape.
+    Param-free so a selector can OR it in without touching its bind order:
+    "now" is the owner's instant as a literal (`core.time.utcnow_sql`), read
+    when the fragment is built. ``next_retry_at`` is naive-UTC ISO
+    (`core.time.utcnow`), which compares as text against ``strftime`` of the
+    same shape.
     """
     return f"""EXISTS (
         SELECT 1 FROM paper_enrichment_status fs
@@ -126,7 +128,7 @@ def authorships_due_sql(alias: str = "p") -> str:
           AND fs.purpose = '{AUTHORSHIPS_PURPOSE}'
           AND fs.status = '{_OPEN}'
           AND (fs.next_retry_at IS NULL
-               OR fs.next_retry_at <= strftime('%Y-%m-%dT%H:%M:%f', 'now'))
+               OR fs.next_retry_at <= strftime('%Y-%m-%dT%H:%M:%f', {utcnow_sql()}))
     )"""
 
 

@@ -12,7 +12,6 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
-from threading import Lock
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -186,36 +185,6 @@ def fingerprint_plan(payload: dict[str, Any]) -> str:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:24]
 
 
-class SharedBudget:
-    """Thread-safe total logical-run budget shared by phases/continuations."""
-
-    def __init__(self, total: int, unit: MaintenanceUnit):
-        self.total = max(0, int(total))
-        self.unit = unit
-        self._claimed = 0
-        self._lock = Lock()
-
-    @property
-    def claimed(self) -> int:
-        with self._lock:
-            return self._claimed
-
-    @property
-    def remaining(self) -> int:
-        with self._lock:
-            return max(0, self.total - self._claimed)
-
-    @property
-    def exhausted(self) -> bool:
-        return self.remaining == 0
-
-    def claim(self, requested: int) -> int:
-        with self._lock:
-            amount = min(max(0, int(requested)), max(0, self.total - self._claimed))
-            self._claimed += amount
-            return amount
-
-
 MaintenanceRunner = Callable[..., dict[str, Any] | None]
 CountFn = Callable[..., int]
 
@@ -244,7 +213,9 @@ class MaintenanceTask:
     manual_gate: bool = False
     routine: bool = False
     requirements: tuple[str, ...] = ()
-    default_auto_enabled: bool = False
+    # False for a task that merges papers: it runs unattended only with its
+    # own override, never because "Keep my data repaired" is on.
+    follows_auto_repair: bool = True
     default_auto_daily_cap: int = 200
     max_auto_daily_cap: int = 100_000
     default_manual_limit: int = 200

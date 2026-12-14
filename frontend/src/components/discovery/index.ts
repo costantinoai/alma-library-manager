@@ -1,5 +1,4 @@
 export { BranchExplorerPanel } from './BranchExplorerPanel'
 export { LensManager } from './LensManager'
 export { LensWeightsPanel } from './LensWeightsPanel'
-export { PaperActionBar } from './PaperActionBar'
 export { PaperDetailPanel } from './PaperDetailPanel'

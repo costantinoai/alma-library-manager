@@ -22,11 +22,11 @@ import {
   feedBulkAction,
   getApiErrorMessage,
   getFeedStatus,
-  getFeedSettings,
   getPaperById,
   listFeedMonitors,
   listFeedInbox,
   markFeedSeen,
+  recordFeedImpressions,
   refreshFeedInbox,
   removeFromLibrary,
   type FeedAction,
@@ -47,8 +47,10 @@ import { EmptyState } from '@/components/ui/empty-state'
 import { ErrorState } from '@/components/ui/ErrorState'
 import { SkeletonList } from '@/components/shared'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
+import { AutoRefreshControl } from '@/components/shared/AutoRefreshControl'
 import { MetaLine, PageIntro } from '@/components/ui/page-intro'
 import { useToast, errorToast} from '@/hooks/useToast'
+import { useImpressions } from '@/hooks/useImpressions'
 import { usePaperAuthorFollow } from '@/hooks/usePaperAuthorFollow'
 import { usePaperVenueFollow } from '@/hooks/usePaperVenueFollow'
 import { useOfferUndo, usePaperUndo, useReadingListToggle } from '@/hooks/usePaperUndo'
@@ -67,8 +69,8 @@ import { Toggle } from '@/components/ui/toggle'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { SubPanel } from '@/components/ui/sub-panel'
 
+const FeedWindowSettings = lazy(() => import('@/components/settings/FeedWindowSettings').then(m => ({ default: m.FeedWindowSettings })))
 const FeedMonitorTermsCard = lazy(() => import('@/components/settings/FeedMonitorTermsCard').then(m => ({ default: m.FeedMonitorTermsCard })))
-const FeedAutoRefreshCard = lazy(() => import('@/components/settings/FeedAutoRefreshCard').then(m => ({ default: m.FeedAutoRefreshCard })))
 
 type FeedFilter = 'all' | 'new'
 type FeedSort = 'chronological' | 'relevance'
@@ -107,9 +109,10 @@ const FEED_STATUS_LABELS: Record<FeedItemStatus, string> = {
   dismissed: 'Dismissed',
 }
 
-// Show the full chronological record by default. "New" is a time/fetch lens:
-// papers fetched in the latest refresh OR the rolling last 24 hours. Action
-// state does not remove that marker; only Dismiss hides a paper.
+// Show the full chronological record by default. "New" is the latest arrival
+// batch: the papers the most recent refresh that brought any added. They stay
+// New until a later refresh brings new papers. Action state does not remove
+// that marker; only Dismiss hides a paper.
 const FEED_FILTERS: readonly FeedFilter[] = ['all', 'new'] as const
 const FEED_FILTER_LABELS: Record<FeedFilter, string> = {
   new: FEED_STATUS_LABELS.new,
@@ -341,14 +344,14 @@ export function FeedPage() {
     staleTime: 30_000,
   })
 
-  // Mark the Feed owner page reviewed ONCE per visit, after the inbox renders.
-  // This clears older Feed carryover on Home; Feed's own New markers remain
-  // purely latest-refresh-or-24-hours. The ref guards React 18 double-invoke.
+  // Start the Feed visit ONCE, after the inbox renders: the backend decides the
+  // skips of papers seen during earlier visits (seen and left with no action).
+  // It does not clear New; only a card on screen does (`observeFeedCard`).
+  // The ref guards React 18 double-invoke.
   const feedSeenStamped = useRef(false)
   const markSeenMutation = useMutation({
     mutationFn: markFeedSeen,
     onSuccess: () => {
-      // Home carryover changes, while the time-based Feed badge remains stable.
       void invalidateQueries(queryClient, ['bootstrap'], ['feed-status'])
     },
   })
@@ -358,6 +361,10 @@ export function FeedPage() {
     markSeenMutation.mutate()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [feedQuery.data])
+
+  // A Feed card counts as seen once it was half visible for 500 ms: its paper
+  // leaves New. The badge on screen stays until the next load of the list.
+  const observeFeedCard = useImpressions(recordFeedImpressions)
 
   const monitorQueryState = useQuery({
     queryKey: ['feed-monitors', 'settings'],
@@ -374,15 +381,6 @@ export function FeedPage() {
     refetchInterval: 60_000,
   })
 
-  // Auto-refresh opt-in. The page toggle and Settings drive the same KV-backed
-  // flag; flipping it here just persists the setting (the backend scheduler is
-  // the executor), so the inbox never blocks on a refresh.
-  const feedSettingsQuery = useQuery({
-    queryKey: ['feed-settings'],
-    queryFn: getFeedSettings,
-    retry: 1,
-    staleTime: 30_000,
-  })
   // Scope invalidation narrowly to avoid cascading refetches on unrelated pages.
   // Triage *actions* also mutate library state.
   // Background-job completion handlers (useOperationToasts) own insights-diagnostics etc.
@@ -391,8 +389,8 @@ export function FeedPage() {
     // ['bootstrap'] is intentionally NOT invalidated here — per-action
     // invalidation fired a sidebar-badge refetch on every save / like /
     // love / dislike. The feed-unread badge now refreshes via the
-    // Sidebar's 5-min interval and after explicit feed-refresh
-    // (invalidateAfterFeedRefresh), which is plenty for a personal
+    // Sidebar's 5-min interval and after explicit feed-refresh,
+    // which is plenty for a personal
     // tool. Tradeoff: badge can lag up to 5 min after a feed action.
     await Promise.all([
       invalidateAfterPaperMutation(queryClient),
@@ -688,6 +686,7 @@ export function FeedPage() {
               )}
               Refresh Inbox
             </Button>
+            <AutoRefreshControl kind="feed" />
             <Tooltip>
               <TooltipTrigger asChild>
                 <span className="cursor-default text-xs text-slate-500 md:text-right">
@@ -746,27 +745,25 @@ export function FeedPage() {
       {/* U-1: visible while a feed refresh runs in the background. */}
       <RefreshRunningBanner domain="feed" label="Refreshing feed inbox…" />
 
-      {(monitorQueryState.isError || feedSettingsQuery.isError || feedStatusQuery.isError) && (
-        <ErrorState message="Feed source or schedule status is unavailable." actionLabel="Retry" onAction={() => {
-          void monitorQueryState.refetch(); void feedSettingsQuery.refetch(); void feedStatusQuery.refetch()
+      {(monitorQueryState.isError || feedStatusQuery.isError) && (
+        <ErrorState message="Feed source status is unavailable." actionLabel="Retry" onAction={() => {
+          void monitorQueryState.refetch(); void feedStatusQuery.refetch()
         }} />
       )}
       <DisclosurePanel
         data-tour="feed-monitors"
         title="Tune monitors"
-        description="Choose sources, check delivery details, and set a refresh schedule."
+        description="How far back the Feed goes, preprints, and the sources it watches."
         icon={Settings2}
         open={tuneOpen}
         onOpenChange={(open) => { setTuneOpen(open); if (open) setTuneOpened(true) }}
         meta={<span className="text-xs text-slate-500">
           {monitorQueryState.data ? `${readyMonitors} active sources ready` : 'Source status unavailable'}
           {degradedMonitors > 0 && ` · ${degradedMonitors} degraded`}
-          {feedSettingsQuery.data && (feedSettingsQuery.data.auto_refresh_enabled
-            ? ` · Every ${feedSettingsQuery.data.refresh_interval_hours}h` : ' · Manual refresh')}
         </span>}
       >
         {tuneOpened && <Suspense fallback={<p>Loading monitor controls…</p>}>
-          <div className="space-y-6"><FeedAutoRefreshCard /><FeedMonitorTermsCard /></div>
+          <div className="space-y-6"><FeedWindowSettings /><FeedMonitorTermsCard /></div>
         </Suspense>}
       </DisclosurePanel>
 
@@ -965,17 +962,17 @@ export function FeedPage() {
               journalMonitorCount === 0
                 ? 'Follow a journal from any paper’s venue, or add one under Settings → Feed Monitor Controls. New papers from that journal will collect here, out of your main inbox.'
                 : filter === 'new'
-                  ? 'No journal papers were fetched in the latest refresh or during the last 24 hours. Switch to Show all for the full 60-day window, or run Refresh Inbox.'
+                  ? 'Every journal paper here has been on screen. Switch to Show all for the full 60-day window, or run Refresh Inbox.'
                   : 'No papers from your followed journals in the last 60 days. Add a keyword filter to a busy journal here, or run Refresh Inbox.'
             }
           />
         ) : (
           <EmptyState
             icon={Search}
-            title={filter === 'new' ? 'Nothing new from the latest fetch or last 24 hours' : 'No papers published in the last 60 days'}
+            title={filter === 'new' ? 'Nothing new from the last refresh' : 'No papers published in the last 60 days'}
             description={
               filter === 'new'
-                ? 'No papers were fetched in either New window. Switch to Show all for your full 60-day inbox, or run Refresh Inbox.'
+                ? 'New shows the papers the latest refresh brought. They stay New until a later refresh brings more. Switch to Show all for your full 60-day inbox, or run Refresh Inbox.'
                 : 'The Feed only shows papers from the last 60 days by publication date. Run Refresh Inbox to pull new papers, or follow more authors and add monitors on this page.'
             }
           />
@@ -1063,6 +1060,13 @@ export function FeedPage() {
             return (
               <RevealItem key={item.id} index={i}>
               <div
+                ref={(element) =>
+                  observeFeedCard(element, item.id, {
+                    feed_item_id: item.id,
+                    position: i + 1,
+                    surface: 'feed_card',
+                  })
+                }
                 className="relative rounded-control"
                 data-tour={i === 0 ? 'feed-card' : undefined}
               >

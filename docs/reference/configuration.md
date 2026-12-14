@@ -52,7 +52,7 @@ and Node environments.
 ### AI
 
 Local SPECTER2 is configured through **Settings → Intelligence → AI
-provider**, including the dependency environment path.
+provider**. Its packages come from the backend's own Python.
 
 ### Slack
 
@@ -77,7 +77,6 @@ profile.
 | `ALMA_UNATTENDED_NETWORK` | on for the `prod` profile, off otherwise | May the scheduler start work that calls external services on its own (feed / discovery / suggestion / citation-graph refreshes, the hydration drain's sweeps, Health auto-repair tasks that fetch). Every profile shares one provider key, so a dev or worktree copy seeded from prod would otherwise spend the same daily quota again. `1` turns it on for a copy, `0` holds it in prod. Runs you start by hand are never affected. |
 | `ALERT_CHECK_INTERVAL_HOURS` | `1` | How often the alert dispatcher runs. |
 | `INBOX_SWEEP_INTERVAL_MINUTES` | `5` | How often ALMa polls your [Inbox](../concepts/inbox.md) capture channels. Minutes, not hours — this is the phone→ALMa loop, so latency is the experience. `0` disables the sweep. Costs one API call per configured channel per sweep, and returns immediately when no channel is set up. |
-| `SCHOLAR_RETRY_DELAYS` | `20,40,60` | Comma-separated retry backoff (seconds) of the legacy Google Scholar scraper; other sources do not read it. |
 | `ALMA_AUTHOR_SUGGESTION_REFRESH_INTERVAL_HOURS` | `6` | How often suggested authors are recomputed in the background. |
 | `ALMA_HYDRATION_DRAIN_INTERVAL_MINUTES` | `15` | How often the pending-hydration ledger is drained (the sweep that fills missing metadata, abstracts and identifiers). |
 | `ALMA_LOCAL_FILL_CHECK_INTERVAL_MINUTES` | `15` | How often ALMa checks for papers it can embed on this machine and starts the local vector fill; when the fill has nothing left, the same check starts the one-time re-embedding of local vectors an older encoder made. |
@@ -175,7 +174,6 @@ Auto-created on first run. The committed example is
   "openalex_email": null,
   "from_year": null,
   "slack_channel": null,
-  "id_resolution_semantic_scholar_enabled": true,
   "id_resolution_scholar_scrape_auto_enabled": false,
   "id_resolution_scholar_scrape_manual_enabled": false
 }
@@ -195,8 +193,8 @@ Settings page.
 | UI surface | Storage |
 |---|---|
 | Settings → External APIs | `.env`, `settings.json` (`openalex_email`), and the secret store |
-| Settings → Intelligence → AI provider | `discovery_settings` keys (`ai.provider`, `ai.local_model`, `ai.python_env_path`, …) |
-| Settings → Discovery weights | `discovery_settings` (`weights.*`, `limits.*`, `sources.*`, `schedule.refresh_*`, `schedule.graph_maintenance_interval_hours`, `cache.*`, `recommendation_mode`) |
+| Settings → Intelligence → AI provider | `discovery_settings` keys (`ai.provider`, `ai.local_model`, …) |
+| Settings → Discovery weights | `discovery_settings` (`weights.*`, `limits.*`, `sources.*`, `schedule.refresh_*`, `recommendation_mode`) |
 | Settings → Discovery weights → Branch behaviour | `discovery_settings` (`branches.*`) |
 | Settings → Discovery weights → Feed monitor defaults | `discovery_settings` (`monitor_defaults.*`) |
 | None, written by jobs | `discovery_settings` (`rotation.*`): the ring position of each rotating network budget, see `core/rotation.py` |

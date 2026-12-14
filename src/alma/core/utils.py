@@ -6,15 +6,22 @@ the codebase, particularly for text normalization and data transformations.
 
 import html
 import json
+import logging
 import re
 import sqlite3
 import unicodedata
 import urllib.parse
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator, Sequence
+from typing import TypeVar
 
+from alma.core.sql_helpers import is_missing_table
 from alma.core.time import utcnow as utcnow
 from alma.core.time import utcnow_iso as utcnow_iso
+
+logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
 
 
 def generate_paper_id() -> str:
@@ -37,6 +44,15 @@ def normalize_text(value: str) -> str:
     Useful for fuzzy title matching, name comparisons, and deduplication.
     """
     return " ".join(re.sub(r"[^a-z0-9]+", " ", (value or "").lower()).split())
+
+
+def lower_collapsed(value: object) -> str:
+    """Lower-case text with every whitespace run collapsed to one space.
+
+    Unlike :func:`normalize_text` it keeps punctuation, so it compares names,
+    venues and identifiers as written. ``None`` reads as the empty string.
+    """
+    return " ".join(str(value or "").lower().split())
 
 
 # Dotless-ı (U+0131) immediately followed by a combining mark (U+0300–U+036F).
@@ -165,17 +181,69 @@ def candidate_paper_id(item: dict) -> str:
     return str(item.get("paper_id") or item.get("id") or "").strip()
 
 
+def json_loads(value: object, *, dict_only: bool = False) -> object:
+    """Parse a stored JSON column; a value that does not parse reads as empty.
+
+    The one reader of a stored JSON column. A dict or list passes through
+    unchanged (the column was already decoded); ``None``, a blank string or
+    any other type reads as empty. A string that does not parse is logged as
+    a warning naming the value, so a corrupt row shows up in the log instead
+    of reading silently as empty.
+
+    Parameters
+    ----------
+    value : object
+        The stored value: JSON text, an already decoded dict or list, or None.
+    dict_only : bool
+        When True, empty is ``{}`` and any parsed value that is not a dict
+        reads as ``{}``; when False (default), empty is ``None``.
+
+    Returns
+    -------
+    object
+        The parsed value, or the empty value described above.
+    """
+    empty: object = {} if dict_only else None
+    if isinstance(value, (dict, list)):
+        parsed: object = value
+    elif isinstance(value, str) and value.strip():
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            logger.warning("Stored JSON value does not parse; read as empty: %.80r", value)
+            return empty
+    else:
+        return empty
+    # A caller that needs a mapping gets one, whatever the column held.
+    if dict_only and not isinstance(parsed, dict):
+        return empty
+    return parsed
+
+
 def json_dumps_safe(value: object) -> str:
     """JSON text of *value* (non-JSON types as ``str``); the ``str`` of it as JSON if that fails."""
     try:
         return json.dumps(value, ensure_ascii=False, default=str)
-    except Exception:
+    except (TypeError, ValueError):
+        # Non-string keys or a circular structure: the documented str form.
         return json.dumps(str(value), ensure_ascii=False)
 
 
 def json_dumps_sorted(value: object) -> str:
     """JSON text with sorted keys, so equal payloads compare equal as text."""
     return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+
+
+def int_or_none(value: object) -> int | None:
+    """``int(value)``, or None when it cannot be read as a whole number.
+
+    A blank string, None, or text such as ``"3.5"`` reads as None; a float is
+    truncated as ``int`` does.
+    """
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
 
 
 def float_or_none(value: object) -> float | None:
@@ -298,9 +366,31 @@ MIN_IDENTIFYING_TITLE_CHARS = 20
 GENERIC_TITLE_CHARS = 12
 
 
-def bare_openalex_work_id(value: str | None) -> str:
-    """``W123`` from any spelling of an OpenAlex work id. ``""`` for nothing."""
-    return str(value or "").strip().rstrip("/").rsplit("/", 1)[-1]
+def bare_openalex_work_id(value: str | None, *, keep_other_ids: bool = False) -> str:
+    """``W123`` from any spelling of an OpenAlex work id. ``""`` for nothing.
+
+    Parameters
+    ----------
+    value : str or None
+        A work id, bare (``W123``) or as a URL (``https://openalex.org/W123``).
+    keep_other_ids : bool
+        When the last path segment is not a work id (it does not start with
+        ``W``), return the whole trimmed value instead of that segment, so an
+        identifier of another kind (a DOI in the field) is kept intact.
+        Off by default.
+
+    Returns
+    -------
+    str
+        The bare work id, or with ``keep_other_ids`` the trimmed value when it
+        names no work.
+    """
+    text = str(value or "").strip().rstrip("/")
+    bare = text.rsplit("/", 1)[-1]
+    # A value whose last segment is no work id stays whole when asked.
+    if keep_other_ids and not bare.upper().startswith("W"):
+        return text
+    return bare
 
 
 def resolve_existing_paper_id(
@@ -336,6 +426,11 @@ def resolve_existing_paper_id(
 _RESOLVE_CHUNK = 400
 
 
+def ordered_pair(first: str, second: str) -> tuple[str, str]:
+    """The two ids in sorted order, so a pair reads the same in either direction."""
+    return (first, second) if first <= second else (second, first)
+
+
 def sqlite_lower(value: str) -> str:
     """What SQLite's built-in ``lower()`` returns: ASCII letters only are folded."""
     return value.translate(_ASCII_LOWER)
@@ -344,7 +439,15 @@ def sqlite_lower(value: str) -> str:
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
 
-def _chunks(values: list, size: int = _RESOLVE_CHUNK):
+def chunked(values: Sequence[T], size: int = _RESOLVE_CHUNK) -> Iterator[Sequence[T]]:
+    """Consecutive slices of ``values`` of at most ``size`` items, in order.
+
+    The one list chunker, used to keep SQL ``IN (...)`` lists and API batch
+    requests under their size limits.
+    """
+    # A size below one would never advance through the list.
+    if size < 1:
+        raise ValueError(f"chunk size must be at least 1, got {size}")
     for start in range(0, len(values), size):
         yield values[start : start + size]
 
@@ -360,7 +463,7 @@ def _aliased_papers(
     wanted = sorted({key for key in keys if key})
     found: dict[str, str] = {}
     alias_filter = "".join(f" AND p.{clause}" for clause in filters)
-    for chunk in _chunks(wanted):
+    for chunk in chunked(wanted):
         try:
             rows = conn.execute(
                 f"SELECT r.related_doi, p.id FROM paper_relations r JOIN papers p ON p.id = r.paper_id "
@@ -368,7 +471,11 @@ def _aliased_papers(
                 f"{alias_filter} ORDER BY r.created_at, p.rowid",
                 (relation, *chunk, *filter_params),
             ).fetchall()
-        except sqlite3.OperationalError:  # a database without the relations table
+        except sqlite3.OperationalError as exc:
+            # A database without the relations table has no relations; any
+            # other store error raises.
+            if not is_missing_table(exc):
+                raise
             break
         for row in rows:
             found.setdefault(str(row[0]), str(row[1]))
@@ -435,7 +542,7 @@ def resolve_existing_paper_ids(
     wanted_oa = sorted({oa for oa, _, _, _ in probes if oa})
     by_oa: dict[str, str] = {}
     by_oa_url: dict[str, str] = {}
-    for chunk in _chunks(wanted_oa, _RESOLVE_CHUNK // 2):
+    for chunk in chunked(wanted_oa, _RESOLVE_CHUNK // 2):
         spellings = chunk + [f"https://openalex.org/{oa}" for oa in chunk]
         rows = conn.execute(
             f"SELECT id, openalex_id FROM papers WHERE openalex_id IN "
@@ -462,7 +569,7 @@ def resolve_existing_paper_ids(
     # Step 2: DOIs, case-insensitive, through the lower(doi) expression index.
     wanted_doi = sorted({doi for i, (_, doi, _, _) in enumerate(probes) if doi and found[i] is None})
     by_doi: dict[str, str] = {}
-    for chunk in _chunks(wanted_doi):
+    for chunk in chunked(wanted_doi):
         rows = conn.execute(
             f"SELECT id, lower(doi) FROM papers WHERE lower(doi) IN "
             f"({','.join(['lower(?)'] * len(chunk))}){filter_sql} ORDER BY rowid",
@@ -501,7 +608,7 @@ def resolve_existing_paper_ids(
     # so a row keyed between the two reads is seen by the second, never by
     # neither (release audit 2026-11-28). A row seen twice counts once.
     seen: set[int] = set()
-    for chunk in _chunks(wanted_years):
+    for chunk in chunked(wanted_years):
         rows = conn.execute(
             f"SELECT rowid, id, title, doi, openalex_id, year FROM papers "
             f"WHERE title_key IS NULL AND year IN ({','.join('?' * len(chunk))}){filter_sql}",
@@ -512,7 +619,7 @@ def resolve_existing_paper_ids(
             if row_key and row[0] not in seen:
                 seen.add(row[0])
                 by_title.setdefault((row[5], row_key), []).append(tuple(row))
-    for chunk in _chunks(wanted_keys):
+    for chunk in chunked(wanted_keys):
         rows = conn.execute(
             f"SELECT rowid, id, title_key, doi, openalex_id, year FROM papers WHERE title_key IN "
             f"({','.join('?' * len(chunk))}){filter_sql}",
@@ -678,10 +785,7 @@ def canonical_lookup_doi(doi_val: str | None) -> str | None:
     base = normalize_doi(doi_val)
     if not base:
         return None
-    try:
-        decoded = urllib.parse.unquote(base.strip()).strip()
-    except Exception:
-        decoded = base
+    decoded = urllib.parse.unquote(base.strip()).strip()
     lowered = decoded.lower()
     for fragment in _DOI_TRAILING_FRAGMENTS:
         if lowered.endswith(fragment):

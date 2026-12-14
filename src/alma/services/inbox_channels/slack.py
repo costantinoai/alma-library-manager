@@ -32,6 +32,7 @@ of a name skips the listing and needs neither.
 from __future__ import annotations
 
 import logging
+from datetime import UTC
 from typing import Any
 
 from alma.application.inbox_schema import CaptureResult, InboundMessage
@@ -93,12 +94,9 @@ class SlackInboxChannel:
         """The configured channel to poll, or '' when capture is off."""
         if self._channel is not None:
             return self._channel
-        try:
-            from alma.config import get_setting
+        from alma.config import get_setting
 
-            return str(get_setting(SETTING_INBOX_CHANNEL) or "").strip()
-        except Exception:
-            return ""
+        return str(get_setting(SETTING_INBOX_CHANNEL) or "").strip()
 
     def is_configured(self) -> bool:
         """Both a token AND an explicitly nominated channel are required.
@@ -265,10 +263,10 @@ def _ts_to_iso(ts: str) -> str:
     Never fabricates: an unparseable ts falls back to now, which is the honest
     "we know we received it, we don't know when it was sent".
     """
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     try:
-        return datetime.fromtimestamp(float(ts), tz=timezone.utc).isoformat()
+        return datetime.fromtimestamp(float(ts), tz=UTC).isoformat()
     except (TypeError, ValueError):
         from alma.core.time import utcnow
 

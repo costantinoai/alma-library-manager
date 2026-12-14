@@ -16,7 +16,7 @@ const operation: MaintenanceOperation = {
   recommended: false, repairs: [], operation_key: 'repair', candidates_pending: 0,
   routine: false, attention_required: false, attention_reason: 'No work pending',
   eta: null, quota: null, params_spec: { dry_run: { default: true } },
-  auto_enabled: false, default_auto_enabled: false,
+  auto_enabled: false, auto_override: null, follows_auto_repair: true,
   paused_by_user_until: null, auto_daily_cap: 10, max_auto_daily_cap: 100,
   manual_limit: 10, default_manual_limit: 10, max_manual_limit: 100,
   last_run: null, last_success_at: null,
@@ -108,6 +108,40 @@ describe('unknown maintenance assessments', () => {
       'href', '#/settings?anchor=ai-config',
     )
     expect(screen.getByRole('button', { name: 'Run now' })).toBeDisabled()
-    expect(screen.getByRole('switch')).toBeDisabled()
+    expect(screen.getByRole('combobox', { name: 'Auto-repair for this repair' })).toBeDisabled()
+  })
+
+  it('keeps the auto-repair override, Run limit and Auto daily cap behind a closed Advanced fold', () => {
+    const client = new QueryClient()
+    render(
+      <QueryClientProvider client={client}>
+        <RepairCard op={operation} dims={[]} onRun={vi.fn()} onConfig={vi.fn()}
+          onResume={vi.fn()} onOpenDim={vi.fn()} running={false} />
+      </QueryClientProvider>,
+    )
+    const fold = screen.getByText('Advanced').closest('details')
+    expect(fold).not.toBeNull()
+    expect(fold).not.toHaveAttribute('open')
+    expect(fold).toHaveTextContent('Follow Keep my data repaired')
+    expect(fold).toHaveTextContent('Run limit')
+    expect(fold).toHaveTextContent('Auto daily cap')
+  })
+
+  it('says what decides auto-repair: the master switch or an override of its own', () => {
+    const client = new QueryClient()
+    const { rerender } = render(
+      <QueryClientProvider client={client}>
+        <RepairCard op={{ ...operation, auto_enabled: true }} dims={[]} onRun={vi.fn()}
+          onConfig={vi.fn()} onResume={vi.fn()} onOpenDim={vi.fn()} running={false} />
+      </QueryClientProvider>,
+    )
+    expect(screen.getByText('(on)')).toBeInTheDocument()
+    rerender(
+      <QueryClientProvider client={client}>
+        <RepairCard op={{ ...operation, auto_enabled: false, auto_override: false }} dims={[]}
+          onRun={vi.fn()} onConfig={vi.fn()} onResume={vi.fn()} onOpenDim={vi.fn()} running={false} />
+      </QueryClientProvider>,
+    )
+    expect(screen.getByText('(off for this repair)')).toBeInTheDocument()
   })
 })

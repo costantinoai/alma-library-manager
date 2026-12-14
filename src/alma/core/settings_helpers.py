@@ -22,6 +22,7 @@ from __future__ import annotations
 import sqlite3
 
 from alma.core.scoring_math import clamp
+from alma.core.time import utcnow_iso
 
 _TRUTHY = {"1", "true", "yes", "on"}
 
@@ -68,16 +69,16 @@ def setting_float(
 def upsert_discovery_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
     """Insert or update one ``discovery_settings`` row. The caller owns the write unit.
 
-    ``updated_at`` is stamped by SQLite (``CURRENT_TIMESTAMP``, UTC), the same
-    format as the table's column default.
+    ``updated_at`` is ALMa's clock (``alma.core.time``) in SQLite's
+    ``datetime()`` text form, the same format as the table's column default.
     """
     conn.execute(
         """
         INSERT INTO discovery_settings (key, value, updated_at)
-        VALUES (?, ?, CURRENT_TIMESTAMP)
+        VALUES (?, ?, datetime(?))
         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
         """,
-        (key, value),
+        (key, value, utcnow_iso()),
     )
 
 
@@ -89,4 +90,4 @@ def delete_discovery_settings(conn: sqlite3.Connection, *keys: str) -> None:
     if not keys:
         return
     placeholders = ", ".join("?" for _ in keys)
-    conn.execute(f"DELETE FROM discovery_settings WHERE key IN ({placeholders})", keys)  # noqa: S608 -- placeholders only
+    conn.execute(f"DELETE FROM discovery_settings WHERE key IN ({placeholders})", keys)  # placeholders only

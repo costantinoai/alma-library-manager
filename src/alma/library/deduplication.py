@@ -29,28 +29,24 @@ from alma.core.paper_groups import (
     absorb_paper_group,
     authors_agree,
     is_component_row,
-    is_preprint_row,
     rejected_paper_pairs,
     s2_edition_gap,
     titles_alike,
 )
-from alma.core.sql_helpers import standalone_paper_sql
+from alma.core.sql_helpers import is_missing_table, standalone_paper_sql
 from alma.core.time import utcnow
 from alma.core.utils import (
     MIN_IDENTIFYING_TITLE_CHARS,
     bare_openalex_work_id,
     canonical_lookup_doi,
     doi_work_stem,
+    lower_collapsed,
     normalize_openalex_id,
     normalize_orcid,
     normalize_title_key,
 )
 
 logger = logging.getLogger(__name__)
-
-
-def _norm_text(value: str | None) -> str:
-    return " ".join((value or "").strip().lower().split())
 
 
 def _norm_orcid(value: str | None) -> str:
@@ -84,7 +80,7 @@ def _author_uid(row: sqlite3.Row) -> str:
     oc = _norm_orcid(row["orcid"] if "orcid" in row.keys() else None)
     if oc:
         return f"author_orcid_{oc}"
-    base = f"{_norm_text(row['name'])}|{_norm_text(row['id'])}"
+    base = f"{lower_collapsed(row['name'])}|{lower_collapsed(row['id'])}"
     return _stable_hash("author", base)
 
 
@@ -323,8 +319,9 @@ def plan_same_work(conn: sqlite3.Connection) -> dict:
             other = by_stem.get(doi_work_stem(relation[1]))
             if other and relation[0] in known:
                 groups.join(relation[0], other, "relation")
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
 
     by_s2: dict[str, sqlite3.Row] = {}
     editions: list[dict[str, str]] = []
@@ -416,40 +413,27 @@ def deduplicate_papers(conn: sqlite3.Connection) -> dict:
 
 def run_deduplication(conn: sqlite3.Connection, job_id: str | None = None) -> dict:
     """Run full deduplication pass and stable-ID assignment (v3 schema)."""
+    from alma.api.scheduler import add_job_log
+
     started = utcnow().isoformat()
 
     if job_id:
-        try:
-            from alma.api.scheduler import add_job_log
-
-            add_job_log(job_id, "Starting deduplication", step="dedup_start")
-        except Exception:
-            pass
+        add_job_log(job_id, "Starting deduplication", step="dedup_start")
 
     # deduplicate_papers commits each merge in its own write_section.
     paper_summary = deduplicate_papers(conn)
     if job_id:
-        try:
-            from alma.api.scheduler import add_job_log
-
-            add_job_log(
-                job_id,
-                f"Paper dedup complete: {paper_summary}",
-                step="dedup_papers",
-            )
-        except Exception:
-            pass
+        add_job_log(
+            job_id,
+            f"Paper dedup complete: {paper_summary}",
+            step="dedup_papers",
+        )
 
     # ensure_stable_ids does only local writes (no network) — gate the window.
     with write_section(conn, label="dedup stable ids"):
         id_summary = ensure_stable_ids(conn)
     if job_id:
-        try:
-            from alma.api.scheduler import add_job_log
-
-            add_job_log(job_id, f"Stable ID pass complete: {id_summary}", step="dedup_ids")
-        except Exception:
-            pass
+        add_job_log(job_id, f"Stable ID pass complete: {id_summary}", step="dedup_ids")
 
     summary = {
         "started_at": started,

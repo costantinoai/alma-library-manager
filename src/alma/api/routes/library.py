@@ -2,7 +2,6 @@
 
 import logging
 import sqlite3
-import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
@@ -34,8 +33,14 @@ from alma.core.db_write import run_write_unit
 from alma.core.operations.activity import record_foreground_action
 from alma.core.paper_groups import resolve_action_paper_id
 from alma.core.scoring_math import safe_div
-from alma.core.sql_helpers import paper_date_sort_expr, standalone_paper_sql, table_exists
+from alma.core.sql_helpers import (
+    paper_date_sort_expr,
+    paper_row,
+    standalone_paper_sql,
+    table_exists,
+)
 from alma.core.time import utcnow
+from alma.library.topic_deduplication import add_topic_alias, ensure_topic, link_unclaimed_terms
 from alma.services import health as health_service
 
 logger = logging.getLogger(__name__)
@@ -268,11 +273,8 @@ def update_saved_paper(
 
     run_write_unit(db, _persist, label="library_update_saved")
     # No signal rescore here: like/add and this rating all leave the stored
-    # score to the periodic refresh (117 item 5e, owner 2026-11-27).
-    updated = db.execute(
-        "SELECT * FROM papers WHERE id = ?",
-        (root_id,),
-    ).fetchone()
+    # score to the periodic refresh.
+    updated = paper_row(db, root_id)
     return row_to_paper_response(updated)
 
 
@@ -427,22 +429,21 @@ def create_collection(
 ):
     """Create a new collection."""
     try:
-        cid = uuid.uuid4().hex
-        now = utcnow().isoformat()
-        run_write_unit(
+        # The application owner writes the row; the route only maps the outcome.
+        cid = run_write_unit(
             db,
-            lambda: db.execute(
-                "INSERT INTO collections (id, name, description, color, created_at) VALUES (?, ?, ?, ?, ?)",
-                (cid, req.name, req.description, req.color, now),
-            ),
+            lambda: library_app.create_collection(db, req.name, req.description, req.color),
             label="collection_create",
         )
+        created_at = db.execute(
+            "SELECT created_at FROM collections WHERE id = ?", (cid,)
+        ).fetchone()[0]
         return CollectionResponse(
             id=cid,
             name=req.name,
             description=req.description,
             color=req.color,
-            created_at=now,
+            created_at=created_at,
             item_count=0,
         )
     except sqlite3.IntegrityError:
@@ -967,16 +968,8 @@ def create_topic(
     now = utcnow().isoformat()
 
     def _persist() -> None:
-        db.execute(
-            """INSERT OR IGNORE INTO topics (topic_id, canonical_name, normalized_name, source, created_at)
-               VALUES (?, ?, ?, 'manual', ?)""",
-            (topic_id, canonical, normalized, now),
-        )
-        db.execute(
-            """INSERT OR IGNORE INTO topic_aliases (topic_id, raw_term, normalized_term, source, confidence, created_at)
-               VALUES (?, ?, ?, 'manual', 1.0, ?)""",
-            (topic_id, canonical, normalized, now),
-        )
+        ensure_topic(db, topic_id, canonical, normalized, now)
+        add_topic_alias(db, topic_id, canonical, normalized, now)
 
     run_write_unit(db, _persist, label="topic_create")
 
@@ -1011,11 +1004,7 @@ def create_topic_alias(
 
     def _persist() -> None:
         # Ensure canonical topic exists
-        db.execute(
-            """INSERT OR IGNORE INTO topics (topic_id, canonical_name, normalized_name, source, created_at)
-               VALUES (?, ?, ?, 'manual', ?)""",
-            (topic_id, canonical, canon_normalized, now),
-        )
+        ensure_topic(db, topic_id, canonical, canon_normalized, now)
         # Insert the alias
         db.execute(
             """INSERT INTO topic_aliases (topic_id, raw_term, normalized_term, source, confidence, created_at)
@@ -1026,10 +1015,7 @@ def create_topic_alias(
             (topic_id, alias, alias_normalized, now),
         )
         # Link matching publication_topics
-        db.execute(
-            "UPDATE publication_topics SET topic_id = ? WHERE topic_id IS NULL AND LOWER(TRIM(term)) = ?",
-            (topic_id, alias_normalized),
-        )
+        link_unclaimed_terms(db, topic_id, alias_normalized)
 
     run_write_unit(db, _persist, label="topic_create_alias")
 
@@ -1114,11 +1100,7 @@ def rename_topic(
             (topic_id, old_name),
         )
         # Ensure old name is an alias
-        db.execute(
-            """INSERT OR IGNORE INTO topic_aliases (topic_id, raw_term, normalized_term, source, confidence, created_at)
-               VALUES (?, ?, ?, 'manual', 1.0, ?)""",
-            (topic_id, old_name, old_normalized, now),
-        )
+        add_topic_alias(db, topic_id, old_name, old_normalized, now)
 
     run_write_unit(db, _persist, label="topic_rename")
     record_foreground_action(
@@ -1162,11 +1144,7 @@ def group_topic(
 
     def _persist() -> None:
         # Ensure target topic exists
-        db.execute(
-            """INSERT OR IGNORE INTO topics (topic_id, canonical_name, normalized_name, source, created_at)
-               VALUES (?, ?, ?, 'manual', ?)""",
-            (target_topic_id, target, target_normalized, now),
-        )
+        ensure_topic(db, target_topic_id, target, target_normalized, now)
 
         if source_topic_id != target_topic_id:
             # If source topic exists, merge it (merge_topics no longer
@@ -1178,16 +1156,9 @@ def group_topic(
                 merge_topics(db, keep_topic_id=target_topic_id, merge_topic_id=source_topic_id)
             else:
                 # Just add the source as an alias
-                db.execute(
-                    """INSERT OR IGNORE INTO topic_aliases (topic_id, raw_term, normalized_term, source, confidence, created_at)
-                       VALUES (?, ?, ?, 'manual', 1.0, ?)""",
-                    (target_topic_id, source, source_normalized, now),
-                )
+                add_topic_alias(db, target_topic_id, source, source_normalized, now)
                 # Link publication_topics
-                db.execute(
-                    "UPDATE publication_topics SET topic_id = ? WHERE topic_id IS NULL AND LOWER(TRIM(term)) = ?",
-                    (target_topic_id, source_normalized),
-                )
+                link_unclaimed_terms(db, target_topic_id, source_normalized)
 
     run_write_unit(db, _persist, label="topic_group")
     record_foreground_action(
@@ -1255,11 +1226,7 @@ def delete_topic(
     def _persist() -> None:
         if replacement:
             # Ensure replacement topic exists
-            db.execute(
-                """INSERT OR IGNORE INTO topics (topic_id, canonical_name, normalized_name, source, created_at)
-                   VALUES (?, ?, ?, 'manual', ?)""",
-                (repl_topic_id, replacement_term, repl_normalized, now),
-            )
+            ensure_topic(db, repl_topic_id, replacement_term, repl_normalized, now)
             if topic_row:
                 # Merge old topic into replacement (merge_topics runs inside
                 # this unit; it no longer commits).
@@ -1475,12 +1442,9 @@ def follow_author(
     )
     # Resolve name (same unified DB)
     name = None
-    try:
-        row = db.execute("SELECT name FROM authors WHERE id = ?", (canonical_author_id,)).fetchone()
-        if row:
-            name = row["name"]
-    except Exception:
-        pass
+    row = db.execute("SELECT name FROM authors WHERE id = ?", (canonical_author_id,)).fetchone()
+    if row:
+        name = row["name"]
     return FollowedAuthorResponse(
         author_id=canonical_author_id,
         followed_at=now,
@@ -1570,7 +1534,7 @@ def update_reading_status(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not root_id:
         raise HTTPException(status_code=404, detail="Paper not found")
-    row = db.execute("SELECT * FROM papers WHERE id = ?", (root_id,)).fetchone()
+    row = paper_row(db, root_id)
     return row_to_paper_response(row)
 
 

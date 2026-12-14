@@ -5,7 +5,7 @@ publisher page or a mirror that is actively hostile (pop-up scripts, bot
 walls, rewritten links). Before ALMa connects anywhere, or stores a word a
 remote server chose, the value passes through here:
 
-* :func:`vet_url` — a URL is syntactically boring (http(s), ports 80/443, no
+* :func:`vet_url` — a URL is syntactically boring (http(s), fetched as https on 443, no
   userinfo, no control characters, no encoded or numeric-trick host), its host
   RESOLVES, and every address it resolves to is on the public internet
   (:func:`is_public_address`). It returns the canonical URL to send and the
@@ -32,7 +32,8 @@ from dataclasses import dataclass
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 MAX_URL_CHARS = 2048
-ALLOWED_PORTS = frozenset({80, 443})
+#: The only port a fetch may use: every address is fetched over HTTPS (plain http is upgraded, below).
+ALLOWED_PORTS = frozenset({443})
 
 IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 
@@ -168,7 +169,7 @@ def vet_url(raw: str, *, base: str = "", resolve: bool = True) -> VettedUrl:
 
     Raises :class:`UnsafeUrlError` — and nothing else — for a URL that is too
     long, carries control characters, backslashes or credentials, is not
-    http(s), names a port other than 80/443, disguises its host, or (with
+    http(s), names a port other than 443 (after the upgrade), disguises its host, or (with
     ``resolve``) whose host does not resolve or resolves to anything but
     public addresses. ``resolve=False`` checks the syntax only (for settings
     input, which must not trigger DNS lookups on every read).
@@ -186,9 +187,15 @@ def vet_url(raw: str, *, base: str = "", resolve: bool = True) -> VettedUrl:
         raise UnsafeUrlError("Refused: a malformed address") from exc
     if parts.scheme not in ("http", "https"):
         raise UnsafeUrlError("Refused: not a web address")
+    # Plain http is fetched as https: an unencrypted answer can be read or replaced on the way (a doctored
+    # PDF or page), so no fetch is made in the clear. An explicit :80 (http's own port) goes with it;
+    # there is no fallback to plain http.
+    if parts.scheme == "http":
+        parts = parts._replace(scheme="https")  # the netloc is rebuilt below from host and port
+        port = None if port == 80 else port
     if "@" in parts.netloc or parts.username is not None or parts.password is not None:
         raise UnsafeUrlError("Refused: credentials in the address")
-    effective_port = port if port is not None else (443 if parts.scheme == "https" else 80)
+    effective_port = port if port is not None else 443
     if effective_port not in ALLOWED_PORTS:
         raise UnsafeUrlError("Refused: an unusual port")
     host = _checked_host(parts.hostname or "")

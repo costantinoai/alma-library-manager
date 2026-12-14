@@ -21,14 +21,14 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from alma.api.deps import get_current_user, get_db, open_db_connection
-from alma.api.helpers import raise_internal
+from alma.api.helpers import phase_progress, raise_internal
 from alma.config import get_db_path
 from alma.core import addons
 from alma.core.db_write import run_write_unit, write_section
 from alma.core.operations.activity import record_foreground_action
-from alma.core.sql_helpers import standalone_paper_sql
+from alma.core.sql_helpers import is_missing_table, standalone_paper_sql
 from alma.core.sqlite_backup import online_sqlite_backup
-from alma.core.time import utcnow
+from alma.core.time import localnow, utcnow
 
 logger = logging.getLogger(__name__)
 
@@ -145,7 +145,7 @@ def _create_backup() -> dict:
     backups_path = _backups_dir()
     backups_path.mkdir(parents=True, exist_ok=True)
 
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    timestamp = localnow().strftime("%Y%m%d_%H%M%S")
     db_src = get_db_path()
 
     raw_size = db_src.stat().st_size if db_src.exists() else 0
@@ -252,12 +252,14 @@ def db_info(
         institutions_count = 0
         try:
             topics_count = db.execute("SELECT COUNT(*) AS c FROM publication_topics").fetchone()["c"]
-        except sqlite3.OperationalError:
-            pass
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
         try:
             institutions_count = db.execute("SELECT COUNT(*) AS c FROM publication_institutions").fetchone()["c"]
-        except sqlite3.OperationalError:
-            pass
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
 
         backups = _list_backups()
 
@@ -401,22 +403,8 @@ def _run_reset(job_id: str) -> dict:
     never blocks concurrent reads for longer than one phase, and VACUUM
     runs only after the delete transaction has fully committed.
     """
-    from alma.api.scheduler import add_job_log, set_job_status
-
-    total_phases = 3  # backup, delete, vacuum
-    phase = 0
-
-    def _progress(step: str, message: str, *, data: dict | None = None) -> None:
-        nonlocal phase
-        phase += 1
-        set_job_status(
-            job_id,
-            status="running",
-            processed=phase,
-            total=total_phases,
-            message=message,
-        )
-        add_job_log(job_id, message, step=step, data=data)
+    # Three phases: backup, delete, vacuum.
+    _progress = phase_progress(job_id, 3)
 
     # Phase 1: backup (file copy, no DB lock held)
     backup_result = _create_backup()
@@ -444,7 +432,7 @@ def _run_reset(job_id: str) -> dict:
         with write_section(conn, label="library reset clear-tables"):
             for table in (*_RESET_TABLES, *addons.data_tables()):
                 if table in existing_tables:
-                    conn.execute(f"DELETE FROM {table}")  # noqa: S608 -- hardcoded allowlist
+                    conn.execute(f"DELETE FROM {table}")  # hardcoded allowlist
                     tables_cleared.append(table)
     finally:
         conn.close()
@@ -519,7 +507,7 @@ def reset_embeddings(
                 continue
             count_row = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
             count = int(count_row[0] if count_row else 0)
-            conn.execute(f"DELETE FROM {table}")  # noqa: S608 — hardcoded allowlist
+            conn.execute(f"DELETE FROM {table}")  # hardcoded allowlist
             cleared[table] = count
         return cleared
 

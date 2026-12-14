@@ -6,11 +6,12 @@ import json
 import logging
 import sqlite3
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from alma.core.db_retry import commit_with_retry
 from alma.core.redaction import redact_sensitive_data, redact_sensitive_text
+from alma.core.sql_helpers import is_missing_table
 from alma.core.time import utcnow
 from alma.core.utils import json_dumps_safe
 
@@ -165,8 +166,9 @@ def record_foreground_action(
             lambda: persist_operation_status(db, ctx),
             label=f"activity:{operation_key}",
         )
-    except Exception:  # noqa: BLE001 — best-effort logging, never fail the action
-        logger.debug("foreground activity row skipped (%s)", operation_key, exc_info=True)
+    except sqlite3.Error as exc:
+        # The action itself succeeded; its Activity row could not be stored.
+        logger.warning("Activity row for %s not stored: %s", operation_key, exc)
     return jid
 
 
@@ -190,40 +192,51 @@ def last_completed_result(db: sqlite3.Connection, operation_key: str) -> dict | 
     return json.loads(row[0])
 
 
-def last_completed_finished_at(
-    db: sqlite3.Connection,
-    operation_key: str,
-    *,
-    prefix: bool = False,
-) -> str | None:
-    """Return MAX(finished_at) across completed rows for an operation key.
+def latest_completed_window(
+    db: sqlite3.Connection, keys: Sequence[str], prefixes: Sequence[str] = ()
+) -> tuple[str | None, str | None]:
+    """Start and finish of the latest successful run among some operations.
 
-    When ``prefix=True``, match any row whose ``operation_key`` starts with
-    the given value (e.g. ``feed.monitor.refresh:`` to cover every monitor).
+    A run counts when it completed or was a no-op and has both timestamps.
+    ``keys`` match ``operation_key`` exactly and ``prefixes`` match its start
+    (one per-item family such as ``feed.monitor.refresh:``). Returns
+    ``(None, None)`` when no run qualifies or the store has no
+    ``operation_status`` table yet.
     """
-    if prefix:
-        pattern = f"{operation_key}%"
+    # Build one OR over the exact keys and the key prefixes.
+    clauses = []
+    params: list[str] = []
+    if keys:
+        clauses.append(f"operation_key IN ({', '.join('?' for _ in keys)})")
+        params.extend(keys)
+    for prefix in prefixes:
+        clauses.append("operation_key LIKE ?")
+        params.append(f"{prefix}%")
+    if not clauses:
+        raise ValueError("latest_completed_window needs at least one key or prefix")
+    try:
         row = db.execute(
-            """
-            SELECT MAX(finished_at)
+            f"""
+            SELECT started_at, finished_at
             FROM operation_status
-            WHERE status = 'completed' AND operation_key LIKE ?
+            WHERE status IN ('completed', 'noop')
+              AND COALESCE(started_at, '') <> ''
+              AND COALESCE(finished_at, '') <> ''
+              AND ({' OR '.join(clauses)})
+            ORDER BY finished_at DESC
+            LIMIT 1
             """,
-            (pattern,),
+            params,
         ).fetchone()
-    else:
-        row = db.execute(
-            """
-            SELECT MAX(finished_at)
-            FROM operation_status
-            WHERE status = 'completed' AND operation_key = ?
-            """,
-            (operation_key,),
-        ).fetchone()
+    except sqlite3.OperationalError as exc:
+        # A fresh store without the table has no run yet; any other error raises.
+        if not is_missing_table(exc):
+            raise
+        return None, None
     if not row:
-        return None
-    value = row[0]
-    return str(value) if value else None
+        return None, None
+    # Blank timestamps read as None, so callers never compare an empty string.
+    return str(row[0] or "").strip() or None, str(row[1] or "").strip() or None
 
 
 def persist_operation_log(
@@ -250,3 +263,46 @@ def persist_operation_log(
             json_dumps_safe(redact_sensitive_data(data or {})),
         ),
     )
+
+
+def persist_step(
+    db: sqlite3.Connection,
+    ctx: OperationContext,
+    *,
+    step: str,
+    message: str,
+    level: str = "INFO",
+    data: dict[str, Any] | None = None,
+    processed: int | None = None,
+    total: int | None = None,
+) -> None:
+    """Write an operation's status snapshot and one log line as one gated unit.
+
+    The one step write of a synchronous operation: its intermediate steps
+    (``OperationContext.log_step``) and its lifecycle edges
+    (``OperationRunner``) both go through it.
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        The request's own connection.
+    ctx : OperationContext
+        The operation whose status row is upserted.
+    step, message, level, data
+        The log line (``persist_operation_log``).
+    processed, total : int or None
+        Progress counts for the status row, when known.
+    """
+
+    def _write() -> None:
+        persist_operation_status(db, ctx, processed=processed, total=total)
+        persist_operation_log(
+            db,
+            operation_id=ctx.operation_id,
+            level=level,
+            step=step,
+            message=message,
+            data=data,
+        )
+
+    write_lifecycle(db, _write, label=f"operation {step}")

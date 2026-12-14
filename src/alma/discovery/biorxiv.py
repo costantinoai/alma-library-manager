@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import datetime
 from time import monotonic
 
 from alma.core.fetch_outcome import SourceRequestError, request_json
 from alma.core.http_sources import get_source_http_client
-from alma.core.time import utcnow
+from alma.core.time import utcnow, year_from_date_text
 from alma.core.utils import normalize_doi
 
 logger = logging.getLogger(__name__)
@@ -37,19 +36,6 @@ _STOPWORDS = {
     "analysis",
     "based",
 }
-
-
-def _year_from_date(value: str) -> int | None:
-    raw = (value or "").strip()
-    if not raw:
-        return None
-    try:
-        return datetime.fromisoformat(raw.replace("Z", "+00:00")).year
-    except Exception:
-        try:
-            return int(raw[:4])
-        except Exception:
-            return None
 
 
 def _query_terms(query: str) -> list[str]:
@@ -91,7 +77,7 @@ def _entry_to_candidate(entry: dict, score: float, *, server: str) -> dict | Non
     if preprint_doi:
         url = f"https://www.biorxiv.org/content/{preprint_doi}v{version}"
 
-    year = _year_from_date(str(entry.get("date") or ""))
+    year = year_from_date_text(entry.get("date"))
     server_label = "bioRxiv" if server == "biorxiv" else "medRxiv"
 
     candidate = {

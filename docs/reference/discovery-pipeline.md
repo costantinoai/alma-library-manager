@@ -20,8 +20,7 @@ lane runs
   → bounded enrichment / frontier cache
   → immutable feature snapshot reward + exposure, versioned and timestamped
   → prior-centred score        exact linear contributions = the explanation
-  → MMR slate diversification
-  → known-probability exploration slots
+  → relevance floor (measured, weight-free) + MMR deck, branch floor
   → persist candidates + recommendations
   → log actual item impressions + linked outcomes
 ```
@@ -66,12 +65,13 @@ mean what it looked like —
 working memory OR visual cortex      →  working AND (memory OR visual) AND cortex
 ```
 
-a conjunction of four unrelated tokens. `openalex_related.build_openalex_query`
-quotes multi-word phrases so the expression means the union it claims. Measured
-live: the old form returned 1,976,906 works headed by *"A Tutorial on Support
-Vector Machines for Pattern Recognition"* — matched purely on the loose token
-`recognition`. The quoted form returns 659,765 headed by Lowe's SIFT, CIFAR and
-Hubel & Wiesel.
+a conjunction of four unrelated tokens. Measured live: the old form returned
+1,976,906 works headed by *"A Tutorial on Support Vector Machines for Pattern
+Recognition"* — matched purely on the loose token `recognition`. The quoted
+form (`"working memory" OR "visual cortex"`) returns 659,765 headed by Lowe's
+SIFT, CIFAR and Hubel & Wiesel. No lane joins phrases now: the frontier
+(`application/discovery/frontier.py`) sends each topic phrase as its own
+query, and `openalex_related.search_works` passes it to `search` unchanged.
 
 **Author and venue lanes need filters, not free text.** OpenAlex `search`
 covers title, abstract and fulltext. It does **not** index author names or venue
@@ -216,12 +216,11 @@ have ranked pipeline artifacts, self-reinforcingly.
 
 ## 4. Ranking
 
-Nine weighted signals feed the production score:
+Seven weighted signals feed the production score:
 
 ```
-source_relevance · topic_score · text_similarity · author_affinity
-journal_affinity · recency_boost · citation_quality · feedback_adj
-preference_affinity
+source_relevance · text_similarity · journal_affinity · recency_boost
+citation_quality · feedback_adj · preference_affinity
 ```
 
 ### Why not a bigger model, yet
@@ -281,25 +280,25 @@ on that without correction tightens a loop until Discovery can only surface what
 it already surfaces — the central problem in
 [counterfactual learning to rank](https://arxiv.org/pdf/2005.10615).
 
-Two mechanisms, both required:
+The deck is built in these steps (`exploration.build_slate`):
 
-- **Reserved exploration positions.** After MMR diversification, four slate
-  positions are drawn uniformly without replacement from a declared eligible
-  tail, then randomly permuted across those positions. The pool size, RNG and
-  policy version, marginal inclusion probability, conditional position
-  probability, exploration flag and final position are all logged.
+- **Relevance floor and ranked deck.** A card whose calibrated closeness to the
+  lens's seeds (the larger of its centroid and exemplar percentiles) is below
+  `exploration.SEMANTIC_FLOOR` is never shown; a card with no trusted reading
+  (no vector, title-only vector, no calibration table) is not dropped. The rest
+  is picked by MMR under the safety caps. No step is random. Allocation, draw
+  rule, stratum size, requested and filled slots, inclusion probability,
+  position probability and position are logged on every ranked candidate.
 - **Branch floor.** Each active branch keeps its two best cards in the ranked
   part of the deck (`exploration.BRANCH_FLOOR_SLOTS`). The floor runs after
   ranking, moves no score, and puts these cards in the last ranked places. A
-  floor card is deterministic, so its probabilities are 1.0, it is never
-  `exploration`, and it never enters the randomised cohort. It is logged as
+  floor card is deterministic, so its probabilities are 1.0. It is logged as
   `selection.branch_floor` and named on the card. Probing and muted branches
   have no floor.
 - **First screen.** The page shows 20 cards before Show all, so each active
   branch also keeps its best ranked card in the first 20 positions
   (`exploration.FIRST_SCREEN_CARDS`, the page's `DEFAULT_VISIBLE_RECS`). The move
-  runs after exploration has reserved its positions and reads no random draw, so
-  exploration keeps its places and a moved card's probabilities stay 1.0. It moves
+  reads no random step, so a moved card's probabilities stay 1.0. It moves
   no score and swaps no card out of the deck. The moved card goes to the end of
   the ranked places on the first screen and the card it displaces steps just past
   them. `final_position` and `recommendations.rank` hold the place after the move,
@@ -371,8 +370,8 @@ build on the dev corpus: **0 → 479 leads, 394 with vectors.**
 
 ### The lane deadline
 
-The four lanes run concurrently under `limits.lane_deadline_seconds`
-(default 60). It is a backstop against pathological *local* computation —
+The four lanes run concurrently under `LANE_DEADLINE_S`
+(a constant, 300 s, in `application/discovery/__init__.py`). It is a backstop against pathological *local* computation —
 network collection belongs to the offline builder, so no lane should come close.
 
 It was a hardcoded 8.0 and that made it a binding constraint rather than a

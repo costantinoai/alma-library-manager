@@ -46,7 +46,7 @@ from alma.application import materialized_views as mv
 from alma.core.sql_helpers import standalone_paper_sql, unjudged_candidate_sql
 from alma.services.feedback_substrate import verdict_event_sql
 
-EVAL_VERSION = "2026.09-4"  # -4: the Signal Lab evidence block left with the feature (D25)
+EVAL_VERSION = "2026.12-1"  # 2026.12-1: no Topic or Author family, no author what-ifs
 MIN_PROFILE = 20  # profile papers needed before the cutoff
 MIN_GROUP = 15  # papers per side before a comparison is reported as a result
 RANDOM_SAMPLE = 600
@@ -92,39 +92,6 @@ def auc_with_interval(
     else:
         verdict = "predicts" if value > 0.5 else "anti_predicts"
     return {**out, "auc": round(value, 4), "ci95": [round(low, 4), round(high, 4)], "verdict": verdict}
-
-
-def auc_delta_with_interval(
-    base: tuple[list[float], list[float]], alt: tuple[list[float], list[float]], *, seed: int = 0
-) -> dict[str, Any]:
-    """``AUC(alt) − AUC(base)`` over the SAME papers, with a paired bootstrap.
-
-    Two AUC intervals that overlap say nothing about their difference: both
-    rankings are scored on the same papers, so most of their noise is shared.
-    Resampling the papers once per draw and scoring both rankings on that draw
-    keeps the shared part out of the interval. ``base[i]`` and ``alt[i]`` must
-    be the same paper under two rankings. The verdict is ``improves`` /
-    ``worsens`` only when the interval excludes 0.
-    """
-    (base_pos, base_neg), (alt_pos, alt_neg) = base, alt
-    if len(base_pos) != len(alt_pos) or len(base_neg) != len(alt_neg):
-        raise ValueError("paired comparison needs the same papers under both rankings")
-    before, after = auc(base_pos, base_neg), auc(alt_pos, alt_neg)
-    out: dict[str, Any] = {"n_pos": len(base_pos), "n_neg": len(base_neg)}
-    if before is None or after is None:
-        return {**out, "delta": None, "verdict": "no_data"}
-    bp, bn, ap, an = (np.asarray(x, dtype=np.float64) for x in (base_pos, base_neg, alt_pos, alt_neg))
-    rng = np.random.default_rng(seed)
-    draws = []
-    for _ in range(BOOTSTRAP_DRAWS):
-        i, j = rng.integers(0, bp.size, bp.size), rng.integers(0, bn.size, bn.size)
-        draws.append(auc(list(ap[i]), list(an[j])) - auc(list(bp[i]), list(bn[j])))
-    low, high = (float(x) for x in np.percentile(draws, [2.5, 97.5]))
-    if min(bp.size, bn.size) < MIN_GROUP or low <= 0.0 <= high:
-        verdict = "no_measurable_effect"
-    else:
-        verdict = "improves" if after > before else "worsens"
-    return {**out, "delta": round(after - before, 4), "ci95": [round(low, 4), round(high, 4)], "verdict": verdict}
 
 
 FIT_FOLDS = 5
@@ -418,11 +385,6 @@ def evaluate_ranker_outcomes(conn: sqlite3.Connection) -> dict[str, Any]:
         }
 
     scenarios = {
-        "author_zero": {k: (0.0 if k == "author" else v) for k, v in weights.items()},
-        "author_to_semantic": {
-            k: (0.0 if k == "author" else v + weights.get("author", 0.0) if k == "semantic" else v)
-            for k, v in weights.items()
-        },
         "semantic_only": {k: (1.0 if k == "semantic" else 0.0) for k in weights},
         "shipped_defaults": resolve_family_weights(None),
     }

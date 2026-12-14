@@ -116,12 +116,9 @@ class ExtensionSaveRequest(BaseModel):
 def ping(_user: dict = Depends(get_current_user)):
     # Lazy import to avoid a circular import at module load (app.py
     # imports this router while it is still initializing).
-    try:
-        from alma.api import app as app_module
+    from alma.api import app as app_module
 
-        api_version = app_module.API_VERSION
-    except Exception:  # pragma: no cover - defensive only
-        api_version = None
+    api_version = app_module.API_VERSION
     return {
         "ok": True,
         "service": "alma",
@@ -150,16 +147,9 @@ def _instance_identity() -> dict:
 
     from alma.config import get_db_path, get_env_profile
 
-    try:
-        profile = get_env_profile()
-    except Exception:  # pragma: no cover - defensive only
-        profile = "prod"
-    fingerprint = ""
-    try:
-        real = os.path.realpath(str(get_db_path()))
-        fingerprint = hashlib.sha256(real.encode("utf-8")).hexdigest()[:12]
-    except Exception:  # pragma: no cover - defensive only
-        fingerprint = ""
+    profile = get_env_profile()
+    real = os.path.realpath(str(get_db_path()))
+    fingerprint = hashlib.sha256(real.encode("utf-8")).hexdigest()[:12]
     return {"profile": profile, "db_fingerprint": fingerprint}
 
 
@@ -283,30 +273,28 @@ def save_from_extension(
         "source_api": "browser_extension",
     }
 
-    # Capture the paper's prior state for Undo — best-effort, no writes.
+    # Capture the paper's prior state for Undo (no writes). A failed read
+    # raises: read as "new paper", Undo would strip an existing paper.
     # If the paper doesn't exist yet, prior stays None and Undo reverts the
     # newly-created row to a bare tracked row (out of the Library).
     prior = None
     existing_id = None
-    try:
-        existing_id = resolve_existing_paper_id(
-            db,
-            openalex_id=req.openalex_id,
-            doi=req.doi,
-            title=req.title,
-            year=req.year,
-        )
-        if existing_id:
-            existing_id = resolve_paper_root_id(db, existing_id, strict=False)
-            prow = db.execute(
-                "SELECT status, rating, reading_status, added_from, added_at "
-                "FROM papers WHERE id = ?",
-                (existing_id,),
-            ).fetchone()
-            if prow:
-                prior = dict(prow)
-    except Exception:
-        prior = None
+    existing_id = resolve_existing_paper_id(
+        db,
+        openalex_id=req.openalex_id,
+        doi=req.doi,
+        title=req.title,
+        year=req.year,
+    )
+    if existing_id:
+        existing_id = resolve_paper_root_id(db, existing_id, strict=False)
+        prow = db.execute(
+            "SELECT status, rating, reading_status, added_from, added_at "
+            "FROM papers WHERE id = ?",
+            (existing_id,),
+        ).fetchone()
+        if prow:
+            prior = dict(prow)
 
     # Was the paper already in the target collection before this save? Needed
     # so Undo only removes memberships THIS save created. For a name that
@@ -391,6 +379,8 @@ def save_from_extension(
         "reading_status": row.get("reading_status"),
         "destination": destination,
         "match_source": row.get("match_source"),
+        # The OpenAlex failure the page's own metadata covered, or None.
+        "openalex_error": row.get("openalex_error"),
         "added_from": row.get("added_from"),
         "title": row.get("title"),
         # Token the connector echoes back to /undo to reverse this save.
@@ -419,7 +409,7 @@ class ExtensionLookupRequest(BaseModel):
 def _resolve_preview(req: "ExtensionLookupRequest") -> dict | None:
     """Upstream metadata resolve for the popup preview (None = no such work).
 
-    Interactive exception (owner decision E, 2026-11-08): it stays in the
+    Interactive exception: it stays in the
     request. No catch-all here: a provider failure reaches the app's handlers
     (SourceRequestError -> 502 naming the provider, network off -> 409), so the
     popup is not told "not found" when the answer was "OpenAlex is down". The

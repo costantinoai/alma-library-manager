@@ -6,16 +6,14 @@ every weight that reaches a score lives in
 :mod:`alma.application.discovery.ranker`, which is the one owner of importance.
 Callers turn a measurement into a score with ``ranker.rank_candidate``.
 
-Nine measured signals:
+Seven measured signals:
   1. source_relevance  — retrieval confidence from the channel that found the paper
-  2. topic_score       — overlap between paper topics and user preference profile
-  3. text_similarity   — semantic (embedding) or lexical (TF-IDF) text match
-  4. author_affinity   — overlap between paper authors and preferred authors
-  5. journal_affinity  — overlap between paper journal and preferred journals
-  6. recency_boost     — preference for recent publications
-  7. citation_quality  — citations for the paper's age (`core.scoring_math.impact_for_age`)
-  8. feedback_adj      — adjustment from explicit paper preference history
-  9. preference_affinity — accumulated swipe / rating feedback
+  2. text_similarity   — semantic (embedding) or lexical (TF-IDF) text match
+  3. journal_affinity  — overlap between paper journal and preferred journals
+  4. recency_boost     — preference for recent publications
+  5. citation_quality  — citations for the paper's age (`core.scoring_math.impact_for_age`)
+  6. feedback_adj      — adjustment from explicit paper preference history
+  7. preference_affinity — your verdicts carried to the paper's topics and authors
 
 plus the finer-grained atoms the ranker's families are actually built from
 (the three semantic similarity views, the three lexical views, citation-fabric
@@ -36,29 +34,30 @@ from alma.application.author_signal import build_discovery_author_affinity
 from alma.application.signal_projection import (
     ProjectedPaperSignals,
     cached_projected_paper_signals,
+    compute_paper_signal_map,
+    project_verdicts,
 )
 from alma.core import topics
 from alma.core.author_names import parse_author_names
 from alma.core.keywords import parse_keywords
 from alma.core.scoring_math import (
-    clamp as _clamp,
-)
-from alma.core.scoring_math import (
+    clamp,
     impact_for_age,
     log_prevalence_weights,
     paper_age_years,
+    seed_support_strength,
 )
 from alma.core.sql_helpers import (
     IN_ID_LIST,
     id_list,
+    is_missing_table,
     preference_evidence_sql,
     standalone_paper_sql,
-    taste_paper_sql,
 )
 from alma.core.time import utcnow
-from alma.core.utils import candidate_paper_id
+from alma.core.utils import candidate_paper_id, chunked
 from alma.discovery import similarity as sim_module
-from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
+from alma.discovery.defaults import read_discovery_settings
 from alma.services.feedback_substrate import get_preference_affinity_signal
 
 logger = logging.getLogger(__name__)
@@ -67,13 +66,6 @@ logger = logging.getLogger(__name__)
 # of "resembles what you rated up" are averaged (embedding view vs entity view).
 _PROJECTED_FEEDBACK_CAP = 0.6
 _FEEDBACK_SEMANTIC_SHARE = 0.6
-
-
-# Sentinel for `measure_candidate(topic_provider=...)`: distinguishes "caller
-# did not pass a provider → resolve lazily" from "caller explicitly passed
-# None → no provider available". Lets the hot loop hoist the subprocess-backed
-# `get_active_provider` out of the per-candidate path.
-_PROVIDER_UNSET = object()
 
 def author_affinity_keys(name: str) -> set[str]:
     """Return robust match keys for author affinity matching."""
@@ -98,13 +90,30 @@ def _pub_text(pub: dict) -> str:
 # ---------------------------------------------------------------------------
 
 def compute_centroid_from_ids(
-    conn: sqlite3.Connection, paper_ids: list[str]
+    conn: sqlite3.Connection,
+    paper_ids: list[str],
+    weights: dict[str, float] | None = None,
 ) -> Any | None:
-    """Compute average embedding from cached publication_embeddings rows.
+    """Average the cached embeddings of ``paper_ids``.
 
-    Only rows produced by the currently-active embedding model are
-    averaged; vectors from older models are ignored so the result
-    always has the active model's dimensionality.
+    Only rows produced by the currently-active embedding model are averaged;
+    vectors from older models are ignored so the result always has the active
+    model's dimensionality.
+
+    Parameters
+    ----------
+    conn : sqlite3.Connection
+        The database to read.
+    paper_ids : list of str
+        The papers whose vectors are averaged.
+    weights : dict of str to float, optional
+        A weight per paper id; each vector counts in proportion to it. Without
+        it every vector counts once.
+
+    Returns
+    -------
+    numpy.ndarray or None
+        The (weighted) mean vector, or None when no paper has a vector.
     """
     if not paper_ids:
         return None
@@ -113,7 +122,7 @@ def compute_centroid_from_ids(
     active_model = sim_module.get_active_embedding_model(conn)
     rows = conn.execute(
         f"""
-        SELECT pe.embedding
+        SELECT pe.paper_id, pe.embedding
         FROM publication_embeddings pe
         JOIN papers p ON p.id = pe.paper_id
         WHERE pe.model = ?
@@ -125,35 +134,31 @@ def compute_centroid_from_ids(
     if not rows:
         return None
     from alma.core.vector_blob import decode_vectors_uniform
-    matrix, _ = decode_vectors_uniform(r["embedding"] for r in rows)
+
+    matrix, kept = decode_vectors_uniform(r["embedding"] for r in rows)
     if matrix.size == 0:
         return None
-    return np.mean(matrix, axis=0)
+    if weights is None:
+        return np.mean(matrix, axis=0)
+    # A vector dropped while decoding drops its weight with it.
+    row_weights = [weights[str(r["paper_id"])] for r, keep in zip(rows, kept) if keep]
+    return np.average(matrix, axis=0, weights=row_weights)
 
 
 # ---------------------------------------------------------------------------
 # Preference profile
 # ---------------------------------------------------------------------------
 
-def load_settings(conn: sqlite3.Connection) -> dict[str, str]:
-    """Read discovery settings from DB, merged with defaults."""
-    kv: dict[str, str] = dict(DISCOVERY_SETTINGS_DEFAULTS)
-    try:
-        rows = conn.execute("SELECT key, value FROM discovery_settings").fetchall()
-        for r in rows:
-            kv[r["key"] if isinstance(r, sqlite3.Row) else r[0]] = (
-                r["value"] if isinstance(r, sqlite3.Row) else r[1]
-            )
-    except sqlite3.OperationalError:
-        pass
-    return kv
-
+#: Years over which the recency reading falls from 1 to 0. The Recency weight
+#: (`weights.recency_boost`) was measured at this window (ledger 109), so the
+#: window is a constant.
+RECENCY_WINDOW_YEARS = 10
 
 TITLE_FALLBACK_TOPIC_SCORE = 0.3
 """Weight given to a word plucked out of a title when nothing better exists."""
 
 TITLE_FALLBACK_MIN_WORD_LENGTH = 4
-"""Shorter tokens are function words; embedding them buys noise."""
+"""Shorter tokens are function words."""
 
 _TOPIC_TOKEN_STRIP = ".,;:!?()[]{}\"'"
 
@@ -162,30 +167,17 @@ def resolve_candidate_topics(
     candidate: dict,
     conn: sqlite3.Connection | None = None,
 ) -> list[dict]:
-    """THE topic terms a candidate will be SCORED on, in priority order.
+    """THE topic terms of a candidate, in priority order.
 
-    One owner, two callers, and that is the whole point. The scorer resolves
-    topics through three fallbacks — the candidate's own list, the stored
-    `publication_topics` rows, then tokens off the title/abstract — while the
-    refresh separately pre-warms the topic-embedding cache so the semantic
-    overlap does not pay one SPECTER2 forward per term.
-
-    Those two pieces of code used to derive the term list independently, and
-    they disagreed: the warm-up read only `candidate["topics"]`, so a candidate
-    with no curated topics fell through to ~80 title tokens that had never been
-    warmed, and `compute_topic_overlap` embedded each of them ONE AT A TIME.
-    Measured 2026-07-27: ~2.6 s per candidate, ~480 s to score a 185-candidate
-    deck. Task 19 F1 had already fixed this once for the curated-topic path; the
-    fallback path silently reintroduced it because the knowledge lived in two
-    places.
-
-    So the resolution lives here and both callers ask for it. A future fallback
-    can only be added in one place, and the warm-up gets it for free.
+    Three fallbacks: the candidate's own list, the stored
+    `publication_topics` rows, then tokens off the title/abstract. The
+    measurement reads them for the candidate's similarity text and for the
+    topic axis of the projected feedback, and the corpus measurement asks the
+    same owner, so the two cannot drift.
 
     Args:
         candidate: The merged candidate dict.
         conn: Open connection, when the stored-topics lookup should be tried.
-            Omit it in the warm-up pass, which works from candidate dicts only.
 
     Returns:
         ``[{"term": str, "score": float}, ...]``, possibly empty.
@@ -202,7 +194,9 @@ def resolve_candidate_topics(
                 (paper_id,),
             ).fetchall()
             topics = [{"term": r["term"], "score": r["score"]} for r in rows]
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
             topics = []
     if topics:
         return topics
@@ -215,6 +209,45 @@ def resolve_candidate_topics(
     ]
 
 
+def _paper_topic_terms(
+    conn: sqlite3.Connection, paper_ids: list[str]
+) -> dict[str, list[tuple[str, float | None]]]:
+    """Each paper's stored topics as ``(term, score)``, read in chunked ``IN`` lists.
+
+    The term is the topic's canonical name when it has one, else the stored
+    term, trimmed and lower-cased; blank terms are left out.
+
+    Parameters
+    ----------
+    conn : sqlite3.Connection
+        Open connection.
+    paper_ids : list of str
+        Paper ids; blanks and repeats are ignored.
+
+    Returns
+    -------
+    dict
+        ``{paper_id: [(term, score), ...]}`` for the papers that have topics.
+    """
+    wanted = sorted({paper_id for paper_id in paper_ids if paper_id})
+    out: dict[str, list[tuple[str, float | None]]] = {}
+    for chunk in chunked(wanted):
+        placeholders = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            "SELECT pt.paper_id, pt.term, pt.score, t.canonical_name "
+            "FROM publication_topics pt "
+            "LEFT JOIN topics t ON pt.topic_id = t.topic_id "
+            f"WHERE pt.paper_id IN ({placeholders})",
+            list(chunk),
+        ).fetchall()
+        for row in rows:
+            # The canonical name merges spellings of one topic; a blank term carries nothing.
+            term = (row["canonical_name"] or row["term"] or "").strip().lower()
+            if term:
+                out.setdefault(row["paper_id"], []).append((term, row["score"]))
+    return out
+
+
 def compute_preference_profile(
     conn: sqlite3.Connection,
     positive_pubs: list[dict],
@@ -222,6 +255,7 @@ def compute_preference_profile(
     settings: dict[str, str] | None = None,
     *,
     scope_paper_ids: set[str] | None = None,
+    verdicts: dict[str, float] | None = None,
 ) -> dict:
     """Compute a user preference profile from rated publications.
 
@@ -242,34 +276,32 @@ def compute_preference_profile(
     signal — is skipped, so a collection lens is not contaminated by topics
     and authors from the rest of the Library. ``None`` (the default) keeps the
     Library-wide behaviour used by the ``library_global`` lens.
+
+    ``verdicts`` makes the profile learn ONLY from the given verdicts (the
+    calibration passes none): the feedback centroid and the projected feedback
+    are built from these verdicts alone, and no author map is built. ``None``
+    (the default) reads every verdict in the database.
     """
     if settings is None:
-        settings = load_settings(conn)
+        settings = read_discovery_settings(conn)
 
     topic_weights: dict[str, float] = {}
     journal_affinity: dict[str, float] = {}
 
-    def _accumulate(pubs: list[dict], weight: float) -> None:
+    # Every rated paper's stored topics in one chunked read, not one query per paper.
+    rated_topics = _paper_topic_terms(
+        conn, [pub.get("id", "") for pub in (*positive_pubs, *negative_pubs)]
+    )
+
+    def _accumulate(pubs: list[dict], sign: float) -> None:
+        # Each document counts by its weight (a skipped paper less than a disliked one).
         for pub in pubs:
-            paper_id = pub.get("id", "")
-            if paper_id:
-                try:
-                    topic_rows = conn.execute(
-                        "SELECT pt.term, pt.score, t.canonical_name "
-                        "FROM publication_topics pt "
-                        "LEFT JOIN topics t ON pt.topic_id = t.topic_id "
-                        "WHERE pt.paper_id = ?",
-                        (paper_id,),
-                    ).fetchall()
-                    for tr in topic_rows:
-                        term = (tr["canonical_name"] or tr["term"] or "").strip().lower()
-                        if term:
-                            # 44.1: only the magic 0.5 → the shared default. NO
-                            # topic_relevance() here — its 0.1 floor/clamp is a
-                            # signal change gated on an A/B (task 10).
-                            topic_weights[term] = topic_weights.get(term, 0) + weight * (tr["score"] or topics.DEFAULT_TOPIC_SCORE)
-                except sqlite3.OperationalError:
-                    logger.warning("publication_topics table not available for preference profile")
+            weight = sign * sim_module.document_weight(pub)
+            for term, score in rated_topics.get(pub.get("id", ""), ()):
+                # 44.1: only the magic 0.5 → the shared default. NO
+                # topic_relevance() here — its 0.1 floor/clamp is a
+                # signal change gated on an A/B (task 10).
+                topic_weights[term] = topic_weights.get(term, 0) + weight * (score or topics.DEFAULT_TOPIC_SCORE)
 
             journal = (pub.get("journal") or "").strip().lower()
             if journal:
@@ -329,15 +361,14 @@ def compute_preference_profile(
         logger.debug("tags/publication_tags tables not available")
 
     # -- Followed-author background corpus priors --
-    # Followed authors contribute a weak, non-library prior. This expands
-    # ranking context without conflating the curated Library with the full
-    # monitored corpus. A collection-scoped lens deliberately skips it: the
-    # whole point of the collection scope is to keep the taste narrow, and a
-    # Library-wide monitored-corpus prior would reintroduce off-collection
-    # topics (exactly the contamination the scope is meant to remove).
-    try:
-        # A collection-scoped lens skips this Library-wide prior entirely.
-        if scope_paper_ids is None:
+    # Followed authors contribute a weak, non-library prior to the topic and
+    # venue weights. This expands ranking context without conflating the
+    # curated Library with the full monitored corpus. A collection-scoped lens
+    # skips both: the point of the scope is a narrow taste, and a Library-wide
+    # monitored-corpus prior would bring back off-collection topics and venues
+    # (exactly the contamination the scope is meant to remove).
+    if scope_paper_ids is None:
+        try:
             # Note: the join condition is `lower(...)` only, NOT `lower(trim(...))`.
             # The redundant `trim()` defeats the expression index
             # `idx_publication_authors_openalex_norm` and turned this query into a
@@ -366,34 +397,34 @@ def compute_preference_profile(
                 papers = int(row["papers"] or 0)
                 if term and max_bg_topic > 0:
                     topic_weights[term] = topic_weights.get(term, 0.0) + (0.22 * (papers / max_bg_topic))
-    except sqlite3.OperationalError:
-        logger.debug("followed-author background topic priors unavailable")
-
-    try:
-        bg_venue_rows = conn.execute(
-            f"""
-            SELECT p.journal, COUNT(DISTINCT p.id) AS papers
-            FROM papers p
-            JOIN publication_authors pa ON pa.paper_id = p.id
-            JOIN authors a ON lower(a.openalex_id) = lower(pa.openalex_id)
-            JOIN followed_authors fa ON fa.author_id = a.id
-            WHERE p.status <> 'library'
-              AND {preference_evidence_sql('p')}
-              AND {standalone_paper_sql('p')}
-              AND COALESCE(TRIM(p.journal), '') <> ''
-            GROUP BY lower(trim(p.journal)), p.journal
-            ORDER BY papers DESC, p.journal ASC
-            LIMIT 16
-            """
-        ).fetchall()
-        max_bg_venue = max((int(row["papers"] or 0) for row in bg_venue_rows), default=0)
-        for row in bg_venue_rows:
-            journal = str(row["journal"] or "").strip().lower()
-            papers = int(row["papers"] or 0)
-            if journal and max_bg_venue > 0:
-                journal_affinity[journal] = journal_affinity.get(journal, 0.0) + (0.18 * (papers / max_bg_venue))
-    except sqlite3.OperationalError:
-        logger.debug("followed-author background venue priors unavailable")
+            bg_venue_rows = conn.execute(
+                f"""
+                SELECT p.journal, COUNT(DISTINCT p.id) AS papers
+                FROM papers p
+                JOIN publication_authors pa ON pa.paper_id = p.id
+                JOIN authors a ON lower(a.openalex_id) = lower(pa.openalex_id)
+                JOIN followed_authors fa ON fa.author_id = a.id
+                WHERE p.status <> 'library'
+                  AND {preference_evidence_sql('p')}
+                  AND {standalone_paper_sql('p')}
+                  AND COALESCE(TRIM(p.journal), '') <> ''
+                GROUP BY lower(trim(p.journal)), p.journal
+                ORDER BY papers DESC, p.journal ASC
+                LIMIT 16
+                """
+            ).fetchall()
+            max_bg_venue = max((int(row["papers"] or 0) for row in bg_venue_rows), default=0)
+            for row in bg_venue_rows:
+                journal = str(row["journal"] or "").strip().lower()
+                papers = int(row["papers"] or 0)
+                if journal and max_bg_venue > 0:
+                    journal_affinity[journal] = journal_affinity.get(journal, 0.0) + (0.18 * (papers / max_bg_venue))
+        except sqlite3.OperationalError as exc:
+            # A store without the topic or author tables has no prior; any
+            # other store error must reach the refresh, not read as "no prior".
+            if not is_missing_table(exc):
+                raise
+            logger.warning("Followed-author background priors skipped: %s", exc)
 
     # -- Normalize accumulated weights to [0, 1] --
     # All three preference dictionaries (topic, author, journal) now go
@@ -409,45 +440,30 @@ def compute_preference_profile(
     topic_weights = log_prevalence_weights(topic_weights)
     journal_affinity = log_prevalence_weights(journal_affinity)
 
-    # Author affinity is the canonical author signal (one definition, shared
-    # with the Authors page, suggestions, and rankings — see
-    # `alma.application.author_signal`). We take its STABLE preference
-    # (library + rating + embedding similarity + neighborhood); the volatile
-    # interaction component keeps flowing through `_projected_feedback_adjustment`
-    # / `_dismissal_cluster_penalty` below, so the two never double-count the
-    # same feedback. This replaces the old name-prevalence count and gives the
-    # ranker embedding-similarity-aware author affinity for free.
-    author_affinity = build_discovery_author_affinity(conn)
-    followed_author_ids: set[str] = set()
-    followed_author_names: set[str] = set()
-    for row in conn.execute(
-        """
-        SELECT a.openalex_id, a.name
-        FROM followed_authors fa
-        JOIN authors a ON a.id = fa.author_id
-        """
-    ).fetchall():
-        author_id = str(row["openalex_id"] or "").strip().lower()
-        author_name = " ".join(str(row["name"] or "").lower().split())
-        if author_id:
-            followed_author_ids.add(author_id)
-        if author_name:
-            followed_author_names.add(author_name)
+    # The canonical author signal (`alma.application.author_signal`), keyed by
+    # name. No score reads it: the Discovery card's "shares authors with your
+    # library" evidence (`scoring_loop`) names the authors it holds. A profile
+    # scoped to given verdicts (the calibration) shows no card, so it builds none.
+    author_affinity = build_discovery_author_affinity(conn) if verdicts is None else {}
 
-    # -- Feedback centroids from past recommendations --
+    # -- Feedback centroid from the papers you rated up --
     # Structured per-author / per-topic / per-venue / per-keyword / per-tag
-    # signal flows through `load_projected_paper_signals` instead — the
+    # signal flows through `cached_projected_paper_signals` instead — the
     # `_incorporate_feedback` now produces only the positive embedding
     # centroid. Explicit negative preference stays in the structured
     # projection; visibility-only dismissals never enter either path.
-    feedback_pos_centroid, feedback_neg_centroid = _incorporate_feedback(conn, settings)
-    projected_feedback = cached_projected_paper_signals(conn)
+    if verdicts is None:
+        feedback_pos_centroid, feedback_neg_centroid = _incorporate_feedback(
+            conn, compute_paper_signal_map(conn)
+        )
+        projected_feedback = cached_projected_paper_signals(conn)
+    else:
+        feedback_pos_centroid, feedback_neg_centroid = _incorporate_feedback(conn, verdicts)
+        projected_feedback = project_verdicts(conn, verdicts)
 
     return {
         "topic_weights": topic_weights,
         "author_affinity": author_affinity,
-        "followed_author_ids": followed_author_ids,
-        "followed_author_names": followed_author_names,
         "journal_affinity": journal_affinity,
         "feedback_positive_centroid": feedback_pos_centroid,
         "feedback_negative_centroid": feedback_neg_centroid,
@@ -455,67 +471,42 @@ def compute_preference_profile(
     }
 
 
-def _normalize_weights(weights: dict[str, float]) -> dict[str, float]:
-    """Scale weight dict so the maximum absolute value is 1.0.
-
-    Preserves relative rankings and sign (for negative weights from
-    dismissed papers). Returns empty dict unchanged.
-    """
-    if not weights:
-        return weights
-    max_abs = max(abs(v) for v in weights.values())
-    if max_abs <= 0:
-        return weights
-    return {k: v / max_abs for k, v in weights.items()}
-
-
-
-
 def _incorporate_feedback(
-    conn: sqlite3.Connection, settings: dict[str, str]
+    conn: sqlite3.Connection, verdicts: dict[str, float]
 ) -> tuple[Any, Any]:
-    """Build the positive semantic centroid from recommendation feedback.
+    """Build the positive semantic centroid from the papers you rated up.
 
-    The centroid averages cached active-model embeddings of the recommended
-    papers that teach ALMa today (`taste_paper_sql`: saved, or rated up and
-    not rejected), so a paper saved from Discovery and later removed stops
-    counting (D3) although its recommendation row keeps `user_action='save'`.
-    Explicit negative preference flows through the canonical
-    structured projection (ratings + feedback events); a visibility-only
-    dismiss must never become a global negative centroid. The positive
-    centroid feeds `measure_candidate`'s `feedback_adj` via cosine similarity.
-    Structured signal (authors / topics / venues / keywords / tags) flows
-    through `signal_projection` instead — see
-    `load_projected_paper_signals`. The legacy
-    title-word + comma-split-author fallback that used to live here
-    has been removed: it was a coarse last-resort path, the structured
-    projection layer covers the same ground far more accurately, and
-    keeping a fallback that reads `recommendations.title` produced
-    spurious matches on common stopword-like tokens.
+    The papers are those of ``verdicts`` whose verdict is positive: every
+    standalone paper's (:func:`compute_paper_signal_map`, the one resolver),
+    wherever it was given. A Like from the
+    Library or the Feed counts as much as one from Discovery. Each vector is weighted by its verdict, so a 5-star paper
+    (1.0) weighs twice a 4-star one (0.5). A paper you removed carries a
+    negative verdict (D3), so it is not here. The centroid feeds
+    `measure_candidate`'s `feedback_adj` via cosine similarity.
+
+    Explicit negative preference flows through the structured projection
+    (`cached_projected_paper_signals`) and the negative taste documents; a
+    visibility-only dismiss must never become a global negative centroid, so
+    the second value is always None.
+
+    Parameters
+    ----------
+    conn : sqlite3.Connection
+        The database to read.
+    verdicts : dict of str to float
+        Paper id to its current verdict.
+
+    Returns
+    -------
+    tuple
+        The positive centroid (None without a positive verdict that has a
+        vector) and None.
     """
-    liked_paper_ids: list[str] = []
-    try:
-        rows = conn.execute(
-            f"""SELECT r.paper_id, r.user_action
-               FROM recommendations r
-               JOIN papers p ON p.id = r.paper_id
-               WHERE {taste_paper_sql('p')}
-                 AND {standalone_paper_sql('p')}"""
-        ).fetchall()
-    except sqlite3.OperationalError:
-        logger.warning("recommendations table not available for feedback incorporation")
-        return None, None
-
-    for row in rows:
-        paper_id = row["paper_id"] or ""
-        if not paper_id:
-            continue
-        liked_paper_ids.append(paper_id)
-
+    positive = {paper_id: value for paper_id, value in verdicts.items() if value > 0.0}
     pos_centroid = None
-    if liked_paper_ids:
+    if positive:
         try:
-            pos_centroid = compute_centroid_from_ids(conn, liked_paper_ids)
+            pos_centroid = compute_centroid_from_ids(conn, list(positive), weights=positive)
         except Exception as exc:
             logger.warning("Failed to compute positive feedback centroid: %s", exc)
     return pos_centroid, None
@@ -524,6 +515,11 @@ def _incorporate_feedback(
 # ---------------------------------------------------------------------------
 # Candidate measurement
 # ---------------------------------------------------------------------------
+
+def _has_rows(examples) -> bool:
+    """Whether an exemplar collection (a list or an array) holds at least one row."""
+    return examples is not None and len(examples) > 0
+
 
 def measure_candidate(
     candidate: dict,
@@ -541,9 +537,7 @@ def measure_candidate(
     positive_example_embeddings=None,
     negative_example_embeddings=None,
     precomputed_lexical_details: dict[str, float] | None = None,
-    user_topic_embeddings: dict[str, Any] | None = None,
     preloaded_preference_profile: dict[str, Any] | None = None,
-    topic_provider: Any = _PROVIDER_UNSET,
     citation_fabric: dict[str, Any] | None = None,
     calibration: Any = None,
 ) -> dict[str, Any]:
@@ -554,32 +548,16 @@ def measure_candidate(
     the two apart is what stops a second, competing formula from growing here:
     a caller that wants a number has to go through the ranker to get one.
 
-    ``topic_provider`` lets a hot-loop caller (the lens-refresh scoring
-    loop) pass the embedding provider it already resolved once, so we
-    don't re-run ``get_active_provider`` (a subprocess env-probe) per
-    candidate. Defaults to the sentinel ``_PROVIDER_UNSET`` → resolve
-    lazily, preserving the legacy behaviour for ad-hoc / test callers.
-
     Returns:
-        The breakdown dict: nine ``{"value": …}`` signal entries plus the
+        The breakdown dict: seven ``{"value": …}`` signal entries plus the
         raw atoms and provenance the ranker and the UI read.
     """
     if settings is None:
-        settings = load_settings(conn)
-
-    # Resolve the provider once for this call (or reuse the hoisted one).
-    if topic_provider is _PROVIDER_UNSET:
-        try:
-            from alma.ai.providers import get_active_provider
-            _scoring_provider = get_active_provider(conn)
-        except Exception:
-            _scoring_provider = None
-    else:
-        _scoring_provider = topic_provider
+        settings = read_discovery_settings(conn)
 
     now = utcnow()
     current_year = now.year
-    recency_window = int(settings.get("limits.recency_window_years", "10"))
+    recency_window = RECENCY_WINDOW_YEARS
 
     # -- 1. Source relevance --
     source_relevance = float(candidate.get("source_relevance", candidate.get("score", 0.5)))
@@ -593,38 +571,11 @@ def measure_candidate(
 
     _calibration = calibration if calibration is not None else UNCALIBRATED
 
-    # -- 2. Topic score --
+    # The paper's topic terms: part of its similarity text, and the topic axis
+    # of the projected feedback.
     paper_topics = resolve_candidate_topics(candidate, conn)
 
-    topic_score = (
-        sim_module.compute_topic_overlap(
-            preference_profile.get("topic_weights", {}), paper_topics,
-            conn=conn,
-            user_topic_embeddings=user_topic_embeddings,
-            provider=_scoring_provider,
-        )
-        if paper_topics
-        else 0.0
-    )
-    topic_score = (topic_score + 1.0) / 2.0  # Normalize [-1,1] → [0,1]
-
-    topic_match_mode = "none"
-    if paper_topics:
-        try:
-            topic_match_mode = "semantic" if _scoring_provider is not None else "keyword"
-        except Exception as exc:
-            # Loud-on-degrade: a failed provider lookup silently dropped
-            # the user from semantic to keyword matching. The score
-            # downgrade is invisible without this log; users wondering
-            # why their semantic discovery quality dropped can find the
-            # cause in the backend logs instead of guessing.
-            logger.warning(
-                "Topic-match provider lookup failed; falling back to keyword-only mode: %s",
-                exc,
-            )
-            topic_match_mode = "keyword"
-
-    # -- 3. Text similarity --
+    # -- 2. Text similarity --
     text_similarity = 0.0
     text_similarity_mode = "none"
     semantic_similarity_raw = 0.0
@@ -677,10 +628,14 @@ def measure_candidate(
         else 0.0
     )
 
+    # Lexical similarity is measured only against a fitted profile (positive
+    # texts); text alone measures nothing.
+    lexical_measured = False
     if precomputed_lexical_details is not None:
         # Use batch-precomputed results (avoids per-candidate transform overhead)
         lexical_details = precomputed_lexical_details
         lexical_similarity_raw = float(lexical_details.get("raw_score") or 0.0)
+        lexical_measured = True
     elif candidate_text.strip() and positive_texts:
         try:
             lexical_details = sim_module.compute_lexical_similarity_details(
@@ -690,6 +645,7 @@ def measure_candidate(
                 profile=lexical_profile,
             )
             lexical_similarity_raw = float(lexical_details.get("raw_score") or 0.0)
+            lexical_measured = True
         except Exception as exc:
             logger.debug("Lexical similarity failed: %s", exc)
             lexical_similarity_raw = 0.0
@@ -726,9 +682,9 @@ def measure_candidate(
             semantic_blend_weight -= 0.06
         if lexical_term_support >= 0.18 or lexical_word_support >= 0.16:
             semantic_blend_weight -= 0.08
-        semantic_blend_weight = _clamp(semantic_blend_weight, 0.56, 0.80)
+        semantic_blend_weight = clamp(semantic_blend_weight, 0.56, 0.80)
         lexical_blend_weight = 1.0 - semantic_blend_weight
-        text_similarity = _clamp(
+        text_similarity = clamp(
             (semantic_similarity * semantic_blend_weight) + (lexical_similarity * lexical_blend_weight),
             0.0,
             1.0,
@@ -741,39 +697,15 @@ def measure_candidate(
         text_similarity = lexical_similarity
         text_similarity_mode = "lexical"
 
-    # -- 4. Author affinity --
-    author_score = 0.0
-    author_affinity_values: list[float] = []
+    # The author string, for the author axes of the projected feedback.
     authors_str = (candidate.get("authors") or "").strip()
-    affinity = preference_profile.get("author_affinity", {})
-    if authors_str:
-        parts = parse_author_names(authors_str)
-        for name in parts:
-            value = 0.0
-            for key in author_affinity_keys(name):
-                if key in affinity:
-                    value = float(affinity[key])
-                    break
-            author_affinity_values.append(value)
-            author_score += value
-        if parts:
-            author_score = min(1.0, max(0.0, author_score / max(len(parts), 1)))
-    candidate_author_ids = set(_candidate_author_ids(candidate))
-    candidate_author_names = {
-        " ".join(name.lower().split()) for name in parse_author_names(authors_str)
-    }
-    followed_author_match = bool(
-        candidate_author_ids & set(preference_profile.get("followed_author_ids") or ())
-        or candidate_author_names
-        & set(preference_profile.get("followed_author_names") or ())
-    )
 
-    # -- 5. Journal affinity --
+    # -- 3. Journal affinity --
     journal = (candidate.get("journal") or "").strip().lower()
     j_affinity = preference_profile.get("journal_affinity", {})
     journal_score = min(1.0, max(0.0, j_affinity.get(journal, 0))) if journal else 0.0
 
-    # -- 6. Recency boost --
+    # -- 4. Recency boost --
     # Resolve the candidate's year. External-lane candidates often
     # arrive with `year=None` because the merge step drops the int but
     # keeps the ISO `publication_date` — fall back to the date string
@@ -805,7 +737,7 @@ def measure_candidate(
     else:
         recency = 0.0
 
-    # -- 7. Citation quality --
+    # -- 5. Citation quality --
     cited_by_count = candidate.get("cited_by_count", 0) or 0
     try:
         cited_by_count = int(cited_by_count)
@@ -828,7 +760,7 @@ def measure_candidate(
         paper_age_years(year_value, candidate.get("publication_date"), now),
     )
 
-    # -- 8. Feedback adjustment --
+    # -- 6. Feedback adjustment --
     # Two complementary inputs:
     #   1. Semantic centroid similarity — cosine of the candidate's
     #      embedding against the average liked paper centroid. Explicit
@@ -849,7 +781,7 @@ def measure_candidate(
         authors_str,
         preference_profile.get("projected_feedback"),
     )
-    projected_adj = _clamp(
+    projected_adj = clamp(
         (0.65 * projected_axes["paper"])
         + (0.55 * projected_axes["semantic_neighbor"])
         + (0.45 * projected_axes["citation_neighbor"])
@@ -892,14 +824,12 @@ def measure_candidate(
     feedback_adj = max(-1.0, min(1.0, feedback_adj))
     feedback_adj_norm = (feedback_adj + 1.0) / 2.0  # Shift to [0, 1]
 
-    # -- 9. Preference affinity --
+    # -- 7. Preference affinity --
     pref_affinity_raw = 0.0
     try:
-        # D-AUDIT-10a (2026-04-24): prefer the caller-supplied preload
-        # so we don't re-issue the 4-round-trip DB query per candidate
-        # inside the scoring loop. Outside the refresh loop (tests,
-        # ad-hoc scoring) callers omit `preloaded_preference_profile`
-        # and the legacy path runs.
+        # The scoring loop passes its preload, so no candidate reads the
+        # database here; a caller outside the loop omits it and the maps are
+        # read for this one call.
         pref_affinity_raw = get_preference_affinity_signal(
             conn, candidate, preloaded=preloaded_preference_profile,
         )
@@ -911,18 +841,16 @@ def measure_candidate(
     # strength vs the loved/saved set, precomputed in the orchestrator. Missing
     # (cold start / no local paper) → 0, so the channel simply doesn't fire. --
     cf = citation_fabric or {}
-    coupling_strength = max(0.0, min(1.0, float(cf.get("coupling_strength") or 0.0)))
-    cocitation_strength = max(0.0, min(1.0, float(cf.get("cocitation_strength") or 0.0)))
+    coupling_strength = clamp(float(cf.get("coupling_strength") or 0.0), 0.0, 1.0)
+    cocitation_strength = clamp(float(cf.get("cocitation_strength") or 0.0), 0.0, 1.0)
 
-    # -- The nine measured signals. Values only: this function MEASURES, it does
+    # -- The seven measured signals. Values only: this function MEASURES, it does
     # not combine. `alma.application.discovery.ranker` owns every weight that
     # reaches a score, so there is exactly one place where importance is
     # decided. --
     values = {
         "source_relevance": source_relevance,
-        "topic_score": topic_score,
         "text_similarity": text_similarity,
-        "author_affinity": author_score,
         "journal_affinity": journal_score,
         "recency_boost": recency,
         "citation_quality": citation_quality,
@@ -961,25 +889,22 @@ def measure_candidate(
     breakdown["text_similarity_semantic_weight"] = round(float(semantic_blend_weight), 3)
     breakdown["text_similarity_lexical_weight"] = round(float(lexical_blend_weight), 3)
     breakdown["candidate_embedding_ready"] = bool(semantic_details.get("candidate_embedding_ready"))
-    breakdown["topic_match_mode"] = topic_match_mode
+    # Which similarity atoms were measured against real lens evidence: a vector
+    # or a text compared with nothing is unknown, not a measured zero.
+    vector_ready = breakdown["candidate_embedding_ready"]
+    breakdown["semantic_centroid_available"] = vector_ready and positive_centroid is not None
+    breakdown["semantic_exemplar_available"] = vector_ready and _has_rows(
+        positive_example_embeddings
+    )
+    breakdown["semantic_negative_available"] = vector_ready and (
+        negative_centroid is not None or _has_rows(negative_example_embeddings)
+    )
+    breakdown["lexical_available"] = lexical_measured
+    breakdown["lexical_negative_available"] = lexical_measured and bool(negative_texts)
     breakdown["projected_feedback_raw"] = round(float(projected_adj or 0.0), 4)
     breakdown["projected_feedback_axes_raw"] = {
         key: round(float(value), 6)
         for key, value in projected_axes.items()
-    }
-    breakdown["author_affinity_atoms"] = {
-        "max": round(max(author_affinity_values, default=0.0), 6),
-        "mean": round(
-            sum(author_affinity_values) / max(1, len(author_affinity_values)), 6
-        ),
-        "first": round(author_affinity_values[0], 6)
-        if author_affinity_values
-        else 0.0,
-        "last": round(author_affinity_values[-1], 6)
-        if author_affinity_values
-        else 0.0,
-        "followed": 1.0 if followed_author_match else 0.0,
-        "evidence_count": len(author_affinity_values),
     }
     # Citation-fabric provenance (task 47 §7): the two [0,1] strengths and —
     # when a channel fired — the raw count + the single best-matching
@@ -988,6 +913,11 @@ def measure_candidate(
     # papers"). Strengths are always emitted; counts/partners only when non-zero.
     breakdown["coupling_strength"] = round(coupling_strength, 4)
     breakdown["cocitation_strength"] = round(cocitation_strength, 4)
+    # Seed support only when the fabric could observe it: absent means
+    # unavailable, never a zero.
+    if "seed_support_count" in cf:
+        breakdown["seed_support_count"] = int(cf["seed_support_count"] or 0)
+        breakdown["seed_support"] = round(seed_support_strength(breakdown["seed_support_count"]), 6)
     if cf.get("coupling_count"):
         breakdown["coupling_count"] = int(cf.get("coupling_count") or 0)
         if cf.get("coupling_partner_id"):
@@ -1061,7 +991,7 @@ def _projected_feedback_axes(
             topic_strength = topics.DEFAULT_TOPIC_SCORE
         add(
             "topic",
-            _clamp(topic_strength, 0.1, 1.0)
+            clamp(topic_strength, 0.1, 1.0)
             * float(projected.topic.get(term, 0.0)),
         )
 

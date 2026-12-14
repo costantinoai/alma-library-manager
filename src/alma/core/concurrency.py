@@ -70,11 +70,6 @@ def enter_job_fanout(operation_key: str | None) -> Iterator[None]:
         _job_fanout_budget.reset(token)
 
 
-def current_fanout_budget() -> int | None:
-    """The active per-job fan-out budget, or None on the interactive path."""
-    return _job_fanout_budget.get()
-
-
 def bounded_max_workers(requested: int) -> int:
     """Clamp a requested pool width to the running job's fan-out budget.
 

@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from alma.core.author_identity import author_operation_key, canonical_author_oid
-from alma.core.sql_helpers import standalone_paper_sql, table_exists
+from alma.core.sql_helpers import is_missing_table, standalone_paper_sql, table_exists
 from alma.core.time import utcnow
 from alma.core.utils import normalize_openalex_id
 
@@ -24,6 +24,23 @@ _AUTHOR_BACKFILL_STALE_AFTER_DAYS = 120
 _AUTHOR_BACKFILL_MIN_EXPECTED = 5
 _AUTHOR_BACKFILL_EXPECTED_RATIO = 0.20
 
+# Why an author's historical corpus is kept current. A followed author is kept
+# because the user follows them; a Library author because they wrote a paper
+# the user saved, without being followed. The scope changes one thing: the
+# follow action builds a followed author's first corpus, while nothing builds a
+# Library author's first corpus except the upkeep sweep.
+UPKEEP_FOLLOWED = "followed"
+UPKEEP_LIBRARY = "library"
+
+# A Library author (named on saved papers, not followed) is kept current like a
+# followed author once they are named on at least this many saved, first-class
+# papers. The other Library authors are not kept current, and Health says how
+# many they are.
+LIBRARY_UPKEEP_MIN_SAVED_PAPERS = 3
+
+# Why a row made while canonicalizing followed_authors exists.
+_CANONICALIZATION_REASON = "Created from followed_authors canonicalization"
+
 
 def _parse_iso_datetime(value: object) -> datetime | None:
     text = str(value or "").strip()
@@ -31,7 +48,9 @@ def _parse_iso_datetime(value: object) -> datetime | None:
         return None
     try:
         return datetime.fromisoformat(text)
-    except Exception:
+    except ValueError:
+        # A stored timestamp that is not ISO reads as unknown (no age, not stale).
+        logger.warning("Followed-author timestamp unreadable, read as unknown: %r", text)
         return None
 
 
@@ -41,14 +60,16 @@ def _insert_author_row(
     author_id: str,
     name: str,
     openalex_id: str | None = None,
+    author_type: str = "followed",
+    reason: str = _CANONICALIZATION_REASON,
 ) -> None:
     payload: dict[str, object] = {
         "id": author_id,
         "name": name,
-        "author_type": "followed",
+        "author_type": author_type,
         "added_at": utcnow().isoformat(),
         "id_resolution_status": "resolved_manual" if openalex_id else "unresolved",
-        "id_resolution_reason": "Created from followed_authors canonicalization",
+        "id_resolution_reason": reason,
         "id_resolution_updated_at": utcnow().isoformat(),
     }
     if openalex_id:
@@ -68,8 +89,14 @@ def resolve_canonical_author_id(
     *,
     create_if_missing: bool = False,
     fallback_name: str | None = None,
+    author_type: str = "followed",
+    creation_reason: str = _CANONICALIZATION_REASON,
 ) -> str | None:
-    """Resolve any author reference to the canonical ``authors.id`` contract."""
+    """Resolve any author reference to the canonical ``authors.id`` contract.
+
+    With ``create_if_missing``, a reference no row holds gets a new row of
+    ``author_type`` whose ``id_resolution_reason`` is ``creation_reason``.
+    """
     if not table_exists(db, "authors"):
         return str(author_ref or "").strip() or None
 
@@ -94,7 +121,9 @@ def resolve_canonical_author_id(
         ).fetchone()
         if row:
             return str(row["id"] if isinstance(row, sqlite3.Row) else row[0])
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return raw
 
     normalized_oa = normalize_openalex_id(raw)
@@ -117,11 +146,117 @@ def resolve_canonical_author_id(
             author_id=canonical_id,
             name=name,
             openalex_id=normalized_oa or None,
+            author_type=author_type,
+            reason=creation_reason,
         )
     except Exception as exc:
         logger.warning("Failed to create canonical author row for '%s': %s", raw, exc)
         return None
     return canonical_id
+
+
+def library_author_identities_sql() -> str:
+    """SELECT of every OpenAlex identity named on a saved, first-class Library paper.
+
+    Each row is ``(author_oid, saved_papers, name, followed)``: the lower-cased
+    OpenAlex id, the number of saved papers that name it, one display name from
+    those authorships, and 1 when a followed author row holds the identity.
+    Saved means ``papers.status = 'library'``; first-class means not a dedup
+    twin, a part-of child or a component (``standalone_paper_sql``).
+    """
+    # The alias is `author_oid`, never `oid`: in SQLite `oid` names the rowid.
+    return f"""
+        SELECT lower(trim(pa.openalex_id)) AS author_oid,
+               COUNT(DISTINCT p.id) AS saved_papers,
+               MIN(pa.display_name) AS name,
+               lower(trim(pa.openalex_id)) IN (
+                   SELECT lower(trim(fa_a.openalex_id))
+                   FROM authors fa_a
+                   JOIN followed_authors fa ON fa.author_id = fa_a.id
+                   WHERE COALESCE(TRIM(fa_a.openalex_id), '') <> ''
+               ) AS followed
+        FROM publication_authors pa
+        JOIN papers p ON p.id = pa.paper_id
+        WHERE p.status = 'library'
+          AND {standalone_paper_sql('p')}
+          AND COALESCE(TRIM(pa.openalex_id), '') <> ''
+        GROUP BY author_oid
+    """
+
+
+def library_upkeep_identities_sql() -> str:
+    """SELECT ``(author_oid, name)`` of the Library authors kept current.
+
+    Not followed, and named on at least ``LIBRARY_UPKEEP_MIN_SAVED_PAPERS``
+    saved, first-class papers. Followed authors are kept current as followed.
+    """
+    return f"""
+        SELECT author_oid, name FROM ({library_author_identities_sql()})
+        WHERE NOT followed AND saved_papers >= {int(LIBRARY_UPKEEP_MIN_SAVED_PAPERS)}
+    """
+
+
+def count_library_authors_not_kept_current(db: sqlite3.Connection) -> int:
+    """How many Library authors the upkeep leaves out: not followed, below the threshold."""
+    row = db.execute(
+        f"""
+        SELECT COUNT(*) FROM ({library_author_identities_sql()})
+        WHERE NOT followed AND saved_papers < {int(LIBRARY_UPKEEP_MIN_SAVED_PAPERS)}
+        """
+    ).fetchone()
+    return int(row[0] or 0)
+
+
+def library_not_kept_current_text(count: int) -> str:
+    """The one sentence Health and Activity use for the Library authors left out."""
+    return (
+        f"{count} Library authors are not kept current: only followed authors and "
+        f"Library authors with {int(LIBRARY_UPKEEP_MIN_SAVED_PAPERS)}+ saved papers are."
+    )
+
+
+def library_authors_missing_rows(db: sqlite3.Connection) -> list[tuple[str, str]]:
+    """The kept-current Library identities no ``authors`` row holds yet. A read.
+
+    Returns ``(openalex_id, name)`` pairs. A row in any status counts as held,
+    so an author the user removed is never brought back.
+    """
+    rows = db.execute(
+        f"""
+        SELECT author_oid, name FROM ({library_upkeep_identities_sql()})
+        WHERE author_oid NOT IN (
+            SELECT lower(trim(openalex_id)) FROM authors
+            WHERE COALESCE(TRIM(openalex_id), '') <> ''
+        )
+        ORDER BY author_oid
+        """
+    ).fetchall()
+    return [(str(r[0]), str(r[1] or "").strip()) for r in rows]
+
+
+def create_library_author_rows(db: sqlite3.Connection, identities: list[tuple[str, str]]) -> int:
+    """Give each kept-current Library identity a background ``authors`` row.
+
+    The write step after ``library_authors_missing_rows``: the caller holds the
+    write section. Each row goes through ``resolve_canonical_author_id``, which
+    looks the identity up again, so a row another writer made since the read is
+    reused, not doubled. Returns the number of identities handled; a row that
+    cannot be written raises.
+    """
+    for openalex_id, name in identities:
+        author_id = resolve_canonical_author_id(
+            db,
+            openalex_id,
+            create_if_missing=True,
+            fallback_name=name or None,
+            author_type="background",
+            creation_reason=(
+                f"Library author: named on {int(LIBRARY_UPKEEP_MIN_SAVED_PAPERS)}+ saved papers"
+            ),
+        )
+        if not author_id:
+            raise RuntimeError(f"No authors row could be written for Library author {openalex_id}")
+    return len(identities)
 
 
 def ensure_followed_author_contract(db: sqlite3.Connection) -> int:
@@ -339,7 +474,7 @@ def schedule_followed_author_historical_backfill(
         return None
 
     from alma.api.deps import open_db_connection
-    from alma.api.scheduler import activity_envelope, add_job_log
+    from alma.api.scheduler import activity_envelope, add_job_log, settle_stray_write
     from alma.core.job_envelope import start_or_join
 
     def _runner(job_id: str) -> dict:
@@ -366,7 +501,9 @@ def schedule_followed_author_historical_backfill(
                 step="history_backfill_done",
                 data=result,
             )
-            conn.commit()
+            # The refresh commits its own write sections; anything it left
+            # unsaved is saved here and reported in the job's log.
+            settle_stray_write(conn, job_id, after="the author refresh")
             return result
         finally:
             conn.close()
@@ -449,155 +586,10 @@ def queue_follow_ons(
         return None
 
 
-def get_followed_author_backfill_status(
-    db: sqlite3.Connection,
-    author_id: str,
-    *,
-    background_publications: int | None = None,
-    library_publications: int | None = None,
-    works_count: int | None = None,
-) -> dict[str, Any]:
-    """Return freshness and maintenance status for a followed-author corpus."""
-    author_key = str(author_id or "").strip()
-    base = {
-        "author_id": author_key,
-        "is_followed": False,
-        "state": "not_followed",
-        "stale": False,
-        "thin": False,
-        "background_publications": int(background_publications or 0),
-        "works_count": int(works_count or 0),
-        "coverage_ratio": None,
-        "expected_background_floor": 0,
-        "last_job_id": None,
-        "last_status": None,
-        "last_started_at": None,
-        "last_finished_at": None,
-        "last_success_at": None,
-        "last_error": None,
-        "age_days": None,
-        "detail": "Author is not currently followed.",
-        "recent_runs": [],
-    }
-    if not author_key or not table_exists(db, "followed_authors"):
-        return base
-
-    followed_row = db.execute(
-        "SELECT 1 FROM followed_authors WHERE author_id = ? LIMIT 1",
-        (author_key,),
-    ).fetchone()
-    if not followed_row:
-        return base
-
-    background_count = int(background_publications or 0)
-    if background_publications is None and table_exists(db, "publication_authors"):
-        try:
-            row = db.execute(
-                f"""
-                SELECT COUNT(DISTINCT p.id) AS c
-                FROM papers p
-                JOIN publication_authors pa ON pa.paper_id = p.id
-                JOIN authors a ON lower(a.openalex_id) = lower(pa.openalex_id)
-                WHERE a.id = ?
-                  AND p.status <> 'library'
-                  AND {standalone_paper_sql('p')}
-                """,
-                (author_key,),
-            ).fetchone()
-            background_count = int((row["c"] if row else 0) or 0)
-        except sqlite3.OperationalError:
-            background_count = int(background_publications or 0)
-
-    library_count = int(library_publications or 0)
-    if library_publications is None and table_exists(db, "publication_authors"):
-        try:
-            row = db.execute(
-                f"""
-                SELECT COUNT(DISTINCT p.id) AS c
-                FROM papers p
-                JOIN publication_authors pa ON pa.paper_id = p.id
-                JOIN authors a ON lower(a.openalex_id) = lower(pa.openalex_id)
-                WHERE a.id = ?
-                  AND p.status = 'library'
-                  AND {standalone_paper_sql('p')}
-                """,
-                (author_key,),
-            ).fetchone()
-            library_count = int((row["c"] if row else 0) or 0)
-        except sqlite3.OperationalError:
-            library_count = 0
-
-    total_works = int(works_count or 0)
-    if works_count is None and table_exists(db, "authors"):
-        try:
-            row = db.execute(
-                "SELECT COALESCE(works_count, 0) AS works_count FROM authors WHERE id = ?",
-                (author_key,),
-            ).fetchone()
-            total_works = int((row["works_count"] if row else 0) or 0)
-        except sqlite3.OperationalError:
-            total_works = int(works_count or 0)
-
-    rows: list[sqlite3.Row] = []
-    if table_exists(db, "operation_status"):
-        try:
-            rows = db.execute(
-                """
-                SELECT
-                    job_id,
-                    status,
-                    message,
-                    error,
-                    started_at,
-                    finished_at,
-                    updated_at,
-                    operation_key,
-                    trigger_source
-                FROM operation_status
-                WHERE (operation_key = 'authors.history_backfill' AND current_author = ?)
-                   OR operation_key = ?
-                ORDER BY COALESCE(finished_at, updated_at, started_at) DESC
-                LIMIT 8
-                """,
-                (author_key, author_operation_key("deep_refresh", author_key)),
-            ).fetchall()
-        except sqlite3.OperationalError:
-            rows = []
-
-    return _backfill_status_from_inputs(
-        author_key=author_key,
-        is_followed=True,
-        background_count=background_count,
-        library_count=library_count,
-        total_works=total_works,
-        operation_rows=rows,
-        monitor_last_pull_at=_monitor_last_pull_at(db, author_key),
-    )
-
-
-def _monitor_last_pull_at(db: sqlite3.Connection, author_id: str) -> str | None:
-    """Newest successful feed-monitor pull for this author, or None."""
-    if not table_exists(db, "feed_monitors"):
-        return None
-    try:
-        row = db.execute(
-            """
-            SELECT MAX(last_success_at) AS t
-            FROM feed_monitors
-            WHERE author_id = ? AND monitor_type = 'author'
-            """,
-            (author_id,),
-        ).fetchone()
-    except sqlite3.OperationalError:
-        return None
-    value = str((row["t"] if row else "") or "").strip()
-    return value or None
-
-
 def _backfill_status_from_inputs(
     *,
     author_key: str,
-    is_followed: bool,
+    scope: str | None,
     background_count: int,
     library_count: int,
     total_works: int,
@@ -624,7 +616,8 @@ def _backfill_status_from_inputs(
         "detail": "Author is not currently followed.",
         "recent_runs": [],
     }
-    if not author_key or not is_followed:
+    # No scope: the author is neither followed nor selected as a Library author.
+    if not author_key or scope is None:
         return base
 
     # What ALMa holds of this author, wherever it sits: a paper in the Library is
@@ -698,12 +691,19 @@ def _backfill_status_from_inputs(
     if active_run is not None:
         state = "running"
         detail = "Historical corpus backfill is currently running."
-    elif latest_success is None and background_count <= 0:
+    elif latest_success is None and background_count <= 0 and scope == UPKEEP_FOLLOWED:
+        # The follow action builds this first corpus; until it runs there is
+        # nothing to repair.
         state = "pending"
         detail = "Historical corpus has not been built yet for this followed author."
     elif latest_success is None and background_count > 0:
         state = "unverified"
         detail = "Background corpus exists, but ALMa has no successful full-history backfill recorded yet."
+    elif latest_success is None:
+        # A Library author: no follow action builds the first corpus, so the
+        # upkeep sweep must.
+        state = "unverified"
+        detail = "ALMa has not pulled this Library author's history yet."
     elif stale:
         state = "stale"
         detail = (
@@ -733,7 +733,8 @@ def _backfill_status_from_inputs(
 
     return {
         "author_id": author_key,
-        "is_followed": True,
+        "is_followed": scope == UPKEEP_FOLLOWED,
+        "scope": scope,
         "state": state,
         "stale": stale,
         "thin": thin,
@@ -755,11 +756,182 @@ def _backfill_status_from_inputs(
     }
 
 
+def _held_paper_counts(
+    db: sqlite3.Connection, author_ids: list[str]
+) -> tuple[dict[str, int], dict[str, int]]:
+    """Count each author's first-class papers outside and inside the Library.
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        Open database connection.
+    author_ids : list of str
+        The ``authors.id`` values to count for.
+
+    Returns
+    -------
+    tuple of (dict, dict)
+        ``(background_counts, library_counts)``, keyed by author id; an author
+        with no paper has 0 in both. Dedup twins and part-of components are not
+        papers of their own, so ``standalone_paper_sql`` keeps them out.
+    """
+    background_counts: dict[str, int] = {author_id: 0 for author_id in author_ids}
+    library_counts: dict[str, int] = {author_id: 0 for author_id in author_ids}
+    # A store without the authorship tables holds no paper of any author.
+    if not (
+        table_exists(db, "publication_authors")
+        and table_exists(db, "papers")
+        and table_exists(db, "authors")
+    ):
+        return background_counts, library_counts
+    # One grouped query for every author: one row per (author, in Library).
+    placeholders = ",".join("?" for _ in author_ids)
+    for row in db.execute(
+        f"""
+        SELECT a.id AS author_id, p.status = 'library' AS in_library, COUNT(DISTINCT p.id) AS c
+        FROM authors a
+        JOIN publication_authors pa ON lower(a.openalex_id) = lower(pa.openalex_id)
+        JOIN papers p ON p.id = pa.paper_id
+        WHERE a.id IN ({placeholders})
+          AND {standalone_paper_sql('p')}
+        GROUP BY a.id, in_library
+        """,
+        author_ids,
+    ).fetchall():
+        target = library_counts if row["in_library"] else background_counts
+        target[str(row["author_id"] or "").strip()] = int(row["c"] or 0)
+    return background_counts, library_counts
+
+
+def _backfill_operation_rows(
+    db: sqlite3.Connection, author_ids: list[str]
+) -> dict[str, list[sqlite3.Row]]:
+    """The newest backfill and deep-refresh runs of each author, at most 8 each.
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        Open database connection.
+    author_ids : list of str
+        The ``authors.id`` values to read runs for.
+
+    Returns
+    -------
+    dict
+        Author id to its ``operation_status`` rows, newest first.
+    """
+    rows_by_author: dict[str, list[sqlite3.Row]] = {author_id: [] for author_id in author_ids}
+    if not table_exists(db, "operation_status"):
+        return rows_by_author
+    # A run belongs to an author either as the history backfill naming it as
+    # current author, or as that author's deep refresh (keyed by the author id).
+    deep_keys = [author_operation_key("deep_refresh", author_id) for author_id in author_ids]
+    history_placeholders = ",".join("?" for _ in author_ids)
+    deep_placeholders = ",".join("?" for _ in deep_keys)
+    try:
+        rows = db.execute(
+            f"""
+            SELECT
+                job_id,
+                status,
+                message,
+                error,
+                started_at,
+                finished_at,
+                updated_at,
+                operation_key,
+                trigger_source,
+                current_author
+            FROM operation_status
+            WHERE (operation_key = 'authors.history_backfill' AND current_author IN ({history_placeholders}))
+               OR operation_key IN ({deep_placeholders})
+            ORDER BY COALESCE(finished_at, updated_at, started_at) DESC
+            """,
+            [*author_ids, *deep_keys],
+        ).fetchall()
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
+        return rows_by_author
+    # Rows arrive newest first, so the first 8 per author are its newest runs.
+    for row in rows:
+        operation_key = str(row["operation_key"] or "").strip()
+        if operation_key.startswith("authors.deep_refresh:"):
+            author_id = operation_key.split(":", 1)[1]
+        else:
+            author_id = str(row["current_author"] or "").strip()
+        if author_id in rows_by_author and len(rows_by_author[author_id]) < 8:
+            rows_by_author[author_id].append(row)
+    return rows_by_author
+
+
+def _monitor_last_pulls(db: sqlite3.Connection, author_ids: list[str]) -> dict[str, str]:
+    """Newest successful feed-monitor pull of each author that has one.
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        Open database connection.
+    author_ids : list of str
+        The ``authors.id`` values to read monitor pulls for.
+
+    Returns
+    -------
+    dict
+        Author id to the ISO timestamp of its newest successful author-monitor
+        pull; an author without one is absent.
+    """
+    monitor_pulls: dict[str, str] = {}
+    if not table_exists(db, "feed_monitors"):
+        return monitor_pulls
+    placeholders = ",".join("?" for _ in author_ids)
+    try:
+        rows = db.execute(
+            f"""
+            SELECT author_id, MAX(last_success_at) AS t
+            FROM feed_monitors
+            WHERE monitor_type = 'author' AND author_id IN ({placeholders})
+            GROUP BY author_id
+            """,
+            author_ids,
+        ).fetchall()
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
+        return monitor_pulls
+    # An author whose monitors never succeeded has a NULL maximum: leave it out.
+    for row in rows:
+        value = str(row["t"] or "").strip()
+        if value:
+            monitor_pulls[str(row["author_id"] or "").strip()] = value
+    return monitor_pulls
+
+
 def get_followed_author_backfill_status_map(
     db: sqlite3.Connection,
     author_rows: list[dict[str, Any]],
 ) -> dict[str, dict[str, Any]]:
-    """Batch freshness and maintenance status for followed author rows."""
+    """Freshness and maintenance status of the historical corpus of each author.
+
+    The one reader of an author's backfill status: one author or many, every
+    caller passes rows and reads its author from the result.
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        Open database connection.
+    author_rows : list of dict
+        One dict per author with ``id``, ``works_count`` (None reads as 0) and
+        an optional ``scope``. Without ``scope`` the author is classified as
+        ``UPKEEP_FOLLOWED`` when followed and gets the "not_followed" status
+        otherwise; ``scope=UPKEEP_LIBRARY`` marks an author of a Library paper
+        that the upkeep keeps current without a follow.
+
+    Returns
+    -------
+    dict
+        Author id to the status record built by ``_backfill_status_from_inputs``.
+    """
     author_ids = [
         str(row.get("id") or "").strip()
         for row in author_rows
@@ -768,6 +940,7 @@ def get_followed_author_backfill_status_map(
     if not author_ids:
         return {}
 
+    # Which of these authors are followed (the default scope).
     followed_ids: set[str] = set()
     if table_exists(db, "followed_authors"):
         placeholders = ",".join("?" for _ in author_ids)
@@ -779,101 +952,29 @@ def get_followed_author_backfill_status_map(
             ).fetchall()
         }
 
-    background_counts: dict[str, int] = {author_id: 0 for author_id in author_ids}
-    library_counts: dict[str, int] = {author_id: 0 for author_id in author_ids}
-    if (
-        table_exists(db, "publication_authors")
-        and table_exists(db, "papers")
-        and table_exists(db, "authors")
-    ):
-        placeholders = ",".join("?" for _ in author_ids)
-        for row in db.execute(
-            f"""
-            SELECT a.id AS author_id, p.status = 'library' AS in_library, COUNT(DISTINCT p.id) AS c
-            FROM authors a
-            JOIN publication_authors pa ON lower(a.openalex_id) = lower(pa.openalex_id)
-            JOIN papers p ON p.id = pa.paper_id
-            WHERE a.id IN ({placeholders})
-            GROUP BY a.id, in_library
-            """,
-            author_ids,
-        ).fetchall():
-            target = library_counts if row["in_library"] else background_counts
-            target[str(row["author_id"] or "").strip()] = int(row["c"] or 0)
-
-    operation_rows_by_author: dict[str, list[sqlite3.Row]] = {author_id: [] for author_id in author_ids}
-    if table_exists(db, "operation_status"):
-        deep_keys = [author_operation_key("deep_refresh", author_id) for author_id in author_ids]
-        history_placeholders = ",".join("?" for _ in author_ids)
-        deep_placeholders = ",".join("?" for _ in deep_keys)
-        try:
-            rows = db.execute(
-                f"""
-                SELECT
-                    job_id,
-                    status,
-                    message,
-                    error,
-                    started_at,
-                    finished_at,
-                    updated_at,
-                    operation_key,
-                    trigger_source,
-                    current_author
-                FROM operation_status
-                WHERE (operation_key = 'authors.history_backfill' AND current_author IN ({history_placeholders}))
-                   OR operation_key IN ({deep_placeholders})
-                ORDER BY COALESCE(finished_at, updated_at, started_at) DESC
-                """,
-                [*author_ids, *deep_keys],
-            ).fetchall()
-        except sqlite3.OperationalError:
-            rows = []
-        for row in rows:
-            operation_key = str(row["operation_key"] or "").strip()
-            if operation_key.startswith("authors.deep_refresh:"):
-                author_id = operation_key.split(":", 1)[1]
-            else:
-                author_id = str(row["current_author"] or "").strip()
-            if author_id in operation_rows_by_author and len(operation_rows_by_author[author_id]) < 8:
-                operation_rows_by_author[author_id].append(row)
-
-    # Newest successful monitor pull per author, one grouped query — same
-    # signal the single-author path reads via _monitor_last_pull_at.
-    monitor_pulls: dict[str, str] = {}
-    if table_exists(db, "feed_monitors") and author_ids:
-        placeholders = ",".join("?" for _ in author_ids)
-        try:
-            for row in db.execute(
-                f"""
-                SELECT author_id, MAX(last_success_at) AS t
-                FROM feed_monitors
-                WHERE monitor_type = 'author' AND author_id IN ({placeholders})
-                GROUP BY author_id
-                """,
-                author_ids,
-            ).fetchall():
-                value = str(row["t"] or "").strip()
-                if value:
-                    monitor_pulls[str(row["author_id"] or "").strip()] = value
-        except sqlite3.OperationalError:
-            monitor_pulls = {}
+    # The four inputs of the classification, each read once for all authors.
+    background_counts, library_counts = _held_paper_counts(db, author_ids)
+    operation_rows_by_author = _backfill_operation_rows(db, author_ids)
+    monitor_pulls = _monitor_last_pulls(db, author_ids)
 
     statuses: dict[str, dict[str, Any]] = {}
     for row in author_rows:
         author_id = str(row.get("id") or "").strip()
         if not author_id:
             continue
+        # The caller's scope wins; otherwise a follow decides it.
+        scope = row.get("scope") or (UPKEEP_FOLLOWED if author_id in followed_ids else None)
         works_count_raw = row.get("works_count")
         try:
             works_count = int(works_count_raw) if works_count_raw is not None else 0
         except (TypeError, ValueError):
             works_count = 0
+        # An author outside every scope gets no counts: its status is "not_followed".
         statuses[author_id] = _backfill_status_from_inputs(
             author_key=author_id,
-            is_followed=author_id in followed_ids,
-            background_count=background_counts.get(author_id, 0) if author_id in followed_ids else 0,
-            library_count=library_counts.get(author_id, 0) if author_id in followed_ids else 0,
+            scope=scope,
+            background_count=background_counts.get(author_id, 0) if scope else 0,
+            library_count=library_counts.get(author_id, 0) if scope else 0,
             total_works=works_count,
             operation_rows=operation_rows_by_author.get(author_id, []),
             monitor_last_pull_at=monitor_pulls.get(author_id),

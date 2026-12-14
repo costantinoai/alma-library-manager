@@ -37,9 +37,10 @@ def _pending_rows(conn: sqlite3.Connection, limit: int | None) -> list[sqlite3.R
           ON ledger.paper_id = p.id AND ledger.source = '{SOURCE}'
         WHERE {maintained_paper_sql('p')}
           AND COALESCE(TRIM(p.doi), '') <> ''
-          AND (ledger.next_retry_at IS NULL OR datetime(ledger.next_retry_at) <= datetime('now'))
+          AND (ledger.next_retry_at IS NULL OR datetime(ledger.next_retry_at) <= datetime(?))
         ORDER BY (p.status = 'library') DESC, p.id
-        """
+        """,
+        (utcnow().isoformat(),),
     ).fetchall()
     pending = [row for row in rows if is_preprint_row(row)]
     return pending if limit is None else pending[:limit]

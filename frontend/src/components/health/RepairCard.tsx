@@ -23,8 +23,8 @@ import { useEffect, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { AlertTriangle, Eye, History, Loader2, Play } from 'lucide-react'
 
+import { DisclosurePanel } from '@/components/ui/disclosure-panel'
 import { StatusBadge } from '@/components/ui/status-badge'
-import { Switch } from '@/components/ui/switch'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { MetricTile } from '@/components/shared/MetricTile'
 import { AsyncButton, SettingsNumberField } from '@/components/settings/primitives'
@@ -35,6 +35,7 @@ import { formatRelativeShort, formatTimestamp } from '@/lib/utils'
 import {
   estimateMaintenanceOperation,
   type HealthDimension,
+  type MaintenanceConfigBody,
   type MaintenanceOperation,
   type MaintenanceRunRequest,
 } from '@/api/client'
@@ -59,11 +60,7 @@ interface RepairCardProps {
   onRun: (key: string, request: MaintenanceRunRequest) => void
   onConfig: (
     key: string,
-    body: {
-      auto_enabled?: boolean
-      auto_daily_cap?: number
-      remembered_manual_limit?: number
-    },
+    body: MaintenanceConfigBody,
   ) => void
   /** Lift the cooldown a manual stop put on this task. */
   onResume: (key: string) => void
@@ -73,6 +70,13 @@ interface RepairCardProps {
   /** H-11: this op's auto-config write is in flight — show a "Saving…" hint so
    *  the post-save snap to server truth isn't surprising. */
   savingConfig?: boolean
+}
+
+/** Whether this repair runs on its own, and what decides it. */
+function autoRepairLabel(op: MaintenanceOperation): string {
+  if (op.auto_override !== null) return op.auto_override ? 'on for this repair' : 'off for this repair'
+  if (!op.follows_auto_repair) return 'off until turned on here'
+  return op.auto_enabled ? 'on' : 'off'
 }
 
 /** "followed_plus_library" → "Followed + library" for the scope dropdown. */
@@ -295,19 +299,10 @@ export function RepairCard({
       <div className="flex flex-wrap items-center justify-between gap-3 border-t border-divider pt-3">
         <div className="flex items-center gap-2">
           {!op.destructive ? (
-            <label className="flex items-center gap-2 text-sm text-slate-700">
-              <Switch
-                checked={op.auto_enabled}
-                disabled={availabilityBlocked}
-                onCheckedChange={(value) => onConfig(op.key, { auto_enabled: value })}
-              />
-              <span className="inline-flex items-center gap-1">
-                Auto-repair
-                <span className="text-xs text-slate-400">
-                  {pausedUntil ? '(paused)' : op.auto_enabled ? '(on)' : '(opt-in)'}
-                </span>
-              </span>
-            </label>
+            <span className="inline-flex items-center gap-1 text-sm text-slate-700">
+              Auto-repair
+              <span className="text-xs text-slate-400">({pausedUntil ? 'paused' : autoRepairLabel(op)})</span>
+            </span>
           ) : (
             <span className="text-xs font-medium text-warning-700">Never runs automatically</span>
           )}
@@ -350,32 +345,6 @@ export function RepairCard({
             </label>
           ) : null}
 
-          <SettingsNumberField
-            label={<span className="inline-flex items-center gap-1">Run limit<JargonHint title="Run limit" description={`Maximum ${op.unit.replace(/_/g, ' ')} units for this manual run. This exact visible value is sent atomically with Run.`} /></span>}
-            value={manualLimit}
-            min={1}
-            max={op.max_manual_limit}
-            onChange={setManualLimit}
-            onBlur={() => {
-              if (manualLimit !== op.manual_limit) onConfig(op.key, { remembered_manual_limit: manualLimit })
-            }}
-            className="min-w-0"
-          />
-
-          {!op.destructive ? (
-            <SettingsNumberField
-              label={<span className="inline-flex items-center gap-1">Auto daily cap<JargonHint title="Auto daily cap" description="Maximum units unattended repair may process per UTC day. It does not change the manual Run limit." /></span>}
-              value={autoCap}
-              min={1}
-              max={op.max_auto_daily_cap}
-              onChange={setAutoCap}
-              onBlur={() => {
-                if (autoCap !== op.auto_daily_cap) onConfig(op.key, { auto_daily_cap: autoCap })
-              }}
-              className="min-w-0"
-            />
-          ) : null}
-
           {hasDryRun ? (
             <AsyncButton
               size="sm"
@@ -406,6 +375,76 @@ export function RepairCard({
           </AsyncButton>
         </div>
       </div>
+
+      {/* What a power user tunes sits behind one fold: this repair's own
+          auto-repair choice over "Keep my data repaired", the remembered Run
+          limit (sent with Run now) and the unattended daily cap. */}
+      <DisclosurePanel
+        title="Advanced"
+        description="Whether this repair runs on its own, how many units one Run now processes, and how many unattended repair may process a day."
+        meta={
+          <span className="text-xs tabular-nums text-slate-500">
+            Run limit {manualLimit}
+            {!op.destructive ? ` · daily cap ${autoCap}` : ''}
+          </span>
+        }
+        contentClassName="flex flex-wrap items-end gap-3 p-3"
+      >
+            {!op.destructive ? (
+              <label className="flex flex-col gap-1 text-xs text-slate-600">
+                <span className="inline-flex items-center gap-1">
+                  Auto-repair
+                  <JargonHint
+                    title="Auto-repair"
+                    description="Keep my data repaired, at the top of the page, decides for every repair. Turn this one on or off here when it fails or is not needed; that choice beats the switch."
+                  />
+                </span>
+                <Select
+                  value={op.auto_override === null ? 'follow' : op.auto_override ? 'on' : 'off'}
+                  disabled={availabilityBlocked}
+                  onValueChange={(value) =>
+                    onConfig(op.key, { auto_override: value === 'follow' ? null : value === 'on' })
+                  }
+                >
+                  <SelectTrigger className="h-8 min-w-[12rem] text-xs" aria-label="Auto-repair for this repair">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="follow" className="text-xs">
+                      {op.follows_auto_repair ? 'Follow Keep my data repaired' : 'Off unless turned on here'}
+                    </SelectItem>
+                    <SelectItem value="on" className="text-xs">On for this repair</SelectItem>
+                    <SelectItem value="off" className="text-xs">Off for this repair</SelectItem>
+                  </SelectContent>
+                </Select>
+              </label>
+            ) : null}
+            <SettingsNumberField
+              label={<span className="inline-flex items-center gap-1">Run limit<JargonHint title="Run limit" description={`Maximum ${op.unit.replace(/_/g, ' ')} units for this manual run. This exact visible value is sent atomically with Run.`} /></span>}
+              value={manualLimit}
+              min={1}
+              max={op.max_manual_limit}
+              onChange={setManualLimit}
+              onBlur={() => {
+                if (manualLimit !== op.manual_limit) onConfig(op.key, { remembered_manual_limit: manualLimit })
+              }}
+              className="min-w-0"
+            />
+
+            {!op.destructive ? (
+              <SettingsNumberField
+                label={<span className="inline-flex items-center gap-1">Auto daily cap<JargonHint title="Auto daily cap" description="Maximum units unattended repair may process per UTC day. It does not change the manual Run limit." /></span>}
+                value={autoCap}
+                min={1}
+                max={op.max_auto_daily_cap}
+                onChange={setAutoCap}
+                onBlur={() => {
+                  if (autoCap !== op.auto_daily_cap) onConfig(op.key, { auto_daily_cap: autoCap })
+                }}
+                className="min-w-0"
+              />
+            ) : null}
+      </DisclosurePanel>
 
       {op.destructive ? (
         <RepairConfirmDialog

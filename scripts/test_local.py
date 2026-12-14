@@ -394,7 +394,10 @@ def main() -> int:
     if args.command == "addon-removal":
         return run_addon_removal(dry_run=args.dry_run)
     if args.command == "full":
-        failed = run_pytest(test_files(), dry_run=args.dry_run, workers=args.workers, shuffle_seed=args.shuffle_seed)
+        # The merge and release gate covers both halves: the frontend suite (typecheck,
+        # vitest and its source guards) and every backend test file.
+        failed = run_frontend(dry_run=args.dry_run)
+        failed = run_pytest(test_files(), dry_run=args.dry_run, workers=args.workers, shuffle_seed=args.shuffle_seed) or failed
         return failed or run_addon_removal(dry_run=args.dry_run)
 
     changed = changed_paths(args.base)

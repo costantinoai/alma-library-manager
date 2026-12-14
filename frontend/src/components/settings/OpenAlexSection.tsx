@@ -3,7 +3,7 @@ import { useForm } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { z } from 'zod'
 import { useQuery } from '@tanstack/react-query'
-import { CheckCircle, RefreshCw, Save } from 'lucide-react'
+import { RefreshCw } from 'lucide-react'
 
 import { api, type Settings, type OpenAlexUsage } from '@/api/client'
 import { ConnectionBadge, ConnectionLine, FieldStatus } from '@/components/settings/ConnectionStatus'
@@ -38,24 +38,16 @@ type OpenAlexForm = z.infer<typeof openalexSchema>
 interface OpenAlexSectionProps {
   formData: Settings
   onFormDataChange: (updater: (prev: Settings) => Settings) => void
-  onSave: () => void
-  isSaving: boolean
-  saveSuccess: boolean
 }
 
 /**
  * OpenAlex credentials + live usage, rendered as a collapsible sub-section of
  * the External APIs panel (see `ExternalApisCard`). OpenAlex is the active
  * backend's primary metadata source, so the whole section is hidden when the
- * backend isn't OpenAlex.
+ * backend isn't OpenAlex. It opens by itself while the key or the contact
+ * address is missing; the Connections section's one button saves it.
  */
-export function OpenAlexSection({
-  formData,
-  onFormDataChange,
-  onSave,
-  isSaving,
-  saveSuccess,
-}: OpenAlexSectionProps) {
+export function OpenAlexSection({ formData, onFormDataChange }: OpenAlexSectionProps) {
   const form = useForm<OpenAlexForm>({
     resolver: zodResolver(openalexSchema),
     defaultValues: {
@@ -104,12 +96,9 @@ export function OpenAlexSection({
 
   if (formData.backend !== 'openalex') return null
 
-  const handleSave = async () => {
-    const valid = await form.trigger()
-    if (!valid) return
-    onSave()
-  }
-
+  // Read at mount (the page renders once settings arrived): a user who lacks
+  // the key or the address sees the fields without opening anything.
+  const missingSetup = !formData.openalex_api_key || !formData.openalex_email
   const usage = openalexUsageQuery.data
 
   return (
@@ -121,16 +110,10 @@ export function OpenAlexSection({
         </span>
       }
       description="API credentials and live usage for OpenAlex — the active backend's primary metadata source."
-      defaultOpen={false}
+      defaultOpen={missingSetup}
     >
       <Form {...form}>
-        <form
-          className="space-y-4"
-          onSubmit={(event) => {
-            event.preventDefault()
-            void handleSave()
-          }}
-        >
+        <form className="space-y-4" onSubmit={(event) => event.preventDefault()}>
           <ConnectionLine id="openalex" badged />
 
           <FormField
@@ -241,21 +224,6 @@ export function OpenAlexSection({
             {usage?.summary && <p className="mt-2 text-xs text-slate-500">{usage.summary}</p>}
           </SubPanel>
 
-          <div className="flex items-center justify-end gap-3 pt-2">
-            {saveSuccess && (
-              <div className="flex items-center gap-1.5 text-sm text-success-600">
-                <CheckCircle className="h-4 w-4" />
-                Saved
-              </div>
-            )}
-            <AsyncButton
-              type="submit"
-              icon={<Save className="h-4 w-4" />}
-              pending={isSaving}
-            >
-              Save OpenAlex Settings
-            </AsyncButton>
-          </div>
         </form>
       </Form>
     </SettingsSection>

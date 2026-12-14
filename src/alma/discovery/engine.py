@@ -25,13 +25,14 @@ from alma.core.http_sources import provider_lookup
 from alma.core.paper_groups import (
     resolve_paper_root_id,
 )
-from alma.core.sql_helpers import standalone_paper_sql, unjudged_candidate_sql
+from alma.core.scoring_math import clamp
+from alma.core.sql_helpers import is_missing_table, standalone_paper_sql, unjudged_candidate_sql
 from alma.core.sqlite_config import SQLITE_CONNECT_TIMEOUT_S, apply_busy_timeout
 from alma.core.time import utcnow
 from alma.core.utils import candidate_dedup_key
 from alma.discovery import openalex_related
 from alma.discovery import similarity as sim_module
-from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
+from alma.discovery.defaults import read_discovery_settings
 from alma.discovery.scoring import (
     compute_preference_profile,
     measure_candidate,
@@ -40,11 +41,13 @@ from alma.discovery.scoring import (
 logger = logging.getLogger(__name__)
 
 
-DEFAULTS: dict[str, str] = dict(DISCOVERY_SETTINGS_DEFAULTS)
-
 #: Discover similar adds at most this many of the seeds' nearest corpus papers
 #: (unjudged, outside the Library) beside the network results, scored together.
 SIMILAR_CORPUS_NEIGHBOURS = 10
+
+#: Discover similar keeps at most this many candidates from each strategy (a
+#: constant: one action reads it and no measure sets it).
+MAX_CANDIDATES_PER_STRATEGY = 20
 
 
 def connect(db_path: str) -> sqlite3.Connection:
@@ -59,14 +62,6 @@ def connect(db_path: str) -> sqlite3.Connection:
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
-
-
-def load_settings(conn: sqlite3.Connection) -> dict[str, str]:
-    """Read discovery settings over the built-in defaults."""
-    kv: dict[str, str] = dict(DEFAULTS)
-    for r in conn.execute("SELECT key, value FROM discovery_settings").fetchall():
-        kv[r["key"]] = r["value"]
-    return kv
 
 
 def get_library_papers(conn: sqlite3.Connection) -> list[dict]:
@@ -108,16 +103,6 @@ def get_rated_publications(conn: sqlite3.Connection) -> tuple[list[dict], list[d
         logger.warning("Failed to fetch rated papers: %s", exc)
 
     return positive, negative
-
-
-def build_preference_profile(
-    conn: sqlite3.Connection,
-    positive_pubs: list[dict],
-    negative_pubs: list[dict],
-    settings: dict[str, str] | None = None,
-) -> dict[str, Any]:
-    """Build the discovery preference profile via scoring.py."""
-    return compute_preference_profile(conn, positive_pubs, negative_pubs, settings)
 
 
 def score_discovery_candidate(
@@ -288,7 +273,9 @@ def get_existing_recommendation_titles(conn: sqlite3.Connection) -> set[str]:
                WHERE {standalone_paper_sql('p')}"""
         ).fetchall()
         return {(r["title"] or "").strip().lower() for r in rows}
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return set()
 
 
@@ -320,7 +307,9 @@ def get_existing_recommendation_keys(conn: sqlite3.Connection) -> set[str]:
             )
             for r in rows
         }
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return set()
 
 
@@ -336,7 +325,9 @@ def get_local_titles(conn: sqlite3.Connection) -> set[str]:
     try:
         rows = conn.execute("SELECT title FROM papers").fetchall()
         return {(r["title"] or "").strip().lower() for r in rows}
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return set()
 
 
@@ -358,7 +349,9 @@ def get_local_keys(conn: sqlite3.Connection) -> set[str]:
             )
             for r in rows
         }
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return set()
 
 
@@ -441,56 +434,70 @@ def _corpus_neighbour_candidates(
     rule the network channels follow).
     """
     import numpy as np
-    from numpy.linalg import norm
+
+    from alma.application.discovery.retrieval.vector import (
+        _score_pool,
+        _top_hits,
+        _VectorPool,
+    )
+    from alma.core.vector_blob import corpus_vector_buffer, unit_vector
 
     if not sim_module.has_active_embeddings(conn):
         return []
-    centroid = sim_module.compute_embedding_centroid(seed_papers, conn)
+    # The seeds' mean vector, scaled to unit length; no seed vector, or a
+    # centroid with no direction, leaves the corpus channel empty.
+    raw_centroid = sim_module.compute_embedding_centroid(seed_papers, conn)
+    centroid = unit_vector(raw_centroid) if raw_centroid is not None else None
     if centroid is None:
-        return []
-
-    centroid_norm = float(norm(centroid))
-    if centroid_norm == 0.0:
         return []
 
     seed_ids = {str(p.get("id") or "") for p in seed_papers}
     model = sim_module.get_active_embedding_model(conn)
-    rows = conn.execute(
-        f"""
-        SELECT p.id, p.title, p.authors, p.year, p.doi, p.url, p.abstract,
-               p.journal, p.cited_by_count, pe.embedding
-        FROM publication_embeddings pe
-        JOIN papers p ON pe.paper_id = p.id
-        WHERE pe.model = ?
-          AND {unjudged_candidate_sql('p')}
-          AND {standalone_paper_sql('p')}
-        """,
-        (model,),
-    ).fetchall()
+    # The papers Discovery may still propose, by their fields only: the
+    # vectors come from the shared float16 buffer of the model (one per vector
+    # generation), not decoded row by row on every request.
+    papers = {
+        str(row["id"]): dict(row)
+        for row in conn.execute(
+            f"""
+            SELECT p.id, p.title, p.authors, p.year, p.doi, p.url, p.abstract,
+                   p.journal, p.cited_by_count
+            FROM publication_embeddings pe
+            JOIN papers p ON pe.paper_id = p.id
+            WHERE pe.model = ?
+              AND {unjudged_candidate_sql('p')}
+              AND {standalone_paper_sql('p')}
+            """,
+            (model,),
+        ).fetchall()
+        if row["id"] and str(row["id"]) not in seed_ids and (row["title"] or "").strip()
+    }
+    buffer = corpus_vector_buffer(conn, model)
+    # Buffer rows of those papers, in buffer order (a zero vector is not in the buffer).
+    index = np.asarray(
+        [position for position, paper_id in enumerate(buffer.keys) if paper_id in papers],
+        dtype=np.int64,
+    )
+    if not len(index):
+        return []
+    pool = _VectorPool(
+        buffer=buffer,
+        rows=index,
+        keys=tuple(buffer.keys[position] for position in index),
+        frontier=None,
+        frontier_metadata=(),
+    )
+    # Cosine of every candidate with the seeds' centroid, the best `limit` first
+    # (equal scores by paper id), as the vector lane scores its pool.
+    [scores] = _score_pool(pool, [centroid])
+    ranked = [
+        (float(scores[position]), papers[paper_id])
+        for paper_id, position in _top_hits(pool, scores, limit)
+    ]
 
-    ranked: list[tuple[float, dict]] = []
-    for row in rows:
-        paper_id = str(row["id"] or "")
-        if not paper_id or paper_id in seed_ids:
-            continue
-        row_dict = dict(row)
-        if not (row_dict.get("title") or "").strip():
-            continue
-        try:
-            from alma.core.vector_blob import decode_vector
-            vec = decode_vector(row["embedding"])
-        except Exception:
-            continue
-        vec_norm = float(norm(vec))
-        if vec_norm == 0.0:
-            continue
-        score = float(np.dot(centroid, vec) / (centroid_norm * vec_norm))
-        ranked.append((score, row_dict))
-
-    ranked.sort(key=lambda pair: pair[0], reverse=True)
     now = utcnow().isoformat()
     out: list[dict] = []
-    for score, row_dict in ranked[:limit]:
+    for score, row_dict in ranked:
         real_paper_id = str(row_dict.get("id") or "").strip()
         out.append(
             {
@@ -511,7 +518,7 @@ def _corpus_neighbour_candidates(
                 "semantic_scholar_corpus_id": "",
                 "specter2_embedding": None,
                 "specter2_model": None,
-                "score": round(max(0.0, min(1.0, score)), 4),
+                "score": round(clamp(score, 0.0, 1.0), 4),
                 "year": row_dict.get("year"),
                 "cited_by_count": row_dict.get("cited_by_count") or 0,
                 "topics": [],
@@ -542,11 +549,9 @@ def _discover_similar_with_meta_and_conn(
             "seed_count": int,
         }
     """
-    settings = load_settings(conn)
-    per_strategy = int(settings.get("limits.max_candidates_per_strategy", "20"))
-    s2_source_enabled = (
-        settings.get("sources.semantic_scholar.enabled", "true").lower() == "true"
-    )
+    settings = read_discovery_settings(conn)
+    # `read_discovery_settings` merges the defaults table, so every key is present.
+    per_strategy = MAX_CANDIDATES_PER_STRATEGY
 
     seed_papers: list[dict] = []
     for paper_id in paper_ids:
@@ -661,7 +666,7 @@ def _discover_similar_with_meta_and_conn(
 
         # THE owner of a paper's S2 lookup id (native paperId first).
         seed_id = s2_mod.best_s2_lookup_id({"s2": s2_id, "doi": doi, "corpus_id": corpus_id})
-        if s2_source_enabled and seed_id:
+        if seed_id:
             # CS papers of all years: measured to re-find Library papers even
             # for non-CS seeds (ledger 104 item 8); OpenAlex lanes above
             # cover the other fields.
@@ -708,7 +713,7 @@ def _discover_similar_with_meta_and_conn(
         logger.info("discover_similar: no candidates found (network + corpus)")
         return [], meta
 
-    preference_profile = build_preference_profile(
+    preference_profile = compute_preference_profile(
         conn,
         positive_pubs=seed_papers,
         negative_pubs=[],
@@ -776,4 +781,3 @@ def discover_similar_with_meta(
         }
     finally:
         conn.close()
-

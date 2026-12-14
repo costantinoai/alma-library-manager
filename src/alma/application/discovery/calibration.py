@@ -46,10 +46,9 @@ from typing import Any
 
 from alma.ai.graph_versions import with_version
 from alma.application import materialized_views as mv
-from alma.core.scoring_math import interpolate_calibration
-from alma.core.sql_helpers import standalone_paper_sql, taste_paper_sql, unjudged_candidate_sql
+from alma.core.scoring_math import clamp, interpolate_calibration
+from alma.core.sql_helpers import standalone_paper_sql, taste_paper_sql
 from alma.core.time import utcnow
-from alma.services.feedback_substrate import verdict_event_sql
 
 logger = logging.getLogger(__name__)
 
@@ -64,7 +63,23 @@ CALIBRATION_VIEW_KEY = "scoring:calibration"
 #            table and prior mean is read against a different Library.
 # 2026.11-1: the Citation family reads citations for the paper's age (ranker
 #            v9), so its prior mean must be re-measured.
-CALIBRATION_VERSION = "2026.11-1"
+# 2026.12-1: the negative taste documents are every paper with a negative
+#            current verdict, and the feedback centroid is weighted by verdict
+#            (ranker v12), so the negative tables and the Feedback prior move.
+# 2026.12-2: a plain Save is a small positive verdict (ranker v13), so every
+#            saved paper enters the feedback centroid and the Feedback prior moves.
+# 2026.12-3: the Preference family reads the one verdict per paper (ranker
+#            v14), so its prior mean must be re-measured.
+# 2026.12-4: the fit reads no verdict (D26, ranker v15): the corpus is measured
+#            against the Library's membership only, with no negatives, no
+#            feedback centroid and no projected verdicts, the sample is drawn by
+#            membership, and a feedback event no longer moves the refit key. A
+#            verdict in one Discovery branch cannot move another branch's
+#            percentiles or priors.
+# 2026.12-5: penalties are contrastive and an unmeasured one is read at the
+#            family prior (ranker v15c), so the Semantic and Lexical priors,
+#            measured through the same family reading, must be re-measured.
+CALIBRATION_VERSION = "2026.12-5"
 
 #: The quantile grid every CDF table is sampled on. Dense at the top because a
 #: Discovery deck is drawn from the top percent of the corpus.
@@ -98,10 +113,6 @@ _MIN_LIBRARY = 3
 _MIN_SAMPLE = 30
 
 
-def _clip(value: float) -> float:
-    return max(0.0, min(1.0, float(value)))
-
-
 @dataclass(frozen=True)
 class ScoringCalibration:
     """What the ranker and measurer read inputs through. Immutable, explicit."""
@@ -124,8 +135,8 @@ class ScoringCalibration:
 
         table = self.table(key)
         if not table:
-            return _clip(raw)
-        return _clip(interpolate_calibration(_clip(raw), table))
+            return clamp(raw, 0.0, 1.0)
+        return clamp(interpolate_calibration(clamp(raw, 0.0, 1.0), table), 0.0, 1.0)
 
     def prior(self, family: str, declared: float) -> float:
         return float(self.prior_mean.get(family, declared))
@@ -173,7 +184,7 @@ UNCALIBRATED = ScoringCalibration()
 def quantile_table(values: list[float]) -> tuple[tuple[float, float], ...]:
     """Raw value → percentile, as a monotone piecewise-linear table."""
 
-    ordered = sorted(_clip(v) for v in values)
+    ordered = sorted(clamp(v, 0.0, 1.0) for v in values)
     n = len(ordered)
     points: list[tuple[float, float]] = [(0.0, 0.0)]
     for q in _QUANTILES:
@@ -209,23 +220,28 @@ def build_scoring_calibration(conn: sqlite3.Connection) -> dict[str, Any]:
 
     model = sim.get_active_embedding_model(conn)
 
-    _, positive_pubs, negative_pubs = load_library_preference_inputs(conn)
+    # Membership only: the scale every score is read through must not move with
+    # a verdict.
+    _, positive_pubs, _ = load_library_preference_inputs(conn)
     if len(positive_pubs) < _MIN_LIBRARY:
         return {"ready": False, "reason": "library too small to measure against"}
 
+    # The papers a deck could hold, by membership: a verdict on a tracked paper
+    # must not take it out of the sample.
     ids = [
         r["id"]
         for r in conn.execute(
             f"""SELECT p.id FROM papers p JOIN publication_embeddings pe ON pe.paper_id = p.id
-               WHERE {standalone_paper_sql('p')} AND {unjudged_candidate_sql('p')} AND pe.model = ?""",
+               WHERE {standalone_paper_sql('p')} AND NOT {taste_paper_sql('p')} AND pe.model = ?""",
             (model,),
         )
     ]
     if len(ids) < _MIN_SAMPLE:
         return {"ready": False, "reason": "corpus has too few embedded papers to measure"}
 
-    # The one offline measurement path, shared with the outcome evaluation.
-    inputs = build_profile_inputs(conn, positive_pubs, negative_pubs)
+    # The one offline measurement path, shared with the outcome evaluation, with
+    # no negative documents and no verdicts.
+    inputs = build_profile_inputs(conn, positive_pubs, [], verdicts={})
     positive_centroid = inputs.positive_centroid
 
     # Seeded, so the same corpus yields the same tables: the fingerprint says
@@ -312,9 +328,8 @@ def build_scoring_calibration(conn: sqlite3.Connection) -> dict[str, Any]:
 # on the 1 Nov prod copy 2 of 5 refits moved nothing but that day (ledger 108
 # step 3). What the fit reads, and how each part is keyed:
 #
-# * the labels (standalone taste papers, i.e. the Library and papers rated up,
-#   plus verdict events; engagement events are not labels) and the active
-#   model's vector pool, each by its size
+# * the labels (standalone taste papers, i.e. the Library and papers rated up;
+#   no feedback event, since the fit reads no verdict) and the active model's vector pool, each by its size
 #   on a geometric scale, one step per GROWTH_STEP. Adding dn values to n moves
 #   any percentile by at most dn / (n + dn), so within a step no table entry
 #   moves by more than ~5 points: one verdict does not refit, and a vector
@@ -338,8 +353,7 @@ MAX_AGE_DAYS = 14
 _FINGERPRINT_SQL = with_version("SELECT 'fit inputs: see _fit_inputs_fingerprint'", CALIBRATION_VERSION)
 
 _LABELS_SQL = f"""
-    SELECT (SELECT COUNT(*) FROM papers p WHERE {taste_paper_sql('p')} AND {standalone_paper_sql('p')})
-         + (SELECT COUNT(*) FROM feedback_events WHERE {verdict_event_sql()})
+    SELECT COUNT(*) FROM papers p WHERE {taste_paper_sql('p')} AND {standalone_paper_sql('p')}
 """
 
 
@@ -410,6 +424,6 @@ def ensure_calibration(conn: sqlite3.Connection) -> ScoringCalibration:
     """
     try:
         return _from_envelope(mv.get(conn, CALIBRATION_VIEW_KEY))
-    except Exception as exc:  # noqa: BLE001 — scoring must not die on a calibration hiccup
+    except Exception as exc:  # scoring must not die on a calibration hiccup
         logger.warning("scoring calibration unavailable, scoring uncalibrated: %s", exc)
         return load_calibration(conn)

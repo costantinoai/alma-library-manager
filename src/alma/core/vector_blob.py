@@ -25,7 +25,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from alma.core.sql_helpers import IN_ID_LIST, id_list
+from alma.core.sql_helpers import IN_ID_LIST, id_list, is_missing_table
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +62,37 @@ def cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
     if norm_a == 0.0 or norm_b == 0.0:
         return 0.0
     return float(np.dot(a, b) / (norm_a * norm_b))
+
+
+def unit_vector(vec: np.ndarray, *, reject_infinite: bool = False) -> np.ndarray | None:
+    """Scale a vector to unit length, or return None when it has no direction.
+
+    The one owner of "divide by the norm". A vector has no direction when its
+    norm is not positive: the zero vector, or a NaN entry (a NaN norm). Each
+    caller decides what such a vector means for it (skip it, keep it as it is,
+    score it 0).
+
+    Parameters
+    ----------
+    vec : numpy.ndarray
+        A 1-D vector; its dtype is kept.
+    reject_infinite : bool
+        Also return None when the norm is infinite (an infinite entry), for a
+        caller that must only hand on finite unit vectors.
+
+    Returns
+    -------
+    numpy.ndarray or None
+        ``vec / ||vec||``, or None as above.
+    """
+    norm = float(np.linalg.norm(vec))
+    # Zero or NaN norm: no direction to keep.
+    if not norm > 0.0:
+        return None
+    # An infinite norm, when the caller refuses one.
+    if reject_infinite and not math.isfinite(norm):
+        return None
+    return vec / norm
 
 
 #: Dimension of the vectors of each embedding model the database stores. The one
@@ -221,18 +252,6 @@ def decode_vector(blob: bytes, *, expected_dim: int | None = None) -> np.ndarray
     return np.frombuffer(blob, dtype=STORAGE_DTYPE).astype(RUNTIME_DTYPE, copy=False).copy()
 
 
-def decode_vectors(blobs: Iterable[bytes]) -> np.ndarray:
-    """Decode many blobs into a 2-D float32 array (rows = vectors).
-
-    Returns an empty (0,) array when ``blobs`` is empty so callers can
-    chain ``np.linalg.norm`` / ``np.dot`` without an explicit guard.
-    """
-    blobs_list = [b for b in blobs if b]
-    if not blobs_list:
-        return np.zeros((0,), dtype=RUNTIME_DTYPE)
-    return np.stack([decode_vector(b) for b in blobs_list])
-
-
 def decode_vectors_uniform(
     blobs: Iterable[bytes],
     *,
@@ -282,7 +301,9 @@ def decode_vectors_uniform(
                 probe_dims.append(
                     np.frombuffer(blob, dtype=STORAGE_DTYPE).shape[0]
                 )
-            except Exception:
+            except ValueError:
+                # An odd byte count is no float16 vector; the decode below
+                # drops it again and counts it in the "dropped" warning.
                 continue
         if not probe_dims:
             return np.zeros((0,), dtype=RUNTIME_DTYPE), [False] * len(blob_list)
@@ -300,7 +321,8 @@ def decode_vectors_uniform(
             continue
         try:
             vec = decode_vector(blob, expected_dim=target_dim)
-        except Exception:
+        except ValueError:
+            # Not a whole vector of the storage dtype: dropped and counted.
             kept_mask.append(False)
             dropped += 1
             continue
@@ -580,7 +602,9 @@ def migrate_blob_column_to_float16(
                 f"COUNT(*) AS c FROM {table} "
                 f"GROUP BY length({blob_col})"
             ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return 0
 
     counts: dict[tuple[str, int], int] = {
@@ -616,11 +640,9 @@ def migrate_blob_column_to_float16(
                 (target_len,),
             ).fetchall()
         for row in broken:
-            try:
-                vec = np.frombuffer(row["_blob"], dtype=np.float32)
-                new_blob = encode_vector(vec)
-            except Exception:
-                continue
+            # The length is a multiple of 4 (checked above), so it decodes.
+            vec = np.frombuffer(row["_blob"], dtype=np.float32)
+            new_blob = encode_vector(vec)
             params = (new_blob, *(row[col] for col in key_cols))
             conn.execute(
                 f"UPDATE {table} SET {blob_col} = ? WHERE {where_keys}",
@@ -644,7 +666,6 @@ __all__ = [
     "validate_vector",
     "encode_vector",
     "decode_vector",
-    "decode_vectors",
     "decode_vectors_uniform",
     "VectorBuffer",
     "vector_generation",

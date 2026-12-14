@@ -9,6 +9,7 @@ from datetime import datetime
 from typing import Any
 
 from alma.core.scoring_math import age_decay
+from alma.core.sql_helpers import is_missing_table
 from alma.core.utils import normalize_openalex_id
 from alma.core.utils import utcnow as _utcnow
 
@@ -113,7 +114,7 @@ def get_missing_author_feedback_state(
             (normalized,),
         ).fetchall()
     except sqlite3.OperationalError as exc:
-        if "no such table" in str(exc).lower():
+        if is_missing_table(exc):
             return empty_state
         raise
     if not rows:

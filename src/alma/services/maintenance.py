@@ -19,8 +19,9 @@ manual job already in flight.
 
 Pure orchestration + reads — no new tables. Per-task config lives in
 ``discovery_settings`` under three separated, validated keys:
-``maintenance.<key>.auto_enabled`` (idle-healer opt-in; never true for a
-destructive task), ``maintenance.<key>.auto_daily_cap`` (unattended units per
+``maintenance.<key>.auto_enabled`` (the task's override of the "Keep my data
+repaired" switch ``maintenance.auto_repair_enabled``; absent while the task
+follows it; never true for a destructive task), ``maintenance.<key>.auto_daily_cap`` (unattended units per
 UTC day) and ``maintenance.<key>.remembered_manual_limit`` (the visible Run-now
 default). The size of an upstream request is the task's own, not a setting.
 The ambiguous legacy ``enabled`` / ``daily_cap`` / ``batch_size`` keys are
@@ -30,6 +31,7 @@ forward code reads only the three current keys.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import logging
@@ -39,14 +41,18 @@ import time
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, fields
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Any
 
 from alma.application import materialized_views as mv
 from alma.application.discovery.frontier import DEFAULT_BUILD_LIMIT as FRONTIER_WINDOW
+from alma.application.followed_authors import LIBRARY_UPKEEP_MIN_SAVED_PAPERS
 from alma.core.author_identity import author_operation_key
 from alma.core.operations.batch_outcome import batch_outcome
-from alma.core.time import utcnow
+from alma.core.operations.models import ActivityJobContext
+from alma.core.sql_helpers import is_missing_table
+from alma.core.time import utcnow, utcnow_aware
+from alma.discovery.defaults import read_discovery_setting
 from alma.services import health as health_service
 from alma.services.maintenance_contracts import (
     MaintenanceAssessmentError,
@@ -130,16 +136,12 @@ def _maintenance_conn():
 
 
 def _run_corpus_metadata(job_id: str, cap: int, target_paper_ids=None, params=None) -> None:
-    from alma.api.scheduler import add_job_log, is_cancellation_requested, set_job_status
     from alma.services.corpus_rehydrate import run_corpus_metadata_rehydration
 
     run_corpus_metadata_rehydration(
         job_id,
         limit=cap,
         target_paper_ids=target_paper_ids,
-        set_job_status=set_job_status,
-        add_job_log=add_job_log,
-        is_cancellation_requested=is_cancellation_requested,
     )
 
 
@@ -151,21 +153,16 @@ def _run_s2_vector(job_id: str, cap: int, target_paper_ids=None, params=None) ->
     automatic run. Stop ends it after the request under way; nothing follows it.
     The request size is the transport's (`s2_vectors.max_vector_chunk_papers`).
     """
-    from alma.api.scheduler import add_job_log, is_cancellation_requested, set_job_status
     from alma.services.s2_dispatch import run_dispatch
 
     return run_dispatch(
         job_id,
         target_paper_ids=target_paper_ids,
         cap=cap,
-        set_job_status=set_job_status,
-        add_job_log=add_job_log,
-        is_cancellation_requested=is_cancellation_requested,
     )
 
 
 def _run_embedding(job_id: str, cap: int, target_paper_ids=None, params=None) -> None:
-    from alma.api.scheduler import add_job_log, is_cancellation_requested, set_job_status
     from alma.services.embeddings import run_embedding_computation
 
     # scope="missing_stale" keeps history under the same operation_key as the
@@ -175,25 +172,15 @@ def _run_embedding(job_id: str, cap: int, target_paper_ids=None, params=None) ->
         scope="missing_stale",
         limit=cap,
         target_paper_ids=target_paper_ids,
-        set_job_status=set_job_status,
-        add_job_log=add_job_log,
-        is_cancellation_requested=is_cancellation_requested,
     )
 
 
 def _run_title_resolution(job_id: str, cap: int, target_paper_ids=None, params=None) -> None:
     # The title-resolution sweep scans title-only papers globally; it has no
     # target_paper_ids parameter, so per-paper targeting is a no-op (bulk run).
-    from alma.api.scheduler import add_job_log, is_cancellation_requested, set_job_status
     from alma.services.title_resolution import run_title_resolution_sweep
 
-    run_title_resolution_sweep(
-        job_id,
-        limit=cap,
-        set_job_status=set_job_status,
-        add_job_log=add_job_log,
-        is_cancellation_requested=is_cancellation_requested,
-    )
+    run_title_resolution_sweep(job_id, limit=cap)
 
 
 # --- Author / dedup jobs folded in from the old Corpus-maintenance card ------
@@ -205,16 +192,12 @@ def _run_title_resolution(job_id: str, cap: int, target_paper_ids=None, params=N
 
 
 def _run_author_metadata(job_id: str, cap: int, target_paper_ids=None, params=None) -> None:
-    from alma.api.scheduler import add_job_log, is_cancellation_requested, set_job_status
     from alma.services.author_hydrate import run_author_metadata_rehydration
 
     run_author_metadata_rehydration(
         job_id,
         limit=cap,
         force=bool((params or {}).get("force", False)),
-        set_job_status=set_job_status,
-        add_job_log=add_job_log,
-        is_cancellation_requested=is_cancellation_requested,
     )
 
 
@@ -362,42 +345,17 @@ def _run_collapse_duplicate_identity(job_id: str, cap: int, target_paper_ids=Non
 # existing service function — no logic is duplicated here.
 
 
-class _ProgressCtx:
-    """Minimal ``ctx`` adapter forwarding a service's ``log_step`` progress to
-    the Activity row, so batch runners written for the route layer report
-    processed/total under the maintenance envelope without bespoke wiring.
-    ``job_id`` is public: work the service hands on names this job as its
-    parent (`ingest.job_id_of`)."""
-
-    def __init__(self, job_id: str, set_job_status: Callable[..., Any], add_job_log: Callable[..., Any]):
-        self.job_id = job_id
-        self._set = set_job_status
-        self._log = add_job_log
-
-    def log_step(self, step: str, *, message: str | None = None, processed=None, total=None, **_: Any) -> None:
-        fields = {k: v for k, v in {"processed": processed, "total": total}.items() if v is not None}
-        if fields:
-            self._set(self.job_id, **fields)
-        if message:
-            self._log(self.job_id, message, step=step)
-
-
 def _run_author_works(job_id: str, cap: int, target_paper_ids=None, params=None):
     """Author works expansion (step 3): paginate + upsert each resolved author's
     OpenAlex works (and the centroid they imply; their S2 vectors go to the S2
     dispatcher). Bounded by `cap` authors. Distinct from `author_metadata` (identity/profile fill) and
     `author_centroids` (centroid-only recompute)."""
     from alma.api.deps import _db_path
-    from alma.api.scheduler import add_job_log, is_cancellation_requested, set_job_status
     from alma.application.author_backfill import backfill_all_resolved_authors
 
-    ctx = _ProgressCtx(job_id, set_job_status, add_job_log)
-    return backfill_all_resolved_authors(
-        _db_path(),
-        ctx=ctx,
-        limit=cap,
-        is_cancellation_requested=lambda: is_cancellation_requested(job_id),
-    )
+    # The maintenance envelope owns the row's message; the batch reports counts.
+    ctx = ActivityJobContext(job_id, row_update="counts")
+    return backfill_all_resolved_authors(_db_path(), ctx=ctx, limit=cap)
 
 
 def _run_author_seed_thin(job_id: str, cap: int, target_paper_ids=None, params=None):
@@ -409,10 +367,8 @@ def _run_author_seed_thin(job_id: str, cap: int, target_paper_ids=None, params=N
     a map position, sample titles, and a score.
     """
     from alma.api.deps import _db_path
-    from alma.api.scheduler import add_job_log, is_cancellation_requested, set_job_status
     from alma.application.authors import seed_thin_suggestion_authors
 
-    ctx = _ProgressCtx(job_id, set_job_status, add_job_log)
     # `cap` bounds the number of authors SEEDED, never the window inspected —
     # the window is always the same one `count_thin_suggested_authors` counts,
     # so a small auto chunk drains it across runs instead of re-reading the same
@@ -420,8 +376,7 @@ def _run_author_seed_thin(job_id: str, cap: int, target_paper_ids=None, params=N
     return seed_thin_suggestion_authors(
         _db_path(),
         max_seeds=max(1, cap),
-        ctx=ctx,
-        is_cancellation_requested=lambda: is_cancellation_requested(job_id),
+        ctx=ActivityJobContext(job_id, row_update="counts"),
     )
 
 
@@ -471,65 +426,123 @@ def _count_thin_suggested_authors(conn: sqlite3.Connection, params=None) -> int:
 
 
 def _run_corpus_backfill_stale(job_id: str, cap: int, target_paper_ids=None, params=None):
-    """Bulk historical-corpus backfill for followed authors whose corpus needs
-    maintenance (stale-first, then failed / unverified / thin) — the canonical
-    ``author_attention`` pool, capped at ``cap`` authors per run.
+    """Bulk historical-corpus backfill for followed authors and kept-current
+    Library authors whose corpus needs maintenance (stale-first, then failed /
+    unverified / thin) — the canonical ``author_attention`` pool, capped at
+    ``cap`` authors per run.
+
+    A kept-current Library author is named on at least
+    ``LIBRARY_UPKEEP_MIN_SAVED_PAPERS`` saved papers and not followed. The run
+    first gives each such author with no ``authors`` row a background row
+    (gathered with a read, then written in one write section), and logs how
+    many Library authors the upkeep leaves out.
+
+    The two kinds share the one cap: followed authors are taken first, and
+    Library authors fill what the cap leaves. Activity reports each kind's
+    candidates and outcomes apart.
 
     Each author's deep refresh runs INLINE and sequentially, stamped as a
     child operation row under the canonical ``authors.deep_refresh:{id}`` key —
     the SAME key the per-author action path uses — so
-    ``get_followed_author_backfill_status`` recognizes the success and the
+    ``get_followed_author_backfill_status_map`` recognizes the success and the
     author actually leaves the stale pool. One opaque parent-only job would
     leave every author permanently stale.
     """
-    import uuid as _uuid
-
     from alma.api.deps import open_db_connection
     from alma.api.scheduler import (
         add_job_log,
-        find_active_job,
         is_cancellation_requested,
         set_job_status,
     )
+    from alma.application import followed_authors
+    from alma.application.followed_authors import UPKEEP_FOLLOWED, UPKEEP_LIBRARY
+    from alma.core.db_write import write_section
+    from alma.core.job_envelope import claim_inline
     from alma.services import author_attention
 
     state_priority = {"stale": 0, "failed": 1, "unverified": 2, "thin": 3}
+    scope_priority = {UPKEEP_FOLLOWED: 0, UPKEEP_LIBRARY: 1}
     with _maintenance_conn() as conn:
-        _counts, rows = author_attention.corpus_backfill_rows(conn)
+        # Kept-current Library authors need an authors row before the pool can
+        # hold them: read which ones lack it, then write those rows.
+        missing = followed_authors.library_authors_missing_rows(conn)
+        rows_created = 0
+        if missing:
+            with write_section(conn, label="corpus_backfill_stale: Library author rows"):
+                rows_created = followed_authors.create_library_author_rows(conn, missing)
+        not_kept_current = followed_authors.count_library_authors_not_kept_current(conn)
+        _counts, rows = author_attention.corpus_backfill_rows(conn, include_library=True)
+    add_job_log(
+        job_id,
+        f"Created {rows_created} background author rows for Library authors with "
+        f"{followed_authors.LIBRARY_UPKEEP_MIN_SAVED_PAPERS}+ saved papers",
+        step="library_author_rows",
+        data={"created": rows_created},
+    )
+    add_job_log(
+        job_id,
+        followed_authors.library_not_kept_current_text(not_kept_current),
+        step="library_not_kept_current",
+        data={"count": not_kept_current},
+    )
+    # Followed authors first, then Library authors; within each, the state order.
     candidates = sorted(
         (r for r in rows if str(r.get("state") or "") in author_attention.CORPUS_ACTIONABLE_STATES),
-        key=lambda r: state_priority.get(str(r.get("state") or ""), 9),
+        key=lambda r: (scope_priority[str(r["scope"])], state_priority.get(str(r.get("state") or ""), 9)),
     )[: max(0, int(cap or 0))]
 
+    # One tally per scope, so Activity shows Library authors apart from followed ones.
+    tally = {
+        scope: {"total": sum(1 for c in candidates if c["scope"] == scope), "processed": 0, "failed": 0, "skipped": 0}
+        for scope in (UPKEEP_FOLLOWED, UPKEEP_LIBRARY)
+    }
     total = len(candidates)
-    set_job_status(job_id, total=total, processed=0, message=f"Backfilling {total} followed-author corpora")
+    set_job_status(
+        job_id,
+        total=total,
+        processed=0,
+        message=(
+            f"Backfilling {total} author corpora ({tally[UPKEEP_FOLLOWED]['total']} followed, "
+            f"{tally[UPKEEP_LIBRARY]['total']} Library)"
+        ),
+    )
+    add_job_log(
+        job_id,
+        f"Candidates: {tally[UPKEEP_FOLLOWED]['total']} followed, {tally[UPKEEP_LIBRARY]['total']} Library authors",
+        step="candidates",
+        data={scope: counts["total"] for scope, counts in tally.items()},
+    )
     done = failed = skipped = 0
     for idx, cand in enumerate(candidates):
+        scope_tally = tally[cand["scope"]]
         if is_cancellation_requested(job_id):
             add_job_log(job_id, "Cancellation requested — stopping between authors", step="cancelled")
             break
         author_id = str(cand.get("author_id") or "")
         name = str(cand.get("author_name") or author_id)
-        op_key = author_operation_key("deep_refresh", author_id)
-        if find_active_job(op_key):
+        started = utcnow().isoformat()
+        # The lookup and the child row are one step under the envelope's lock,
+        # so a deep refresh started from Authors at the same moment cannot
+        # run beside this one.
+        child_id, joined = claim_inline(
+            operation_key=author_operation_key("deep_refresh", author_id),
+            job_id_prefix="author_deep_refresh",
+            status_fields={
+                "started_at": started,
+                "updated_at": started,
+                "trigger_source": "auto:maintenance",
+                # Golden rule 3: Activity nests this author's refresh under the run.
+                "parent_job_id": job_id,
+                "current_author": author_id,
+                "message": f"Historical backfill for {name} ({cand['scope']} author, {cand.get('state')})",
+            },
+        )
+        if joined:
             skipped += 1
+            scope_tally["skipped"] += 1
             add_job_log(job_id, f"{name}: refresh already in flight — skipped", step="author_skipped")
             set_job_status(job_id, processed=idx + 1)
             continue
-        child_id = f"author_deep_refresh_{_uuid.uuid4().hex[:10]}"
-        started = utcnow().isoformat()
-        set_job_status(
-            child_id,
-            status="running",
-            started_at=started,
-            updated_at=started,
-            operation_key=op_key,
-            trigger_source="auto:maintenance",
-            # Golden rule 3: Activity nests this author's refresh under the run.
-            parent_job_id=job_id,
-            current_author=author_id,
-            message=f"Historical backfill for {name} ({cand.get('state')})",
-        )
         conn2 = open_db_connection()
         try:
             from alma.api.routes.authors import _refresh_author_cache_impl
@@ -542,17 +555,21 @@ def _run_corpus_backfill_stale(job_id: str, cap: int, target_paper_ids=None, par
             settle_stray_write(conn2, child_id, after="the author refresh")
             set_job_status(child_id, status="completed", finished_at=utcnow().isoformat())
             done += 1
+            scope_tally["processed"] += 1
             add_job_log(job_id, f"{name}: backfill completed", step="author_done")
         except Exception as exc:  # keep going — one flaky author must not sink the batch
             set_job_status(child_id, status="failed", error=str(exc), finished_at=utcnow().isoformat())
             failed += 1
+            scope_tally["failed"] += 1
             add_job_log(job_id, f"{name}: backfill failed — {exc}", step="author_failed")
         finally:
             conn2.close()
         set_job_status(job_id, processed=idx + 1)
 
     summary = (
-        f"Backfilled {done}/{total} corpora"
+        f"Backfilled {done}/{total} corpora "
+        f"({tally[UPKEEP_FOLLOWED]['processed']}/{tally[UPKEEP_FOLLOWED]['total']} followed, "
+        f"{tally[UPKEEP_LIBRARY]['processed']}/{tally[UPKEEP_LIBRARY]['total']} Library)"
         + (f", {failed} failed" if failed else "")
         + (f", {skipped} skipped (already running)" if skipped else "")
     )
@@ -562,6 +579,10 @@ def _run_corpus_backfill_stale(job_id: str, cap: int, target_paper_ids=None, par
         "failed": failed,
         "skipped": skipped,
         "total": total,
+        UPKEEP_FOLLOWED: tally[UPKEEP_FOLLOWED],
+        UPKEEP_LIBRARY: tally[UPKEEP_LIBRARY],
+        "library_rows_created": rows_created,
+        "library_not_kept_current": not_kept_current,
         "message": summary,
         # Skipped authors were never tried: another job holds them.
         "batch": batch_outcome(attempted=done + failed, failed=failed, noun="corpora"),
@@ -571,18 +592,10 @@ def _run_corpus_backfill_stale(job_id: str, cap: int, target_paper_ids=None, par
 def _run_author_centroids(job_id: str, cap: int, target_paper_ids=None, params=None):
     """Centroid recompute (step 9): refresh stale/missing author centroids from
     EXISTING local embeddings only — no network, no works re-pagination."""
-    from alma.api.scheduler import add_job_log, is_cancellation_requested, set_job_status
     from alma.application.author_backfill import recompute_author_centroids
 
     with _maintenance_conn() as conn:
-        return recompute_author_centroids(
-            conn,
-            limit=cap,
-            job_id=job_id,
-            set_job_status=set_job_status,
-            add_job_log=add_job_log,
-            is_cancellation_requested=is_cancellation_requested,
-        )
+        return recompute_author_centroids(conn, limit=cap, job_id=job_id)
 
 
 def _run_reference_graph(job_id: str, cap: int, target_paper_ids=None, params=None):
@@ -652,15 +665,17 @@ def _run_housekeeping(job_id: str, cap: int, target_paper_ids=None, params=None)
 
 
 def _count_corpus_backfill_stale(conn: sqlite3.Connection, params=None) -> int:
-    """Followed authors whose historical corpus needs maintenance (stale /
-    thin / failed / unverified) — the canonical ``author_attention`` pool, so
-    this card, the Health popup, and the Authors page count the SAME authors.
-    Walks each followed author's operation history (bounded by the followed
-    count — tens, not thousands)."""
+    """Followed authors and kept-current Library authors whose historical
+    corpus needs maintenance (stale / thin / failed / unverified) — the
+    canonical ``author_attention`` pool the runner walks, so the card's count
+    is the set a run works through. A kept-current Library author with no
+    ``authors`` row yet counts too: the run creates the row, and the author's
+    history has never been pulled. Walks each member's operation history."""
+    from alma.application.followed_authors import library_authors_missing_rows
     from alma.services import author_attention
 
-    _counts, rows = author_attention.corpus_backfill_rows(conn)
-    return sum(
+    _counts, rows = author_attention.corpus_backfill_rows(conn, include_library=True)
+    return len(library_authors_missing_rows(conn)) + sum(
         1
         for r in rows
         if str(r.get("state") or "") in author_attention.CORPUS_ACTIONABLE_STATES
@@ -1139,11 +1154,15 @@ REGISTRY: dict[str, MaintenanceTask] = {
             key="corpus_backfill_stale",
             label="Backfill stale author corpora",
             description=(
-                "Re-pull the historical corpus of followed authors nothing has "
-                "pulled in over 4 months (no monitor refresh, no backfill) — "
-                "plus corpora whose last backfill failed, was never verified, "
-                "or looks thin. Stale-first, one author at a time, via the same "
-                "deep refresh the per-author Backfill button runs. Opt in to "
+                "Re-pull the historical corpus of followed authors and of "
+                f"Library authors with {LIBRARY_UPKEEP_MIN_SAVED_PAPERS}+ saved "
+                "papers that nothing has pulled "
+                "in over 4 months (no monitor refresh, no backfill) — plus "
+                "corpora whose last backfill failed, was never verified, or "
+                "looks thin. Followed authors first, then Library authors, "
+                "under one cap; "
+                "stale-first, one author at a time, via the same deep refresh "
+                "the per-author Backfill button runs. Opt in to "
                 "auto-repair to let the idle healer keep the library's corpora "
                 "current in the background."
             ),
@@ -1301,6 +1320,8 @@ REGISTRY: dict[str, MaintenanceTask] = {
             default_auto_daily_cap=1_000,
             auto_chunk_size=500,
             destructive=False,
+            # Merges paper rows: unattended only with its own override.
+            follows_auto_repair=False,
         ),
         MaintenanceTask(
             key="authorship_check",
@@ -1362,6 +1383,8 @@ REGISTRY: dict[str, MaintenanceTask] = {
             # An enrichment lookup, not a defect: its backlog is pipeline work.
             # Without this it read "2,550 structural issue(s)" (prod, 2026-11-01).
             routine=True,
+            # Its answers merge paper rows: unattended only with its own override.
+            follows_auto_repair=False,
         ),
         MaintenanceTask(
             key="collapse_duplicate_identity",
@@ -1633,18 +1656,6 @@ def _setting_key(task_key: str, suffix: str) -> str:
     return f"maintenance.{task_key}.{suffix}"
 
 
-def _read_raw_setting(conn: sqlite3.Connection, key: str) -> str | None:
-    try:
-        row = conn.execute(
-            "SELECT value FROM discovery_settings WHERE key = ?", (key,)
-        ).fetchone()
-    except sqlite3.OperationalError:
-        return None
-    if row is None:
-        return None
-    return row["value"] if isinstance(row, sqlite3.Row) else row[0]
-
-
 # How long a manual stop keeps the automation off that operation. A cooldown
 # rather than a permanent opt-out: "stop" means "not now", and the app should
 # never silently give up on a health task forever. Cleared early by a manual
@@ -1659,7 +1670,7 @@ def get_task_user_pause(conn: sqlite3.Connection, task: MaintenanceTask) -> date
     `pause_task_by_operation_key`). An expired stamp reads as None — the
     cooldown lapses on its own, no sweeper needed.
     """
-    raw = (_read_raw_setting(conn, _setting_key(task.key, "paused_by_user_until")) or "").strip()
+    raw = (read_discovery_setting(conn, _setting_key(task.key, "paused_by_user_until")) or "").strip()
     if not raw:
         return None
     try:
@@ -1674,13 +1685,13 @@ def set_task_user_pause(
     conn: sqlite3.Connection, task: MaintenanceTask, *, hours: int = USER_PAUSE_HOURS
 ) -> datetime:
     """Hold the automation off ``task`` for ``hours``; returns the expiry."""
-    from alma.application.discovery import upsert_setting
     from alma.core.db_write import run_write_unit
+    from alma.core.settings_helpers import upsert_discovery_setting
 
     until = utcnow() + timedelta(hours=max(1, int(hours)))
     run_write_unit(
         conn,
-        lambda: upsert_setting(
+        lambda: upsert_discovery_setting(
             conn, _setting_key(task.key, "paused_by_user_until"), until.isoformat()
         ),
         label=f"maintenance user pause {task.key}",
@@ -1690,14 +1701,14 @@ def set_task_user_pause(
 
 def clear_task_user_pause(conn: sqlite3.Connection, task: MaintenanceTask) -> None:
     """Re-arm the automation for ``task`` (explicit Resume, or a manual run)."""
-    from alma.application.discovery import upsert_setting
     from alma.core.db_write import run_write_unit
+    from alma.core.settings_helpers import upsert_discovery_setting
 
-    if _read_raw_setting(conn, _setting_key(task.key, "paused_by_user_until")) is None:
+    if read_discovery_setting(conn, _setting_key(task.key, "paused_by_user_until")) is None:
         return  # never paused — don't write a row just to say "not paused"
     run_write_unit(
         conn,
-        lambda: upsert_setting(conn, _setting_key(task.key, "paused_by_user_until"), ""),
+        lambda: upsert_discovery_setting(conn, _setting_key(task.key, "paused_by_user_until"), ""),
         label=f"maintenance user resume {task.key}",
     )
 
@@ -1723,13 +1734,51 @@ def pause_task_by_operation_key(
     return (task, set_task_user_pause(conn, task, hours=hours))
 
 
-def get_task_auto_enabled(conn: sqlite3.Connection, task: MaintenanceTask) -> bool:
-    raw = _read_raw_setting(conn, _setting_key(task.key, "auto_enabled"))
+#: The "Keep my data repaired" switch: every safe repair may run while the app
+#: is idle. Off until the user (or onboarding) turns it on.
+AUTO_REPAIR_KEY = "maintenance.auto_repair_enabled"
+
+_TRUTHY = {"1", "true", "yes", "on"}
+
+
+def get_auto_repair_enabled(conn: sqlite3.Connection) -> bool:
+    """The master switch, ``False`` while unset."""
+    return str(read_discovery_setting(conn, AUTO_REPAIR_KEY) or "").strip().lower() in _TRUTHY
+
+
+def set_auto_repair_enabled(conn: sqlite3.Connection, enabled: bool) -> None:
+    """Turn "Keep my data repaired" on or off; per-task overrides stay."""
+    from alma.core.db_write import run_write_unit
+    from alma.core.settings_helpers import upsert_discovery_setting
+
+    run_write_unit(
+        conn,
+        lambda: upsert_discovery_setting(conn, AUTO_REPAIR_KEY, "true" if enabled else "false"),
+        label="maintenance auto-repair switch",
+    )
+
+
+def get_task_auto_override(conn: sqlite3.Connection, task: MaintenanceTask) -> bool | None:
+    """The task's own on/off, or ``None`` when it follows the master switch."""
+    raw = read_discovery_setting(conn, _setting_key(task.key, "auto_enabled"))
     if raw is None:
-        return task.default_auto_enabled
-    enabled = str(raw).strip().lower() in {"1", "true", "yes", "on"}
-    # Safety is structural even if a legacy/bad DB value says otherwise.
-    return enabled and not task.destructive
+        return None
+    return str(raw).strip().lower() in _TRUTHY
+
+
+def get_task_auto_enabled(conn: sqlite3.Connection, task: MaintenanceTask) -> bool:
+    """Whether the idle healer may run ``task`` on its own.
+
+    Precedence: a destructive task never runs on its own; else the task's
+    override decides when it has one; else a task that follows the master
+    switch does what the master says; a task that merges papers stays off.
+    """
+    if task.destructive:
+        return False
+    override = get_task_auto_override(conn, task)
+    if override is not None:
+        return override
+    return task.follows_auto_repair and get_auto_repair_enabled(conn)
 
 
 def _read_validated_int(
@@ -1740,7 +1789,7 @@ def _read_validated_int(
     minimum: int,
     maximum: int,
 ) -> int:
-    raw = _read_raw_setting(conn, key)
+    raw = read_discovery_setting(conn, key)
     if raw is None:
         return default
     try:
@@ -1776,15 +1825,22 @@ def set_task_config(
     conn: sqlite3.Connection,
     task: MaintenanceTask,
     *,
-    auto_enabled: bool | None = None,
+    auto_override: bool | None = None,
+    clear_auto_override: bool = False,
     auto_daily_cap: int | None = None,
     remembered_manual_limit: int | None = None,
 ) -> None:
-    """Persist only validated values; impossible intent is rejected, never clamped."""
-    from alma.application.discovery import upsert_setting
-    from alma.core.db_write import run_write_unit
+    """Persist only validated values; impossible intent is rejected, never clamped.
 
-    if auto_enabled and task.destructive:
+    ``auto_override`` sets the task's own on/off over the master switch;
+    ``clear_auto_override`` removes it, so the task follows the master again.
+    """
+    from alma.core.db_write import run_write_unit
+    from alma.core.settings_helpers import delete_discovery_settings, upsert_discovery_setting
+
+    if clear_auto_override and auto_override is not None:
+        raise MaintenanceValidationError("Set an override or clear it, not both")
+    if auto_override and task.destructive:
         raise MaintenanceValidationError(f"{task.key} is destructive and cannot be auto-enabled")
     if auto_daily_cap is not None:
         task.validate_auto_daily_cap(auto_daily_cap)
@@ -1795,16 +1851,18 @@ def set_task_config(
             raise MaintenanceValidationError(str(exc).replace("max_items", "manual_limit")) from exc
 
     def _persist() -> None:
-        if auto_enabled is not None:
-            upsert_setting(
+        if auto_override is not None:
+            upsert_discovery_setting(
                 conn,
                 _setting_key(task.key, "auto_enabled"),
-                "true" if auto_enabled else "false",
+                "true" if auto_override else "false",
             )
+        if clear_auto_override:
+            delete_discovery_settings(conn, _setting_key(task.key, "auto_enabled"))
         if auto_daily_cap is not None:
-            upsert_setting(conn, _setting_key(task.key, "auto_daily_cap"), str(auto_daily_cap))
+            upsert_discovery_setting(conn, _setting_key(task.key, "auto_daily_cap"), str(auto_daily_cap))
         if remembered_manual_limit is not None:
-            upsert_setting(
+            upsert_discovery_setting(
                 conn,
                 _setting_key(task.key, "remembered_manual_limit"),
                 str(remembered_manual_limit),
@@ -1824,20 +1882,24 @@ def migrate_maintenance_config(conn: sqlite3.Connection) -> list[dict[str, Any]]
     a frozen, versioned migration would stop seeding a task added later. Its
     writes go through the one ``discovery_settings`` writer.
     """
-    from alma.application.discovery import upsert_setting
-    from alma.core.settings_helpers import delete_discovery_settings
+    from alma.core.settings_helpers import delete_discovery_settings, upsert_discovery_setting
 
     corrections: list[dict[str, Any]] = []
     for task in REGISTRY.values():
         legacy = {
-            "enabled": _read_raw_setting(conn, _setting_key(task.key, "enabled")),
-            "daily_cap": _read_raw_setting(conn, _setting_key(task.key, "daily_cap")),
+            "enabled": read_discovery_setting(conn, _setting_key(task.key, "enabled")),
+            "daily_cap": read_discovery_setting(conn, _setting_key(task.key, "daily_cap")),
         }
 
-        if _read_raw_setting(conn, _setting_key(task.key, "auto_enabled")) is None:
-            requested = str(legacy["enabled"] or "").strip().lower() in {"1", "true", "yes", "on"}
+        # A legacy opt-in becomes the task's override. Nothing is seeded
+        # otherwise: a task without an override follows the master switch.
+        if (
+            legacy["enabled"] is not None
+            and read_discovery_setting(conn, _setting_key(task.key, "auto_enabled")) is None
+        ):
+            requested = str(legacy["enabled"]).strip().lower() in _TRUTHY
             effective = requested and not task.destructive
-            upsert_setting(conn, _setting_key(task.key, "auto_enabled"), "true" if effective else "false")
+            upsert_discovery_setting(conn, _setting_key(task.key, "auto_enabled"), "true" if effective else "false")
             if requested != effective:
                 corrections.append({"task": task.key, "field": "auto_enabled", "from": requested, "to": effective})
 
@@ -1848,12 +1910,12 @@ def migrate_maintenance_config(conn: sqlite3.Connection) -> list[dict[str, Any]]
                 value = default
             return value if 1 <= value <= maximum else default
 
-        if _read_raw_setting(conn, _setting_key(task.key, "auto_daily_cap")) is None:
+        if read_discovery_setting(conn, _setting_key(task.key, "auto_daily_cap")) is None:
             value = _legacy_int(legacy["daily_cap"], task.default_auto_daily_cap, task.max_auto_daily_cap)
-            upsert_setting(conn, _setting_key(task.key, "auto_daily_cap"), str(value))
-        if _read_raw_setting(conn, _setting_key(task.key, "remembered_manual_limit")) is None:
+            upsert_discovery_setting(conn, _setting_key(task.key, "auto_daily_cap"), str(value))
+        if read_discovery_setting(conn, _setting_key(task.key, "remembered_manual_limit")) is None:
             value = _legacy_int(legacy["daily_cap"], task.default_manual_limit, task.max_manual_limit)
-            upsert_setting(conn, _setting_key(task.key, "remembered_manual_limit"), str(value))
+            upsert_discovery_setting(conn, _setting_key(task.key, "remembered_manual_limit"), str(value))
 
         delete_discovery_settings(
             conn,
@@ -2222,8 +2284,12 @@ def _last_run(conn: sqlite3.Connection, operation_key: str) -> dict[str, Any] | 
             """,
             (operation_key,),
         ).fetchone()
-    except sqlite3.OperationalError:
-        return None
+    except sqlite3.OperationalError as exc:
+        # No operation_status table yet means "never ran"; any other store
+        # error raises rather than reading as "never ran".
+        if is_missing_table(exc):
+            return None
+        raise
     if row is None:
         return None
     started = str(row["started_at"] or "")
@@ -2270,8 +2336,12 @@ def _last_success_at(conn: sqlite3.Connection, operation_key: str) -> str | None
             """,
             (operation_key,),
         ).fetchone()
-    except sqlite3.OperationalError:
-        return None
+    except sqlite3.OperationalError as exc:
+        # No operation_status table yet means "never ran"; any other store
+        # error raises rather than reading as "never ran".
+        if is_missing_table(exc):
+            return None
+        raise
     if row is None:
         return None
     return str(row["at"] or "") or None
@@ -2427,8 +2497,11 @@ def describe_task(
         # user changes scope or run limit.
         "eta": budget["eta"],
         "quota": budget["quota"],
+        # What the idle healer will do, and the task's own override (None:
+        # it follows "Keep my data repaired").
         "auto_enabled": get_task_auto_enabled(conn, task),
-        "default_auto_enabled": task.default_auto_enabled,
+        "auto_override": get_task_auto_override(conn, task),
+        "follows_auto_repair": task.follows_auto_repair and not task.destructive,
         # Set when the user manually stopped a background run: automation skips
         # this task until the stamp lapses, they press Resume, or they run it by
         # hand. `auto_enabled` stays as they configured it — the pause is a
@@ -2443,31 +2516,6 @@ def describe_task(
         "max_manual_limit": task.max_manual_limit,
         "last_run": _last_run(conn, task.operation_key),
         "last_success_at": _last_success_at(conn, task.operation_key),
-    }
-
-
-def estimate_task(
-    conn: sqlite3.Connection,
-    task: MaintenanceTask,
-    health_payload: dict[str, Any],
-    *,
-    params: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Recompute just the pending count + ETA for chosen ``params`` (e.g. a
-    different scope), so the UI can refresh the ETA live without re-listing
-    every operation."""
-    budget = _task_budget(
-        conn,
-        task,
-        health_payload=health_payload,
-        params=params,
-    )
-    return {
-        "key": task.key,
-        "params": budget["params"],
-        "candidates_pending": budget["candidates_pending"],
-        "eta": budget["eta"],
-        "quota": budget["quota"],
     }
 
 
@@ -2506,7 +2554,8 @@ def background_api_budget(conn: sqlite3.Connection) -> dict[str, Any]:
         for row in rows:
             try:
                 result = json.loads(row["result_json"] or "{}")
-            except Exception:
+            except ValueError:
+                logger.warning("Activity row %s has unreadable result_json; skipped", row["job_id"])
                 continue
             reason = result.get("abort_reason")
             record = {
@@ -2522,7 +2571,11 @@ def background_api_budget(conn: sqlite3.Connection) -> dict[str, Any]:
                 last_pause = record
             if last_abort is not None and last_pause is not None:
                 break
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        # No operation_status table yet: no op has ever paused or aborted.
+        # Any other store error raises rather than reading as "none".
+        if not is_missing_table(exc):
+            raise
         last_abort = None
         last_pause = None
 
@@ -2639,7 +2692,7 @@ def list_operations(
                 }
             )
     return {
-        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "generated_at": utcnow_aware().isoformat(),
         "recommended_next": recommended,
         "stages": stages,
         "operations": operations,
@@ -3175,8 +3228,9 @@ def maintenance_repair_periodic() -> None:
     finally:
         try:
             conn.close()
-        except Exception:
-            pass
+        except sqlite3.Error as exc:
+            # The run's outcome is already recorded; a failed close is logged.
+            logger.warning("maintenance: closing a run's connection failed: %s", exc)
 
 
 # ---------------------------------------------------------------------------
@@ -3225,13 +3279,7 @@ def _converge_related_active(conn: sqlite3.Connection, own_job_id: str) -> list[
     return active
 
 
-def run_onboarding_convergence(
-    job_id: str,
-    *,
-    set_job_status: Callable[..., None],
-    add_job_log: Callable[..., None],
-    is_cancellation_requested: Callable[[str], bool],
-) -> None:
+def run_onboarding_convergence(job_id: str) -> None:
     """Run the full maintenance pipeline to convergence after onboarding.
 
     Loop: wait for all related jobs (backfills, hydration sweeps, chain hops,
@@ -3247,7 +3295,12 @@ def run_onboarding_convergence(
     at every poll.
     """
     from alma.api.deps import open_db_connection
-    from alma.api.scheduler import ONBOARDING_KICK_TRIGGER
+    from alma.api.scheduler import (
+        ONBOARDING_KICK_TRIGGER,
+        add_job_log,
+        is_cancellation_requested,
+        set_job_status,
+    )
 
     conn = open_db_connection()
     steps: list[dict[str, Any]] = []
@@ -3378,7 +3431,7 @@ def run_onboarding_convergence(
             # MANDATORY chain finishes without the default-OFF idle healer.
             # Terminates: a converged retry ends "converged" and books nothing.
             try:
-                _schedule_converge_retry_after_quota_reset(add_job_log, job_id, sorted(stalled))
+                _schedule_converge_retry_after_quota_reset(job_id, sorted(stalled))
             except Exception:
                 logger.debug("converge quota-reset retry not booked", exc_info=True)
         result = {"steps": steps, "stop_reason": stop_reason, "stalled": sorted(stalled)}
@@ -3408,13 +3461,12 @@ def run_onboarding_convergence(
     finally:
         try:
             conn.close()
-        except Exception:
-            pass
+        except sqlite3.Error as exc:
+            # The run's outcome is already recorded; a failed close is logged.
+            logger.warning("maintenance: closing a run's connection failed: %s", exc)
 
 
-def _schedule_converge_retry_after_quota_reset(
-    add_job_log: Callable[..., None], job_id: str, stalled: list[str]
-) -> None:
+def _schedule_converge_retry_after_quota_reset(job_id: str, stalled: list[str]) -> None:
     """Book ONE delayed coordinator relaunch just after the next 00:00 UTC
     OpenAlex quota reset. `replace_existing` keeps repeated stalls idempotent;
     the relaunch itself goes through the coordinator's operation-key envelope."""
@@ -3422,9 +3474,9 @@ def _schedule_converge_retry_after_quota_reset(
 
     from apscheduler.triggers.date import DateTrigger
 
-    from alma.api.scheduler import get_scheduler
+    from alma.api.scheduler import add_job_log, get_scheduler
 
-    now = datetime.now(timezone.utc)
+    now = utcnow_aware()
     run_at = (now + timedelta(days=1)).replace(hour=0, minute=5, second=0, microsecond=0)
     get_scheduler().add_job(
         schedule_onboarding_convergence,
@@ -3447,26 +3499,12 @@ def schedule_onboarding_convergence() -> str | None:
     from alma.api.scheduler import ONBOARDING_KICK_TRIGGER
     from alma.core.job_envelope import schedule_with_envelope
 
-    def _factory(jid: str) -> Callable[[], None]:
-        from alma.api.scheduler import (
-            add_job_log,
-            is_cancellation_requested,
-            set_job_status,
-        )
-
-        return lambda: run_onboarding_convergence(
-            jid,
-            set_job_status=set_job_status,
-            add_job_log=add_job_log,
-            is_cancellation_requested=is_cancellation_requested,
-        )
-
     return schedule_with_envelope(
         operation_key=ONBOARDING_CONVERGE_OPERATION_KEY,
         job_id_prefix="onboarding_converge",
         trigger_source=ONBOARDING_KICK_TRIGGER,
         queued_message="Converging your new library to healthy (full enrichment chain)",
-        runner_factory=_factory,
+        runner_factory=lambda jid: functools.partial(run_onboarding_convergence, jid),
         log_message="Onboarding convergence chain queued",
     )
 
@@ -3639,5 +3677,6 @@ def resume_orphaned_sweeps() -> int:
     finally:
         try:
             conn.close()
-        except Exception:
-            pass
+        except sqlite3.Error as exc:
+            # The run's outcome is already recorded; a failed close is logged.
+            logger.warning("maintenance: closing a run's connection failed: %s", exc)

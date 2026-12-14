@@ -57,8 +57,9 @@ from alma.core.author_names import (
 )
 from alma.core.db_write import run_after_gate_release, write_section
 from alma.core.operations.batch_outcome import batch_outcome
+from alma.core.sql_helpers import author_row, is_missing_table
 from alma.core.time import utcnow
-from alma.core.utils import normalize_openalex_id, normalize_orcid
+from alma.core.utils import normalize_openalex_id, normalize_orcid, ordered_pair
 
 logger = logging.getLogger(__name__)
 
@@ -436,7 +437,9 @@ def list_unresolved_conflicts(db: sqlite3.Connection) -> list[dict]:
             ORDER BY c.created_at DESC
             """
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return []
     return [dict(r) for r in rows]
 
@@ -454,7 +457,9 @@ def list_all_alt_openalex_ids(db: sqlite3.Connection) -> set[str]:
         rows = db.execute(
             "SELECT alt_openalex_id FROM author_alt_identifiers"
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return set()
     return {
         str(r["alt_openalex_id"]).strip().lower()
@@ -479,7 +484,7 @@ def _carried_follow(
         return None
     placeholders = ",".join("?" for _ in alt_ids)
     rows = db.execute(
-        f"SELECT is_owner FROM followed_authors WHERE author_id IN ({placeholders})",  # noqa: S608
+        f"SELECT is_owner FROM followed_authors WHERE author_id IN ({placeholders})",
         alt_ids,
     ).fetchall()
     if not rows:
@@ -626,9 +631,7 @@ def merge_author_profiles(
         # column to draw from. SELECT * keeps this resilient to
         # future schema additions — `_merge_profile_fields` filters
         # to the known field set.
-        alt_row = db.execute(
-            "SELECT * FROM authors WHERE id = ?", (alt_id,),
-        ).fetchone()
+        alt_row = author_row(db, alt_id)
         if alt_row is None:
             summary["alts_skipped"] += 1
             continue
@@ -676,9 +679,7 @@ def merge_author_profiles(
         #    semantic_scholar_id) get persisted to
         #    `author_merge_conflicts` for needs-attention surfacing
         #    — the merge still proceeds (primary's value wins).
-        primary_row_full = db.execute(
-            "SELECT * FROM authors WHERE id = ?", (primary_id,),
-        ).fetchone()
+        primary_row_full = author_row(db, primary_id)
         if primary_row_full is not None:
             alt_choices = dict(
                 choices_by_alt.get(alt_id)
@@ -699,9 +700,7 @@ def merge_author_profiles(
             )
             if manual_updates:
                 summary["fields_unioned"][alt_oid] = list(manual_updates.keys())
-            primary_after_choices = db.execute(
-                "SELECT * FROM authors WHERE id = ?", (primary_id,),
-            ).fetchone()
+            primary_after_choices = author_row(db, primary_id)
             updates = _merge_profile_fields(
                 db,
                 primary_after_choices or primary_row_full,
@@ -712,9 +711,7 @@ def merge_author_profiles(
                 summary["fields_unioned"][alt_oid] = sorted(
                     set(summary["fields_unioned"].get(alt_oid, [])) | set(updates.keys())
                 )
-            conflict_base = db.execute(
-                "SELECT * FROM authors WHERE id = ?", (primary_id,),
-            ).fetchone()
+            conflict_base = author_row(db, primary_id)
             conflicts = _detect_conflicts(
                 db,
                 conflict_base or primary_after_choices or primary_row_full,
@@ -1103,8 +1100,8 @@ def record_orcid_aliases(
 # re-checked periodically — but NOT every page load (that was the old bug: the
 # count never dropped). 30 days is a maintenance-freshness cadence, not a
 # correctness deadline. Compared against ``orcid_swept_at`` via SQLite
-# ``datetime('now', …)`` so storage + comparison share one format (see
-# ``_stamp_orcid_swept``).
+# ``datetime(<now>, …)`` so storage + comparison share one format (see
+# ``_stamp_orcid_swept``); <now> is bound from ``alma.core.time``.
 ORCID_RESWEEP_WINDOW = "-30 days"
 ORCID_SWEEP_LEDGER_PURPOSE = "orcid_duplicate_scan"
 
@@ -1113,17 +1110,23 @@ ORCID_SWEEP_LEDGER_PURPOSE = "orcid_duplicate_scan"
 # identically by the Health pending count (`count_dedup_orcid_candidates`) and
 # the sweep's own target selection, so the card's number == what a run scans ==
 # what a dry-run previews. ``a`` must be aliased to the ``authors`` row; the
-# caller binds ``ORCID_RESWEEP_WINDOW`` as the single ``?`` parameter.
+# caller binds ``_sweep_pending_params()`` (now, the re-sweep window, now).
 _SWEEP_PENDING_SQL = (
-    "(a.orcid_swept_at IS NULL OR a.orcid_swept_at < datetime('now', ?)) "
+    "(a.orcid_swept_at IS NULL OR a.orcid_swept_at < datetime(?, ?)) "
     "AND NOT EXISTS ("
     "SELECT 1 FROM author_enrichment_status aes "
     "WHERE aes.author_id = a.id AND aes.source = 'openalex' "
     f"AND aes.purpose = '{ORCID_SWEEP_LEDGER_PURPOSE}' "
     "AND aes.status = 'retryable_error' "
-    "AND datetime(aes.next_retry_at) > datetime('now')"
+    "AND datetime(aes.next_retry_at) > datetime(?)"
     ")"
 )
+
+
+def _sweep_pending_params() -> tuple[str, str, str]:
+    """The values ``_SWEEP_PENDING_SQL`` binds, in order: now, the re-sweep window, now."""
+    now = utcnow().isoformat()
+    return (now, ORCID_RESWEEP_WINDOW, now)
 
 
 def count_dedup_orcid_candidates(db: sqlite3.Connection) -> int:
@@ -1148,7 +1151,7 @@ def count_dedup_orcid_candidates(db: sqlite3.Connection) -> int:
           AND COALESCE(NULLIF(TRIM(a.openalex_id), ''), '') <> ''
           AND {_SWEEP_PENDING_SQL}
         """,
-        (ORCID_RESWEEP_WINDOW,),
+        _sweep_pending_params(),
     ).fetchone()
     return int((row["c"] if row else 0) or 0)
 
@@ -1364,10 +1367,10 @@ def _detect_external_name_candidates(
     } | list_all_alt_openalex_ids(db)
     by_surname: dict[str, dict[str, tuple[str, int]]] = {}
     for row in db.execute(
-        "SELECT lower(openalex_id) AS oid, display_name, COUNT(*) AS n "
+        "SELECT lower(openalex_id) AS author_oid, display_name, COUNT(*) AS n "
         "FROM publication_authors GROUP BY 1, 2"
     ):
-        oid = str(row["oid"] or "")
+        oid = str(row["author_oid"] or "")
         parsed = parse_person_name(row["display_name"] or "")
         if oid and oid not in known and parsed is not None and parsed.surname:
             bucket = by_surname.setdefault(parsed.surname, {})
@@ -1501,7 +1504,7 @@ def scan_duplicate_candidates(
         LEFT JOIN followed_authors fa ON fa.author_id = a.id
         WHERE COALESCE(a.status, 'active') = 'active'
         """,
-        (ORCID_RESWEEP_WINDOW,),
+        _sweep_pending_params(),
     ).fetchall()
 
     by_oid: dict[str, dict] = {}
@@ -1651,14 +1654,14 @@ def scan_duplicate_candidates(
 
         # Stamp this target as freshly scanned so the scan-coverage count drops
         # (real runs only — dry-run writes nothing). Stored via SQLite
-        # `datetime('now')` so storage + `_SWEEP_PENDING_SQL` share one format.
+        # `datetime(<now>)` so storage + `_SWEEP_PENDING_SQL` share one format.
         # Own gated section: the writer is released before the next target's
         # network call (write discipline).
         if not dry_run:
             with write_section(db, label="author_dedup_swept"):
                 db.execute(
-                    "UPDATE authors SET orcid_swept_at = datetime('now') WHERE id = ?",
-                    (target["author_id"],),
+                    "UPDATE authors SET orcid_swept_at = datetime(?) WHERE id = ?",
+                    (utcnow().isoformat(), target["author_id"]),
                 )
                 db.execute(
                     "DELETE FROM author_enrichment_status "
@@ -1746,16 +1749,24 @@ def _record_merge_candidate(
             keep_source, keep_conf = source, confidence
         db.execute(
             "UPDATE author_merge_candidates SET alt_openalex_id = ?, shared_orcid = ?, "
-            "papers_estimate = ?, source = ?, confidence = ?, discovered_at = datetime('now') "
+            "papers_estimate = ?, source = ?, confidence = ?, discovered_at = datetime(?) "
             "WHERE id = ?",
-            (alt_openalex_id, shared_orcid, int(papers_estimate), keep_source, keep_conf, str(existing["id"])),
+            (
+                alt_openalex_id,
+                shared_orcid,
+                int(papers_estimate),
+                keep_source,
+                keep_conf,
+                utcnow().isoformat(),
+                str(existing["id"]),
+            ),
         )
         return False
     db.execute(
         "INSERT INTO author_merge_candidates "
         "(id, primary_author_id, alt_author_id, alt_openalex_id, shared_orcid, "
         " papers_estimate, source, confidence, alt_name, discovered_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))",
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime(?))",
         (
             uuid.uuid4().hex,
             primary_author_id,
@@ -1766,27 +1777,25 @@ def _record_merge_candidate(
             source,
             confidence,
             alt_name,
+            utcnow().isoformat(),
         ),
     )
     return True
 
 
-def _pair(author_id_a: str, author_id_b: str) -> tuple[str, str]:
-    """Canonical (lo, hi) ordering so a rejected/known pair is direction-free."""
-    return (author_id_a, author_id_b) if author_id_a <= author_id_b else (author_id_b, author_id_a)
-
-
 def is_pair_rejected(db: sqlite3.Connection, author_id_a: str, author_id_b: str) -> bool:
     """Did the user permanently reject merging these two? Every detector checks
     this before proposing, so a rejected pair is never resurfaced."""
-    lo, hi = _pair(author_id_a, author_id_b)
+    lo, hi = ordered_pair(author_id_a, author_id_b)
     try:
         row = db.execute(
             "SELECT 1 FROM author_merge_rejections WHERE author_id_lo = ? AND author_id_hi = ? LIMIT 1",
             (lo, hi),
         ).fetchone()
         return row is not None
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return False
 
 
@@ -1800,12 +1809,12 @@ def record_merge_rejection(
 ) -> None:
     """Persist a permanent "these two are NOT the same person" verdict. Idempotent
     (UNIQUE on the canonical pair). Caller holds the writer gate."""
-    lo, hi = _pair(author_id_a, author_id_b)
+    lo, hi = ordered_pair(author_id_a, author_id_b)
     db.execute(
         "INSERT OR IGNORE INTO author_merge_rejections "
         "(id, author_id_lo, author_id_hi, source, reason, rejected_at) "
-        "VALUES (?, ?, ?, ?, ?, datetime('now'))",
-        (uuid.uuid4().hex, lo, hi, source, reason),
+        "VALUES (?, ?, ?, ?, ?, datetime(?))",
+        (uuid.uuid4().hex, lo, hi, source, reason, utcnow().isoformat()),
     )
 
 
@@ -1815,7 +1824,9 @@ def rejected_merge_pairs(db: sqlite3.Connection) -> set[tuple[str, str]]:
         rows = db.execute(
             "SELECT author_id_lo, author_id_hi FROM author_merge_rejections"
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return set()
     return {(str(row["author_id_lo"]), str(row["author_id_hi"])) for row in rows}
 
@@ -1838,7 +1849,7 @@ def reject_author_pair(db: sqlite3.Connection, author_id_a: str, author_id_b: st
 
 def undo_merge_rejection(db: sqlite3.Connection, author_id_a: str, author_id_b: str) -> bool:
     """Forget a "not the same person" verdict. RAW: the caller owns the window."""
-    lo, hi = _pair(author_id_a, author_id_b)
+    lo, hi = ordered_pair(author_id_a, author_id_b)
     cur = db.execute(
         "DELETE FROM author_merge_rejections WHERE author_id_lo = ? AND author_id_hi = ?",
         (lo, hi),
@@ -1988,7 +1999,9 @@ def list_merge_candidates(
             (int(limit),),
         ).fetchall()
         return [dict(r) for r in rows]
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return []
 
 

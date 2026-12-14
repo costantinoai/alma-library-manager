@@ -32,8 +32,10 @@ import {
   runMaintenanceOperation,
   resumeMaintenanceTask,
   setNetworkPolicy,
+  setAutoRepair,
   setMaintenanceConfig,
   type HealthDimension,
+  type MaintenanceConfigBody,
   type MaintenanceOperation,
   type MaintenanceRunRequest,
 } from '@/api/client'
@@ -59,6 +61,7 @@ import { formatRelativeShort } from '@/lib/utils'
 import { useToast, errorToast } from '@/hooks/useToast'
 import { Alert } from '@/components/ui/alert'
 import { SubPanel } from '@/components/ui/sub-panel'
+import { ToggleRow } from '@/components/settings/primitives'
 
 const SNAPSHOT_KEY = ['health', 'snapshot']
 const OPERATIONS_KEY = ['health', 'operations']
@@ -204,11 +207,7 @@ export function HealthPage() {
       body,
     }: {
       key: string
-      body: {
-        auto_enabled?: boolean
-        auto_daily_cap?: number
-        remembered_manual_limit?: number
-      }
+      body: MaintenanceConfigBody
     }) => setMaintenanceConfig(key, body),
     onSuccess: async () => {
       await invalidateQueries(queryClient, OPERATIONS_KEY)
@@ -225,6 +224,16 @@ export function HealthPage() {
       await invalidateQueries(queryClient, OPERATIONS_KEY)
     },
     onError: (err) => errorToast('Could not resume automation', String(err)),
+  })
+
+  // "Keep my data repaired": the master switch every repair without an
+  // override follows.
+  const autoRepairMutation = useMutation({
+    mutationFn: (enabled: boolean) => setAutoRepair(enabled),
+    onSuccess: async () => {
+      await invalidateQueries(queryClient, OPERATIONS_KEY)
+    },
+    onError: (err) => errorToast('Could not change Keep my data repaired', String(err)),
   })
 
   // Explicit reassessment is Activity-backed: the POST only enqueues, then the
@@ -362,11 +371,7 @@ export function HealthPage() {
     runMutation.mutate({ key, request })
   const onConfig = (
     key: string,
-    body: {
-      auto_enabled?: boolean
-      auto_daily_cap?: number
-      remembered_manual_limit?: number
-    },
+    body: MaintenanceConfigBody,
   ) => configMutation.mutate({ key, body })
   const onResume = (key: string) => resumeMutation.mutate(key)
 
@@ -576,6 +581,16 @@ export function HealthPage() {
             ) : null}
           </div>
         </SubPanel>
+      ) : null}
+
+      {operationsQuery.data ? (
+        <ToggleRow
+          title="Keep my data repaired"
+          description="Runs the safe repairs while you are idle, within each one's daily cap. A repair you turn on or off on its own card (under Advanced) keeps that choice."
+          checked={operationsQuery.data.auto_repair_enabled}
+          disabled={autoRepairMutation.isPending}
+          onCheckedChange={(enabled) => autoRepairMutation.mutate(enabled)}
+        />
       ) : null}
 
       {/* Repair groups — status + action in one card, in backend stage order.

@@ -12,7 +12,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 from alma.application.pdf_schema import (
@@ -40,7 +40,7 @@ from alma.core.db_write import write_section
 from alma.core.http_sources import describe_transport_error
 from alma.core.time import utcnow
 from alma.core.url_safety import clean_remote_text
-from alma.core.utils import canonical_lookup_doi
+from alma.core.utils import canonical_lookup_doi, normalize_pmcid
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +104,7 @@ def build_paper_ref(conn: sqlite3.Connection, paper_id: str) -> PaperRef | None:
         openalex_id=str(root["openalex_id"] or ""),
         semantic_scholar_id=str(root["semantic_scholar_id"] or ""),
         arxiv_id=_arxiv(root),
+        pmcid=normalize_pmcid(root["pmcid"]) or "",
         url=str(root["url"] or ""),
         oa_url=str(root["oa_url"] or ""),
         group_dois=tuple(d for d in (canonical_lookup_doi(r["doi"]) for r in members) if d),
@@ -392,7 +393,7 @@ def fetch_for_paper(
             _record_attempt(conn, **attempt, outcome=Outcome.BLOCKED, detail=str(exc))
             log("source", f"{source.label}: blocked — {exc}", level="WARNING")
             continue
-        except Exception as exc:  # noqa: BLE001 — one source down must not end the chain
+        except Exception as exc:  # one source down must not end the chain
             detail = describe_transport_error(exc)
             _record_attempt(conn, **attempt, outcome=Outcome.ERROR, detail=detail)
             log("source", f"{source.label}: unreachable — {detail}", level="WARNING")
@@ -413,7 +414,7 @@ def fetch_for_paper(
         for candidate in candidates:
             try:
                 taken = _take_candidate(candidate, rejected=rejected, dois=dois, title=ref.title)
-            except Exception as exc:  # noqa: BLE001 — one bad answer must not end the chain
+            except Exception as exc:  # one bad answer must not end the chain
                 logger.warning("PDF candidate from %s failed: %s", source.id, describe_transport_error(exc))
                 taken = DownloadResult(Outcome.ERROR, detail=describe_transport_error(exc))
             if isinstance(taken, DownloadResult):
@@ -519,11 +520,6 @@ def attach_upload(
 # ---------------------------------------------------------------------------
 # PDF-first import (→ Library, D4) — never creates a duplicate paper
 # ---------------------------------------------------------------------------
-
-
-@dataclass
-class ImportTrace:
-    tried: list[str] = field(default_factory=list)
 
 
 def _local_match(conn: sqlite3.Connection, hint: IdentityHint) -> str | None:
@@ -635,19 +631,22 @@ def import_upload(
     from alma.application.openalex_manual import resolve_work_for_ingest, save_online_search_result
 
     for hint in hints:
+        lookup_failed = False
         try:
             work, source = resolve_work_for_ingest(
                 openalex_id=hint.openalex_id, doi=hint.doi, title=hint.title
             )
-        except Exception as exc:  # upstream down: try the next hint, report at the end
+        except Exception as exc:  # upstream down: the arXiv record may still name it
             log("resolve", f"Lookup failed for {hint.describe()}: {exc}", level="WARNING")
-            continue
+            work, source, lookup_failed = None, "", True
         # OpenAlex often folds an arXiv preprint into its venue version and has
-        # no record under the arXiv DOI; the arXiv record itself is then the
-        # multi-source candidate the online-save path falls back on.
+        # no record under the arXiv DOI, or it failed above; the arXiv record
+        # itself is then the multi-source candidate the online-save path falls
+        # back on.
         candidate = _arxiv_candidate(hint) if not work else None
         if not work and candidate is None:
-            log("resolve", f"No record found for {hint.describe()}")
+            if not lookup_failed:
+                log("resolve", f"No record found for {hint.describe()}")
             continue
         record = work or candidate
         work_title = str(record.get("title") or "")

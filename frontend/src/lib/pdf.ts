@@ -7,7 +7,7 @@ import type { SignalKind } from '@/components/shared/signalKinds'
 import { formatBytes } from '@/lib/format'
 
 /** Plain words for a source's latest outcome (mirrors the backend's). */
-export const PDF_OUTCOME_LABELS: Record<string, string> = {
+const PDF_OUTCOME_LABELS: Record<string, string> = {
   found: 'found',
   no_candidate: 'no copy listed',
   not_pdf: 'not a PDF',
@@ -40,13 +40,24 @@ export function pdfSourceLabel(sourceId: string | null | undefined): string {
 }
 
 /** "Unpaywall: no copy listed" for one attempt row. A skipped source says
- *  why in its own words ("Unpaywall: needs a contact email — …"). */
+ *  why in its own words ("Unpaywall: needs a contact email — …"), and so does
+ *  a source that could not be reached at its one place, so a refusal reads
+ *  "Publisher page: refused — the address is private or not allowed (…)"
+ *  instead of a bare "unreachable". A source that tried several places keeps
+ *  the plain word here; what each place said is listed by `attemptPlaces`. */
 export function describeAttempt(attempt: PaperPdfAttempt): string {
-  const outcome =
-    attempt.outcome === 'skipped' && attempt.detail
-      ? attempt.detail
-      : (PDF_OUTCOME_LABELS[attempt.outcome] ?? attempt.outcome)
+  const ownWords =
+    attempt.detail &&
+    (attempt.outcome === 'skipped' ||
+      (attempt.outcome === 'error' && attemptPlaces(attempt).length === 0))
+  const outcome = ownWords ? attempt.detail : (PDF_OUTCOME_LABELS[attempt.outcome] ?? attempt.outcome)
   return `${pdfSourceLabel(attempt.source_id)}: ${outcome}`
+}
+
+/** True when a source's latest answer was a failure to reach it, the case
+ *  whose reasons the PDF panel shows without being opened. */
+export function hasUnreachableAttempt(attempts: PaperPdfAttempt[]): boolean {
+  return attempts.some((attempt) => attempt.outcome === 'error')
 }
 
 /**

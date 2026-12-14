@@ -121,7 +121,7 @@ class _Walker:
                 seen.add(ref)
                 try:
                     node = node.get_object()
-                except Exception:  # noqa: BLE001 — a broken reference leads nowhere
+                except Exception:  # a broken reference leads nowhere
                     continue
             if isinstance(node, DictionaryObject):
                 self._inspect(node)
@@ -135,7 +135,7 @@ class _Walker:
 
         try:
             return value.get_object() if isinstance(value, IndirectObject) else value
-        except Exception:  # noqa: BLE001
+        except Exception:
             return None
 
     def _bad_action(self, value) -> str | None:
@@ -224,7 +224,7 @@ def _facts(reader, pages: int) -> dict:
     for index in range(min(pages, count)):
         try:
             chunks.append(reader.pages[index].extract_text() or "")
-        except Exception:  # noqa: BLE001 — one bad page must not sink the rest
+        except Exception:  # one bad page must not sink the rest
             continue
     title = ""
     strings: list[str] = []
@@ -232,13 +232,13 @@ def _facts(reader, pages: int) -> dict:
         meta = reader.metadata or {}
         title = str(meta.get("/Title") or "")[:META_CHARS]
         strings.extend(str(value)[:META_CHARS] for value in meta.values() if value)
-    except Exception:  # noqa: BLE001
+    except Exception:
         pass
     try:
         xmp = reader.xmp_metadata
         if xmp is not None and xmp.dc_identifier:
             strings.append(str(xmp.dc_identifier)[:META_CHARS])
-    except Exception:  # noqa: BLE001
+    except Exception:
         pass
     return {
         "pages": count,
@@ -283,7 +283,7 @@ def _drop_orphans(writer) -> bool:
             reachable.add(node.idnum)
             try:
                 node = node.get_object()
-            except Exception:  # noqa: BLE001 — a broken reference leads nowhere
+            except Exception:  # a broken reference leads nowhere
                 continue
         if isinstance(node, DictionaryObject):  # a stream is a dictionary too
             stack.extend(node.values())
@@ -360,14 +360,14 @@ def main(argv: list[str]) -> int:
                 return 0
         reply.update(_facts(reader, pages))
         reply["readable"] = True
-    except Exception:  # noqa: BLE001 — any parse failure means "not a usable PDF"
+    except Exception:  # any parse failure means "not a usable PDF"
         print(json.dumps(reply))
         return 0
 
     walker = _Walker(fix=False)
     try:
         walker.walk(reader.trailer["/Root"])
-    except Exception:  # noqa: BLE001
+    except Exception:
         walker.exhausted = True
     active = set(walker.found)
     if _is_polyglot(path):
@@ -376,7 +376,7 @@ def main(argv: list[str]) -> int:
     if clean_to and (active or walker.exhausted):
         try:
             error = _clean(reader, clean_to)
-        except Exception:  # noqa: BLE001
+        except Exception:
             error = "Could not be made safe"
         reply["error"] = error
         reply["cleaned"] = not error

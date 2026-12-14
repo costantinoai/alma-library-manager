@@ -25,10 +25,11 @@ from alma.core.time import utcnow
 
 logger = logging.getLogger(__name__)
 
-#: A job body: ``(conn, log) -> result`` where ``result["message"]`` is the
-#: terminal Activity line. Raising :class:`JobRefusedError` ends the job as failed
+#: A job body: ``(conn, log, job_id) -> result`` where ``result["message"]`` is
+#: the terminal Activity line. ``job_id`` is the body's own job, known before
+#: the runner starts. Raising :class:`JobRefusedError` ends the job as failed
 #: with a user-facing message (bad input), anything else as an error.
-JobBody = Callable[[sqlite3.Connection, Callable[..., None]], dict]
+JobBody = Callable[[sqlite3.Connection, Callable[..., None], str], dict]
 
 
 class JobRefusedError(Exception):
@@ -65,21 +66,21 @@ def _queue(
     once, one starts the job and the other joins it.
     """
     from alma.api.deps import open_db_connection
-    from alma.api.helpers import ActivityJobContext
     from alma.api.scheduler import activity_envelope
     from alma.core.job_envelope import start_or_join
+    from alma.core.operations.models import ActivityJobContext
 
     def runner_factory(job_id: str) -> Callable[[], dict | None]:
         def _run() -> dict | None:
             log = ActivityJobContext(job_id).log_step
             conn = open_db_connection()
             try:
-                return body(conn, log)
+                return body(conn, log, job_id)
             except JobRefusedError as exc:
                 log("refused", str(exc), level="WARNING")
                 _fail(job_id, str(exc))
                 return None
-            except Exception as exc:  # noqa: BLE001 — surface it in Activity, not only the log
+            except Exception as exc:  # surface it in Activity, not only the log
                 logger.exception("PDF job %s failed", job_id)
                 log("error", f"Failed: {exc}", level="ERROR")
                 _fail(job_id, f"PDF operation failed: {exc}")
@@ -126,11 +127,9 @@ def request_fetch(*, paper_id: str, title: str) -> dict:
     """Queue ``pdf.fetch:<paper_id>``: try every enabled PDF source in order."""
     from alma.application.pdfs import service
 
-    job_ref: dict[str, str] = {}
-
-    def body(conn: sqlite3.Connection, log: Callable[..., None]) -> dict:
+    def body(conn: sqlite3.Connection, log: Callable[..., None], job_id: str) -> dict:
         try:
-            result = service.fetch_for_paper(conn, paper_id=paper_id, job_id=job_ref.get("id"), log=log)
+            result = service.fetch_for_paper(conn, paper_id=paper_id, job_id=job_id, log=log)
         except service.FetchUnavailableError as exc:
             raise JobRefusedError(str(exc)) from exc
         if result["found"]:
@@ -139,15 +138,13 @@ def request_fetch(*, paper_id: str, title: str) -> dict:
             message = f"No PDF found for “{result['title']}” — tried {', '.join(result['tried'])}"
         return {**result, "message": message}
 
-    envelope = _queue(
+    return _queue(
         operation_key=f"pdf.fetch:{paper_id}",
         job_id_prefix="pdf_fetch",
         queued_message=f"Finding a PDF for “{title}”",
         body=body,
         extra={"paper_id": paper_id},
     )
-    job_ref["id"] = envelope["job_id"]
-    return envelope
 
 
 # ---------------------------------------------------------------------------
@@ -159,7 +156,7 @@ def request_attach(*, paper_id: str, title: str, staged: store.StagedFile, filen
     """Queue ``pdf.attach:<paper_id>`` for an upload already staged by the route."""
     from alma.application.pdfs import service
 
-    def body(conn: sqlite3.Connection, log: Callable[..., None]) -> dict:
+    def body(conn: sqlite3.Connection, log: Callable[..., None], job_id: str) -> dict:
         try:
             result = service.attach_upload(conn, paper_id=paper_id, staged=staged, filename=filename, log=log)
         except (service.NotAPdfError, LookupError) as exc:
@@ -194,7 +191,7 @@ def request_import(
 
     token = store.staged_token(staged)
 
-    def body(conn: sqlite3.Connection, log: Callable[..., None]) -> dict:
+    def body(conn: sqlite3.Connection, log: Callable[..., None], job_id: str) -> dict:
         try:
             result = service.import_upload(conn, staged=staged, filename=filename, user_hint=user_hint, log=log)
         except service.NotAPdfError as exc:

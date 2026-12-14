@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 
 from alma.ai.embedding_sources import (
@@ -15,6 +15,7 @@ from alma.ai.embedding_sources import (
 from alma.core.db_write import write_section
 from alma.core.operations.batch_outcome import batch_outcome
 from alma.core.paper_tiers import maintained_paper_sql
+from alma.core.sql_helpers import is_missing_table
 from alma.core.time import utcnow
 from alma.core.utils import normalize_id_list
 
@@ -105,7 +106,7 @@ def _local_embed_where(
     """``(sql, params)``: the WHERE predicate of :func:`local_embed_candidates` for papers ``p``.
 
     A paper is embeddable here when it is maintained (no component, no twin,
-    no LIGHT paper: owner 2026-11-08), has a title and an abstract, and fits
+    no LIGHT paper), has a title and an abstract, and fits
     ``scope``. ``failed`` turns the last condition around: the papers left out
     because their embedding failed `LOCAL_EMBED_MAX_ATTEMPTS` times with their
     current text, for the run's log and for Health.
@@ -348,14 +349,12 @@ def run_embedding_computation(
     scope: str = "missing_stale",
     limit: int | None = None,
     target_paper_ids: list[str] | tuple[str, ...] | None = None,
-    set_job_status: Callable[..., None],
-    add_job_log: Callable[..., None],
-    is_cancellation_requested: Callable[[str], bool],
 ) -> None:
     """Compute embeddings for missing/stale publication vectors."""
-    from alma.ai.environment import get_dependency_environment
+    from alma.ai.environment import runtime_python
     from alma.ai.providers import get_active_provider
     from alma.api.deps import open_db_connection
+    from alma.api.scheduler import add_job_log, is_cancellation_requested, set_job_status
 
     conn = open_db_connection()
 
@@ -370,19 +369,11 @@ def run_embedding_computation(
             )
             return
 
-        dep_env = get_dependency_environment(conn)
         add_job_log(
             job_id,
-            "Dependency environment resolved",
+            "AI packages are read from the backend's own Python",
             step="environment",
-            data={
-                "configured_type": dep_env.configured_type,
-                "configured_path": dep_env.configured_path,
-                "valid": dep_env.valid,
-                "effective_python_executable": dep_env.effective_python_executable,
-                "effective_python_version": dep_env.effective_python_version,
-                "selected_python_executable": dep_env.selected_python_executable,
-            },
+            data=runtime_python(),
         )
 
         provider_runtime = {"provider": provider.name, "model": provider.model_name}
@@ -413,7 +404,7 @@ def run_embedding_computation(
                 user_msg = (
                     "Embedding provider preflight failed due to binary dependency mismatch "
                     "(numpy/scipy/sklearn/onnxruntime were built against incompatible versions). "
-                    "Reinstall these packages in the SAME selected dependency environment and retry."
+                    "Reinstall these packages in the backend's own environment and retry."
                 )
             add_job_log(
                 job_id,
@@ -423,8 +414,7 @@ def run_embedding_computation(
                 data={
                     "raw_error": raw_msg,
                     "provider": provider.name,
-                    "effective_python_executable": dep_env.effective_python_executable,
-                    "effective_python_version": dep_env.effective_python_version,
+                    **runtime_python(),
                 },
             )
             set_job_status(
@@ -468,7 +458,9 @@ def run_embedding_computation(
                 (model_hf_id, FETCH_SOURCE_SEMANTIC_SCHOLAR),
             ).fetchall()
             local_fill_counts = {str(row["status"]): int(row["c"] or 0) for row in local_fill_rows}
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
             local_fill_counts = {}
 
         # On the CPU a background fill gives way to Semantic Scholar work (owner

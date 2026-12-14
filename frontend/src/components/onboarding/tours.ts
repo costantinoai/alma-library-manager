@@ -121,7 +121,7 @@ export const DISCOVERY_TOUR: TourStep[] = [
   {
     target: '[data-tour="discovery-branches"]',
     title: 'Branches shape what surfaces',
-    body: 'ALMa clusters each lens into branches — its sub-themes. Pin, boost, or mute them in Branch Studio to steer where the next refresh spends its effort.',
+    body: 'ALMa clusters each lens into branches — its sub-themes. Pin or mute them in Branch Studio to steer where the next refresh spends its effort.',
   },
   {
     target: '[data-tour="discovery-card"]',

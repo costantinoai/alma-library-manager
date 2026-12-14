@@ -1,18 +1,14 @@
-import { useCallback, useEffect, useMemo } from 'react'
+import { useEffect, useMemo } from 'react'
 import { useForm } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { z } from 'zod'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertCircle,
-  AlertTriangle,
-  ArrowRight,
   Brain,
   CheckCircle2,
-  ChevronDown,
   Cloud,
   Cpu,
-  Folder,
   Globe,
   HeartPulse,
   Info,
@@ -20,13 +16,11 @@ import {
   Package,
   RefreshCw,
   Save,
-  Server,
-  Terminal,
   Trash2,
   type LucideIcon,
 } from 'lucide-react'
 
-import { api, type AIConfig, type AIDependencyEnvironment, type AIStatus } from '@/api/client'
+import { api, type AIConfig, type AIStatus } from '@/api/client'
 import { navigateTo } from '@/lib/hashRoute'
 import { ConnectionLine } from '@/components/settings/ConnectionStatus'
 import {
@@ -41,11 +35,6 @@ import {
 } from '@/components/settings/primitives'
 import { ConceptCallout } from '@/components/ui/concept-callout'
 import {
-  Collapsible,
-  CollapsibleContent,
-  CollapsibleTrigger,
-} from '@/components/ui/collapsible'
-import {
   AlertDialog,
   AlertDialogAction,
   AlertDialogCancel,
@@ -58,7 +47,6 @@ import {
 } from '@/components/ui/alert-dialog'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
 import { Progress } from '@/components/ui/progress'
 import { RadioGroup } from '@/components/ui/radio-group'
 import {
@@ -73,8 +61,6 @@ import {
 } from '@/components/ui/tooltip'
 import { useToast, errorToast } from '@/hooks/useToast'
 import { invalidateQueries } from '@/lib/queryHelpers'
-import { plural } from '@/lib/format'
-import { cn } from '@/lib/utils'
 import { SubPanel } from '@/components/ui/sub-panel'
 
 // ---------------------------------------------------------------------------
@@ -85,16 +71,12 @@ import { SubPanel } from '@/components/ui/sub-panel'
 
 const aiConfigSchema = z.object({
   provider: z.string(),
-  local_model: z.string(),
-  python_env_path: z.string(),
 })
 
 type AIConfigForm = z.infer<typeof aiConfigSchema>
 
 const DEFAULT_FORM: AIConfigForm = {
   provider: 'none',
-  local_model: 'specter2-base',
-  python_env_path: '',
 }
 
 // ---------------------------------------------------------------------------
@@ -139,18 +121,14 @@ function TierHint({ items }: { items: string[] }) {
 }
 
 // ---------------------------------------------------------------------------
-// Dependency-environment verdict
+// Dependency verdict
 //
-// The Dependencies section gets the same diagnostic data from /ai/status no
-// matter what state the user is in (env valid / env invalid + fallback / deps
-// missing / etc.). Without a single derived verdict the UI ends up showing
-// flat lists of contradictory chips ("Environment invalid" + "All dependency
-// checks passed"). This helper collapses the state space into ONE banner the
-// user can read at a glance, plus a tone the section header can echo even
-// while the section is collapsed.
+// One banner for the Advanced fold, and a tone its closed header echoes, so
+// the header still tells the truth while the fold is shut. The AI packages
+// come from the backend's own Python only, so the verdict is one question: can it import them all?
 // ---------------------------------------------------------------------------
 
-type EnvVerdictTone = 'success' | 'warning' | 'negative' | 'info'
+type EnvVerdictTone = 'success' | 'negative'
 
 interface EnvVerdict {
   tone: EnvVerdictTone
@@ -163,11 +141,7 @@ interface EnvVerdict {
   description: string
 }
 
-function computeEnvVerdict(
-  env: AIDependencyEnvironment | undefined,
-  missingCount: number,
-  totalCount: number,
-): EnvVerdict {
+function computeEnvVerdict(missingCount: number, totalCount: number): EnvVerdict {
   if (missingCount > 0) {
     return {
       tone: 'negative',
@@ -176,57 +150,19 @@ function computeEnvVerdict(
       icon: AlertCircle,
       title:
         missingCount === 1
-          ? '1 package missing in the active runtime'
+          ? '1 package missing in the backend\'s Python'
           : `${missingCount} of ${totalCount} packages missing`,
       description:
-        'AI features that need these will be disabled or fall back. Install the packages, or point at an environment that already has them.',
+        'AI features that need these are off. Install them into the environment the backend runs from, then Recheck.',
     }
   }
-
-  if (env?.using_fallback) {
-    return {
-      tone: 'warning',
-      badgeTone: 'warning',
-      badgeLabel: 'Using fallback',
-      icon: AlertTriangle,
-      title: 'AI is working — but your configured environment is unreachable',
-      description:
-        env.fallback_reason ??
-        env.message ??
-        "ALMa fell back to the backend's own Python because the configured environment couldn't be used.",
-    }
-  }
-
-  // Real env, valid, but Python version differs from the backend runtime.
-  // Only meaningful when there actually IS a selected env (selected_python_version
-  // present) — otherwise python_version_match=false is a spurious side-effect
-  // of empty values being compared in the backend.
-  if (
-    env?.valid &&
-    env.python_version_match === false &&
-    Boolean(env.selected_python_version)
-  ) {
-    return {
-      tone: 'info',
-      badgeTone: 'info',
-      badgeLabel: 'Restart needed',
-      icon: Info,
-      title: 'Configured Python differs from the backend runtime',
-      description:
-        'Packages are installed in the selected env but may not be importable until you restart the backend from that env.',
-    }
-  }
-
   return {
     tone: 'success',
     badgeTone: 'positive',
     badgeLabel: 'Ready',
     icon: CheckCircle2,
     title: 'AI dependencies are ready',
-    description:
-      env?.using_fallback === false && env?.valid && env.selected_python_executable
-        ? 'Running from your configured environment.'
-        : "Running from the backend's own Python environment.",
+    description: "The backend's own Python imports every AI package.",
   }
 }
 
@@ -238,87 +174,6 @@ function EnvVerdictAlert({ verdict }: { verdict: EnvVerdict }) {
       <AlertTitle className="text-sm">{verdict.title}</AlertTitle>
       <AlertDescription className="text-xs">{verdict.description}</AlertDescription>
     </Alert>
-  )
-}
-
-// ---------------------------------------------------------------------------
-// ResolutionStep — one card in the "Configured → Active runtime" chain.
-//
-// The chain visualizes the lookup ALMa performed: it tried the configured
-// environment first, then (if that failed) fell back to the backend's own
-// Python. Showing both as separate cards with an arrow between them makes
-// the fallback semantics legible — instead of a flat row of contradictory
-// badges, the user sees "you configured A; ALMa is using B; here's why".
-// ---------------------------------------------------------------------------
-
-interface ResolutionStepProps {
-  eyebrow: string
-  icon: LucideIcon
-  pathLabel: string
-  /** Mono-rendered path / executable. `null` shows a quiet "—". */
-  path: string | null
-  /** Optional Python version line (e.g. "3.11.9"). */
-  version: string | null
-  status: { tone: StatusBadgeTone; label: string }
-  /** Optional one-line reason or note. */
-  note?: string | null
-  /** Subdued styling for the unused branch (e.g. configured path that errored). */
-  muted?: boolean
-}
-
-function ResolutionStep({
-  eyebrow,
-  icon: Icon,
-  pathLabel,
-  path,
-  version,
-  status,
-  note,
-  muted,
-}: ResolutionStepProps) {
-  return (
-    <div
-      className={cn(
-        ' ',
-        muted
-          ? 'opacity-90'
-          : '',
-      )}
-    >
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex min-w-0 items-center gap-1.5">
-          <Icon
-            className={cn(
-              'h-3.5 w-3.5 shrink-0',
-              muted ? 'text-slate-400' : 'text-slate-500',
-            )}
-          />
-          <span className="text-2xs font-bold uppercase tracking-[0.14em] text-slate-500">
-            {eyebrow}
-          </span>
-        </div>
-        <StatusBadge tone={status.tone} size="sm">
-          {status.label}
-        </StatusBadge>
-      </div>
-      <div className="mt-2 space-y-1">
-        <p className="text-2xs uppercase tracking-wide text-slate-400">{pathLabel}</p>
-        <p
-          className={cn(
-            'break-all font-mono text-caption leading-snug',
-            path ? 'text-slate-700' : 'italic text-slate-400',
-          )}
-        >
-          {path ?? 'not set'}
-        </p>
-        {version ? (
-          <p className="text-caption text-slate-500">
-            Python <span className="font-mono">{version}</span>
-          </p>
-        ) : null}
-        {note ? <p className="text-caption text-slate-500">{note}</p> : null}
-      </div>
-    </div>
   )
 }
 
@@ -357,8 +212,6 @@ export function AIConfigCard() {
     const tierProvider = status.capability_tiers?.tier1_embeddings?.active_provider
     form.reset({
       provider: activeProvider?.name ?? tierProvider ?? 'none',
-      local_model: status.local_model ?? 'specter2-base',
-      python_env_path: status.dependency_environment?.path ?? '',
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [aiStatusQuery.data])
@@ -372,19 +225,6 @@ export function AIConfigCard() {
       toast({ title: 'AI settings updated' })
     },
     onError: () => errorToast('Failed to update AI settings'),
-  })
-
-  const confirmEnvPathMutation = useMutation({
-    mutationFn: (path: string) =>
-      api.post<AIStatus>('/ai/configure', { python_env_path: path }),
-    onSuccess: async (data) => {
-      await invalidateQueries(queryClient, ['ai-status'], ['connections'])
-      form.setValue('python_env_path', data.dependency_environment?.path ?? '', {
-        shouldDirty: false,
-      })
-      toast({ title: 'Dependency environment updated' })
-    },
-    onError: () => errorToast('Invalid dependency environment'),
   })
 
   const recheckEnvironmentMutation = useMutation({
@@ -411,7 +251,7 @@ export function AIConfigCard() {
   const missingDependencies = useMemo(() => {
     if (!aiStatusQuery.data) return []
     return Object.entries(aiStatusQuery.data.dependencies)
-      .filter(([, info]) => !info.installed || info.runtime_importable === false)
+      .filter(([, info]) => !info.installed)
       .map(([pkg]) => pkg)
   }, [aiStatusQuery.data])
 
@@ -421,102 +261,18 @@ export function AIConfigCard() {
   )
   const readyPackageCount = totalPackageCount - missingDependencies.length
 
-  const dependencyEnv = aiStatusQuery.data?.dependency_environment
-  const savedDependencyPath = (dependencyEnv?.path ?? '').trim()
+  const runtime = aiStatusQuery.data?.dependency_environment
 
-  // Single derived verdict for the Dependencies section. Mirrored into the
-  // section's trailing badge so the header still tells the truth while the
-  // section is collapsed.
+  // Single derived verdict for the Advanced fold, mirrored into its trailing
+  // badge so the header still tells the truth while the fold is closed.
   const envVerdict = useMemo(
-    () => computeEnvVerdict(dependencyEnv, missingDependencies.length, totalPackageCount),
-    [dependencyEnv, missingDependencies.length, totalPackageCount],
+    () => computeEnvVerdict(missingDependencies.length, totalPackageCount),
+    [missingDependencies.length, totalPackageCount],
   )
-
-  // Resolution chain — Configured (what the user set) → Active runtime (what
-  // ALMa actually imports from). We deliberately split these so a fallback
-  // reads as "your config didn't work; we used something else" instead of
-  // a stack of contradictory chips.
-  const configuredDisplay = useMemo(() => {
-    if (!dependencyEnv) {
-      return {
-        path: null as string | null,
-        version: null as string | null,
-        status: { tone: 'neutral' as StatusBadgeTone, label: 'Unknown' },
-        note: null as string | null,
-        muted: true,
-      }
-    }
-    const userPath = dependencyEnv.path?.trim() || null
-    if (!userPath) {
-      return {
-        path: null,
-        version: null,
-        status: { tone: 'neutral' as StatusBadgeTone, label: 'Not set' },
-        note: 'Using the backend runtime by default.',
-        muted: true,
-      }
-    }
-    if (dependencyEnv.using_fallback || !dependencyEnv.valid) {
-      return {
-        path: userPath,
-        version: null,
-        status: { tone: 'negative' as StatusBadgeTone, label: 'Unreachable' },
-        note: dependencyEnv.fallback_reason ?? dependencyEnv.message ?? null,
-        muted: true,
-      }
-    }
-    return {
-      path: dependencyEnv.selected_python_executable ?? userPath,
-      version: dependencyEnv.selected_python_version ?? null,
-      status: { tone: 'positive' as StatusBadgeTone, label: 'Validated' },
-      note: dependencyEnv.detected_type
-        ? `Detected as ${dependencyEnv.detected_type}.`
-        : null,
-      muted: false,
-    }
-  }, [dependencyEnv])
-
-  const activeDisplay = useMemo(() => {
-    if (!dependencyEnv) {
-      return {
-        path: null as string | null,
-        version: null as string | null,
-        status: { tone: 'neutral' as StatusBadgeTone, label: 'Unknown' },
-        note: null as string | null,
-      }
-    }
-    const tone: StatusBadgeTone =
-      missingDependencies.length > 0 ? 'negative' : 'positive'
-    const label = missingDependencies.length > 0 ? 'Deps missing' : 'Importing OK'
-    return {
-      path:
-        dependencyEnv.effective_python_executable ??
-        dependencyEnv.backend_python_executable ??
-        null,
-      version:
-        dependencyEnv.effective_python_version ??
-        dependencyEnv.backend_python_version ??
-        null,
-      status: { tone, label },
-      note:
-        missingDependencies.length > 0
-          ? `${plural(missingDependencies.length, 'package')} cannot be imported here.`
-          : `${readyPackageCount} of ${totalPackageCount} packages importable.`,
-    }
-  }, [dependencyEnv, missingDependencies.length, readyPackageCount, totalPackageCount])
-
-  const confirmDependencyPath = useCallback(() => {
-    const nextPath = (values.python_env_path ?? '').trim()
-    if (nextPath === savedDependencyPath) return
-    if (confirmEnvPathMutation.isPending) return
-    confirmEnvPathMutation.mutate(nextPath)
-  }, [values.python_env_path, savedDependencyPath, confirmEnvPathMutation])
 
   const onSubmit = form.handleSubmit((data) => {
     aiConfigMutation.mutate({
       provider: data.provider,
-      local_model: data.provider === 'local' ? data.local_model : undefined,
-      python_env_path: (data.python_env_path ?? '').trim(),
     })
   })
 
@@ -541,43 +297,40 @@ export function AIConfigCard() {
   }
 
   const status = aiStatusQuery.data
-  const tier1 = status.capability_tiers?.tier1_embeddings
   const coveragePct = status.embeddings.coverage_pct ?? 0
-  const selectedLocal = status.providers.find((p) => p.name === 'local')
-  const selectedLocalModels = selectedLocal?.local_models ?? []
+  // The status line names the provider that is configured AND can run.
+  const activeLocal = status.providers.find((p) => p.name === 'local' && p.active)
 
   return (
     <TooltipProvider>
       <SettingsCard
         icon={Brain}
         title="AI & Embeddings"
-        description="Configure AI providers for semantic ranking and clustering. All AI features are optional."
+        description="Semantic ranking and clustering. Status below; the provider choice is under Advanced."
         roomy
       >
         <form className="space-y-6" onSubmit={onSubmit}>
+          {/* Status first: what runs, where, and how much of the corpus has a
+              vector. Every choice sits in a closed fold below. */}
+          <SubPanel variant="flat" padded={false} className="space-y-1.5 p-3">
+            <div className="flex flex-wrap items-center gap-2 text-sm text-slate-700">
+              <span className="font-medium text-alma-800">
+                {activeLocal ? 'Local SPECTER2' : 'Local embeddings off'}
+              </span>
+              {activeLocal?.available && activeLocal.device ? (
+                <StatusBadge tone={activeLocal.device === 'cuda' ? 'accent' : 'neutral'} size="sm">
+                  {activeLocal.device === 'cuda' ? 'GPU (CUDA)' : 'CPU'}
+                </StatusBadge>
+              ) : null}
+              <TierHint items={['Discovery vector channel', 'Semantic ranking']} />
+              <span className="text-xs text-slate-500">
+                · {coveragePct.toFixed(1)}% of {status.embeddings.total} papers have a vector
+              </span>
+            </div>
+            <ConnectionLine id="ai" />
+          </SubPanel>
+
           <SettingsSections>
-            {/* Capability tier */}
-            <SettingsSection title="Capability" defaultOpen>
-              <SubPanel variant="flat" padded={false}  className="p-3">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-xs font-semibold text-slate-700">
-                      Embeddings
-                    </span>
-                    <TierHint
-                      items={[
-                        'Discovery vector channel',
-                        'Semantic ranking',
-                      ]}
-                    />
-                  </div>
-                </div>
-                <p className="mt-1 text-xs text-slate-500">
-                  Provider: {tier1?.active_provider ?? 'none'}
-                </p>
-                <ConnectionLine id="ai" />
-              </SubPanel>
-            </SettingsSection>
 
             {/* AI feature map */}
             <SettingsSection
@@ -617,91 +370,8 @@ export function AIConfigCard() {
               </div>
             </SettingsSection>
 
-            {/* Embedding provider */}
-            <SettingsSection title="Embedding Provider">
-              <RadioGroup
-                value={values.provider}
-                onValueChange={(value) => form.setValue('provider', value, { shouldDirty: true })}
-                className="grid gap-2"
-              >
-                <OptionCard
-                  value="none"
-                  selected={values.provider === 'none'}
-                  title="Disabled"
-                  description="No live embedding compute. Downloaded vectors and lexical ranking still work."
-                />
-                {status.providers.map((p) => {
-                  const dimension =
-                    p.name === 'local'
-                      ? (selectedLocalModels.find((m) => m.key === values.local_model)?.dimension ??
-                          p.dimension) + 'd'
-                      : p.dimension + 'd'
-                  return (
-                    <OptionCard
-                      key={p.name}
-                      value={p.name}
-                      selected={values.provider === p.name}
-                      disabled={!p.available}
-                      icon={<ProviderIcon icon={p.icon} />}
-                      title={p.display_name ?? p.name}
-                      meta={
-                        <>
-                          <span className="text-xs text-slate-400">{dimension}</span>
-                          <StatusBadge tone={p.available ? 'positive' : 'negative'} size="sm">
-                            {p.available ? 'Available' : 'Not available'}
-                          </StatusBadge>
-                          {p.name === 'local' && p.available && p.device && (
-                            <StatusBadge
-                              tone={p.device === 'cuda' ? 'accent' : 'neutral'}
-                              size="sm"
-                              title={
-                                p.device === 'cuda'
-                                  ? 'Local SPECTER2 runs on the GPU (ONNX Runtime, CUDA).'
-                                  : 'Local SPECTER2 runs on the CPU. For the GPU: the -gpu image with --gpus all.'
-                              }
-                            >
-                              {p.device === 'cuda' ? 'GPU (CUDA)' : 'CPU'}
-                            </StatusBadge>
-                          )}
-                          {p.name === 'local' && p.available && p.encoder && (
-                            <StatusBadge
-                              tone="neutral"
-                              size="sm"
-                              title="SPECTER2 on ONNX Runtime at full precision: the same vectors as Semantic Scholar's."
-                            >
-                              Full precision
-                            </StatusBadge>
-                          )}
-                        </>
-                      }
-                      description={p.description ?? undefined}
-                    >
-                      {p.model_display_name && (
-                        <span className="mt-1 block text-xs text-slate-400">
-                          Model: {p.model_display_name}
-                          {p.name === 'local' && p.available && !p.device && ' · device shown once the first vector is computed'}
-                        </span>
-                      )}
-                      {!p.available && p.reason && (
-                        <span className="mt-1 block text-xs text-slate-500">{p.reason}</span>
-                      )}
-                    </OptionCard>
-                  )
-                })}
-              </RadioGroup>
-
-              {values.provider === 'local' && selectedLocal?.local_models && (
-                <LocalModelTier
-                  models={selectedLocal.local_models}
-                  selected={values.local_model}
-                  savedSelected={selectedLocal.selected_model ?? 'specter2-base'}
-                  onChange={(next) => form.setValue('local_model', next, { shouldDirty: true })}
-                />
-              )}
-            </SettingsSection>
-
             {/* Embedding coverage */}
-            <SettingsSection title="Embedding Coverage">
+            <SettingsSection title="Embedding Coverage" defaultOpen={false}>
               <div className="space-y-3">
                 <Alert variant="info" className="px-3 py-2">
                   <Package className="h-4 w-4" />
@@ -833,17 +503,12 @@ export function AIConfigCard() {
               </div>
             </SettingsSection>
 
-            {/* Dependencies & Environment — three layers, top to bottom:
-                  (1) ConceptCallout: explain the runtime-vs-configured model.
-                  (2) Single derived verdict + a "Configured → Active" chain
-                      so the fallback semantics are legible.
-                  (3) Path input, package chips, and a Diagnostics drawer for
-                      raw exec paths / version comparison.
-                The trailing slot mirrors the verdict tone so the closed
-                section header still surfaces "all good" / "fallback" / "missing
-                deps" at a glance. */}
+            {/* Dependencies: read-only. What the backend's own Python can import,
+                a verdict, and Recheck after an install. The trailing badge
+                mirrors the verdict so the closed header still tells the truth. */}
             <SettingsSection
-              title="Dependencies & Environment"
+              title="Advanced"
+              description="The embedding provider, and what the backend's Python can import."
               defaultOpen={false}
               trailing={
                 <StatusBadge tone={envVerdict.badgeTone} size="sm">
@@ -852,155 +517,145 @@ export function AIConfigCard() {
               }
             >
               <div className="space-y-4">
+                <div className="space-y-2">
+                  <h5 className="text-2xs font-bold uppercase tracking-[0.14em] text-slate-500">
+                    Embedding provider
+                  </h5>
+                <RadioGroup
+                  value={values.provider}
+                  onValueChange={(value) => form.setValue('provider', value, { shouldDirty: true })}
+                  className="grid gap-2"
+                >
+                  <OptionCard
+                    value="none"
+                    selected={values.provider === 'none'}
+                    title="Disabled"
+                    description="No live embedding compute. Downloaded vectors and lexical ranking still work."
+                  />
+                  {status.providers.map((p) => {
+                    const dimension = `${p.dimension}d`
+                    return (
+                      <OptionCard
+                        key={p.name}
+                        value={p.name}
+                        selected={values.provider === p.name}
+                        disabled={!p.available}
+                        icon={<ProviderIcon icon={p.icon} />}
+                        title={p.display_name ?? p.name}
+                        meta={
+                          <>
+                            <span className="text-xs text-slate-400">{dimension}</span>
+                            <StatusBadge tone={p.available ? 'positive' : 'negative'} size="sm">
+                              {p.available ? 'Available' : 'Not available'}
+                            </StatusBadge>
+                            {p.name === 'local' && p.available && p.device && (
+                              <StatusBadge
+                                tone={p.device === 'cuda' ? 'accent' : 'neutral'}
+                                size="sm"
+                                title={
+                                  p.device === 'cuda'
+                                    ? 'Local SPECTER2 runs on the GPU (ONNX Runtime, CUDA).'
+                                    : 'Local SPECTER2 runs on the CPU. For the GPU: the -gpu image with --gpus all.'
+                                }
+                              >
+                                {p.device === 'cuda' ? 'GPU (CUDA)' : 'CPU'}
+                              </StatusBadge>
+                            )}
+                            {p.name === 'local' && p.available && p.encoder && (
+                              <StatusBadge
+                                tone="neutral"
+                                size="sm"
+                                title="SPECTER2 on ONNX Runtime at full precision: the same vectors as Semantic Scholar's."
+                              >
+                                Full precision
+                              </StatusBadge>
+                            )}
+                          </>
+                        }
+                        description={p.description ?? undefined}
+                      >
+                        {p.model_display_name && (
+                          <span className="mt-1 block text-xs text-slate-400">
+                            Model: {p.model_display_name}
+                            {p.name === 'local' && p.available && !p.device && ' · device shown once the first vector is computed'}
+                          </span>
+                        )}
+                        {!p.available && p.reason && (
+                          <span className="mt-1 block text-xs text-slate-500">{p.reason}</span>
+                        )}
+                      </OptionCard>
+                    )
+                  })}
+                </RadioGroup>
+                </div>
+
                 <ConceptCallout
                   eyebrow="How does this work?"
-                  summary="ALMa's AI features import Python packages at runtime — usually from the backend's own env, optionally from one you point at."
+                  summary="Local SPECTER2 runs on ONNX Runtime, from the Python environment the backend itself runs in."
                 >
                   <p>
-                    ALMa needs a Python environment with packages like{' '}
-                    <code className="font-mono text-caption">torch</code>,{' '}
-                    <code className="font-mono text-caption">transformers</code>, and{' '}
-                    <code className="font-mono text-caption">hdbscan</code> to run SPECTER2,
-                    compute embeddings, and build clusters.
+                    ALMa computes SPECTER2 embeddings with{' '}
+                    <code className="font-mono text-caption">onnxruntime</code> and{' '}
+                    <code className="font-mono text-caption">tokenizers</code> (ONNX Runtime, no
+                    PyTorch), and clusters with{' '}
+                    <code className="font-mono text-caption">scikit-learn</code> and{' '}
+                    <code className="font-mono text-caption">umap-learn</code>.
                   </p>
                   <p>
-                    By default, it uses whichever environment the backend itself was started in.
-                    You can also point it at a different env (a local{' '}
-                    <code className="font-mono text-caption">.venv</code>, a conda env, or a
-                    specific Python executable) — but{' '}
-                    <strong>if that path can't be found or doesn't have the right packages</strong>
-                    , ALMa falls back to the backend's own Python so AI features still work.
-                  </p>
-                  <p>
-                    The card below separates two things: <strong>Configured</strong> (where
-                    you told ALMa to look) and <strong>Active runtime</strong> (where it's
-                    actually importing from). When those don't match, the verdict at the top
-                    explains why.
+                    All of them are imported from the one environment the backend runs in: the
+                    repository <code className="font-mono text-caption">.venv</code> on a source
+                    install, or the image&apos;s own environment in Docker. To add a missing package,
+                    install it there and press Recheck.
                   </p>
                 </ConceptCallout>
 
                 <EnvVerdictAlert verdict={envVerdict} />
 
-                {dependencyEnv && (
-                  <div className="grid gap-2 md:grid-cols-[1fr_auto_1fr] md:items-stretch">
-                    <ResolutionStep
-                      eyebrow="Configured"
-                      icon={Folder}
-                      pathLabel="You set this path"
-                      path={configuredDisplay.path}
-                      version={configuredDisplay.version}
-                      status={configuredDisplay.status}
-                      note={configuredDisplay.note}
-                      muted={configuredDisplay.muted}
-                    />
-                    <div className="hidden items-center justify-center md:flex">
-                      <ArrowRight className="h-4 w-4 text-slate-300" aria-hidden />
-                    </div>
-                    <ResolutionStep
-                      eyebrow={
-                        dependencyEnv.using_fallback
-                          ? 'Active runtime (fallback)'
-                          : 'Active runtime'
+                {runtime && (
+                  <div className="space-y-1 text-xs">
+                    <KeyValueRow
+                      label="Backend Python"
+                      value={
+                        <span className="break-all font-mono text-caption">
+                          {runtime.python_executable} ({runtime.python_version})
+                        </span>
                       }
-                      icon={Server}
-                      pathLabel="ALMa is importing from"
-                      path={activeDisplay.path}
-                      version={activeDisplay.version}
-                      status={activeDisplay.status}
-                      note={activeDisplay.note}
                     />
                   </div>
                 )}
 
-                <div className="space-y-1">
-                  <label className="text-xs font-medium text-slate-600">
-                    Environment folder or Python executable
-                  </label>
-                  <div className="flex gap-2">
-                    <Input
-                      value={values.python_env_path ?? ''}
-                      onChange={(e) =>
-                        form.setValue('python_env_path', e.target.value, { shouldDirty: true })
-                      }
-                      onBlur={() => confirmDependencyPath()}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          e.preventDefault()
-                          confirmDependencyPath()
-                        }
-                      }}
-                      placeholder="Leave empty to use the backend's own Python"
-                      disabled={confirmEnvPathMutation.isPending}
-                    />
-                    <AsyncButton
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      icon={<RefreshCw className="h-4 w-4" />}
-                      pending={recheckEnvironmentMutation.isPending}
-                      onClick={() => recheckEnvironmentMutation.mutate()}
-                    >
-                      Recheck
-                    </AsyncButton>
-                  </div>
-                  <p className="text-xs text-slate-400">
-                    Accepts a venv folder, a conda env folder, or a Python executable. Type is
-                    inferred during validation. Leave empty to use whatever Python the backend
-                    is running.
-                  </p>
-                  {confirmEnvPathMutation.isPending && (
-                    <p className="flex items-center gap-1 text-xs text-slate-500">
-                      <Loader2 className="h-3 w-3 animate-spin" />
-                      Validating environment and checking installed packages…
-                    </p>
-                  )}
-                </div>
-
                 <div className="space-y-1.5">
                   <div className="flex items-baseline justify-between gap-2">
                     <h5 className="text-2xs font-bold uppercase tracking-[0.14em] text-slate-500">
-                      Packages in active runtime
+                      Packages
                     </h5>
-                    <span className="text-xs text-slate-500">
-                      {readyPackageCount}/{totalPackageCount} ready
-                    </span>
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs text-slate-500">
+                        {readyPackageCount}/{totalPackageCount} ready
+                      </span>
+                      <AsyncButton
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        icon={<RefreshCw className="h-4 w-4" />}
+                        pending={recheckEnvironmentMutation.isPending}
+                        onClick={() => recheckEnvironmentMutation.mutate()}
+                      >
+                        Recheck
+                      </AsyncButton>
+                    </div>
                   </div>
                   <div className="flex flex-wrap gap-2">
-                    {Object.entries(status.dependencies).map(([pkg, info]) => {
-                      const selectedOk = Boolean(info.installed)
-                      const runtimeOk = info.runtime_importable !== false
-                      const ready = selectedOk && runtimeOk
-                      const tone: StatusBadgeTone = ready
-                        ? 'positive'
-                        : selectedOk
-                          ? 'warning'
-                          : 'neutral'
-                      return (
-                        <PackageChip
-                          key={pkg}
-                          tone={tone}
-                          icon={<Package className="h-3 w-3" />}
-                          label={pkg}
-                          suffix={
-                            <>
-                              {info.version ? `v${info.version}` : null}
-                              {selectedOk && !runtimeOk ? ' · runtime missing' : null}
-                            </>
-                          }
-                          title={
-                            selectedOk && !runtimeOk
-                              ? 'Installed in selected environment but not importable by backend runtime'
-                              : undefined
-                          }
-                        />
-                      )
-                    })}
+                    {Object.entries(status.dependencies).map(([pkg, info]) => (
+                      <PackageChip
+                        key={pkg}
+                        tone={info.installed ? 'positive' : 'neutral'}
+                        icon={<Package className="h-3 w-3" />}
+                        label={pkg}
+                        suffix={info.version ? `v${info.version}` : null}
+                      />
+                    ))}
                   </div>
-                  {status.dependency_check_warning && (
-                    <p className="text-xs text-warning-700">
-                      {status.dependency_check_warning}
-                    </p>
-                  )}
                   {status.dependency_setup_suggestions &&
                     status.dependency_setup_suggestions.length > 0 && (
                       <ol className="mt-2 list-inside list-decimal space-y-1 border-control-edge text-xs text-alma-900">
@@ -1012,87 +667,6 @@ export function AIConfigCard() {
                       </ol>
                     )}
                 </div>
-
-                {dependencyEnv && (
-                  <Collapsible className="rounded-control border border-divider bg-control-well">
-                    <CollapsibleTrigger
-                      className={cn(
-                        'group flex w-full items-center justify-between gap-3 rounded-card px-3 py-2 text-left',
-                        'hover:bg-control-quiet focus-ring',
-                      )}
-                    >
-                      <div className="flex items-center gap-2 text-xs font-semibold text-slate-600">
-                        <Terminal className="h-3.5 w-3.5 text-slate-500" />
-                        Show diagnostics
-                      </div>
-                      <ChevronDown className="h-4 w-4 text-slate-400 transition-transform group-data-[state=open]:rotate-180" />
-                    </CollapsibleTrigger>
-                    <CollapsibleContent>
-                      <div className="space-y-1 border-t border-divider px-3 py-2 text-xs">
-                        <KeyValueRow
-                          label="Configured type"
-                          value={dependencyEnv.type || 'system'}
-                        />
-                        {dependencyEnv.detected_type && (
-                          <KeyValueRow
-                            label="Detected layout"
-                            value={dependencyEnv.detected_type}
-                          />
-                        )}
-                        {dependencyEnv.resolved_path && (
-                          <KeyValueRow
-                            label="Resolved path"
-                            value={
-                              <span className="break-all font-mono text-caption">
-                                {dependencyEnv.resolved_path}
-                              </span>
-                            }
-                          />
-                        )}
-                        {dependencyEnv.backend_python_executable && (
-                          <KeyValueRow
-                            label="Backend executable"
-                            value={
-                              <span className="break-all font-mono text-caption">
-                                {dependencyEnv.backend_python_executable}
-                              </span>
-                            }
-                          />
-                        )}
-                        {dependencyEnv.backend_python_version && (
-                          <KeyValueRow
-                            label="Backend Python"
-                            value={dependencyEnv.backend_python_version}
-                          />
-                        )}
-                        {dependencyEnv.selected_python_executable &&
-                          !dependencyEnv.using_fallback && (
-                            <KeyValueRow
-                              label="Configured executable"
-                              value={
-                                <span className="break-all font-mono text-caption">
-                                  {dependencyEnv.selected_python_executable}
-                                </span>
-                              }
-                            />
-                          )}
-                        {dependencyEnv.selected_python_version &&
-                          !dependencyEnv.using_fallback && (
-                            <KeyValueRow
-                              label="Configured Python"
-                              value={dependencyEnv.selected_python_version}
-                            />
-                          )}
-                        {(dependencyEnv.active_site_packages?.length ?? 0) > 0 && (
-                          <KeyValueRow
-                            label="Active site-packages"
-                            value={plural(dependencyEnv.active_site_packages?.length ?? 0, 'path')}
-                          />
-                        )}
-                      </div>
-                    </CollapsibleContent>
-                  </Collapsible>
-                )}
               </div>
             </SettingsSection>
           </SettingsSections>
@@ -1110,56 +684,5 @@ export function AIConfigCard() {
         </form>
       </SettingsCard>
     </TooltipProvider>
-  )
-}
-
-// ---------------------------------------------------------------------------
-// Local helpers
-// ---------------------------------------------------------------------------
-
-function LocalModelTier({
-  models,
-  selected,
-  savedSelected,
-  onChange,
-}: {
-  models: NonNullable<AIStatus['providers'][number]['local_models']>
-  selected: string
-  savedSelected: string
-  onChange: (next: string) => void
-}) {
-  if (models.length <= 1) {
-    const onlyModel = models[0]
-    return (
-      <SubPanel variant="flat" padded={false}  className="ml-6 p-3 text-xs text-slate-600">
-        Local model:{' '}
-        <span className="font-medium text-slate-800">
-          {onlyModel?.display_name ?? 'SPECTER2 Base'}
-        </span>
-      </SubPanel>
-    )
-  }
-  return (
-    <div className="ml-6 space-y-2">
-      <label className="text-xs font-medium text-slate-600">Model Tier</label>
-      <RadioGroup value={selected} onValueChange={onChange} className="space-y-1.5">
-        {models.map((m) => (
-          <OptionCard
-            key={m.key}
-            value={m.key}
-            selected={selected === m.key}
-            title={m.display_name}
-            meta={<span className="text-xs text-slate-400">{m.dimension}d</span>}
-            description={m.description}
-          />
-        ))}
-      </RadioGroup>
-      {selected !== savedSelected && (
-        <p className="flex items-center gap-1 text-xs text-warning-600">
-          <AlertCircle className="h-3 w-3" />
-          Changing model will re-compute all embeddings on next run.
-        </p>
-      )}
-    </div>
   )
 }

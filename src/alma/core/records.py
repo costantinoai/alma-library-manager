@@ -15,13 +15,13 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
-from enum import Enum
+from enum import StrEnum
 from typing import Any, Generic, TypeVar
 
 T = TypeVar("T")
 
 
-class Presence(str, Enum):
+class Presence(StrEnum):
     """What a source said about one field (see the module docstring)."""
 
     NOT_REQUESTED = "not_requested"
@@ -46,11 +46,6 @@ class Field(Generic[T]):
     state: Presence = Presence.NOT_REQUESTED
     value: T | None = None
     provenance: Provenance | None = None
-
-    @property
-    def is_final(self) -> bool:
-        """True when the source settled the field (a value, or a real "none")."""
-        return self.state in (Presence.PRESENT, Presence.ABSENT)
 
 
 def _blank(value: Any) -> bool:

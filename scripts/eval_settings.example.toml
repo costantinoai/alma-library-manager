@@ -14,7 +14,7 @@
 
 [common]
 # Local SPECTER2 from this interpreter (the ONNX model at ALMA_ONNX_MODEL_DIR).
-settings = { "ai.provider" = "local", "ai.python_env_type" = "system" }
+settings = { "ai.provider" = "local" }
 
 [[variant]]
 name = "local_vectors"

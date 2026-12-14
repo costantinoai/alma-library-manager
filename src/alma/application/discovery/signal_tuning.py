@@ -58,9 +58,7 @@ logger = logging.getLogger(__name__)
 # between two runs without anyone deciding to.
 TUNABLE_SIGNALS = (
     "source_relevance",
-    "topic_score",
     "text_similarity",
-    "author_affinity",
     "journal_affinity",
     "recency_boost",
     "citation_quality",
@@ -72,7 +70,7 @@ EVENTS_PER_VARIABLE_FLOOR = 10.0
 """Events per variable a logistic fit needs before its coefficients mean much.
 
 The classical rule (Peduzzi et al. 1996) counts events in the RARER class, so
-32 negatives over 9 signals is ~3.6 — a third of the floor. This is the number
+32 negatives over 7 signals is ~4.6 — a third of the floor. This is the number
 that decides whether the table is evidence or decoration, so it is named."""
 
 RIDGE_STRENGTH = 1.0
@@ -215,16 +213,13 @@ def _load_observations(conn: sqlite3.Connection) -> list[Observation]:
 
 def _configured_weights(conn: sqlite3.Connection) -> dict[str, float]:
     """The weights actually in force, so the fit can be read against them."""
-    from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
+    from alma.discovery.defaults import read_discovery_settings
 
-    stored = {
-        str(row["key"]): str(row["value"])
-        for row in conn.execute("SELECT key, value FROM discovery_settings").fetchall()
-    }
+    stored = read_discovery_settings(conn)
     out: dict[str, float] = {}
     for signal in TUNABLE_SIGNALS:
         key = f"weights.{signal}"
-        raw = stored.get(key, DISCOVERY_SETTINGS_DEFAULTS.get(key, "0"))
+        raw = stored[key]
         try:
             out[signal] = float(raw)
         except (TypeError, ValueError):
@@ -250,6 +245,7 @@ def _fit(
 
     import numpy as np
     from sklearn.linear_model import LogisticRegression
+    from sklearn.preprocessing import StandardScaler
 
     matrix = np.asarray(
         [[o.values[s] for s in TUNABLE_SIGNALS] for o in observations],
@@ -257,12 +253,10 @@ def _fit(
     )
     y = np.asarray(labels, dtype=np.int64)
 
-    centre = matrix.mean(axis=0)
-    spread = matrix.std(axis=0)
-    # A constant column carries no information; leaving its spread at 0 would
-    # divide by zero, and imputing one would invent variance that is not there.
-    spread[spread < 1e-9] = 1.0
-    standardised = (matrix - centre) / spread
+    # Centre each signal and divide by its population standard deviation. A
+    # constant column carries no information: StandardScaler leaves its scale
+    # at 1 instead of dividing by zero, so it stays a column of zeros.
+    standardised = StandardScaler().fit_transform(matrix)
 
     try:
         model = LogisticRegression(
@@ -271,8 +265,11 @@ def _fit(
             solver="lbfgs",
             max_iter=2000,
         ).fit(standardised, y)
-    except Exception as exc:  # noqa: BLE001 — a diagnostic must not sink a report
-        logger.warning("Signal tuning fit failed: %s", exc)
+    except ValueError as exc:
+        # The solver refuses data it cannot fit (a non-finite value, one class
+        # left after a slice). That is "no fit" for this sample, said in the
+        # log; any other failure is a bug and is raised.
+        logger.warning("Signal tuning fit refused the sample: %s", exc)
         return None
 
     betas = model.coef_[0]

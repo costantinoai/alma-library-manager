@@ -193,7 +193,9 @@ rest.
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/feed` | Inbox items |
-| `GET` | `/feed/status` | Refresh status plus latest-fetch `new_count` |
+| `GET` | `/feed/status` | Refresh status plus `new_count` (papers whose card has not been seen) |
+| `POST` | `/feed/impressions` | Record Feed cards seen on screen (for the skip check) |
+| `POST` | `/feed/seen` | Start a Feed visit: decide the skips of papers seen earlier |
 | `POST` | `/feed/refresh` | Trigger a refresh (Activity) |
 | `POST` | `/feed/bulk-action` | Bulk save / dislike |
 | — | *(single-item actions)* | Use `POST /papers/{id}/action` with `surface=feed`, `scope_ref=<feed item id>`. |
@@ -330,7 +332,8 @@ task keys are listed by `GET /health/operations`; among them `s2_vector`
 | `GET` | `/health/operations` | Every task by stage: pending count, readiness, config, last run |
 | `GET` | `/health/operations/{key}/estimate` | Pending count and ETA for chosen controls; starts nothing |
 | `POST` | `/health/operations/{key}/run` | Run one task now as an Activity job |
-| `POST` | `/health/operations/{key}/config` | Set the task's auto-repair and limits |
+| `POST` | `/health/auto-repair` | Turn Keep my data repaired (the master switch of unattended repair) on or off |
+| `POST` | `/health/operations/{key}/config` | Set or clear the task's auto-repair override, and its limits |
 | `POST` | `/health/operations/{key}/resume` | Lift the cooldown a manual stop put on the task |
 
 ### Activity & operations
@@ -427,17 +430,11 @@ canonical path, `POST /extension/save`.
 ## OpenAPI artefact
 
 The raw OpenAPI 3 document is bundled with these docs at
-[`/openapi.json`](../openapi.json). Generate a fresh copy from a
-running instance with:
+[`/openapi.json`](../openapi.json). It is generated from the app; after a
+change to a route or a model, write it again from the repository root with:
 
 ```bash
-curl -s http://localhost:8000/openapi.json > docs/openapi.json
+.venv/bin/python scripts/export_openapi.py
 ```
 
-Or offline, from inside the Python environment:
-
-```python
-from alma.api.app import app
-import json
-print(json.dumps(app.openapi(), indent=2))
-```
+A test fails while the committed file differs from what the app generates.

@@ -278,11 +278,9 @@ const TRIAGE_CONFIRMATION: Partial<Record<OnboardingPaperAction, string>> = {
 /**
  * The Inbox tile's eyebrow: which transport this arrived on, and when.
  *
- * The chip wears the INBOX note's hue, not the channel's own
- * (`CAPTURE_CHANNEL_CHIP`): on a coloured sticky note a categorical hue reads
- * as a clash rather than as information, and the channel is already named in
- * words. The channel palette still owns the chip everywhere the host surface is
- * plain paper.
+ * The chip wears the INBOX note's hue rather than a per-channel hue: on a
+ * coloured sticky note a categorical hue reads as a clash rather than as
+ * information, and the channel is already named in words.
  */
 function CaptureEyebrow({ paper }: { paper: HomePaper }) {
   const channel = (paper.capture_channel || '').toLowerCase()

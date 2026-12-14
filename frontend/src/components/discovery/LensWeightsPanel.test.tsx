@@ -28,7 +28,7 @@ describe('LensWeightsPanel', () => {
       </QueryClientProvider>,
     )
 
-    expect(await screen.findByText('Base mix of retrieval channels for this lens.')).toBeInTheDocument()
+    expect(await screen.findByText(/^Override\. The learner adapts this lens's ranking/)).toBeInTheDocument()
     expect(get).toHaveBeenCalledWith('/ai/status')
     expect(get).toHaveBeenCalledTimes(1)
     expect(screen.queryByTestId('channel-yield-note')).not.toBeInTheDocument()

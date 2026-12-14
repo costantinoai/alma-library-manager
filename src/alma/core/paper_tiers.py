@@ -19,13 +19,15 @@ What lives here, and nowhere else:
   migration);
 - the SQL predicates: :func:`full_tier_sql` and :func:`maintained_paper_sql`
   (standalone AND full: the universe of every upkeep selector and Health count);
-- the read API for ledger 108: :func:`tiers_of`, :func:`light_papers_for_author`;
+- the read API for ledger 108: :func:`light_papers_for_author`;
 - the one promotion writer: :func:`promote_to_full`, called by the owner of
   each event (follow: ``followed_authors.apply_follow_state``; save:
   ``library.add_to_library``; Inbox capture: ``paper_actions.promote_to_inbox``;
   shown: ``feed._insert_feed_item`` and ``discovery._materialize_slate``);
 - the declared one-time operation that marks the background-only works LIGHT
-  (:func:`schedule_mark_background_works_light`).
+  (:func:`schedule_mark_background_works_light`);
+- the one demotion writer, :func:`demote_to_light`, which that operation and
+  ``authors.delete_author`` (a skip-only paper kept as its skip's anchor) use.
 
 Dedup, sidecars and same-work settling keep seeing LIGHT rows (they use
 ``standalone_paper_sql`` / ``is_standalone_paper``, not the predicate here):
@@ -43,11 +45,11 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable
 from typing import Any, Literal
 
 from alma.core.sql_helpers import standalone_paper_sql
-from alma.core.utils import normalize_id_list
+from alma.core.utils import chunked, normalize_id_list
 
 logger = logging.getLogger(__name__)
 
@@ -86,11 +88,6 @@ MARK_BACKGROUND_LIGHT_OPERATION_KEY = "papers.tier.mark_background_light"
 _CHUNK = 500
 
 
-def _chunks(values: list[str], size: int = _CHUNK) -> Iterator[list[str]]:
-    for start in range(0, len(values), size):
-        yield values[start:start + size]
-
-
 def _placeholders(values: list[Any]) -> str:
     return ",".join("?" for _ in values)
 
@@ -120,19 +117,6 @@ def maintained_paper_sql(alias: str = "p") -> str:
 # ---------------------------------------------------------------------------
 # Read API (ledger 108)
 # ---------------------------------------------------------------------------
-
-
-def tiers_of(conn: sqlite3.Connection, paper_ids: Iterable[str]) -> dict[str, Tier]:
-    """Tier of each known paper id. Unknown ids are absent from the result."""
-    ids = normalize_id_list(list(paper_ids))
-    out: dict[str, Tier] = {}
-    for chunk in _chunks(ids):
-        for row in conn.execute(
-            f"SELECT id, ingest_tier FROM papers WHERE id IN ({_placeholders(chunk)})",
-            chunk,
-        ):
-            out[str(row[0])] = str(row[1])  # type: ignore[assignment]
-    return out
 
 
 def light_papers_for_author(conn: sqlite3.Connection, author_openalex_id: str | None) -> list[str]:
@@ -211,7 +195,7 @@ def promote_to_full(
     if not ids:
         return []
     promoted: list[str] = []
-    for chunk in _chunks(ids):
+    for chunk in chunked(ids, _CHUNK):
         rows = conn.execute(
             f"UPDATE papers SET ingest_tier = ? "
             f"WHERE ingest_tier = ? AND id IN ({_placeholders(chunk)}) RETURNING id",
@@ -245,7 +229,9 @@ def schedule_hydration_after_promotion(conn: sqlite3.Connection, *, reason: str)
     def _schedule() -> None:
         try:
             schedule_pending_hydration_sweep(reason=f"tier_promotion:{reason}")
-        except Exception as exc:  # noqa: BLE001 — the drain re-arms durable ledger rows
+        except Exception as exc:
+            # The promotion is committed and its ledger rows are durable: the
+            # next drain re-arms them, so a scheduling failure is a warning.
             logger.warning("hydration sweep after tier promotion not scheduled: %s", exc)
 
     run_after_gate_release(
@@ -281,8 +267,7 @@ def promote_author_works(conn: sqlite3.Connection, author_id: str, *, reason: st
 def background_only_works_sql(alias: str = "p") -> str:
     """SQL predicate: a FULL paper that is in the corpus only through a background co-author.
 
-    The population of the owner decision (2026-11-08, ~2,870 works: co-authors'
-    works pulled in with imported Library papers). Conservative: any sign that
+    The co-authors' works pulled in with imported Library papers. Conservative: any sign that
     the user met the paper keeps it FULL.
 
     - FULL, standalone, still ``tracked`` (not Library, Inbox, dismissed or
@@ -290,13 +275,18 @@ def background_only_works_sql(alias: str = "p") -> str:
       sets ``added_from``; Feed, Discovery and imports do);
     - at least one active background author, and no followed author;
     - never shown or judged: no Feed item, no Discovery recommendation, no Inbox
-      message, no feedback event.
+      message, no feedback event other than a skip. A skip claims no paper;
+      its signal outlives the demotion because a LIGHT
+      paper keeps its row and vector.
 
     Set-shaped on purpose: each author / surface set is an uncorrelated ``IN``
     list SQLite builds once per statement. The join form (``lower()`` on both
     sides) could not use the authors index and took 15 s on an 18k-paper copy;
     this form takes 0.1 s there and selects the same 2,729 rows.
     """
+    # The event vocabulary lives in `services`, which imports `core`: read at call time.
+    from alma.services.feedback_substrate import SKIP_EVENT
+
     p = alias
     return f"""(
         {p}.ingest_tier = '{FULL}'
@@ -329,6 +319,7 @@ def background_only_works_sql(alias: str = "p") -> str:
         AND {p}.id NOT IN (
             SELECT entity_id FROM feedback_events
             WHERE entity_type IN ('publication', 'paper') AND entity_id IS NOT NULL
+              AND event_type <> '{SKIP_EVENT}'
         )
     )"""
 
@@ -339,11 +330,39 @@ def _mark_light_chunk(conn: sqlite3.Connection, ids: list[str]) -> tuple[int, in
     The selection is re-checked in the UPDATE: a paper shown, saved or followed
     between the read and this write stays FULL.
     """
+    return demote_to_light(conn, ids, where=background_only_works_sql("papers"))
+
+
+def demote_to_light(
+    conn: sqlite3.Connection, ids: list[str], *, where: str = "1=1"
+) -> tuple[int, int]:
+    """Mark the given papers LIGHT inside the caller's unit: the one demotion writer.
+
+    A LIGHT paper keeps its row and its vector but has no upkeep, so its
+    never-run ``pending`` / ``queued`` hydration ledger rows are removed in the
+    same unit. Promotion (:func:`promote_to_full`) reverses it.
+
+    Parameters
+    ----------
+    conn : sqlite3.Connection
+        The database, inside the caller's write unit.
+    ids : list of str
+        The papers to demote.
+    where : str
+        An extra SQL condition on ``papers`` that each paper must still meet.
+
+    Returns
+    -------
+    tuple of (int, int)
+        The papers marked LIGHT and the ledger rows removed.
+    """
+    if not ids:
+        return 0, 0
     marked = [
         str(row[0])
         for row in conn.execute(
             f"UPDATE papers SET ingest_tier = ? "
-            f"WHERE id IN ({_placeholders(ids)}) AND {background_only_works_sql('papers')} "
+            f"WHERE id IN ({_placeholders(ids)}) AND ({where}) "
             f"RETURNING id",
             (LIGHT, *ids),
         ).fetchall()
@@ -387,7 +406,7 @@ def mark_background_works_light(conn: sqlite3.Connection) -> dict[str, Any]:
     ]
     marked = 0
     ledger_rows_removed = 0
-    for chunk in _chunks(ids):
+    for chunk in chunked(ids, _CHUNK):
         chunk_marked, chunk_removed = run_write_unit(
             conn,
             lambda chunk=chunk: _mark_light_chunk(conn, chunk),

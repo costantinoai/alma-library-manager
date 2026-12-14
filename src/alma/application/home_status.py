@@ -26,13 +26,13 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 from alma.application import connection_status
 from alma.core import addons
 from alma.core.sql_helpers import standalone_paper_sql, table_exists
-from alma.core.time import parse_utc
+from alma.core.time import parse_utc, utcnow_aware
 from alma.services.health import EMBEDDINGS_READY_THRESHOLD
 
 logger = logging.getLogger(__name__)
@@ -44,10 +44,6 @@ logger = logging.getLogger(__name__)
 FEED_STALE_AFTER = timedelta(days=2)
 #: Lenses are refreshed deliberately, not nightly, so the bar is a week.
 LENS_STALE_AFTER = timedelta(days=7)
-#: Papers with a vector but no place on the map, as a share of the embedded set,
-#: before the map is worth complaining about.
-MAP_GAP_TOLERANCE_PCT = 5.0
-
 PillState = Literal["ok", "warning", "failed", "running", "unknown", "off"]
 PillTier = Literal["always", "problem"]
 
@@ -553,9 +549,9 @@ def assess(db: sqlite3.Connection, *, now: datetime | None = None) -> list[dict[
     if not table_exists(db, "operation_status"):
         return []
 
-    moment = now or datetime.now(timezone.utc)
+    moment = now or utcnow_aware()
     if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=timezone.utc)
+        moment = moment.replace(tzinfo=UTC)
 
     pills: list[dict[str, Any]] = [
         _automation(db),

@@ -12,7 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response,
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-from alma.api.deps import get_current_user, get_db, get_plugin_registry
+from alma.api.deps import get_current_user, get_db
 from alma.api.helpers import raise_internal, row_to_paper_response, stage_pdf_upload
 from alma.api.models import ErrorResponse, PaperResponse
 from alma.application import authors as authors_app
@@ -31,9 +31,10 @@ from alma.core.paper_groups import (
     remove_paper_split,
     resolve_action_paper_id,
 )
-from alma.core.sql_helpers import paper_date_sort_expr, standalone_paper_sql
+from alma.core.sql_helpers import paper_date_sort_expr, paper_row, standalone_paper_sql
 from alma.core.time import utcnow
 from alma.core.utils import normalize_doi
+from alma.plugins.registry import get_plugin_registry
 
 logger = logging.getLogger(__name__)
 
@@ -374,7 +375,7 @@ def get_paper_details(
     OpenAlex attached to the work.
     """
     root_id = resolve_action_paper_id(db, paper_id)
-    row = db.execute("SELECT * FROM papers WHERE id = ?", (root_id,)).fetchone()
+    row = paper_row(db, root_id)
     if row is None:
         raise HTTPException(status_code=404, detail="Paper not found")
     paper = row_to_paper_response(row).model_dump()

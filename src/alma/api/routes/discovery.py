@@ -4,15 +4,12 @@ import hashlib
 import json
 import logging
 import sqlite3
-from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from alma.api.deps import get_current_user, get_db, open_db_connection
 from alma.api.helpers import raise_internal
 from alma.api.models import (
-    DiscoveryBranchSettings,
-    DiscoveryCache,
     DiscoveryImpressionBatch,
     DiscoveryImpressionBatchResponse,
     DiscoveryLimits,
@@ -20,6 +17,7 @@ from alma.api.models import (
     DiscoverySchedule,
     DiscoverySettingsResponse,
     DiscoverySettingsUpdate,
+    DiscoverySettingsUpdateResponse,
     DiscoverySourcePolicy,
     DiscoverySources,
     DiscoveryWeights,
@@ -28,7 +26,8 @@ from alma.api.models import (
     SimilarityResponse,
     SimilarityResultItem,
 )
-from alma.application import discovery as discovery_app
+from alma.application.discovery import lens_crud, observations
+from alma.application.discovery.mode_policy import normalize_mode
 from alma.application.discovery.outcome_eval import (
     load_outcome_summary,
     request_outcome_eval_refresh,
@@ -40,9 +39,13 @@ from alma.core.redaction import redact_sensitive_text
 from alma.core.settings_helpers import upsert_discovery_setting
 from alma.core.sql_helpers import standalone_paper_sql
 from alma.core.time import utcnow
-from alma.discovery.defaults import DEFAULT_SIGNAL_WEIGHTS, DISCOVERY_SETTINGS_DEFAULTS
+from alma.discovery.defaults import DEFAULT_SIGNAL_WEIGHTS, read_discovery_settings
 
 logger = logging.getLogger(__name__)
+
+#: How long a Discover similar result is reused (a constant since the settings
+#: audit of 2026-12-13; no measure set it).
+SIMILARITY_CACHE_TTL_HOURS = 24
 
 router = APIRouter(
     dependencies=[Depends(get_current_user)],
@@ -57,78 +60,44 @@ def _reevaluate_after_weights_change(db: sqlite3.Connection) -> None:
     the periodic scoring tick asks again."""
     try:
         request_outcome_eval_refresh(db)
-    except Exception as e:  # noqa: BLE001
+    except (RuntimeError, sqlite3.Error) as e:
         logger.warning("Could not request the ranker outcome re-evaluation: %s", e)
 
 
 def _read_settings(db: sqlite3.Connection) -> DiscoverySettingsResponse:
     """Read all discovery_settings rows and return a structured response."""
-    kv: dict[str, str] = discovery_app.read_settings(db)
+    kv: dict[str, str] = read_discovery_settings(db)
     from alma.application.discovery.calibration import load_calibration
     from alma.application.discovery.ranker import resolve_family_weights, typical_prior_score
 
     return DiscoverySettingsResponse(
         effective_weights={k: round(v, 4) for k, v in resolve_family_weights(kv).items()},
         reference_score=round(typical_prior_score(kv, load_calibration(db)), 1),
-        # `read_settings` merges the defaults table, so every weight key is
-        # present: read them off the one owner instead of a second fallback map.
-        weights=DiscoveryWeights(**{name: float(kv[f"weights.{name}"]) for name in DEFAULT_SIGNAL_WEIGHTS}),
-        limits=DiscoveryLimits(
-            min_score=float(kv.get("limits.min_score", "0")),
-            max_candidates_per_strategy=int(kv.get("limits.max_candidates_per_strategy", "20")),
-            recency_window_years=int(kv.get("limits.recency_window_years", "10")),
+        # `read_discovery_settings` merges the defaults table, so every key is present:
+        # each value is read as stored or as its one default, never a second
+        # fallback typed here.
+        weights=DiscoveryWeights(
+            **{name: float(kv[f"weights.{name}"]) for name in DEFAULT_SIGNAL_WEIGHTS}
         ),
+        limits=DiscoveryLimits(min_score=float(kv["limits.min_score"])),
         schedule=DiscoverySchedule(
-            refresh_enabled=kv.get("schedule.refresh_enabled", "false").lower() == "true",
-            refresh_interval_hours=int(kv.get("schedule.refresh_interval_hours", "6")),
-            graph_maintenance_interval_hours=int(kv.get("schedule.graph_maintenance_interval_hours", "24")),
-        ),
-        cache=DiscoveryCache(
-            similarity_ttl_hours=int(kv.get("cache.similarity_ttl_hours", "24")),
+            refresh_enabled=kv["schedule.refresh_enabled"].lower() == "true",
+            refresh_interval_hours=int(kv["schedule.refresh_interval_hours"]),
         ),
         sources=DiscoverySources(
-            openalex=DiscoverySourcePolicy(
-                enabled=kv.get("sources.openalex.enabled", "true").lower() == "true",
-            ),
-            semantic_scholar=DiscoverySourcePolicy(
-                enabled=kv.get("sources.semantic_scholar.enabled", "true").lower() == "true",
-            ),
-            crossref=DiscoverySourcePolicy(
-                enabled=kv.get("sources.crossref.enabled", "true").lower() == "true",
-            ),
-            arxiv=DiscoverySourcePolicy(
-                enabled=kv.get("sources.arxiv.enabled", "true").lower() == "true",
-            ),
-            biorxiv=DiscoverySourcePolicy(
-                enabled=kv.get("sources.biorxiv.enabled", "true").lower() == "true",
-            ),
-            europe_pmc=DiscoverySourcePolicy(
-                enabled=kv.get("sources.europe_pmc.enabled", "true").lower() == "true",
-            ),
-        ),
-        branches=DiscoveryBranchSettings(
-            temperature=float(kv.get("branches.temperature", "0.28")),
-            max_clusters=int(
-                kv.get("branches.max_clusters", DISCOVERY_SETTINGS_DEFAULTS["branches.max_clusters"])
-            ),
-            max_active_for_retrieval=int(kv.get("branches.max_active_for_retrieval", "4")),
-            query_core_variants=int(kv.get("branches.query_core_variants", "2")),
-            query_explore_variants=int(kv.get("branches.query_explore_variants", "2")),
+            **{
+                name: DiscoverySourcePolicy(enabled=kv[f"sources.{name}.enabled"].lower() == "true")
+                for name in DiscoverySources.model_fields
+            }
         ),
         monitor_defaults=DiscoveryMonitorDefaults(
-            author_per_refresh=int(kv.get("monitor_defaults.author_per_refresh", "20")),
-            search_limit=int(kv.get("monitor_defaults.search_limit", "15")),
-            search_temperature=float(kv.get("monitor_defaults.search_temperature", "0.22")),
-            recency_years=int(kv.get("monitor_defaults.recency_years", "2")),
-            include_preprints=kv.get("monitor_defaults.include_preprints", "true").lower() == "true",
-            semantic_scholar_bulk=kv.get("monitor_defaults.semantic_scholar_bulk", "true").lower() == "true",
+            author_per_refresh=int(kv["monitor_defaults.author_per_refresh"]),
+            search_limit=int(kv["monitor_defaults.search_limit"]),
+            recency_years=int(kv["monitor_defaults.recency_years"]),
+            include_preprints=kv["monitor_defaults.include_preprints"].lower() == "true",
         ),
-        embedding_model=kv.get("embedding_model", DISCOVERY_SETTINGS_DEFAULTS["embedding_model"]),
-        recommendation_mode=(
-            kv.get("recommendation_mode", "balanced").strip().lower()
-            if kv.get("recommendation_mode", "balanced").strip().lower() in {"explore", "balanced", "exploit"}
-            else "balanced"
-        ),
+        embedding_model=kv["embedding_model"],
+        recommendation_mode=normalize_mode(kv.get("recommendation_mode")),
     )
 
 
@@ -140,19 +109,6 @@ def _parse_breakdown(raw: str | None) -> dict | None:
         return json.loads(raw)
     except (json.JSONDecodeError, TypeError):
         return None
-
-
-def _build_explain_breakdown(raw: str | None) -> dict[str, Any] | None:
-    """Parse the stored JSON score breakdown and return it verbatim.
-
-    The breakdown is self-describing: ``explanation.families`` carries each
-    family's label and description straight from ``ranker.FAMILY_SPECS``, so
-    this route no longer keeps a parallel copy of the vocabulary that could
-    drift from the scorer. Everything else in the payload (raw atoms, mode
-    strings, retrieval provenance) is diagnostic and passed through untouched.
-    """
-
-    return _parse_breakdown(raw)
 
 
 # ===================================================================
@@ -207,7 +163,7 @@ def refresh_outcome_evaluation(
 
 @router.put(
     "/settings",
-    response_model=DiscoverySettingsResponse,
+    response_model=DiscoverySettingsUpdateResponse,
     summary="Update discovery settings",
 )
 def update_discovery_settings(
@@ -215,7 +171,14 @@ def update_discovery_settings(
     db: sqlite3.Connection = Depends(get_db),
     user: dict = Depends(get_current_user),
 ):
-    """Partially update discovery settings (only supplied fields are changed)."""
+    """Partially update discovery settings (only supplied fields are changed).
+
+    Rescheduling the periodic jobs happens after the commit, so the live
+    scheduler follows the new intervals without a restart. A reschedule that
+    fails leaves the settings stored and says so in ``reschedule_error`` (and
+    a WARNING): the scheduler runs the old interval until the next restart or
+    save.
+    """
     runner = OperationRunner(db)
 
     def _apply_settings() -> None:
@@ -226,12 +189,6 @@ def update_discovery_settings(
         if body.limits is not None:
             lim = body.limits
             upsert_discovery_setting(db, "limits.min_score", str(lim.min_score))
-            upsert_discovery_setting(
-                db, "limits.max_candidates_per_strategy", str(lim.max_candidates_per_strategy)
-            )
-            upsert_discovery_setting(
-                db, "limits.recency_window_years", str(lim.recency_window_years)
-            )
         if body.schedule is not None:
             upsert_discovery_setting(
                 db, "schedule.refresh_enabled", str(body.schedule.refresh_enabled).lower()
@@ -239,81 +196,22 @@ def update_discovery_settings(
             upsert_discovery_setting(
                 db, "schedule.refresh_interval_hours", str(body.schedule.refresh_interval_hours)
             )
-            upsert_discovery_setting(
-                db,
-                "schedule.graph_maintenance_interval_hours",
-                str(body.schedule.graph_maintenance_interval_hours),
-            )
-        if body.cache is not None:
-            upsert_discovery_setting(
-                db, "cache.similarity_ttl_hours", str(body.cache.similarity_ttl_hours)
-            )
         if body.sources is not None:
             sources = body.sources
             upsert_discovery_setting(
-                db, "sources.openalex.enabled", str(sources.openalex.enabled).lower()
-            )
-            upsert_discovery_setting(
-                db,
-                "sources.semantic_scholar.enabled",
-                str(sources.semantic_scholar.enabled).lower(),
-            )
-            upsert_discovery_setting(
-                db, "sources.crossref.enabled", str(sources.crossref.enabled).lower()
-            )
-            upsert_discovery_setting(
-                db, "sources.arxiv.enabled", str(sources.arxiv.enabled).lower()
-            )
-            upsert_discovery_setting(
-                db, "sources.biorxiv.enabled", str(sources.biorxiv.enabled).lower()
-            )
-            upsert_discovery_setting(
                 db, "sources.europe_pmc.enabled", str(sources.europe_pmc.enabled).lower()
             )
-        if body.branches is not None:
-            branches = body.branches
-            upsert_discovery_setting(db, "branches.temperature", str(branches.temperature))
-            upsert_discovery_setting(db, "branches.max_clusters", str(branches.max_clusters))
-            upsert_discovery_setting(
-                db, "branches.max_active_for_retrieval", str(branches.max_active_for_retrieval)
-            )
-            upsert_discovery_setting(
-                db, "branches.query_core_variants", str(branches.query_core_variants)
-            )
-            upsert_discovery_setting(
-                db, "branches.query_explore_variants", str(branches.query_explore_variants)
-            )
         if body.monitor_defaults is not None:
+            # Only the fields the request names: the Feed page writes the
+            # window and preprints, the Settings card the refresh limits, and
+            # neither may reset what the other holds.
             monitor_defaults = body.monitor_defaults
-            upsert_discovery_setting(
-                db, "monitor_defaults.author_per_refresh", str(monitor_defaults.author_per_refresh)
-            )
-            upsert_discovery_setting(
-                db, "monitor_defaults.search_limit", str(monitor_defaults.search_limit)
-            )
-            upsert_discovery_setting(
-                db, "monitor_defaults.search_temperature", str(monitor_defaults.search_temperature)
-            )
-            upsert_discovery_setting(
-                db, "monitor_defaults.recency_years", str(monitor_defaults.recency_years)
-            )
-            upsert_discovery_setting(
-                db,
-                "monitor_defaults.include_preprints",
-                str(monitor_defaults.include_preprints).lower(),
-            )
-            upsert_discovery_setting(
-                db,
-                "monitor_defaults.semantic_scholar_bulk",
-                str(monitor_defaults.semantic_scholar_bulk).lower(),
-            )
-        if body.embedding_model is not None:
-            upsert_discovery_setting(db, "embedding_model", body.embedding_model)
+            for name in sorted(monitor_defaults.model_fields_set):
+                value = getattr(monitor_defaults, name)
+                stored = str(value).lower() if isinstance(value, bool) else str(value)
+                upsert_discovery_setting(db, f"monitor_defaults.{name}", stored)
         if body.recommendation_mode is not None:
-            mode = str(body.recommendation_mode or "balanced").strip().lower()
-            if mode not in {"explore", "balanced", "exploit"}:
-                mode = "balanced"
-            upsert_discovery_setting(db, "recommendation_mode", mode)
+            upsert_discovery_setting(db, "recommendation_mode", body.recommendation_mode)
 
     def _handler(_ctx):
         # Apply every setting upsert in one gated, atomic write unit.
@@ -327,30 +225,23 @@ def update_discovery_settings(
             trigger_source="user",
             actor=str(user.get("username") or "api_user"),
         )
+        reschedule_error: str | None = None
         try:
-            from alma.api.scheduler import (
-                reschedule_citation_graph_maintenance,
-                reschedule_discovery_refresh,
+            from alma.api.scheduler import reschedule_discovery_refresh
+
+            kv = read_discovery_settings(db)
+            reschedule_discovery_refresh(
+                kv["schedule.refresh_enabled"].strip().lower() == "true",
+                int(kv["schedule.refresh_interval_hours"]),
             )
-            enabled_row = db.execute(
-                "SELECT value FROM discovery_settings WHERE key = 'schedule.refresh_enabled'"
-            ).fetchone()
-            interval_row = db.execute(
-                "SELECT value FROM discovery_settings WHERE key = 'schedule.refresh_interval_hours'"
-            ).fetchone()
-            if interval_row:
-                refresh_enabled = bool(enabled_row) and str(enabled_row["value"]).strip().lower() == "true"
-                reschedule_discovery_refresh(refresh_enabled, int(interval_row["value"]))
-            graph_interval_row = db.execute(
-                "SELECT value FROM discovery_settings WHERE key = 'schedule.graph_maintenance_interval_hours'"
-            ).fetchone()
-            if graph_interval_row:
-                reschedule_citation_graph_maintenance(int(graph_interval_row["value"]))
-        except Exception as e:
-            logger.debug("Could not reschedule discovery maintenance jobs: %s", e)
+        except Exception as exc:
+            logger.warning("Could not reschedule the Discovery periodic jobs: %s", exc)
+            reschedule_error = str(exc)
         if body.weights is not None:
             _reevaluate_after_weights_change(db)
-        return _read_settings(db)
+        return DiscoverySettingsUpdateResponse(
+            **_read_settings(db).model_dump(), reschedule_error=reschedule_error
+        )
     except Exception as e:
         raise_internal("Failed to update discovery settings", e)
 
@@ -371,7 +262,7 @@ def reset_discovery_settings(
         # Gated, atomic restore of every default setting.
         run_write_unit(
             db,
-            lambda: discovery_app.reset_settings_to_defaults(db),
+            lambda: lens_crud.reset_settings_to_defaults(db),
             label="discovery_settings_reset",
         )
         return OperationOutcome(status="completed", message="Discovery settings reset to defaults")
@@ -438,15 +329,11 @@ def _write_similarity_cache(
     sorted_ids: list[str],
     items: list[SimilarityResultItem],
 ) -> None:
-    """Persist similarity results into the cache with settings-driven TTL."""
+    """Persist similarity results into the cache for ``SIMILARITY_CACHE_TTL_HOURS``."""
     try:
         from datetime import timedelta
-        ttl_row = db.execute(
-            "SELECT value FROM discovery_settings WHERE key = 'cache.similarity_ttl_hours'"
-        ).fetchone()
-        ttl_hours = int(ttl_row["value"]) if ttl_row else 24
         now = utcnow()
-        expires_at = now + timedelta(hours=ttl_hours)
+        expires_at = now + timedelta(hours=SIMILARITY_CACHE_TTL_HOURS)
         cache_data = [item.model_dump() for item in items]
         # Gated write-behind cache store (best-effort; lock escapes are
         # swallowed since the caller already has the live results).
@@ -627,23 +514,15 @@ def clear_similarity_cache(
     runner = OperationRunner(db)
 
     def _handler(_ctx):
-        try:
-            count = int(
-                (
-                    db.execute("SELECT COUNT(*) AS c FROM similarity_cache").fetchone()["c"]
-                )
-                or 0
-            )
-        except sqlite3.OperationalError:
-            count = 0
-        try:
-            run_write_unit(
-                db,
-                lambda: db.execute("DELETE FROM similarity_cache"),
-                label="discovery_similarity_cache_clear",
-            )
-        except sqlite3.OperationalError:
-            count = 0
+        # A failed count or delete fails the operation (and the request): the
+        # schema always has the table, so an error here is a real one, never
+        # "0 cleared".
+        count = int(db.execute("SELECT COUNT(*) AS c FROM similarity_cache").fetchone()["c"])
+        run_write_unit(
+            db,
+            lambda: db.execute("DELETE FROM similarity_cache"),
+            label="discovery_similarity_cache_clear",
+        )
         return OperationOutcome(
             status="completed",
             message=f"Cleared {count} similarity-cache entries",
@@ -681,7 +560,7 @@ def record_discovery_impressions(
     try:
         result = run_write_unit(
             db,
-            lambda: discovery_app.record_impressions(
+            lambda: observations.record_impressions(
                 db,
                 [item.model_dump() for item in body.items],
             ),
@@ -728,7 +607,9 @@ def explain_recommendation(
         raise HTTPException(status_code=404, detail="Recommendation not found")
     row_data = dict(row)
 
-    breakdown_response = _build_explain_breakdown(row_data.get("score_breakdown"))
+    # The stored breakdown is self-describing (``explanation.families`` carries
+    # each family's label from ``ranker.FAMILY_SPECS``): it is returned verbatim.
+    breakdown_response = _parse_breakdown(row_data.get("score_breakdown"))
 
     return RecommendationExplainResponse(
         id=str(row_data.get("id") or rec_id),

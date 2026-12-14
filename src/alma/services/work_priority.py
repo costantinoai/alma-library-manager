@@ -18,10 +18,10 @@ def paper_priority_tier_sql(alias: str = "p") -> str:
     0. the owner's own papers: in the Library, on the reading list, or rated
        (liked, loved or disliked: a negative rating steers ranking as much as a
        positive one);
-    1. in the Feed's window (`feed._in_view_sql`): what the Feed shows now;
+    1. in the Feed's window (`feed_rows._in_view_sql`): what the Feed shows now;
     2. the rest.
     """
-    from alma.application.feed import _in_view_sql
+    from alma.application.feed_rows import _in_view_sql
 
     return f"""(CASE
         WHEN {alias}.status = '{LIBRARY_STATUS}'
@@ -36,6 +36,6 @@ def paper_priority_tier_sql(alias: str = "p") -> str:
 
 def priority_tier_params() -> list[str]:
     """The bound value of :func:`paper_priority_tier_sql`: the Feed window's cutoff."""
-    from alma.application.feed import feed_view_cutoff
+    from alma.application.feed_rows import feed_view_cutoff
 
     return [feed_view_cutoff()]

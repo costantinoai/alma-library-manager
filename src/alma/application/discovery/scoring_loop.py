@@ -28,15 +28,13 @@ from typing import Any
 
 from alma.discovery.scoring import measure_candidate
 
-# The nine measured signals, in canonical order. These are MEASUREMENTS, not
-# score components — the ranker's ten families (``ranker.FAMILY_SPECS``) decide
+# The seven measured signals, in canonical order. These are MEASUREMENTS, not
+# score components — the ranker's eight families (``ranker.FAMILY_SPECS``) decide
 # what any of them is worth. Single source of truth; the orchestrator imports
 # this for its post-loop averaging so the two can never drift.
 SIGNAL_NAMES = (
     "source_relevance",
-    "topic_score",
     "text_similarity",
-    "author_affinity",
     "journal_affinity",
     "recency_boost",
     "citation_quality",
@@ -63,9 +61,7 @@ class ScoringContext:
     citation_fabric_map: dict
     lexical_profile: Any
     precomputed_lexical_map: dict
-    user_topic_embeddings: Any
     preloaded_preference_profile: Any
-    topic_provider: Any
     calibration: Any = None  # ScoringCalibration; None ⇒ uncalibrated fallback
 
 
@@ -75,7 +71,6 @@ class ScoringAggregates:
 
     signal_value_sums: dict
     text_mode_counts: dict
-    topic_mode_counts: dict
     raw_semantic_scores: list
     raw_semantic_exemplar_scores: list
     raw_semantic_support_scores: list
@@ -93,31 +88,20 @@ def score_candidates(merged: dict, ctx: ScoringContext) -> ScoringAggregates:
 
     The loop body is a verbatim lift of the inline scoring pass that used to live
     in ``refresh_lens_recommendations`` — only the surrounding inputs/outputs were
-    formalized into ``ScoringContext`` / ``ScoringAggregates``.
+    formalized into ``ScoringContext`` / ``ScoringAggregates``. Every candidate
+    is measured against the lens's one taste (``ctx``).
     """
-    # Unpack the context into the local names the lifted loop body expects.
+    # Unpack the context into the local names the loop body reads.
     db = ctx.db
     profile = ctx.profile
+    citation_fabric_map = ctx.citation_fabric_map
     scoring_settings = ctx.scoring_settings
-    positive_centroid = ctx.positive_centroid
-    negative_centroid = ctx.negative_centroid
-    positive_texts = ctx.positive_texts
-    negative_texts = ctx.negative_texts
-    positive_example_embeddings = ctx.positive_example_embeddings
-    negative_example_embeddings = ctx.negative_example_embeddings
     candidate_text_map = ctx.candidate_text_map
     candidate_embedding_map = ctx.candidate_embedding_map
-    citation_fabric_map = ctx.citation_fabric_map
-    lexical_profile = ctx.lexical_profile
-    precomputed_lexical_map = ctx.precomputed_lexical_map
-    user_topic_embeddings = ctx.user_topic_embeddings
-    preloaded_preference_profile = ctx.preloaded_preference_profile
-    _topic_provider = ctx.topic_provider
     signal_names = SIGNAL_NAMES
 
     signal_value_sums = {name: 0.0 for name in signal_names}
     text_mode_counts: dict[str, int] = {}
-    topic_mode_counts: dict[str, int] = {}
     raw_semantic_scores: list[float] = []
     raw_semantic_exemplar_scores: list[float] = []
     raw_semantic_support_scores: list[float] = []
@@ -155,21 +139,26 @@ def score_candidates(merged: dict, ctx: ScoringContext) -> ScoringAggregates:
             citation_fabric["cocitation_strength"] = 1.0 - math.exp(
                 -cocitation_count / 3.0
             )
+        # Seed support likewise: the graph lane counted the positive seeds citing a
+        # lead it found, the same measure the fabric takes for local papers.
+        if (
+            candidate.get("seed_overlap") is not None
+            and "seed_support_count" not in citation_fabric
+        ):
+            citation_fabric["seed_support_count"] = int(candidate.get("seed_overlap") or 0)
         candidate["citation_fabric_available"] = bool(citation_fabric)
         breakdown = measure_candidate(
             candidate, profile,
-            positive_centroid, negative_centroid,
-            positive_texts, negative_texts,
+            ctx.positive_centroid, ctx.negative_centroid,
+            ctx.positive_texts, ctx.negative_texts,
             db, scoring_settings,
             candidate_text=candidate_text_map.get(key),
             candidate_embedding=candidate_embedding_map.get(key),
-            lexical_profile=lexical_profile,
-            positive_example_embeddings=positive_example_embeddings,
-            negative_example_embeddings=negative_example_embeddings,
-            precomputed_lexical_details=precomputed_lexical_map.get(key),
-            user_topic_embeddings=user_topic_embeddings,
-            preloaded_preference_profile=preloaded_preference_profile,
-            topic_provider=_topic_provider,
+            lexical_profile=ctx.lexical_profile,
+            positive_example_embeddings=ctx.positive_example_embeddings,
+            negative_example_embeddings=ctx.negative_example_embeddings,
+            precomputed_lexical_details=ctx.precomputed_lexical_map.get(key),
+            preloaded_preference_profile=ctx.preloaded_preference_profile,
             citation_fabric=citation_fabric,
             calibration=ctx.calibration,
         )
@@ -186,6 +175,7 @@ def score_candidates(merged: dict, ctx: ScoringContext) -> ScoringAggregates:
         branch_explore = [t for t in (candidate.get("branch_explore_topics") or []) if t]
         if branch_explore:
             breakdown["branch_explore_topics"] = branch_explore
+        # Graph proximity: the graph lane's Library and loved walks.
         breakdown["ppr_library_raw"] = float(candidate.get("ppr_library") or 0.0)
         breakdown["ppr_loved_raw"] = float(candidate.get("ppr_loved") or 0.0)
         # How many independent retrieval families surfaced this paper. Kept as
@@ -236,9 +226,7 @@ def score_candidates(merged: dict, ctx: ScoringContext) -> ScoringAggregates:
         if breakdown.get("candidate_embedding_ready"):
             embedding_ready_count += 1
         text_mode = str(breakdown.get("text_similarity_mode") or "none")
-        topic_mode = str(breakdown.get("topic_match_mode") or "none")
         text_mode_counts[text_mode] = int(text_mode_counts.get(text_mode) or 0) + 1
-        topic_mode_counts[topic_mode] = int(topic_mode_counts.get(topic_mode) or 0) + 1
         try:
             raw_semantic_scores.append(float(breakdown.get("semantic_similarity_raw") or 0.0))
         except (TypeError, ValueError):
@@ -268,12 +256,12 @@ def score_candidates(merged: dict, ctx: ScoringContext) -> ScoringAggregates:
         try:
             if float((breakdown.get("text_similarity") or {}).get("value") or 0.0) < 0.24:
                 low_similarity_count += 1
-        except Exception:
+        except (TypeError, ValueError):
             pass
         try:
             if float(breakdown.get("semantic_similarity_raw") or 0.0) > 0.0 and float(breakdown.get("semantic_similarity_raw") or 0.0) < 0.14:
                 compressed_similarity_count += 1
-        except Exception:
+        except (TypeError, ValueError):
             pass
         for signal_name in signal_names:
             signal_detail = breakdown.get(signal_name) or {}
@@ -284,7 +272,6 @@ def score_candidates(merged: dict, ctx: ScoringContext) -> ScoringAggregates:
     return ScoringAggregates(
         signal_value_sums=signal_value_sums,
         text_mode_counts=text_mode_counts,
-        topic_mode_counts=topic_mode_counts,
         raw_semantic_scores=raw_semantic_scores,
         raw_semantic_exemplar_scores=raw_semantic_exemplar_scores,
         raw_semantic_support_scores=raw_semantic_support_scores,

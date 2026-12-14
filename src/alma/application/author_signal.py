@@ -48,9 +48,10 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 
 from alma.application.signal_projection import cached_projected_feedback_profile
-from alma.core.scoring_math import clamp as _clamp
+from alma.core.scoring_math import clamp
 from alma.core.sql_helpers import (
     cached_taste_value,
+    is_missing_table,
     paper_taste_fingerprint,
     standalone_paper_sql,
     table_exists,
@@ -171,7 +172,7 @@ class _PaperStats:
 class AuthorSignalContext:
     """Shared, batch-loaded inputs for computing many author signals cheaply.
 
-    Build once via :func:`build_author_signal_context`, then call
+    Build once via :func:`cached_author_signal_context`, then call
     :meth:`signal_for` per author. ``centroid_by_oid`` and
     ``neighborhood_by_oid`` start empty; callers that want the similarity /
     neighborhood components populate them for the OpenAlex IDs they care about
@@ -218,8 +219,7 @@ class AuthorSignalContext:
             if not wanted:
                 return
             try:
-                import numpy as np  # noqa: F401  (presence check; used in decode)
-
+                # The decoder imports numpy, so a missing numpy fails here.
                 from alma.core.vector_blob import decode_vector
             except ImportError:
                 self._centroids_loaded.update(wanted)
@@ -228,23 +228,27 @@ class AuthorSignalContext:
             try:
                 rows = self._db.execute(
                     f"""
-                    SELECT lower(trim(author_openalex_id)) AS oid, centroid_blob
+                    SELECT lower(trim(author_openalex_id)) AS author_oid, centroid_blob
                     FROM author_centroids
                     WHERE model = ? AND lower(trim(author_openalex_id)) IN ({placeholders})
                     """,
                     (self.active_model, *wanted),
                 ).fetchall()
-            except sqlite3.OperationalError:
+            except sqlite3.OperationalError as exc:
+                if not is_missing_table(exc):
+                    raise
                 self._centroids_loaded.update(wanted)
                 return
             for row in rows:
-                oid = str(row["oid"] or "").strip()
+                oid = str(row["author_oid"] or "").strip()
                 blob = row["centroid_blob"]
                 if not oid or not blob:
                     continue
                 try:
                     vec = decode_vector(blob, expected_dim=self.lib_dim)
-                except Exception:
+                except ValueError as exc:
+                    # A blob of a length no vector has: this author has no centroid signal.
+                    logger.warning("Author %s: stored centroid unreadable, skipped: %s", oid, exc)
                     continue
                 if vec.shape[0] != self.lib_dim:
                     continue
@@ -257,7 +261,7 @@ class AuthorSignalContext:
         """Populate ``neighborhood_by_oid`` for the whole corpus, once.
 
         Lazy by design: the graph relations are NOT loaded by
-        :func:`build_author_signal_context` (so a caller that doesn't render
+        :func:`_build_stable_author_signal_context` (so a caller that doesn't render
         the neighborhood component never pays for them). The corrected queries
         ride the schema indexes, so a single corpus-wide pass is a few
         milliseconds — cheaper and simpler than per-oid scoping, and the result
@@ -345,7 +349,7 @@ class AuthorSignalContext:
         # otherwise dilute the renormalized blend for a cold but graph-adjacent
         # author. The "X lib / Y total" detail keeps the raw counts visible.
         if "library" not in exclude and stats and stats.library_count > 0:
-            lib_value = _clamp(stats.library_count / self.max_library_count, 0.0, 1.0)
+            lib_value = clamp(stats.library_count / self.max_library_count, 0.0, 1.0)
             parts.append(("library", lib_value, f"{stats.library_count} lib / {stats.total} total"))
 
         # rating — signed: poorly-rated work is a negative preference.
@@ -353,7 +357,7 @@ class AuthorSignalContext:
         if stats and stats.rating_n > 0:
             avg_rating = stats.rating_sum / stats.rating_n
             if "rating" not in exclude:
-                rat_value = _clamp((avg_rating - 3.0) / 2.0, -1.0, 1.0)
+                rat_value = clamp((avg_rating - 3.0) / 2.0, -1.0, 1.0)
                 parts.append(("rating", rat_value, f"★{avg_rating:.1f}"))
 
         # interaction — the same projected paper-feedback signal discovery uses.
@@ -362,7 +366,7 @@ class AuthorSignalContext:
             if inter is None and name:
                 inter = self.projected_author_name.get(name)
             if inter is not None and abs(inter) > 1e-6:
-                parts.append(("interaction", _clamp(inter, -1.0, 1.0), None))
+                parts.append(("interaction", clamp(inter, -1.0, 1.0), None))
 
         # similarity — author centroid vs Library centroid (embedding signal).
         if "similarity" not in exclude:
@@ -374,7 +378,7 @@ class AuthorSignalContext:
         if "neighborhood" not in exclude:
             nb = self.neighborhood_by_oid.get(oid)
             if nb is not None and nb > 0:
-                parts.append(("neighborhood", _clamp(nb, 0.0, 1.0), None))
+                parts.append(("neighborhood", clamp(nb, 0.0, 1.0), None))
         return stats, avg_rating, parts
 
     def _similarity_value(self, oid: str) -> float | None:
@@ -420,7 +424,7 @@ def _blend_affinity(weighted: list[tuple[float, float]]) -> float:
     affinity = (
         sum(weight * value for weight, value in weighted) / weight_sum if weight_sum > 0 else 0.0
     )
-    return _clamp(affinity, -1.0, 1.0)
+    return clamp(affinity, -1.0, 1.0)
 
 
 def _scale_author_similarity(raw_score: float) -> float | None:
@@ -436,13 +440,13 @@ def _scale_author_similarity(raw_score: float) -> float | None:
         raw = float(raw_score)
     except (TypeError, ValueError):
         return None
-    raw = max(0.0, min(1.0, raw))
+    raw = clamp(raw, 0.0, 1.0)
     if raw <= _AUTHOR_SIMILARITY_FLOOR:
         return None
     span = _AUTHOR_SIMILARITY_CEILING - _AUTHOR_SIMILARITY_FLOOR
     if span <= 0:
         return 1.0
-    return _clamp((raw - _AUTHOR_SIMILARITY_FLOOR) / span, 0.0, 1.0)
+    return clamp((raw - _AUTHOR_SIMILARITY_FLOOR) / span, 0.0, 1.0)
 
 
 def _soft_saturate_count(count: int, *, scale: float) -> float:
@@ -451,7 +455,7 @@ def _soft_saturate_count(count: int, *, scale: float) -> float:
     if n == 0:
         return 0.0
     scale = max(1.0, float(scale))
-    return _clamp(1.0 - math.exp(-n / scale), 0.0, 1.0)
+    return clamp(1.0 - math.exp(-n / scale), 0.0, 1.0)
 
 
 # ---------------------------------------------------------------------------
@@ -475,7 +479,7 @@ def library_centroid(
     try:
         import numpy as np
 
-        from alma.core.vector_blob import decode_vectors_uniform
+        from alma.core.vector_blob import decode_vectors_uniform, unit_vector
     except ImportError:
         return None, 0
     try:
@@ -489,18 +493,18 @@ def library_centroid(
             """,
             (model,),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return None, 0
     if not rows:
         return None, 0
     matrix, _ = decode_vectors_uniform(row["embedding"] for row in rows)
     if matrix.size == 0:
         return None, 0
-    centroid = np.mean(matrix, axis=0)
-    norm = float(np.linalg.norm(centroid))
-    if norm <= 0.0:
+    centroid = unit_vector(np.mean(matrix, axis=0))
+    if centroid is None:
         return None, 0
-    centroid = centroid / norm
     return centroid, int(centroid.shape[0])
 
 
@@ -537,7 +541,9 @@ def _load_paper_stats(
                 GROUP BY {group_expr}
                 """
             ).fetchall()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
             return
         for row in rows:
             key = str(row["k"] or "").strip()
@@ -565,7 +571,7 @@ def _load_paper_stats(
     try:
         rows = db.execute(
             f"""
-            SELECT DISTINCT lower(trim(pa.openalex_id)) AS oid,
+            SELECT DISTINCT lower(trim(pa.openalex_id)) AS author_oid,
                             lower(trim(pa.display_name)) AS name
             FROM publication_authors pa
             JOIN papers p ON p.id = pa.paper_id
@@ -575,12 +581,13 @@ def _load_paper_stats(
             """
         ).fetchall()
         for row in rows:
-            oid = str(row["oid"] or "").strip()
+            oid = str(row["author_oid"] or "").strip()
             name = str(row["name"] or "").strip()
             if oid and name:
                 names_by_oid.setdefault(oid, set()).add(name)
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
 
     return stats_by_oid, stats_by_name, names_by_oid
 
@@ -626,18 +633,18 @@ def _load_neighborhood(db: sqlite3.Connection) -> dict[str, float]:
             f"""
             WITH {taste_papers_cte()},
             lib_authors AS MATERIALIZED (
-                SELECT DISTINCT lower(pa.openalex_id) AS oid
+                SELECT DISTINCT lower(pa.openalex_id) AS author_oid
                 FROM taste_papers tp
                 CROSS JOIN publication_authors pa ON pa.paper_id = tp.id
                 WHERE COALESCE(TRIM(pa.openalex_id), '') <> ''
             ),
             lib_circle_papers AS MATERIALIZED (
-                SELECT pa.paper_id, MIN(la.oid) AS first_oid, MAX(la.oid) AS last_oid
+                SELECT pa.paper_id, MIN(la.author_oid) AS first_oid, MAX(la.author_oid) AS last_oid
                 FROM lib_authors la
-                CROSS JOIN publication_authors pa ON lower(pa.openalex_id) = la.oid
+                CROSS JOIN publication_authors pa ON lower(pa.openalex_id) = la.author_oid
                 GROUP BY pa.paper_id
             )
-            SELECT lower(pa.openalex_id) AS oid,
+            SELECT lower(pa.openalex_id) AS author_oid,
                    COUNT(DISTINCT pa.paper_id) AS papers
             FROM lib_circle_papers lcp
             CROSS JOIN papers p ON p.id = lcp.paper_id
@@ -649,11 +656,12 @@ def _load_neighborhood(db: sqlite3.Connection) -> dict[str, float]:
             """
         ).fetchall()
         for row in rows:
-            oid = str(row["oid"] or "").strip()
+            oid = str(row["author_oid"] or "").strip()
             if oid:
                 coauthor[oid] = int(row["papers"] or 0)
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
 
     cited: dict[str, int] = {}
     try:
@@ -666,7 +674,7 @@ def _load_neighborhood(db: sqlite3.Connection) -> dict[str, float]:
                 CROSS JOIN publication_references pr ON pr.paper_id = tp.id
                 WHERE pr.referenced_work_id IS NOT NULL
             )
-            SELECT lower(pa.openalex_id) AS oid,
+            SELECT lower(pa.openalex_id) AS author_oid,
                    COUNT(DISTINCT pa.paper_id) AS papers
             FROM lib_refs lr
             JOIN papers p ON p.openalex_id = ('W' || lr.wid)
@@ -677,11 +685,12 @@ def _load_neighborhood(db: sqlite3.Connection) -> dict[str, float]:
             """
         ).fetchall()
         for row in rows:
-            oid = str(row["oid"] or "").strip()
+            oid = str(row["author_oid"] or "").strip()
             if oid:
                 cited[oid] = int(row["papers"] or 0)
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
 
     out: dict[str, float] = {}
     for oid in set(coauthor) | set(cited):
@@ -698,21 +707,11 @@ def _load_neighborhood(db: sqlite3.Connection) -> dict[str, float]:
     return out
 
 
-def build_author_signal_context(db: sqlite3.Connection) -> AuthorSignalContext:
-    """Load the shared inputs needed to compute author signals in batch."""
-    ctx = _build_stable_author_signal_context(db)
-    projected = cached_projected_feedback_profile(db)
-    return replace(ctx, projected_author=projected.author, projected_author_name=projected.author_name)
-
-
 def _build_stable_author_signal_context(db: sqlite3.Connection) -> AuthorSignalContext:
     """Load the paper and embedding inputs common to author cards and Discovery."""
-    try:
-        from alma.discovery.similarity import get_active_embedding_model
+    from alma.discovery.similarity import get_active_embedding_model
 
-        model = get_active_embedding_model(db)
-    except Exception:
-        model = None
+    model = get_active_embedding_model(db)
 
     centroid, lib_dim = (None, 0)
     if model:
@@ -843,18 +842,15 @@ def compute_author_signals(
 def build_discovery_author_affinity(
     db: sqlite3.Connection, ctx: AuthorSignalContext | None = None
 ) -> dict[str, float]:
-    """Author affinity map for the discovery ranker, keyed by name match keys.
+    """Author affinity map of a Discovery profile, keyed by name match keys.
 
-    Replaces discovery's bespoke name-prevalence ``author_affinity`` with the
-    canonical signal's STABLE preference (library + rating + similarity +
-    neighborhood). The volatile ``interaction`` component is excluded because
-    discovery consumes it through its own feedback-adjustment / dismissal
-    path (``_projected_feedback_adjustment`` reads ``projected.author``), so
-    folding it in here too would double-count the same feedback.
+    The canonical signal's STABLE preference (library + rating + similarity +
+    neighborhood); the volatile ``interaction`` component is excluded. No
+    score reads it: a Discovery card's "shares authors with your library"
+    evidence names the authors it holds.
 
-    The ranker looks authors up by :func:`author_affinity_keys` (normalized
-    name), so we register every known author's signed ``affinity`` under those
-    keys. Without an explicit ``ctx`` the map is cached per taste state, on
+    Authors are registered under :func:`author_affinity_keys` (normalized
+    name), with every known author's signed ``affinity``. Without an explicit ``ctx`` the map is cached per taste state, on
     the same fingerprint and TTL as :func:`cached_author_signal_context`.
     """
     if ctx is not None:

@@ -17,18 +17,23 @@ import sqlite3
 from collections import defaultdict
 from typing import Any, NamedTuple
 
+from alma.application.signal_projection import (
+    compute_paper_signal_map,
+    normalize_feedback_event_value,
+)
 from alma.core.scoring_math import clamp
 from alma.core.sql_helpers import (
     IN_ID_LIST,
     POSITIVE_RATING,
     id_list,
+    is_missing_table,
     preference_evidence_sql,
     standalone_paper_sql,
     taste_paper_sql,
 )
 from alma.core.time import utcnow
 from alma.discovery import similarity as sim_module
-from alma.discovery.defaults import MAX_LENS_BRANCHES
+from alma.discovery.defaults import MAX_LENS_BRANCHES, read_discovery_settings
 
 from .branch_identity import (
     FIT_FLOOR_QUANTILE,
@@ -50,12 +55,11 @@ from .lens_crud import (
     _make_branch_id,
     _resolve_lens_branch_controls,
     get_lens,
-    read_settings,
 )
+from .mode_policy import resolve_mode_policy
 
 logger = logging.getLogger(__name__)
 
-_clamp = clamp  # D-3: canonical clamp under the legacy local name
 
 # SPECTER2 vector ops degrade gracefully when numpy is unavailable; mirror the
 # orchestrator's module-level guard so the vector clustering path stays intact.
@@ -63,14 +67,9 @@ try:
     import numpy as np
 
     _NUMPY_AVAILABLE = True
-except Exception:
+except ImportError:
     np = None  # type: ignore[assignment]
     _NUMPY_AVAILABLE = False
-
-
-def _planner_clamp(value: float, lo: float, hi: float) -> float:
-    """Bound `value` into [lo, hi]. Used by the deterministic branch planner."""
-    return clamp(value, lo, hi)
 
 
 def _planner_sanitize_queries(values: list[Any], max_items: int) -> list[str]:
@@ -101,12 +100,20 @@ def _planner_sanitize_queries(values: list[Any], max_items: int) -> list[str]:
     return out
 
 
+# How many queries the planner writes per branch: the shipped defaults of the
+# former sliders. Constants, not settings: the planner builds
+# at most 2 core and 3 explore queries, so the sliders' upper values did nothing.
+# A third explore query would change retrieval and needs a yardstick run first.
+BRANCH_CORE_QUERIES = 2
+BRANCH_EXPLORE_QUERIES = 2
+
+
 def _plan_branch_queries_deterministic(
     branch: dict,
     *,
     temperature: float,
-    max_core: int,
-    max_explore: int,
+    max_core: int = BRANCH_CORE_QUERIES,
+    max_explore: int = BRANCH_EXPLORE_QUERIES,
 ) -> dict[str, Any]:
     """Stitch a small set of branch search queries from topics + seed titles.
 
@@ -120,9 +127,7 @@ def _plan_branch_queries_deterministic(
         Bounded to `max_explore`. Temperature picks a soft modifier
         (`benchmarks` for low temp, `applications` for higher).
     """
-    max_core = max(1, min(4, int(max_core)))
-    max_explore = max(1, min(4, int(max_explore)))
-    temperature = _planner_clamp(float(temperature), 0.0, 1.0)
+    temperature = clamp(float(temperature), 0.0, 1.0)
 
     core_topics = [str(x).strip() for x in (branch.get("core_topics") or []) if str(x).strip()]
     explore_topics = [
@@ -327,7 +332,7 @@ def _extract_keywords(
       reaches across the broader `background` corpus. Tokens that show
       up in *every* background document score near 0; tokens that are
       common in `seeds` but rare elsewhere score highest. This is the
-      mode `_build_seed_branches` uses to pick *distinctive* per-cluster
+      mode `_describe_seed_branches` uses to pick *distinctive* per-cluster
       `core_topics` so labels stop converging on the same handful of
       universal words ("learning / cortex" everywhere).
     """
@@ -398,26 +403,129 @@ def load_library_preference_inputs(
 ) -> tuple[list[dict], list[dict], list[dict]]:
     """Load the whole-Library taste inputs (used by the ``library_global`` lens).
 
-    ONE rule with every other lens (:func:`split_preference_pubs`): a paper in
-    the Library is an endorsement unless it was explicitly rated down (1-2).
+    Positives follow ONE rule with every other lens
+    (:func:`split_preference_pubs`): a taste paper is an endorsement unless it
+    was explicitly rated down (1-2). Until 2026-09-18 rating-3 papers were
+    excluded as "lukewarm", but a plain Save stamps rating 3
+    (``ACTION_RATINGS["add"]``), so the default way of keeping a paper
+    contributed nothing: on the dev Library 106 of 141 saves were invisible to
+    the centroid, exemplars and lexical profile, and taste was learned from 35
+    papers. Product decision (user, 2026-09-18): an unrated save is a positive.
 
-    Until 2026-09-18 rating-3 papers were excluded as "lukewarm" — but a plain
-    Save stamps rating 3 (``ACTION_RATINGS["add"]``), so the default way of
-    keeping a paper contributed nothing: on the dev Library 106 of 141 saves
-    were invisible to the centroid, exemplars and lexical profile, and taste was
-    learned from 35 papers. Product decision (user, 2026-09-18): an unrated save
-    is a positive.
+    Negatives are every standalone paper whose current verdict is negative
+    (:func:`~alma.application.signal_projection.compute_paper_signal_map`, the
+    one resolver), in the Library or not: a tracked paper you disliked and never
+    saved is as much a "not this" as a saved one you rated down, and a paper you
+    removed carries its Remove as a negative verdict.
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        The database to read.
+
+    Returns
+    -------
+    tuple of (list of dict, list of dict, list of dict)
+        The taste papers, the positive taste documents and the negative ones,
+        each newest-added first.
     """
     rows = db.execute(
-        f"""SELECT id, title, abstract, url, doi, authors, journal, year, rating, added_at
+        f"""SELECT {_TASTE_DOCUMENT_COLUMNS}
            FROM papers
            WHERE {taste_paper_sql("papers")}
              AND {standalone_paper_sql("papers")}
            ORDER BY COALESCE(added_at, '') DESC"""
     ).fetchall()
     library_pubs = [dict(r) for r in rows]
-    positive_pubs, negative_pubs = split_preference_pubs(library_pubs)
-    return library_pubs, positive_pubs, negative_pubs
+    positive_pubs, _ = split_preference_pubs(library_pubs)
+    return library_pubs, positive_pubs, load_negative_documents(db, compute_paper_signal_map(db))
+
+
+#: The verdict of a fresh Dislike: the strength a negative taste document has at
+#: weight 1. Read from the one normaliser, so it follows the Dislike's value.
+_DISLIKE_MAGNITUDE = abs(
+    normalize_feedback_event_value(
+        "paper_action", {"action": "dislike", "rating": 1, "signal_value": -1}
+    )
+)
+
+
+def negative_document_weight(verdict: float) -> float:
+    """How much one negative taste document counts: its verdict over a Dislike's.
+
+    A fresh Dislike counts 1 and a skip (``SKIP_VERDICT``) a tenth; an aged
+    verdict counts what is left of it. Capped at 1, so a stronger negative (a
+    Remove) counts once, as every negative did before weights existed.
+
+    Parameters
+    ----------
+    verdict : float
+        The paper's negative verdict from the one resolver.
+
+    Returns
+    -------
+    float
+        The weight in (0, 1].
+    """
+    return min(1.0, abs(float(verdict)) / _DISLIKE_MAGNITUDE)
+
+
+def load_negative_documents(db: sqlite3.Connection, verdicts: dict[str, float]) -> list[dict]:
+    """The negatively judged papers as taste documents, each with its weight.
+
+    The one owner of negative taste documents (a negative counts in proportion
+    to its strength). Every reader of negatives (the
+    preference profile, the negative centroid and exemplars, the lexical
+    profile) reads ``taste_weight`` (:func:`negative_document_weight`).
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        The database to read.
+    verdicts : dict of str to float
+        Paper verdicts from the one resolver; the negative ones are loaded.
+
+    Returns
+    -------
+    list of dict
+        One document per negatively judged paper found, newest-added first.
+    """
+    negative = {pid: value for pid, value in verdicts.items() if value < 0.0}
+    documents = load_taste_documents(db, sorted(negative))
+    for document in documents:
+        document["taste_weight"] = negative_document_weight(negative[str(document["id"])])
+    return documents
+
+
+#: The columns a taste document carries (text, identity, rating, recency).
+_TASTE_DOCUMENT_COLUMNS = "id, title, abstract, url, doi, authors, journal, year, rating, added_at"
+
+
+def load_taste_documents(db: sqlite3.Connection, paper_ids: list[str]) -> list[dict]:
+    """The given papers as taste documents, newest-added first.
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        The database to read.
+    paper_ids : list of str
+        The papers to load.
+
+    Returns
+    -------
+    list of dict
+        One document per paper found.
+    """
+    return [
+        dict(r)
+        for r in db.execute(
+            f"""SELECT {_TASTE_DOCUMENT_COLUMNS}
+               FROM papers
+               WHERE id {IN_ID_LIST}
+               ORDER BY COALESCE(added_at, '') DESC""",
+            (id_list(paper_ids),),
+        ).fetchall()
+    ]
 
 
 def _top_profile_terms(
@@ -449,7 +557,7 @@ def _scoped_top_authors(
     so a collection / topic / tag / author lens fans its explicit author
     queries at its OWN authors instead of the global Library's. Authors on more
     than ``dominance_cap`` of the scoped set are dropped from the explicit-query
-    list (still picked up by author_affinity scoring on retrieved candidates).
+    list.
     """
     ids = [pid for pid in scope_paper_ids if pid]
     if not ids:
@@ -471,7 +579,9 @@ def _scoped_top_authors(
                 """,
                 chunk,
             ).fetchall()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
             return []
         for row in rows:
             display_name = str(row["display_name"] or "").strip()
@@ -492,62 +602,6 @@ def _scoped_top_authors(
     return ranked[: max(1, limit)]
 
 
-def resolve_author_openalex_ids(db: sqlite3.Connection, names: list[str]) -> dict[str, str]:
-    """Map author display names to their OpenAlex author ids.
-
-    The taste-author lane needs an id, not a name: OpenAlex's ``search``
-    parameter covers title / abstract / fulltext and does **not** index author
-    names, so querying a name as free text returns papers that merely *mention*
-    the person. ``filter=authorships.author.id:A123`` is the correct
-    projection, and this resolves the names we already rank into the ids that
-    filter needs.
-
-    Matching is case-insensitive on the collapsed display name. When one name
-    maps to several ids (a not-yet-merged duplicate identity) the id appearing
-    on the most papers wins — the same "most evidence" rule the author rail
-    uses.
-
-    Args:
-        db: Open connection.
-        names: Display names, typically from :func:`_top_preferred_authors`.
-
-    Returns:
-        ``{lowercased display name: openalex_id}``. Names with no id are absent
-        rather than mapped to an empty string, so callers must handle a miss
-        explicitly instead of silently issuing a nonsense query.
-    """
-    wanted = {" ".join(str(n or "").lower().split()) for n in names or []}
-    wanted.discard("")
-    if not wanted:
-        return {}
-
-    placeholders = ",".join("?" for _ in wanted)
-    try:
-        rows = db.execute(
-            f"""
-            SELECT LOWER(TRIM(pa.display_name)) AS name,
-                   pa.openalex_id              AS openalex_id,
-                   COUNT(DISTINCT pa.paper_id) AS n
-            FROM publication_authors pa
-            WHERE COALESCE(TRIM(pa.openalex_id), '') != ''
-              AND LOWER(TRIM(pa.display_name)) IN ({placeholders})
-            GROUP BY 1, 2
-            ORDER BY n DESC
-            """,
-            list(wanted),
-        ).fetchall()
-    except sqlite3.OperationalError:
-        return {}
-
-    out: dict[str, str] = {}
-    for row in rows:
-        name = str(row["name"] or "").strip()
-        openalex_id = str(row["openalex_id"] or "").strip()
-        if name and openalex_id and name not in out:  # ORDER BY n DESC → best first
-            out[name] = openalex_id
-    return out
-
-
 def _top_preferred_authors(
     db: sqlite3.Connection,
     *,
@@ -559,10 +613,9 @@ def _top_preferred_authors(
     out to. Excludes authors who appear on more than
     `library_dominance_cap` of the library — sending an explicit
     `"<dominant author>"` query to OpenAlex/S2 just amplifies the same
-    author and starves the secondary tail. The dominant author is
-    still picked up by author_affinity scoring on candidates pulled
-    via topic / keyword / journal lanes; we just don't make him the
-    explicit search query.
+    author and starves the secondary tail. The dominant author's papers
+    still arrive through the topic / keyword / journal lanes; he is just
+    not made the explicit search query.
 
     ``scope_paper_ids`` confines the author queries to a specific lens context
     (collection / topic / tag / author lens) instead of the whole Library, so
@@ -604,8 +657,9 @@ def _top_preferred_authors(
                     continue
                 share = float(row["n"] or 0) / float(library_size)
                 library_author_share[key] = max(library_author_share.get(key, 0.0), share)
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
 
     try:
         rows = db.execute(
@@ -629,8 +683,9 @@ def _top_preferred_authors(
             if score > current:
                 scores[key] = score
                 display_names[key] = display_name
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
 
     try:
         rows = db.execute(
@@ -650,8 +705,9 @@ def _top_preferred_authors(
                 continue
             scores[key] = max(scores.get(key, 0.0), 0.7)
             display_names[key] = display_name
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
 
     # Drop dominant authors from the explicit-query list. Keep them
     # available as scoring boosts (handled elsewhere) but don't fan
@@ -688,8 +744,9 @@ def _recent_positive_publications(
         recent = [dict(r) for r in rows if str(r["title"] or "").strip()]
         if recent:
             return recent
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
     return list(fallback[:limit])
 
 
@@ -710,7 +767,7 @@ def _build_recent_win_queries(
         if query in seen:
             continue
         seen.add(query)
-        strength = _clamp(0.92 - (idx * 0.12), 0.45, 0.92)
+        strength = clamp(0.92 - (idx * 0.12), 0.45, 0.92)
         queries.append((query, strength))
         if len(queries) >= limit:
             break
@@ -753,8 +810,9 @@ def _negative_preference_context(
                 0.2,
                 float(row["confidence"] or 0.0),
             )
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
     return {
         "topics": negative_topics,
         "authors": negative_authors,
@@ -809,28 +867,12 @@ def _candidate_negative_preference_penalty(
         if venue and venue == journal:
             penalty += min(0.35, 0.12 + (weight * 0.18))
 
-    return _clamp(penalty, 0.0, 0.95)
+    return clamp(penalty, 0.0, 0.95)
 
 
-def _resolve_branch_temperature(
-    settings: dict[str, str] | None = None,
-    override: float | None = None,
-) -> float:
-    if override is not None:
-        return _clamp(float(override), 0.0, 1.0)
-    cfg = settings or {}
-    mode = str(cfg.get("recommendation_mode", "balanced") or "balanced").strip().lower()
-    default_by_mode = {
-        "exploit": 0.12,
-        "balanced": 0.28,
-        "explore": 0.55,
-    }
-    fallback = default_by_mode.get(mode, 0.28)
-    raw = cfg.get("branches.temperature")
-    try:
-        return _clamp(float(raw), 0.0, 1.0) if raw is not None else fallback
-    except (TypeError, ValueError):
-        return fallback
+def _resolve_branch_temperature(settings: dict[str, str] | None = None) -> float:
+    """Branch spread: the Recommendation Mode's, the one control of how far Discovery wanders."""
+    return resolve_mode_policy(settings).branch_temperature
 
 
 # Branch-clustering granularity: the lens's "Cluster detail" knob, passed to the
@@ -840,29 +882,19 @@ BRANCH_RESOLUTION_MIN = 0.5
 BRANCH_RESOLUTION_MAX = 3.0
 
 
-def _resolve_branch_resolution(
-    override: float | None = None,
-    settings: dict[str, str] | None = None,
-) -> float:
+def _resolve_branch_resolution(override: float | None = None) -> float:
     """Resolve the branch cluster-granularity (>1 finer, <1 coarser).
 
     Priority: explicit ``override`` (live slider / persisted lens control) →
-    ``branches.resolution`` setting → engine default 1.0. Clamped to the same
-    [0.5, 3.0] band as the graph so the two surfaces share one contract."""
+    engine default 1.0. The lens's control is the only one: there is no global
+    setting. Clamped to the same [0.5, 3.0] band as the graph so the two
+    surfaces share one contract."""
     if override is not None:
         try:
-            return _clamp(float(override), BRANCH_RESOLUTION_MIN, BRANCH_RESOLUTION_MAX)
+            return clamp(float(override), BRANCH_RESOLUTION_MIN, BRANCH_RESOLUTION_MAX)
         except (TypeError, ValueError):
             pass
-    raw = (settings or {}).get("branches.resolution")
-    try:
-        return (
-            _clamp(float(raw), BRANCH_RESOLUTION_MIN, BRANCH_RESOLUTION_MAX)
-            if raw is not None
-            else BRANCH_RESOLUTION_DEFAULT
-        )
-    except (TypeError, ValueError):
-        return BRANCH_RESOLUTION_DEFAULT
+    return BRANCH_RESOLUTION_DEFAULT
 
 
 def _seed_strength(seed: dict) -> float:
@@ -884,12 +916,12 @@ def _seed_strength(seed: dict) -> float:
         except (TypeError, ValueError):
             pass
     rating_raw = int(seed.get("rating") or 0)
-    rating_score = 0.6 if rating_raw <= 0 else _clamp(rating_raw / 5.0, 0.0, 1.0)
+    rating_score = 0.6 if rating_raw <= 0 else clamp(rating_raw / 5.0, 0.0, 1.0)
     citations = float(seed.get("cited_by_count") or 0.0)
-    citation_score = _clamp(citations / 200.0, 0.0, 1.0)
+    citation_score = clamp(citations / 200.0, 0.0, 1.0)
     year_raw = int(seed.get("year") or 0)
     current_year = utcnow().year
-    recency_score = _clamp((year_raw - (current_year - 12)) / 12.0, 0.0, 1.0)
+    recency_score = clamp((year_raw - (current_year - 12)) / 12.0, 0.0, 1.0)
     return (rating_score * 0.6) + (citation_score * 0.25) + (recency_score * 0.15)
 
 
@@ -921,17 +953,37 @@ def _attach_signal_scores_to_seeds(db: sqlite3.Connection, seeds: list[dict]) ->
     return seeds
 
 
-def _fetch_seed_embedding_vectors(
+def fetch_seed_embedding_vectors(
     db: sqlite3.Connection,
     seeds: list[dict],
+    active_model: str,
 ) -> dict[str, np.ndarray]:
+    """Seed paper id to its unit-normalised vector, for the seeds that have one.
+
+    The one reader of seed vectors: branch clustering and dense retrieval both
+    use it. A seed whose stored blob is unreadable, or whose vector is zero,
+    is left out with a warning.
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        Open database connection.
+    seeds : list of dict
+        Seed papers, each with an ``id``.
+    active_model : str
+        The embedding model whose vectors are read.
+
+    Returns
+    -------
+    dict
+        Paper id to a unit vector (numpy array); empty without numpy or seeds.
+    """
     if not _NUMPY_AVAILABLE:
         return {}
     seed_ids = [str(seed.get("id") or "").strip() for seed in seeds]
     seed_ids = [sid for sid in seed_ids if sid]
     if not seed_ids:
         return {}
-    active_model = sim_module.get_active_embedding_model(db)
     try:
         rows = db.execute(
             f"""
@@ -944,9 +996,11 @@ def _fetch_seed_embedding_vectors(
             """,
             [active_model, id_list(seed_ids)],
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return {}
-    from alma.core.vector_blob import decode_vector
+    from alma.core.vector_blob import decode_vector, unit_vector
 
     out: dict[str, np.ndarray] = {}
     for row in rows:
@@ -955,12 +1009,14 @@ def _fetch_seed_embedding_vectors(
             continue
         try:
             vec = decode_vector(row["embedding"])
-            norm = float(np.linalg.norm(vec))
-            if norm <= 0.0:
-                continue
-            out[paper_id] = vec / norm
-        except Exception:
+        except ValueError as exc:
+            # A blob of a length no vector has: this seed is clustered without a vector.
+            logger.warning("Seed %s: stored embedding unreadable, skipped: %s", paper_id, exc)
             continue
+        unit = unit_vector(vec)
+        if unit is None:
+            continue
+        out[paper_id] = unit
     return out
 
 
@@ -994,9 +1050,12 @@ def _cluster_seed_papers_vector(
         sid = next(iter(emb))
         return [{"seeds": list(seeds), "centroid": vectors[sid]}]
 
+    from alma.core.vector_blob import unit_vector
+
     def _unit(v: np.ndarray) -> np.ndarray:
-        n = float(np.linalg.norm(v))
-        return v / n if n > 0.0 else v
+        # A centroid with no direction is kept as it is.
+        unit = unit_vector(v)
+        return v if unit is None else unit
 
     from alma.ai.clustering import cluster_publications
 
@@ -1080,9 +1139,9 @@ def _mean_unit_vector(paper_ids: list[str], vectors: dict[str, np.ndarray]) -> n
     found = [vectors[paper_id] for paper_id in paper_ids if paper_id in vectors]
     if not found:
         return None
-    mean = np.mean(np.vstack(found), axis=0)
-    norm = float(np.linalg.norm(mean))
-    return mean / norm if norm > 0.0 else None
+    from alma.core.vector_blob import unit_vector
+
+    return unit_vector(np.mean(np.vstack(found), axis=0))
 
 
 def _assign_seeds_to_stored_branches(
@@ -1294,29 +1353,6 @@ def _cluster_seed_papers_lexical(
     return clusters
 
 
-def _build_seed_branches(
-    db: sqlite3.Connection,
-    seeds: list[dict],
-    *,
-    settings: dict[str, str] | None = None,
-    max_branches: int = 6,
-    temperature: float | None = None,
-    resolution: float | None = None,
-    lens_id: str | None = None,
-) -> list[dict]:
-    """Cluster `seeds` from scratch and describe each cluster as a branch."""
-    if not seeds:
-        return []
-    effective_max = max(2, min(12, int(max_branches or 6)))
-    effective_temp = _resolve_branch_temperature(settings, temperature)
-    effective_resolution = _resolve_branch_resolution(resolution, settings)
-    vectors = _fetch_seed_embedding_vectors(db, seeds)
-    clusters = _cluster_seeds(seeds, vectors, effective_max, effective_resolution)
-    return _describe_seed_branches(
-        clusters, seeds, temperature=effective_temp, max_branches=effective_max, lens_id=lens_id
-    )
-
-
 def _describe_seed_branches(
     clusters: list[dict[str, Any]],
     seeds: list[dict],
@@ -1491,22 +1527,12 @@ class BranchPlan(NamedTuple):
     structure: dict[str, Any]
 
 
-def lens_branch_cap(settings: dict[str, str]) -> int:
-    """The ceiling on branches a build keeps, shared by refresh and preview.
-
-    The stored setting is the ceiling: the settings model bounds it by
-    ``MAX_LENS_BRANCHES`` and migration 70 brought older values within it.
-    """
-    return int(settings.get("branches.max_clusters", str(MAX_LENS_BRANCHES)))
-
-
 def resolve_lens_branches(
     db: sqlite3.Connection,
     lens: dict,
     seeds: list[dict],
     *,
     max_branches: int = 6,
-    temperature: float | None = None,
     resolution: float | None = None,
     rebuild: bool = False,
 ) -> BranchPlan:
@@ -1516,19 +1542,15 @@ def resolve_lens_branches(
     reason to recluster, so an ordinary Save never reshuffles a lens.
     """
     lens_id = str(lens["id"])
-    settings = read_settings(db)
+    settings = read_discovery_settings(db)
     controls = _resolve_lens_branch_controls(lens)
-    effective_temp = _resolve_branch_temperature(
-        settings,
-        temperature if temperature is not None else controls.get("temperature"),
-    )
+    effective_temp = _resolve_branch_temperature(settings)
     effective_resolution = _resolve_branch_resolution(
-        resolution if resolution is not None else controls.get("resolution"),
-        settings,
+        resolution if resolution is not None else controls.get("resolution")
     )
     built = lens.get("branch_structure")
     stored = load_stored_branches(db, lens_id=lens_id)
-    vectors = _fetch_seed_embedding_vectors(db, seeds)
+    vectors = fetch_seed_embedding_vectors(db, seeds, sim_module.get_active_embedding_model(db))
     assigned = _assign_seeds_to_stored_branches(seeds, vectors, stored)
     drift = _measure_drift(built, assigned, vectors)
     # With no member left there is nothing to join, so this starts over.
@@ -1590,7 +1612,6 @@ def preview_lens_branches(
     lens_id: str,
     *,
     max_branches: int = 6,
-    temperature: float | None = None,
     resolution: float | None = None,
 ) -> dict | None:
     """Read-only view of the exact branch plan a refresh would start from."""
@@ -1602,8 +1623,7 @@ def preview_lens_branches(
         db,
         lens,
         seeds,
-        max_branches=min(max_branches, lens_branch_cap(read_settings(db))),
-        temperature=temperature,
+        max_branches=min(max_branches, MAX_LENS_BRANCHES),
         resolution=resolution,
     )
     built = lens.get("branch_structure") or {}

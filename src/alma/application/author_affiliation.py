@@ -8,7 +8,7 @@ import sqlite3
 from dataclasses import dataclass
 from typing import Any
 
-from alma.core.sql_helpers import IN_ID_LIST, id_list
+from alma.core.sql_helpers import IN_ID_LIST, id_list, is_missing_table
 from alma.core.time import utcnow
 
 _NAME_RE = re.compile(r"[^a-z0-9]+")
@@ -139,7 +139,9 @@ def _candidate_rows(
             """,
             (id_list(author_ids),),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return []
 
 
@@ -308,7 +310,9 @@ def list_affiliation_conflicts(
             ORDER BY a.name ASC
             """
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return []
     evidence_by_author: dict[str, list[sqlite3.Row]] = {}
     for evidence in _candidate_rows(conn, [str(row["id"]) for row in rows]):

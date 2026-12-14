@@ -8,10 +8,12 @@ import uuid
 from typing import Any
 
 from alma.application.feed_query_language import normalize_keyword_expression
+from alma.application.feed_rows import clear_feed_items_for_monitor
 from alma.core.db_write import commit_unless_gated, run_write_unit
 from alma.core.redaction import redact_sensitive_data, redact_sensitive_text
 from alma.core.sql_helpers import table_exists
 from alma.core.time import utcnow
+from alma.core.utils import json_loads
 
 NON_AUTHOR_MONITOR_TYPES = {"query", "topic", "venue", "preprint", "branch"}
 AUTHOR_MONITOR_PREFIX = "author:"
@@ -23,26 +25,10 @@ KNOWN_CANDIDATE_OUTCOMES = frozenset({"created", "non_standalone"})
 EXISTING_FEED_OUTCOME_PREFIX = "existing_feed_"
 
 
-def _json_loads(raw: str | None) -> dict[str, Any]:
-    if not raw:
-        return {}
-    try:
-        value = json.loads(raw)
-        return value if isinstance(value, dict) else {}
-    except Exception:
-        return {}
-
-
 def _json_dumps(value: dict[str, Any] | None) -> str | None:
     if not value:
         return None
     return json.dumps(value, ensure_ascii=False, default=str)
-
-
-def _clear_monitor_feed_items(db: sqlite3.Connection, monitor_id: str) -> int:
-    from . import feed as feed_app
-
-    return int(feed_app.clear_feed_items_for_monitor(db, monitor_id) or 0)
 
 
 def _canonical_monitor_key(monitor_type: str, query: str) -> str:
@@ -141,7 +127,7 @@ def _serialize_monitor_row(row: sqlite3.Row) -> dict[str, Any]:
         "openalex_id": row["openalex_id"],
         "scholar_id": row["scholar_id"],
         "orcid": row["orcid"],
-        "config": _json_loads(row["config_json"]),
+        "config": json_loads(row["config_json"], dict_only=True),
         "position": int(row["position"] or 0),
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
@@ -149,7 +135,7 @@ def _serialize_monitor_row(row: sqlite3.Row) -> dict[str, Any]:
         "last_success_at": row["last_success_at"],
         "last_status": row["last_status"],
         "last_error": row["last_error"],
-        "last_result": _json_loads(row["last_result_json"]),
+        "last_result": json_loads(row["last_result_json"], dict_only=True),
         "health": health,
         "health_reason": health_reason,
     }
@@ -203,7 +189,7 @@ def sync_author_monitors(db: sqlite3.Connection) -> None:
     for row in stale_rows:
         monitor_id = str(row["id"] or "").strip()
         if monitor_id and monitor_id not in active_ids:
-            _clear_monitor_feed_items(db, monitor_id)
+            clear_feed_items_for_monitor(db, monitor_id)
             db.execute("DELETE FROM feed_monitors WHERE id = ?", (monitor_id,))
 
     # Caller-owns-transaction: inside a writer-gated unit (author merge, or
@@ -230,7 +216,7 @@ def _monitor_health(row: sqlite3.Row) -> tuple[str, str | None]:
     last_status = str(row["last_status"] or "").strip().lower()
     if last_status == "failed":
         return "degraded", str(row["last_error"] or "operation_failed").strip() or "operation_failed"
-    runs = int(_json_loads(row["last_result_json"]).get("drop_runs") or 0)
+    runs = int(json_loads(row["last_result_json"], dict_only=True).get("drop_runs") or 0)
     if runs >= ZERO_YIELD_WARNING_RUNS:
         return "degraded", f"Candidates dropped and no new items in {runs} consecutive checks; see monitor diagnostics"
     return "ready", None
@@ -386,7 +372,7 @@ def update_feed_monitor(
             # One gated unit: an enable/disable toggle (author monitors can't
             # change their definition) plus the feed-item clear on disable.
             if current_enabled != next_enabled and not next_enabled:
-                _clear_monitor_feed_items(db, monitor_id)
+                clear_feed_items_for_monitor(db, monitor_id)
             if current_enabled != next_enabled and next_enabled:
                 # Re-enable also clears the prior failure status so the row
                 # doesn't show a stale error after being turned back on.
@@ -417,7 +403,7 @@ def update_feed_monitor(
         assert updated is not None
         return _serialize_monitor_row(updated)
 
-    current_config = _json_loads(row["config_json"])
+    current_config = json_loads(row["config_json"], dict_only=True)
     next_config = dict(current_config)
     if config:
         next_config.update(config)
@@ -473,7 +459,7 @@ def update_feed_monitor(
         # the monitor was disabled), then apply the update. The duplicate guard
         # above already raised IntegrityError outside the unit (→ route 409).
         if source_definition_changed or (current_enabled != next_enabled and not next_enabled):
-            _clear_monitor_feed_items(db, monitor_id)
+            clear_feed_items_for_monitor(db, monitor_id)
         if definition_changed:
             # A definition edit invalidates all prior fetch/result state.
             db.execute(
@@ -558,7 +544,7 @@ def delete_feed_monitor(db: sqlite3.Connection, monitor_id: str) -> bool:
 
     def _persist() -> None:
         # One gated unit: drop the monitor's feed rows, then the monitor row.
-        _clear_monitor_feed_items(db, monitor_id)
+        clear_feed_items_for_monitor(db, monitor_id)
         db.execute("DELETE FROM feed_monitors WHERE id = ?", (monitor_id,))
 
     run_write_unit(db, _persist, label="feed_monitor_delete")
@@ -588,7 +574,7 @@ def update_feed_monitor_result(
         previous = db.execute(
             "SELECT last_result_json FROM feed_monitors WHERE id = ?", (monitor_id,)
         ).fetchone()
-        previous_result = _json_loads(previous["last_result_json"]) if previous else {}
+        previous_result = json_loads(previous["last_result_json"], dict_only=True) if previous else {}
         # The key is `drop_runs`, not the older `zero_yield_runs`: those stored
         # counts also counted quiet runs, so they must not feed this rule.
         counts = status in {"completed", "noop"} and lost_yield(result)

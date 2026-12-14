@@ -59,7 +59,7 @@ flowchart TD
   RE --> M
   M --> A[One branch attribution<br/>ambiguous/lens-wide may remain null]
   A --> S[10-family scorer + feature snapshot]
-  S --> C[Top 200 staged; eligibility; MMR<br/>branch floor; up to 4 random exploration slots]
+  S --> C[Top 200 staged; eligibility; relevance floor<br/>MMR deck, branch floor]
   C --> D[(suggestion_sets + recommendations<br/>ranking_candidates)]
   D --> U[Discovery page / card / explanation]
   U --> I[(Visible-card impressions)]
@@ -135,11 +135,10 @@ The default score weights are retrieval **0.14**, semantic/lexical together
 preference **0.09**, venue **0.05**, recency **0.05** (ledger 109), and topic/author **0**.
 The weights were fitted to separate historical Library papers from rejected
 and random corpus papers, not to predict future branch-specific usefulness.
-The `recommendation_mode` changes some family weights, while branch temperature
+The `recommendation_mode` sets the branch temperature only; it changes neither
+family weights nor the deck's composition. Branch temperature
 changes query composition and a few discrete choices (including nearest vs
-farthest cluster at 0.5). Neither controls the slate's fixed four exploration
-slots. Thus neither knob currently means a measured discovery distance or
-exploration share. Per-lens channel weights, global score-family weights,
+farthest cluster at 0.5). Per-lens channel weights, global score-family weights,
 retrieval RRF, bounded citation bonuses and diversity selection all affect a
 paper at different stages; their individual effects need separate ablations.
 
@@ -258,7 +257,7 @@ Other routes that act on Discovery state:
 | `scoring:outcome_eval` | `application/discovery/outcome_eval.py:446` | View fingerprint. |
 | `discovery:branches:<lens>:v=<digest>` | `application/discovery/branch_preview.py:29` | Digest of version, options, controls, context and last set id, reused for 60 s. Seed and action revisions are absent (D92-05). |
 | `positive_centroid`, `negative_centroid`, `positive_exemplars`, `negative_exemplars` in `scoring_cache` | `application/discovery/__init__.py:750` to `application/discovery/__init__.py:813` | Library fingerprint. |
-| `similarity_cache` by seed ids | `api/routes/discovery.py:556` | `cache.similarity_ttl_hours`, manual clear, group merge. |
+| `similarity_cache` by seed ids | `api/routes/discovery.py:556` | `SIMILARITY_CACHE_TTL_HOURS`, manual clear, group merge. |
 | Topic embeddings in process memory | `application/discovery/__init__.py:1085` | Process lifetime. |
 
 ### Public controls
@@ -270,17 +269,16 @@ refresh" means the key changes the active pipeline.
 |---|---|---|
 | Lens context, name, active flag | `application/discovery/lens_crud.py` | Yes |
 | Lens channel weights | `frontend/src/components/discovery/LensWeightsPanel.tsx` | Yes |
-| Branch temperature, resolution, pinned, boosted, muted (lens JSON) | `frontend/src/components/discovery/BranchExplorerPanel.tsx` | Yes |
-| `branches.temperature` | `application/discovery/seed_profile.py:821` | Yes |
-| `branches.max_clusters` | `application/discovery/seed_profile.py` `lens_branch_cap` | Yes, 2 to 6 |
-| `branches.max_active_for_retrieval`, `query_core_variants`, `query_explore_variants` | `application/discovery/retrieval/external.py:85` | Yes, external lane only |
-| `recommendation_mode` | `application/discovery/ranker.py:645`, `application/discovery/seed_profile.py:814` | Yes |
+| Branch resolution (Cluster detail), pinned, muted (lens JSON) | `frontend/src/components/discovery/BranchExplorerPanel.tsx` | Yes |
+| `MAX_LENS_BRANCHES` (constant, 6) | `discovery/defaults.py` | Yes |
+| `MAX_ACTIVE_BRANCHES_FOR_RETRIEVAL` (constant, 4) | `application/discovery/retrieval/external.py` | Yes, external lane only |
+| `recommendation_mode` | `application/discovery/mode_policy.py` (branch temperature) | Yes |
 | `weights.*` | `application/discovery/ranker.py:626` | Yes, global (D92-01) |
 | `limits.min_score` | `application/discovery/__init__.py:1466` | Yes |
-| `limits.lane_deadline_seconds` | `application/discovery/__init__.py:570` | Yes; absent from the settings route |
-| `limits.recency_window_years` | `discovery/scoring.py:605` | Yes |
-| `schedule.refresh_enabled`, `refresh_interval_hours`, `graph_maintenance_interval_hours` | `api/scheduler.py:1680`, `api/scheduler.py:1687`, `api/scheduler.py:1740` | Scheduling only |
-| `cache.similarity_ttl_hours` | `api/routes/discovery.py:502` | Similar search only |
+| `LANE_DEADLINE_S` (constant, 300 s) | `application/discovery/__init__.py` | Yes |
+| `RECENCY_WINDOW_YEARS` (constant, 10) | `discovery/scoring.py` | Yes |
+| `schedule.refresh_enabled`, `refresh_interval_hours` | `api/scheduler.py:1680`, `api/scheduler.py:1687`, `api/scheduler.py:1740` | Scheduling only |
+| `SIMILARITY_CACHE_TTL_HOURS` (constant, 24 h) | `api/routes/discovery.py` | Similar search only |
 
 ### Entry points outside the lens pipeline
 

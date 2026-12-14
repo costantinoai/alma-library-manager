@@ -14,7 +14,6 @@ import sqlite3
 import tempfile
 import unicodedata
 from collections.abc import Iterator
-from datetime import datetime
 from itertools import count, product
 from pathlib import Path
 from string import ascii_lowercase
@@ -29,6 +28,7 @@ from alma.config import get_db_path
 from alma.core.author_names import parse_author_names
 from alma.core.sql_helpers import standalone_paper_sql
 from alma.core.sqlite_backup import online_sqlite_backup
+from alma.core.time import localnow
 
 logger = logging.getLogger(__name__)
 
@@ -102,7 +102,7 @@ def export_database():
     except Exception as e:
         raise_internal("Export failed", e)
 
-    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    timestamp = localnow().strftime("%Y%m%d-%H%M%S")
     backup_filename = f"alma-backup-{timestamp}.db"
     return StreamingResponse(
         _read_chunks(stream),
@@ -252,7 +252,7 @@ def export_bibtex(conn: sqlite3.Connection = Depends(get_db)):
             bibtex_entries.append(entry)
 
         bibtex_content = "\n".join(bibtex_entries)
-        timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        timestamp = localnow().strftime("%Y%m%d-%H%M%S")
         filename = f"alma-library-{timestamp}.bib"
 
         return Response(
@@ -333,12 +333,12 @@ def export_json(conn: sqlite3.Connection = Depends(get_db)):
             result.append(paper_dict)
 
         export_data = {
-            "export_date": datetime.now().isoformat(),
+            "export_date": localnow().isoformat(),
             "total_papers": len(result),
             "papers": result,
         }
 
-        timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        timestamp = localnow().strftime("%Y%m%d-%H%M%S")
         filename = f"alma-library-{timestamp}.json"
 
         return Response(

@@ -70,9 +70,13 @@ export function LensWeightsPanel({ lens, onSave, enabled = true }: LensWeightsPa
   return (
     <div className="space-y-4 ">
       <div className="font-brand text-sm font-semibold text-alma-800">
-        Lens Weights
+        Retrieval channels
       </div>
-      <p className="text-xs text-slate-500">Base mix of retrieval channels for this lens.</p>
+      <p className="text-xs text-slate-500">
+        Override. The learner adapts this lens&apos;s ranking to your verdicts; change these only to
+        set how much each channel&apos;s ranking counts in the score: the heaviest channel keeps its
+        full reading, a channel at 0 adds none.
+      </p>
       {isError && (
         <div role="alert" className="space-y-2 text-sm text-critical-700">
           <p>Could not check embedding availability.</p>

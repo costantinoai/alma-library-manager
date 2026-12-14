@@ -11,6 +11,8 @@ import os
 import threading
 from pathlib import Path
 
+from alma.config import get_data_dir, get_project_root
+
 logger = logging.getLogger(__name__)
 
 SECRET_SLACK_BOT_TOKEN = "slack.bot_token"
@@ -44,37 +46,19 @@ _SECRET_KEYS = {
 _LOCK = threading.RLock()
 
 
-def _find_project_root() -> Path:
-    try:
-        from alma.config import get_project_root
-
-        return get_project_root()
-    except Exception:
-        pass
-
-    current = Path.cwd()
-    for parent in [current] + list(current.parents):
-        if any((parent / marker).exists() for marker in ("settings.json", "pyproject.toml", "docker-compose.yml", ".git")):
-            return parent
-    return current
-
-
 def _resolve_store_path() -> Path:
     raw = os.getenv("ALMA_SECRETS_PATH", "").strip()
     if raw:
         p = Path(raw).expanduser()
         if not p.is_absolute():
-            p = _find_project_root() / p
+            p = get_project_root() / p
         return p
     # Default: alongside the database in the data dir, so secrets follow the
     # active profile (a dev profile keeps its own secrets, never the prod
     # keys) and Docker keeps using /app/data/secrets.json via DATA_DIR.
-    try:
-        from alma.config import get_data_dir
-
-        return get_data_dir() / "secrets.json"
-    except Exception:
-        return _find_project_root() / "data" / "secrets.json"
+    # A data dir that cannot be made raises: keys are never written to a
+    # second place the next start would not look in.
+    return get_data_dir() / "secrets.json"
 
 
 def _read_store() -> dict[str, str]:
@@ -99,15 +83,21 @@ def _write_store(data: dict[str, str]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
-    try:
-        os.chmod(tmp, 0o600)
-    except Exception:
-        pass
+    _restrict_to_owner(tmp)
     tmp.replace(path)
+    _restrict_to_owner(path)
+
+
+def _restrict_to_owner(path: Path) -> None:
+    """Make the secret file readable by its owner only (0600).
+
+    A file system without POSIX modes (some mounts, Windows) refuses; the
+    file is still written, and the warning says it is not restricted.
+    """
     try:
         os.chmod(path, 0o600)
-    except Exception:
-        pass
+    except OSError as exc:
+        logger.warning("Secret store %s not restricted to its owner: %s", path, exc)
 
 
 def secret_store_readable() -> bool:
@@ -180,5 +170,3 @@ def mask_secret(value: str | None, prefix: int = 0, suffix: int = 4) -> str | No
     if len(token) > suffix:
         return f"****{token[-suffix:]}"
     return "****"
-
-

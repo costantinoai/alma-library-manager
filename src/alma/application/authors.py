@@ -17,7 +17,6 @@ from alma.application.author_signal import (
     compute_author_signal,
 )
 from alma.application.followed_authors import (
-    get_followed_author_backfill_status,
     get_followed_author_backfill_status_map,
 )
 from alma.application.signal_projection import (
@@ -26,6 +25,8 @@ from alma.application.signal_projection import (
 )
 from alma.core.keywords import parse_keywords
 from alma.core.operations.batch_outcome import batch_outcome
+from alma.core.operations.models import log_job_step
+from alma.core.paper_tiers import demote_to_light
 from alma.core.scoring_math import (
     consensus_bonus as _shared_consensus_bonus,
 )
@@ -35,6 +36,7 @@ from alma.core.scoring_math import (
 from alma.core.sql_helpers import (
     IN_ID_LIST,
     id_list,
+    is_missing_table,
     paper_date_sort_expr,
     standalone_paper_sql,
     table_exists,
@@ -42,7 +44,8 @@ from alma.core.sql_helpers import (
     taste_papers_cte,
 )
 from alma.core.time import utcnow
-from alma.core.utils import normalize_openalex_id, normalize_orcid
+from alma.core.utils import chunked, normalize_openalex_id, normalize_orcid
+from alma.services.feedback_substrate import SKIP_EVENT
 
 from . import feed_monitors as monitor_app
 
@@ -158,7 +161,9 @@ def _followed_author_ids(db: sqlite3.Connection) -> set[str]:
         return set()
     try:
         rows = db.execute("SELECT author_id FROM followed_authors").fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return set()
     return {
         str((row["author_id"] if isinstance(row, sqlite3.Row) else row[0]) or "").strip()
@@ -179,10 +184,8 @@ def _effective_author_type(data: dict, followed_ids: set[str]) -> str:
 
 
 def _author_monitor_map(db: sqlite3.Connection) -> dict[str, dict]:
-    try:
-        monitors = monitor_app.list_feed_monitors(db)
-    except Exception:
-        return {}
+    # list_feed_monitors reads a missing table as no monitors and raises a store error.
+    monitors = monitor_app.list_feed_monitors(db)
     out: dict[str, dict] = {}
     for monitor in monitors:
         if str(monitor.get("monitor_type") or "") != "author":
@@ -230,7 +233,13 @@ def _normalize_author_monitor_fields(
     if isinstance(last_result, str):
         try:
             last_result = json.loads(last_result)
-        except Exception:
+        except ValueError:
+            # A stored result that is not JSON shows as no result; the monitor's
+            # own status and error fields still describe the last run.
+            logger.warning(
+                "Monitor %s: last_result is not valid JSON; shown as empty",
+                monitor.get("id"),
+            )
             last_result = None
     if not isinstance(last_result, dict):
         last_result = None
@@ -253,15 +262,9 @@ def _enrich_followed_author_corpus_fields(db: sqlite3.Connection, data: dict) ->
     author_id = str(data.get("id") or "").strip()
     if not author_id or str(data.get("author_type") or "") != "followed":
         return
-    works_count = data.get("works_count")
-    try:
-        backfill = get_followed_author_backfill_status(
-            db,
-            author_id,
-            works_count=int(works_count) if works_count is not None else None,
-        )
-    except Exception:
-        return
+    backfill = get_followed_author_backfill_status_map(
+        db, [{"id": author_id, "works_count": data.get("works_count")}]
+    )[author_id]
     _apply_followed_author_corpus_fields(data, backfill)
 
 
@@ -375,10 +378,6 @@ def get_author_publication_count(
     )
 
 
-def _sql_chunks(values: list[str], *, size: int = 500) -> list[list[str]]:
-    return [values[idx : idx + size] for idx in range(0, len(values), size)]
-
-
 def _publication_counts_for_author_rows(
     db: sqlite3.Connection,
     rows: list[dict],
@@ -404,7 +403,7 @@ def _publication_counts_for_author_rows(
     name_counts: dict[str, int] = {}
     if _cached_table_exists(db, "publication_authors"):
         if openalex_ids:
-            for chunk in _sql_chunks(openalex_ids):
+            for chunk in chunked(openalex_ids, 500):
                 placeholders = ",".join("?" for _ in chunk)
                 for row in db.execute(
                     f"""
@@ -421,7 +420,7 @@ def _publication_counts_for_author_rows(
                     if key:
                         oa_counts[key] = int(row["count"] or 0)
         if name_keys:
-            for chunk in _sql_chunks(name_keys):
+            for chunk in chunked(name_keys, 500):
                 placeholders = ",".join("?" for _ in chunk)
                 for row in db.execute(
                     f"""
@@ -468,7 +467,7 @@ def _publication_counts_for_author_rows(
     def _add_paper_ids_for_column(column: str) -> None:
         if not unresolved_ids:
             return
-        for chunk in _sql_chunks(unresolved_ids):
+        for chunk in chunked(unresolved_ids, 500):
             placeholders = ",".join("?" for _ in chunk)
             for paper_row in db.execute(
                 f"""
@@ -918,16 +917,16 @@ def get_author_detail(db: sqlite3.Connection, author_id: str) -> dict | None:
                     for row in topic_rows
                     if str(row["term"] or "").strip()
                 ]
-            except sqlite3.OperationalError:
+            except sqlite3.OperationalError as exc:
+                if not is_missing_table(exc):
+                    raise
                 top_topics = []
 
     backfill = None
     if str(author.get("author_type") or "") == "followed":
-        backfill = get_followed_author_backfill_status(
-            db,
-            author_id,
-            works_count=int(author.get("works_count") or 0) if author.get("works_count") is not None else None,
-        )
+        backfill = get_followed_author_backfill_status_map(
+            db, [{"id": author_id, "works_count": author.get("works_count")}]
+        )[author_id]
 
     return {
         "author": author,
@@ -1058,7 +1057,9 @@ def annotate_external_authors_with_local_identity(
                         "author_type": row["author_type"] if isinstance(row, sqlite3.Row) else row[2],
                         "orcid": row["orcid"] if isinstance(row, sqlite3.Row) else row[3],
                     }
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
             orcid_lookup = {}
 
     # Followed-identity union — direct OpenAlex id + every followed
@@ -1083,13 +1084,10 @@ def annotate_external_authors_with_local_identity(
             canonical = normalize_orcid(row["orcid"] if isinstance(row, sqlite3.Row) else row[1])
             if canonical:
                 followed_orcids.add(canonical)
-    try:
-        from alma.application.author_merge import list_all_alt_openalex_ids
+    # A missing alias table reads as no merges inside list_all_alt_openalex_ids.
+    from alma.application.author_merge import list_all_alt_openalex_ids
 
-        followed_ids = followed_ids | list_all_alt_openalex_ids(db)
-    except Exception:
-        # Alias table missing on a fresh schema is fine — nothing merged yet.
-        pass
+    followed_ids = followed_ids | list_all_alt_openalex_ids(db)
 
     for cand in candidates:
         oid = normalize_openalex_id(str(cand.get("openalex_id") or ""))
@@ -1290,7 +1288,9 @@ def _top_topics_for_library(db: sqlite3.Connection, *, limit: int = 12) -> dict[
             """,
             (max(4, limit),),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return {}
     out: dict[str, float] = {}
     for row in rows:
@@ -1318,7 +1318,9 @@ def _top_venues_for_library(db: sqlite3.Connection, *, limit: int = 8) -> dict[s
             """,
             (max(3, limit),),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return {}
     out: dict[str, float] = {}
     for row in rows:
@@ -1380,16 +1382,16 @@ def _load_dismissal_signature(
         rows = db.execute(
             """
             WITH dismissed AS (
-                SELECT DISTINCT lower(openalex_id) AS oid
+                SELECT DISTINCT lower(openalex_id) AS author_oid
                 FROM missing_author_feedback
                 WHERE signal_value < 0
                   AND created_at >= ?
                   AND COALESCE(TRIM(openalex_id), '') <> ''
             )
             SELECT lower(trim(pt.term)) AS term,
-                   COUNT(DISTINCT d.oid) AS dismissed_author_count
+                   COUNT(DISTINCT d.author_oid) AS dismissed_author_count
             FROM dismissed d
-            JOIN publication_authors pa ON lower(pa.openalex_id) = d.oid
+            JOIN publication_authors pa ON lower(pa.openalex_id) = d.author_oid
             JOIN publication_topics pt ON pt.paper_id = pa.paper_id
             WHERE pt.term IS NOT NULL AND TRIM(pt.term) <> ''
             GROUP BY lower(trim(pt.term))
@@ -1404,23 +1406,24 @@ def _load_dismissal_signature(
             n = int(row["dismissed_author_count"] if isinstance(row, sqlite3.Row) else row[1] or 0)
             if term and n > 0:
                 topics[term] = n
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         # publication_topics absent on a fresh schema is fine.
-        pass
     try:
         rows = db.execute(
             """
             WITH dismissed AS (
-                SELECT DISTINCT lower(openalex_id) AS oid
+                SELECT DISTINCT lower(openalex_id) AS author_oid
                 FROM missing_author_feedback
                 WHERE signal_value < 0
                   AND created_at >= ?
                   AND COALESCE(TRIM(openalex_id), '') <> ''
             )
             SELECT lower(trim(p.journal)) AS venue_key,
-                   COUNT(DISTINCT d.oid) AS dismissed_author_count
+                   COUNT(DISTINCT d.author_oid) AS dismissed_author_count
             FROM dismissed d
-            JOIN publication_authors pa ON lower(pa.openalex_id) = d.oid
+            JOIN publication_authors pa ON lower(pa.openalex_id) = d.author_oid
             JOIN papers p ON p.id = pa.paper_id
             WHERE COALESCE(TRIM(p.journal), '') <> ''
             GROUP BY lower(trim(p.journal))
@@ -1435,8 +1438,9 @@ def _load_dismissal_signature(
             n = int(row["dismissed_author_count"] if isinstance(row, sqlite3.Row) else row[1] or 0)
             if venue and n > 0:
                 venues[venue] = n
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
     try:
         # Coauthors of dismissed authors. The self-join finds every
         # other author on the dismissed author's papers; we count
@@ -1448,7 +1452,7 @@ def _load_dismissal_signature(
         rows = db.execute(
             """
             WITH dismissed AS (
-                SELECT DISTINCT lower(openalex_id) AS oid
+                SELECT DISTINCT lower(openalex_id) AS author_oid
                 FROM missing_author_feedback
                 WHERE signal_value < 0
                   AND created_at >= ?
@@ -1457,10 +1461,10 @@ def _load_dismissal_signature(
             SELECT lower(trim(pa2.openalex_id)) AS coauthor_oid,
                    COUNT(DISTINCT pa.paper_id) AS shared_paper_count
             FROM dismissed d
-            JOIN publication_authors pa  ON lower(pa.openalex_id)  = d.oid
+            JOIN publication_authors pa  ON lower(pa.openalex_id)  = d.author_oid
             JOIN publication_authors pa2 ON pa2.paper_id = pa.paper_id
             WHERE COALESCE(TRIM(pa2.openalex_id), '') <> ''
-              AND lower(trim(pa2.openalex_id)) <> d.oid
+              AND lower(trim(pa2.openalex_id)) <> d.author_oid
             GROUP BY lower(trim(pa2.openalex_id))
             HAVING shared_paper_count >= 1
             ORDER BY shared_paper_count DESC, coauthor_oid ASC
@@ -1473,8 +1477,9 @@ def _load_dismissal_signature(
             n = int(row["shared_paper_count"] if isinstance(row, sqlite3.Row) else row[1] or 0)
             if oid and n > 0:
                 coauthors[oid] = n
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
     try:
         # Institutions reuse `publication_authors.institution` (already
         # populated by the OpenAlex enrichment path — see the schema
@@ -1485,16 +1490,16 @@ def _load_dismissal_signature(
         rows = db.execute(
             """
             WITH dismissed AS (
-                SELECT DISTINCT lower(openalex_id) AS oid
+                SELECT DISTINCT lower(openalex_id) AS author_oid
                 FROM missing_author_feedback
                 WHERE signal_value < 0
                   AND created_at >= ?
                   AND COALESCE(TRIM(openalex_id), '') <> ''
             )
             SELECT lower(trim(pa.institution)) AS institution_key,
-                   COUNT(DISTINCT d.oid) AS dismissed_author_count
+                   COUNT(DISTINCT d.author_oid) AS dismissed_author_count
             FROM dismissed d
-            JOIN publication_authors pa ON lower(pa.openalex_id) = d.oid
+            JOIN publication_authors pa ON lower(pa.openalex_id) = d.author_oid
             WHERE COALESCE(TRIM(pa.institution), '') <> ''
             GROUP BY lower(trim(pa.institution))
             HAVING dismissed_author_count >= 1
@@ -1508,8 +1513,9 @@ def _load_dismissal_signature(
             n = int(row["dismissed_author_count"] if isinstance(row, sqlite3.Row) else row[1] or 0)
             if inst and n > 0:
                 institutions[inst] = n
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
     return topics, venues, coauthors, institutions
 
 
@@ -1536,7 +1542,9 @@ def _candidate_top_institutions(
             """,
             (normalized, max(1, limit)),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return []
     out: list[str] = []
     for row in rows:
@@ -1622,18 +1630,6 @@ def _dismissal_overlap_penalty(
     return min(_DISMISSAL_PENALTY_CAP, penalty)
 
 
-def _build_prevalence_weights(counts: dict[str, float]) -> dict[str, float]:
-    """Map raw library topic/venue counts to log-normalized weights ∈ (0, 1].
-
-    Thin wrapper around `alma.core.scoring_math.log_prevalence_weights`,
-    kept for legacy call sites in this module. The shared helper is
-    sign-preserving (so paper-Discovery signed weights work on the same
-    code path); for the all-positive counts the author rail produces,
-    output is identical to the prior local implementation.
-    """
-    return log_prevalence_weights(counts)
-
-
 def _weighted_overlap_score(
     shared_terms: list[str],
     weights: dict[str, float],
@@ -1646,7 +1642,7 @@ def _weighted_overlap_score(
     `shared_terms` is the list of overlap terms returned by
     `_shared_topics_for_candidate` / `_shared_venues_for_candidate`
     (original-case strings). `weights` is the lowercased prevalence
-    dict from `_build_prevalence_weights`. Terms not in `weights`
+    dict from `log_prevalence_weights`. Terms not in `weights`
     fall back to `fallback` so a future helper that doesn't share
     casing conventions still contributes a reasonable signal
     instead of zero.
@@ -1688,11 +1684,11 @@ def _projected_author_signal_adjustment(
             "tag": 0.0,
         }
     topic = (
-        sum(float(projected.topic.get(term, 0.0)) for term in _candidate_projection_topics(db, oid))
+        sum(float(projected.topic.get(term, 0.0)) for term in _candidate_projection_terms(db, oid, "topic", limit=12))
         * _PROJECTED_AUTHOR_TOPIC_SCALE
     )
     venue = (
-        sum(float(projected.venue.get(venue, 0.0)) for venue in _candidate_projection_venues(db, oid))
+        sum(float(projected.venue.get(venue, 0.0)) for venue in _candidate_projection_terms(db, oid, "venue", limit=8))
         * _PROJECTED_AUTHOR_VENUE_SCALE
     )
     keyword = (
@@ -1717,52 +1713,44 @@ def _projected_author_signal_adjustment(
     return total, parts
 
 
-def _candidate_projection_topics(db: sqlite3.Connection, openalex_id: str, *, limit: int = 12) -> list[str]:
-    if not _cached_table_exists(db, "publication_topics") or not _cached_table_exists(
-        db, "publication_authors"
-    ):
+#: Where a candidate author's projection terms come from: the table, its paper
+#: id column and the text column counted (topics per paper, the paper's venue).
+_PROJECTION_TERM_SOURCES = {
+    "topic": ("publication_topics", "paper_id", "term"),
+    "venue": ("papers", "id", "journal"),
+}
+
+
+def _candidate_projection_terms(
+    db: sqlite3.Connection, openalex_id: str, kind: str, *, limit: int
+) -> list[str]:
+    """The author's most frequent topics or venues, lower-cased, by paper count.
+
+    ``kind`` is a key of :data:`_PROJECTION_TERM_SOURCES`. Ties break by the
+    term itself so the list is stable. A store without the tables has none.
+    """
+    table, paper_column, column = _PROJECTION_TERM_SOURCES[kind]
+    if not _cached_table_exists(db, table) or not _cached_table_exists(db, "publication_authors"):
         return []
     try:
         rows = db.execute(
-            """
-            SELECT lower(trim(pt.term)) AS term, COUNT(DISTINCT pt.paper_id) AS papers
-            FROM publication_topics pt
-            JOIN publication_authors pa ON pa.paper_id = pt.paper_id
+            f"""
+            SELECT lower(trim(src.{column})) AS term, COUNT(DISTINCT src.{paper_column}) AS papers
+            FROM {table} src
+            JOIN publication_authors pa ON pa.paper_id = src.{paper_column}
             WHERE lower(pa.openalex_id) = lower(trim(?))
-              AND COALESCE(TRIM(pt.term), '') <> ''
-            GROUP BY lower(trim(pt.term))
+              AND COALESCE(TRIM(src.{column}), '') <> ''
+            GROUP BY lower(trim(src.{column}))
             ORDER BY papers DESC, term ASC
             LIMIT ?
             """,
             (normalize_openalex_id(openalex_id), limit),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return []
     return [str(row["term"] or "").strip() for row in rows if str(row["term"] or "").strip()]
-
-
-def _candidate_projection_venues(db: sqlite3.Connection, openalex_id: str, *, limit: int = 8) -> list[str]:
-    if not _cached_table_exists(db, "papers") or not _cached_table_exists(
-        db, "publication_authors"
-    ):
-        return []
-    try:
-        rows = db.execute(
-            """
-            SELECT lower(trim(p.journal)) AS venue, COUNT(DISTINCT p.id) AS papers
-            FROM papers p
-            JOIN publication_authors pa ON pa.paper_id = p.id
-            WHERE lower(pa.openalex_id) = lower(trim(?))
-              AND COALESCE(TRIM(p.journal), '') <> ''
-            GROUP BY lower(trim(p.journal))
-            ORDER BY papers DESC, venue ASC
-            LIMIT ?
-            """,
-            (normalize_openalex_id(openalex_id), limit),
-        ).fetchall()
-    except sqlite3.OperationalError:
-        return []
-    return [str(row["venue"] or "").strip() for row in rows if str(row["venue"] or "").strip()]
 
 
 def _candidate_projection_keywords(db: sqlite3.Connection, openalex_id: str, *, limit: int = 12) -> list[str]:
@@ -1782,7 +1770,9 @@ def _candidate_projection_keywords(db: sqlite3.Connection, openalex_id: str, *, 
             """,
             (normalize_openalex_id(openalex_id),),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return []
     # Dedupe (order-preserving) + early-limit wrapper around the shared parser
     # (alma.core.keywords.parse_keywords). The parse logic is no longer duplicated
@@ -1820,7 +1810,9 @@ def _candidate_projection_tags(db: sqlite3.Connection, openalex_id: str, *, limi
             """,
             (normalize_openalex_id(openalex_id), limit),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return []
     return [str(row["tag_name"] or "").strip() for row in rows if str(row["tag_name"] or "").strip()]
 
@@ -1836,7 +1828,7 @@ def _shared_library_authors_for_candidates(
             f"""
             WITH {taste_papers_cte()},
             shared AS (
-                SELECT lower(trim(pa.openalex_id)) AS oid,
+                SELECT lower(trim(pa.openalex_id)) AS author_oid,
                        COALESCE(pa2.display_name, pa2.openalex_id, '') AS name,
                        COUNT(DISTINCT tp.id) AS shared_papers
                 FROM taste_papers tp
@@ -1845,19 +1837,21 @@ def _shared_library_authors_for_candidates(
                 WHERE lower(trim(pa.openalex_id)) {IN_ID_LIST}
                   AND lower(trim(pa2.openalex_id)) <> lower(trim(pa.openalex_id))
                   AND COALESCE(TRIM(COALESCE(pa2.display_name, pa2.openalex_id, '')), '') <> ''
-                GROUP BY oid, name
+                GROUP BY author_oid, name
             ),
             ranked AS (
-                SELECT oid, name, ROW_NUMBER() OVER (
-                    PARTITION BY oid ORDER BY shared_papers DESC, name ASC
+                SELECT author_oid, name, ROW_NUMBER() OVER (
+                    PARTITION BY author_oid ORDER BY shared_papers DESC, name ASC
                 ) AS rank
                 FROM shared
             )
-            SELECT oid, name FROM ranked WHERE rank <= 3 ORDER BY oid, rank
+            SELECT author_oid, name FROM ranked WHERE rank <= 3 ORDER BY author_oid, rank
             """,
             (id_list(openalex_ids),),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return {}
     out: dict[str, list[str]] = {}
     for oid, name in rows:
@@ -1919,7 +1913,9 @@ def _library_branch_centroids(db: sqlite3.Connection, buffer) -> list[tuple]:
               AND b.state = 'active'
             ORDER BY b.id
             """).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         rows = []
     regions: list[tuple] = []
     for row in rows:
@@ -2022,7 +2018,7 @@ def _semantic_similar_candidates(
     try:
         pairs = db.execute(
             f"""
-            SELECT lower(trim(pa.openalex_id)) AS oid, pa.paper_id AS paper_id
+            SELECT lower(trim(pa.openalex_id)) AS author_oid, pa.paper_id AS paper_id
             FROM publication_authors pa
             JOIN publication_embeddings pe ON pe.paper_id = pa.paper_id AND pe.model = ?
             JOIN papers p ON p.id = pa.paper_id
@@ -2031,11 +2027,13 @@ def _semantic_similar_candidates(
             """,
             (model,),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return []
     papers_of: dict[str, set[int]] = {}
     for row in pairs:
-        oid, index = row["oid"], buffer.rows.get(row["paper_id"])
+        oid, index = row["author_oid"], buffer.rows.get(row["paper_id"])
         if index is not None and oid not in exclude_ids:
             papers_of.setdefault(oid, set()).add(index)
     # Two vectors at least: one paper is a point, not an author's work. Sorted
@@ -2082,10 +2080,10 @@ def _semantic_similar_candidates(
         return []
     winners = [authors[i][0] for i in order]
     names = {
-        str(row["oid"]): str(row["name"] or "")
+        str(row["author_oid"]): str(row["name"] or "")
         for row in db.execute(
             f"""
-            SELECT lower(trim(openalex_id)) AS oid, COALESCE(MAX(display_name), '') AS name
+            SELECT lower(trim(openalex_id)) AS author_oid, COALESCE(MAX(display_name), '') AS name
             FROM publication_authors
             WHERE lower(trim(openalex_id)) {IN_ID_LIST}
             GROUP BY lower(trim(openalex_id))
@@ -2206,7 +2204,9 @@ def _cited_by_high_signal_candidates(
             """,
             (int(min_rating), max(limit * 3, 12)),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return []
 
     out: list[dict] = []
@@ -2414,7 +2414,9 @@ def _suggestion_inputs_stamp(db: sqlite3.Connection) -> tuple:
     ):
         try:
             parts.append(tuple(db.execute(sql).fetchone() or ()))
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
             parts.append(None)
     return tuple(parts)
 
@@ -2499,14 +2501,10 @@ def _compute_author_suggestions(
     # OpenAlex re-discovering A5041 in any bucket should NOT re-surface
     # them as a fresh suggestion. The alias table is small (one row
     # per merged alt) so this is a cheap UNION at request time.
-    try:
-        from alma.application.author_merge import list_all_alt_openalex_ids
+    # A missing alias table reads as no merges inside list_all_alt_openalex_ids.
+    from alma.application.author_merge import list_all_alt_openalex_ids
 
-        followed_ids = followed_ids | list_all_alt_openalex_ids(db)
-    except Exception:
-        # Alias table missing on a fresh schema is fine — no merges
-        # have happened yet, so nothing to add.
-        pass
+    followed_ids = followed_ids | list_all_alt_openalex_ids(db)
 
     # ORCID-based defense in depth. The OpenAlex-ID UNION above only
     # filters candidates whose alias was already discovered via
@@ -2555,8 +2553,8 @@ def _compute_author_suggestions(
     # is kept because the existing helpers
     # (`_shared_topics_for_candidate`, `_sample_titles_...`) take a
     # set whitelist; the weights dict drives the scoring formula.
-    library_topic_weights = _build_prevalence_weights(_top_topics_for_library(db, limit=12))
-    library_venue_weights = _build_prevalence_weights(_top_venues_for_library(db, limit=8))
+    library_topic_weights = log_prevalence_weights(_top_topics_for_library(db, limit=12))
+    library_venue_weights = log_prevalence_weights(_top_venues_for_library(db, limit=8))
     library_topics = set(library_topic_weights.keys())
     library_venues = set(library_venue_weights.keys())
     # Author ranking uses the structured feedback profile. Paper-to-paper
@@ -2652,7 +2650,9 @@ def _compute_author_suggestions(
             """,
             (current_year - 3, current_year - 3, max(limit * 4, 12)),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         library_rows = []
 
     for row in library_rows:
@@ -2696,7 +2696,7 @@ def _compute_author_suggestions(
         # points, sharing your #30 gets ~2. Multipliers were 5/4 for
         # equal-weight counting; bumped to 8/6 so a top-topic match
         # is materially MORE valuable than under the old scheme, not
-        # just a redistribution. See `_build_prevalence_weights`.
+        # just a redistribution. See `log_prevalence_weights`.
         score = min(
             _MAX_SUGGESTION_SCORE,
             (weighted_contribution * 24.0)
@@ -2836,7 +2836,9 @@ def _compute_author_suggestions(
                     (current_year - 3, max(limit * 6, 18)),
                 ).fetchall()
                 adjacent_rows.extend(dict(row) for row in rows)
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
             adjacent_rows = []
 
     if len(adjacent_rows) < max(limit * 2, 12):
@@ -2887,7 +2889,9 @@ def _compute_author_suggestions(
                 (current_year - 3, max(limit * 6, 18)),
             ).fetchall()
             adjacent_rows.extend(dict(row) for row in rows)
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
             adjacent_rows = []
 
     adjacent_coauthors = _shared_library_authors_for_candidates(
@@ -3348,7 +3352,9 @@ def _annotate_duplicate_suggestions(db: sqlite3.Connection, suggestions: list[di
             WHERE COALESCE(a.status, 'active') = 'active' AND TRIM(COALESCE(a.name, '')) <> ''
             """
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         rows = []
     # OpenAlex ids the user marked "not a duplicate" — never re-flag them, so they
     # stay in the normal follow rail.
@@ -3358,7 +3364,9 @@ def _annotate_duplicate_suggestions(db: sqlite3.Connection, suggestions: list[di
             for r in db.execute("SELECT openalex_id FROM author_suggestion_not_duplicate").fetchall()
             if r[0]
         }
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         not_dup = set()
     blocks: dict[str, list[dict]] = {}
     for r in rows:
@@ -3441,8 +3449,10 @@ def _diversify_final(
 
 # A paper nothing depends on: a plain corpus row with no membership, no opinion,
 # no organisation and no group hanging off it. Deleting a row cascades to every
-# table below, so each one is a thing the user would lose (alias `p`).
-_PAPER_IS_DISPOSABLE_SQL = """
+# table below, so each one is a thing the user would lose (alias `p`). A skip
+# claims no paper: a paper whose only event is a skip is
+# disposable, but `delete_author` keeps it LIGHT as the skip's anchor.
+_PAPER_IS_DISPOSABLE_SQL = f"""
     p.status = 'tracked'
     AND COALESCE(p.rating, 0) = 0
     AND COALESCE(TRIM(p.reading_status), '') = ''
@@ -3462,6 +3472,7 @@ _PAPER_IS_DISPOSABLE_SQL = """
     AND NOT EXISTS (
         SELECT 1 FROM feedback_events x
         WHERE x.entity_type IN ('publication', 'paper') AND x.entity_id = p.id
+          AND x.event_type <> '{SKIP_EVENT}'
     )
     AND NOT EXISTS (
         SELECT 1 FROM papers child
@@ -3477,7 +3488,10 @@ def delete_author(db: sqlite3.Connection, author_id: str) -> dict | None:
     depends on: no other author in the corpus, and no trace of the user. Anything
     the user touched survives with its authorship intact, because D3 forbids
     hard-deleting those rows and a cascade from `papers` would take collections,
-    tags, PDFs and verdicts with them.
+    tags, PDFs and verdicts with them. A paper whose only event is a skip is
+    not deleted but demoted to LIGHT (``paper_tiers.demote_to_light``): the
+    skip's negative signal is a place in embedding space, so its row and vector
+    stay as the anchor.
 
     Side effects: drops the follow and the author monitor, which have no foreign
     key and would otherwise outlive the author as a ghost Feed monitor, and
@@ -3492,10 +3506,11 @@ def delete_author(db: sqlite3.Connection, author_id: str) -> dict | None:
         return None
     openalex_id = str((row["openalex_id"] if isinstance(row, sqlite3.Row) else "") or "").strip()
     if openalex_id:
-        db.execute(
-            f"""
-            DELETE FROM papers WHERE id IN (
-                SELECT p.id
+        disposable = [
+            str(r[0])
+            for r in db.execute(
+                f"""
+                SELECT DISTINCT p.id
                 FROM publication_authors pa
                 JOIN papers p ON p.id = pa.paper_id
                 WHERE lower(pa.openalex_id) = lower(?)
@@ -3506,10 +3521,29 @@ def delete_author(db: sqlite3.Connection, author_id: str) -> dict | None:
                       JOIN authors a2 ON lower(a2.openalex_id) = lower(pa2.openalex_id)
                       WHERE pa2.paper_id = pa.paper_id AND a2.id != ?
                   )
+                """,
+                (openalex_id, author_id),
+            ).fetchall()
+        ]
+        # A skipped paper stays, LIGHT, as its skip's anchor; the rest are deleted.
+        anchors: set[str] = set()
+        if disposable:
+            anchors = {
+                str(r[0])
+                for r in db.execute(
+                    f"SELECT DISTINCT entity_id FROM feedback_events "
+                    f"WHERE event_type = ? AND entity_type IN ('publication', 'paper') "
+                    f"AND entity_id IN ({','.join('?' for _ in disposable)})",
+                    (SKIP_EVENT, *disposable),
+                ).fetchall()
+            }
+        demote_to_light(db, sorted(anchors))
+        deleted = [pid for pid in disposable if pid not in anchors]
+        if deleted:
+            db.execute(
+                f"DELETE FROM papers WHERE id IN ({','.join('?' for _ in deleted)})",
+                deleted,
             )
-            """,
-            (openalex_id, author_id),
-        )
 
         # Record the hard suppression BEFORE removing the author row —
         # `missing_author_feedback` is keyed only by openalex_id so it
@@ -3552,7 +3586,6 @@ def seed_thin_suggestion_authors(
     window: int = SUGGESTION_REVIEW_WINDOW,
     max_seeds: int | None = None,
     ctx: object | None = None,
-    is_cancellation_requested: Callable[[], bool] | None = None,
 ) -> dict:
     """Give every under-covered suggested author enough corpus to be visible.
 
@@ -3579,22 +3612,17 @@ def seed_thin_suggestion_authors(
     `SUGGESTION_REVIEW_WINDOW`, matching the Health counter); `max_seeds` bounds
     how many under-covered authors are actually fetched for in one run. Keeping
     them separate is what lets a small auto chunk converge — see
-    `SUGGESTION_REVIEW_WINDOW`.
+    `SUGGESTION_REVIEW_WINDOW`. When ``ctx`` names a job, a cancel of that job
+    lands between authors.
     """
     from alma.api.deps import open_db_connection
+    from alma.api.scheduler import is_cancellation_requested
     from alma.application.author_backfill import (
         SEED_TARGET_PAPERS,
         count_local_papers_for_author,
         seed_papers_for_author,
     )
     from alma.application.ingest import job_id_of
-
-    def _log(step: str, message: str, **progress) -> None:
-        if ctx is not None:
-            try:
-                ctx.log_step(step, message=message, **progress)
-            except Exception:
-                logger.debug("seed_thin_suggestion_authors log failed on %s", step, exc_info=True)
 
     summary = {
         "considered": 0,
@@ -3631,35 +3659,39 @@ def seed_thin_suggestion_authors(
         if budget < len(thin):
             summary["deferred"] = len(thin) - budget
             thin = thin[:budget]
-        _log(
+        log_job_step(
+            ctx,
             "seed_scan",
             f"{summary['thin']} of {len(suggestions)} suggestions are under-covered"
             + (f" · {summary['deferred']} deferred to a later run" if summary["deferred"] else ""),
         )
 
         attempted = 0
+        # The run's Activity job, if any: its cancel flag is read between authors.
+        job_id = job_id_of(ctx)
         for index, (openalex_id, name) in enumerate(thin, start=1):
             # Each author costs an OpenAlex works page,
             # so Cancel must land between authors rather than after the batch.
-            if is_cancellation_requested is not None and is_cancellation_requested():
+            if job_id and is_cancellation_requested(job_id):
                 summary["cancelled"] = True
                 summary["deferred"] += len(thin) - index + 1
-                _log("seed_cancelled", f"Cancelled after {index - 1} of {len(thin)} authors")
+                log_job_step(ctx, "seed_cancelled", f"Cancelled after {index - 1} of {len(thin)} authors")
                 break
             attempted += 1
             try:
                 result = seed_papers_for_author(conn, openalex_id, parent_job_id=job_id_of(ctx))
-            except Exception as exc:  # noqa: BLE001 — one author must not sink the batch
+            except Exception as exc:  # one author must not sink the batch
                 logger.warning("suggestion seed failed for %s (%s): %s", name, openalex_id, exc)
                 summary["failures"] += 1
-                _log("seed_failed", f"{name}: {type(exc).__name__}: {exc}")
+                log_job_step(ctx, "seed_failed", f"{name}: {type(exc).__name__}: {exc}")
                 continue
             landed = int(result.get("papers_landed") or 0)
             if landed:
                 summary["seeded"] += 1
                 summary["papers_landed"] += landed
                 summary["s2_requested"] += int(result.get("s2_requested") or 0)
-            _log(
+            log_job_step(
+                ctx,
                 "seed_author",
                 f"{name}: {landed} paper(s) landed",
                 processed=index,

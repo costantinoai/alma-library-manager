@@ -3,9 +3,11 @@
 Consolidates common utilities previously duplicated across route files.
 """
 
+import itertools
 import json
 import logging
 import sqlite3
+from collections.abc import Callable
 from typing import Any
 
 from fastapi import HTTPException, status
@@ -64,20 +66,6 @@ def row_to_paper_response(row: sqlite3.Row) -> PaperResponse:
     return PaperResponse(**data)
 
 
-def json_loads(value: Any) -> Any:
-    """Safely parse a JSON string, returning the value unchanged on failure."""
-    if value is None:
-        return None
-    if isinstance(value, (dict, list)):
-        return value
-    if not isinstance(value, str):
-        return None
-    try:
-        return json.loads(value)
-    except Exception:
-        return None
-
-
 def normalize_topic_term(term: str) -> str:
     """Normalize a topic term by collapsing whitespace."""
     return " ".join((term or "").strip().split())
@@ -115,36 +103,32 @@ async def stage_pdf_upload(request: Any):
     return staged
 
 
-class ActivityJobContext:
-    """Minimal scheduler-backed progress logger with ``OperationContext`` parity."""
+def phase_progress(job_id: str, total: int) -> Callable[..., None]:
+    """A progress reporter for a job that runs ``total`` numbered phases.
 
-    def __init__(self, job_id: str):
-        self.job_id = str(job_id or "").strip()
+    Each call marks the next phase done: the job's status row shows
+    ``processed=phase`` of ``total`` with the message, and Activity gets one
+    log line with the step name and its data.
 
-    def log_step(
-        self,
-        step: str,
-        message: str,
-        *,
-        data: dict[str, Any] | None = None,
-        processed: int | None = None,
-        total: int | None = None,
-        level: str = "INFO",
-    ) -> None:
-        """Persist progress into Activity for background jobs.
+    Parameters
+    ----------
+    job_id : str
+        The background job to report on.
+    total : int
+        How many phases the job runs.
 
-        ``level`` marks a step that went wrong but did not end the job (a
-        source that was down, a candidate that was rejected) so it stands out
-        in the Activity log without failing the operation.
-        """
-        if not self.job_id:
-            return
-        from alma.api.scheduler import add_job_log, set_job_status
+    Returns
+    -------
+    callable
+        ``report(step, message, data=None)``.
+    """
+    from alma.api.scheduler import add_job_log, set_job_status
 
-        payload: dict[str, Any] = {"message": message}
-        if processed is not None:
-            payload["processed"] = processed
-        if total is not None:
-            payload["total"] = total
-        set_job_status(self.job_id, **payload)
-        add_job_log(self.job_id, message, level=level, step=step, data=data)
+    phases = itertools.count(1)
+
+    def report(step: str, message: str, data: dict[str, Any] | None = None) -> None:
+        phase = next(phases)
+        set_job_status(job_id, status="running", processed=phase, total=total, message=message)
+        add_job_log(job_id, message, step=step, data=data)
+
+    return report

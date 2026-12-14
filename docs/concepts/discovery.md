@@ -176,27 +176,21 @@ The hybrid scorer combines (default weights configurable):
 
 * **Source relevance** — how strong was the signal that produced the
   candidate (high for related-works, lower for broad topic search).
-* **Topic score** — overlap between the candidate's topics and your
-  preferred topics.
 * **Text similarity** — semantic (SPECTER2 cosine if available) +
   lexical fallback (TF-IDF + character n-grams + scholarly term
   overlap).
-* **Author affinity** — has the candidate's author appeared in your
-  Library or follow list? Affinity weights use **log-prevalence**
-  (`log(1 + count) / max_log`) for authors, topics, and journals
-  alike, so a single dominant author can't crowd the long tail down
-  to noise. Co-authors that appear on a handful of saved papers
-  still register as "this is someone you've worked with."
 * **Journal affinity** — does the candidate's venue appear often in
-  your Library?
+  your Library? Venue weights use **log-prevalence**
+  (`log(1 + count) / max_log`), so a single dominant venue can't crowd
+  the long tail down to noise.
 * **Recency boost** — newer papers get a small boost. The boost
   reads `year` first, then falls back to parsing `publication_date`
   so corpus-rehydrated papers (where `publication_date` was filled
   but `year` may not be) still surface here. This is intentional —
   Discovery is a place to find recent-but-not-yet-monitored work,
   complementing what the Feed already shows. The reading falls linearly
-  from 1 for this year's papers to 0 at `limits.recency_window_years`
-  (default 10), and its default weight is 0.05. The 2026-09 fit had set it
+  from 1 for this year's papers to 0 at `scoring.RECENCY_WINDOW_YEARS`
+  (10 years), and its default weight is 0.05. The 2026-09 fit had set it
   to 0, because the papers you rejected came from Feed and Discovery, which
   show new papers. On papers you found without ALMa, 0.05 costs no
   measurable recall and puts about 16 % papers from the last two years in
@@ -209,13 +203,13 @@ The hybrid scorer combines (default weights configurable):
   to papers you've liked, loved, disliked, or removed. The
   signal propagates through the paper itself, its authors and
   co-authors, topics, venue, keywords, and tags.
-* **Preference affinity** — distance from your `preference_profiles`
-  centroid.
+* **Preference affinity** — how much the candidate's topics and authors
+  carry your verdicts on the papers you judged, each paper counted once.
 
-The ten families the ranker weighs are assembled from these measurements —
+The eight families the ranker weighs are assembled from these measurements —
 `semantic` and `lexical` split the text similarity, `citation` folds in the
 citation-fabric strengths below, and `retrieval` folds in multi-source
-agreement. See [scoring formulas](../reference/scoring.md#one-ranker-ten-families).
+agreement. See [scoring formulas](../reference/scoring.md#one-ranker-eight-families).
 
 The **citation-fabric** signals reward candidates that share citation structure
 with the papers you've saved or loved:
@@ -301,7 +295,7 @@ branch outcome data for auto-weighting. A branch has:
 * Core and explore topics used to construct branch-specific external
   searches.
 * Representative seed papers.
-* Manual control state (`pin`, `boost`, `mute`) plus an `auto_weight`
+* Manual control state (`pin`, `mute`) plus an `auto_weight`
   when enough branch-attributed outcomes exist.
 
 Every active branch keeps its two best cards in a deck. Most reach it on their
@@ -310,7 +304,7 @@ card, because the ranked selection left them out. Their scores do not change.
 A branch with no card is listed under **Lens performance** with the stage that
 lost it, and the **Branches** chip there shows how many reached the deck.
 
-The Branch Studio UI lets you pin / mute / boost a branch. Those
+The Branch Studio UI lets you pin or mute a branch. Those
 controls affect branch-specific external retrieval budget on the next
 lens refresh. Branch membership is stored and survives a refresh (see
 below), but branches are not yet the hierarchical interest tree described
@@ -319,7 +313,7 @@ still depends on enough recommendations being persisted with `branch_id`.
 
 #### How branches are built
 
-`_build_seed_branches` runs at a build, which is not every refresh:
+`resolve_lens_branches` builds the branches at a build, which is not every refresh:
 
 1. **Cluster the seeds.** When ≥ 4 of the lens's seed papers carry a
    SPECTER2 vector, they are reduced with UMAP and clustered with
@@ -391,8 +385,8 @@ of its built members do. That second figure catches a new topic.
 A rebuild keeps an identity under the D26 rule: strong, unambiguous
 one-to-one overlap of at least 70%, which keeps its history and outcomes.
 Every other old branch retires as `split`, `merged` or `replaced`, with
-its successors in `successor_ids`, and its successor starts cold. A pin,
-boost or mute is an instruction and not learned taste, so it follows the
+its successors in `successor_ids`, and its successor starts cold. A pin
+or mute is an instruction and not learned taste, so it follows the
 majority of the branch's papers. If no branch holds that majority, the
 control is dropped and reported. Activity carries the whole report, as
 the refresh job's message and `branch_structure` result.
@@ -425,9 +419,9 @@ its save / negative-action history (`_compute_branch_auto_weight`):
 
 The auto_weight is the proportional share each active branch gets
 of the external lane's per-refresh candidate budget — strong
-branches get more API queries, weak ones get fewer. Pin and boost
-are **floors** on top: pinned branches get at least 1.65×, boosted
-at least 1.3×, regardless of auto_weight.
+branches get more API queries, weak ones get fewer. A pinned branch
+sorts first, so it passes the active-branch cut ahead of normal ones,
+and the auto lifecycle below leaves it alone.
 
 Two safety floors prevent self-fulfilling weakness:
 
@@ -448,7 +442,7 @@ system intervenes automatically before the next refresh:
 | 0.55 < x ≤ 0.65 | **Rotated.** Branch keeps the same seed set (and its accumulated calibration history), but its `core_topics` and `explore_topics` are *swapped* for the next refresh. The system probes the explore-angle while the core angle has been accumulating dismisses. The label updates to reflect what the branch is actually probing. If the rotation pulls saves, auto_weight rises and the rotation reverses on the refresh after — fully self-correcting. |
 | ≤ 0.55 | **Auto-muted.** The branch stops its normal retrieval but keeps probing: one explore query and a quarter of its vector share, so it can still earn the verdicts that let it recover. Probing guarantees retrieval, not a visible card. A branch you mute by hand never probes. |
 
-User-set pin and boost take precedence over both rotate and
+A user-set pin takes precedence over both rotate and
 auto-mute — once you've explicitly endorsed a branch, the system
 defers to you. User-set mute is preserved.
 

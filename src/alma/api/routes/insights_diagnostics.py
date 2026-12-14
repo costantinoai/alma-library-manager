@@ -11,7 +11,7 @@ from collections import defaultdict
 from datetime import timedelta
 from typing import Any
 
-from fastapi import Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from alma.ai.graph_versions import INSIGHTS_LOGIC_VERSION, with_version
 from alma.api.deps import get_current_user, get_db
@@ -31,7 +31,6 @@ from alma.api.routes.insights import (
     _build_refresh_trend,
     _library_workflow_snapshot,
     _load_recent_operations,
-    router,
 )
 from alma.application import materialized_views as mv
 from alma.application.diagnostics_stats import (
@@ -43,8 +42,17 @@ from alma.application.recommendation_outcomes import (
     count_outcomes,
 )
 from alma.core.scoring_math import safe_div
-from alma.core.sql_helpers import standalone_paper_sql, table_exists
+from alma.core.sql_helpers import is_missing_table, standalone_paper_sql, table_exists
 from alma.core.time import utcnow
+from alma.core.utils import float_or_none, int_or_none
+from alma.discovery.defaults import read_discovery_settings
+
+# The diagnostics endpoints, mounted under the Insights prefix in ``api/app.py``.
+router = APIRouter(
+    tags=["insights"],
+    dependencies=[Depends(get_current_user)],
+    responses={401: {"description": "Unauthorized"}},
+)
 
 # ── Section keys ----------------------------------------------------------
 
@@ -163,7 +171,9 @@ def _fetch_branch_source_mix(db: sqlite3.Connection) -> dict[str, list[dict[str,
                 COALESCE(NULLIF(r.source_type, ''), 'unknown')
             """
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return {}
     by_branch: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
@@ -181,20 +191,6 @@ def _fetch_branch_source_mix(db: sqlite3.Connection) -> dict[str, list[dict[str,
     for mix in by_branch.values():
         mix.sort(key=lambda item: (-int(item["count"]), str(item["source_type"])))
     return by_branch
-
-
-def _safe_int(value: Any) -> int:
-    try:
-        return int(value or 0)
-    except (TypeError, ValueError):
-        return 0
-
-
-def _safe_float(value: Any) -> float:
-    try:
-        return float(value or 0.0)
-    except (TypeError, ValueError):
-        return 0.0
 
 
 # ── Section: feed ---------------------------------------------------------
@@ -233,10 +229,10 @@ def _build_diag_feed(db: sqlite3.Connection) -> dict[str, Any]:
                 "job_id": op["job_id"],
                 "status": op["status"],
                 "finished_at": op.get("finished_at") or op.get("updated_at"),
-                "items_created": _safe_int(result.get("items_created")),
-                "papers_found": _safe_int(result.get("papers_found")),
-                "monitors_total": _safe_int(result.get("monitors_total")),
-                "monitors_degraded": _safe_int(result.get("monitors_degraded")),
+                "items_created": (int_or_none(result.get("items_created")) or 0),
+                "papers_found": (int_or_none(result.get("papers_found")) or 0),
+                "monitors_total": (int_or_none(result.get("monitors_total")) or 0),
+                "monitors_degraded": (int_or_none(result.get("monitors_degraded")) or 0),
             }
         )
 
@@ -298,8 +294,8 @@ def _build_diag_discovery(db: sqlite3.Connection) -> dict[str, Any]:
                 "job_id": op["job_id"],
                 "status": op["status"],
                 "finished_at": op.get("finished_at") or op.get("updated_at"),
-                "new_recommendations": _safe_int(result.get("new_recommendations")),
-                "total_recommendations": _safe_int(result.get("total_recommendations")),
+                "new_recommendations": (int_or_none(result.get("new_recommendations")) or 0),
+                "total_recommendations": (int_or_none(result.get("total_recommendations")) or 0),
             }
         )
 
@@ -403,7 +399,7 @@ def _build_diag_discovery(db: sqlite3.Connection) -> dict[str, Any]:
             mix_key = branch_id or branch_label
             source_mix = (source_mix_by_branch.get(mix_key) or [])[:4]
 
-            # I-25: prescriptive "boost"/"cool" verdicts must clear an uncertainty
+            # I-25: prescriptive "pin"/"cool" verdicts must clear an uncertainty
             # bar, not fire at 3-4 outcomes. We require a sufficient sample AND the
             # conservative Wilson bound (not the point estimate) to clear the
             # threshold, and we state the numerator/denominator as the evidence.
@@ -418,7 +414,7 @@ def _build_diag_discovery(db: sqlite3.Connection) -> dict[str, Any]:
             elif positive_est.confidently_above(0.28) and recent_share >= 0.35:
                 quality_state = "strong"
                 tuning_hint = (
-                    f"Boost this branch — {liked + saved}/{count} positive and recent."
+                    f"Pin this branch — {liked + saved}/{count} positive and recent."
                 )
             elif not positive_est.sufficient and positive_est.rate >= 0.34:
                 # Promising point estimate but too thin for a prescriptive call;
@@ -489,9 +485,7 @@ def _build_diag_discovery(db: sqlite3.Connection) -> dict[str, Any]:
 
 
 def _build_diag_ai(db: sqlite3.Connection) -> dict[str, Any]:
-    from alma.application import discovery as discovery_app
-
-    discovery_settings = discovery_app.read_settings(db)
+    discovery_settings = read_discovery_settings(db)
     return _build_ai_snapshot(db, discovery_settings=discovery_settings)
 
 
@@ -526,10 +520,8 @@ def _stored_section(db: sqlite3.Connection, section: str) -> dict[str, Any]:
 
 def _build_diag_operational(db: sqlite3.Connection) -> dict[str, Any]:
     """Derive operational health from prerequisites refreshed by the worker."""
-    from alma.application import discovery as discovery_app
-
     monitors = _list_monitors(db)
-    discovery_settings = discovery_app.read_settings(db)
+    discovery_settings = read_discovery_settings(db)
     ai_payload = _stored_section(db, "ai")
     authors_payload = _stored_section(db, "authors")
 
@@ -617,13 +609,13 @@ def _build_diag_evaluation(db: sqlite3.Connection) -> dict[str, Any]:
     operational_payload = _stored_section(db, "operational")
 
     feed_summary = feed_payload.get("summary") or {}
-    total_monitors = _safe_int(feed_summary.get("total_monitors"))
-    ready_count = _safe_int(feed_summary.get("ready_monitors"))
-    degraded_count = _safe_int(feed_summary.get("degraded_monitors"))
+    total_monitors = (int_or_none(feed_summary.get("total_monitors")) or 0)
+    ready_count = (int_or_none(feed_summary.get("ready_monitors")) or 0)
+    degraded_count = (int_or_none(feed_summary.get("degraded_monitors")) or 0)
     ready_ratio = safe_div(ready_count, total_monitors or 1)
     # I-26: population-wide yield, computed in `_build_diag_feed` over EVERY
     # monitor (not the 20-row UI slice this section used to re-average).
-    avg_monitor_yield = _safe_float(feed_summary.get("avg_yield_rate"))
+    avg_monitor_yield = (float_or_none(feed_summary.get("avg_yield_rate")) or 0.0)
     feed_score = max(
         0,
         min(
@@ -637,10 +629,10 @@ def _build_diag_evaluation(db: sqlite3.Connection) -> dict[str, Any]:
 
     source_quality = discovery_payload.get("source_quality") or []
     branch_quality = discovery_payload.get("branch_quality") or []
-    total_source_count = sum(_safe_int(item.get("count")) for item in source_quality)
-    total_source_liked = sum(_safe_int(item.get("liked")) for item in source_quality)
+    total_source_count = sum((int_or_none(item.get("count")) or 0) for item in source_quality)
+    total_source_liked = sum((int_or_none(item.get("liked")) or 0) for item in source_quality)
     total_source_dismissed = sum(
-        _safe_int(item.get("dismissed")) for item in source_quality
+        (int_or_none(item.get("dismissed")) or 0) for item in source_quality
     )
     total_source_engaged = total_source_liked + total_source_dismissed
     discovery_score = max(
@@ -662,7 +654,7 @@ def _build_diag_evaluation(db: sqlite3.Connection) -> dict[str, Any]:
     )
 
     active_branch_rows = [
-        item for item in branch_quality if _safe_int(item.get("count")) > 0
+        item for item in branch_quality if (int_or_none(item.get("count")) or 0) > 0
     ]
     branch_score = max(
         0,
@@ -673,7 +665,7 @@ def _build_diag_evaluation(db: sqlite3.Connection) -> dict[str, Any]:
                     (
                         safe_div(
                             sum(
-                                _safe_float(item.get("positive_rate"))
+                                (float_or_none(item.get("positive_rate")) or 0.0)
                                 for item in active_branch_rows
                             ),
                             max(1, len(active_branch_rows)),
@@ -683,7 +675,7 @@ def _build_diag_evaluation(db: sqlite3.Connection) -> dict[str, Any]:
                     + (
                         safe_div(
                             sum(
-                                _safe_float(item.get("recent_share"))
+                                (float_or_none(item.get("recent_share")) or 0.0)
                                 for item in active_branch_rows
                             ),
                             max(1, len(active_branch_rows)),
@@ -693,7 +685,7 @@ def _build_diag_evaluation(db: sqlite3.Connection) -> dict[str, Any]:
                     + (
                         safe_div(
                             sum(
-                                min(_safe_int(item.get("unique_sources")), 3) / 3.0
+                                min((int_or_none(item.get("unique_sources")) or 0), 3) / 3.0
                                 for item in active_branch_rows
                             ),
                             max(1, len(active_branch_rows)),
@@ -703,7 +695,7 @@ def _build_diag_evaluation(db: sqlite3.Connection) -> dict[str, Any]:
                     + (
                         safe_div(
                             sum(
-                                (1.0 - _safe_float(item.get("dismiss_rate")))
+                                (1.0 - (float_or_none(item.get("dismiss_rate")) or 0.0))
                                 for item in active_branch_rows
                             ),
                             max(1, len(active_branch_rows)),
@@ -717,9 +709,9 @@ def _build_diag_evaluation(db: sqlite3.Connection) -> dict[str, Any]:
     )
 
     workflow_snapshot = _library_workflow_snapshot(db)
-    workflow_total = _safe_int(workflow_snapshot.get("total_library"))
-    reading_count = _safe_int(workflow_snapshot.get("reading_count"))
-    done_count = _safe_int(workflow_snapshot.get("done_count"))
+    workflow_total = (int_or_none(workflow_snapshot.get("total_library")) or 0)
+    reading_count = (int_or_none(workflow_snapshot.get("reading_count")) or 0)
+    done_count = (int_or_none(workflow_snapshot.get("done_count")) or 0)
     # D2/I-22: a save is NOT a reading chore, so reading/done are OPT-IN activity,
     # never a backlog to grade. The old 0–100 "workflow score" turned an unread
     # library red (e.g. 17/100) — exactly the obligation D2 removed. Report the
@@ -757,12 +749,12 @@ def _build_diag_evaluation(db: sqlite3.Connection) -> dict[str, Any]:
     ]
 
     authors_summary = authors_payload.get("summary") or {}
-    tracked_authors = max(1, _safe_int(authors_summary.get("tracked_authors")))
-    ready_tracked = _safe_int(authors_summary.get("ready_tracked"))
-    bridge_gap_count = _safe_int(authors_summary.get("bridge_gap_count"))
-    stale_backfills = _safe_int(authors_summary.get("stale_backfills"))
-    thin_backfills = _safe_int(authors_summary.get("thin_backfills"))
-    pending_backfills = _safe_int(authors_summary.get("pending_backfills"))
+    tracked_authors = max(1, (int_or_none(authors_summary.get("tracked_authors")) or 0))
+    ready_tracked = (int_or_none(authors_summary.get("ready_tracked")) or 0)
+    bridge_gap_count = (int_or_none(authors_summary.get("bridge_gap_count")) or 0)
+    stale_backfills = (int_or_none(authors_summary.get("stale_backfills")) or 0)
+    thin_backfills = (int_or_none(authors_summary.get("thin_backfills")) or 0)
+    pending_backfills = (int_or_none(authors_summary.get("pending_backfills")) or 0)
     authors_score = max(
         0,
         min(
@@ -788,11 +780,11 @@ def _build_diag_evaluation(db: sqlite3.Connection) -> dict[str, Any]:
             100,
             round(
                 (
-                    (min(_safe_int(feedback_summary.get("week_interactions")) / 10.0, 1.0) * 0.40)
-                    + (min(_safe_int(feedback_summary.get("source_diversity_7d")) / 4.0, 1.0) * 0.15)
-                    + (min(_safe_int(feedback_summary.get("topic_coverage")) / 8.0, 1.0) * 0.15)
+                    (min((int_or_none(feedback_summary.get("week_interactions")) or 0) / 10.0, 1.0) * 0.40)
+                    + (min((int_or_none(feedback_summary.get("source_diversity_7d")) or 0) / 4.0, 1.0) * 0.15)
+                    + (min((int_or_none(feedback_summary.get("topic_coverage")) or 0) / 8.0, 1.0) * 0.15)
                     + (
-                        min(_safe_float(feedback_summary.get("recommendation_engagement_rate")) / 0.45, 1.0)
+                        min((float_or_none(feedback_summary.get("recommendation_engagement_rate")) or 0.0) / 0.45, 1.0)
                         * 0.30
                     )
                 )
@@ -807,16 +799,16 @@ def _build_diag_evaluation(db: sqlite3.Connection) -> dict[str, Any]:
     # each with its own population so the UI can mark "insufficient data" per
     # measure. These describe the AI retrieval substrate; they are NOT graded.
     ai_summary = ai_payload.get("summary") or {}
-    ai_total_papers = _safe_int(ai_summary.get("total_papers"))
-    ai_up_to_date = _safe_int(ai_summary.get("up_to_date_embeddings"))
-    ai_stale = _safe_int(ai_summary.get("stale_embeddings"))
+    ai_total_papers = (int_or_none(ai_summary.get("total_papers")) or 0)
+    ai_up_to_date = (int_or_none(ai_summary.get("up_to_date_embeddings")) or 0)
+    ai_stale = (int_or_none(ai_summary.get("stale_embeddings")) or 0)
     ai_embedded = ai_up_to_date + ai_stale
-    ai_recent_analyzed = _safe_int(ai_summary.get("recent_recommendations_analyzed"))
+    ai_recent_analyzed = (int_or_none(ai_summary.get("recent_recommendations_analyzed")) or 0)
     ai_measures: list[dict[str, Any]] = [
         {
             "key": "embedding_coverage",
             "label": "Embedding coverage",
-            "value": round(_safe_float(ai_summary.get("embedding_coverage_pct")), 1),
+            "value": round((float_or_none(ai_summary.get("embedding_coverage_pct")) or 0.0), 1),
             "unit": "%",
             "sample_size": ai_total_papers,
             "sufficient": ai_total_papers > 0,
@@ -834,7 +826,7 @@ def _build_diag_evaluation(db: sqlite3.Connection) -> dict[str, Any]:
         {
             "key": "avg_text_similarity",
             "label": "Avg retrieval similarity",
-            "value": round(_safe_float(ai_summary.get("avg_text_similarity")), 3),
+            "value": round((float_or_none(ai_summary.get("avg_text_similarity")) or 0.0), 3),
             "unit": "",
             "sample_size": ai_recent_analyzed,
             "sufficient": ai_recent_analyzed >= MIN_RATE_SAMPLE,
@@ -850,14 +842,14 @@ def _build_diag_evaluation(db: sqlite3.Connection) -> dict[str, Any]:
             round(
                 (
                     (
-                        (1.0 - safe_div(_safe_int(operational_summary.get("critical_count")), 3))
+                        (1.0 - safe_div((int_or_none(operational_summary.get("critical_count")) or 0), 3))
                         * 0.45
                     )
                     + (
-                        (1.0 - safe_div(_safe_int(operational_summary.get("warning_count")), 6))
+                        (1.0 - safe_div((int_or_none(operational_summary.get("warning_count")) or 0), 6))
                         * 0.30
                     )
-                    + (safe_div(_safe_int(operational_summary.get("healthy_checks")), 7) * 0.25)
+                    + (safe_div((int_or_none(operational_summary.get("healthy_checks")) or 0), 7) * 0.25)
                 )
                 * 100
             ),
@@ -869,13 +861,13 @@ def _build_diag_evaluation(db: sqlite3.Connection) -> dict[str, Any]:
     # number (I-26). Rate cards (discovery / branch) need a real sample before a
     # rate is trustworthy; configuration/progress cards (monitors / library /
     # authors) just need one entity.
-    branch_total = sum(_safe_int(item.get("count")) for item in active_branch_rows)
-    raw_tracked_authors = _safe_int(authors_summary.get("tracked_authors"))
-    week_interactions = _safe_int(feedback_summary.get("week_interactions"))
+    branch_total = sum((int_or_none(item.get("count")) or 0) for item in active_branch_rows)
+    raw_tracked_authors = (int_or_none(authors_summary.get("tracked_authors")) or 0)
+    week_interactions = (int_or_none(feedback_summary.get("week_interactions")) or 0)
     operational_checks = (
-        _safe_int(operational_summary.get("healthy_checks"))
-        + _safe_int(operational_summary.get("warning_count"))
-        + _safe_int(operational_summary.get("critical_count"))
+        (int_or_none(operational_summary.get("healthy_checks")) or 0)
+        + (int_or_none(operational_summary.get("warning_count")) or 0)
+        + (int_or_none(operational_summary.get("critical_count")) or 0)
     )
 
     scorecards: list[dict[str, Any]] = [
@@ -959,7 +951,7 @@ def _build_diag_evaluation(db: sqlite3.Connection) -> dict[str, Any]:
             score=None,
             measures=ai_measures,
             summary=(
-                f"{round(_safe_float(ai_summary.get('embedding_coverage_pct')), 1)}% embedding "
+                f"{round((float_or_none(ai_summary.get('embedding_coverage_pct')) or 0.0), 1)}% embedding "
                 f"coverage; {ai_recent_analyzed} recent recommendations analyzed."
             ),
             detail=(
@@ -990,7 +982,7 @@ def _build_diag_evaluation(db: sqlite3.Connection) -> dict[str, Any]:
             score=signal_score,
             summary=(
                 f"{week_interactions} interactions this week with "
-                f"{_safe_int(feedback_summary.get('source_diversity_7d'))} source groups touched."
+                f"{(int_or_none(feedback_summary.get('source_diversity_7d')) or 0)} source groups touched."
             ),
             detail=(
                 "Learning health reflects recent interaction depth, source diversity, "
@@ -1005,7 +997,7 @@ def _build_diag_evaluation(db: sqlite3.Connection) -> dict[str, Any]:
             min_sample=1,
             score=operational_score,
             summary=(
-                f"{_safe_int(operational_summary.get('issues_total'))} active issues "
+                f"{(int_or_none(operational_summary.get('issues_total')) or 0)} active issues "
                 "across embeddings, monitors, sources, add-ons, and plugins."
             ),
             detail=(
@@ -1042,8 +1034,8 @@ def _build_diag_evaluation(db: sqlite3.Connection) -> dict[str, Any]:
             for item in sorted(
                 source_quality,
                 key=lambda row: (
-                    safe_div(_safe_float(row.get("dismissed")), max(1.0, _safe_float(row.get("count")))),
-                    -_safe_float(row.get("count")),
+                    safe_div((float_or_none(row.get("dismissed")) or 0.0), max(1.0, (float_or_none(row.get("count")) or 0.0))),
+                    -(float_or_none(row.get("count")) or 0.0),
                 ),
                 reverse=True,
             )
@@ -1051,7 +1043,7 @@ def _build_diag_evaluation(db: sqlite3.Connection) -> dict[str, Any]:
             # CONFIDENTLY high (sufficient sample + Wilson lower bound ≥ 0.35),
             # not after 4 dismissals that could be noise.
             if RateEstimate(
-                _safe_int(item.get("dismissed")), _safe_int(item.get("count"))
+                (int_or_none(item.get("dismissed")) or 0), (int_or_none(item.get("count")) or 0)
             ).confidently_above(0.35)
             and not (
                 str(item.get("source_type") or "") == "lens_retrieval"
@@ -1079,13 +1071,13 @@ def _build_diag_evaluation(db: sqlite3.Connection) -> dict[str, Any]:
             item
             for item in sorted(
                 branch_quality,
-                key=lambda row: (_safe_float(row.get("dismiss_rate")), -_safe_float(row.get("count"))),
+                key=lambda row: ((float_or_none(row.get("dismiss_rate")) or 0.0), -(float_or_none(row.get("count")) or 0.0)),
                 reverse=True,
             )
             # I-25: only advise cooling when dismissals are CONFIDENTLY high
             # (sufficient sample + Wilson lower bound ≥ 0.35).
             if RateEstimate(
-                _safe_int(item.get("dismissed")), _safe_int(item.get("count"))
+                (int_or_none(item.get("dismissed")) or 0), (int_or_none(item.get("count")) or 0)
             ).confidently_above(0.35)
         ),
         None,
@@ -1112,8 +1104,8 @@ def _build_diag_evaluation(db: sqlite3.Connection) -> dict[str, Any]:
     # user to notice without the system advising a budget change on noise.
     # D2/I-22: no "triage the library backlog" action — saving a paper is not a
     # reading chore, so an unread save is not a problem to nag about.
-    background_corpus_papers = _safe_int(authors_summary.get("background_corpus_papers"))
-    tracked_total = _safe_int(authors_summary.get("tracked_authors"))
+    background_corpus_papers = (int_or_none(authors_summary.get("background_corpus_papers")) or 0)
+    tracked_total = (int_or_none(authors_summary.get("tracked_authors")) or 0)
     if background_corpus_papers <= max(3, tracked_total):
         recommended_actions.append(
             {
@@ -1141,13 +1133,13 @@ def _build_diag_evaluation(db: sqlite3.Connection) -> dict[str, Any]:
                 else "medium",
             }
         )
-    if _safe_int(workflow_snapshot.get("uncollected_count")) >= 5:
+    if (int_or_none(workflow_snapshot.get("uncollected_count")) or 0) >= 5:
         recommended_actions.append(
             {
                 "id": "organize_library_structure",
                 "title": "Organize uncategorized library papers",
                 "detail": (
-                    f"{_safe_int(workflow_snapshot.get('uncollected_count'))} "
+                    f"{(int_or_none(workflow_snapshot.get('uncollected_count')) or 0)} "
                     "library papers are not yet assigned to any collection."
                 ),
                 "page": "library",
@@ -1169,7 +1161,7 @@ def _build_diag_evaluation(db: sqlite3.Connection) -> dict[str, Any]:
                 "priority": "high",
             }
         )
-    if _safe_int(feedback_summary.get("week_interactions")) < 8:
+    if (int_or_none(feedback_summary.get("week_interactions")) or 0) < 8:
         recommended_actions.append(
             {
                 "id": "grow_feedback_learning_coverage",
@@ -1184,19 +1176,19 @@ def _build_diag_evaluation(db: sqlite3.Connection) -> dict[str, Any]:
                 "priority": "medium",
             }
         )
-    if _safe_int(operational_summary.get("issues_total")) > 0:
+    if (int_or_none(operational_summary.get("issues_total")) or 0) > 0:
         recommended_actions.append(
             {
                 "id": "resolve_operational_issues",
                 "title": "Resolve degraded operational states",
                 "detail": (
-                    f"{_safe_int(operational_summary.get('issues_total'))} active "
+                    f"{(int_or_none(operational_summary.get('issues_total')) or 0)} active "
                     "issues are reducing product quality or delivery reliability."
                 ),
                 "page": "settings",
                 "params": {"section": "operations"},
                 "priority": "high"
-                if _safe_int(operational_summary.get("critical_count")) > 0
+                if (int_or_none(operational_summary.get("critical_count")) or 0) > 0
                 else "medium",
             }
         )
@@ -1300,24 +1292,15 @@ _FEEDBACK_FINGERPRINT_SQL = """
 
 _OPERATIONAL_FINGERPRINT_SQL = """
     SELECT
-      'op-logic-v5',  -- logic-version token: bump when the states-list logic changes
+      'op-logic-v6',  -- logic-version token: bump when the states-list logic changes
                       -- (data fingerprints can't see code changes — task 24 de-dupe).
-      strftime('%Y-%m-%dT%H', 'now'),
-                      -- Hour bucket: the payload embeds now()-relative facts the data
-                      -- fingerprints can't see — the 24h failed-ops window aging out,
-                      -- and Slack/plugin config read from files outside the DB. The
-                      -- bucket bounds that staleness to <=1h (config-save paths also
-                      -- force a rebuild for instant feedback).
+                      -- The hour bucket is `_hour_bucket` (fingerprint_extra).
       COALESCE((SELECT fingerprint FROM materialized_views WHERE view_key = 'insights:diag:feed'), ''),
       COALESCE((SELECT fingerprint FROM materialized_views WHERE view_key = 'insights:diag:ai'), ''),
       COALESCE((SELECT fingerprint FROM materialized_views WHERE view_key = 'insights:diag:authors'), ''),
       COALESCE((SELECT MAX(COALESCE(finished_at, updated_at, started_at))
                 FROM operation_status WHERE status = 'failed'), ''),
-      COALESCE((SELECT value FROM discovery_settings WHERE key = 'sources.openalex.enabled'), ''),
-      COALESCE((SELECT value FROM discovery_settings WHERE key = 'sources.semantic_scholar.enabled'), ''),
-      COALESCE((SELECT value FROM discovery_settings WHERE key = 'sources.crossref.enabled'), ''),
-      COALESCE((SELECT value FROM discovery_settings WHERE key = 'sources.arxiv.enabled'), ''),
-      COALESCE((SELECT value FROM discovery_settings WHERE key = 'sources.biorxiv.enabled'), ''),
+      COALESCE((SELECT value FROM discovery_settings WHERE key = 'monitor_defaults.include_preprints'), ''),
       COALESCE((SELECT value FROM discovery_settings WHERE key = 'ai.provider'), '')
 """
 
@@ -1344,6 +1327,20 @@ _SECTION_BUILDS: dict[str, tuple[str, Any]] = {
     "evaluation": (_EVALUATION_FINGERPRINT_SQL, _build_diag_evaluation),
 }
 
+
+def _hour_bucket(conn: sqlite3.Connection) -> str:
+    """The current hour of ALMa's clock, part of the operational fingerprint.
+
+    The payload embeds now()-relative facts the data fingerprints can't see: the
+    24h failed-ops window aging out, and Slack/plugin config read from files
+    outside the DB. The bucket bounds that staleness to <=1h (config-save paths
+    also force a rebuild for instant feedback).
+    """
+    return utcnow().strftime("%Y-%m-%dT%H")
+
+
+_SECTION_EXTRAS = {"operational": _hour_bucket}
+
 _SECTION_DEPENDENCIES = {
     "operational": ("feed", "ai", "authors"),
     "evaluation": ("feed", "discovery", "ai", "authors", "feedback", "operational"),
@@ -1358,6 +1355,7 @@ for _section, (_fp_sql, _build_fn) in _SECTION_BUILDS.items():
             # embedding-dimension fix) invalidates its cached payload — input data
             # alone can't, which is why a corrected metric used to stay stale.
             fingerprint_sql=with_version(_fp_sql, INSIGHTS_LOGIC_VERSION),
+            fingerprint_extra=_SECTION_EXTRAS.get(_section),
             build_fn=_build_fn,
             dependencies=tuple(_section_view_key(key) for key in _SECTION_DEPENDENCIES.get(_section, ())),
             operation_key=f"materialize.insights.diag.{_section}",
@@ -1386,6 +1384,36 @@ def _envelope_to_response(envelope: dict[str, Any]) -> dict[str, Any]:
 
 
 @router.get(
+    "/diagnostics",
+    summary="Get monitor and discovery diagnostics",
+    description=(
+        "Returns the full diagnostics payload composed from per-section "
+        "materialised views. Each section is also exposed at "
+        "`/insights/diagnostics/sections/{section}` so the frontend can "
+        "stream cards in independently with per-card skeletons."
+    ),
+)
+def get_insights_diagnostics(
+    db: sqlite3.Connection = Depends(get_db),
+    user: dict = Depends(get_current_user),
+):
+    """Composed diagnostics payload — backed by per-section MVs.
+
+    Each of the seven named sections (feed, discovery, ai, authors,
+    feedback, operational, evaluation) is registered as a
+    fingerprint-based materialised view in this module. We pull each section's
+    stored payload through ``mv.get_stored`` and recompose them into the
+    legacy ``InsightsDiagnostics`` shape so existing consumers keep
+    working. New consumers should hit the section endpoints directly
+    for finer-grained loading + caching.
+    """
+    try:
+        return compose_legacy_diagnostics_payload(db)
+    except Exception as exc:  # surfaced as a 5xx with context
+        raise_internal("Failed to compute insights diagnostics", exc)
+
+
+@router.get(
     "/diagnostics/sections/{section}",
     summary="Get one diagnostics section",
     description=(
@@ -1410,7 +1438,7 @@ def get_diagnostics_section(
         )
     try:
         envelope = mv.get_stored(db, _section_view_key(section), include_rebuilding=False)
-    except Exception as exc:  # noqa: BLE001 — surface a 5xx with context
+    except Exception as exc:  # surfaced as a 5xx with context
         raise_internal(f"Failed to compute diagnostics section {section!r}", exc)
     return _envelope_to_response(envelope) if envelope is not None else None
 

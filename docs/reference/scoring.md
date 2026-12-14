@@ -17,7 +17,7 @@ each family is built from.
 > why the ranker is a prior-centred linear model rather than a bigger one, how
 > exploration keeps the feedback loop honest.
 
-## One ranker, ten families
+## One ranker, eight families
 
 Every paper score in ALMa — Discovery, Feed, Online Search — is produced by
 `alma.application.discovery.ranker`, in two steps that are always taken
@@ -80,11 +80,9 @@ the UI cannot describe a formula the scorer is not running.
 
 | Family | Default weight | Built from |
 |---|---|---|
-| `semantic` | 0.444 | max(library centroid, closest exemplar) − 0.5 · similarity to passed-on papers |
-| `topic` | 0 | `topic_score` |
+| `semantic` | 0.444 | R = max(library centroid, closest exemplar); R − 0.5 · max(0, similarity to passed-on papers − R) |
 | `retrieval` | 0.14 | 0.75 · max(RRF over the four channels) + 0.25 · (channels that agreed / 4) |
-| `author` | 0 | `author_affinity` |
-| `lexical` | 0.066 | 0.45 word + 0.35 char n-gram + 0.20 key term − 0.5 · overlap with passed-on papers |
+| `lexical` | 0.066 | R = 0.45 word + 0.35 char n-gram + 0.20 key term; R − 0.5 · max(0, overlap with passed-on papers − R) |
 | `recency` | 0.05 | `recency_boost` |
 | `citation` | 0.12 | 0.50 `citation_quality` + 0.10 log-ratio(`fwci`) + 0.20 noisy-OR(coupling, co-citation) + 0.20 max(PPR library, PPR loved) |
 | `feedback` | 0.09 | `feedback_adj` |
@@ -115,7 +113,7 @@ budget and the fit distributes the rest.
 | random corpus — second install, never seen by the fit (78 / 40) | 0.637 | 0.788 |
 | rejected papers — second install | 0.680 | 0.825 |
 
-What the measurement said, and why three families default to zero:
+What the measurement said, and why two families were removed:
 
 * **`semantic` alone beat the previous full score.** Every family that diluted
   it cost ranking quality.
@@ -126,6 +124,10 @@ What the measurement said, and why three families default to zero:
   way** against rejected papers (rejections are recent too: they come from the
   Feed).
 
+The fit gave `topic` and `author` a weight of 0, and both were then removed from
+the ranker with their measurement, settings and sliders (ranker v17, migration
+92 deletes their stored weights).
+
 Recency is **0.05** since ledger 109 (2026-11-08). The fit above read "recent"
 as "rejected" because Feed and Discovery show new papers: an artefact of what
 ALMa showed, not taste. Measured on exposure-free ground truth instead (Library
@@ -135,7 +137,7 @@ the deck about 16 % papers aged 0–1 instead of 9 % (the owner's target is abou
 15 %); 0.10 cost −0.020 [−0.040, +0.000]. Migration 59 moves installs still on
 the previous defaults; any other stored value is left alone.
 
-Zero is a default, not a removal: the sliders remain, and the evaluation
+For every family that remains a slider stays, and the evaluation
 re-runs on any install
 (`evaluate_ranker_outcomes(conn)`; its `what_if.shipped_defaults` scenario
 scores this table against the stored weights). Migration 41 moves an install to
@@ -266,7 +268,11 @@ to 0.51. Weights are normalised to sum to 1 before scoring.
   winner. This is how correlated views of the same evidence avoid being
   double-paid: three similarity views of one embedding, two graph views of one
   citation neighbourhood, four retrieval channels ranking the same paper.
-* `penalty` — subtracts, and never makes a family "available" on its own.
+* `penalty` — subtracts `weight × max(0, value − R)`, with `R` the family's
+  reward reading in the same calibrated units: only a paper closer to what was
+  passed on than to what is kept pays. An unmeasured penalty (no passed-on
+  papers to compare against) is read at the family prior, so missing negatives
+  are never a bonus. A penalty never makes a family "available" on its own.
 
 **Negative preference** enters through the `penalty` atoms
 (`semantic_similarity_negative_raw`, `lexical_similarity_negative_penalty`) —
@@ -280,16 +286,10 @@ independent implementation documented in the second half of this page.)
 
 ### Recommendation mode
 
-`recommendation_mode` (`balanced` / `explore` / `exploit`) multiplies family
-weights before normalisation, so the modes are zero-sum:
-
-| Mode | Multipliers |
-|---|---|
-| `explore` | recency ×1.5; citation, author, venue ×0.5 |
-| `exploit` | author, venue, preference ×1.5; recency ×0.5 |
-
-It also widens or narrows branch spread at seed time
-(`seed_profile._resolve_branch_temperature`).
+`recommendation_mode` (`balanced` / `explore` / `exploit`) never changes a
+family weight or a score (ranker v16), nor the deck's composition. It sets the
+branch spread at seed time (`mode_policy.MODE_POLICIES`, read by
+`seed_profile._resolve_branch_temperature`); see the Discovery pipeline page.
 
 ### The prior is a prior
 
@@ -330,28 +330,6 @@ average; if only one is available, that one is used.
 
 Range: 0…1.
 
-### `author_affinity`
-
-Does the candidate's author match the canonical author signal ALMa has
-learned from your Library, ratings, graph context, and embeddings?
-
-ALMa computes one shared author signal and reuses it here. The Discovery
-ranker takes the stable components only:
-
-| Component | What it means |
-|---|---|
-| Saved footprint | Saved Library papers by this author, normalized against the author with the largest saved footprint. |
-| Rating | Average rating of saved papers by this author; 5★ is positive, 3★ neutral, 1★ negative. |
-| Similarity | Author SPECTER2 centroid against the Library centroid. Author centroids use their own scale: cosine ≤0.35 is absent/0, cosine 1.0 is 100, and values between scale linearly. |
-| Neighborhood | Co-authorship with your Library circle and cited-by-Library adjacency, using soft saturation so one/few links are visible but do not become 100. |
-
-The volatile interaction component (fresh likes, dislikes, follows,
-and projected paper feedback) flows through `feedback_adj` instead, so the
-same feedback is not counted twice.
-
-Range: -1…1 internally. Negative author affinity can lower candidates;
-the UI displays positive affinity as 0…100.
-
 ### `journal_affinity`
 
 Does the candidate's venue (journal / conference) appear often in
@@ -366,8 +344,8 @@ weight 1.0, and a venue that only appears in 5/50 of the user's
 papers gets ~0.42 (versus ~0.10 under naive linear normalization).
 
 Long-tail venues stay visible in scoring instead of being drowned
-by the dominant outlet. Same shape as `topic_score` and the
-author-rail prevalence pattern.
+by the dominant outlet. Same shape as the author-rail prevalence
+pattern.
 
 Range: 0…1.
 
@@ -380,7 +358,7 @@ $$
 \mathrm{clip}_{[0,1]}\!\left(1 - \frac{\text{current\_year} - \text{year}(c)}{R}\right)
 $$
 
-where $R$ is `discovery.limits.recency_window_years` (default 10). It counts
+where $R$ is the constant `scoring.RECENCY_WINDOW_YEARS` (10). It counts
 calendar years: with the default window a paper from this year reads 1, one
 from last year 0.9, and a forthcoming one is clipped to 1. The year comes from
 `year`, else from the first four digits of `publication_date`; a paper with
@@ -476,27 +454,20 @@ Range before normalization: -1…+1. The weighted scorer stores it as a
 
 ### `preference_affinity`
 
-A **confidence-weighted mean of your recorded affinities** for the entities this
-candidate touches — its topics, its authors, and the source it came from — read
-from `preference_profiles` (`feedback_substrate.get_preference_affinity_signal`).
-It is not a vector distance; every entity that matches a profile row contributes
-its `affinity_weight`, weighted by that row's `confidence`:
+The **mean of your verdicts carried to this candidate's topics and authors**
+(`feedback_substrate.get_preference_affinity_signal`). Each paper you judged
+enters once, with its one current verdict (`signal_projection.load_paper_verdicts`),
+and the verdict is spread to the paper's topics and authors by the same
+projection the Feedback family reads (`cached_projected_feedback_profile`). Every
+candidate topic or author with a projected value contributes it, and the raw
+signal is their mean in $[-1, 1]$. Shifted to $[0, 1]$ for the breakdown, so
+**0.500 means "no matching evidence"**.
 
-$$\text{raw} = \frac{\sum_i w_i c_i}{\sum_i c_i} \times \text{volume\_scale}$$
+Repeating an action on one paper does not grow it: the per-event
+`preference_profiles` accumulator it read until ranker v14 added every event.
 
-where $w_i \in [-1, 1]$ is the stored affinity, $c_i = \min(1,\,n_i/20)$ is that
-entity's reliability from its own interaction count, and `volume_scale` ramps
-0.3 → 1.0 over 2–10 interactions across the *whole* profile. Shifted to
-$[0, 1]$ for the breakdown, so **0.500 means "no matching evidence"**.
-
-Dividing by $\sum c_i$ rather than by the match count matters more than it
-looks: until 2026-07-27 the code divided by the count, which turned a per-entity
-reliability into a multiplier on the output. On a personal corpus an entity is
-seen once or twice, so $c \approx 0.05$–$0.15$, and the signal was pinned within
-±0.015 of 0.500 on 85% of rows. See
-[discovery-pipeline §7.3](./discovery-pipeline.md) for the full diagnosis.
-
-Range: 0…1. Requires `preference_profiles` to have entries; no embeddings needed.
+Range: 0…1. Needs at least one judged paper sharing a topic or an author; no
+embeddings needed.
 
 ### `source_relevance` boost per channel
 

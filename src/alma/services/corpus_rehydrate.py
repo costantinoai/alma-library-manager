@@ -12,7 +12,7 @@ import html
 import logging
 import sqlite3
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import timedelta
 from typing import Any
 
@@ -23,7 +23,10 @@ from alma.core.paper_field_state import authorships_due_sql, defer_due_authorshi
 from alma.core.paper_groups import is_standalone_paper
 from alma.core.paper_tiers import FULL as FULL_TIER
 from alma.core.paper_tiers import maintained_paper_sql
+from alma.core.sql_helpers import is_missing_table
+from alma.core.time import utcnow_sql
 from alma.core.utils import (
+    bare_openalex_work_id,
     json_dumps_sorted,
     normalize_doi,
     normalize_id_list,
@@ -39,7 +42,6 @@ from alma.openalex.client import (
     _WORKS_SELECT_FIELDS,
     _normalize_work,
     complete_capped_authorships,
-    normalize_openalex_work_id,
 )
 from alma.openalex.http import get_client
 from alma.services.retry_policy import (
@@ -67,7 +69,6 @@ OPENALEX_WORKS_FIELDS_KEY = (
     "openalex_works:"
     + hashlib.sha1(_WORKS_SELECT_FIELDS.encode("utf-8")).hexdigest()[:12]
 )
-TERMINAL_STATUSES = {"enriched", "unchanged", "terminal_no_match"}
 RETRYABLE_STATUS = "retryable_error"
 # The S2 row's `fields_key`: a row written for another field set is asked again.
 S2_FIELDS_KEY = "s2_paper_v1"
@@ -88,12 +89,8 @@ _ABSTRACT_FETCH_WORKERS = 6
 _ABSTRACT_WRITE_BATCH = 25
 
 
-def _openalex_work_id(raw: str) -> str:
-    return normalize_openalex_work_id(str(raw or "").strip()).strip()
-
-
 def openalex_lookup_key(raw: str) -> str:
-    work_id = _openalex_work_id(raw)
+    work_id = bare_openalex_work_id(raw)
     return f"openalex:{work_id.lower()}" if work_id else ""
 
 
@@ -244,7 +241,7 @@ def s2_retry_clock_sql(alias: str = "p") -> str:
           AND s2es.source = '{S2_SOURCE}'
           AND s2es.purpose = '{METADATA_PURPOSE}'
           AND s2es.status = '{RETRYABLE_STATUS}'
-          AND s2es.next_retry_at > strftime('%Y-%m-%dT%H:%M:%f', 'now')
+          AND s2es.next_retry_at > strftime('%Y-%m-%dT%H:%M:%f', {utcnow_sql()})
     )"""
 
 
@@ -293,6 +290,17 @@ RETRY_CLOCK_SOURCES = (OPENALEX_SOURCE, S2_SOURCE, TITLE_RESOLUTION_SOURCE)
 _RETRY_CLOCK_SOURCES_SQL = ", ".join(f"'{source}'" for source in RETRY_CLOCK_SOURCES)
 
 
+def _retry_clock_where(alias: str) -> str:
+    """WHERE body over ``paper_enrichment_status rwes``: this paper's metadata
+    rows (``RETRY_CLOCK_SOURCES``) that did not answer and whose retry clock
+    is still running."""
+    return f"""rwes.paper_id = {alias}.id
+          AND rwes.source IN ({_RETRY_CLOCK_SOURCES_SQL})
+          AND rwes.purpose = '{METADATA_PURPOSE}'
+          AND rwes.status = '{RETRYABLE_STATUS}'
+          AND rwes.next_retry_at > strftime('%Y-%m-%dT%H:%M:%f', {utcnow_sql()})"""
+
+
 def retry_clock_running_sql(alias: str = "p") -> str:
     """EXISTS predicate: a metadata source (`RETRY_CLOCK_SOURCES`: OpenAlex,
     Semantic Scholar, title resolution) did not answer for this paper and its
@@ -305,11 +313,7 @@ def retry_clock_running_sql(alias: str = "p") -> str:
     """
     return f"""EXISTS (
         SELECT 1 FROM paper_enrichment_status rwes
-        WHERE rwes.paper_id = {alias}.id
-          AND rwes.source IN ({_RETRY_CLOCK_SOURCES_SQL})
-          AND rwes.purpose = '{METADATA_PURPOSE}'
-          AND rwes.status = '{RETRYABLE_STATUS}'
-          AND rwes.next_retry_at > strftime('%Y-%m-%dT%H:%M:%f', 'now')
+        WHERE {_retry_clock_where(alias)}
     )"""
 
 
@@ -318,11 +322,7 @@ def retry_clock_next_sql(alias: str = "p") -> str:
     rows :func:`retry_clock_running_sql` matches)."""
     return f"""(
         SELECT MIN(rwes.next_retry_at) FROM paper_enrichment_status rwes
-        WHERE rwes.paper_id = {alias}.id
-          AND rwes.source IN ({_RETRY_CLOCK_SOURCES_SQL})
-          AND rwes.purpose = '{METADATA_PURPOSE}'
-          AND rwes.status = '{RETRYABLE_STATUS}'
-          AND rwes.next_retry_at > strftime('%Y-%m-%dT%H:%M:%f', 'now')
+        WHERE {_retry_clock_where(alias)}
     )"""
 
 
@@ -484,47 +484,22 @@ def _upsert_enrichment_status(
     fields_filled: list[str] | None = None,
     retry_after: timedelta | None = None,
 ) -> None:
-    now = _utcnow()
-    next_retry_at = (now + retry_after).isoformat() if retry_after else None
-    conn.execute(
-        """
-        INSERT INTO paper_enrichment_status (
-            paper_id, source, purpose, lookup_key, fields_key, status, reason,
-            fields_requested_json, fields_filled_json, attempts,
-            last_attempt_at, next_retry_at, updated_at
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
-        ON CONFLICT(paper_id, source, purpose) DO UPDATE SET
-            lookup_key = excluded.lookup_key,
-            fields_key = excluded.fields_key,
-            status = excluded.status,
-            reason = excluded.reason,
-            fields_requested_json = excluded.fields_requested_json,
-            fields_filled_json = excluded.fields_filled_json,
-            attempts = CASE
-                WHEN paper_enrichment_status.lookup_key = excluded.lookup_key
-                 AND paper_enrichment_status.fields_key = excluded.fields_key
-                THEN paper_enrichment_status.attempts + 1
-                ELSE 1
-            END,
-            last_attempt_at = excluded.last_attempt_at,
-            next_retry_at = excluded.next_retry_at,
-            updated_at = excluded.updated_at
-        """,
-        (
-            paper_id,
-            OPENALEX_SOURCE,
-            METADATA_PURPOSE,
-            lookup_key,
-            OPENALEX_WORKS_FIELDS_KEY,
-            status,
-            reason,
-            json_dumps_sorted(OPENALEX_WORKS_FIELDS),
-            json_dumps_sorted(fields_filled or []),
-            now.isoformat(),
-            next_retry_at,
-            now.isoformat(),
-        ),
+    """Record one OpenAlex works-metadata outcome through :func:`write_ledger`.
+
+    The OpenAlex sweep's entry point: the source, fields key and the full works
+    field list are fixed, the rest is the outcome of this lookup.
+    """
+    write_ledger(
+        conn,
+        paper_id=paper_id,
+        source=OPENALEX_SOURCE,
+        lookup_key=lookup_key,
+        status=status,
+        reason=reason,
+        fields_filled=fields_filled or [],
+        fields_key=OPENALEX_WORKS_FIELDS_KEY,
+        fields_requested=OPENALEX_WORKS_FIELDS,
+        retry_after=retry_after,
     )
 
 
@@ -539,7 +514,7 @@ def _fetch_openalex_chunk(chunk_ids: list[str]) -> tuple[dict[str, dict], dict[s
     clean_ids = []
     seen: set[str] = set()
     for raw in chunk_ids:
-        work_id = _openalex_work_id(raw)
+        work_id = bare_openalex_work_id(raw)
         key = work_id.lower()
         if not work_id or key in seen:
             continue
@@ -575,7 +550,7 @@ def _fetch_openalex_chunk(chunk_ids: list[str]) -> tuple[dict[str, dict], dict[s
             # not repaired here: the merge fills authorships only when none are
             # stored.
             for work in complete_capped_authorships((resp.json() or {}).get("results") or []):
-                work_id = _openalex_work_id(str(work.get("id") or ""))
+                work_id = bare_openalex_work_id(str(work.get("id") or ""))
                 if work_id:
                     out[work_id.lower()] = work
             return out, {}, 1
@@ -650,13 +625,16 @@ def _run_crossref_abstract_phase(
     *,
     paper_ids: list[str],
     job_id: str,
-    set_job_status: Callable[..., None],
-    add_job_log: Callable[..., None],
     is_cancellation_requested: Callable[[str], bool],
     base_processed: int,
     base_total: int,
 ) -> Counter[str]:
-    """Phase 2 — batched Crossref abstract fallback."""
+    """Phase 2 — batched Crossref abstract fallback.
+
+    ``is_cancellation_requested`` is the run's own cancel check (it also yields
+    a background run to the user), called with ``job_id``.
+    """
+    from alma.api.scheduler import add_job_log, set_job_status
 
     fallback_summary: Counter[str] = Counter()
     paper_ids = list(dict.fromkeys(pid for pid in paper_ids if pid))
@@ -812,7 +790,6 @@ def _run_crossref_abstract_phase(
         paper_ids=datacite_candidates,
         paper_to_doi=paper_to_doi,
         job_id=job_id,
-        add_job_log=add_job_log,
         summary=fallback_summary,
     )
     add_job_log(
@@ -859,7 +836,9 @@ def _unasked_datacite_dois(conn: sqlite3.Connection, dois: list[str]) -> list[st
             """,
             (DATACITE_SOURCE, *keys.keys()),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return dois
     now = _utcnow_iso()
     settled = {
@@ -877,7 +856,6 @@ def _link_datacite_components(
     paper_ids: list[str],
     paper_to_doi: dict[str, str],
     job_id: str,
-    add_job_log: Callable[..., None],
     summary: Counter[str],
 ) -> None:
     """Ask DataCite whether a DOI Crossref does not have is a supplement.
@@ -892,6 +870,7 @@ def _link_datacite_components(
     """
     if not paper_ids:
         return
+    from alma.api.scheduler import add_job_log
     from alma.discovery.datacite import fetch_parent_dois
 
     candidates = list(dict.fromkeys(paper_to_doi[pid] for pid in paper_ids if pid in paper_to_doi))
@@ -1010,14 +989,11 @@ def _fetch_html_abstract(url: str) -> str:
     content_type = (resp.headers.get("content-type") or "").lower()
     if "pdf" in content_type:
         return ""
-    try:
-        from alma.core.url_safety import safe_charset
+    from alma.core.url_safety import safe_charset
 
-        body = resp.content[:_HTML_ABSTRACT_MAX_BYTES]
-        text = body.decode(safe_charset(resp.encoding), errors="replace")
-        return _extract_abstract_from_html(text)
-    except Exception:
-        return ""
+    body = resp.content[:_HTML_ABSTRACT_MAX_BYTES]
+    text = body.decode(safe_charset(resp.encoding), errors="replace")
+    return _extract_abstract_from_html(text)
 
 
 def _unpaywall_urls_for_doi(doi: str) -> list[str]:
@@ -1098,12 +1074,17 @@ def _run_abstract_recovery_phase(
     limit: int | None,
     target_paper_ids: list[str] | tuple[str, ...] | None = None,
     job_id: str,
-    set_job_status: Callable[..., None],
-    add_job_log: Callable[..., None],
     is_cancellation_requested: Callable[[str], bool],
     base_processed: int,
     base_total: int,
 ) -> Counter[str]:
+    """Phase 3 — OA and landing-page abstract recovery.
+
+    ``is_cancellation_requested`` is the run's own cancel check (it also yields
+    a background run to the user), called with ``job_id``.
+    """
+    from alma.api.scheduler import add_job_log, set_job_status
+
     summary: Counter[str] = Counter()
     paper_ids = _select_abstract_recovery_candidates(
         conn, limit=limit, target_paper_ids=target_paper_ids
@@ -1429,7 +1410,6 @@ def _run_title_resolution_phase(
     job_id: str,
     limit: int | None,
     target_paper_ids: list[str] | tuple[str, ...] | None = None,
-    add_job_log: Callable[..., None],
     is_cancellation_requested: Callable[[str], bool],
 ) -> dict[str, int]:
     """Identity resolution by title for the unresolved papers (Phase 0).
@@ -1442,7 +1422,10 @@ def _run_title_resolution_phase(
     the standalone sweep (papers and wall clock): the drain queues every
     unresolved paper, and the next sweep takes the rest. Returns a small
     summary the parent runner attaches to its own job result.
+    ``is_cancellation_requested`` is the run's own cancel check (it also yields
+    a background run to the user), called with ``job_id``.
     """
+    from alma.api.scheduler import add_job_log
     from alma.core.fetch_pipeline import make_deadline
     from alma.services.title_resolution import (
         _PER_RUN_SECONDS,
@@ -1501,12 +1484,10 @@ def run_corpus_metadata_rehydration(
     limit: int | None = None,
     force: bool = False,
     target_paper_ids: list[str] | tuple[str, ...] | None = None,
-    set_job_status: Callable[..., None],
-    add_job_log: Callable[..., None],
-    is_cancellation_requested: Callable[[str], bool],
 ) -> dict[str, Any]:
     """Rehydrate missing paper metadata from batched OpenAlex work-ID fetches."""
     from alma.api.deps import open_db_connection
+    from alma.api.scheduler import add_job_log, is_cancellation_requested, set_job_status
 
     conn = open_db_connection()
     if limit is not None:
@@ -1543,7 +1524,7 @@ def run_corpus_metadata_rehydration(
         return budget_total is not None and claimed_units >= budget_total
 
     try:
-        # Background governance (task 37 A/C): wrap the injected cancel probe ONCE
+        # Background governance (task 37 A/C): wrap the scheduler's cancel probe ONCE
         # with the shared, throttled background-yield tripwire, so every phase
         # guard + pipeline `is_cancelled` below honours "yield to the user" (pause)
         # and the OpenAlex credit reserve (credit_limit) with NO per-phase edits.
@@ -1568,9 +1549,6 @@ def run_corpus_metadata_rehydration(
         )
 
         _yield_sink: dict[str, str] = {}
-        # The caller's own check, kept for a resumed run (`defer_job`): the wrap
-        # below shadows the name.
-        _caller_is_cancellation_requested = is_cancellation_requested
         _self_op_key = str((_get_job_status(job_id) or {}).get("operation_key") or "")
         _bg_check = make_background_cancel_check(
             conn,
@@ -1581,8 +1559,11 @@ def run_corpus_metadata_rehydration(
             sink=_yield_sink,
         )
 
-        def is_cancellation_requested(_jid: str) -> bool:  # noqa: F811 - intentional wrap
+        def _cancel_or_yield(_jid: str) -> bool:
             return _bg_check()
+
+        # Every phase below reads the wrapped check under the caller's name.
+        is_cancellation_requested = _cancel_or_yield
 
         # Phase 0: identifier resolution for title-only papers. Runs
         # FIRST because a successful resolution lands an openalex_id /
@@ -1596,7 +1577,6 @@ def run_corpus_metadata_rehydration(
             job_id=job_id,
             limit=_phase_limit(),
             target_paper_ids=target_ids,
-            add_job_log=add_job_log,
             is_cancellation_requested=is_cancellation_requested,
         )
         summary["title_resolution_attempted"] = title_resolution_summary["attempted"]
@@ -1720,7 +1700,7 @@ def run_corpus_metadata_rehydration(
                 }
 
             batch_rows = rows[start:start + batch_size]
-            batch_ids = [_openalex_work_id(str(row["openalex_id"] or "")) for row in batch_rows]
+            batch_ids = [bare_openalex_work_id(str(row["openalex_id"] or "")) for row in batch_rows]
             batch_ids = [work_id for work_id in batch_ids if work_id]
             works_by_id, retryable_errors, remote_calls = _fetch_openalex_chunk(batch_ids)
             summary["remote_calls"] += remote_calls
@@ -1737,7 +1717,7 @@ def run_corpus_metadata_rehydration(
             with write_section(conn, label="corpus_rehydrate openalex batch"):
                 for row in batch_rows:
                     paper_id = str(row["id"])
-                    work_id = _openalex_work_id(str(row["openalex_id"] or ""))
+                    work_id = bare_openalex_work_id(str(row["openalex_id"] or ""))
                     lookup_key = openalex_lookup_key(work_id)
                     key = work_id.lower()
                     if not work_id:
@@ -1868,8 +1848,6 @@ def run_corpus_metadata_rehydration(
                     conn,
                     paper_ids=crossref_ids,
                     job_id=job_id,
-                    set_job_status=set_job_status,
-                    add_job_log=add_job_log,
                     is_cancellation_requested=is_cancellation_requested,
                     base_processed=processed,
                     base_total=total,
@@ -1896,8 +1874,6 @@ def run_corpus_metadata_rehydration(
                     limit=_phase_limit(),
                     target_paper_ids=target_ids,
                     job_id=job_id,
-                    set_job_status=set_job_status,
-                    add_job_log=add_job_log,
                     is_cancellation_requested=is_cancellation_requested,
                     base_processed=processed,
                     base_total=total,
@@ -1965,9 +1941,6 @@ def run_corpus_metadata_rehydration(
                     limit=limit,
                     force=force,
                     target_paper_ids=target_ids,
-                    set_job_status=set_job_status,
-                    add_job_log=add_job_log,
-                    is_cancellation_requested=_caller_is_cancellation_requested,
                 ),
                 reason=_BG_PAUSED_FOR_USER,
                 message=result["message"],
@@ -2026,8 +1999,6 @@ def run_corpus_metadata_rehydration(
                         # Stamp the starter so /api/v1/activity exposes chain
                         # membership on this row too — Activity UI groups
                         # every job sharing a chain_id under one envelope.
-                        from alma.api.scheduler import set_job_status
-
                         set_job_status(
                             job_id,
                             chain_id=chain_id,
@@ -2247,9 +2218,15 @@ def write_ledger(
     reason: str,
     fields_filled: list[str],
     fields_key: str,
+    fields_requested: Sequence[str] | None = None,
     retry_after: timedelta | None = None,
 ) -> None:
-    """Generic ledger writer mirroring `_upsert_enrichment_status` for any source."""
+    """Upsert one ``paper_enrichment_status`` outcome for any source.
+
+    ``fields_requested`` lists the fields the lookup asked for; it defaults to
+    the fields key alone. ``attempts`` counts up while the lookup key and the
+    fields key stay the same and restarts at one when either changes.
+    """
     now = _utcnow()
     next_retry_at = (now + retry_after).isoformat() if retry_after else None
     conn.execute(
@@ -2285,7 +2262,7 @@ def write_ledger(
             fields_key,
             status,
             reason,
-            json_dumps_sorted([fields_key]),
+            json_dumps_sorted(list(fields_requested) if fields_requested else [fields_key]),
             json_dumps_sorted(fields_filled),
             now.isoformat(),
             next_retry_at,
@@ -2497,26 +2474,6 @@ def schedule_pending_hydration_sweep(
     else:
         queued_message = "OpenAlex metadata rehydration auto-queued for all eligible papers"
 
-    def _runner_factory(job_id: str) -> Callable[[], dict[str, Any]]:
-        from alma.api.scheduler import (
-            add_job_log,
-            is_cancellation_requested,
-            set_job_status,
-        )
-
-        def _runner() -> dict[str, Any]:
-            return run_corpus_metadata_rehydration(
-                job_id,
-                limit=bounded_limit,
-                force=False,
-                target_paper_ids=target_ids,
-                set_job_status=set_job_status,
-                add_job_log=add_job_log,
-                is_cancellation_requested=is_cancellation_requested,
-            )
-
-        return _runner
-
     return schedule_with_envelope(
         operation_key=target_scoped_operation_key(
             "papers.rehydrate_metadata:openalex:metadata",
@@ -2525,7 +2482,13 @@ def schedule_pending_hydration_sweep(
         job_id_prefix="paper_metadata_rehydrate",
         trigger_source=follow_on_trigger(reason, parent_job_id=parent_job_id),
         queued_message=queued_message,
-        runner_factory=_runner_factory,
+        runner_factory=lambda job_id: functools.partial(
+            run_corpus_metadata_rehydration,
+            job_id,
+            limit=bounded_limit,
+            force=False,
+            target_paper_ids=target_ids,
+        ),
         parent_job_id=parent_job_id,
         log_message="Auto-queued by paper-insert hook",
         log_data={

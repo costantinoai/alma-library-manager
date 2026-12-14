@@ -16,6 +16,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, ConfigDict
 
 from alma.api.deps import get_current_user, get_db, open_db_connection
+from alma.api.helpers import phase_progress
 from alma.application import materialized_views as mv
 from alma.core import addons
 from alma.core.db_write import write_section
@@ -111,7 +112,9 @@ def set_addon_enabled(
     # hourly refresh to drop a check that was just switched off.
     try:
         mv.request_refresh(db, _OPERATIONAL_VIEW, force=True)
-    except Exception as exc:  # noqa: BLE001
+    except (RuntimeError, sqlite3.Error) as exc:
+        # The switch is saved; Health's hourly refresh catches up. A failure
+        # to schedule (RuntimeError) or to read the store is logged.
         logger.warning("Could not refresh the operational view: %s", exc)
     still_finishing = [] if payload.enabled else addons.active_operations(db, addon_id)
     return {**_describe(db, addon), "still_finishing": still_finishing}
@@ -124,9 +127,7 @@ def _run_remove(job_id: str, addon_id: str) -> dict[str, Any]:
     again clears them, because each step tolerates work already done.
     """
     from alma.api.routes.library_mgmt import _create_backup
-    from alma.api.scheduler import add_job_log, set_job_status
-
-    phase = 0
+    _progress = phase_progress(job_id, _REMOVE_PHASES)
 
     def _require_switch_off() -> None:
         # The switch may have moved since the route checked it.
@@ -134,14 +135,6 @@ def _run_remove(job_id: str, addon_id: str) -> dict[str, Any]:
             raise addons.AddonConflict(f"{addon_id} was switched on, Remove stopped")
 
     _require_switch_off()
-
-    def _progress(step: str, message: str, data: dict[str, Any]) -> None:
-        nonlocal phase
-        phase += 1
-        set_job_status(
-            job_id, status="running", processed=phase, total=_REMOVE_PHASES, message=message
-        )
-        add_job_log(job_id, message, step=step, data=data)
 
     # A mistake here cannot be undone any other way.
     backup_name = _create_backup()["backup_name"]

@@ -245,7 +245,7 @@ class DerivedCache:
                 for key, revalidation in todo:
                     try:
                         revalidation.rebuild(conn)
-                    except Exception as exc:  # noqa: BLE001 - re-raised after the others ran
+                    except Exception as exc:  # re-raised below, after the others ran
                         logger.warning(
                             "cached value %s could not be rebuilt; its old value is served "
                             "until a later run: %s",

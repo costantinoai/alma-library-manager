@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import math
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any
+
+from alma.core.time import utcnow_aware
 
 from .value_keys import candidate_value_keys
 
@@ -24,10 +26,12 @@ from .value_keys import candidate_value_keys
 # evaluation. The exposure-only `branch_attribution`, `branch_evidence` and
 # `value_keys` did not bump; a v6 row may simply lack them.
 # v7 (2026-12-06, ledger 127): the `retrieval_rrf_*` reward keys now carry the
-# lens's channel weight (Andrea: the weight acts on the final score), and every
+# lens's channel weight (the weight acts on the final score), and every
 # candidate is hydrated from the corpus whatever lane found it, so a v6 row and a
 # v7 row measure different things under the same names.
-FEATURE_SCHEMA_VERSION = "discovery-features-v7"
+# v8 (ranker v17): the Topic and Author families are gone, and with them the
+# `topic_score`, `author_affinity` and `author_affinity_*` reward keys.
+FEATURE_SCHEMA_VERSION = "discovery-features-v8"
 
 _SCALAR_DIAGNOSTICS = (
     "semantic_similarity_centroid_raw",
@@ -44,13 +48,12 @@ _SCALAR_DIAGNOSTICS = (
     "cocitation_strength",
     "coupling_count",
     "cocitation_count",
+    "seed_support",
     "ppr_library_raw",
     "ppr_loved_raw",
 )
 
 _SIGNAL_FEATURES = (
-    "topic_score",
-    "author_affinity",
     "journal_affinity",
     "recency_boost",
     "citation_quality",
@@ -98,7 +101,7 @@ def build_feature_snapshot(
     counterfactual evaluation.
     """
 
-    feature_timestamp = timestamp or datetime.now(timezone.utc).isoformat()
+    feature_timestamp = timestamp or utcnow_aware().isoformat()
     breakdown = candidate.get("score_breakdown") or {}
     reward: dict[str, dict] = {}
     retrieval_breakdown = candidate.get("retrieval_score_breakdown") or {}
@@ -139,18 +142,8 @@ def build_feature_snapshot(
     for name in _SIGNAL_FEATURES:
         detail = breakdown.get(name) or {}
         availability = True
-        if name == "author_affinity":
-            availability = bool(str(candidate.get("authors") or "").strip())
-        elif name == "journal_affinity":
+        if name == "journal_affinity":
             availability = bool(str(candidate.get("journal") or "").strip())
-        elif name == "topic_score":
-            # A paper whose topics could not be resolved at all has an UNKNOWN
-            # topic score, not a measured zero. `measure_candidate` reports that
-            # as `topic_match_mode == "none"`. Marking it measured would let the
-            # graded overlap (which is 0.0 when nothing matches) punish a paper
-            # for missing metadata — the hydration-completeness trap — instead
-            # of imputing the family at its corpus prior.
-            availability = str(breakdown.get("topic_match_mode") or "none") != "none"
         elif name == "recency_boost":
             availability = bool(candidate.get("publication_date") or candidate.get("year"))
         elif name == "citation_quality":
@@ -174,9 +167,26 @@ def build_feature_snapshot(
     for name in _SCALAR_DIAGNOSTICS:
         availability = name in breakdown
         if name.startswith("semantic_similarity"):
-            availability = bool(breakdown.get("candidate_embedding_ready"))
+            # Measured against the lens evidence the atom compares with; the
+            # measure step records which evidence existed (a vector alone
+            # measures nothing).
+            if "negative" in name:
+                availability = bool(breakdown.get("semantic_negative_available"))
+            elif "centroid" in name:
+                availability = bool(breakdown.get("semantic_centroid_available"))
+            elif "exemplar" in name:
+                availability = bool(breakdown.get("semantic_exemplar_available"))
+            else:
+                availability = bool(
+                    breakdown.get("semantic_centroid_available")
+                    or breakdown.get("semantic_exemplar_available")
+                )
         elif name.startswith("lexical_similarity"):
-            availability = bool(str(candidate.get("title") or candidate.get("abstract") or "").strip())
+            # Needs a fitted lexical profile; the penalty needs negative texts.
+            if "negative" in name:
+                availability = bool(breakdown.get("lexical_negative_available"))
+            else:
+                availability = bool(breakdown.get("lexical_available"))
         elif (
             name.startswith("coupling")
             or name.startswith("cocitation")
@@ -274,14 +284,6 @@ def build_feature_snapshot(
             projection.get(axis),
             available=axis in projection,
             evidence_count=(projection.get(f"{axis}_evidence_count") or 0),
-        )
-
-    author_atoms = breakdown.get("author_affinity_atoms") or {}
-    for atom in ("max", "mean", "first", "last", "followed"):
-        reward[f"author_affinity_{atom}"] = _feature(
-            author_atoms.get(atom),
-            available=bool(author_atoms),
-            evidence_count=author_atoms.get("evidence_count") or 0,
         )
 
     exposure = {

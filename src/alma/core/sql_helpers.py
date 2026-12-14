@@ -13,9 +13,8 @@ import functools
 import inspect
 import json
 import sqlite3
-from collections.abc import Callable, Iterable
-
-from alma.core.components import not_component_sql
+from collections.abc import Callable, Iterable, Mapping
+from typing import Any
 
 #: Membership in a list of any length: `WHERE id {IN_ID_LIST}`, bound to `id_list(ids)`.
 IN_ID_LIST = "IN (SELECT value FROM json_each(?))"
@@ -32,6 +31,45 @@ def table_exists(db: sqlite3.Connection, table: str) -> bool:
         (table,),
     ).fetchone()
     return row is not None
+
+
+def is_missing_table(exc: sqlite3.Error) -> bool:
+    """Whether a failed read failed only because a table does not exist.
+
+    The one failure that may read as "no rows": an optional table (an add-on, a
+    late migration, a partial test schema) that is not there yet. Every other
+    SQLite error (a locked or busy database, a malformed query, a disk error)
+    means the store could not answer, so the caller re-raises it instead of
+    reading it as an empty result.
+    """
+    return "no such table" in str(exc).lower()
+
+
+def paper_row(conn: sqlite3.Connection, paper_id: str) -> sqlite3.Row | None:
+    """The full ``papers`` row with this id, or None when there is none.
+
+    The one read of a single paper by id; a read that adds a condition (a
+    membership, a status) writes its own query.
+    """
+    return conn.execute("SELECT * FROM papers WHERE id = ?", (paper_id,)).fetchone()
+
+
+def author_row(conn: sqlite3.Connection, author_id: str) -> sqlite3.Row | None:
+    """The full ``authors`` row with this id, or None when there is none."""
+    return conn.execute("SELECT * FROM authors WHERE id = ?", (author_id,)).fetchone()
+
+
+def row_value(row: Mapping[str, Any] | sqlite3.Row, key: str) -> Any:
+    """The row's ``key`` column, or None when the row does not hold it.
+
+    A query that did not select the column, or a dict without the key, reads as
+    None: ``sqlite3.Row`` raises IndexError for an unknown name and a dict
+    raises KeyError.
+    """
+    try:
+        return row[key]
+    except (KeyError, IndexError):
+        return None
 
 
 def id_list(ids: Iterable[str | int]) -> str:
@@ -117,6 +155,10 @@ def standalone_paper_sql(alias: str = "p", *, leading_and: bool = False) -> str:
     ``alias`` is the ``papers`` table alias; ``leading_and=True`` prepends
     ``" AND "`` for appending onto an existing ``WHERE``.
     """
+    # Local import: `core.components` and `core.paper_groups` import this
+    # module at load time, so it keeps no load-time alma import of its own.
+    from alma.core.components import not_component_sql
+
     clause = (
         f"{canonical_paper_filter(alias)} "
         f"AND COALESCE({alias}.parent_paper_id, '') = '' "
@@ -178,7 +220,7 @@ def preference_evidence_sql(alias: str = "p") -> str:
 
     Not rejected, and not an untriaged capture: an Inbox paper is scoped out of
     every preference query (D28) until you judge it. A 4-5 rating is such a
-    judgement (D6, Andrea 2026-12-06), so a rated-up Inbox paper counts.
+    judgement (D6), so a rated-up Inbox paper counts.
 
     Parameters
     ----------
@@ -263,7 +305,7 @@ def _taste_fingerprint_queries() -> tuple[str, ...]:
     """The reads of :func:`taste_state_fingerprint`, built once.
 
     Feedback events count only when they are verdicts: an engagement event
-    (a paper opened, a reading-list change) feeds no taste-derived value, so it
+    (a paper opened, a link clicked) feeds no taste-derived value, so it
     must not invalidate one. The verdict predicate lives with the event
     vocabulary in ``services.feedback_substrate``, which imports this module,
     so it is read here at first use.
@@ -341,7 +383,11 @@ def _read_taste_fingerprint(conn: sqlite3.Connection, queries: tuple[str, ...]) 
     for sql in queries:
         try:
             parts.append(tuple(conn.execute(sql).fetchone() or ()))
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            # A table that does not exist yet fingerprints as None; any other
+            # store error raises, so no cache is kept on a read that failed.
+            if not is_missing_table(exc):
+                raise
             parts.append(None)
     return tuple(parts)
 
@@ -369,14 +415,13 @@ def corpus_growth_fingerprint(conn: sqlite3.Connection) -> tuple:
     for table in _CORPUS_GROWTH_TABLES:
         try:
             parts.append(conn.execute(f"SELECT MAX(rowid) FROM {table}").fetchone()[0])
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            # A table that does not exist yet fingerprints as None; any other
+            # store error raises, so no cache is kept on a read that failed.
+            if not is_missing_table(exc):
+                raise
             parts.append(None)
     return tuple(parts)
-
-
-def taste_cache_fingerprint(conn: sqlite3.Connection) -> tuple:
-    """What a cached taste-derived value depends on: the taste state and the corpus it was read against."""
-    return (taste_state_fingerprint(conn), corpus_growth_fingerprint(conn))
 
 
 #: Who rebuilds the taste caches in the background when a read found one older
@@ -639,10 +684,9 @@ def standalone_paper_sql_for_db(
     minimal ``papers`` tables; in those contexts there is no child axis to
     filter, so every row is treated as standalone.
     """
-    try:
-        columns = {str(row[1]) for row in conn.execute(f"PRAGMA table_info({table})")}
-    except sqlite3.OperationalError:
-        columns = set()
+    # PRAGMA table_info lists no columns for a table that does not exist, so
+    # the only error left is a store that cannot answer, and that raises.
+    columns = {str(row[1]) for row in conn.execute(f"PRAGMA table_info({table})")}
     required = {"canonical_paper_id", "parent_paper_id", "component_type"}
     clause = standalone_paper_sql(alias) if required.issubset(columns) else "1=1"
     return f" AND {clause}" if leading_and else clause

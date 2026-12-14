@@ -7,24 +7,29 @@ import re
 import sqlite3
 from urllib.parse import parse_qs, urlparse
 
+import requests
+
 from alma.application import library as library_app
 from alma.application import paper_actions
 from alma.application.ingest import IngestItem, persist
 from alma.core.concurrency import bounded_thread_pool
 from alma.core.db_write import run_write_unit
 from alma.core.fetch_outcome import SourceRequestError
-from alma.core.resolution import arxiv_doi
+from alma.core.network_policy import ExternalAccessError
+from alma.core.resolution import arxiv_doi, extract_arxiv_id
+from alma.core.sql_helpers import paper_row
 from alma.core.time import utcnow
 from alma.core.utils import (
+    bare_openalex_work_id,
     is_doi_shaped,
     normalize_doi,
 )
 from alma.discovery import similarity as sim_module
+from alma.discovery.defaults import read_discovery_settings
 from alma.discovery.engine import (
-    build_preference_profile,
+    compute_preference_profile,
     get_library_papers,
     get_rated_publications,
-    load_settings,
     publication_text,
 )
 from alma.discovery.source_search import (
@@ -37,7 +42,6 @@ from alma.openalex.client import (
     _ensure_schema,
     _normalize_work,
     author_works_filter,
-    normalize_openalex_work_id,
     search_authors,
 )
 from alma.openalex.http import get_client
@@ -47,7 +51,6 @@ logger = logging.getLogger(__name__)
 
 _OA_WORK_RE = re.compile(r"(?:https?://)?(?:www\.)?openalex\.org/(W\d+)", re.IGNORECASE)
 _DOI_RE = re.compile(r"(10\.\d{4,9}/[-._;()/:A-Z0-9]+)", re.IGNORECASE)
-_ARXIV_RE = re.compile(r"(?:arxiv(?:\.org)?(?:/abs|/pdf)?/?)?(\d{4}\.\d{4,5})(?:v\d+)?", re.IGNORECASE)
 
 
 def _extract_openalex_work_id(text: str) -> str | None:
@@ -70,7 +73,9 @@ def _extract_doi(text: str) -> str | None:
     parsed = None
     try:
         parsed = urlparse(raw)
-    except Exception:
+    except ValueError:
+        # Text that is not a URL (urlparse refuses e.g. a bad IPv6 host) is
+        # searched for a bare DOI below instead.
         parsed = None
 
     # Every branch gates on `is_doi_shaped`: `normalize_doi` is a cleaner,
@@ -95,19 +100,6 @@ def _extract_doi(text: str) -> str | None:
     if m:
         return normalize_doi(m.group(1))
     return None
-
-
-def _extract_arxiv_doi(text: str) -> str | None:
-    raw = (text or "").strip()
-    if not raw:
-        return None
-    m = _ARXIV_RE.search(raw)
-    if not m:
-        return None
-    arxiv_id = m.group(1)
-    if not arxiv_id:
-        return None
-    return arxiv_doi(arxiv_id)
 
 
 def _seed_sibling_resolve_cache(work: dict, resp) -> None:
@@ -174,7 +166,7 @@ def _fetch_work_by_openalex_id(openalex_work_id: str) -> dict | None:
     # `https://openalex.org/W…` URL), and the canonical path is also what
     # `_seed_sibling_resolve_cache` keys, so a preview-resolved work is a
     # guaranteed cache hit here.
-    wid = normalize_openalex_work_id((openalex_work_id or "").strip()).upper()
+    wid = bare_openalex_work_id((openalex_work_id or "").strip()).upper()
     if not wid:
         return None
     return _fetch_work(wid)
@@ -349,7 +341,9 @@ def fetch_top_cited_titles_by_author(
                 if len(titles) >= n:
                     break
             return author_oid.lower(), titles
-        except Exception:
+        except (requests.RequestException, ExternalAccessError, ValueError) as exc:
+            # Best-effort (see the docstring): this author shows no titles.
+            logger.warning("OpenAlex top titles for %s failed: %s", author_oid, exc)
             return author_oid.lower(), []
 
     out: dict[str, list[str]] = {}
@@ -449,9 +443,10 @@ def _resolve_raw_work_for_query(query: str) -> tuple[dict | None, str]:
         if work:
             return work, "doi"
 
-    arxiv_doi = _extract_arxiv_doi(q)
-    if arxiv_doi:
-        work = _fetch_work_by_doi(arxiv_doi)
+    # An arXiv id in the text (the one extractor) names its DataCite DOI.
+    arxiv_id = extract_arxiv_id(q)
+    if arxiv_id:
+        work = _fetch_work_by_doi(arxiv_doi(arxiv_id))
         if work:
             return work, "arxiv"
 
@@ -463,10 +458,11 @@ def _resolve_raw_work_for_query(query: str) -> tuple[dict | None, str]:
     # saves) or report not-found honestly.
     try:
         parsed = urlparse(q)
-        if parsed.scheme in ("http", "https") and parsed.netloc:
-            return None, "not_found"
-    except Exception:
-        pass
+    except ValueError:
+        # Not a URL (urlparse refuses e.g. a bad IPv6 host): searched as text below.
+        parsed = None
+    if parsed is not None and parsed.scheme in ("http", "https") and parsed.netloc:
+        return None, "not_found"
 
     results = _search_works_raw(q, limit=1)
     if results:
@@ -475,13 +471,13 @@ def _resolve_raw_work_for_query(query: str) -> tuple[dict | None, str]:
 
 
 def _build_personal_scorer(db: sqlite3.Connection):
-    settings = load_settings(db)
+    settings = read_discovery_settings(db)
     positive, negative = get_rated_publications(db)
     if not positive:
         positive = get_library_papers(db)
         negative = []
 
-    preference_profile = build_preference_profile(
+    preference_profile = compute_preference_profile(
         db,
         positive,
         negative,
@@ -493,26 +489,18 @@ def _build_personal_scorer(db: sqlite3.Connection):
     positive_centroid = None
     negative_centroid = None
     if sim_module.has_active_embeddings(db):
+        # None when no paper has a vector; a store that cannot answer raises.
         if positive:
-            try:
-                positive_centroid = sim_module.compute_embedding_centroid(positive, db)
-            except Exception:
-                positive_centroid = None
+            positive_centroid = sim_module.compute_embedding_centroid(positive, db)
         if negative:
-            try:
-                negative_centroid = sim_module.compute_embedding_centroid(negative, db)
-            except Exception:
-                negative_centroid = None
+            negative_centroid = sim_module.compute_embedding_centroid(negative, db)
 
     # Build the TF-IDF lexical profile ONCE per request — building it
     # per-candidate runs two `fit_transform` over the entire library on
     # every score call, which dominates request latency for users with
     # large libraries.
-    lexical_profile = None
-    try:
-        lexical_profile = sim_module.build_lexical_profile(positive_texts, negative_texts)
-    except Exception:
-        lexical_profile = None
+    # build_lexical_profile logs and skips a vectorizer that cannot fit itself.
+    lexical_profile = sim_module.build_lexical_profile(positive_texts, negative_texts)
 
     return (
         settings,
@@ -597,7 +585,13 @@ def _score_search_result(
             scoring_settings=settings,
             calibration=calibration,
         )
-    except Exception:
+    except Exception as exc:
+        # Best-effort per result: one result the scorer cannot read is listed
+        # unscored instead of failing the whole search.
+        logger.warning(
+            "Manual search: scoring %s failed, listed unscored: %s",
+            candidate.get("id") or candidate.get("title"), exc, exc_info=True,
+        )
         return 0.0, {}
 
 
@@ -761,7 +755,7 @@ def stream_online_sources(
 
     max_items = max(1, min(int(limit or 20), 100))
 
-    source_settings = load_settings(db)
+    source_settings = read_discovery_settings(db)
 
     raw_by_source: dict[str, list[dict]] = {}
     # Sources that ended without an answer, each with its failure kind.
@@ -836,7 +830,7 @@ def stream_online_sources(
     # NOT reorder the list. A failure here costs the chips, never the list.
     try:
         scored = _personal_fit(db, raw_query, ranked_raw, ranked)
-    except Exception as exc:  # noqa: BLE001 - the ranked list is already out
+    except Exception as exc:  # the ranked list is already out
         logger.warning("Find & Add personal fit failed: %s", exc, exc_info=True)
         yield {"type": "personal_fit_error", "error": str(exc)}
         return
@@ -878,12 +872,10 @@ def _personal_fit(
 
     lexical_details_by_idx: dict[str, dict] = {}
     if lexical_profile is not None and candidate_texts:
-        try:
-            lexical_details_by_idx = sim_module.batch_compute_lexical_similarity(
-                candidate_texts, lexical_profile
-            )
-        except Exception:
-            lexical_details_by_idx = {}
+        # batch_compute_lexical_similarity logs and skips a channel it cannot compute.
+        lexical_details_by_idx = sim_module.batch_compute_lexical_similarity(
+            candidate_texts, lexical_profile
+        )
 
     scored: list[dict] = []
     total = max(1, len(ranked))
@@ -987,7 +979,7 @@ def _not_asked(source: str, branch: str) -> str:
 
 
 def asked_doi_aliases(doi: str | None, match_source: str, *, source: str = "openalex") -> tuple[str, ...]:
-    """The asked DOI to keep as an alias, or nothing. THE rule (owner decision 2026-11-29, ledger 118).
+    """The asked DOI to keep as an alias, or nothing. THE rule.
 
     Only a DOI OpenAlex itself answered (``/works/doi:<doi>`` -> match source
     `ASKED_DOI_SOURCE`) with an OpenAlex record (not a candidate fallback). The
@@ -1142,21 +1134,35 @@ def save_online_search_result(
     The DOI asked for is kept as an alias of the stored paper when OpenAlex
     answered it with another work (``IngestItem.alias_dois``).
 
-    Returns the saved paper row with ``match_source``, ``action``, ``rating``
-    and ``was_in_library`` (the paper was in the Library before this save).
-    Raises `WorkNotResolvedError` when nothing resolved the work.
+    Returns the saved paper row with ``match_source``, ``action``, ``rating``,
+    ``was_in_library`` (the paper was in the Library before this save) and
+    ``openalex_error`` (the OpenAlex failure the candidate fallback covered, or
+    None). Raises `WorkNotResolvedError` when nothing resolved the work, and
+    `SourceRequestError` when OpenAlex failed and there is no candidate.
     """
     action = (action or "add").strip().lower()
     if action not in _ONLINE_SEARCH_ACTION_RATINGS and action != TRACK_ACTION:
         raise ValueError(f"Invalid action: {action!r}")
 
-    raw_work, match_source = _resolve_work_from_inputs(
-        openalex_id=openalex_id,
-        doi=doi,
-        link=link,
-        title=title,
-        query=query,
-    )
+    # An OpenAlex failure (a refused key, a rate limit, a 5xx, a malformed
+    # answer) is not "no such work", so without a candidate it still raises.
+    # A save that carries its own metadata (``candidate``) does not need
+    # OpenAlex: it falls back on the candidate, the failure is logged, and the
+    # outcome names it (``openalex_error``).
+    openalex_error: str | None = None
+    try:
+        raw_work, match_source = _resolve_work_from_inputs(
+            openalex_id=openalex_id,
+            doi=doi,
+            link=link,
+            title=title,
+            query=query,
+        )
+    except SourceRequestError as exc:
+        if not candidate:
+            raise
+        logger.warning("OpenAlex failed on a save; saving the candidate's own metadata: %s", exc)
+        raw_work, match_source, openalex_error = None, "not_found", str(exc)
     # Normalization is pure CPU (no network) — fine to do before the unit.
     normalized: dict = _normalize_work(raw_work) if raw_work is not None else {}
 
@@ -1339,7 +1345,7 @@ def save_online_search_result(
         db, _persist, label="online_search_save"
     )
 
-    row = db.execute("SELECT * FROM papers WHERE id = ?", (paper_id,)).fetchone()
+    row = paper_row(db, paper_id)
     if not row:
         raise RuntimeError("Paper was upserted but could not be loaded")
     out = dict(row)
@@ -1347,4 +1353,5 @@ def save_online_search_result(
     out["action"] = action
     out["rating"] = effective_rating
     out["was_in_library"] = was_in_library
+    out["openalex_error"] = openalex_error
     return out

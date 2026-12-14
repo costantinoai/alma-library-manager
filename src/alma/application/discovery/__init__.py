@@ -8,35 +8,34 @@ import logging
 import sqlite3
 import uuid
 from collections import defaultdict
-from datetime import datetime
 from threading import Event, Lock
 from time import perf_counter
 from typing import Any
+
+import numpy as np
 
 from alma.core.components import classify_component
 from alma.core.concurrency import bounded_thread_pool
 from alma.core.db_write import write_in_timed_sections, write_section
 from alma.core.derived_cache import DERIVED
+from alma.core.operations.models import log_job_step
 from alma.core.paper_groups import is_component_row, resolve_paper_root_id
 from alma.core.paper_tiers import promote_to_full
-from alma.core.settings_helpers import setting_float
 from alma.core.sql_helpers import (
-    IN_ID_LIST,
-    id_list,
     is_admissible_candidate,
+    is_missing_table,
     standalone_paper_sql,
 )
 from alma.core.time import utcnow
-from alma.core.vector_blob import vector_generation
+from alma.core.utils import chunked
+from alma.core.vector_blob import RUNTIME_DTYPE, corpus_vector_buffer, vector_generation
 from alma.discovery import similarity as sim_module
-from alma.discovery.scoring import (
-    compute_preference_profile,
-    resolve_candidate_topics,
+from alma.discovery.defaults import (
+    MAX_LENS_BRANCHES,
+    bounded_float,
+    read_discovery_settings,
 )
-from alma.discovery.scoring import (
-    load_settings as load_scoring_settings,
-)
-from alma.discovery.semantic_scholar import S2_SPECTER2_MODEL
+from alma.discovery.scoring import compute_preference_profile
 from alma.openalex.work_types import is_proposed_work_type
 from alma.services.s2_vectors import store_candidate_s2_vector
 
@@ -51,74 +50,24 @@ from .features import FEATURE_SCHEMA_VERSION
 
 # --- D-9: re-exported from .lens_crud (moved out of this god-module) ---
 from .lens_crud import (
-    _AUTO_WEIGHT_CEIL,
-    _AUTO_WEIGHT_FLOOR,
-    _AUTO_WEIGHT_HALF_LIFE_DAYS,
-    _AUTO_WEIGHT_MUTE_THRESHOLD,
-    _AUTO_WEIGHT_PRIOR_STRENGTH,
-    _AUTO_WEIGHT_ROTATE_THRESHOLD,
-    _PAPER_DISMISS_DECAY_HALF_LIFE_DAYS,
-    _PAPER_DISMISS_HARD_HALF_LIFE_DAYS,
-    _PAPER_DISMISS_HARD_THRESHOLD,
-    _PAPER_DISMISS_SIGNAL_HARD,
-    _PAPER_DISMISS_SIGNAL_SOFT,
     _PAPER_DISMISS_SUPPRESSION_THRESHOLD,
-    DEFAULT_BRANCH_CONTROLS,
-    DEFAULT_CHANNEL_WEIGHTS,
-    VALID_CONTEXT_TYPES,
-    VALID_RECOMMENDATION_ACTIONS,
-    _aggregate_branch_outcomes,
-    _apply_branch_auto_lifecycle,
-    _apply_branch_controls,
-    _branch_control_state,
-    _compute_branch_auto_weight,
-    _decay_factor,
-    _enrich_branches_with_outcomes,
-    _json_dump,
-    _json_load,
-    _load_branch_outcome_map,
-    _make_branch_id,
-    _map_lens_row,
-    _normalize_branch_controls,
     _normalize_channel_weights,
-    _normalize_recommendation,
     _paper_dismissal_scores,
-    _parse_action_datetime,
-    _resolve_lens_branch_controls,
-    apply_branch_control_action,
-    count_new_discovery_recommendations,
-    create_lens,
     default_channel_weights,
-    delete_lens,
     get_lens,
-    home_discovery_snapshot,
-    latest_discovery_refresh_window,
-    list_lens_recommendations,
-    list_lenses,
-    mark_lens_seen,
-    mark_recommendation_action,
-    read_settings,
-    reorder_lenses,
-    reset_settings_to_defaults,
-    undo_recommendation_dismiss,
-    update_lens,
-    upsert_setting,
 )
+from .mode_policy import resolve_mode_policy
 from .observations import (
     insert_ranking_candidates,
     is_selected,
     ranking_candidate_rows,
-    record_impressions,
+    record_deck_skips,
 )
 from .outcome_eval import request_outcome_eval_refresh_after_job  # registers scoring:outcome_eval
 from .ranker import RANKER_VERSION, apply_repaired_prior
 
 # --- D-9: re-exported from .retrieval (moved out of this god-module) ---
 from .retrieval import (
-    _candidate_author_keys,
-    _candidate_source_bucket,
-    _candidate_topic_keys,
-    _candidate_venue_key,
     _merge_channel_candidates,
     _recommendation_mix_summary,
     _retrieve_external_channel,
@@ -132,32 +81,10 @@ from .scoring_loop import SIGNAL_NAMES, ScoringContext, score_candidates
 
 # --- D-9: re-exported from .seed_profile (moved out of this god-module) ---
 from .seed_profile import (
-    _KEYWORD_STOP_WORDS,
     _attach_signal_scores_to_seeds,
-    _build_recent_win_queries,
-    _build_seed_branches,
     _build_topic_keyword_cold_start_summary,
-    _candidate_negative_preference_penalty,
-    _cluster_seed_papers_lexical,
-    _cluster_seed_papers_vector,
-    _extract_keywords,
-    _fetch_seed_embedding_vectors,
     _load_seed_papers_for_lens,
-    _negative_preference_context,
-    _plan_branch_queries_deterministic,
-    _planner_clamp,
-    _planner_sanitize_queries,
-    _recent_positive_publications,
-    _resolve_branch_resolution,
-    _resolve_branch_temperature,
-    _seed_strength,
-    _seed_token_set,
-    _tokenize_for_keywords,
-    _top_preferred_authors,
-    _top_profile_terms,
-    lens_branch_cap,
     load_library_preference_inputs,
-    preview_lens_branches,
     resolve_lens_branches,
     split_preference_pubs,
 )
@@ -187,6 +114,16 @@ logger = logging.getLogger(__name__)
 # CPU contention rather than pathological work in one lane.
 _LENS_REFRESH_GATE = Lock()
 
+#: Seconds one retrieval lane may take before the refresh builds the deck
+#: without it: a five-minute cap. Every lane is a LOCAL read (network
+#: collection belongs to scheduled maintenance), so this only stops
+#: pathological computation. A short cap bound the deck instead: at 8 s the
+#: external lane, waiting on the shared preference profile (7.8 s), was cut on
+#: every refresh; at 60 s a Raspberry Pi under load lost its graph and
+#: offline-frontier lanes (70-120 s). The profile is now finished before the
+#: lane clocks start.
+LANE_DEADLINE_S = 300.0
+
 # ---------------------------------------------------------------------------
 # Scoring cache — library-derived artifacts that are stable between refreshes
 # ---------------------------------------------------------------------------
@@ -197,6 +134,8 @@ def _library_fingerprint(
     model: str,
     positive_ids: list[str],
     negative_ids: list[str],
+    *,
+    negative_weights: dict[str, float],
 ) -> str:
     """A stable hash of the seed papers and of their vectors' generation.
 
@@ -214,6 +153,10 @@ def _library_fingerprint(
         The active embedding model.
     positive_ids, negative_ids : list[str]
         The positive and negative seed paper ids.
+    negative_weights : dict of str to float
+        Each negative's weight (``seed_profile.negative_document_weight``),
+        so the caches move when a negative strengthens or fades; rounded to
+        two decimals, so an aging verdict does not miss the cache every time.
 
     Returns
     -------
@@ -225,7 +168,7 @@ def _library_fingerprint(
     payload = (
         "|".join(sorted(positive_ids))
         + "||"
-        + "|".join(sorted(negative_ids))
+        + "|".join(f"{pid}@{negative_weights.get(pid, 1.0):.2f}" for pid in sorted(negative_ids))
         + "||"
         + "|".join(str(value) for value in tuple(generation))
     )
@@ -241,8 +184,10 @@ def _cache_get(db: sqlite3.Connection, cache_key: str, fingerprint: str) -> dict
         ).fetchone()
         if row and str(row["fingerprint"]) == fingerprint:
             return {"json": row["value_json"], "blob": row["value_blob"]}
-    except Exception:
-        pass
+    except sqlite3.OperationalError as exc:
+        # No cache table yet reads as a miss; any other store error raises.
+        if not is_missing_table(exc):
+            raise
     return None
 
 
@@ -260,14 +205,14 @@ def _cache_put(db: sqlite3.Connection, cache_key: str, cache_type: str,
         with write_section(db, label=f"discovery scoring cache: {cache_key}"):
             db.execute(
                 """INSERT INTO scoring_cache (cache_key, cache_type, fingerprint, value_json, value_blob, created_at)
-                   VALUES (?, ?, ?, ?, ?, datetime('now'))
+                   VALUES (?, ?, ?, ?, ?, datetime(?))
                    ON CONFLICT(cache_key) DO UPDATE SET
                        cache_type = excluded.cache_type,
                        fingerprint = excluded.fingerprint,
                        value_json = excluded.value_json,
                        value_blob = excluded.value_blob,
                        created_at = excluded.created_at""",
-                (cache_key, cache_type, fingerprint, value_json, value_blob),
+                (cache_key, cache_type, fingerprint, value_json, value_blob, utcnow().isoformat()),
             )
     except Exception as exc:
         logger.debug("Cache write failed for %s: %s", cache_key, exc)
@@ -276,13 +221,9 @@ try:
     import numpy as np
 
     _NUMPY_AVAILABLE = True
-except Exception:
+except ImportError:
     np = None  # type: ignore[assignment]
     _NUMPY_AVAILABLE = False
-
-
-def _chunked(items: list[str], size: int) -> list[list[str]]:
-    return [items[idx:idx + size] for idx in range(0, len(items), size)]
 
 
 def _derive_recommendation_provenance(candidate: dict, lens_id: str) -> dict[str, Any]:
@@ -324,13 +265,8 @@ def refresh_lens_recommendations(
     limit: int = 50,
     ctx=None,
     rebuild_branches: bool = False,
-    exploration_seed: int | None = None,
 ) -> dict | None:
-    """Queue concurrent lens refreshes behind one local-retrieval work slot.
-
-    ``exploration_seed`` fixes the random draw of the deck's exploration slots
-    (an evaluation compares settings on the same draw); None draws a fresh one.
-    """
+    """Queue concurrent lens refreshes behind one local-retrieval work slot."""
     waiting_since = perf_counter()
     with _LENS_REFRESH_GATE:
         waited_ms = int(round((perf_counter() - waiting_since) * 1000))
@@ -352,8 +288,47 @@ def refresh_lens_recommendations(
             limit=limit,
             ctx=ctx,
             rebuild_branches=rebuild_branches,
-            exploration_seed=exploration_seed,
         )
+
+
+def standalone_stored_vectors(
+    db: sqlite3.Connection, model: str, paper_ids: list[str]
+) -> dict[str, np.ndarray]:
+    """The stored ``model`` vector of each standalone paper among ``paper_ids``.
+
+    Vectors come from the shared buffer of the model
+    (`core.vector_blob.corpus_vector_buffer`), decoded once per vector
+    generation. Only a standalone paper lends its vector: a component or a
+    merged twin is not the candidate itself.
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        Open connection.
+    model : str
+        The active embedding model key.
+    paper_ids : list of str
+        Local paper ids of the candidates.
+
+    Returns
+    -------
+    dict
+        ``{paper_id: float32 vector}`` for the standalone papers with a vector.
+    """
+    buffer = corpus_vector_buffer(db, model)
+    out: dict[str, np.ndarray] = {}
+    # Only papers with a buffer row are asked whether they stand alone.
+    for chunk in chunked([pid for pid in paper_ids if pid in buffer.rows], 200):
+        placeholders = ", ".join("?" for _ in chunk)
+        rows = db.execute(
+            f"SELECT p.id FROM papers p WHERE p.id IN ({placeholders}) AND {standalone_paper_sql('p')}",
+            list(chunk),
+        ).fetchall()
+        # Each kept row upcast from the storage dtype, as `decode_vector` returns it.
+        for row in rows:
+            paper_id = str(row["id"])
+            out[paper_id] = buffer.matrix[buffer.rows[paper_id]].astype(RUNTIME_DTYPE)
+    return out
 
 
 def _refresh_lens_recommendations(
@@ -364,16 +339,11 @@ def _refresh_lens_recommendations(
     limit: int = 50,
     ctx=None,
     rebuild_branches: bool = False,
-    exploration_seed: int | None = None,
 ) -> dict | None:
     """Generate per-lens recommendations using 4 retrieval channels."""
     overall_start = perf_counter()
     phase_started = overall_start
     timings_ms: dict[str, int] = {}
-
-    def _log(step: str, message: str, **kwargs):
-        if ctx is not None:
-            ctx.log_step(step, message, **kwargs)
 
     lens = get_lens(db, lens_id)
     if lens is None:
@@ -393,7 +363,7 @@ def _refresh_lens_recommendations(
             "timings_ms": {"seed_load": timings_ms["seed_load"], "total": int(round((perf_counter() - overall_start) * 1000))},
         }
 
-    _log("seeds", f"Lens '{lens_name}': loaded {len(seeds)} seed papers", data={"seeds": len(seeds)})
+    log_job_step(ctx, "seeds", f"Lens '{lens_name}': loaded {len(seeds)} seed papers", data={"seeds": len(seeds)})
 
     # One read-only branch plan serves preview semantics, vector centroids and
     # external queries. The refresh writes its identity snapshot only when the
@@ -406,20 +376,20 @@ def _refresh_lens_recommendations(
     # compete for the cores, and the plan could read rows an earlier queued
     # refresh is about to change. The time is reported instead of bounded,
     # because no fallback exists for a first build and a thread cannot be stopped.
-    _log("branches", f"Lens '{lens_name}': resolving branches for {len(seeds)} seeds")
+    log_job_step(ctx, "branches", f"Lens '{lens_name}': resolving branches for {len(seeds)} seeds")
     phase_started = perf_counter()
-    branch_settings = read_settings(db)
     branch_plan = resolve_lens_branches(
         db,
         lens,
         seeds,
-        max_branches=lens_branch_cap(branch_settings),
+        max_branches=MAX_LENS_BRANCHES,
         rebuild=rebuild_branches,
     )
     timings_ms["branch_plan"] = int(round((perf_counter() - phase_started) * 1000))
     resolved_branches = branch_plan.branches
     branch_structure = branch_structure_report(branch_plan)
-    _log(
+    log_job_step(
+        ctx,
         "branches",
         f"Lens '{lens_name}': {branch_structure['message']}",
         data=branch_structure,
@@ -428,7 +398,9 @@ def _refresh_lens_recommendations(
     weights = lens.get("weights") or default_channel_weights(lens["context_type"])
     base_channel_weights = _normalize_channel_weights(weights)
 
-    scoring_settings = load_scoring_settings(db)
+    scoring_settings = read_discovery_settings(db)
+    # The Recommendation Mode's branch spread, resolved once.
+    mode_policy = resolve_mode_policy(scoring_settings)
     channel_weights = base_channel_weights
     # Every lens computes its taste (preference profile + the scoring
     # positive/negative documents) from its OWN context papers — exactly the way
@@ -480,7 +452,7 @@ def _refresh_lens_recommendations(
         lens_collection_id = str((lens.get("context_config") or {}).get("collection_id") or "").strip() or None
     phase_started = perf_counter()
 
-    _log("retrieval", f"Lens '{lens_name}': running 4 retrieval channels (lexical, vector, graph, external)")
+    log_job_step(ctx, "retrieval", f"Lens '{lens_name}': running 4 retrieval channels (lexical, vector, graph, external)")
 
     # Each retrieval lane is wrapped as an Activity subtask so the
     # panel can show per-lane status, duration, and any partial
@@ -653,8 +625,10 @@ def _refresh_lens_recommendations(
             finally:
                 try:
                     conn.close()
-                except Exception:
-                    pass
+                except sqlite3.Error as exc:
+                    # The lane already returned; a failed close leaks one
+                    # connection but does not change the lane's result.
+                    logger.warning("Lane %s: closing its connection failed: %s", lane_name, exc)
         except Exception as exc:
             lane_errors.setdefault(lane_name, exc)
             raise
@@ -662,13 +636,6 @@ def _refresh_lens_recommendations(
             lane_computed[lane_name].set()
 
     lane_label_by_name = {name: label for name, label, _ in lane_specs}
-    # A backstop against pathological local computation, not a normal budget —
-    # and a setting, because when it was a hardcoded 8.0 it silently became the
-    # binding constraint on the external lane. Read through the canonical
-    # settings reader; there is exactly one of those.
-    lane_deadline_s = setting_float(
-        scoring_settings, "limits.lane_deadline_seconds", 180.0, 5.0, 300.0
-    )
 
     lost_lanes: list[dict[str, str]] = []
 
@@ -714,7 +681,7 @@ def _refresh_lens_recommendations(
     try:
         for name, label, fn in lane_specs:
             lane_pool.submit(_run_lane_with_conn, name, label, fn)
-        deadline = perf_counter() + lane_deadline_s
+        deadline = perf_counter() + LANE_DEADLINE_S
         for name, _label, _fn in lane_specs:
             lane_computed[name].wait(timeout=max(0.0, deadline - perf_counter()))
         for name, _label, _fn in lane_specs:
@@ -744,7 +711,7 @@ def _refresh_lens_recommendations(
                 lane_abandoned[name].set()
                 _fail_lane_subtask(
                     name,
-                    f"exceeded the {lane_deadline_s:.0f}s local-read deadline "
+                    f"exceeded the {LANE_DEADLINE_S:.0f}s local-read deadline "
                     f"and was abandoned; this deck was built WITHOUT it",
                 )
                 lane_results[name] = empty_result
@@ -770,7 +737,8 @@ def _refresh_lens_recommendations(
     _external_pair = lane_results.get("external") or ([], {})
     external, external_summary = _external_pair if isinstance(_external_pair, tuple) else (_external_pair, {})
     timings_ms["channel_retrieval"] = int(round((perf_counter() - phase_started) * 1000))
-    _log(
+    log_job_step(
+        ctx,
         "retrieval_channels",
         f"Lens '{lens_name}': retrieval finished with {len(lexical) + len(vector) + len(graph) + len(external)} raw candidates",
         data={
@@ -788,13 +756,15 @@ def _refresh_lens_recommendations(
         },
     )
     if not int(external_summary.get("frontier_size") or 0):
-        _log(
+        log_job_step(
+            ctx,
             "retrieval_detail",
             f"Lens '{lens_name}': external lane skipped, the offline frontier has no live leads",
             data={"frontier_size": 0},
         )
     if external_summary.get("lane_runs") or []:
-        _log(
+        log_job_step(
+            ctx,
             "retrieval_detail",
             f"Lens '{lens_name}': retrieval plan used {len(external_summary.get('lane_runs') or [])} external lane runs",
             data={
@@ -802,7 +772,8 @@ def _refresh_lens_recommendations(
             },
         )
 
-    _log(
+    log_job_step(
+        ctx,
         "merge",
         f"Lens '{lens_name}': merging candidates — lexical={len(lexical)}, vector={len(vector)}, graph={len(graph)}, external={len(external)}",
         data={"lexical": len(lexical), "vector": len(vector), "graph": len(graph), "external": len(external)},
@@ -825,7 +796,8 @@ def _refresh_lens_recommendations(
     hydrated_count = hydrate_local_candidates(db, merged.values())
     lane_candidates = _lane_candidate_keys(merged, limit=limit)
     timings_ms["merge"] = int(round((perf_counter() - phase_started) * 1000))
-    _log(
+    log_job_step(
+        ctx,
         "merge_result",
         f"Lens '{lens_name}': merged into {len(merged)} unique candidates",
         data={
@@ -837,7 +809,8 @@ def _refresh_lens_recommendations(
 
     cached_embeddings_available = sim_module.has_active_embeddings(db)
 
-    _log(
+    log_job_step(
+        ctx,
         "scoring",
         f"Lens '{lens_name}': measuring {len(merged)} candidates for the family ranker",
         data={
@@ -856,7 +829,13 @@ def _refresh_lens_recommendations(
     positive_ids = [str(p.get("id") or "") for p in positive_pubs if p.get("id")]
     negative_ids = [str(p.get("id") or "") for p in negative_pubs if p.get("id")]
     active_embedding_model = sim_module.get_active_embedding_model(db)
-    lib_fp = f"{active_embedding_model}:{_library_fingerprint(db, active_embedding_model, positive_ids, negative_ids)}"
+    negative_weights = {
+        str(p["id"]): sim_module.document_weight(p) for p in negative_pubs if p.get("id")
+    }
+    lib_fp = (
+        f"{active_embedding_model}:"
+        f"{_library_fingerprint(db, active_embedding_model, positive_ids, negative_ids, negative_weights=negative_weights)}"
+    )
 
     # Compute/cache embedding centroids for text similarity
     phase_started = perf_counter()
@@ -864,9 +843,12 @@ def _refresh_lens_recommendations(
     negative_centroid = None
     positive_texts = [sim_module.build_similarity_text(p, conn=db) for p in positive_pubs]
     positive_texts = [t for t in positive_texts if t]
-    negative_texts = [sim_module.build_similarity_text(p, conn=db) for p in negative_pubs]
-    negative_texts = [t for t in negative_texts if t]
-    lexical_profile = sim_module.build_lexical_profile(positive_texts, negative_texts) if positive_texts else None
+    negative_texts, negative_text_weights = sim_module.taste_texts(negative_pubs, db)
+    lexical_profile = (
+        sim_module.build_lexical_profile(positive_texts, negative_texts, negative_text_weights)
+        if positive_texts
+        else None
+    )
     timings_ms["lexical_profile"] = int(round((perf_counter() - phase_started) * 1000))
 
     phase_started = perf_counter()
@@ -880,7 +862,9 @@ def _refresh_lens_recommendations(
             try:
                 positive_centroid = np.frombuffer(cached_pos["blob"], dtype=np.float32).copy()
                 centroid_cache_hit = True
-            except Exception:
+            except ValueError as exc:
+                # A cached blob of the wrong length is recomputed below.
+                logger.warning("Cached positive centroid unreadable, recomputing: %s", exc)
                 positive_centroid = None
         if positive_centroid is None:
             try:
@@ -895,7 +879,9 @@ def _refresh_lens_recommendations(
         if cached_neg and cached_neg["blob"]:
             try:
                 negative_centroid = np.frombuffer(cached_neg["blob"], dtype=np.float32).copy()
-            except Exception:
+            except ValueError as exc:
+                # A cached blob of the wrong length is recomputed below.
+                logger.warning("Cached negative centroid unreadable, recomputing: %s", exc)
                 negative_centroid = None
         if negative_centroid is None and negative_pubs:
             try:
@@ -913,7 +899,9 @@ def _refresh_lens_recommendations(
                 raw = np.frombuffer(cached_pos_ex["blob"], dtype=np.float32)
                 dim = positive_centroid.shape[0] if positive_centroid is not None else 384
                 positive_example_embeddings = [row.copy() for row in raw.reshape(-1, dim)]
-            except Exception:
+            except ValueError as exc:
+                # Exemplars cached at another dimension are reloaded below.
+                logger.warning("Cached positive exemplars unreadable, reloading: %s", exc)
                 positive_example_embeddings = []
         if not positive_example_embeddings:
             try:
@@ -931,7 +919,9 @@ def _refresh_lens_recommendations(
                     raw = np.frombuffer(cached_neg_ex["blob"], dtype=np.float32)
                     dim = positive_centroid.shape[0] if positive_centroid is not None else 384
                     negative_example_embeddings = [row.copy() for row in raw.reshape(-1, dim)]
-                except Exception:
+                except ValueError as exc:
+                    # Exemplars cached at another dimension are reloaded below.
+                    logger.warning("Cached negative exemplars unreadable, reloading: %s", exc)
                     negative_example_embeddings = []
             if not negative_example_embeddings:
                 try:
@@ -946,14 +936,11 @@ def _refresh_lens_recommendations(
     phase_started = perf_counter()
     candidate_text_map: dict[str, str] = {}
     for key, candidate in merged.items():
-        try:
-            candidate_text = sim_module.build_similarity_text(
-                candidate,
-                conn=db,
-                paper_topics=candidate.get("topics") or None,
-            )
-        except Exception:
-            candidate_text = ""
+        candidate_text = sim_module.build_similarity_text(
+            candidate,
+            conn=db,
+            paper_topics=candidate.get("topics") or None,
+        )
         if candidate_text.strip():
             candidate_text_map[key] = candidate_text
     timings_ms["candidate_texts"] = int(round((perf_counter() - phase_started) * 1000))
@@ -1016,7 +1003,7 @@ def _refresh_lens_recommendations(
                 if col == "doi":
                     v = v.lower()
                 value_to_keys[v].append(k)
-            for chunk in _chunked(list(value_to_keys.keys()), 200):
+            for chunk in chunked(list(value_to_keys.keys()), 200):
                 placeholders = ", ".join("?" for _ in chunk)
                 if col == "doi":
                     rows = db.execute(
@@ -1075,32 +1062,13 @@ def _refresh_lens_recommendations(
             pid_to_keys: dict[str, list[str]] = defaultdict(list)
             for key, pid in candidate_paper_ids.items():
                 pid_to_keys[pid].append(key)
-            for chunk in _chunked(list(pid_to_keys.keys()), 200):
-                placeholders = ", ".join("?" for _ in chunk)
-                rows = db.execute(
-                    f"""
-                    SELECT pe.paper_id, pe.embedding
-                    FROM publication_embeddings pe
-                    JOIN papers p ON p.id = pe.paper_id
-                    WHERE pe.model = ?
-                      AND pe.paper_id IN ({placeholders})
-                      AND {standalone_paper_sql('p')}
-                    """,
-                    [active_embedding_model, *chunk],
-                ).fetchall()
-                from alma.core.vector_blob import decode_vector
-                for row in rows:
-                    if not row["embedding"]:
+            stored = standalone_stored_vectors(db, active_embedding_model, list(pid_to_keys))
+            for paper_id, decoded in stored.items():
+                for matched_key in pid_to_keys[paper_id]:
+                    if matched_key in candidate_embedding_map:
                         continue
-                    try:
-                        decoded = decode_vector(row["embedding"])
-                    except Exception:
-                        continue
-                    for matched_key in pid_to_keys.get(str(row["paper_id"]), []):
-                        if matched_key in candidate_embedding_map:
-                            continue
-                        candidate_embedding_map[matched_key] = decoded
-                        reused_embedding_count += 1
+                    candidate_embedding_map[matched_key] = decoded
+                    reused_embedding_count += 1
 
     # Batched, local-only citation-fabric strengths for every candidate that
     # resolved to a local paper — coupling (shared references) + co-citation
@@ -1115,7 +1083,8 @@ def _refresh_lens_recommendations(
             db, candidate_paper_ids, positive_ids, title_lookup=pos_titles
         )
     timings_ms["candidate_embedding_batch"] = int(round((perf_counter() - phase_started) * 1000))
-    _log(
+    log_job_step(
+        ctx,
         "scoring_inputs",
         f"Lens '{lens_name}': prepared scoring inputs ({len(positive_texts)} positive docs, {len(negative_texts)} negative docs)",
         data={
@@ -1156,101 +1125,9 @@ def _refresh_lens_recommendations(
             logger.warning("Batch lexical similarity failed, falling back to per-candidate: %s", exc)
     timings_ms["batch_lexical"] = int(round((perf_counter() - phase_started) * 1000))
 
-    # D-AUDIT-10 (2026-04-24): pre-embed every user-topic term ONCE per
-    # refresh. Inside `compute_topic_overlap`, the semantic fallback
-    # previously re-embedded every user_topic for every candidate
-    # (nested loop: O(candidates × unmatched_paper_topics ×
-    # user_topics)), even though the module-level LRU cache absorbed
-    # repeated calls. That nested call graph was the prime suspect for
-    # the 27-min / 31-rec baseline: with e.g. 500 candidates × 5
-    # unmatched topics × 50 user topics = 125 000 `_get_topic_embedding`
-    # lookups per refresh, the per-call overhead dominates even with a
-    # warm cache. Hoisting the `user_topic_embeddings` dict one level
-    # up collapses that to `O(user_topics)` provider calls + a cheap
-    # dict lookup inside the hot loop. Returns `None` when no
-    # embedding provider is configured — the semantic fallback bails
-    # out via its existing `provider is None` guard.
-    phase_started = perf_counter()
-    user_topic_embeddings: dict[str, Any] | None = None
-    user_topic_weights = profile.get("topic_weights") or {}
-    # Topic remains an explicit lexical/ontology family in online scoring.
-    # Do not invoke an embedding provider here: cold local SPECTER2
-    # inference took minutes and duplicated the candidate-level semantic
-    # family already computed from stored exact-model vectors.
-    _topic_provider = None
-    if user_topic_weights and _topic_provider is not None:
-        user_topic_embeddings = {}
-        for ut in user_topic_weights:
-            try:
-                user_topic_embeddings[ut] = sim_module._get_topic_embedding(
-                    _topic_provider, ut,
-                )
-            except Exception:
-                user_topic_embeddings[ut] = None
-    timings_ms["user_topic_embeddings"] = int(round((perf_counter() - phase_started) * 1000))
-
-    # D-AUDIT-10 follow-up (2026-04-24): batch-embed every candidate
-    # topic term ONCE up front so `_get_topic_embedding` inside the
-    # scoring loop hits the module cache every time. Before this, the
-    # semantic fallback inside `compute_topic_overlap` called
-    # `provider.embed([term])` one term at a time for every unmatched
-    # paper topic — at 500 candidates × ~5 unmatched topics each that's
-    # ~2500 sequential provider round-trips, which even a local
-    # SPECTER2 model takes tens of seconds to satisfy. Doing one big
-    # `provider.embed(all_terms)` call warms the cache in ~O(1) network
-    # round-trip, after which the per-term lookup is a dict hit.
-    #
-    # The term list comes from `resolve_candidate_topics` — the same owner the
-    # SCORER asks. This loop used to read `candidate["topics"]` directly, which
-    # meant it never warmed the title-token fallback, and every candidate with
-    # no curated topics paid ~80 single-term forwards after all (2026-07-27).
-    phase_started = perf_counter()
-    if user_topic_embeddings is not None and _topic_provider is not None:
-        candidate_topic_terms: set[str] = set()
-        for candidate in merged.values():
-            for t in resolve_candidate_topics(candidate, db):
-                term = (t.get("term") or "").strip().lower()
-                if term and term not in sim_module._topic_embedding_cache:
-                    candidate_topic_terms.add(term)
-        if candidate_topic_terms:
-            # Bound the batch size so the embedding provider's own
-            # request budget isn't exceeded on huge refreshes. 256 is
-            # a safe default for SPECTER2; bump later if we
-            # see throughput headroom.
-            terms = sorted(candidate_topic_terms)
-            for chunk_start in range(0, len(terms), 256):
-                chunk = terms[chunk_start:chunk_start + 256]
-                try:
-                    embeddings = _topic_provider.embed(chunk)
-                except Exception:
-                    embeddings = []
-                if not embeddings:
-                    # Provider refused — mark the chunk as "attempted"
-                    # so we don't retry inside the hot loop.
-                    for term in chunk:
-                        sim_module._topic_embedding_cache[term] = None
-                    continue
-                import numpy as np
-                for term, vec in zip(chunk, embeddings):
-                    if vec:
-                        try:
-                            sim_module._topic_embedding_cache[term] = np.array(
-                                vec, dtype=np.float32,
-                            )
-                        except Exception:
-                            sim_module._topic_embedding_cache[term] = None
-                    else:
-                        sim_module._topic_embedding_cache[term] = None
-    timings_ms["candidate_topic_embeddings"] = int(round((perf_counter() - phase_started) * 1000))
-
-    # D-AUDIT-10a (2026-04-24): preload preference_profiles + candidate
-    # authors once per refresh. `get_preference_affinity_signal` inside
-    # `score_candidate` otherwise makes 4 DB round trips per candidate
-    # (`SUM(interaction_count)` + topic affinity lookup + per-candidate
-    # `publication_authors` + author affinity lookup) — on a 500-candidate
-    # refresh that's ~2 000 trips under the SQLite writer lock. Hoisting
-    # to one preload + an `IN (?, ?, …)` authors batch collapses the
-    # hot-loop cost to cheap dict hits.
+    # Preload the verdict topic and author maps and the candidate authors once
+    # per refresh, so `get_preference_affinity_signal` inside `score_candidate`
+    # reads dicts instead of the database for every candidate.
     phase_started = perf_counter()
     from alma.services.feedback_substrate import (
         preload_candidate_authors as _preload_authors,
@@ -1259,14 +1136,14 @@ def _refresh_lens_recommendations(
         preload_preference_profile_maps as _preload_pref,
     )
     preloaded_preference_profile = _preload_pref(db)
-    if preloaded_preference_profile is not None:
-        candidate_paper_id_list = [
-            str(candidate.get("paper_id") or candidate.get("id") or "").strip()
-            for candidate in merged.values()
-        ]
-        preloaded_preference_profile["authors_by_paper"] = _preload_authors(
-            db, candidate_paper_id_list,
-        )
+    candidate_paper_id_list = [
+        str(candidate.get("paper_id") or candidate.get("id") or "").strip()
+        for candidate in merged.values()
+    ]
+    preloaded_preference_profile["authors_by_paper"] = _preload_authors(
+        db,
+        candidate_paper_id_list,
+    )
     timings_ms["preference_profile_preload"] = int(round((perf_counter() - phase_started) * 1000))
 
     # Measure each candidate; ranking follows in apply_repaired_prior. The per-candidate
@@ -1279,29 +1156,25 @@ def _refresh_lens_recommendations(
     # This install's derived calibration: built now if never built, refreshed
     # in the background if the corpus/library moved significantly.
     calibration = ensure_calibration(db)
-    _scoring_aggregates = score_candidates(
-        merged,
-        ScoringContext(
-            db=db,
-            calibration=calibration,
-            profile=profile,
-            scoring_settings=scoring_settings,
-            positive_centroid=positive_centroid,
-            negative_centroid=negative_centroid,
-            positive_texts=positive_texts,
-            negative_texts=negative_texts,
-            positive_example_embeddings=positive_example_embeddings,
-            negative_example_embeddings=negative_example_embeddings,
-            candidate_text_map=candidate_text_map,
-            candidate_embedding_map=candidate_embedding_map,
-            citation_fabric_map=citation_fabric_map,
-            lexical_profile=lexical_profile,
-            precomputed_lexical_map=precomputed_lexical_map,
-            user_topic_embeddings=user_topic_embeddings,
-            preloaded_preference_profile=preloaded_preference_profile,
-            topic_provider=_topic_provider,
-        ),
+    lens_context = ScoringContext(
+        db=db,
+        calibration=calibration,
+        profile=profile,
+        scoring_settings=scoring_settings,
+        positive_centroid=positive_centroid,
+        negative_centroid=negative_centroid,
+        positive_texts=positive_texts,
+        negative_texts=negative_texts,
+        positive_example_embeddings=positive_example_embeddings,
+        negative_example_embeddings=negative_example_embeddings,
+        candidate_text_map=candidate_text_map,
+        candidate_embedding_map=candidate_embedding_map,
+        citation_fabric_map=citation_fabric_map,
+        lexical_profile=lexical_profile,
+        precomputed_lexical_map=precomputed_lexical_map,
+        preloaded_preference_profile=preloaded_preference_profile,
     )
+    _scoring_aggregates = score_candidates(merged, lens_context)
     feature_timestamp = utcnow().isoformat()
     apply_repaired_prior(
         merged,
@@ -1321,7 +1194,6 @@ def _refresh_lens_recommendations(
     timings_ms["scoring"] = int(round((perf_counter() - phase_started) * 1000))
     signal_value_sums = _scoring_aggregates.signal_value_sums
     text_mode_counts = _scoring_aggregates.text_mode_counts
-    topic_mode_counts = _scoring_aggregates.topic_mode_counts
     raw_semantic_scores = _scoring_aggregates.raw_semantic_scores
     raw_semantic_exemplar_scores = _scoring_aggregates.raw_semantic_exemplar_scores
     raw_semantic_support_scores = _scoring_aggregates.raw_semantic_support_scores
@@ -1361,7 +1233,8 @@ def _refresh_lens_recommendations(
             reverse=True,
         )[:3]
     ]
-    _log(
+    log_job_step(
+        ctx,
         "scoring_profile",
         f"Lens '{lens_name}': scoring finished in {timings_ms['scoring']}ms; average drivers were {', '.join(top_driver_names) or 'n/a'}",
         data={
@@ -1375,7 +1248,6 @@ def _refresh_lens_recommendations(
             "avg_signal_values": avg_signal_values,
             "avg_family_points": avg_family_points,
             "text_similarity_modes": text_mode_counts,
-            "topic_match_modes": topic_mode_counts,
             "candidate_embeddings_used": embedding_ready_count,
             "raw_similarity": {
                 "semantic_avg": round(sum(raw_semantic_scores) / max(1, len(raw_semantic_scores)), 4) if raw_semantic_scores else 0.0,
@@ -1404,7 +1276,8 @@ def _refresh_lens_recommendations(
         "staged_pool": len(ranked),
         "policy": "mmr-explore-v1",
     }
-    _log(
+    log_job_step(
+        ctx,
         "scoring_result",
         f"Lens '{lens_name}': froze top {len(ranked)} candidates after scoring",
         data={
@@ -1439,7 +1312,7 @@ def _refresh_lens_recommendations(
         graph_lane_counts[lane] = graph_lane_counts.get(lane, 0) + 1
     retrieval_summary = {
         "seed_count": len(seeds),
-        "recommendation_mode": external_summary.get("recommendation_mode", "balanced"),
+        "recommendation_mode": mode_policy.mode,
         "temperature": round(branch_plan.temperature, 3),
         "channels": {
             "lexical": len(lexical),
@@ -1476,7 +1349,8 @@ def _refresh_lens_recommendations(
     )
     if cold_start_summary is not None:
         retrieval_summary["cold_start"] = cold_start_summary
-        _log(
+        log_job_step(
+            ctx,
             "cold_start",
             f"Lens '{lens_name}': topic cold-start state is {cold_start_summary['state']}",
             data=cold_start_summary,
@@ -1490,7 +1364,8 @@ def _refresh_lens_recommendations(
     # NOTE: old recommendations are deleted atomically with the insert below,
     # NOT here — so a crash during scoring doesn't wipe existing recommendations.
 
-    _log(
+    log_job_step(
+        ctx,
         "insert",
         f"Lens '{lens_name}': resolving lifecycle for top {len(ranked)} candidates",
     )
@@ -1519,7 +1394,7 @@ def _refresh_lens_recommendations(
         )
         if paper_id and str(paper_id).strip()
     ]
-    for chunk in _chunked(unique_paper_ids, 200):
+    for chunk in chunked(unique_paper_ids, 200):
         placeholders = ", ".join("?" for _ in chunk)
         status_rows = db.execute(
             "SELECT id, status, rating, reading_status, doi, work_type, preprint_source, component_type "
@@ -1581,7 +1456,6 @@ def _refresh_lens_recommendations(
         # score-floor, and identity exclusions are deterministically
         # ineligible—not unknown.
         candidate["_selection"] = {
-            "exploration": False,
             "inclusion_probability": 0.0,
             "position_probability": None,
             "final_position": None,
@@ -1589,10 +1463,7 @@ def _refresh_lens_recommendations(
     # Relevance floor (0-100). Recommendations below it are dropped so the feed
     # doesn't pad with weak, off-topic matches once real neighbours run out.
     # 0 = keep everything (default). See limits.min_score in discovery settings.
-    try:
-        min_score = max(0.0, float(scoring_settings.get("limits.min_score", "0") or 0))
-    except (TypeError, ValueError):
-        min_score = 0.0
+    min_score = bounded_float(scoring_settings, "limits.min_score")
     for idx, candidate, paper_id in staged_candidates:
         # A figure, SI file or peer review is hidden on every read, so a slot
         # given to one is a card the deck never shows. A candidate not yet in
@@ -1646,16 +1517,33 @@ def _refresh_lens_recommendations(
             candidate["paper_id"] = paper_id
         eligible_candidates.append(candidate)
 
-    # Probing branches keep their own small budget; a muted one gets no card.
+    # The deck: the ranked cards above the relevance floor, by MMR. Active
+    # branches keep their floor cards; a muted one gets no card.
     slate, slate_summary = build_slate(
         eligible_candidates,
         limit=max(1, limit),
-        random_seed=exploration_seed,
         floor_branch_ids=[
             str(branch["id"]) for branch in resolved_branches if branch.get("is_active")
         ],
     )
     diversity_summary.update(slate_summary)
+    log_job_step(
+        ctx,
+        "slate_composition",
+        f"Lens '{lens_name}': {slate_summary['ranked_filled']} ranked and "
+        f"{slate_summary['branch_floor_count']} branch-floor cards of "
+        f"{slate_summary['requested_slate_size']} requested, "
+        f"{slate_summary['below_floor_dropped']} below the relevance floor",
+        data={
+            key: slate_summary[key]
+            for key in (
+                "requested_slate_size",
+                "ranked_filled",
+                "branch_floor_count",
+                "below_floor_dropped",
+            )
+        },
+    )
     for candidate in slate:
         if candidate["_selection"].get("branch_floor"):
             candidate["score_breakdown"].setdefault("provenance", {})["branch_floor"] = True
@@ -1743,13 +1631,15 @@ def _refresh_lens_recommendations(
         if row["reason"] and row["reason"] != "muted"
     ]
     if empty_branches:
-        _log(
+        log_job_step(
+            ctx,
             "branch_coverage",
             f"Lens '{lens_name}': {len(empty_branches)} branch(es) have no card in this deck",
             data={"branches": empty_branches},
         )
     retrieval_summary["final_mix"] = _recommendation_mix_summary(rec_rows, ranked_by_paper=ranked)
-    _log(
+    log_job_step(
+        ctx,
         "filter_result",
         f"Lens '{lens_name}': {len(rec_rows)} recommendations remained after library/action filters",
         data=retrieval_summary["filters"],
@@ -1811,7 +1701,8 @@ def _refresh_lens_recommendations(
     # Conditional (only when its inputs moved) and deferred past our write lock;
     # the 12-hour tick alone never fires on a backend that restarts often.
     request_outcome_eval_refresh_after_job(db, label="discovery.lens.refresh")
-    _log(
+    log_job_step(
+        ctx,
         "done",
         f"Lens '{lens_name}': refresh complete with {inserted} retained recommendations",
         data={
@@ -2000,6 +1891,9 @@ def _persist_refresh(
     persist_branch_identities(
         db, lens_id=lens_id, branches=resolved_branches, now=now, structure=branch_structure
     )
+    # The outgoing deck's seen cards that got no action are skips: recorded
+    # before the delete, while the rows still name the cards.
+    retrieval_summary["skips_recorded"] = record_deck_skips(db, lens_id)
     db.execute("DELETE FROM recommendations WHERE lens_id = ? AND user_action IS NULL", (lens_id,))
     db.execute(
         """

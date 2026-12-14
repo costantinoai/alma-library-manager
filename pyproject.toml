@@ -8,14 +8,13 @@ version = "0.25.2"
 description = "ALMa — Another Library Manager: personal academic library management with AI-powered discovery"
 authors = [{name = "Andrea Ivan Costantino"}]
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 keywords = ["academic", "library", "publications", "openalex", "discovery", "recommendations", "research"]
 license = {text = "PolyForm-Noncommercial-1.0.0"}
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
     "License :: Other/Proprietary License",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Topic :: Scientific/Engineering :: Information Analysis",
 ]
@@ -116,7 +115,7 @@ include = ["alma*"]
 
 [tool.black]
 line-length = 100
-target-version = ['py310', 'py311']
+target-version = ['py311']
 include = '\.pyi?$'
 exclude = '''
 /(
@@ -134,18 +133,14 @@ exclude = '''
 
 [tool.ruff]
 line-length = 100
-target-version = "py310"
+target-version = "py311"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "N", "W", "UP"]
 ignore = ["E501"]  # Line length handled by black
 
-[tool.ruff.lint.per-file-ignores]
-# This package facade intentionally preserves the pre-split discovery API.
-"src/alma/application/discovery/__init__.py" = ["F401"]
-
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.11"
 warn_return_any = true
 warn_unused_configs = true
 disallow_untyped_defs = false  # Gradual typing

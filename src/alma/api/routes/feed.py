@@ -6,23 +6,30 @@ import logging
 import sqlite3
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from alma.api.deps import get_current_user, get_db, open_db_connection
-from alma.api.helpers import ActivityJobContext, raise_internal
+from alma.api.helpers import raise_internal
 from alma.api.models import (
+    DiscoveryImpressionBatchResponse,
+    FeedImpressionBatch,
     FeedItemResponse,
     FeedMonitorCreateRequest,
     FeedMonitorResponse,
     FeedMonitorUpdateRequest,
     ReorderRequest,
+    discovery_setting_field,
 )
 from alma.application import feed as feed_app
 from alma.application import feed_monitors as monitor_app
-from alma.application.discovery import lens_crud
+from alma.application.discovery.observations import record_impressions
+from alma.application.feed_rows import FEED_INBOX_DAYS
 from alma.core.db_write import run_write_unit
 from alma.core.operations.activity import record_foreground_action
+from alma.core.operations.models import ActivityJobContext
+from alma.core.settings_helpers import upsert_discovery_setting
 from alma.core.time import utcnow
+from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS, read_discovery_settings
 
 logger = logging.getLogger(__name__)
 
@@ -41,13 +48,17 @@ class FeedSettings(BaseModel):
     """Opt-in auto-refresh settings for the feed inbox.
 
     Persisted in the shared ``discovery_settings`` KV store under the
-    ``schedule.feed_refresh_*`` keys. The Feed page toggle drives
-    ``auto_refresh_enabled``; the interval lives in Settings. Default OFF — the
-    periodic job registers only when enabled AND interval > 0.
+    ``schedule.feed_refresh_*`` keys. The switch and the interval beside it
+    live in the Feed page header. Default OFF — the periodic job registers only
+    when enabled AND interval > 0.
     """
 
-    auto_refresh_enabled: bool = False
-    refresh_interval_hours: int = Field(6, ge=0, le=168)
+    auto_refresh_enabled: bool = (
+        DISCOVERY_SETTINGS_DEFAULTS["schedule.feed_refresh_enabled"] == "true"
+    )
+    refresh_interval_hours: int = discovery_setting_field(
+        "schedule.feed_refresh_interval_hours", int
+    )
 
 
 class FeedSettingsUpdateResponse(FeedSettings):
@@ -59,10 +70,10 @@ class FeedSettingsUpdateResponse(FeedSettings):
 @router.get("/settings", response_model=FeedSettings, summary="Get feed auto-refresh settings")
 def get_feed_settings(db: sqlite3.Connection = Depends(get_db)):
     """Return the feed inbox auto-refresh opt-in + interval."""
-    kv = lens_crud.read_settings(db)
+    kv = read_discovery_settings(db)
     return FeedSettings(
-        auto_refresh_enabled=str(kv.get("schedule.feed_refresh_enabled", "false")).lower() == "true",
-        refresh_interval_hours=int(kv.get("schedule.feed_refresh_interval_hours", "6")),
+        auto_refresh_enabled=kv["schedule.feed_refresh_enabled"].lower() == "true",
+        refresh_interval_hours=int(kv["schedule.feed_refresh_interval_hours"]),
     )
 
 
@@ -85,8 +96,8 @@ def update_feed_settings(
     still runs the old interval until the next restart or save.
     """
     def _apply() -> None:
-        lens_crud.upsert_setting(db, "schedule.feed_refresh_enabled", str(body.auto_refresh_enabled).lower())
-        lens_crud.upsert_setting(db, "schedule.feed_refresh_interval_hours", str(body.refresh_interval_hours))
+        upsert_discovery_setting(db, "schedule.feed_refresh_enabled", str(body.auto_refresh_enabled).lower())
+        upsert_discovery_setting(db, "schedule.feed_refresh_interval_hours", str(body.refresh_interval_hours))
 
     run_write_unit(db, _apply, label="feed_settings_update")
 
@@ -199,12 +210,12 @@ def list_feed_items(
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     since_days: int = Query(
-        default=feed_app.FEED_INBOX_DAYS,
+        default=FEED_INBOX_DAYS,
         ge=1,
         le=3650,
         description=(
             "Restrict to items published (or fetched) within the last N days. "
-            f"Defaults to {feed_app.FEED_INBOX_DAYS}."
+            f"Defaults to {FEED_INBOX_DAYS}."
         ),
     ),
     hide_library: bool = Query(
@@ -247,8 +258,7 @@ def get_feed_status(
 
     ``last_refresh_at`` is the latest ``finished_at`` across completed full
     inbox or per-monitor feed refreshes in ``operation_status``. ``new_count``
-    counts distinct visible papers fetched during that latest refresh OR
-    during the rolling last 24 hours.
+    counts the distinct visible papers whose card has not been on screen yet.
     """
     try:
         _, last = feed_app.latest_feed_fetch_window(db)
@@ -263,24 +273,49 @@ def get_feed_status(
 
 @router.post(
     "/seen",
-    summary="Mark the Feed as seen",
-    description="Stamps owner review state for Home carryover; Feed New remains time-based.",
+    summary="Start a Feed visit",
+    description=(
+        "Stamps the visit and decides the skips of papers seen during earlier visits. "
+        "Feed New is cleared only by a card being seen (POST /feed/impressions)."
+    ),
 )
 def post_feed_seen(
     db: sqlite3.Connection = Depends(get_db),
     user: dict = Depends(get_current_user),
 ):
-    """Record that the Feed owner page has now been reviewed.
+    """Start a Feed visit: decide earlier visits' skips, then stamp this one.
 
     Separate from the GET on purpose: reading the Feed remains a pure read.
-    The stamp clears older Feed carryover on Home; it does not change Feed's
-    latest-refresh-or-24-hours New markers.
+    It does not change Feed New, which only a seen card clears.
     """
     try:
         stamp = run_write_unit(db, lambda: feed_app.mark_feed_seen(db))
     except Exception as exc:
         raise_internal("Failed to mark the feed as seen", exc)
     return {"last_seen_at": stamp}
+
+
+@router.post(
+    "/impressions",
+    response_model=DiscoveryImpressionBatchResponse,
+    summary="Record visible Feed cards",
+)
+def record_feed_impressions(
+    body: FeedImpressionBatch,
+    db: sqlite3.Connection = Depends(get_db),
+):
+    """Mark the papers of the Feed cards actually seen (read by the Feed's skip check)."""
+    try:
+        result = run_write_unit(
+            db,
+            lambda: record_impressions(db, [item.model_dump() for item in body.items]),
+            label="feed_impressions",
+        )
+        return DiscoveryImpressionBatchResponse(**result)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise_internal("Failed to record Feed impressions", exc)
 
 
 @router.get(

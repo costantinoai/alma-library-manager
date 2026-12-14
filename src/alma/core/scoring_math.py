@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Set
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from alma.core.utils import normalize_text
 
@@ -56,12 +56,12 @@ def redistributed_composite(
         if not present.get(name):
             continue
         score += components[name] * weights[name] * bonus_factor
-    return max(0.0, min(1.0, score))
+    return clamp(score, 0.0, 1.0)
 
 
 def clamp(value: float, lo: float, hi: float) -> float:
-    """Constrain ``value`` to ``[lo, hi]``."""
-    return max(lo, min(hi, value))
+    """Constrain ``value`` to ``[lo, hi]``, as a float."""
+    return max(lo, min(hi, float(value)))
 
 
 # Reciprocal-rank-fusion smoothing constant (Cormack et al., SIGIR 2009). 60 is
@@ -74,6 +74,26 @@ def clamp(value: float, lo: float, hi: float) -> float:
 # to carry its own `60` and its own inline `1/(k+rank)`. A constant that means
 # "how much do we trust rank position" cannot live in three files.
 RRF_K: int = 60
+
+
+def seed_support_strength(count: int) -> float:
+    """Bounded strength of seed support: ``1 - 2 ** -count``.
+
+    ``count`` is how many positive seeds cite a candidate. One seed gives 0.5,
+    two 0.75, three 0.875: zero, one and several stay distinguishable, and the
+    value approaches 1 only with many seeds, so it never saturates early.
+
+    Parameters
+    ----------
+    count : int
+        Number of distinct positive seeds citing the candidate (>= 0).
+
+    Returns
+    -------
+    float
+        The strength in [0, 1).
+    """
+    return 1.0 - 2.0 ** (-max(0, int(count)))
 
 
 def rrf_weight(rank: int, *, k: int = RRF_K) -> float:
@@ -249,9 +269,8 @@ def log_prevalence_weights(counts: Mapping[str, float]) -> dict[str, float]:
 def days_since(raw, now: datetime) -> float | None:
     """Whole-day age of an ISO timestamp ``raw`` relative to ``now`` (made
     UTC-aware), clamped to >= 0; ``None`` when missing/unparseable. Uses
-    ``datetime.fromisoformat`` (+ trailing-Z handling). The more permissive
-    strptime-loop variant in ``application/paper_signal`` accepts a wider set of
-    SQLite timestamp formats and is intentionally kept separate."""
+    ``datetime.fromisoformat`` (+ trailing-Z handling), which reads every
+    SQLite and ISO timestamp ALMa stores. A future timestamp reads as age 0."""
     if not raw:
         return None
     text = str(raw).strip()
@@ -264,12 +283,12 @@ def days_since(raw, now: datetime) -> float | None:
     except ValueError:
         return None
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
+        dt = dt.replace(tzinfo=UTC)
     # `core.time.utcnow()` is naive UTC (ALMa's storage contract): read a naive
     # `now` as UTC too, rather than failing on the subtraction.
     if now.tzinfo is None:
-        now = now.replace(tzinfo=timezone.utc)
-    return max(0.0, (now - dt.astimezone(timezone.utc)).total_seconds() / 86400.0)
+        now = now.replace(tzinfo=UTC)
+    return max(0.0, (now - dt.astimezone(UTC)).total_seconds() / 86400.0)
 
 
 # -- Citations for a paper's age (ledger 109) ---------------------------------
@@ -398,7 +417,7 @@ def calibrate_similarity_score(
         score = float(raw_score)
     except (TypeError, ValueError):
         return 0.0
-    score = max(0.0, min(1.0, score))
+    score = clamp(score, 0.0, 1.0)
     if not points:
         return score
-    return float(max(0.0, min(1.0, interpolate_calibration(score, points))))
+    return float(clamp(interpolate_calibration(score, points), 0.0, 1.0))

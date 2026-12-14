@@ -43,7 +43,7 @@ def _drop_email_channel(conn: sqlite3.Connection) -> None:
     existing = {
         str(row[0])
         for row in conn.execute(
-            f"SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ({placeholders})",  # noqa: S608
+            f"SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ({placeholders})",
             _CHANNEL_TABLES,
         ).fetchall()
     }
@@ -51,7 +51,7 @@ def _drop_email_channel(conn: sqlite3.Connection) -> None:
     for table in _CHANNEL_TABLES:
         if table not in existing:
             continue
-        for row in conn.execute(f"SELECT id, channels FROM {table}").fetchall():  # noqa: S608
+        for row in conn.execute(f"SELECT id, channels FROM {table}").fetchall():
             try:
                 channels = json.loads(row[1])
             except (json.JSONDecodeError, TypeError):
@@ -76,7 +76,7 @@ def _drop_email_channel(conn: sqlite3.Connection) -> None:
                 continue
             kept = [channel for channel in channels if channel != "email"]
             conn.execute(
-                f"UPDATE {table} SET channels = ? WHERE id = ?",  # noqa: S608
+                f"UPDATE {table} SET channels = ? WHERE id = ?",
                 (json.dumps(kept), row[0]),
             )
             changed[table] = changed.get(table, 0) + 1

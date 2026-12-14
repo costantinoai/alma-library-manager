@@ -7,7 +7,7 @@ export interface SeriesToggleSpec {
   title?: string
 }
 
-export const PAPERS_AVG_CIT_SERIES: SeriesToggleSpec[] = [
+const PAPERS_AVG_CIT_SERIES: SeriesToggleSpec[] = [
   {
     key: 'papers',
     label: 'Papers',

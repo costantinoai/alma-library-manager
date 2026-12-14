@@ -308,18 +308,6 @@ export const MONITOR_TYPE_CHIP: Record<string, string> = {
  *  See the note on `SOURCE_FALLBACK_COLOR`. */
 export const MONITOR_TYPE_CHIP_FALLBACK = ''
 
-/**
- * Inbox capture channel → chip classes. IDENTITY colour, same documented
- * exception and the same wash formula as `MONITOR_TYPE_CHIP` above: the hue
- * answers *which transport did I flick this from*, never how good the paper is.
- *
- * Slack is the only channel today. A new transport registered in
- * `services/inbox_channels` adds a line here; until it does it falls through to
- * the shell's neutral, which is honest rather than mislabelled.
- */
-export const CAPTURE_CHANNEL_CHIP: Record<string, string> = {
-  slack: 'bg-violet-700/10 text-violet-800',
-}
 /** Human label for a capture channel id. */
 export const CAPTURE_CHANNEL_LABEL: Record<string, string> = {
   slack: 'Slack',

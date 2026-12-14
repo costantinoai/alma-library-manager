@@ -25,7 +25,7 @@ You define lenses from the Discovery page header. Each lens persists
 its own:
 
 * Weights (override the global Discovery weight defaults)
-* Branch controls (pinned / muted / boosted topics)
+* Branch controls (pinned / muted branches)
 * Last-refresh timestamp + recommendation count
 * Signal counts (positive / negative feedback collected on the lens)
 
@@ -66,12 +66,12 @@ Branch labels, modes (`core` / `explore`), and tuning hints belong
 to the lens — re-clustering happens at refresh time, not at view
 time.
 
-You can pin a branch (always include it), mute one (drop it
-entirely), or boost one (give it a higher rank). Those controls are
+You can pin a branch (always include it, first in line) or mute one
+(drop it entirely). Those controls are
 saved per-lens and feed into the next refresh. They survive across
 seed-set drift via lineage matching: when K-means reshuffles a
 branch by even one paper, the new cluster gets a new `branch_id`
-but inherits any pin / mute / boost from a past branch whose seed
+but inherits any pin / mute from a past branch whose seed
 set overlaps ≥ 70 %.
 
 The system also intervenes on branches automatically:
@@ -86,7 +86,7 @@ The system also intervenes on branches automatically:
   ranking through their centroid + author / topic affinities — the
   system just stops asking external APIs for more like it.
 
-User-set pin / boost takes precedence over both. See
+User-set pin takes precedence over both. See
 [Discovery → Branches → Auto lifecycle](discovery.md#auto-lifecycle-rotate-then-auto-mute)
 for the full state machine.
 

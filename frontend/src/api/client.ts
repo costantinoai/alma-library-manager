@@ -311,7 +311,7 @@ export interface HealthAction {
 
 /** One explained sub-class of a compound gap (e.g. each paper-group defect kind):
  *  what is broken, how many, and what the repair does about it. */
-export interface HealthDimensionDefect {
+interface HealthDimensionDefect {
   key: string
   label: string
   count: number
@@ -357,7 +357,7 @@ export interface HealthDimension {
 
 /** Per-view freshness for the unified health snapshot (H-8): corpus and authors
  *  are separate materialized views, so each carries its own timestamp/flags. */
-export interface HealthViewFreshness {
+interface HealthViewFreshness {
   computed_at?: string | null
   generated_at?: string | null
   stale: boolean
@@ -365,7 +365,7 @@ export interface HealthViewFreshness {
 }
 
 /** H-10: author totals — issue sum vs DISTINCT affected head count (not the same). */
-export interface HealthAuthorTotals {
+interface HealthAuthorTotals {
   authors_total: number
   issue_count: number
   unique_affected_authors: number
@@ -399,7 +399,7 @@ export interface HealthSnapshot {
   }
 }
 
-export interface MaintenanceLastRun {
+interface MaintenanceLastRun {
   job_id: string
   status: string
   message?: string | null
@@ -431,7 +431,7 @@ export interface MaintenanceEta {
   basis: string
 }
 
-export interface ProviderQuotaForecast {
+interface ProviderQuotaForecast {
   provider: string
   unit: string
   requests: number
@@ -446,20 +446,20 @@ export interface ProviderQuotaForecast {
 }
 
 /** A run-time control a maintenance op exposes (e.g. scope select / dry-run). */
-export interface MaintenanceParamSpec {
+interface MaintenanceParamSpec {
   options?: string[]
   default?: string | boolean
 }
-export type MaintenanceParamsSpec = Record<string, MaintenanceParamSpec>
+type MaintenanceParamsSpec = Record<string, MaintenanceParamSpec>
 
-export interface MaintenanceAssessmentError {
+interface MaintenanceAssessmentError {
   task_key: string
   cause: string
   message: string
   recovery: string
 }
 
-export interface MaintenanceDependency {
+interface MaintenanceDependency {
   key: string
   label: string
   pending: number | null
@@ -510,8 +510,12 @@ export interface MaintenanceOperation {
   quota: ProviderQuotaForecast | null
   /** Run-time controls the card should render (scope select / dry-run preview). */
   params_spec: MaintenanceParamsSpec | null
+  /** Whether the idle healer will run it: its override, else the master switch. */
   auto_enabled: boolean
-  default_auto_enabled: boolean
+  /** The task's own on/off over "Keep my data repaired"; null while it follows it. */
+  auto_override: boolean | null
+  /** False for a destructive task and a task that merges papers: the master switch does not start them. */
+  follows_auto_repair: boolean
   /**
    * ISO timestamp until which automation skips this task because YOU stopped a
    * background run of it by hand — a cooldown, not a policy change, so
@@ -531,7 +535,7 @@ export interface MaintenanceOperation {
 }
 
 /** Response of GET /health/operations/{key}/estimate — count + ETA for chosen params. */
-export interface MaintenancePlan {
+interface MaintenancePlan {
   task_key: string
   spec: MaintenanceRunRequest
   candidates_pending: number
@@ -568,6 +572,8 @@ export interface HealthOperationsResponse {
   // verbatim with their labels — no hard-coded task-key grouping/order.
   stages: Array<{ key: string; label: string; order: number; operation_keys: string[] }>
   operations: MaintenanceOperation[]
+  /** "Keep my data repaired": every task without an override follows it. */
+  auto_repair_enabled: boolean
   // Task 37 B/C: live external-API budget + the last credit-limit abort (if any),
   // so the Health card can show remaining OpenAlex credits and report a
   // background sweep that stopped to preserve the user's reserve.
@@ -759,13 +765,21 @@ export function resumeMaintenanceTask(key: string): Promise<MaintenanceOperation
   )
 }
 
+/** A partial task config: only the named fields change. `auto_override: null` removes the override. */
+export interface MaintenanceConfigBody {
+  auto_override?: boolean | null
+  auto_daily_cap?: number
+  remembered_manual_limit?: number
+}
+
+/** Turn "Keep my data repaired" (the master switch of unattended repair) on or off. */
+export function setAutoRepair(enabled: boolean): Promise<{ enabled: boolean }> {
+  return api.post<{ enabled: boolean }>('/health/auto-repair', { enabled })
+}
+
 export function setMaintenanceConfig(
   key: string,
-  body: {
-    auto_enabled?: boolean
-    auto_daily_cap?: number
-    remembered_manual_limit?: number
-  },
+  body: MaintenanceConfigBody,
 ): Promise<MaintenanceOperation> {
   return api.post<MaintenanceOperation>(
     `/health/operations/${encodeURIComponent(key)}/config`,
@@ -820,7 +834,7 @@ export interface Author {
  *   {kind: 'cited_in_saved', label: 'cited in 4 saved', count: 4}
  *   {kind: 'coauthor', label: 'co-author of Andrea C.', subject: 'Andrea C.'}
  */
-export interface AuthorSuggestionSignal {
+interface AuthorSuggestionSignal {
   kind: string
   label: string
   count?: number | null
@@ -829,7 +843,7 @@ export interface AuthorSuggestionSignal {
 }
 
 /** The followed author a suggestion is a likely name-duplicate of. */
-export interface AuthorMergeMatch {
+interface AuthorMergeMatch {
   author_id: string
   name: string
   confidence: 'high' | 'medium' | 'low' | string
@@ -888,7 +902,7 @@ export interface AuthorFollowFromPaperResult {
 }
 
 /** What the one background identity job concluded (its result's `identity`). */
-export interface IdentityLookupOutcome {
+interface IdentityLookupOutcome {
   /** The author's name as stored after the lookup (a typed ORCID placeholder is replaced). */
   name?: string | null
   status: string
@@ -1008,7 +1022,6 @@ export interface Settings {
   /** How far back author fetches go: null = the current year, a year = that
    *  year onward, 'all' = the full history (OpenAlex only). */
   from_year?: number | 'all' | null
-  id_resolution_semantic_scholar_enabled?: boolean
   id_resolution_scholar_scrape_auto_enabled?: boolean
   id_resolution_scholar_scrape_manual_enabled?: boolean
 }
@@ -1079,16 +1092,16 @@ export interface TopicSummary {
   aliases: string[]
 }
 
-export interface TopicHierarchyNode {
+interface TopicHierarchyNode {
   name: string
   paper_count: number
 }
 
-export interface TopicFieldNode extends TopicHierarchyNode {
+interface TopicFieldNode extends TopicHierarchyNode {
   subfields: TopicHierarchyNode[]
 }
 
-export interface TopicDomainNode extends TopicHierarchyNode {
+interface TopicDomainNode extends TopicHierarchyNode {
   fields: TopicFieldNode[]
 }
 
@@ -1363,12 +1376,12 @@ export interface AuthorSignal {
   components: AuthorSignalComponent[]
 }
 
-export interface AuthorTopTopic {
+interface AuthorTopTopic {
   term: string
   papers: number
 }
 
-export interface AuthorBackfillState {
+interface AuthorBackfillState {
   state?: string | null
   detail?: string | null
   last_success_at?: string | null
@@ -1441,7 +1454,7 @@ export interface ReadingQueueResponse {
  *  `code` is a stable enum the UI switches on for icons / button copy;
  *  `label` is the human-readable description; `action` is the suggested
  *  fix verb (or null when there's no canonical action). */
-export interface AttentionReason {
+interface AttentionReason {
   code: 'enrichment_stuck' | 'no_identifier' | 'no_abstract' | 'no_authors'
   label: string
   /** Concrete second-line context — actual failing field value, status
@@ -1455,7 +1468,7 @@ export interface AttentionReason {
 /** A paper in the Needs Attention list, augmented with the per-row
  *  attention_reasons array so the UI can render WHY each paper is
  *  flagged + an actionable fix verb. */
-export interface NeedsAttentionPaper extends Publication {
+interface NeedsAttentionPaper extends Publication {
   attention_reasons: AttentionReason[]
 }
 
@@ -1644,7 +1657,7 @@ export function globalSearch(query: string): Promise<GlobalSearchResponse> {
   return api.get<GlobalSearchResponse>(`/search?q=${encodeURIComponent(query)}`)
 }
 
-export interface FeedInboxPaper {
+interface FeedInboxPaper {
   id: string
   title: string
   authors?: string | null
@@ -1666,7 +1679,7 @@ export interface FeedInboxPaper {
   influential_citation_count?: number
 }
 
-export interface FeedMatchedMonitor {
+interface FeedMatchedMonitor {
   monitor_id?: string | null
   monitor_type?: 'author' | 'query' | 'topic' | 'venue' | 'preprint' | 'branch' | string | null
   monitor_label?: string | null
@@ -1724,7 +1737,8 @@ export interface FeedMonitor {
  *
  *  `role` mirrors the backend combinator: `sum` adds its weighted value,
  *  `max` competes inside `group` (only the winner is paid), `penalty`
- *  subtracts. `available: false` means NOT MEASURED — never "measured zero". */
+ *  subtracts its weight times what its value exceeds the family's reward
+ *  reading. `available: false` means NOT MEASURED — never "measured zero". */
 export interface ScoreAtom {
   key: string
   label: string
@@ -1814,7 +1828,7 @@ export interface ScoreExplanation {
 
 /** One measured signal. A measurement only — what it is WORTH is decided by
  *  the ranking families in `ScoreBreakdown.explanation`, never here. */
-export interface ScoreSignalDetail {
+interface ScoreSignalDetail {
   value: number
 }
 
@@ -1825,9 +1839,7 @@ export interface ScoreBreakdown {
   final_score?: number
   ranker_version?: string
   source_relevance?: ScoreSignalDetail
-  topic_score?: ScoreSignalDetail
   text_similarity?: ScoreSignalDetail
-  author_affinity?: ScoreSignalDetail
   journal_affinity?: ScoreSignalDetail
   recency_boost?: ScoreSignalDetail
   citation_quality?: ScoreSignalDetail
@@ -1838,7 +1850,6 @@ export interface ScoreBreakdown {
   text_similarity_mode?: 'none' | 'semantic' | 'lexical' | 'hybrid'
   semantic_similarity_raw?: number
   lexical_similarity_raw?: number
-  topic_match_mode?: 'none' | 'semantic' | 'keyword'
   /** Retrieval evidence — why the paper surfaced, not what it scored. */
   provenance?: {
     specter_cosine?: number | null
@@ -1857,34 +1868,6 @@ export interface ScoreBreakdown {
   projected_feedback_raw?: number
 }
 
-export interface Recommendation {
-  id: string
-  source_type: string
-  source_key: string
-  source_label?: string
-  /** Source bucket for a sampled feedback-learning candidate. */
-  source_bucket?: 'suggestion' | 'library' | 'corpus'
-  source_api?: string | null
-  paper_id?: string
-  lens_id?: string
-  branch_id?: string | null
-  branch_label?: string | null
-  branch_mode?: string | null
-  recommended_title: string
-  recommended_authors?: string
-  recommended_abstract?: string
-  recommended_url?: string
-  recommended_doi?: string
-  recommended_year?: number | null
-  recommended_journal?: string
-  score: number
-  score_breakdown?: ScoreBreakdown | null
-  seen: boolean
-  liked: boolean
-  dismissed: boolean
-  created_at: string
-}
-
 export interface Lens {
   id: string
   name: string
@@ -1894,12 +1877,9 @@ export interface Lens {
   context_config?: Record<string, unknown> | null
   weights?: Record<string, number> | null
   branch_controls?: {
-    temperature?: number | null
     resolution?: number | null
     pinned?: string[]
     muted?: string[]
-    boosted?: string[]
-    custom_directions?: CustomDirection[]
   } | null
   created_at: string
   last_refreshed_at?: string | null
@@ -1946,7 +1926,14 @@ export interface DiscoveryImpression {
   sort_mode: 'relevance' | 'recent' | 'custom'
 }
 
-export interface LensBranchSeedSample {
+/** A Feed card that was seen (read by the Feed's skip check). */
+export interface FeedImpression {
+  feed_item_id: string
+  position: number
+  surface: 'feed_card'
+}
+
+interface LensBranchSeedSample {
   paper_id?: string | null
   title: string
   year?: number | null
@@ -1962,9 +1949,8 @@ export interface LensBranchItem {
   explore_topics: string[]
   direction_hint?: string | null
   sample_papers: LensBranchSeedSample[]
-  control_state?: 'normal' | 'pinned' | 'boosted' | 'muted' | null
+  control_state?: 'normal' | 'pinned' | 'muted' | null
   is_pinned?: boolean
-  is_boosted?: boolean
   is_muted?: boolean
   is_active?: boolean
   recommendation_count?: number
@@ -1978,14 +1964,14 @@ export interface LensBranchItem {
   auto_weight_reason?: string | null
 }
 
-export interface BranchLineage {
+interface BranchLineage {
   continued: string[]
   retired: { id: string; reason: string; successor_ids: string[] }[]
   controls_carried: Record<string, string>
   controls_dropped: { id: string; control: string }[]
 }
 
-export interface BranchStructure {
+interface BranchStructure {
   revision: number | null
   built_at: string | null
   trigger: string | null
@@ -2042,9 +2028,7 @@ export interface LensBranchPreview {
 
 export interface DiscoveryWeights {
   source_relevance: number
-  topic_score: number
   text_similarity: number
-  author_affinity: number
   journal_affinity: number
   recency_boost: number
   citation_quality: number
@@ -2052,59 +2036,35 @@ export interface DiscoveryWeights {
   preference_affinity: number
 }
 
-export interface DiscoveryLimits {
+interface DiscoveryLimits {
   min_score: number
-  max_candidates_per_strategy: number
-  recency_window_years: number
 }
 
-export interface DiscoverySchedule {
+interface DiscoverySchedule {
   refresh_enabled: boolean
   refresh_interval_hours: number
-  graph_maintenance_interval_hours: number
 }
 
-export interface DiscoveryCache {
-  similarity_ttl_hours: number
-}
-
-export interface DiscoverySourcePolicy {
+interface DiscoverySourcePolicy {
   enabled: boolean
 }
 
-export interface DiscoverySources {
-  openalex: DiscoverySourcePolicy
-  semantic_scholar: DiscoverySourcePolicy
-  crossref: DiscoverySourcePolicy
-  arxiv: DiscoverySourcePolicy
-  biorxiv: DiscoverySourcePolicy
+interface DiscoverySources {
   europe_pmc: DiscoverySourcePolicy
-}
-
-export interface DiscoveryBranchSettings {
-  temperature: number
-  max_clusters: number
-  max_active_for_retrieval: number
-  query_core_variants: number
-  query_explore_variants: number
 }
 
 export interface DiscoveryMonitorDefaults {
   author_per_refresh: number
   search_limit: number
-  search_temperature: number
   recency_years: number
   include_preprints: boolean
-  semantic_scholar_bulk: boolean
 }
 
 export interface DiscoverySettings {
   weights: DiscoveryWeights
   limits: DiscoveryLimits
   schedule: DiscoverySchedule
-  cache: DiscoveryCache
   sources: DiscoverySources
-  branches: DiscoveryBranchSettings
   monitor_defaults: DiscoveryMonitorDefaults
   embedding_model: string
   recommendation_mode?: string
@@ -2621,7 +2581,7 @@ export interface InsightsDiagnostics {
 
 // ── Library Management types ──
 
-export interface DbInfo {
+interface DbInfo {
   path: string
   size_bytes: number
   authors_count?: number
@@ -2643,7 +2603,7 @@ export interface LibraryInfo {
 
 // ── AI types ──
 
-export interface LocalModelInfo {
+interface LocalModelInfo {
   key: string
   display_name: string
   description: string
@@ -2651,7 +2611,7 @@ export interface LocalModelInfo {
   hf_id: string
 }
 
-export interface AIProviderInfo {
+interface AIProviderInfo {
   /** Set when this provider needs a key; Settings then asks for one. */
   name: string
   display_name?: string
@@ -2704,7 +2664,7 @@ export const DIAGNOSTICS_SECTION_KEYS = [
 export type DiagnosticsSectionKey = (typeof DIAGNOSTICS_SECTION_KEYS)[number]
 
 /** SWR metadata appended to every section payload by the MV layer. */
-export type DiagnosticsSectionMeta = {
+type DiagnosticsSectionMeta = {
   stale?: boolean
   rebuilding?: boolean
   computed_at?: string | null
@@ -2805,6 +2765,8 @@ export interface PluginInfo {
   display_name: string
   version: string
   description: string
+  /** What switching it on sends, and to whom; empty when there is nothing to warn about. */
+  notice?: string
   kind: 'integration'
   capabilities: string[]
   enabled: boolean
@@ -2852,7 +2814,7 @@ export function setPluginEnabled(pluginId: string, enabled: boolean): Promise<Pl
 }
 
 /** Backend-owned answer to "is this set, and does it work?" (`connection_status`). */
-export type ConnectionState =
+type ConnectionState =
   | 'missing_required'
   | 'missing_optional'
   | 'unverified'
@@ -3300,8 +3262,21 @@ export function getDiscoverySettings(): Promise<DiscoverySettings> {
   return api.get<DiscoverySettings>('/discovery/settings')
 }
 
-export function updateDiscoverySettings(body: DiscoverySettings): Promise<DiscoverySettings> {
-  return api.put<DiscoverySettings>('/discovery/settings', body)
+/** The stored settings; `reschedule_error` says the live schedule did not follow them. */
+export interface DiscoverySettingsUpdate extends DiscoverySettings {
+  reschedule_error: string | null
+}
+
+/** A partial update: only the sections named are written. */
+export type DiscoverySettingsPatch = Partial<
+  Pick<DiscoverySettings, 'weights' | 'limits' | 'schedule' | 'sources' | 'recommendation_mode'>
+> & {
+  /** Field-level: the server writes only the monitor fields named. */
+  monitor_defaults?: Partial<DiscoveryMonitorDefaults>
+}
+
+export function updateDiscoverySettings(body: DiscoverySettingsPatch): Promise<DiscoverySettingsUpdate> {
+  return api.put<DiscoverySettingsUpdate>('/discovery/settings', body)
 }
 
 /** One bar of the ranker outcome evaluation: AUC of kept papers vs a group. */
@@ -3333,37 +3308,19 @@ export function refreshRankerOutcome(force = false): Promise<{ job_id: string | 
   return api.post(`/discovery/outcome-evaluation/refresh?force=${force}`)
 }
 
-export interface AIDependency {
+/** Whether the backend's own Python can import a package, and its version. */
+interface AIDependency {
   installed: boolean
   version: string | null
-  selected_installed?: boolean
-  selected_version?: string | null
-  runtime_importable?: boolean
-  runtime_version?: string | null
-  runtime_matches_selected?: boolean
 }
 
-export interface AIDependencyEnvironment {
-  type: 'system' | 'venv' | 'uv' | 'conda' | 'miniconda' | 'miniforge' | string
-  path: string
-  valid: boolean
-  message?: string | null
-  detected_type?: string | null
-  resolved_path?: string | null
-  selected_python_executable?: string | null
-  selected_python_version?: string | null
-  using_fallback?: boolean
-  fallback_reason?: string | null
-  effective_python_executable?: string | null
-  effective_python_version?: string | null
-  backend_python_executable?: string | null
-  backend_python_version?: string | null
-  selected_site_packages?: string[]
-  active_site_packages?: string[]
-  python_version_match?: boolean
+/** The interpreter the backend runs in (the AI imports come from it alone). */
+interface AIRuntimePython {
+  python_executable: string
+  python_version: string
 }
 
-export interface AIFeatureStatus {
+interface AIFeatureStatus {
   id: string
   group: string
   label: string
@@ -3373,7 +3330,7 @@ export interface AIFeatureStatus {
   action?: string | null
 }
 
-export interface AIFeatureGroup {
+interface AIFeatureGroup {
   id: string
   label: string
   items: AIFeatureStatus[]
@@ -3454,30 +3411,17 @@ export interface AIStatus {
   }
   local_model: string
   dependencies: Record<string, AIDependency>
-  dependency_environment: AIDependencyEnvironment
-  dependency_check_warning?: string | null
+  dependency_environment: AIRuntimePython
   dependency_setup_suggestions?: string[]
 }
 
 export interface AIConfig {
   provider?: string
   local_model?: string
-  python_env_type?: 'system' | 'venv' | 'uv' | 'conda' | 'miniconda' | 'miniforge' | string
-  python_env_path?: string
 }
 
 // ── Graph types ──
 
-/** An adopted map region on a lens (task 47 §8). Member IDS are stored, not
- * vectors, so the centroid is recomputed live at every refresh. */
-export interface CustomDirection {
-  id: string
-  label: string
-  terms: string[]
-  member_paper_ids: string[]
-  mode: 'boost' | 'pin'
-  created_at?: string
-}
 // ── Import types ──
 
 export interface ImportPreflight {
@@ -3540,7 +3484,7 @@ export interface ZoteroCollection {
   parent?: string | null
 }
 
-export interface UnresolvedImportedPublication {
+interface UnresolvedImportedPublication {
   id: string
   title: string
   status?: string
@@ -3607,7 +3551,7 @@ export interface SimilarityResultItem {
   year?: number
 }
 
-export interface SimilarityChannelStat {
+interface SimilarityChannelStat {
   name: string
   fetched: number
   skipped_as_existing: number
@@ -3757,6 +3701,12 @@ export function recordDiscoveryImpressions(
   return api.post('/discovery/impressions', { items })
 }
 
+export function recordFeedImpressions(
+  items: FeedImpression[],
+): Promise<{ received: number; inserted: number }> {
+  return api.post('/feed/impressions', { items })
+}
+
 export function createLens(body: {
   name: string
   context_type: Lens['context_type']
@@ -3773,12 +3723,9 @@ export function updateLens(
     context_config?: Record<string, unknown>
     weights?: Record<string, number>
     branch_controls?: {
-      temperature?: number | null
       resolution?: number | null
       pinned?: string[]
       muted?: string[]
-      boosted?: string[]
-      custom_directions?: CustomDirection[]
     }
     is_active?: boolean
   },
@@ -3826,7 +3773,6 @@ export function listLensRecommendations(
 
 export interface BranchPreviewOptions {
   max_branches?: number
-  temperature?: number
   resolution?: number
 }
 
@@ -4355,10 +4301,10 @@ export interface IdentifierImportEnvelope extends ImportOperationEnvelope {
   rejected: RejectedIdentifierLine[]
 }
 
-export type IdentifierImportOutcome = 'imported' | 'already_in_library' | 'not_resolved' | 'failed'
+type IdentifierImportOutcome = 'imported' | 'already_in_library' | 'not_resolved' | 'failed'
 
 /** What happened to one identifier of the batch. */
-export interface IdentifierImportItem {
+interface IdentifierImportItem {
   line: number
   text: string
   kind: 'doi' | 'arxiv' | 'openalex'
@@ -4514,7 +4460,7 @@ export interface CollectionIntelligenceData {
 
 // I-30: emerging/fading are now objects carrying the normalized prevalence
 // change (effect size), not bare topic strings from a top-15 set difference.
-export interface TopicDriftEntry {
+interface TopicDriftEntry {
   topic: string
   recent_prevalence: number
   early_prevalence: number
@@ -4583,7 +4529,7 @@ export function getSignalImpact(): Promise<SignalImpactData> {
 // ── Add-ons ──
 
 /** What the shell needs on every page load. */
-export interface AddonState {
+interface AddonState {
   id: string
   enabled: boolean
   badge: number
@@ -4697,7 +4643,7 @@ export function setOnboardingProfile(name: string): Promise<void> {
   return api.post<void>('/onboarding/profile', { name })
 }
 
-export interface OwnerIdentity {
+interface OwnerIdentity {
   author_id: string
   name: string | null
   openalex_id: string | null
@@ -4847,7 +4793,7 @@ export async function applyCaptureMessageAction(
 /** One channel's sweep outcome. `reachable` is the connectivity proof: it is
  *  true whenever the fetch returned, so a sweep that captured nothing can still
  *  confirm the token, scopes, channel and bot membership all work. */
-export interface InboxSweepChannel {
+interface InboxSweepChannel {
   channel: string
   /** Which channel was actually read, for display. */
   target?: string

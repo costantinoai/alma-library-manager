@@ -31,7 +31,7 @@ server did not answer the question, so they read `cannot_check`, never
 runs at the other end, on no schedule of ours, so all ALMa knows is when it last
 delivered. Those rows are `passive` and read `last_used` or `not_seen`.
 
-**No way out is failing.** When the newest outgoing calls, to any provider,
+**No way out is failing.** When the newest outgoing calls to the built-in providers
 all failed to connect (`core.call_log.egress_down`: the egress proxy stopped,
 no route, no DNS), every provider ALMa asks reads `failing` with that cause:
 nothing it asks can answer, and an old `working` verdict must not stay green
@@ -54,7 +54,7 @@ import secrets as secrets_module
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Any, Literal
 
 import requests
@@ -76,7 +76,8 @@ from alma.core.secrets import (
     get_secret,
     set_secret,
 )
-from alma.core.time import parse_utc, utcnow
+from alma.core.time import parse_utc, utcnow, utcnow_aware
+from alma.discovery.defaults import read_discovery_setting
 
 logger = logging.getLogger(__name__)
 
@@ -414,7 +415,7 @@ def assess_connection(
     ``outage`` is :func:`core.call_log.egress_down` read once by the caller,
     since it is the same for every dependency.
     """
-    moment = now or datetime.now(timezone.utc)
+    moment = now or utcnow_aware()
     reading = connection.read(db)
 
     used = last_conclusive_run(db, connection.job_prefixes) if connection.job_prefixes else None
@@ -708,8 +709,7 @@ def _read_google_scholar(_db: sqlite3.Connection) -> Reading:
 
 
 def _read_name(db: sqlite3.Connection) -> Reading:
-    row = db.execute("SELECT value FROM discovery_settings WHERE key = 'user.name'").fetchone()
-    name = str(row["value"] or "").strip() if row else ""
+    name = read_discovery_setting(db, "user.name", "").strip()
     adds = "the greeting on Home"
     return Reading(
         is_set=bool(name),
@@ -971,7 +971,7 @@ def get_connection(connection_id: str) -> Connection:
 
 def assess(db: sqlite3.Connection, *, now: datetime | None = None) -> list[dict[str, Any]]:
     """One record per dependency. Pure local read, safe on a hot path."""
-    moment = now or datetime.now(timezone.utc)
+    moment = now or utcnow_aware()
     outage = egress_down(db)
     return [
         assess_connection(db, connection, outage=outage, now=moment) for connection in connections()
@@ -1045,7 +1045,7 @@ def _run_check(connection: Connection, reading: Reading, stamp: str | None) -> d
         outcome = dict(connection.check(reading))  # type: ignore[misc]
     except NetworkAccessDisabledError as exc:
         outcome = {"ok": None, "message": str(exc)}
-    except Exception as exc:  # noqa: BLE001 - an external boundary reports, never raises
+    except Exception as exc:  # an external boundary reports, never raises
         logger.warning("Check of %s did not finish: %s", connection.id, redact_sensitive_text(str(exc)))
         outcome = {"ok": None, "message": f"The check did not finish: {exc}"}
     outcome = {key: _clean(value) for key, value in outcome.items()}

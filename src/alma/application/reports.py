@@ -21,7 +21,7 @@ from datetime import timedelta
 from typing import Any
 
 from alma.application import diagnostics_stats as stats
-from alma.core.sql_helpers import standalone_paper_sql, table_exists
+from alma.core.sql_helpers import is_missing_table, standalone_paper_sql, table_exists
 from alma.core.time import utcnow
 
 logger = logging.getLogger(__name__)
@@ -62,7 +62,9 @@ def _count_papers_rated_since(conn: sqlite3.Connection, since_iso: str) -> int:
                WHERE entity_type IN ('publication', 'paper') AND created_at >= ?""",
             (since_iso,),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return 0
     rated: set[str] = set()
     for row in rows:
@@ -278,7 +280,9 @@ def _library_papers_in_years(conn: sqlite3.Connection, y0: int, y1: int) -> int:
             (y0, y1),
         ).fetchone()
         return int((row["c"] if row else 0) or 0)
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return 0
 
 
@@ -409,56 +413,55 @@ def signal_impact(conn: sqlite3.Connection) -> dict[str, Any]:
     reported so the user can judge how much to trust each row.
     """
     signal_keys = [
-        "source_relevance", "topic_score", "text_similarity",
-        "author_affinity", "journal_affinity", "recency_boost",
-        "citation_quality", "feedback_adj", "preference_affinity",
+        "source_relevance", "text_similarity", "journal_affinity",
+        "recency_boost", "citation_quality", "feedback_adj", "preference_affinity",
     ]
 
     liked_signals: dict[str, list[float]] = {k: [] for k in signal_keys}
     dismissed_signals: dict[str, list[float]] = {k: [] for k in signal_keys}
     pos_cohort = neg_cohort = neutral_cohort = 0
 
-    try:
-        from alma.application.recommendation_outcomes import build_recommendation_outcomes
+    # A failed outcome read raises: the route answers it as an error, never as
+    # an empty report.
+    from alma.application.discovery import signal_tuning
+    from alma.application.recommendation_outcomes import build_recommendation_outcomes
 
-        for rec in build_recommendation_outcomes(conn):
-            # Unrendered candidates are not examples. Historical lens-level
-            # "seen" and ranks are not item impressions.
-            if not rec.is_seen:
-                continue
-            # Cohort sizes count every classified recommendation (the true
-            # impressed population), independent of score-breakdown coverage.
-            if rec.is_positive:
-                pos_cohort += 1
-            elif rec.is_negative:
-                neg_cohort += 1
-            else:
-                neutral_cohort += 1
+    for rec in build_recommendation_outcomes(conn):
+        # Unrendered candidates are not examples. Historical lens-level
+        # "seen" and ranks are not item impressions.
+        if not rec.is_seen:
+            continue
+        # Cohort sizes count every classified recommendation (the true
+        # impressed population), independent of score-breakdown coverage.
+        if rec.is_positive:
+            pos_cohort += 1
+        elif rec.is_negative:
+            neg_cohort += 1
+        else:
+            neutral_cohort += 1
 
-            breakdown = (rec.score_breakdown or "").strip()
-            if not breakdown:
-                continue
-            if rec.is_positive:
-                target = liked_signals
-            elif rec.is_negative:
-                target = dismissed_signals
-            else:
-                continue
-            try:
-                bd = json.loads(breakdown)
-            except (json.JSONDecodeError, TypeError):
-                continue
-            for key in signal_keys:
-                sig = bd.get(key)
-                # The measured value, not a weighted contribution: weights are
-                # global, so they scale every cohort identically and tell you
-                # nothing about which signal separates liked from dismissed.
-                if isinstance(sig, dict) and "value" in sig:
-                    target[key].append(float(sig["value"]))
-                elif isinstance(sig, (int, float)):
-                    target[key].append(float(sig))
-    except Exception as e:
-        logger.warning("Failed to compute signal impact: %s", e)
+        breakdown = (rec.score_breakdown or "").strip()
+        if not breakdown:
+            continue
+        if rec.is_positive:
+            target = liked_signals
+        elif rec.is_negative:
+            target = dismissed_signals
+        else:
+            continue
+        try:
+            bd = json.loads(breakdown)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        for key in signal_keys:
+            sig = bd.get(key)
+            # The measured value, not a weighted contribution: weights are
+            # global, so they scale every cohort identically and tell you
+            # nothing about which signal separates liked from dismissed.
+            if isinstance(sig, dict) and "value" in sig:
+                target[key].append(float(sig["value"]))
+            elif isinstance(sig, (int, float)):
+                target[key].append(float(sig))
 
     signal_comparison: list[dict[str, Any]] = []
     for key in signal_keys:
@@ -503,8 +506,7 @@ def signal_impact(conn: sqlite3.Connection) -> dict[str, Any]:
         "note": (
             "Association, not causation. Compares scoring components between "
             "positively- and negatively-received impressed papers. Deterministic "
-            "positions remain subject to ranking-position selection bias; "
-            "counterfactual estimates use only randomized rows with propensities."
+            "positions remain subject to ranking-position selection bias."
         ),
         "liked_count": pos_cohort,
         "dismissed_count": neg_cohort,
@@ -522,16 +524,7 @@ def signal_impact(conn: sqlite3.Connection) -> dict[str, Any]:
         # rather than behind a second route because the pair is the point: a
         # signal whose marginal and partial coefficients disagree is reading a
         # confound, and that is only visible when both are on screen together.
-        "tuning": _signal_tuning_or_none(conn),
+        # A sample too small to fit reads as `fitted: false` inside the payload;
+        # a store that cannot be read raises, like the outcome read above.
+        "tuning": signal_tuning.signal_tuning(conn),
     }
-
-
-def _signal_tuning_or_none(conn: sqlite3.Connection) -> dict[str, Any] | None:
-    """Attach the multivariate fit, but never let it take the report down."""
-    from alma.application.discovery.signal_tuning import signal_tuning
-
-    try:
-        return signal_tuning(conn)
-    except Exception as exc:  # noqa: BLE001 — the marginal report stands alone
-        logger.warning("Failed to compute signal tuning: %s", exc)
-        return None

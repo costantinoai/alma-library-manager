@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from datetime import datetime, time, timedelta, timezone
+from datetime import UTC, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -21,8 +21,11 @@ from alma.application import imports as imports_app
 from alma.application import library as library_app
 from alma.application import materialized_views as mv
 from alma.application.discovery import lens_crud
+from alma.application.feed_rows import FEED_INBOX_DAYS
 from alma.core import addons
 from alma.core.sql_helpers import standalone_paper_sql, table_exists
+from alma.core.time import utcnow_aware
+from alma.discovery.defaults import read_discovery_setting
 from alma.services import author_attention
 from alma.services import health as health_service
 
@@ -38,7 +41,7 @@ INBOX_PREVIEW_LIMIT = 10
 
 def _utc_sql(dt: datetime) -> str:
     """UTC-naive ISO text matching the project's SQLite timestamp shape."""
-    return dt.astimezone(timezone.utc).replace(tzinfo=None).isoformat()
+    return dt.astimezone(UTC).replace(tzinfo=None).isoformat()
 
 
 def _window(
@@ -52,9 +55,9 @@ def _window(
     except (ZoneInfoNotFoundError, ValueError) as exc:
         raise ValueError(f"Unknown IANA timezone: {timezone_name}") from exc
 
-    current = now or datetime.now(timezone.utc)
+    current = now or utcnow_aware()
     if current.tzinfo is None:
-        current = current.replace(tzinfo=timezone.utc)
+        current = current.replace(tzinfo=UTC)
     local_now = current.astimezone(zone)
     local_date = local_now.date()
     local_midnight = datetime.combine(local_date, time.min, tzinfo=zone)
@@ -64,7 +67,7 @@ def _window(
         tzinfo=zone,
     )
     inbox_midnight = datetime.combine(
-        local_date - timedelta(days=feed_app.FEED_INBOX_DAYS),
+        local_date - timedelta(days=FEED_INBOX_DAYS),
         time.min,
         tzinfo=zone,
     )
@@ -72,7 +75,7 @@ def _window(
         _utc_sql(local_midnight),
         _utc_sql(recent_midnight),
         _utc_sql(inbox_midnight),
-        local_midnight.astimezone(timezone.utc).isoformat(),
+        local_midnight.astimezone(UTC).isoformat(),
     )
 
 
@@ -90,9 +93,9 @@ def _local_days(
     instead of smearing every bucket after it.
     """
     zone = ZoneInfo(timezone_name)
-    current = now or datetime.now(timezone.utc)
+    current = now or utcnow_aware()
     if current.tzinfo is None:
-        current = current.replace(tzinfo=timezone.utc)
+        current = current.replace(tzinfo=UTC)
     today = current.astimezone(zone).date()
 
     windows: list[tuple[str, str, str]] = []
@@ -293,13 +296,13 @@ def build_daily_brief(
     # D13: papers you sent yourself from another device, awaiting triage. Home
     # is the Inbox's home surface; the section hides itself when empty.
     inbox = library_app.inbox_preview(db, limit=INBOX_PREVIEW_LIMIT)
-    user_row = db.execute("SELECT value FROM discovery_settings WHERE key = 'user.name'").fetchone()
+    user_name = read_discovery_setting(db, "user.name", "").strip() or None
 
     return {
-        "generated_at": (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat(),
+        "generated_at": (now or utcnow_aware()).astimezone(UTC).isoformat(),
         "day_start": day_start_api,
         "timezone": timezone_name,
-        "user_name": str((user_row["value"] if user_row else "") or "").strip() or None,
+        "user_name": user_name,
         "activity": {
             "feed": {
                 "today": int(feed["today"]),

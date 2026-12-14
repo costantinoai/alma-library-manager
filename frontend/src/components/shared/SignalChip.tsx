@@ -4,8 +4,6 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { StatusBadge } from '@/components/ui/status-badge'
 import { SIGNAL_KINDS, type SignalKind } from './signalKinds'
 
-export type { SignalKind } from './signalKinds'
-
 export interface SignalChipProps {
   kind: SignalKind
   children: React.ReactNode

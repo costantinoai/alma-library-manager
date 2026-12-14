@@ -6,10 +6,9 @@ author-suggestion buckets; the same helper is reusable from Discovery
 lens seeding.
 
 Design rationale (2026-04-24):
-  - Rating alone is too discrete (five buckets) and misses every
-    paper a user hasn't bothered to rate yet. The composite lifts
-    unrated papers that still look strong on topic / embedding /
-    author signals.
+  - A verdict alone is too discrete and misses every paper a user
+    hasn't judged yet. The composite lifts unjudged papers that still
+    look strong on topic / embedding / author signals.
   - Every component is independent and normalized to [0, 1]. When a
     component is missing (no vector, unrated, no publication date)
     its weight is redistributed proportionally to present components
@@ -18,13 +17,15 @@ Design rationale (2026-04-24):
   - Weights are `PAPER_SIGNAL_WEIGHTS` below.
 
 Signals blended:
-  rating          — (rating - 3) / 2 clamped to [0, 1]; 0 if unrated
   topic_alignment — mean of library topic-weights over paper's topics
   embedding_sim   — cos(paper_vec, library_centroid), [-1,1]→[0,1]
   author_alignment— max cos(author_centroid, library_centroid) over
                     this paper's authors that have cached centroids
-  feedback_events — the one decayed verdict on the paper (newest wins),
-                    [-1,1]→[0,1]; absent when the paper has none
+  feedback_events — the paper's one current verdict (`load_paper_verdicts`:
+                    its events, else its stored rating, else a legacy
+                    recommendation action), [-1,1]→[0,1]; absent when the
+                    paper has none. The composite reads the rating only
+                    through this part, so it counts once.
   recency         — half-life decay over publication_date (2yr)
 """
 
@@ -34,11 +35,19 @@ import logging
 import sqlite3
 import threading
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime
 
+from alma.application.author_signal import library_centroid
 from alma.application.signal_projection import load_paper_verdicts
-from alma.core.scoring_math import age_decay, redistributed_composite
-from alma.core.sql_helpers import IN_ID_LIST, id_list, standalone_paper_sql, taste_paper_sql
+from alma.core.scoring_math import age_decay, clamp, days_since, redistributed_composite
+from alma.core.sql_helpers import (
+    IN_ID_LIST,
+    id_list,
+    is_missing_table,
+    standalone_paper_sql,
+    taste_paper_sql,
+)
+from alma.core.time import utcnow_aware
 
 logger = logging.getLogger(__name__)
 
@@ -50,11 +59,10 @@ logger = logging.getLogger(__name__)
 # signal score). A missing component's weight goes to the present ones, so a
 # paper without a vector still scores.
 PAPER_SIGNAL_WEIGHTS: dict[str, float] = {
-    "rating": 0.20,
     "topic_alignment": 0.20,
     "embedding_sim": 0.25,
     "author_alignment": 0.15,
-    "feedback_events": 0.10,
+    "feedback_events": 0.30,
     "recency": 0.10,
 }
 _COMPONENT_NAMES: tuple[str, ...] = tuple(PAPER_SIGNAL_WEIGHTS)
@@ -105,7 +113,9 @@ def load_library_state(db: sqlite3.Connection) -> LibraryState:
         logger.debug("active embedding model unavailable", exc_info=True)
         state.model = ""
 
-    state.centroid = _load_library_centroid(db, state.model)
+    # The Library's embedding direction has one owner, shared with the author signal.
+    centroid, _dim = library_centroid(db, state.model)
+    state.centroid = None if centroid is None else centroid.astype("float32")
     state.topic_weights = _load_library_topic_weights(db)
 
     if state.centroid is not None:
@@ -113,43 +123,6 @@ def load_library_state(db: sqlite3.Connection) -> LibraryState:
             db, state.model, state.centroid
         )
     return state
-
-
-def _load_library_centroid(db: sqlite3.Connection, model: str):
-    """Mean active-model SPECTER2 vector over Library papers."""
-
-    if not model:
-        return None
-    try:
-        import numpy as np
-    except ImportError:
-        return None
-    try:
-        rows = db.execute(
-            f"""
-            SELECT pe.embedding AS embedding
-            FROM publication_embeddings pe
-            JOIN papers p ON p.id = pe.paper_id
-            WHERE {taste_paper_sql('p')} AND pe.model = ?
-              AND {standalone_paper_sql('p')}
-            """,
-            (model,),
-        ).fetchall()
-    except sqlite3.OperationalError:
-        return None
-    from alma.core.vector_blob import decode_vectors_uniform
-
-    # Use the uniform-dim decoder so any legacy float32 row gets
-    # auto-rescued at the byte-length boundary and any genuinely
-    # mismatched row is dropped instead of crashing the np.stack.
-    matrix, _ = decode_vectors_uniform(row["embedding"] for row in rows)
-    if matrix.size == 0:
-        return None
-    centroid = np.mean(matrix, axis=0)
-    norm = float(np.linalg.norm(centroid))
-    if norm <= 0.0:
-        return None
-    return (centroid / norm).astype(np.float32)
 
 
 def _load_library_topic_weights(db: sqlite3.Connection) -> dict[str, float]:
@@ -166,7 +139,9 @@ def _load_library_topic_weights(db: sqlite3.Connection) -> dict[str, float]:
             GROUP BY pt.term
             """
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return {}
     raw: dict[str, float] = {}
     total = 0.0
@@ -201,15 +176,17 @@ def _load_author_centroid_similarities(
     try:
         rows = db.execute(
             """
-            SELECT author_openalex_id AS oid, centroid_blob AS blob
+            SELECT author_openalex_id AS author_oid, centroid_blob AS blob
             FROM author_centroids
             WHERE model = ?
             """,
             (model,),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return {}
-    from alma.core.vector_blob import decode_vector
+    from alma.core.vector_blob import decode_vector, unit_vector
 
     # We know the canonical dim — it's whatever the library centroid
     # came back at. Pass it through so legacy float32 author-centroid
@@ -220,13 +197,15 @@ def _load_author_centroid_similarities(
     expected_dim = int(lib_centroid.shape[0])
     out: dict[str, float] = {}
     for row in rows:
-        oid = str(row["oid"] or "").strip().lower()
+        oid = str(row["author_oid"] or "").strip().lower()
         blob = row["blob"]
         if not oid or not blob:
             continue
         try:
             vec = decode_vector(blob, expected_dim=expected_dim)
-        except Exception:
+        except ValueError as exc:
+            # A blob of a length no vector has: this author has no centroid signal.
+            logger.warning("Author %s: stored centroid unreadable, skipped: %s", oid, exc)
             continue
         if vec.shape[0] != expected_dim:
             logger.debug(
@@ -234,10 +213,9 @@ def _load_author_centroid_similarities(
                 oid, vec.shape[0], expected_dim,
             )
             continue
-        norm = float(np.linalg.norm(vec))
-        if norm <= 0.0:
+        vec = unit_vector(vec)
+        if vec is None:
             continue
-        vec = vec / norm
         sim = float(np.dot(lib_centroid, vec))  # both unit-normed
         out[oid] = (sim + 1.0) / 2.0  # map [-1, 1] → [0, 1]
     return out
@@ -268,7 +246,7 @@ def score_papers_batch(
     if state is None:
         state = load_library_state(db)
     if now is None:
-        now = datetime.now(timezone.utc)
+        now = utcnow_aware()
     weights = PAPER_SIGNAL_WEIGHTS
 
     try:
@@ -278,23 +256,24 @@ def score_papers_batch(
 
     ids_param = id_list(paper_ids)
 
-    # --- papers: rating + publication_date ---------------------------
+    # --- papers: publication_date ----------------------------------
     try:
         rows = db.execute(
             f"""
-            SELECT id, rating, publication_date
+            SELECT id, publication_date
             FROM papers
             WHERE id {IN_ID_LIST}
               AND {standalone_paper_sql('papers')}
             """,
             (ids_param,),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return {}
     paper_meta: dict[str, dict] = {}
     for row in rows:
         paper_meta[str(row["id"])] = {
-            "rating": int(row["rating"] or 0),
             "publication_date": str(row["publication_date"] or "") or None,
         }
     if not paper_meta:
@@ -315,18 +294,18 @@ def score_papers_batch(
                 """,
                 (state.model, ids_param),
             ).fetchall()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
             emb_rows = []
-        from alma.core.vector_blob import decode_vector
+        from alma.core.vector_blob import decode_vector, unit_vector
         for row in emb_rows:
             blob = row["embedding"]
             if not blob:
                 continue
-            vec = decode_vector(blob)
-            norm = float(np.linalg.norm(vec))
-            if norm <= 0.0:
+            vec = unit_vector(decode_vector(blob))
+            if vec is None:
                 continue
-            vec = vec / norm
             sim = float(np.dot(state.centroid, vec))
             embed_sim[str(row["paper_id"])] = (sim + 1.0) / 2.0
 
@@ -342,7 +321,9 @@ def score_papers_batch(
                 """,
                 (ids_param,),
             ).fetchall()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
             topic_rows = []
         by_paper: dict[str, list[tuple[str, float]]] = {}
         for row in topic_rows:
@@ -366,7 +347,7 @@ def score_papers_batch(
             # so alignment is typically small. Scale into a usable
             # range by comparing to the top-percentile weight.
             top_ref = max(state.topic_weights.values(), default=0.0) or 1.0
-            topic_align[pid] = max(0.0, min(1.0, alignment / top_ref))
+            topic_align[pid] = clamp(alignment / top_ref, 0.0, 1.0)
 
     # --- author alignment --------------------------------------------
     author_align: dict[str, float] = {}
@@ -374,18 +355,20 @@ def score_papers_batch(
         try:
             pa_rows = db.execute(
                 f"""
-                SELECT paper_id, lower(trim(openalex_id)) AS oid
+                SELECT paper_id, lower(trim(openalex_id)) AS author_oid
                 FROM publication_authors
                 WHERE paper_id {IN_ID_LIST}
                   AND COALESCE(TRIM(openalex_id), '') <> ''
                 """,
                 (ids_param,),
             ).fetchall()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not is_missing_table(exc):
+                raise
             pa_rows = []
         for row in pa_rows:
             pid = str(row["paper_id"])
-            oid = str(row["oid"] or "")
+            oid = str(row["author_oid"] or "")
             sim = state.author_centroid_sim.get(oid)
             if sim is None:
                 continue
@@ -403,11 +386,6 @@ def score_papers_batch(
         components: dict[str, float] = {n: 0.0 for n in _COMPONENT_NAMES}
         present: dict[str, bool] = {n: False for n in _COMPONENT_NAMES}
 
-        rating = meta["rating"]
-        if rating > 0:
-            components["rating"] = max(0.0, min(1.0, (rating - 3.0) / 2.0))
-            present["rating"] = True
-
         if pid in topic_align:
             components["topic_alignment"] = topic_align[pid]
             present["topic_alignment"] = True
@@ -422,12 +400,13 @@ def score_papers_batch(
 
         if pid in verdicts:
             raw = verdicts[pid] / _FEEDBACK_SATURATION
-            components["feedback_events"] = max(0.0, min(1.0, (raw + 1.0) / 2.0))
+            components["feedback_events"] = clamp((raw + 1.0) / 2.0, 0.0, 1.0)
             present["feedback_events"] = True
 
         if meta["publication_date"]:
-            age = _days_since(meta["publication_date"], now)
-            if age is not None and age >= 0:
+            # A publication date in the future reads as age 0 (just published).
+            age = days_since(meta["publication_date"], now)
+            if age is not None:
                 components["recency"] = age_decay(age, half_life_days=_RECENCY_HALF_LIFE_DAYS)
                 present["recency"] = True
 
@@ -437,36 +416,6 @@ def score_papers_batch(
         results[pid] = redistributed_composite(components, present, weights, _COMPONENT_NAMES)
 
     return results
-
-
-# -- helpers ----------------------------------------------------------
-
-def _days_since(ts: str | None, now: datetime) -> float | None:
-    """Return days between `ts` (ISO-ish) and `now`; None if unparseable."""
-
-    if not ts:
-        return None
-    raw = str(ts).strip()
-    if not raw:
-        return None
-    for fmt in ("%Y-%m-%dT%H:%M:%S.%f%z", "%Y-%m-%dT%H:%M:%S%z",
-                "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
-        try:
-            parsed = datetime.strptime(raw, fmt)
-            break
-        except ValueError:
-            continue
-    else:
-        # SQLite's default "YYYY-MM-DD HH:MM:SS" may miss tz; fall back
-        # to fromisoformat which is permissive in Py 3.11+.
-        try:
-            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        except ValueError:
-            return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    delta = now - parsed
-    return delta.total_seconds() / 86400.0
 
 
 def recompute_library_signal_scores(

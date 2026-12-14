@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import type { PaperPdfAttempt, PaperPdfStored } from '@/api/client'
 
 import { buildReaderHref, parseHashRoute, parseReaderRoute } from './hashRoute'
-import { attemptPlaces, describeAttempt, pdfChip, pdfSourceLabel } from './pdf'
+import { attemptPlaces, describeAttempt, hasUnreachableAttempt, pdfChip, pdfSourceLabel } from './pdf'
 
 describe('PDF reader route', () => {
   it('round-trips a paper id and is not a page', () => {
@@ -75,5 +75,19 @@ describe('PDF vocabulary', () => {
     ])
     expect(attemptPlaces(attempt('not_pdf', 'Page advertises no PDF'))).toEqual([])
     expect(attemptPlaces(attempt('skipped', 'a; b'))).toEqual([])
+
+    // An unreachable source at one place says why; with several places the
+    // row keeps the plain word and each place's reason is listed under it.
+    expect(
+      describeAttempt(attempt('error', 'refused — the address is private or not allowed (an unusual port)')),
+    ).toBe('Unpaywall: refused — the address is private or not allowed (an unusual port)')
+    expect(describeAttempt(attempt('error'))).toBe('Unpaywall: unreachable')
+    const twoPlaces = attempt('error', 'a.org: timed out; b.org: connection refused or dropped')
+    expect(describeAttempt(twoPlaces)).toBe('Unpaywall: unreachable')
+    expect(attemptPlaces(twoPlaces)).toEqual(['a.org: timed out', 'b.org: connection refused or dropped'])
+    // A non-error miss keeps its plain word (the reason shows only for errors).
+    expect(describeAttempt(attempt('not_pdf', 'Page advertises no PDF'))).toBe('Unpaywall: not a PDF')
+    expect(hasUnreachableAttempt([attempt('no_candidate'), twoPlaces])).toBe(true)
+    expect(hasUnreachableAttempt([attempt('no_candidate')])).toBe(false)
   })
 })

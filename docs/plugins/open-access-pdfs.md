@@ -6,13 +6,15 @@ description: Switch on the legal sources ALMa tries when you ask for a paper's P
 # Open-access PDFs
 
 Keeping a paper's PDF is core to ALMa. This plugin supplies the legal sources
-it searches when you tap a paper's PDF icon and it has no file yet. Until you
-switch it on, ALMa looks nowhere — it only serves files it already has, or ones
-you attach yourself.
+it searches when you tap a paper's PDF icon and it has no file yet. It is on
+for a new install (onboarding shows the choice); an install from before
+2026-12-13 keeps what it had. Switched off, ALMa looks nowhere — it only serves
+files it already has, or ones you attach yourself.
 
 ## Turn it on
 
-1. **Settings → Plugins → Open-access PDFs**, switch it on.
+1. **Settings → Optional connections → Open-access PDFs**, switch it on (a new
+   install has it on already).
 2. (Recommended) Add a **contact email** in **Settings → Connections**.
    Unpaywall, one of the best sources, only answers requests that carry one;
    without it the plugin card says so and that source sits out.

@@ -1,14 +1,21 @@
-"""MMR slate construction with explicit randomized exploration propensities."""
+"""Deck composition: the ranked cards above the relevance floor, diversified by MMR.
+
+A card measured as far from the lens's seeds is never shown (`SEMANTIC_FLOOR`).
+The rest is picked by MMR under the safety caps; every active branch then keeps
+its floor cards and one card in the first screen. No step is random.
+"""
 
 from __future__ import annotations
 
 import math
-import random
 import re
-import secrets
 from collections import Counter
 from collections.abc import Callable, Sequence
 from typing import Any
+
+import numpy as np
+
+from alma.core.scoring_math import clamp
 
 from .retrieval._common import (
     _candidate_author_keys,
@@ -16,8 +23,28 @@ from .retrieval._common import (
     _candidate_venue_key,
 )
 
-POLICY_VERSION = "mmr-semantic-explore-v2"
-EXPLORATION_SLOTS = 4
+#: Bump when the composition or the relevance floor changes.
+#: v4: the deck is the ranked cards above the relevance floor, no reserved slots.
+POLICY_VERSION = "ranked-floor-v4"
+#: What every ranked candidate's `_selection` records, shown or not, in this
+#: order (`observations.ranking_candidate_rows` logs exactly these).
+SELECTION_LOG_FIELDS = (
+    "allocation",
+    "draw_rule",
+    "stratum_size",
+    "requested_slots",
+    "filled_slots",
+    "assigned_position",
+    "final_position",
+    "inclusion_probability",
+    "position_probability",
+)
+#: The absolute relevance floor, a calibrated semantic closeness (corpus
+#: percentile): a card measured below it is too far and never shown. Closer to
+#: the lens's seeds than the median corpus paper.
+SEMANTIC_FLOOR = 0.50
+#: The semantic atoms the floor reads, each calibrated through one corpus table.
+_SEMANTIC_ATOMS = ("semantic_similarity_centroid_raw", "semantic_similarity_exemplar_raw")
 #: Cards every active branch keeps in a deck. Two, not one: a single card is one
 #: coin toss for a whole branch, and its verdict cannot start that branch's own
 #: learning (D26). More would hand the ranked deck to branches the ranker doubts:
@@ -28,6 +55,48 @@ BRANCH_FLOOR_SLOTS = 2
 FIRST_SCREEN_CARDS = 20
 
 
+def semantic_closeness(candidate: dict) -> float | None:
+    """The card's calibrated closeness to the lens's seeds, or None when unknown.
+
+    The larger of the calibrated closeness to the lens seed centroid and to its
+    nearest exemplar, the readings the Semantic family already takes: the card's
+    percentile in this install's corpus, a fixed function of the cosine, so it
+    does not depend on the candidate pool. Centroid and exemplar are one axis
+    read twice, so they combine by ``max``. A reading that cannot be trusted is
+    unknown, never zero.
+    """
+    explanation = (candidate.get("score_breakdown") or {}).get("explanation") or {}
+    semantic = next(
+        (family for family in explanation.get("families") or [] if family.get("key") == "semantic"),
+        {},
+    )
+    measured = {
+        atom["key"]: float(atom.get("value") or 0.0)
+        for atom in semantic.get("atoms") or []
+        if atom.get("key") in _SEMANTIC_ATOMS and atom.get("available")
+    }
+    if not measured:
+        return None
+    # A paper with neither abstract nor TLDR can only have a title vector, and a
+    # title does not carry what the paper is about (D23).
+    if not str(candidate.get("abstract") or candidate.get("tldr") or "").strip():
+        return None
+    # A reading counts only when the install's corpus table mapped it to a
+    # percentile; a raw cosine has no absolute scale.
+    tables = (
+        ((candidate.get("exposure_features") or {}).get("ranking_weights") or {}).get("calibration")
+        or {}
+    ).get("cdf") or {}
+    calibrated = [value for key, value in measured.items() if tables.get(key)]
+    return max(calibrated) if calibrated else None
+
+
+def below_relevance_floor(candidate: dict) -> bool:
+    """Whether the card was measured below `SEMANTIC_FLOOR`; an unknown card is not."""
+    closeness = semantic_closeness(candidate)
+    return closeness is not None and closeness < SEMANTIC_FLOOR
+
+
 def _tokens(candidate: dict) -> set[str]:
     text = " ".join(
         [
@@ -35,9 +104,11 @@ def _tokens(candidate: dict) -> set[str]:
             str(candidate.get("authors") or ""),
             str(candidate.get("journal") or ""),
             " ".join(
-                str(topic.get("term") or topic.get("name") or "")
-                if isinstance(topic, dict)
-                else str(topic or "")
+                (
+                    str(topic.get("term") or topic.get("name") or "")
+                    if isinstance(topic, dict)
+                    else str(topic or "")
+                )
                 for topic in candidate.get("topics") or []
             ),
         ]
@@ -62,7 +133,7 @@ def _semantic_similarity(left: dict, right: dict) -> float | None:
         return None
     if left_norm <= 0.0 or right_norm <= 0.0:
         return None
-    return max(0.0, min(1.0, dot / (left_norm * right_norm)))
+    return clamp(dot / (left_norm * right_norm), 0.0, 1.0)
 
 
 def _similarity(left: dict, right: dict) -> float:
@@ -104,18 +175,12 @@ def _would_exceed_caps(
     topics: Counter[str],
     caps: dict[str, int],
 ) -> bool:
-    if any(
-        authors[key] >= caps["author"]
-        for key in _candidate_author_keys(candidate)
-    ):
+    if any(authors[key] >= caps["author"] for key in _candidate_author_keys(candidate)):
         return True
     venue = _candidate_venue_key(candidate)
     if venue and venues[venue] >= caps["venue"]:
         return True
-    return any(
-        topics[key] >= caps["topic"]
-        for key in _candidate_topic_keys(candidate)[:3]
-    )
+    return any(topics[key] >= caps["topic"] for key in _candidate_topic_keys(candidate)[:3])
 
 
 def _add_to_counts(
@@ -142,47 +207,65 @@ def _mmr(
     diversity: float = 0.24,
 ) -> tuple[list[dict], Counter[str], Counter[str], Counter[str]]:
     """Greedy diversified pick. `fixed` cards are already in: they count against
-    the caps and repel similar picks, and they are not returned."""
-    remaining = [item for item in candidates if not any(item is card for card in fixed)]
+    the caps and repel similar picks, and they are not returned.
+
+    Each pick takes the open card with the best ``(1 - diversity) * score / max
+    score - diversity * nearest``, where ``nearest`` is its highest similarity to
+    a card already in (0 before any); ties go to the higher score, then the
+    higher ``candidate_key``, then the earlier card. ``nearest`` is kept per card
+    and raised by each new card, so every pair is compared once. A card the caps
+    shut out stays out: the counts only grow.
+    """
+    fixed_ids = {id(card) for card in fixed}
+    remaining = [item for item in candidates if id(item) not in fixed_ids]
     selected: list[dict] = []
     authors: Counter[str] = Counter()
     venues: Counter[str] = Counter()
     topics: Counter[str] = Counter()
     for card in fixed:
         _add_to_counts(card, authors=authors, venues=venues, topics=topics)
-    max_score = max((float(item.get("score") or 0.0) for item in remaining), default=1.0) or 1.0
-    while remaining and len(selected) < count:
-        eligible = [
-            item
-            for item in remaining
-            if not _would_exceed_caps(
-                item,
-                authors=authors,
-                venues=venues,
-                topics=topics,
-                caps=caps,
-            )
-        ]
-        if not eligible:
+    score_list = [float(item.get("score") or 0.0) for item in remaining]
+    max_score = max(score_list, default=1.0) or 1.0
+    scores = np.array(score_list, dtype=float)
+    keys = [str(item.get("candidate_key") or "") for item in remaining]
+    relevance = (1.0 - diversity) * scores / max_score
+    # Highest similarity of each card to the cards already in; open = still pickable.
+    nearest = np.zeros(len(remaining))
+    has_prior = False
+    open_ = np.ones(len(remaining), dtype=bool)
+
+    def repel(card: dict) -> None:
+        """Raise each open card's `nearest` by its similarity to ``card``."""
+        nonlocal has_prior
+        index = np.flatnonzero(open_)
+        values = np.array([similarity(remaining[i], card) for i in index], dtype=float)
+        nearest[index] = np.maximum(nearest[index], values) if has_prior else values
+        has_prior = True
+
+    for card in fixed:
+        repel(card)
+    while open_.any() and len(selected) < count:
+        # The caps can only shut a card out: skip cards already shut.
+        for i in np.flatnonzero(open_):
+            if _would_exceed_caps(
+                remaining[i], authors=authors, venues=venues, topics=topics, caps=caps
+            ):
+                open_[i] = False
+        index = np.flatnonzero(open_)
+        if not len(index):
             break
-        choice = max(
-            eligible,
-            key=lambda item: (
-                (1.0 - diversity) * float(item.get("score") or 0.0) / max_score
-                - diversity
-                * max((similarity(item, prior) for prior in [*fixed, *selected]), default=0.0),
-                float(item.get("score") or 0.0),
-                str(item.get("candidate_key") or ""),
-            ),
-        )
-        remaining.remove(choice)
+        # Best objective, then best score, then highest key; the first such card wins.
+        objective = relevance[index] - diversity * nearest[index]
+        index = index[objective == objective.max()]
+        index = index[scores[index] == scores[index].max()]
+        top_key = max(keys[i] for i in index)
+        pick = next(i for i in index if keys[i] == top_key)
+        open_[pick] = False
+        choice = remaining[pick]
         selected.append(choice)
-        _add_to_counts(
-            choice,
-            authors=authors,
-            venues=venues,
-            topics=topics,
-        )
+        _add_to_counts(choice, authors=authors, venues=venues, topics=topics)
+        if len(selected) < count:
+            repel(choice)
     return selected, authors, venues, topics
 
 
@@ -202,8 +285,7 @@ def _floor_deficit(
             (
                 item
                 for item in pool
-                if str(item.get("branch_id") or "") == branch_id
-                and id(item) not in in_deck
+                if str(item.get("branch_id") or "") == branch_id and id(item) not in in_deck
             ),
             key=lambda item: -float(item.get("score") or 0.0),
         )
@@ -218,7 +300,7 @@ def _exploit_with_floor(
     caps: dict[str, int],
     floor_branch_ids: Sequence[str],
 ) -> tuple[list[dict], list[dict], Counter[str], Counter[str], Counter[str]]:
-    """MMR picks, then each branch's floor cards in the last ranked places.
+    """MMR picks from ``pool``, then each branch's floor cards in the last ranked places.
 
     Runs after ranking and moves no score. Giving a floor card its slot can push
     another branch's last card out, so the pick repeats until no branch is short;
@@ -232,9 +314,7 @@ def _exploit_with_floor(
         picked, authors, venues, topics = _mmr(
             pool, count - len(floor), caps=caps, fixed=floor, similarity=similarity
         )
-        missing = _floor_deficit(
-            pool, [*picked, *floor], floor_branch_ids, room=count - len(floor)
-        )
+        missing = _floor_deficit(pool, [*picked, *floor], floor_branch_ids, room=count - len(floor))
         if not missing:
             return (
                 picked,
@@ -257,9 +337,8 @@ def _lift_to_first_screen(
     A branch missing from those places moves its best ranked card to their end,
     and the last card of a branch that has another one there steps down just
     past them. It moves no score and changes no card in the deck, only the order,
-    and it reads no random draw: exploration keeps its reserved positions, and
-    the same cards get the same places whichever tail was sampled, so every
-    moved card's position probability stays 1.0.
+    and it reads no random step, so every moved card's position probability
+    stays 1.0.
 
     Returns the new order, the moved cards, and the branches that found no room,
     best branch first as `branch_ids` runs.
@@ -297,166 +376,100 @@ def _lift_to_first_screen(
     return [*head, *lifted, *stepped_down, *rest], lifted, short
 
 
+def _stamp_unshown(pool: list[dict], deck_ids: set[int]) -> None:
+    """Record every card left out: no chance to be in the deck."""
+    for item in pool:
+        if id(item) in deck_ids:
+            continue
+        item["_selection"] = {
+            "allocation": None,
+            "draw_rule": None,
+            "stratum_size": None,
+            "requested_slots": None,
+            "filled_slots": None,
+            "assigned_position": None,
+            "final_position": None,
+            "inclusion_probability": 0.0,
+            "position_probability": None,
+        }
+
+
 def build_slate(
     candidates: list[dict],
     *,
     limit: int,
-    random_seed: int | None = None,
     floor_branch_ids: Sequence[str] = (),
 ) -> tuple[list[dict], dict[str, Any]]:
-    """Return MMR exploit + uniform-without-replacement exploration slate.
+    """Compose the deck: the ranked cards above the relevance floor, by MMR.
 
-    ``floor_branch_ids``, best branch first, each keep `BRANCH_FLOOR_SLOTS` cards.
-    Such a card is chosen deterministically from the pool, so its probabilities
-    are 1.0 and it is never `exploration`: the randomized evidence stays the
-    uniform tail, and the tail's E/N stays exact because it is declared after
-    the floor is settled.
+    A card below the relevance floor (`below_relevance_floor`) is never shown.
+    The rest are picked by MMR under the safety caps, every pick deterministic.
 
-    Each of them also keeps one card in the first `FIRST_SCREEN_CARDS` positions,
-    because a card behind Show all is a branch the page does not show.
+    ``floor_branch_ids``, best branch first, each keep `BRANCH_FLOOR_SLOTS` cards,
+    chosen deterministically (probabilities 1.0). Each also
+    keeps one card in the first `FIRST_SCREEN_CARDS` positions, because a card
+    behind Show all is a branch the page does not show.
     """
-
     pool = list(candidates)
     for item in pool:
         item.pop("_selection", None)
-    target = min(max(0, int(limit)), len(pool))
-    requested_explore_count = min(
-        EXPLORATION_SLOTS,
-        max(0, target - 1),
-    )
-    requested_exploit_count = target - requested_explore_count
+    showable = [item for item in pool if not below_relevance_floor(item)]
+    target = min(max(0, int(limit)), len(showable))
     caps = _safety_caps(target)
-    ranked, floor, authors, venues, topics = _exploit_with_floor(
-        pool,
-        requested_exploit_count,
+    ranked, floor, *_counts = _exploit_with_floor(
+        showable,
+        target,
         caps=caps,
         floor_branch_ids=floor_branch_ids,
     )
-    exploit = [*ranked, *floor]
-    exploit_ids = {id(item) for item in exploit}
-    floor_ids = {id(item) for item in floor}
-
-    # Declare a tail whose complete membership fits the remaining hard caps.
-    # Uniform sampling any subset from this tail therefore cannot violate the
-    # slate contract, and every marginal inclusion probability remains E/N.
-    eligible_tail: list[dict] = []
-    for item in pool:
-        if id(item) in exploit_ids:
-            continue
-        if _would_exceed_caps(
-            item,
-            authors=authors,
-            venues=venues,
-            topics=topics,
-            caps=caps,
-        ):
-            continue
-        eligible_tail.append(item)
-        _add_to_counts(
-            item,
-            authors=authors,
-            venues=venues,
-            topics=topics,
-        )
-    explore_count = min(requested_explore_count, len(eligible_tail))
-    seed = int(random_seed if random_seed is not None else secrets.randbits(63))
-    rng = random.Random(seed)
-    explored = (
-        rng.sample(eligible_tail, explore_count)
-        if explore_count
-        else []
+    order, lifted, first_screen_short = _lift_to_first_screen(
+        [*ranked, *floor], floor_branch_ids, places=FIRST_SCREEN_CARDS
     )
-    rng.shuffle(explored)
-    actual_target = len(exploit) + len(explored)
-
-    if explore_count:
-        reserved = sorted(
-            {
-                min(
-                    actual_target,
-                    max(
-                        1,
-                        round(
-                            (idx + 1)
-                            * actual_target
-                            / (explore_count + 1)
-                        ),
-                    ),
-                )
-                for idx in range(explore_count)
-            }
-        )
-        while len(reserved) < explore_count:
-            reserved.append(
-                actual_target - (explore_count - len(reserved)) + 1
-            )
-        reserved = sorted(reserved[:explore_count])
-    else:
-        reserved = []
-    exploit, lifted, first_screen_short = _lift_to_first_screen(
-        exploit,
-        floor_branch_ids,
-        places=FIRST_SCREEN_CARDS - sum(position <= FIRST_SCREEN_CARDS for position in reserved),
+    slate = _place(
+        order,
+        floor_ids={id(item) for item in floor},
+        lifted_ids={id(item) for item in lifted},
+        stratum_size=len(showable),
+        requested=target,
     )
-    lifted_ids = {id(item) for item in lifted}
-    explore_by_position = dict(zip(reserved, explored))
-    exploit_iter = iter(exploit)
-    slate: list[dict] = []
-    for position in range(1, actual_target + 1):
-        item = explore_by_position.get(position)
-        if item is None:
-            item = next(exploit_iter)
-            item["_selection"] = {
-                "exploration": False,
-                "inclusion_probability": 1.0,
-                "position_probability": 1.0,
-                "branch_floor": id(item) in floor_ids,
-                "first_screen_lift": id(item) in lifted_ids,
-            }
-        else:
-            item["_selection"] = {
-                "exploration": True,
-                "inclusion_probability": explore_count
-                / max(1, len(eligible_tail)),
-                "position_probability": 1.0 / explore_count,
-            }
-        item["_selection"]["final_position"] = position
-        slate.append(item)
-
-    tail_probability = (
-        explore_count / len(eligible_tail)
-        if eligible_tail
-        else 0.0
-    )
-    eligible_tail_ids = {id(item) for item in eligible_tail}
-    explored_ids = {id(item) for item in explored}
-    for item in pool:
-        if id(item) in exploit_ids or id(item) in explored_ids:
-            continue
-        item["_selection"] = {
-            "exploration": False,
-            "inclusion_probability": (
-                tail_probability
-                if id(item) in eligible_tail_ids
-                else 0.0
-            ),
-            "position_probability": None,
-            "final_position": None,
-        }
+    _stamp_unshown(pool, {id(item) for item in slate})
     return slate, {
         "policy_version": POLICY_VERSION,
-        "rng_seed": seed,
         "candidate_pool": len(pool),
+        "below_floor_dropped": len(pool) - len(showable),
         "requested_slate_size": target,
-        "exploit_count": len(exploit),
+        "ranked_filled": len(ranked),
         "branch_floor_count": len(floor),
         "first_screen_lifted": len(lifted),
         "first_screen_short": first_screen_short,
-        "exploration_count": explore_count,
-        "exploration_pool_size": len(eligible_tail),
-        "reserved_positions": reserved,
         "safety_caps": caps,
-        "safety_filtered_count": (
-            len(pool) - len(exploit) - len(eligible_tail)
-        ),
     }
+
+
+def _place(
+    order: list[dict],
+    *,
+    floor_ids: set[int],
+    lifted_ids: set[int],
+    stratum_size: int,
+    requested: int,
+) -> list[dict]:
+    """Lay the deck out in ``order`` and stamp each card's `_selection`."""
+    slate: list[dict] = []
+    for position, item in enumerate(order, start=1):
+        floor = id(item) in floor_ids
+        item["_selection"] = {
+            "allocation": "floor" if floor else "ranked",
+            "draw_rule": "branch_floor" if floor else "deterministic_mmr",
+            "stratum_size": stratum_size,
+            "requested_slots": requested,
+            "filled_slots": len(order),
+            "inclusion_probability": 1.0,
+            "position_probability": 1.0,
+            "branch_floor": floor,
+            "first_screen_lift": id(item) in lifted_ids,
+            "assigned_position": position,
+            "final_position": position,
+        }
+        slate.append(item)
+    return slate

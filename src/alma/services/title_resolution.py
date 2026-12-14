@@ -71,11 +71,11 @@ from alma.core.fetch_pipeline import (
     run_staged_fetch_pipeline,
 )
 from alma.core.paper_tiers import maintained_paper_sql
-from alma.core.time import utcnow
+from alma.core.time import utcnow, utcnow_sql
+from alma.core.utils import bare_openalex_work_id
 from alma.core.utils import title_tokens as _title_tokens
 from alma.core.utils import utcnow_iso as _utcnow_iso
 from alma.discovery import semantic_scholar
-from alma.openalex.client import normalize_openalex_work_id
 from alma.services.retry_policy import TRANSIENT_RETRY_AFTER
 
 logger = logging.getLogger(__name__)
@@ -187,8 +187,8 @@ def identity_unresolved_sql(alias: str = "p") -> str:
 
     and title resolution has not reached a dead end for it: a sticky
     ``enriched`` / ``terminal_no_match`` stamp, or a retry clock still running
-    (``next_retry_at`` is naive-UTC ISO, compared as text with SQLite's
-    ``strftime``, as `core.paper_field_state.authorships_due_sql` does).
+    (``next_retry_at`` is naive-UTC ISO, compared as text with ``strftime`` of
+    ALMa's clock, as `core.paper_field_state.authorships_due_sql` does).
     """
     a = alias
     model = semantic_scholar.S2_SPECTER2_MODEL
@@ -223,7 +223,7 @@ def identity_unresolved_sql(alias: str = "p") -> str:
                   OR (
                       tre.status IN ('{_RETRYABLE_STATUS}', 'unchanged')
                       AND tre.next_retry_at IS NOT NULL
-                      AND tre.next_retry_at > strftime('%Y-%m-%dT%H:%M:%f', 'now')
+                      AND tre.next_retry_at > strftime('%Y-%m-%dT%H:%M:%f', {utcnow_sql()})
                   )
               )
         ))"""
@@ -491,7 +491,7 @@ def _apply_resolution(
         return None
 
     oa = res.record("openalex")
-    oa_id = normalize_openalex_work_id(str(oa.ids.get("openalex") or "")) if oa is not None else ""
+    oa_id = bare_openalex_work_id(str(oa.ids.get("openalex") or "")) if oa is not None else ""
     if oa_id:
         owner = conn.execute(
             "SELECT id FROM papers WHERE openalex_id = ? AND id <> ?", (oa_id, paper_id)
@@ -522,7 +522,7 @@ def _apply_resolution(
         "SELECT id, doi, openalex_id, semantic_scholar_id FROM papers WHERE id = ?", (paper_id,)
     ).fetchone()
     vector = store_resolved_s2_vector(conn, paper_row=after, resolution=res)
-    if oa_id and normalize_openalex_work_id(str(after["openalex_id"] or "")) == oa_id:
+    if oa_id and bare_openalex_work_id(str(after["openalex_id"] or "")) == oa_id:
         # The record is the full works projection: the sweep's OpenAlex phase
         # has nothing left to ask for this work.
         _upsert_enrichment_status(
@@ -697,9 +697,6 @@ def run_title_resolution_sweep(
     job_id: str,
     *,
     limit: int = 500,
-    set_job_status: Callable[..., None],
-    add_job_log: Callable[..., None],
-    is_cancellation_requested: Callable[[str], bool],
     continuation_depth: int = 0,
 ) -> None:
     """Resolve the identity of the papers `identity_unresolved_sql` holds, by title.
@@ -711,6 +708,7 @@ def run_title_resolution_sweep(
     more remain (see the module docstring).
     """
     from alma.api.deps import open_db_connection
+    from alma.api.scheduler import add_job_log, is_cancellation_requested, set_job_status
 
     conn = open_db_connection()
     model = semantic_scholar.S2_SPECTER2_MODEL
@@ -933,16 +931,10 @@ def run_title_resolution_sweep(
         if will_continue:
             from uuid import uuid4
 
-            # Lazy import the route wrapper to avoid the routes ↔
-            # services cycle (routes/ai.py imports this module).
-            from alma.api.routes.ai import _run_title_resolution_sweep
             from alma.api.scheduler import (
                 get_job_status,
                 get_job_trigger_source,
                 schedule_immediate,
-            )
-            from alma.api.scheduler import (
-                set_job_status as _set_job_status,
             )
 
             parent_source = get_job_trigger_source(job_id) or "auto:continuation"
@@ -963,13 +955,13 @@ def run_title_resolution_sweep(
             if parent_chain_id:
                 status_kwargs["chain_id"] = parent_chain_id
                 status_kwargs["chain_step"] = parent_chain_step or "title_resolution"
-            _set_job_status(new_job_id, **status_kwargs)
+            set_job_status(new_job_id, **status_kwargs)
             schedule_immediate(
                 new_job_id,
-                _run_title_resolution_sweep,
+                run_title_resolution_sweep,
                 new_job_id,
-                remaining_session,
-                continuation_depth + 1,
+                limit=remaining_session,
+                continuation_depth=continuation_depth + 1,
             )
             result_data["continuation_job_id"] = new_job_id
             add_job_log(

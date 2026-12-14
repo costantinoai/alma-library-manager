@@ -32,11 +32,13 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from alma.config import (
     get_db_path,
 )
-from alma.core.migrations import apply_pending_migrations, stamp_schema_version
+from alma.core.migrations import (
+    apply_pending_migrations,
+    stamp_schema_version,
+)
 from alma.core.sqlite_config import SQLITE_CONNECT_TIMEOUT_S, apply_busy_timeout
+from alma.core.time import utcnow_iso
 from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
-from alma.plugins.registry import PluginRegistry
-from alma.plugins.registry import get_plugin_registry as runtime_plugins
 
 logger = logging.getLogger(__name__)
 _schema_init_lock = threading.Lock()
@@ -54,20 +56,6 @@ def _db_path() -> str:
     return str(get_db_path())
 
 
-def normalize_author_id(raw_id: str | None) -> str | None:
-    """Normalize an OpenAlex author ID to bare canonical form (``A1234567890``).
-
-    Delegates to the single canonical normalizer (43.4). This weak local copy
-    used to only strip the two URL prefixes — no case-fold, no bare
-    ``openalex.org/`` strip, no ``%3A`` repair — so an under-normalized id could
-    reach ``POST /authors`` and later spawn a duplicate profile. Returns ``None``
-    for empty/invalid input (this call site's strict contract).
-    """
-    from alma.core.utils import normalize_openalex_id
-
-    return normalize_openalex_id(raw_id) or None
-
-
 # API key for authentication (None or empty = no auth required)
 _api_key_raw = os.getenv("API_KEY", "")
 API_KEY = _api_key_raw.strip() if _api_key_raw else None
@@ -76,26 +64,6 @@ API_KEY = _api_key_raw.strip() if _api_key_raw else None
 # ============================================================================
 # Database Schema Initialisation (run once at startup)
 # ============================================================================
-
-
-def _detect_default_python_env() -> tuple[str, str]:
-    """Pick a sensible default Python environment for AI dependencies.
-
-    The Docker images bundle a fully-populated venv at ``/opt/venv``;
-    when that's present, point the AI dependency resolver at it so the
-    UI shows a green-light environment out of the box. Bare-metal
-    source installs default to the repo-local ``.venv`` documented in
-    the install guide, so Settings points at the same environment users
-    create for onnxruntime and tokenizers.
-    """
-    docker_venv = "/opt/venv"
-    if os.path.isfile(os.path.join(docker_venv, "bin", "python")):
-        return ("venv", docker_venv)
-    repo_root = Path(__file__).resolve().parents[3]
-    return ("venv", str(repo_root / ".venv"))
-
-
-_default_env_type, _default_env_path = _detect_default_python_env()
 
 
 def default_ai_provider() -> str:
@@ -134,8 +102,6 @@ _DEFAULT_DISCOVERY_SETTINGS.update(
         # tasks/PRODUCT_DECISIONS.md D19. Users can still set "none" in
         # Settings → AI & embeddings (a one-time migration won't re-flip it).
         "ai.provider": default_ai_provider(),
-        "ai.python_env_type": _default_env_type,
-        "ai.python_env_path": _default_env_path,
     }
 )
 
@@ -647,54 +613,15 @@ def init_db_schema() -> None:
                 "ON inbox_messages(archived_at, outcome, received_at DESC)"
             )
 
-            conn.execute(
-                """CREATE TABLE IF NOT EXISTS author_enrichment_status (
-                    author_id TEXT NOT NULL REFERENCES authors(id) ON DELETE CASCADE,
-                    source TEXT NOT NULL,
-                    purpose TEXT NOT NULL,
-                    lookup_key TEXT NOT NULL DEFAULT '',
-                    fields_key TEXT NOT NULL DEFAULT '',
-                    status TEXT NOT NULL,
-                    reason TEXT,
-                    fields_requested_json TEXT,
-                    fields_filled_json TEXT,
-                    attempts INTEGER NOT NULL DEFAULT 0,
-                    last_attempt_at TEXT,
-                    next_retry_at TEXT,
-                    updated_at TEXT NOT NULL,
-                    PRIMARY KEY (author_id, source, purpose)
-                )"""
+            from alma.services.author_hydrate import AUTHOR_ENRICHMENT_STATUS_DDL
+
+            for statement in AUTHOR_ENRICHMENT_STATUS_DDL:
+                conn.execute(statement)
+            from alma.application.author_affiliation import (
+                ensure_author_affiliation_evidence_table,
             )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_author_enrichment_status_lookup "
-                "ON author_enrichment_status(source, purpose, lookup_key, fields_key, status)"
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_author_enrichment_status_retry "
-                "ON author_enrichment_status(source, purpose, status, next_retry_at)"
-            )
-            conn.execute(
-                """CREATE TABLE IF NOT EXISTS author_affiliation_evidence (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    author_id TEXT NOT NULL REFERENCES authors(id) ON DELETE CASCADE,
-                    source TEXT NOT NULL,
-                    institution_openalex_id TEXT,
-                    institution_ror TEXT,
-                    institution_name TEXT NOT NULL,
-                    role TEXT,
-                    start_date TEXT NOT NULL DEFAULT '',
-                    end_date TEXT,
-                    is_current INTEGER DEFAULT 0,
-                    evidence_url TEXT,
-                    confidence REAL,
-                    observed_at TEXT NOT NULL,
-                    UNIQUE (author_id, source, institution_name, role, start_date)
-                )"""
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_author_affiliation_evidence_author "
-                "ON author_affiliation_evidence(author_id, is_current DESC, observed_at DESC)"
-            )
+
+            ensure_author_affiliation_evidence_table(conn)
             # Durable merge-conflict state (a merge that kept a conflicting hard
             # identifier). Bootstrapped here — not only lazily in author_merge —
             # so the health:authors fingerprint can safely COUNT it (H-3) on a
@@ -729,6 +656,8 @@ def init_db_schema() -> None:
                     status TEXT NOT NULL DEFAULT 'new',
                     signal_value INTEGER DEFAULT 0,
                     score_breakdown TEXT DEFAULT NULL,
+                    seen_at TEXT DEFAULT NULL,
+                    skip_checked_at TEXT DEFAULT NULL,
                     UNIQUE(paper_id, author_id)
                 )"""
             )
@@ -777,7 +706,6 @@ def init_db_schema() -> None:
                     weights TEXT,
                     branch_controls TEXT,
                     branch_structure TEXT,
-                    preference_profile TEXT,
                     created_at TEXT DEFAULT (datetime('now')),
                     last_refreshed_at TEXT,
                     is_active INTEGER DEFAULT 1,
@@ -881,7 +809,6 @@ def init_db_schema() -> None:
                     feature_schema_version TEXT NOT NULL,
                     feature_timestamp TEXT NOT NULL,
                     selected INTEGER NOT NULL DEFAULT 0,
-                    exploration INTEGER NOT NULL DEFAULT 0,
                     inclusion_probability REAL,
                     position_probability REAL,
                     final_position INTEGER,
@@ -1060,7 +987,7 @@ def init_db_schema() -> None:
             )
             # The PK (paper_id, openalex_id) covers paper-side lookups, but the
             # author-corpus joins key on openalex_id ALONE and case-folded:
-            # get_followed_author_backfill_status and the author-suggestion
+            # get_followed_author_backfill_status_map and the author-suggestion
             # candidate fan-out both join
             #   papers ⋈ publication_authors ⋈ authors
             #     ON lower(a.openalex_id) = lower(pa.openalex_id)
@@ -1339,36 +1266,9 @@ def init_db_schema() -> None:
             )
             for k, v in _DEFAULT_DISCOVERY_SETTINGS.items():
                 conn.execute(
-                    "INSERT OR IGNORE INTO discovery_settings (key, value) VALUES (?, ?)",
-                    (k, v),
-                )
-            # Source installs used to inherit Docker's `/opt/venv`
-            # default when settings were created in a container, then
-            # later run from the clone. If `/opt/venv` is not present,
-            # repoint that stale default to the source-install default
-            # (`<repo>/.venv`) without disturbing explicit user choices.
-            if _default_env_path != "/opt/venv" and not os.path.isfile("/opt/venv/bin/python"):
-                conn.execute(
-                    """
-                    UPDATE discovery_settings
-                    SET value = ?
-                    WHERE key = 'ai.python_env_path'
-                      AND value = '/opt/venv'
-                    """,
-                    (_default_env_path,),
-                )
-                conn.execute(
-                    """
-                    UPDATE discovery_settings
-                    SET value = ?
-                    WHERE key = 'ai.python_env_type'
-                      AND EXISTS (
-                          SELECT 1 FROM discovery_settings p
-                          WHERE p.key = 'ai.python_env_path'
-                            AND p.value = ?
-                      )
-                    """,
-                    (_default_env_type, _default_env_path),
+                    "INSERT OR IGNORE INTO discovery_settings (key, value, updated_at) "
+                    "VALUES (?, ?, datetime(?))",
+                    (k, v, utcnow_iso()),
                 )
             # Generalised cache for any expensive read view (Insights,
             # graphs, …). Lookup is keyed by the view name; the
@@ -1653,16 +1553,6 @@ def get_db() -> Generator[sqlite3.Connection, None, None]:
         raise
     finally:
         conn.close()
-
-
-# ============================================================================
-# Channel Registry Dependency
-# ============================================================================
-
-
-def get_plugin_registry() -> PluginRegistry:
-    """The runtime-plugin catalogue dependency."""
-    return runtime_plugins()
 
 
 # ============================================================================

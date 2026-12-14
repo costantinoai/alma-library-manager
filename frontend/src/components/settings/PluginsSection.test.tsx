@@ -102,7 +102,7 @@ describe('PluginsSection', () => {
     expect(await screen.findByText('Slack')).toBeInTheDocument()
     expect(await screen.findByText('Off')).toBeInTheDocument()
     expect(screen.queryByLabelText('Bot token')).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: /save plugin settings/i })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /save connection settings/i })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /^check$/i })).not.toBeInTheDocument()
     // Configuration of an inactive plugin is not even read.
     expect(getPluginConfig).not.toHaveBeenCalled()
@@ -125,7 +125,7 @@ describe('PluginsSection', () => {
     renderCatalogue()
 
     expect(await screen.findByLabelText('Bot token')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /save plugin settings/i })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /save connection settings/i })).toBeInTheDocument()
     expect(await screen.findByRole('button', { name: /^check$/i })).toBeInTheDocument()
     expect(screen.getByRole('link', { name: /guide/i })).toHaveAttribute(
       'href',
@@ -133,6 +133,21 @@ describe('PluginsSection', () => {
     )
     expect(screen.getAllByText('Working')).toHaveLength(1)
     await waitFor(() => expect(getPluginConfig).toHaveBeenCalledWith('slack'))
+  })
+
+  it('shows what a plugin sends, and to whom, under its switch while it is still off', async () => {
+    const notice = 'ALMa sends the paper\'s DOI to each mirror; every site sees your IP address.'
+    listPlugins.mockResolvedValue([
+      plugin({ id: 'shadow_libraries', display_name: 'Shadow libraries', notice }),
+    ])
+    renderCatalogue()
+
+    const warning = await screen.findByText(notice)
+    const toggle = screen.getByLabelText('Switch on Shadow libraries')
+    // Always visible (not a tooltip), and placed after the switch in reading order.
+    expect(warning).toBeVisible()
+    expect(toggle.compareDocumentPosition(warning) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(getPluginConfig).not.toHaveBeenCalled()
   })
 
   it('says a plugin that is on but not working yet needs setting up', async () => {

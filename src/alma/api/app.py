@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from alma.api.compression import MediaAwareGZipMiddleware
-from alma.api.deps import get_db, get_plugin_registry, open_db_connection, require_addon
+from alma.api.deps import get_db, open_db_connection, require_addon
 from alma.api.models import HealthResponse, StatisticsResponse, VersionResponse
 from alma.api.origin_guard import (
     OriginGuardMiddleware,
@@ -41,6 +41,7 @@ from alma.api.routes.home import router as home_router
 from alma.api.routes.imports import router as imports_router
 from alma.api.routes.inbox import router as inbox_router
 from alma.api.routes.insights import router as insights_router
+from alma.api.routes.insights_diagnostics import router as insights_diagnostics_router
 from alma.api.routes.lenses import router as lenses_router
 from alma.api.routes.library import router as library_router
 from alma.api.routes.library_mgmt import router as library_mgmt_router
@@ -66,6 +67,7 @@ from alma.core.fetch_outcome import SourceRequestError
 from alma.core.logging import setup_logging
 from alma.core.network_policy import ExternalAccessError
 from alma.core.sql_helpers import standalone_paper_sql
+from alma.plugins.registry import get_plugin_registry
 from alma.version import get_app_version
 
 logger = logging.getLogger(__name__)
@@ -605,8 +607,9 @@ def health_check(response: Response):
 
     Docker and the deploy script act on the status code. It is 503 for a
     local failure (database, scheduler) and when ALMa cannot reach out at all:
-    the newest outgoing calls, to any provider, all failed to connect (an
-    egress proxy that is stopped, no route, no DNS). That comes from
+    the newest outgoing calls to its built-in providers all failed to connect
+    (an egress proxy that is stopped, no route, no DNS); a plugin's calls are
+    not counted. That comes from
     the outgoing-call ledger (`core.call_log.egress_down`), never from a call
     made here, and one answer from any provider, even a 429 or a 503, keeps it
     200: a provider that is down or slow does not mark ALMa unhealthy.
@@ -751,6 +754,7 @@ app.include_router(discovery_router, prefix="/api/v1/discovery", tags=["discover
 app.include_router(feed_router, prefix="/api/v1/feed", tags=["feed"])
 app.include_router(lenses_router, prefix="/api/v1/lenses", tags=["discovery-lenses"])
 app.include_router(insights_router, prefix="/api/v1/insights", tags=["insights"])
+app.include_router(insights_diagnostics_router, prefix="/api/v1/insights", tags=["insights"])
 app.include_router(health_router, prefix="/api/v1/health", tags=["health"])
 app.include_router(library_mgmt_router, prefix="/api/v1/library-mgmt", tags=["library-management"])
 app.include_router(logs_router, prefix="/api/v1/logs", tags=["logs"])

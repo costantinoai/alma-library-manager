@@ -30,6 +30,7 @@ from typing import Any
 from alma.application.feed_monitors import sync_author_monitors
 from alma.core.author_identity import merged_author_redirects
 from alma.core.components import classify_component
+from alma.core.sql_helpers import paper_row
 from alma.core.sqlite_config import apply_busy_timeout
 from alma.core.paper_groups import (
     _MEMBERSHIP_RANK,
@@ -190,17 +191,13 @@ LIST_COLUMNS = (
 )
 
 
-def _paper_row(conn: sqlite3.Connection, paper_id: str) -> sqlite3.Row:
-    return conn.execute("SELECT * FROM papers WHERE id = ?", (paper_id,)).fetchone()
-
-
 def _merge_rows(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     from alma.core.paper_groups import choose_paper_group_root
 
     plan_result = plan_same_work(conn)
     rows: list[dict[str, Any]] = []
     for group in plan_result["groups"]:
-        full = {str(row["id"]): _paper_row(conn, str(row["id"])) for row in group}
+        full = {str(row["id"]): paper_row(conn, str(row["id"])) for row in group}
         keeper = max(group, key=_keeper_score)["id"]
         root_id = choose_paper_group_root(full, preferred_id=keeper)
         root = full[root_id]
@@ -254,7 +251,7 @@ def _other_rows(conn: sqlite3.Connection) -> list[dict[str, Any]]:
                 "merged_id": row["paper_id"],
             })
     for paper_id in _other_orphans(conn):
-        row = _paper_row(conn, paper_id)
+        row = paper_row(conn, paper_id)
         rows.append({
             "repair": "other_type_shown", "reason": "typed other, hidden with no parent",
             "merged_title": row["title"], "merged_year": row["year"], "merged_doi": row["doi"],
@@ -263,8 +260,8 @@ def _other_rows(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     for paper_id, defects in paper_group_defect_map(conn).items():
         kinds = sorted(set(defects) - {"orphan_components", "ambiguous_preprints"})
         if kinds:
-            row = _paper_row(conn, paper_id)
-            root = _paper_row(conn, resolve_paper_root_id(conn, paper_id, strict=False))
+            row = paper_row(conn, paper_id)
+            root = paper_row(conn, resolve_paper_root_id(conn, paper_id, strict=False))
             rows.append({
                 "repair": "group_relationship", "reason": ", ".join(kinds),
                 "surviving_title": root["title"], "surviving_year": root["year"],
@@ -273,7 +270,7 @@ def _other_rows(conn: sqlite3.Connection) -> list[dict[str, Any]]:
                 "merged_status": row["status"], "merged_id": paper_id,
             })
     for item in plan_same_work(conn)["editions"]:
-        row, other = _paper_row(conn, item["paper_id"]), _paper_row(conn, item["candidate_id"])
+        row, other = paper_row(conn, item["paper_id"]), paper_row(conn, item["candidate_id"])
         rows.append({
             "repair": "review_edition", "reason": "one Semantic Scholar id, published 5+ years apart",
             "surviving_title": other["title"], "surviving_year": other["year"], "surviving_doi": other["doi"],

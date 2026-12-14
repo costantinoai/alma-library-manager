@@ -77,7 +77,7 @@ EXCLUDED_WORK_TYPES: dict[str, str] = {
 #: chapter, a reference) and still teaches taste once you save it; it is only
 #: never offered to you as a new suggestion.
 NOT_PROPOSED_WORK_TYPES: dict[str, str] = {
-    "book-chapter": "a chapter of a book, not a paper to follow (Andrea 2026-12-06)",
+    "book-chapter": "a chapter of a book, not a paper to follow",
 }
 
 

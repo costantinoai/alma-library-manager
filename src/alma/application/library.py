@@ -9,8 +9,10 @@ import logging
 import re
 import sqlite3
 import uuid
+from datetime import UTC
 
 from alma.application import paper_actions
+from alma.application.feed_rows import unscore_stale_feed_rows
 from alma.core import addons
 from alma.core.paper_groups import (
     absorb_paper_group,
@@ -21,8 +23,8 @@ from alma.core.paper_groups import (
 )
 from alma.core.paper_tiers import promote_to_full, schedule_hydration_after_promotion
 from alma.core.paper_updates import record_hand_edits
-from alma.core.sql_helpers import standalone_paper_sql, table_exists
-from alma.core.time import utcnow
+from alma.core.sql_helpers import is_missing_table, paper_row, standalone_paper_sql, table_exists
+from alma.core.time import utcnow, utcnow_aware
 from alma.core.utils import (
     normalize_doi,
     normalize_title_key,
@@ -93,7 +95,9 @@ def _needs_enrichment(db: sqlite3.Connection, paper_id: str) -> bool:
             "SELECT openalex_resolution_status FROM papers WHERE id = ?",
             (paper_id,),
         ).fetchone()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return False
     if row is None:
         return False
@@ -105,7 +109,9 @@ def _needs_enrichment(db: sqlite3.Connection, paper_id: str) -> bool:
             "SELECT 1 FROM publication_topics WHERE paper_id = ? LIMIT 1",
             (paper_id,),
         ).fetchone()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         topic_row = None
     return topic_row is None
 
@@ -124,14 +130,6 @@ def _schedule_paper_enrichment(paper_id: str, *, parent_job_id: str | None = Non
     job, an import), so Activity nests this enrichment under it.
     """
 
-    # Under pytest ``schedule_immediate`` runs the job inline, which would
-    # make ``add_to_library`` call the real OpenAlex enrichment network
-    # path for every save. Tests that care about enrichment must invoke
-    # ``enrich_publication`` explicitly (with mocks) — everyone else gets
-    # the fast library mutation without side effects.
-    import os
-    if os.environ.get("PYTEST_CURRENT_TEST"):
-        return
     try:
         from alma.api.deps import open_db_connection
         from alma.api.scheduler import set_job_status
@@ -180,8 +178,9 @@ def _schedule_paper_enrichment(paper_id: str, *, parent_job_id: str | None = Non
             if conn is not None:
                 try:
                     conn.close()
-                except Exception:
-                    pass
+                except sqlite3.Error as exc:
+                    # The job already ended; a failed close leaks one connection only.
+                    logger.warning("Library enrichment %s: closing its connection failed: %s", job_id, exc)
 
     # Find and publish are one step: of two saves at once, one starts the job
     # and the other joins it.
@@ -205,7 +204,7 @@ def _schedule_paper_enrichment(paper_id: str, *, parent_job_id: str | None = Non
 
 def get_paper(db: sqlite3.Connection, paper_id: str) -> dict | None:
     """Get a paper by ID."""
-    row = db.execute("SELECT * FROM papers WHERE id = ?", (paper_id,)).fetchone()
+    row = paper_row(db, paper_id)
     return dict(row) if row else None
 
 
@@ -232,7 +231,7 @@ def find_existing_paper_ids(db: sqlite3.Connection, items: list[dict]) -> list[s
     number of items (7e measured 0.14-0.2 s per item when steps 2-3 and the
     title step ran per item at Pi scale).
     """
-    from alma.core.utils import _chunks
+    from alma.core.utils import chunked
 
     clean = []
     for item in items:
@@ -244,7 +243,7 @@ def find_existing_paper_ids(db: sqlite3.Connection, items: list[dict]) -> list[s
     def _first_by(column_sql: str, wanted: set[str]) -> dict[str, str]:
         """``value -> id`` of the oldest row per value, one query per chunk."""
         by_value: dict[str, str] = {}
-        for chunk in _chunks(sorted(wanted)):
+        for chunk in chunked(sorted(wanted)):
             rows = db.execute(
                 f"SELECT id, {column_sql} FROM papers WHERE {column_sql} IN "
                 f"({','.join('?' * len(chunk))}) ORDER BY rowid",
@@ -269,7 +268,7 @@ def find_existing_paper_ids(db: sqlite3.Connection, items: list[dict]) -> list[s
     pending = [i for i, ids in enumerate(clean) if found[i] is None and ids["year"] is None and ids["title"]]
     wanted_keys = sorted({normalize_title_key(str(clean[i]["title"])) for i in pending} - {""})
     rows_by_key: dict[str, list] = {}
-    for chunk in _chunks(wanted_keys):
+    for chunk in chunked(wanted_keys):
         rows = db.execute(
             f"SELECT id, title, title_key, doi, openalex_id FROM papers WHERE title_key IN "
             f"({','.join('?' * len(chunk))}) ORDER BY rowid",
@@ -280,7 +279,7 @@ def find_existing_paper_ids(db: sqlite3.Connection, items: list[dict]) -> list[s
     # Rows whose key is not computed yet (a raw writer; the drain keys them
     # later): read through the title_key index's NULL entries, keyed here.
     wanted_lower = sorted({str(clean[i]["title"]).strip().lower() for i in pending})
-    for chunk in _chunks(wanted_lower):
+    for chunk in chunked(wanted_lower):
         rows = db.execute(
             f"SELECT id, title, title_key, doi, openalex_id FROM papers WHERE title_key IS NULL "
             f"AND lower(title) IN ({','.join('?' * len(chunk))}) ORDER BY rowid",
@@ -548,7 +547,9 @@ def list_paper_splits(db: sqlite3.Connection, paper_id: str) -> list[dict]:
             """,
             (paper_id, paper_id, paper_id),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return []
     return [dict(row) for row in rows]
 
@@ -798,8 +799,9 @@ def _invalidate_embedding_artifacts(db: sqlite3.Connection, paper_id: str) -> No
     """Clear embedding-derived artifacts when source text changes."""
     try:
         db.execute("DELETE FROM publication_embeddings WHERE paper_id = ?", (paper_id,))
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
 
 
 def add_to_library(
@@ -897,15 +899,15 @@ def add_to_library(
 
 def restored_save_time(value: str) -> str:
     """An earlier save time, validated: ISO 8601, not in the future. Returned as given (trimmed)."""
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     text = str(value or "").strip()
     try:
         parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
     except ValueError as exc:
         raise ValueError(f"added_at {value!r} is not an ISO date-time") from exc
-    aware = parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
-    if aware > datetime.now(timezone.utc):
+    aware = parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+    if aware > utcnow_aware():
         raise ValueError(f"added_at {value!r} is in the future")
     return text
 
@@ -1111,7 +1113,7 @@ def sync_surface_resolution(
     # A Save, Like or Love replaces a Dislike, so a row still showing that
     # Dislike takes the new state like an unresolved row does. Without this the
     # Feed button stays lit, and a stored `user_action='dislike'` keeps counting
-    # in `_add_recommendation_signals` after the verdict has ended.
+    # as the legacy verdict of `load_paper_verdicts` after the verdict has ended.
     replaces_dislike = action in {"add", "save", "like", "love"}
     if feed_status and table_exists(db, "feed_items"):
         db.execute(
@@ -1270,6 +1272,8 @@ def _withdraw_surface_verdicts(db: sqlite3.Connection, paper_id: str) -> None:
             f"UPDATE feed_items SET status = ? WHERE paper_id = ? AND status IN ({placeholders})",
             ("add" if in_library else "new", paper_id, *_RATING_VERDICTS),
         )
+        # A row back in ``new`` may carry the score of an older ranker.
+        unscore_stale_feed_rows(db, paper_id)
     if table_exists(db, "recommendations"):
         db.execute(
             "UPDATE recommendations SET user_action = ?, action_at = CASE WHEN ? THEN action_at END "
@@ -1346,6 +1350,8 @@ def _undo_last_action(db: sqlite3.Connection, paper_id: str) -> None:
             "AND COALESCE(status, 'new') IN ('new', 'add', 'like', 'love', 'dislike')",
             (resting, paper_id),
         )
+        # A row back in ``new`` may carry the score of an older ranker.
+        unscore_stale_feed_rows(db, paper_id)
     if table_exists(db, "recommendations") and not in_library:
         db.execute(
             "UPDATE recommendations SET user_action = NULL, action_at = NULL "
@@ -1429,6 +1435,8 @@ def undo_paper_feedback(
             # The Dislike the Save replaced is back, so its button lights again.
             resting = "dislike" if rating_before_save == DISLIKE_RATING else "new"
             db.execute("UPDATE feed_items SET status = ? WHERE paper_id = ?", (resting, paper_id))
+            # A row back in ``new`` may carry the score of an older ranker.
+            unscore_stale_feed_rows(db, paper_id)
         if table_exists(db, "recommendations"):
             # Only what this membership set. A lens-local Dismiss belongs to
             # that lens (D6) and survives leaving the Library; a global hide
@@ -1568,65 +1576,6 @@ def apply_corpus_paper_feedback(
     }
 
 
-def list_papers(
-    db: sqlite3.Connection,
-    *,
-    status: str | None = None,
-    search: str | None = None,
-    year: int | None = None,
-    min_year: int | None = None,
-    max_year: int | None = None,
-    min_citations: int | None = None,
-    order: str = "citations",
-    limit: int = 100,
-    offset: int = 0,
-) -> list[dict]:
-    """Query papers with filters."""
-    parts = [f"SELECT * FROM papers WHERE {standalone_paper_sql('papers')}"]
-    params: list = []
-
-    if status:
-        parts.append("AND status = ?")
-        params.append(status)
-
-    if search:
-        parts.append("AND (title LIKE ? OR abstract LIKE ?)")
-        pattern = f"%{search}%"
-        params.extend([pattern, pattern])
-
-    if year:
-        parts.append("AND year = ?")
-        params.append(year)
-    if min_year:
-        parts.append("AND year >= ?")
-        params.append(min_year)
-    if max_year:
-        parts.append("AND year <= ?")
-        params.append(max_year)
-    if min_citations is not None:
-        parts.append("AND cited_by_count >= ?")
-        params.append(min_citations)
-
-    ord_map = {
-        "citations": "cited_by_count DESC, year DESC",
-        "recent": "year DESC, cited_by_count DESC",
-        "title": "title COLLATE NOCASE ASC",
-        "added": "added_at DESC",
-        "rating": "rating DESC, added_at DESC",
-    }
-    parts.append(f"ORDER BY {ord_map.get(order, ord_map['citations'])}")
-    parts.append("LIMIT ? OFFSET ?")
-    params.extend([limit, offset])
-
-    rows = db.execute(" ".join(parts), params).fetchall()
-    return [dict(r) for r in rows]
-
-
-def get_library_papers(db: sqlite3.Connection, **kwargs) -> list[dict]:
-    """Get papers in the library."""
-    return list_papers(db, status="library", **kwargs)
-
-
 # ============================================================================
 # Collections
 # ============================================================================
@@ -1687,13 +1636,13 @@ def list_collections(db: sqlite3.Connection) -> list[dict]:
                   CASE
                       WHEN MAX(CASE WHEN p.id IS NOT NULL THEN ci.added_at END) IS NULL
                           THEN NULL
-                      WHEN julianday('now') - julianday(
+                      WHEN julianday(?) - julianday(
                           MAX(CASE WHEN p.id IS NOT NULL THEN ci.added_at END)
                       ) < 7 THEN 'fresh'
-                      WHEN julianday('now') - julianday(
+                      WHEN julianday(?) - julianday(
                           MAX(CASE WHEN p.id IS NOT NULL THEN ci.added_at END)
                       ) < 30 THEN 'active'
-                      WHEN julianday('now') - julianday(
+                      WHEN julianday(?) - julianday(
                           MAX(CASE WHEN p.id IS NOT NULL THEN ci.added_at END)
                       ) < 90 THEN 'stale'
                       ELSE 'dormant'
@@ -1704,7 +1653,7 @@ def list_collections(db: sqlite3.Connection) -> list[dict]:
              AND """ + standalone_paper_sql("p") + """
            GROUP BY c.id
            ORDER BY c.created_at DESC""",
-        (LIBRARY_STATUS,),
+        (*[utcnow().isoformat()] * 3, LIBRARY_STATUS),
     ).fetchall()
     return [dict(r) for r in rows]
 

@@ -107,7 +107,7 @@ class RateEstimate:
     """A binomial rate with its sample size and Wilson uncertainty band.
 
     Carries enough to render "12/40 (30%, 95% CI 18–45%)" and to gate advice:
-    :meth:`confidently_above` / :meth:`confidently_below` require BOTH a
+    :meth:`confidently_above` requires BOTH a
     sufficient sample AND the conservative Wilson bound to clear the threshold,
     so a lucky 2-of-2 can never trigger a "boost" verdict.
     """
@@ -131,10 +131,6 @@ class RateEstimate:
     def confidently_above(self, threshold: float) -> bool:
         """Sufficient sample AND even the lower CI bound beats ``threshold``."""
         return self.sufficient and self.ci[0] >= threshold
-
-    def confidently_below(self, threshold: float) -> bool:
-        """Sufficient sample AND even the upper CI bound is under ``threshold``."""
-        return self.sufficient and self.ci[1] <= threshold
 
 
 @dataclass(frozen=True)
@@ -277,8 +273,9 @@ def paired_cluster_bootstrap(
     Returns
     -------
     dict[str, object]
-        ``diff`` (a − b, rounded to 4 places), ``ci95`` (``[low, high]``) and
-        ``groups`` (the number of groups resampled).
+        ``diff`` (a − b, rounded to 4 places), ``ci95`` (``[low, high]``),
+        ``ci95_raw`` (the same bounds unrounded, for a gate that compares a bound
+        with 0) and ``groups`` (the number of groups resampled).
 
     Raises
     ------
@@ -313,7 +310,12 @@ def paired_cluster_bootstrap(
     estimate = float(ratio(diff_sum, weight_sum))
     # One group cannot be resampled into anything but itself.
     if len(labels) == 1:
-        return {"diff": round(estimate, 4), "ci95": [round(estimate, 4)] * 2, "groups": 1}
+        return {
+            "diff": round(estimate, 4),
+            "ci95": [round(estimate, 4)] * 2,
+            "ci95_raw": [estimate, estimate],
+            "groups": 1,
+        }
     result = bootstrap(
         (diff_sum, weight_sum),
         ratio,
@@ -327,5 +329,6 @@ def paired_cluster_bootstrap(
     return {
         "diff": round(estimate, 4),
         "ci95": [round(float(ci.low), 4), round(float(ci.high), 4)],
+        "ci95_raw": [float(ci.low), float(ci.high)],
         "groups": len(labels),
     }

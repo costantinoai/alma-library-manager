@@ -6,7 +6,7 @@ Two questions, answered from the bytes, never from what a server claims:
    arrives as ``binary/octet-stream``; a captcha wall arrives as HTTP 200
    ``text/html``), so :func:`classify_head` sniffs the first KB and
    :func:`is_bot_wall` / :func:`looks_like_challenge` recognise bot walls.
-2. **Which paper is it?** :func:`read_facts` has ``pypdf`` — in the sandboxed
+2. **Which paper is it?** ``pdfs.sandbox.inspect_pdf`` has ``pypdf`` — in the sandboxed
    worker (``pdfs.sandbox``), never in this process — read page count,
    metadata and pages 1–2; :func:`verify_identity` looks for the paper's DOI there,
    then its title. A file whose text names a different paper is a
@@ -21,7 +21,7 @@ import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import StrEnum
-from pathlib import Path, PurePath
+from pathlib import PurePath
 
 from alma.application.pdf_schema import Verification
 from alma.core.utils import (
@@ -141,19 +141,6 @@ class PdfFacts:
     metadata_title: str = ""
     metadata_dois: tuple[str, ...] = ()
     encrypted: bool = False
-
-
-def read_facts(path: Path, *, pages: int = VERIFY_PAGES) -> PdfFacts:
-    """Page count, metadata and the first pages' text of ``path`` — read in the sandbox.
-
-    ``pypdf`` never runs in this process (``pdfs.sandbox``). Never raises: a
-    file that cannot be opened (or read safely) is ``readable=False``; a
-    password-protected one too. An encrypted file that opens with the empty
-    password (owner-only protection) is read normally.
-    """
-    from alma.application.pdfs.sandbox import inspect_pdf
-
-    return facts_from(inspect_pdf(path, pages=pages))
 
 
 def facts_from(inspection) -> PdfFacts:

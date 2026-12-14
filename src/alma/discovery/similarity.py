@@ -2,7 +2,6 @@
 
 Uses scikit-learn's TfidfVectorizer and cosine_similarity to find
 publications that are textually similar to a user's liked papers.
-Also provides topic-overlap scoring for multi-signal recommendations.
 
 Dense semantic similarity reads cached vectors from ``publication_embeddings``.
 Heavy vector computation is triggered explicitly through Activity-backed AI
@@ -13,24 +12,21 @@ from __future__ import annotations
 
 import heapq
 import logging
-import os
 import re
 import sqlite3
-import threading
-import time
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
-# The similarity calibration lives in `core.scoring_math` — one curve for the
-# composite signal, the feedback comparison AND the ranker's atoms. Re-exported
-# here because this module is the historical import path (`sim_module.calibrate_
-# similarity_score`); it is a re-export, not a second implementation.
 from alma.core.author_names import parse_author_names
-from alma.core.scoring_math import calibrate_similarity_score  # noqa: F401
-from alma.core.sql_helpers import standalone_paper_sql_for_db
+
+# The similarity calibration lives in `core.scoring_math`: one curve for the
+# composite signal, the feedback comparison and the ranker's atoms.
+from alma.core.scoring_math import calibrate_similarity_score, clamp
+from alma.core.sql_helpers import is_missing_table, standalone_paper_sql_for_db
 from alma.core.vector_blob import cosine_similarity as _cosine_similarity_np
+from alma.core.vector_blob import unit_vector
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +53,35 @@ class LexicalProfile:
     char_negative_matrix: Any = None
     positive_terms: Counter = field(default_factory=Counter)
     negative_terms: Counter = field(default_factory=Counter)
+    #: Each negative text's weight (:func:`document_weight`), in text order.
+    negative_weights: list[float] = field(default_factory=list)
+
+
+def document_weight(pub: dict) -> float:
+    """How much one taste document counts: its ``taste_weight``, else 1.
+
+    Negative documents carry the weight their verdict earned
+    (``seed_profile.load_negative_documents``); every other document counts 1.
+    """
+    return float(pub.get("taste_weight", 1.0))
+
+
+def taste_texts(pubs: list[dict], conn: sqlite3.Connection) -> tuple[list[str], list[float]]:
+    """Each document's similarity text with its weight, empty texts dropped.
+
+    The pair :func:`build_lexical_profile` takes, so a text and its weight
+    never fall out of step.
+    """
+    pairs = [(build_similarity_text(pub, conn=conn), document_weight(pub)) for pub in pubs]
+    kept = [(text, weight) for text, weight in pairs if text]
+    return [text for text, _ in kept], [weight for _, weight in kept]
+
+
+def _weighted_negative_max(similarities: Any, weights: list[float]) -> float:
+    """The strongest weighted similarity to a negative: ``max_i w_i * sim_i``."""
+    return float(
+        (numpy.asarray(similarities, dtype=numpy.float64).ravel() * numpy.asarray(weights)).max()
+    )
 
 try:
     from sklearn.feature_extraction.text import TfidfVectorizer
@@ -79,11 +104,6 @@ try:
 except ImportError:
     np = None  # type: ignore[assignment]
     _NUMPY_AVAILABLE = False
-
-
-def is_available() -> bool:
-    """Return True if scikit-learn is installed and similarity features work."""
-    return _SKLEARN_AVAILABLE
 
 
 def has_active_embeddings(conn: sqlite3.Connection, *, min_count: int = 1) -> bool:
@@ -109,7 +129,9 @@ def has_active_embeddings(conn: sqlite3.Connection, *, min_count: int = 1) -> bo
         ).fetchone()
         count = int((row["c"] if row else 0) or 0)
         return count >= max(1, int(min_count or 1))
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return False
 
 
@@ -177,18 +199,39 @@ def _extract_weighted_terms(text: str) -> Counter:
 def build_lexical_profile(
     positive_texts: list[str],
     negative_texts: list[str] | None = None,
+    negative_weights: list[float] | None = None,
 ) -> LexicalProfile | None:
-    """Precompute lexical scorers once for a full candidate-scoring pass."""
+    """Precompute lexical scorers once for a full candidate-scoring pass.
+
+    ``negative_weights`` gives each negative text its weight (in the same
+    order; :func:`taste_texts` builds both); without it every negative counts 1.
+    A negative counts by its weight in the term overlap and in the nearest-
+    negative similarity.
+    """
     positives = [str(text or "").strip() for text in positive_texts if str(text or "").strip()]
-    negatives = [str(text or "").strip() for text in (negative_texts or []) if str(text or "").strip()]
+    raw_negatives = list(negative_texts or [])
+    weights = list(negative_weights) if negative_weights is not None else [1.0] * len(raw_negatives)
+    assert len(weights) == len(raw_negatives), "one weight per negative text"
+    kept = [
+        (str(text or "").strip(), w)
+        for text, w in zip(raw_negatives, weights)
+        if str(text or "").strip()
+    ]
+    negatives = [text for text, _ in kept]
     if not positives:
         return None
 
-    profile = LexicalProfile(positive_texts=positives, negative_texts=negatives)
+    profile = LexicalProfile(
+        positive_texts=positives,
+        negative_texts=negatives,
+        negative_weights=[float(w) for _, w in kept],
+    )
     for text in positives:
         profile.positive_terms.update(_extract_weighted_terms(text))
-    for text in negatives:
-        profile.negative_terms.update(_extract_weighted_terms(text))
+    for text, weight in kept:
+        profile.negative_terms.update(
+            {term: count * float(weight) for term, count in _extract_weighted_terms(text).items()}
+        )
 
     if not _SKLEARN_AVAILABLE:
         return profile
@@ -228,378 +271,11 @@ def build_lexical_profile(
     return profile
 
 
-# Sentinel: "caller did not pass a provider → resolve lazily" vs "passed None
-# → no provider". Lets the lens-refresh hot loop hoist the subprocess-backed
-# `get_active_provider` out of the per-candidate path (it resolves once and
-# passes the provider in).
-_PROVIDER_UNSET = object()
-
-
-def compute_topic_overlap(
-    user_topics: dict[str, float],
-    paper_topics: list[dict[str, float]],
-    *,
-    conn: sqlite3.Connection | None = None,
-    user_topic_embeddings: dict[str, numpy.ndarray | None] | None = None,
-    provider: Any = _PROVIDER_UNSET,
-) -> float:
-    """Compute weighted topic overlap between user preferences and a paper.
-
-    When an embedding provider is available (via ``conn``), unmatched topics
-    are compared semantically so that e.g. "Machine Learning" and "Deep
-    Learning" still contribute a partial score.
-
-    **Hot-path optimization (D-AUDIT-10, 2026-04-24).** When called inside
-    `refresh_lens_recommendations` — once per candidate across potentially
-    hundreds of candidates — every candidate re-embedded every user-topic
-    term on every call. Even with the module-level LRU cache, the
-    `_get_topic_embedding` round-trip per `(term, ut)` pair cost ~0.5 ms
-    each, and at O(candidates × unmatched_topics × user_topics) it
-    dominated the scoring loop wall time on real libraries. Callers in
-    the scoring loop must now **pre-compute user-topic embeddings once
-    per refresh** and pass them in via `user_topic_embeddings`; the
-    inner loop then does a cheap dict lookup instead of another cache
-    probe. Callers outside the scoring loop (tests, ad-hoc scoring)
-    can still omit the kwarg and pay the legacy path — the module cache
-    keeps it bearable at low call volume.
-
-    Args:
-        user_topics: Mapping of ``{topic_name: avg_rating_weight}``.  Positive
-            weights indicate preferred topics, negative weights indicate topics
-            the user dislikes.
-        paper_topics: List of dicts with ``term`` (str) and ``score`` (float)
-            representing the paper's topics and their relevance scores.
-        conn: Optional DB connection for checking embedding provider availability.
-        user_topic_embeddings: Optional pre-computed ``{ut: embedding}``
-            dict from a single shared caller-side pass. When supplied,
-            the semantic fallback skips `_get_topic_embedding(provider,
-            ut)` on every iteration.
-
-    Returns:
-        A score between -1 and 1: the preference-weighted share of the PAPER's
-        topic mass that matches your profile. 0.0 when nothing matches or the
-        inputs are empty; negative when the matches are topics you rated down.
-    """
-    if not user_topics or not paper_topics:
-        return 0.0
-
-    score = 0.0
-    # Denominator: the paper's ENTIRE topic mass, matched or not. Normalising by
-    # the matched mass instead (the behaviour until 2026-09-06) makes the result
-    # `score / |score|` whenever every user weight is positive — i.e. exactly 1.0
-    # for any paper sharing a single topic, and 0.0 otherwise. Measured on the
-    # dev corpus, that produced 132 papers at 1.0 and 10 at 0.0 out of 142: a
-    # boolean wearing the label "topic overlap", in the family carrying the
-    # joint-largest weight. Dividing by the whole mass asks the question the
-    # name promises — how much of THIS paper is about things you care about —
-    # and stays in [-1, 1] because |weight| <= 1.
-    total_relevance = 0.0
-    unmatched: list[tuple[str, float]] = []  # (term, relevance)
-
-    for t in paper_topics:
-        term = (t.get("term") or "").strip().lower()
-        relevance = t.get("score", 0.5) or 0.5
-        if not term:
-            continue
-        total_relevance += relevance
-        if term in user_topics:
-            score += user_topics[term] * relevance
-        else:
-            unmatched.append((term, relevance))
-
-    # Semantic fallback for unmatched terms.
-    #
-    # Hot-path vectorisation (2026-04-26 evening): the previous version did a
-    # nested Python loop — for every unmatched paper-term, scan every
-    # user-topic and call `_cosine_similarity_np`. cProfile of one full lens
-    # refresh recorded 4.3 M calls into `_cosine_similarity_np` and 8.6 M
-    # calls into `numpy.linalg.norm`, ~30 s of pure overhead per refresh on
-    # a real library.
-    #
-    # Replace with one matmul against a stacked, pre-normalised user-topic
-    # matrix per candidate. Build the (n_user, dim) matrix once per refresh
-    # by caching it on `user_topic_embeddings` itself (the dict already lives
-    # for the duration of the refresh). Each unmatched term then becomes a
-    # single dot product into that matrix, and the argmax-with-threshold
-    # logic is preserved.
-    if unmatched and conn is not None:
-        try:
-            if provider is _PROVIDER_UNSET:
-                from alma.ai.providers import get_active_provider
-                provider = get_active_provider(conn)
-            if provider is not None:
-                local_ut_embs: dict[str, numpy.ndarray | None]
-                if user_topic_embeddings is not None:
-                    local_ut_embs = user_topic_embeddings
-                else:
-                    local_ut_embs = {
-                        ut: _get_topic_embedding(provider, ut)
-                        for ut in user_topics
-                    }
-                stacked = _get_or_build_user_topic_matrix(local_ut_embs, user_topics)
-                if stacked is not None:
-                    ut_matrix, ut_weights = stacked
-                    # F1: embed every unmatched term in ONE batched forward
-                    # before the loop, so each `_get_topic_embedding` below is
-                    # a cache hit instead of a single-item SPECTER2 inference.
-                    _batch_warm_topic_embeddings(provider, [t for t, _ in unmatched])
-                    for term, relevance in unmatched:
-                        term_emb = _get_topic_embedding(provider, term)
-                        if term_emb is None:
-                            continue
-                        # Cosine vs every user-topic in one matmul.
-                        term_norm = float(np.linalg.norm(term_emb))
-                        if term_norm <= 0.0:
-                            continue
-                        sims = (ut_matrix @ term_emb) / term_norm
-                        best_idx = int(np.argmax(sims))
-                        best_sim = float(sims[best_idx])
-                        if best_sim >= 0.6:
-                            best_weight = ut_weights[best_idx]
-                            semantic_match = (best_sim - 0.6) / 0.4  # 0→1
-                            score += best_weight * relevance * semantic_match
-        except Exception:
-            pass
-
-    return score / total_relevance if total_relevance > 0 else 0.0
-
-
-def _get_or_build_user_topic_matrix(
-    user_topic_embeddings: dict[str, numpy.ndarray | None],
-    user_topics: dict[str, float],
-) -> tuple[numpy.ndarray, numpy.ndarray] | None:
-    """Return a pre-normalised stacked matrix of user-topic embeddings.
-
-    Cached on the `user_topic_embeddings` dict itself via a magic key so
-    subsequent candidates in the same refresh reuse the same matrix
-    instead of rebuilding. Returns `(matrix (n, dim) row-normalised,
-    weights (n,))` or `None` if no usable embeddings were found.
-    """
-    if not _NUMPY_AVAILABLE or user_topic_embeddings is None or user_topics is None:
-        return None
-    cache_key = "__matrix_cache__"
-    cached = user_topic_embeddings.get(cache_key) if isinstance(user_topic_embeddings, dict) else None
-    if isinstance(cached, tuple) and len(cached) == 2:
-        return cached  # type: ignore[return-value]
-
-    rows: list[numpy.ndarray] = []
-    weights: list[float] = []
-    for ut, weight in user_topics.items():
-        emb = user_topic_embeddings.get(ut)
-        if emb is None:
-            continue
-        norm = float(np.linalg.norm(emb))
-        if norm <= 0.0:
-            continue
-        rows.append(np.asarray(emb, dtype=np.float32) / norm)
-        weights.append(float(weight))
-    if not rows:
-        out = None
-    else:
-        out = (np.stack(rows, axis=0), np.asarray(weights, dtype=np.float32))
-    try:
-        user_topic_embeddings[cache_key] = out  # type: ignore[assignment]
-    except Exception:
-        pass
-    return out
-
-
-# Module-level cache for topic term embeddings with size limit.
-# Sized to comfortably exceed the distinct-term count of a single lens
-# refresh (a few thousand title/abstract word-tokens + curated topics) so
-# the per-refresh warm (`_batch_warm_topic_embeddings`) is NOT evicted
-# mid-scoring. The old 500-cap thrashed — every cache miss evicted
-# freshly-warmed terms, forcing re-embedding and making per-term SPECTER2
-# inference the dominant scoring cost (task 19 F1: 4.5k batch-size-1
-# forwards, ~96 s/refresh). ~16k × 768 float32 ≈ 50 MB worst case.
-_topic_embedding_cache: dict[str, numpy.ndarray | None] = {}
-_TOPIC_CACHE_MAX_SIZE = 16384
-_topic_cache_model: str | None = None
-
-
-def _bind_topic_cache(provider) -> None:
-    """One cache, one model. A provider change in a live process empties it.
-
-    Vectors of two models differ in size and meaning, so a term cached under
-    the previous provider must never reach a matrix built under the next one.
-    Binding a model also loads the vectors a previous process saved for it.
-    """
-    global _topic_cache_model
-    model = getattr(provider, "model_name", None)
-    if model != _topic_cache_model:
-        _topic_embedding_cache.clear()
-        _topic_cache_model = model
-        if model:
-            _load_topic_store(model)
-
-
-# -- Topic vectors that survive a restart (task 100) -------------------------
-# The cache above lives in memory, so after every restart the first searches
-# and lens refreshes embedded their topic terms again with local SPECTER2. The
-# vectors are saved to one file per model under `<DATA_DIR>/cache/`, float16
-# (cosine thresholds of 0.6 do not notice), at most every few minutes and only
-# after enough new terms. A file, not a table: a cache must never take the
-# database writer, and deleting the file only costs the next warm-up.
-_TOPIC_STORE_MIN_NEW_TERMS = 256
-_TOPIC_STORE_MIN_INTERVAL_S = 600.0
-_topic_store_lock = threading.Lock()
-
-_topic_store_unsaved = 0
-_topic_store_saved_at = 0.0
-
-
-def _topic_store_path(model: str):
-    from alma.config import get_data_dir
-
-    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", model).strip("_") or "model"
-    return get_data_dir() / "cache" / f"topic-embeddings-{slug}.npz"
-
-
-def _load_topic_store(model: str) -> None:
-    """Fill the in-memory cache from the saved file, if one exists."""
-    try:
-        path = _topic_store_path(model)
-        if not path.is_file():
-            return
-        with np.load(path, allow_pickle=False) as data:
-            terms = data["terms"].tolist()
-            vectors = data["vectors"]
-        room = _TOPIC_CACHE_MAX_SIZE - len(_topic_embedding_cache)
-        for term, vector in list(zip(terms, vectors))[: max(0, room)]:
-            _topic_embedding_cache.setdefault(str(term), vector.astype(np.float32))
-        logger.info("Loaded %d saved topic vectors for %s", min(len(terms), max(0, room)), model)
-    except Exception:
-        logger.warning("Saved topic vectors for %s are unreadable; ignoring them", model, exc_info=True)
-
-
-def _note_new_topic_vectors(count: int) -> None:
-    """Save the cache when enough new vectors arrived and the last save is old."""
-    global _topic_store_unsaved, _topic_store_saved_at
-    model = _topic_cache_model
-    if count <= 0 or not model:
-        return
-    with _topic_store_lock:
-        _topic_store_unsaved += count
-        now = time.monotonic()
-        if (
-            _topic_store_unsaved < _TOPIC_STORE_MIN_NEW_TERMS
-            or now - _topic_store_saved_at < _TOPIC_STORE_MIN_INTERVAL_S
-        ):
-            return
-        _topic_store_unsaved = 0
-        _topic_store_saved_at = now
-    _save_topic_store(model)
-
-
-def _save_topic_store(model: str) -> None:
-    """Write the cached vectors of ``model`` atomically (temp file + rename)."""
-    snapshot = [(term, vec) for term, vec in list(_topic_embedding_cache.items()) if vec is not None]
-    if not snapshot:
-        return
-    try:
-        path = _topic_store_path(model)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(path.name + ".tmp.npz")
-        np.savez(
-            tmp,
-            terms=np.array([term for term, _ in snapshot], dtype=str),
-            vectors=np.stack([vec for _, vec in snapshot]).astype(np.float16),
-        )
-        os.replace(tmp, path)
-    except Exception:
-        logger.warning("Could not save topic vectors for %s", model, exc_info=True)
-
-
-def _get_topic_embedding(provider, term: str) -> numpy.ndarray | None:
-    """Get or compute embedding for a topic term, using module-level cache."""
-    _bind_topic_cache(provider)
-    if term in _topic_embedding_cache:
-        return _topic_embedding_cache[term]
-    # Evict oldest entries when cache is full
-    if len(_topic_embedding_cache) >= _TOPIC_CACHE_MAX_SIZE:
-        # Remove first ~20% of entries (dict preserves insertion order)
-        to_remove = list(_topic_embedding_cache.keys())[: _TOPIC_CACHE_MAX_SIZE // 5]
-        for k in to_remove:
-            del _topic_embedding_cache[k]
-    try:
-        embeddings = provider.embed([term])
-        if embeddings and embeddings[0]:
-            emb = np.array(embeddings[0], dtype=np.float32)
-            _topic_embedding_cache[term] = emb
-            _note_new_topic_vectors(1)
-            return emb
-    except Exception:
-        pass
-    _topic_embedding_cache[term] = None
-    return None
-
-
-def _batch_warm_topic_embeddings(provider, terms: list[str]) -> None:
-    """Embed every not-yet-cached term in as few provider calls as possible.
-
-    `compute_topic_overlap`'s semantic fallback otherwise embeds each
-    unmatched term one at a time (`_get_topic_embedding` →
-    ``provider.embed([term])`` = one SPECTER2 forward per term). For
-    candidates with no curated topics — which fall back to title/abstract
-    word-tokens — that is ~80 single-item forwards per candidate and was
-    the dominant lens-refresh scoring cost (task 19 F1). Embedding the
-    whole batch in one forward collapses that to ~1 forward per candidate,
-    and far fewer once the module cache warms across candidates.
-
-    Writes directly to the module cache (bypassing the per-miss eviction in
-    `_get_topic_embedding`), so it trims first to keep the cache bounded
-    across a long-lived process.
-    """
-    if provider is None:
-        return
-    _bind_topic_cache(provider)
-    seen: set[str] = set()
-    pending: list[str] = []
-    for term in terms:
-        if term and term not in _topic_embedding_cache and term not in seen:
-            seen.add(term)
-            pending.append(term)
-    if not pending:
-        return
-    # Keep the cache bounded — the warm path writes directly, so enforce the
-    # cap here the way `_get_topic_embedding` does on its miss path.
-    overflow = len(_topic_embedding_cache) + len(pending) - _TOPIC_CACHE_MAX_SIZE
-    if overflow > 0:
-        for stale_key in list(_topic_embedding_cache.keys())[:overflow]:
-            del _topic_embedding_cache[stale_key]
-    for chunk_start in range(0, len(pending), 256):
-        chunk = pending[chunk_start:chunk_start + 256]
-        try:
-            embeddings = provider.embed(chunk)
-        except Exception:
-            embeddings = []
-        if not embeddings:
-            for term in chunk:
-                _topic_embedding_cache[term] = None
-            continue
-        added = 0
-        for term, vec in zip(chunk, embeddings):
-            if vec:
-                try:
-                    _topic_embedding_cache[term] = np.array(vec, dtype=np.float32)
-                    added += 1
-                except Exception:
-                    _topic_embedding_cache[term] = None
-            else:
-                _topic_embedding_cache[term] = None
-        _note_new_topic_vectors(added)
-
-
 def _normalize_embedding_vector(vec: numpy.ndarray | None) -> numpy.ndarray | None:
     if vec is None:
         return None
-    try:
-        norm = float(np.linalg.norm(vec))
-    except Exception:
-        return None
-    if not np.isfinite(norm) or norm <= 0.0:
-        return None
-    return (vec / norm).astype(np.float32)
+    unit = unit_vector(vec, reject_infinite=True)
+    return None if unit is None else unit.astype(np.float32)
 
 
 def prepare_text_specter2(title: str, abstract: str) -> str:
@@ -691,7 +367,9 @@ def _load_publication_topic_terms(
             """,
             (paper_id, max(1, int(limit or 8))),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not is_missing_table(exc):
+            raise
         return []
     return [str(row["topic_name"] or "").strip() for row in rows if str(row["topic_name"] or "").strip()]
 
@@ -772,20 +450,11 @@ def get_active_embedding_model(conn: sqlite3.Connection) -> str:
     ``DISCOVERY_SETTINGS_DEFAULTS``); this helper is the single source of truth
     for every read that filters ``publication_embeddings`` by model.
     """
-    from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS
+    from alma.discovery.defaults import DISCOVERY_SETTINGS_DEFAULTS, read_discovery_setting
 
-    try:
-        row = conn.execute(
-            "SELECT value FROM discovery_settings WHERE key = 'embedding_model'"
-        ).fetchone()
-    except sqlite3.OperationalError:
-        row = None
-    raw = ""
-    if row is not None:
-        raw = str(row["value"] or "").strip()
-    if not raw:
-        raw = DISCOVERY_SETTINGS_DEFAULTS["embedding_model"]
-    return raw
+    # An absent or blank row reads as the one default, from the defaults table.
+    raw = (read_discovery_setting(conn, "embedding_model") or "").strip()
+    return raw or DISCOVERY_SETTINGS_DEFAULTS["embedding_model"]
 
 
 def get_cached_embedding(
@@ -842,7 +511,9 @@ def compute_embedding_centroid(
     """Compute the average embedding of a list of publications.
 
     Each publication dict should contain at least ``id`` (paper_id),
-    ``title``, and optionally ``abstract``.
+    ``title``, and optionally ``abstract``. Each vector counts by its
+    document's weight (:func:`document_weight`), so the result is a weighted
+    mean; documents without a weight count once.
 
     Args:
         pubs: List of publication dicts.
@@ -856,10 +527,12 @@ def compute_embedding_centroid(
         return None
 
     embeddings: list[numpy.ndarray] = []
+    weights: list[float] = []
     for pub in pubs:
         embedding = get_cached_embedding(pub["id"], conn)
         if embedding is not None:
             embeddings.append(embedding)
+            weights.append(document_weight(pub))
 
     if not embeddings:
         return None
@@ -870,10 +543,10 @@ def compute_embedding_centroid(
     from collections import Counter
     dims = Counter(int(v.shape[0]) for v in embeddings)
     target_dim = dims.most_common(1)[0][0]
-    aligned = [v for v in embeddings if int(v.shape[0]) == target_dim]
+    aligned = [(v, w) for v, w in zip(embeddings, weights) if int(v.shape[0]) == target_dim]
     if not aligned:
         return None
-    return np.mean(np.stack(aligned), axis=0)
+    return np.average(np.stack([v for v, _ in aligned]), axis=0, weights=[w for _, w in aligned])
 
 
 # Rows of N similarities held in memory at once by `select_representatives`.
@@ -945,6 +618,12 @@ def load_publication_example_embeddings(
     between the themes. Now the exemplars are chosen to cover the seed set
     (:func:`select_representatives`), from every publication in the list.
     One rule, used by lens scoring and by the calibration build alike.
+
+    Each exemplar is its unit vector times its document's weight
+    (:func:`document_weight`): a weighted negative covers, and later counts, in
+    proportion to its weight (:func:`compute_semantic_similarity_details`
+    reads a negative exemplar's length as its weight). Unweighted documents
+    give unit vectors.
     """
     if not _NUMPY_AVAILABLE:
         return []
@@ -958,7 +637,7 @@ def load_publication_example_embeddings(
         seen.add(paper_id)
         normalized = _normalize_embedding_vector(get_cached_embedding(paper_id, conn))
         if normalized is not None:
-            pool.append(normalized)
+            pool.append((normalized * document_weight(pub)).astype(np.float32))
     return select_representatives(pool, max(1, int(limit or 12)))
 
 
@@ -992,11 +671,9 @@ def feedback_semantic_signal(
     """
     if candidate_embedding is None or positive_centroid is None or not _NUMPY_AVAILABLE:
         return 0.0
-    cand = numpy.asarray(candidate_embedding, dtype=numpy.float32)
-    norm = float(numpy.linalg.norm(cand))
-    if norm <= 0.0:
+    cand = unit_vector(numpy.asarray(candidate_embedding, dtype=numpy.float32))
+    if cand is None:
         return 0.0
-    cand = cand / norm
     positive = calibrate_similarity_score(
         _cosine_similarity_np(cand, positive_centroid), points
     )
@@ -1052,16 +729,20 @@ def compute_semantic_similarity_details(
         for normalized in (_normalize_embedding_vector(vec) for vec in (positive_examples or []))
         if normalized is not None
     ]
+    # A negative exemplar's length is its weight (`load_publication_example_embeddings`).
     negative_exemplars = [
-        normalized
-        for normalized in (_normalize_embedding_vector(vec) for vec in (negative_examples or []))
+        (normalized, float(np.linalg.norm(vec)))
+        for vec, normalized in ((vec, _normalize_embedding_vector(vec)) for vec in (negative_examples or []))
         if normalized is not None
     ]
 
     centroid_raw = _cosine_similarity_np(normalized_candidate, pos_centroid) if pos_centroid is not None else 0.0
     exemplar_raw = max((_cosine_similarity_np(normalized_candidate, vec) for vec in positive_exemplars), default=0.0)
     neg_centroid_raw = _cosine_similarity_np(normalized_candidate, neg_centroid) if neg_centroid is not None else 0.0
-    neg_exemplar_raw = max((_cosine_similarity_np(normalized_candidate, vec) for vec in negative_exemplars), default=0.0)
+    neg_exemplar_raw = max(
+        (_cosine_similarity_np(normalized_candidate, vec) * weight for vec, weight in negative_exemplars),
+        default=0.0,
+    )
 
     positive_signal = max(exemplar_raw, (centroid_raw * 0.35) + (exemplar_raw * 0.65))
     positive_support = min(centroid_raw, exemplar_raw)
@@ -1119,7 +800,9 @@ def compute_lexical_similarity_details(
             if profile.word_positive_matrix.shape[0] > 0:
                 word_raw = float(cosine_similarity(cand_word, profile.word_positive_matrix).max())
             if profile.word_negative_matrix is not None and profile.word_negative_matrix.shape[0] > 0:
-                word_neg = float(cosine_similarity(cand_word, profile.word_negative_matrix).max())
+                word_neg = _weighted_negative_max(
+                    cosine_similarity(cand_word, profile.word_negative_matrix), profile.negative_weights
+                )
         except Exception as exc:
             logger.debug("Word lexical similarity failed: %s", exc)
 
@@ -1129,7 +812,9 @@ def compute_lexical_similarity_details(
             if profile.char_positive_matrix.shape[0] > 0:
                 char_raw = float(cosine_similarity(cand_char, profile.char_positive_matrix).max())
             if profile.char_negative_matrix is not None and profile.char_negative_matrix.shape[0] > 0:
-                char_neg = float(cosine_similarity(cand_char, profile.char_negative_matrix).max())
+                char_neg = _weighted_negative_max(
+                    cosine_similarity(cand_char, profile.char_negative_matrix), profile.negative_weights
+                )
         except Exception as exc:
             logger.debug("Character lexical similarity failed: %s", exc)
 
@@ -1148,7 +833,7 @@ def compute_lexical_similarity_details(
             term_neg = neg_matched / candidate_term_total
 
     negative_penalty = (word_neg * 0.30) + (char_neg * 0.18) + (term_neg * 0.22)
-    score = max(0.0, min(1.0, (word_raw * 0.42) + (char_raw * 0.18) + (term_raw * 0.40) - negative_penalty))
+    score = clamp((word_raw * 0.42) + (char_raw * 0.18) + (term_raw * 0.40) - negative_penalty, 0.0, 1.0)
     return {
         "raw_score": float(score),
         "word_raw": round(float(word_raw), 4),
@@ -1200,7 +885,7 @@ def batch_compute_lexical_similarity(
             if profile.word_negative_matrix is not None and profile.word_negative_matrix.shape[0] > 0:
                 neg_matrix = cosine_similarity(cand_word_matrix, profile.word_negative_matrix)
                 for i in range(n):
-                    word_negs[i] = float(neg_matrix[i].max())
+                    word_negs[i] = _weighted_negative_max(neg_matrix[i], profile.negative_weights)
         except Exception as exc:
             logger.debug("Batch word lexical similarity failed: %s", exc)
 
@@ -1217,7 +902,7 @@ def batch_compute_lexical_similarity(
             if profile.char_negative_matrix is not None and profile.char_negative_matrix.shape[0] > 0:
                 neg_matrix = cosine_similarity(cand_char_matrix, profile.char_negative_matrix)
                 for i in range(n):
-                    char_negs[i] = float(neg_matrix[i].max())
+                    char_negs[i] = _weighted_negative_max(neg_matrix[i], profile.negative_weights)
         except Exception as exc:
             logger.debug("Batch char lexical similarity failed: %s", exc)
 
@@ -1239,7 +924,7 @@ def batch_compute_lexical_similarity(
                 term_neg = neg_matched / candidate_term_total
 
         negative_penalty = (word_negs[i] * 0.30) + (char_negs[i] * 0.18) + (term_neg * 0.22)
-        score = max(0.0, min(1.0, (word_raws[i] * 0.42) + (char_raws[i] * 0.18) + (term_raw * 0.40) - negative_penalty))
+        score = clamp((word_raws[i] * 0.42) + (char_raws[i] * 0.18) + (term_raw * 0.40) - negative_penalty, 0.0, 1.0)
         results[key] = {
             "raw_score": float(score),
             "word_raw": round(float(word_raws[i]), 4),
