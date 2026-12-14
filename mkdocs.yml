@@ -181,6 +181,7 @@ nav:
       - Evaluating settings: development/evaluating-settings.md
       - Contributing: development/contributing.md
   - Releases:
+      - v0.26.0: releases/v0.26.0.md
       - v0.25.2: releases/v0.25.2.md
       - v0.25.1: releases/v0.25.1.md
       - v0.25.0: releases/v0.25.0.md
