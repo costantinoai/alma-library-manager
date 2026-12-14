@@ -153,7 +153,7 @@ by the core, not by each plugin:
 
 - **Guarded clients only.** The download step refuses a client whose policy
   lacks `guard_addresses=True`. A guarded client passes every request and every
-  redirect hop through `core.url_safety.vet_url` (http(s), ports 80/443, no
+  redirect hop through `core.url_safety.vet_url` (http(s), always sent as https on 443, no
   credentials or disguised hosts, and a host that resolves to public addresses
   only — never loopback, private, link-local or the tailnet), pins the
   connection to the checked addresses (`GuardedAdapter` for `requests`,

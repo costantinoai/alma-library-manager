@@ -129,7 +129,8 @@ ALMa treats every mirror — official or not — and every publisher page as
 hostile input. Nothing it sends is used before it has been checked:
 
 * **Addresses.** Every address a page, a redirect or an API hands back is
-  checked before ALMa connects: web addresses only, ports 80/443 only, no
+  checked before ALMa connects: web addresses only, always fetched over HTTPS on port 443 (a plain
+  http address is upgraded, never fetched in the clear), no
   embedded passwords, no disguised hosts — and the name must resolve to public
   internet addresses only. Your own machines (`localhost`, your home network,
   your tailnet's `100.x` addresses) can never be reached through a mirror,
