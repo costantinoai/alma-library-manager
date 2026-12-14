@@ -823,7 +823,9 @@ if os.path.exists(_frontend_dist):
     # upgrade and ran the old bundle against the new API.
     _REVALIDATE = {"Cache-Control": "no-cache"}
 
-    @app.get("/{full_path:path}")
+    # Not part of the API: kept out of the OpenAPI document, which must not
+    # depend on whether a frontend build is present.
+    @app.get("/{full_path:path}", include_in_schema=False)
     async def serve_frontend(full_path: str):
         """Serve a real dist file if it exists, else 404."""
         if full_path.startswith(("api/", "docs", "redoc", "openapi", "static")):
