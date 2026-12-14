@@ -1,14 +1,17 @@
 {
   "manifest_version": 3,
   "name": "ALMa Connector",
-  "version": "0.25.2",
+  "version": "0.26.0",
   "description": "Save the paper open in your browser straight into ALMa — like the Zotero connector, for your personal ALMa library.",
   "browser_specific_settings": {
     "gecko": {
       "id": "alma-connector@costantinoai.github.io",
       "strict_min_version": "128.0",
       "data_collection_permissions": {
-        "required": ["browsingActivity", "websiteContent"]
+        "required": [
+          "browsingActivity",
+          "websiteContent"
+        ]
       }
     }
   },
