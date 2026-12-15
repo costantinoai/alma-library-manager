@@ -54,6 +54,27 @@ suggestions for your Library. An add-on is off until you use it.
 Switching it off keeps its data; **Remove** takes a backup, then deletes
 it.
 
+**First run.** Give ALMa your ORCID and it builds the rest: your papers,
+the people around them, a first lens and a first round of Discovery
+(2.5 min, waits sped up).
+
+https://github.com/user-attachments/assets/b61e57f9-1c9b-4256-bcf0-7fb7d3412bd9
+
+**Feed.** A chronological inbox of new papers from the authors, queries
+and journals you monitor, with the reason each one is there.
+
+https://github.com/user-attachments/assets/d9e5f551-2c5d-4327-9892-25235fef59d3
+
+**Discovery.** Papers you don't have yet, found through a lens on your
+library and ranked by one scorer you can open.
+
+https://github.com/user-attachments/assets/a5824d25-bcb7-461a-ac4d-6a1192addd7a
+
+**Authors.** The people behind your library: who to follow next, with
+the evidence, and identity checks for the ones you follow.
+
+https://github.com/user-attachments/assets/c7c10267-eb46-43ae-9dc4-b844f835c329
+
 <p align="center">
   <img src="docs/screenshots/desktop-home.png" alt="Home" width="49%">
   <img src="docs/screenshots/desktop-feed.png" alt="Feed" width="49%">
@@ -61,13 +82,6 @@ it.
 <p align="center">
   <img src="docs/screenshots/desktop-discovery.png" alt="Discovery" width="49%">
   <img src="docs/screenshots/desktop-library.png" alt="Library" width="49%">
-</p>
-<p align="center">
-  <img src="docs/screenshots/desktop-authors.png" alt="Authors" width="49%">
-  <img src="docs/screenshots/desktop-health.png" alt="Health" width="49%">
-</p>
-<p align="center">
-  <img src="docs/screenshots/desktop-settings.png" alt="Settings" width="49%">
 </p>
 
 ## How ranking works
