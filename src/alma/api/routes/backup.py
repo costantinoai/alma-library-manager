@@ -13,7 +13,6 @@ import re
 import sqlite3
 import tempfile
 import unicodedata
-from collections.abc import Iterator
 from itertools import count, product
 from pathlib import Path
 from string import ascii_lowercase
@@ -23,7 +22,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import Response, StreamingResponse
 
 from alma.api.deps import get_current_user, get_db
-from alma.api.helpers import raise_internal
+from alma.api.helpers import raise_internal, read_chunks
 from alma.config import get_db_path
 from alma.core.author_names import parse_author_names
 from alma.core.sql_helpers import standalone_paper_sql
@@ -79,12 +78,6 @@ def _snapshot_database(db_path: Path) -> BinaryIO:
         snapshot.unlink(missing_ok=True)
 
 
-def _read_chunks(stream: BinaryIO, size: int = 1 << 20) -> Iterator[bytes]:
-    with stream:
-        while chunk := stream.read(size):
-            yield chunk
-
-
 @router.get("/export")
 def export_database():
     """Export the entire SQLite database as a downloadable file.
@@ -105,7 +98,7 @@ def export_database():
     timestamp = localnow().strftime("%Y%m%d-%H%M%S")
     backup_filename = f"alma-backup-{timestamp}.db"
     return StreamingResponse(
-        _read_chunks(stream),
+        read_chunks(stream),
         # octet-stream keeps the response out of the gzip middleware.
         media_type="application/octet-stream",
         headers={
