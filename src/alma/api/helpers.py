@@ -35,12 +35,16 @@ def raise_internal(message: str, exc: Exception) -> None:
     provider that failed to answer (→ 502 naming the provider). Every route's catch-all ends
     here, so converting them to a bare 500 made a retryable lock and a
     user-fixable setting look like crashes on all ~100 routes at once.
+
+    An `HTTPException` passes through too: a route (or a helper it calls)
+    that raises 404 or 400 inside its own ``try`` has already chosen the
+    answer, and the catch-all must not turn "Author not found" into a 500.
     """
     from alma.core.db_retry import is_transient_lock_error
     from alma.core.fetch_outcome import SourceRequestError
     from alma.core.network_policy import ExternalAccessError
 
-    if isinstance(exc, (ExternalAccessError, SourceRequestError)) or (
+    if isinstance(exc, (HTTPException, ExternalAccessError, SourceRequestError)) or (
         isinstance(exc, sqlite3.OperationalError) and is_transient_lock_error(exc)
     ):
         raise exc
