@@ -529,14 +529,18 @@ def _author_paper_clause(
     clauses: list[str] = []
     params: list[object] = []
     if _cached_table_exists(db, "publication_authors"):
+        # Each test is a list of paper ids read once through an expression index
+        # (idx_pubauthors_oid_lower, idx_pubauthors_name_key): an EXISTS tied to
+        # the paper looked the links up twice for every paper in the table. The
+        # stored id is compared as lower(openalex_id), as every join on this
+        # table does; ids are normalized before they are stored.
         if openalex_id:
             clauses.append(
                 """
-                EXISTS (
-                    SELECT 1
+                p.id IN (
+                    SELECT pa.paper_id
                     FROM publication_authors pa
-                    WHERE pa.paper_id = p.id
-                      AND lower(trim(pa.openalex_id)) = lower(trim(?))
+                    WHERE lower(pa.openalex_id) = lower(trim(?))
                 )
                 """
             )
@@ -544,11 +548,10 @@ def _author_paper_clause(
         if author_name:
             clauses.append(
                 """
-                EXISTS (
-                    SELECT 1
+                p.id IN (
+                    SELECT pa.paper_id
                     FROM publication_authors pa
-                    WHERE pa.paper_id = p.id
-                      AND lower(trim(pa.display_name)) = lower(trim(?))
+                    WHERE lower(trim(pa.display_name)) = lower(trim(?))
                 )
                 """
             )
