@@ -1001,6 +1001,16 @@ def init_db_schema() -> None:
                 "CREATE INDEX IF NOT EXISTS idx_pubauthors_oid_lower "
                 "ON publication_authors(lower(openalex_id))"
             )
+            # The same for the name: an author's papers are also matched by the
+            # name on the link (`_author_paper_clause`, the publication counts of
+            # the authors list), written everywhere as this expression. Without
+            # the index each of those reads every link: on a 40k-paper / 160k-link
+            # corpus the author popup's topics took ~310 ms and the publications
+            # list ~200 ms; with both indexes ~60 ms and ~40 ms.
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_pubauthors_name_key "
+                "ON publication_authors(lower(trim(display_name)))"
+            )
 
             conn.execute(
                 """CREATE TABLE IF NOT EXISTS publication_institutions (
