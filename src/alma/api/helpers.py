@@ -7,8 +7,8 @@ import itertools
 import json
 import logging
 import sqlite3
-from collections.abc import Callable
-from typing import Any
+from collections.abc import Callable, Iterator
+from typing import Any, BinaryIO
 
 from fastapi import HTTPException, status
 
@@ -105,6 +105,17 @@ async def stage_pdf_upload(request: Any):
             detail="That file is not a PDF",
         )
     return staged
+
+
+def read_chunks(stream: BinaryIO, size: int = 1 << 20) -> Iterator[bytes]:
+    """Yield an open file ``size`` bytes at a time, and close it afterwards.
+
+    The body of a streamed download. The file closes when the last chunk is
+    read or when the client drops the connection.
+    """
+    with stream:
+        while chunk := stream.read(size):
+            yield chunk
 
 
 def phase_progress(job_id: str, total: int) -> Callable[..., None]:

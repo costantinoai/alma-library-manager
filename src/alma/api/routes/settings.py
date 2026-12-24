@@ -29,17 +29,22 @@ import logging
 import os
 import re
 import sqlite3
-from typing import Literal
+import tempfile
+from collections.abc import Iterable
+from typing import BinaryIO, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from alma.api.deps import get_current_user, get_db
-from alma.api.helpers import raise_internal
+from alma.api.helpers import raise_internal, read_chunks
 from alma.application import connection_status
+from alma.application.data_snapshot import snapshot_parts
 from alma.config import (
     DEFAULT_SETTINGS,
     get_all_settings,
+    get_db_path,
     get_openalex_api_key,
     get_semantic_scholar_api_key,
     reload_settings,
@@ -64,7 +69,6 @@ from alma.core.secrets import (
     mask_secret,
     set_secret,
 )
-from alma.core.sql_helpers import table_exists
 from alma.core.time import utcnow, utcnow_aware
 from alma.openalex.http import get_client as get_openalex_client
 from alma.openalex.http import reset_client as reset_openalex_client
@@ -351,6 +355,22 @@ def update_network_policy(payload: NetworkPolicyUpdate) -> NetworkPolicyResponse
     return _network_policy_response(network_policy_status())
 
 
+def _spooled(parts: Iterable[bytes]) -> BinaryIO:
+    """Write ``parts`` to an unnamed file beside the database; return it rewound.
+
+    Beside the database for the reason the database export gives: Compose mounts
+    ``/tmp`` as a 128 MB tmpfs. The file has no name, so a crash leaves nothing.
+    """
+    spool = tempfile.TemporaryFile(dir=get_db_path().parent)
+    try:
+        spool.writelines(parts)
+        spool.seek(0)
+    except BaseException:
+        spool.close()
+        raise
+    return spool
+
+
 @router.get("/export")
 def export_data_snapshot(db: sqlite3.Connection = Depends(get_db)):
     """Export a full JSON snapshot for backup/migration use.
@@ -364,8 +384,11 @@ def export_data_snapshot(db: sqlite3.Connection = Depends(get_db)):
     as empty; any other read error fails the export, so a snapshot never shows a
     table that could not be read as an empty one.
     """
-    settings = _export_settings_sanitized(_read_settings())
-
+    head = {
+        "exported_at": utcnow().isoformat() + "Z",
+        "schema_version": 1,
+        "settings": _export_settings_sanitized(_read_settings()),
+    }
     data_tables = [
         "authors",
         "papers",
@@ -379,23 +402,19 @@ def export_data_snapshot(db: sqlite3.Connection = Depends(get_db)):
         "publication_institutions",
         *addons.data_tables(),
     ]
-
-    dump: dict[str, list[dict]] = {}
+    # Written row by row to a file and sent from it: the snapshot's size costs disk
+    # for the length of the download, not memory. Every read is over before the
+    # first byte leaves, so a slow download holds no connection and a read error
+    # is still a plain 500.
     try:
-        for table in data_tables:
-            if not table_exists(db, table):
-                dump[table] = []
-                continue
-            dump[table] = [dict(r) for r in db.execute(f"SELECT * FROM {table}").fetchall()]
+        spool = _spooled(snapshot_parts(db, head, data_tables))
     except Exception as exc:
         raise_internal("Failed to export snapshot", exc)
-
-    return {
-        "exported_at": utcnow().isoformat() + "Z",
-        "schema_version": 1,
-        "settings": settings,
-        "data": dump,
-    }
+    return StreamingResponse(
+        read_chunks(spool),
+        media_type="application/json",
+        headers={"Content-Length": str(os.fstat(spool.fileno()).st_size)},
+    )
 
 
 @router.put("", response_model=SettingsModel)
