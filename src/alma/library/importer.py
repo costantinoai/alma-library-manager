@@ -85,49 +85,56 @@ class ImportResult:
 
 
 # ---------------------------------------------------------------------------
-# LaTeX special-character map
+# LaTeX to Unicode
 # ---------------------------------------------------------------------------
 
+# LaTeX accent commands and the Unicode combining mark each puts on its letter.
+# The letter and its mark are composed by ``clean_display_text`` (NFC).
+_LATEX_ACCENT_MARKS = {
+    '"': "\u0308",  # diaeresis
+    "'": "\u0301",  # acute
+    "`": "\u0300",  # grave
+    "^": "\u0302",  # circumflex
+    "~": "\u0303",  # tilde
+    "=": "\u0304",  # macron
+    ".": "\u0307",  # dot above
+    "c": "\u0327",  # cedilla
+    "v": "\u030c",  # caron
+    "u": "\u0306",  # breve
+    "H": "\u030b",  # double acute
+    "k": "\u0328",  # ogonek
+    "r": "\u030a",  # ring above
+    "d": "\u0323",  # dot below
+}
+
+# An accent and its letter in every form exporters write: \"u, \"{u}, {\"u},
+# \c c, \c{c}, \'{\i}. A letter-named accent needs a brace or a space before
+# its letter, so ``\c`` is never read out of ``\cite``; ``\i`` and ``\j`` are
+# the dotless letters LaTeX wants under an accent.
+_LATEX_ACCENT_RE = re.compile(
+    r"""\\(?:(?P<symbol>["'`^~=.])\s*\{?|(?P<named>[cvuHkrd])(?:\s*\{|\s+))
+        \s*(?:\\(?P<dotless>[ij])(?![A-Za-z])|(?P<letter>[A-Za-z]))\}?""",
+    re.VERBOSE,
+)
+
+# LaTeX letters that are not an accent on another letter.
+_LATEX_LETTERS = {
+    "ss": "\u00df",
+    "o": "\u00f8",
+    "O": "\u00d8",
+    "aa": "\u00e5",
+    "AA": "\u00c5",
+    "ae": "\u00e6",
+    "AE": "\u00c6",
+    "l": "\u0142",
+    "L": "\u0141",
+}
+
+# One of those letters as a whole command: ``\o`` but not the start of ``\omega``.
+# LaTeX swallows the spaces after a command, so they go with it.
+_LATEX_LETTER_RE = re.compile(r"\\(ss|aa|AA|ae|AE|o|O|l|L)(?![A-Za-z])\s*")
+
 _LATEX_CHARS: list[tuple[str, str]] = [
-    # Umlauts
-    ('{\\"a}', "\u00e4"), ('{\\"o}', "\u00f6"), ('{\\"u}', "\u00fc"),
-    ('{\\"A}', "\u00c4"), ('{\\"O}', "\u00d6"), ('{\\"U}', "\u00dc"),
-    ('\\"a', "\u00e4"), ('\\"o', "\u00f6"), ('\\"u', "\u00fc"),
-    ('\\"A', "\u00c4"), ('\\"O', "\u00d6"), ('\\"U', "\u00dc"),
-    # Accents
-    ("{\\'a}", "\u00e1"), ("{\\'e}", "\u00e9"), ("{\\'i}", "\u00ed"),
-    ("{\\'o}", "\u00f3"), ("{\\'u}", "\u00fa"),
-    ("{\\'A}", "\u00c1"), ("{\\'E}", "\u00c9"), ("{\\'I}", "\u00cd"),
-    ("{\\'O}", "\u00d3"), ("{\\'U}", "\u00da"),
-    ("\\'a", "\u00e1"), ("\\'e", "\u00e9"), ("\\'i", "\u00ed"),
-    ("\\'o", "\u00f3"), ("\\'u", "\u00fa"),
-    ("\\'A", "\u00c1"), ("\\'E", "\u00c9"), ("\\'I", "\u00cd"),
-    ("\\'O", "\u00d3"), ("\\'U", "\u00da"),
-    # Grave
-    ('{\\`a}', "\u00e0"), ('{\\`e}', "\u00e8"), ('{\\`i}', "\u00ec"),
-    ('{\\`o}', "\u00f2"), ('{\\`u}', "\u00f9"),
-    ('\\`a', "\u00e0"), ('\\`e', "\u00e8"), ('\\`i', "\u00ec"),
-    ('\\`o', "\u00f2"), ('\\`u', "\u00f9"),
-    # Circumflex
-    ('{\\^a}', "\u00e2"), ('{\\^e}', "\u00ea"), ('{\\^i}', "\u00ee"),
-    ('{\\^o}', "\u00f4"), ('{\\^u}', "\u00fb"),
-    ('\\^a', "\u00e2"), ('\\^e', "\u00ea"), ('\\^i', "\u00ee"),
-    ('\\^o', "\u00f4"), ('\\^u', "\u00fb"),
-    # Tilde
-    ('{\\~n}', "\u00f1"), ('{\\~a}', "\u00e3"), ('{\\~o}', "\u00f5"),
-    ('\\~n', "\u00f1"), ('\\~a', "\u00e3"), ('\\~o', "\u00f5"),
-    # Cedilla
-    ('{\\c{c}}', "\u00e7"), ('{\\c c}', "\u00e7"),
-    ('\\c{c}', "\u00e7"), ('\\c c', "\u00e7"),
-    ('{\\c{C}}', "\u00c7"), ('\\c{C}', "\u00c7"),
-    # Special
-    ('{\\ss}', "\u00df"), ('\\ss', "\u00df"),
-    ('{\\o}', "\u00f8"), ('\\o', "\u00f8"),
-    ('{\\O}', "\u00d8"), ('\\O', "\u00d8"),
-    ('{\\aa}', "\u00e5"), ('\\aa', "\u00e5"),
-    ('{\\AA}', "\u00c5"), ('\\AA', "\u00c5"),
-    ('{\\ae}', "\u00e6"), ('\\ae', "\u00e6"),
-    ('{\\AE}', "\u00c6"), ('\\AE', "\u00c6"),
     # Common symbols
     ('\\&', '&'), ('\\%', '%'), ('\\$', '$'),
     ('\\#', '#'), ('\\_', '_'),
@@ -140,16 +147,27 @@ _LATEX_CHARS: list[tuple[str, str]] = [
 ]
 
 
+def _latex_accent(match: re.Match) -> str:
+    """The letter of one LaTeX accent command, followed by its combining mark."""
+    mark = _LATEX_ACCENT_MARKS[match["symbol"] or match["named"]]
+    return (match["dotless"] or match["letter"]) + mark
+
+
 def _clean_latex(text: str) -> str:
     """Remove LaTeX commands and convert special characters to Unicode."""
     if not text:
         return text
+    # Accents and letters first: they are commands, and the symbol table below
+    # turns a bare apostrophe or backtick into a quote.
+    text = _LATEX_ACCENT_RE.sub(_latex_accent, text)
+    text = _LATEX_LETTER_RE.sub(lambda m: _LATEX_LETTERS[m[1]], text)
     for latex, uni in _LATEX_CHARS:
         text = text.replace(latex, uni)
-    # Strip remaining braces
-    text = text.replace('{', '').replace('}', '')
-    # Strip remaining backslash commands like \emph, \textbf, etc.
+    # Strip remaining backslash commands like \emph, \textbf, etc., and then
+    # the braces: in that order, so that the argument of ``\emph{in vivo}`` stays
+    # (without its braces the argument would read as part of the command's name).
     text = re.sub(r'\\[a-zA-Z]+\s*', '', text)
+    text = text.replace('{', '').replace('}', '')
     # Strip any HTML, then repair LaTeX-leaked dotless-ı + combining marks and
     # NFC-normalize so the imported name/title is stored clean (e.g.
     # `Rodrı́guez` → `Rodríguez`).
@@ -159,6 +177,10 @@ def _clean_latex(text: str) -> str:
 # ---------------------------------------------------------------------------
 # BibTeX import
 # ---------------------------------------------------------------------------
+
+#: The name BibTeX writes in an author list for "et al.".
+_BIBTEX_ET_AL = "others"
+
 
 def _normalize_bibtex_entry(entry: dict) -> dict:
     """Normalize a bibtexparser entry to our internal format.
@@ -191,7 +213,10 @@ def _normalize_bibtex_entry(entry: dict) -> dict:
         # Normalize "and"-separated list to semicolon-separated.
         # This preserves embedded commas in "Last, First" names.
         parts = [a.strip() for a in re.split(r'\s+and\s+', raw_authors) if a.strip()]
-        authors = "; ".join(parts)
+        # "and others" is BibTeX for "et al." (Google Scholar ends long author
+        # lists with it). Stored as "et al.", which ``parse_author_names`` knows
+        # is not a person and the BibTeX export writes back as ``others``.
+        authors = "; ".join("et al." if a.lower() == _BIBTEX_ET_AL else a for a in parts)
     else:
         authors = ""
 
