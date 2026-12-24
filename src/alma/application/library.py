@@ -1593,6 +1593,25 @@ def create_collection(
     return coll_id
 
 
+def update_collection(
+    db: sqlite3.Connection,
+    collection_id: str,
+    name: str,
+    description: str | None,
+    color: str,
+) -> None:
+    """Rewrite a collection's name, description and colour.
+
+    ``collections.name`` is UNIQUE: a name another collection holds raises
+    ``sqlite3.IntegrityError``, which the caller maps like the same clash on
+    create.
+    """
+    db.execute(
+        "UPDATE collections SET name = ?, description = ?, color = ? WHERE id = ?",
+        (name, description, color, collection_id),
+    )
+
+
 def find_or_create_collection(
     db: sqlite3.Connection,
     name: str,

@@ -466,14 +466,18 @@ def update_collection(
     row = db.execute("SELECT * FROM collections WHERE id = ?", (collection_id,)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Collection not found")
-    run_write_unit(
-        db,
-        lambda: db.execute(
-            "UPDATE collections SET name = ?, description = ?, color = ? WHERE id = ?",
-            (req.name, req.description, req.color, collection_id),
-        ),
-        label="collection_update",
-    )
+    try:
+        # The application owner writes the row; the route only maps the outcome.
+        run_write_unit(
+            db,
+            lambda: library_app.update_collection(
+                db, collection_id, req.name, req.description, req.color
+            ),
+            label="collection_update",
+        )
+    except sqlite3.IntegrityError:
+        # A rename onto another collection's name: the same conflict as on create.
+        raise HTTPException(status_code=409, detail=f"Collection '{req.name}' already exists")
     cnt = db.execute(
         f"""
         SELECT COUNT(*) AS n
