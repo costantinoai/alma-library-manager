@@ -344,6 +344,11 @@ reference edges we already hold. On the dev corpus, 395,560 stored edges yield
 5,178 works cited by a Library paper that we have no metadata for — the frontier
 is already implied by the database.
 
+Every build also lists the works published in the last 60 days that cite any
+saved paper: OpenAlex takes 100 ids in one request, and each listing is read to
+its end, so a highly cited paper does not crowd out the others. The metadata is
+fetched only for works that are not known yet, the newest 1,500 per build.
+
 A frontier row is a **lead, not a corpus citizen**. It carries no membership
 state, so it never enters Insights counts, dedup, or any preference
 query. It is promoted into `papers` only when actually staged as a suggestion.

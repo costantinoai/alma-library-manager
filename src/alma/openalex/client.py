@@ -1572,6 +1572,55 @@ def complete_capped_authorships(works: list[dict]) -> list[dict]:
     return completed
 
 
+def list_works(
+    filter_str: str,
+    *,
+    what: str,
+    limit: int,
+    select: str = _WORKS_SELECT_FIELDS,
+) -> list[dict]:
+    """Every work that matches ``filter_str``, newest first, read page by page.
+
+    THE listing for "everything new since a date": the caller's filter bounds
+    the answer (``from_publication_date``), so all of it is read. ``limit`` is a
+    safety cap, not a page size: reaching it is logged with the full count,
+    since the works beyond it are missed. ``what`` names the listing there and
+    in an error. ``select`` narrows the fields; the ingested work types are
+    always the only ones asked for.
+
+    Raises `SourceRequestError` for a failed or malformed page, never a short
+    list; network-off and quota refusals propagate.
+    """
+    out: list[dict] = []
+    total: object = None
+    cursor: object = "*"
+    while cursor and len(out) < limit:
+        body = request_json(
+            get_client(),
+            "/works",
+            source="openalex",
+            what=what,
+            params={
+                "filter": with_ingested_work_types(filter_str),
+                "per-page": 100,
+                "cursor": cursor,
+                "sort": "publication_date:desc",
+                "select": select,
+            },
+            timeout=30,
+            miss_statuses=(),
+        )
+        page = body.get("results") if isinstance(body, dict) else None
+        if not isinstance(page, list):
+            raise SourceRequestError(f"{what}: no results list", source="openalex")
+        out += page
+        meta = body.get("meta") or {}
+        total, cursor = meta.get("count"), meta.get("next_cursor") if page else None
+    if cursor:
+        logger.warning("%s: safety cap reached, %d of %s works read", what, len(out), total)
+    return out
+
+
 def fetch_citing_works_for_openalex_id(
     work_id: str,
     *,

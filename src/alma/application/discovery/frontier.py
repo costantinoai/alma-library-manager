@@ -20,6 +20,7 @@ from typing import Any
 from alma.ai.embedding_sources import EMBEDDING_SOURCE_LOCAL, EMBEDDING_SOURCE_SEMANTIC_SCHOLAR
 from alma.core.concurrency import bounded_thread_pool
 from alma.core.db_write import write_in_timed_sections, write_section
+from alma.core.fetch_outcome import SourceRequestError
 from alma.core.http_sources import provider_lookup
 from alma.core.rotation import RotationWindow, load_cursor, save_cursors, take_window
 from alma.core.sql_helpers import standalone_paper_sql, taste_paper_sql, taste_papers_cte
@@ -31,7 +32,7 @@ from alma.discovery.defaults import read_discovery_settings
 from alma.openalex.client import (
     _normalize_work,
     batch_fetch_works_by_openalex_ids,
-    fetch_citing_works_for_openalex_id,
+    list_works,
 )
 
 DEFAULT_BUILD_LIMIT = 1500
@@ -48,7 +49,12 @@ _DISCOVERY_RESULTS_PER_QUERY = 40
 # Network budgets per maintenance pass. Each is a rotating window over the whole
 # pool, never a fixed top-N (`alma.core.rotation`).
 _S2_RELATED_SEEDS = 6
-_OPENALEX_CITING_SEEDS = 4
+#: How far back a build looks for works that cite a saved paper. Of 400 new works
+#: 17% reached OpenAlex more than 30 days after their publication, 13% more than 60.
+_CITING_WINDOW_DAYS = 60
+#: Works listed at most per 100 saved papers; a real library of 730 papers had
+#: about 2,000 in 60 days.
+_CITING_LIST_CAP = 10_000
 
 logger = logging.getLogger(__name__)
 
@@ -467,28 +473,7 @@ def build_discovery_frontier(
 
     # Reverse citation neighbourhood: foundational/reference candidates alone
     # miss newer work that builds on the user's papers.
-    citing = _openalex_seed_window(db, limit=_OPENALEX_CITING_SEEDS)
-    windows.append(citing)
-    answered_works: set[str] = set()
-    for seed_id in citing.picked:
-        citing_works, answered = provider_lookup(
-            lambda: fetch_citing_works_for_openalex_id(
-                seed_id,
-                limit=max(20, int(per_query_limit)),
-            )
-        )
-        if answered:
-            answered_works.add(seed_id)
-        for raw in citing_works:
-            candidate = _frontier_metadata(_normalize_work(raw))
-            candidate["source_api"] = "openalex"
-            gathered.append(
-                {
-                    **candidate,
-                }
-            )
-    if citing.served_by(answered_works):
-        served.append(citing)
+    gathered += new_citing_works(db)
 
     # Only a source that answered moves on: a failed call keeps its window, in
     # the same transaction as the leads it produced.
@@ -1320,25 +1305,81 @@ def _s2_seed_windows(
     )
 
 
-def _openalex_seed_window(db: sqlite3.Connection, *, limit: int) -> RotationWindow:
-    """OpenAlex works whose citers this pass fetches."""
-    rows = db.execute(
-        f"""
-        SELECT openalex_id
-        FROM papers
-        WHERE {taste_paper_sql('papers')}
-          AND NOT COALESCE(rating, 0) BETWEEN 1 AND 2
-          AND openalex_id GLOB 'W[0-9]*'
-          AND {standalone_paper_sql('papers')}
-        ORDER BY COALESCE(rating, 0) DESC, added_at DESC, id
-        """
-    ).fetchall()
-    return take_window(
-        [str(row["openalex_id"]) for row in rows],
-        name="openalex_citing",
-        budget=limit,
-        cursor=load_cursor(db, "openalex_citing"),
+def new_citing_works(db: sqlite3.Connection) -> list[dict[str, Any]]:
+    """The recent works that cite any saved paper and are not known yet, newest first.
+
+    Every saved paper is checked in every build. OpenAlex takes 100 ids in one
+    ``cites:`` filter, and each listing is read to its end, so a highly cited
+    paper crowds out no other. Only ids and dates are listed; the metadata is
+    fetched for the works that are neither in the corpus nor live leads.
+
+    The window is `_CITING_WINDOW_DAYS` of publication dates: a work can reach
+    OpenAlex weeks after its publication, and a free key cannot ask for the date
+    it was added. A listing that fails is logged and left for the next build.
+    """
+    saved = [
+        str(row["openalex_id"])
+        for row in db.execute(
+            f"""
+            SELECT openalex_id
+            FROM papers
+            WHERE {taste_paper_sql('papers')}
+              AND NOT COALESCE(rating, 0) BETWEEN 1 AND 2
+              AND openalex_id GLOB 'W[0-9]*'
+              AND {standalone_paper_sql('papers')}
+            ORDER BY id
+            """
+        ).fetchall()
+    ]
+    since = (utcnow() - timedelta(days=_CITING_WINDOW_DAYS)).date().isoformat()
+
+    def _list(chunk: list[str]) -> list[dict]:
+        return list_works(
+            f"cites:{'|'.join(chunk)},from_publication_date:{since}",
+            what=f"OpenAlex works citing {len(chunk)} saved papers",
+            limit=_CITING_LIST_CAP,
+            select="id,publication_date",
+        )
+
+    published: dict[str, str] = {}
+    pool = bounded_thread_pool(4, thread_name_prefix="frontier-citing")
+    try:
+        for future in as_completed([pool.submit(_list, list(chunk)) for chunk in chunked(saved, 100)]):
+            try:
+                rows = future.result()
+            except SourceRequestError as exc:
+                logger.warning("Frontier: one listing of citing works failed: %s", exc)
+                continue
+            published |= {bare_openalex_work_id(row["id"]): str(row.get("publication_date") or "") for row in rows}
+    finally:
+        pool.shutdown(wait=True)
+
+    # What the corpus or a live lead already holds costs no metadata request.
+    now = utcnow().isoformat()
+    for chunk in chunked(list(published), 400):
+        marks = ",".join("?" for _ in chunk)
+        known = db.execute(
+            f"""
+            SELECT openalex_id FROM papers WHERE openalex_id IN ({marks})
+            UNION
+            SELECT openalex_id FROM discovery_frontier
+            WHERE openalex_id IN ({marks}) AND (expires_at IS NULL OR expires_at > ?)
+            """,
+            [*chunk, *chunk, now],
+        ).fetchall()
+        for row in known:
+            published.pop(str(row["openalex_id"]), None)
+
+    newest = sorted(published, key=lambda work_id: published[work_id], reverse=True)[:DEFAULT_BUILD_LIMIT]
+    logger.info(
+        "Frontier: %d new works cite %d saved papers; %d fetched now", len(published), len(saved), len(newest)
     )
+    raw_by_id = batch_fetch_works_by_openalex_ids(newest, batch_size=50, max_workers=4)
+    return [
+        {**_frontier_metadata(_normalize_work(raw_by_id[work_id])), "source_api": "openalex"}
+        for work_id in newest
+        if work_id in raw_by_id
+    ]
 
 
 def _merge_frontier_metadata(
