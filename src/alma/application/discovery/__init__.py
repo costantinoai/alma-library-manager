@@ -44,7 +44,10 @@ from .. import library as library_app
 from ..ingest import IngestItem, persist
 from .branch_attribution import attribute_candidate, branch_coverage
 from .branch_identity import branch_structure_report, persist_branch_identities
-from .calibration import ensure_calibration  # also registers the scoring:calibration view
+from .calibration import (  # also registers the scoring:calibration view
+    ensure_calibration,
+    with_lens_scale,
+)
 from .citation_fabric import build_citation_fabric_maps
 from .exploration import build_slate
 from .features import FEATURE_SCHEMA_VERSION
@@ -140,7 +143,7 @@ def _library_fingerprint(
 ) -> str:
     """A stable hash of the seed papers and of their vectors' generation.
 
-    The centroid and exemplar caches are built from the seeds' vectors, so the
+    The cached centroids and passed-on papers are built from stored vectors, so the
     key must move when a seed vector is replaced in place (same paper, same
     model), not only when the seed set changes (task 127 finding 10a). A
     replacement writes a new ``created_at`` (the upsert) or a new rowid (a
@@ -1146,6 +1149,8 @@ def _refresh_lens_recommendations(
     # This install's derived calibration: built now if never built, refreshed
     # in the background if the corpus/library moved significantly.
     calibration = ensure_calibration(db)
+    if lens.get("context_type") != "library_global":
+        calibration = with_lens_scale(db, calibration, saved_vectors, active_embedding_model)
     lens_context = ScoringContext(
         db=db,
         calibration=calibration,
@@ -1305,7 +1310,7 @@ def _refresh_lens_recommendations(
     log_job_step(
         ctx,
         "scoring_result",
-        f"Lens '{lens_name}': froze top {len(ranked)} candidates after scoring",
+        f"Lens '{lens_name}': scored {len(ranked)} candidates",
         data={
             "ranked": len(ranked),
             "candidate_pool": len(ranked),
@@ -1360,7 +1365,7 @@ def _refresh_lens_recommendations(
         "frontier_size": int(external_summary.get("frontier_size") or 0),
         "diversity": diversity_summary,
         "lost_lanes": lost_lanes,
-        # What each retriever returned before scoring and the staging cut, so an
+        # What each retriever returned before scoring, so an
         # evaluation can tell "no lane found it" from "found, then ranked out".
         "lane_candidates": lane_candidates,
         "feature_schema_version": FEATURE_SCHEMA_VERSION,
@@ -1753,8 +1758,7 @@ def _refresh_lens_recommendations(
 def _lane_candidate_keys(merged: dict[str, dict], *, limit: int) -> dict[str, list[str]]:
     """Per retriever, the candidate keys it returned, best rank first.
 
-    Read from the merged candidates' retrieval hits, before scoring and the
-    staging cut.
+    Read from the merged candidates' retrieval hits, before scoring.
 
     Parameters
     ----------

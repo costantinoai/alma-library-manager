@@ -12,9 +12,11 @@ it starts only when no refresh is running, stops at its next
 stored before it stopped stays. Its Activity job stays open meanwhile, so the
 request of the second refresh joins it instead of starting another.
 
-A paused job waits only for refreshes that already run on their own threads, so
-the two cannot wait for each other. The state is in this process's memory: one
-server process runs the refreshes and the work.
+Work waits only for refreshes on other threads: a job that runs inside a
+refresh's own thread is part of that refresh, and waiting for it would never
+end. Such a refresh already runs, so the two cannot wait for each other. The
+state is in this process's memory: one server process runs the refreshes and the
+work.
 """
 
 from __future__ import annotations
@@ -30,10 +32,12 @@ logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
-#: Guards ``_refreshes`` and wakes paused work when it reaches zero.
+#: Guards ``_refreshes`` and wakes paused work when it is empty.
 _quiet = threading.Condition()
-#: Refreshes running or waiting for their turn.
-_refreshes = 0
+#: Each refresh that runs or waits for its turn, with the thread it is on.
+_refreshes: dict[object, int] = {}
+#: Seconds between two looks of paused work, so that a Stop from Activity reaches it.
+_WAIT_STEP_S = 1.0
 #: True in work that makes way. A refresh runs some of the same functions, and a
 #: stop point there must not stop it.
 _MAKES_WAY: contextvars.ContextVar[bool] = contextvars.ContextVar("makes_way", default=False)
@@ -50,26 +54,26 @@ class MadeWay(BaseException):
 @contextlib.contextmanager
 def refresh_running() -> Iterator[None]:
     """Give the refresh in this block the right of way, whether it succeeds or fails."""
-    global _refreshes
-    with _quiet:
-        _refreshes += 1
+    token = object()
     try:
+        with _quiet:
+            _refreshes[token] = threading.get_ident()
         yield
     finally:
         with _quiet:
-            _refreshes -= 1
+            _refreshes.pop(token, None)
             if not _refreshes:
                 _quiet.notify_all()
 
 
 def is_refresh_running() -> bool:
-    """Whether a refresh runs or waits for its turn."""
-    return _refreshes > 0
+    """Whether a refresh runs, or waits for its turn, on another thread than this one."""
+    return any(thread != threading.get_ident() for thread in list(_refreshes.values()))
 
 
 def stop_point() -> None:
     """Where background work can stop: between two steps, with nothing half written."""
-    if _refreshes and _MAKES_WAY.get():
+    if _MAKES_WAY.get() and is_refresh_running():
         raise MadeWay()
 
 
@@ -92,7 +96,8 @@ def run_making_way(work: Callable[[], T]) -> T:
         if is_refresh_running():
             _report_pause()
             with _quiet:
-                _quiet.wait_for(lambda: not _refreshes)
+                while is_refresh_running():
+                    _quiet.wait(_WAIT_STEP_S)
         token = _MAKES_WAY.set(True)
         try:
             return work()

@@ -2753,14 +2753,18 @@ def _m_0094_drop_discovery_weight_state(conn: sqlite3.Connection) -> None:
 
 
 def _m_0095_drop_monitor_search_limit(conn: sqlite3.Connection) -> None:
-    """Delete the stored "Papers per topic or journal check".
+    """Delete two stored values nothing reads any more.
 
-    A Feed check reads every new paper of a topic, rule or journal, so nothing
-    reads ``monitor_defaults.search_limit`` any more.
+    ``monitor_defaults.search_limit`` ("Papers per topic or journal check"): a
+    Feed check reads every new paper of a topic, rule or journal. The cached
+    ``positive_exemplars`` vectors: similarity is measured against every saved
+    paper, read from the shared vector buffer.
     """
-    if not table_exists(conn, "discovery_settings"):
-        return
-    conn.execute("DELETE FROM discovery_settings WHERE key = 'monitor_defaults.search_limit'")
+
+    if table_exists(conn, "discovery_settings"):
+        conn.execute("DELETE FROM discovery_settings WHERE key = 'monitor_defaults.search_limit'")
+    if table_exists(conn, "scoring_cache"):
+        conn.execute("DELETE FROM scoring_cache WHERE cache_key = 'positive_exemplars'")
 
 
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [

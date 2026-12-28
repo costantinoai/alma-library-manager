@@ -838,12 +838,9 @@ def measure_candidate(
         logger.debug("Preference affinity signal failed: %s", exc)
     pref_affinity = (pref_affinity_raw + 1.0) / 2.0  # Shift [-1,1] → [0,1]
 
-    # -- Citation-fabric channels (task 47 §7): local-only coupling + co-citation
-    # strength vs the loved/saved set, precomputed in the orchestrator. Missing
-    # (cold start / no local paper) → 0, so the channel simply doesn't fire. --
+    # Citation evidence against the saved papers, measured by the caller; a key it
+    # could not observe is absent.
     cf = citation_fabric or {}
-    coupling_strength = clamp(float(cf.get("coupling_strength") or 0.0), 0.0, 1.0)
-    cocitation_strength = clamp(float(cf.get("cocitation_strength") or 0.0), 0.0, 1.0)
 
     # -- The seven measured signals. Values only: this function MEASURES, it does
     # not combine. `alma.application.discovery.ranker` owns every weight that
@@ -911,9 +908,14 @@ def measure_candidate(
     # when a channel fired — the raw count + the single best-matching
     # high-signal paper id, so the UI can render an evidence string
     # ("shares N references with <title>", "cited together with <title> in N
-    # papers"). Strengths are always emitted; counts/partners only when non-zero.
-    breakdown["coupling_strength"] = round(coupling_strength, 4)
-    breakdown["cocitation_strength"] = round(cocitation_strength, 4)
+    # papers"). A strength that could not be observed is absent, so the ranker
+    # reads it at the family prior; counts/partners only when non-zero.
+    if "coupling_strength" in cf:
+        breakdown["coupling_strength"] = round(clamp(float(cf["coupling_strength"]), 0.0, 1.0), 4)
+    if "cocitation_strength" in cf:
+        breakdown["cocitation_strength"] = round(
+            clamp(float(cf["cocitation_strength"]), 0.0, 1.0), 4
+        )
     # Seed support only when the fabric could observe it: absent means
     # unavailable, never a zero.
     if "seed_support_count" in cf:

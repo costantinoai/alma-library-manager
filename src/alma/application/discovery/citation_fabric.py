@@ -267,22 +267,26 @@ def build_citation_fabric_maps(
         # What the candidate cites itself, observable only with its reference list.
         cites = {"cites_count": len(my_refs & (pos_works - {work}))} if my_refs else {}
 
-        per_pid[pid] = {
-            **seed_support,
-            **cites,
-            "coupling_count": coupling_count,
-            "cocitation_count": cocite_count,
-            "coupling_strength": (
-                coupling_count / (coupling_count + coupling_saturation) if coupling_count else 0.0
-            ),
-            "cocitation_strength": (
-                cocite_count / (cocite_count + cocitation_saturation) if cocite_count else 0.0
-            ),
-            "coupling_partner_id": coupling_partner,
-            "cocitation_partner_id": cocite_partner,
-            "coupling_partner_title": titles.get(coupling_partner) if coupling_partner else None,
-            "cocitation_partner_title": titles.get(cocite_partner) if cocite_partner else None,
-        }
+        # Each count only where it can be observed: shared references with the
+        # reference list, co-citation with a work id. Absent is unknown, not zero.
+        features: dict[str, Any] = {**seed_support, **cites}
+        if my_refs:
+            features |= {
+                "coupling_count": coupling_count,
+                "coupling_strength": coupling_count / (coupling_count + coupling_saturation),
+                "coupling_partner_id": coupling_partner,
+                "coupling_partner_title": (
+                    titles.get(coupling_partner) if coupling_partner else None
+                ),
+            }
+        if work:
+            features |= {
+                "cocitation_count": cocite_count,
+                "cocitation_strength": cocite_count / (cocite_count + cocitation_saturation),
+                "cocitation_partner_id": cocite_partner,
+                "cocitation_partner_title": titles.get(cocite_partner) if cocite_partner else None,
+            }
+        per_pid[pid] = features
 
     # Fan out per-pid results to every scoring key that resolved to that pid.
     return {

@@ -16,7 +16,7 @@ lane runs
   → RetrievalHit[]            every appearance kept, never a winner-only dict
   → identity + evidence merge  field-level union across sources
   → two-level family RRF       fuse inside a family, then across families
-  → top-200 recall pool
+  → every candidate scored    the lanes' budgets bound the pool (about 300)
   → bounded enrichment / frontier cache
   → immutable feature snapshot reward + exposure, versioned and timestamped
   → prior-centred score        exact linear contributions = the explanation

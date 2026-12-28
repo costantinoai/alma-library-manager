@@ -158,21 +158,27 @@ def _semantic_similarity(
     return clamp(_sum_in_order(a.vector * b.vector) / (a.norm * b.norm), 0.0, 1.0)
 
 
+class _Closeness(NamedTuple):
+    """How close two cards are, and whether their vectors said so."""
+
+    value: float
+    by_vector: bool
+
+
 def _similarity(
     left: dict, right: dict, embedding: Callable[[dict], _Embedding | None] = _embedding
-) -> float:
+) -> _Closeness:
+    """Cosine of the two vectors, else the overlap of the words of both titles and topics."""
     semantic = _semantic_similarity(left, right, embedding)
     if semantic is not None:
-        return semantic
+        return _Closeness(semantic, by_vector=True)
     a, b = _tokens(left), _tokens(right)
-    if not a or not b:
-        return 0.0
-    return len(a & b) / len(a | b)
+    return _Closeness(len(a & b) / len(a | b) if a and b else 0.0, by_vector=False)
 
 
-def _remembered_similarity() -> Callable[[dict, dict], float]:
+def _remembered_similarity() -> Callable[[dict, dict], _Closeness]:
     """`_similarity` that computes each pair, and each card's vector, once: MMR asks on every pick."""
-    known: dict[tuple[int, int], float] = {}
+    known: dict[tuple[int, int], _Closeness] = {}
     embeddings: dict[int, _Embedding | None] = {}
 
     def embedding(card: dict) -> _Embedding | None:
@@ -180,7 +186,7 @@ def _remembered_similarity() -> Callable[[dict, dict], float]:
             embeddings[id(card)] = _embedding(card)
         return embeddings[id(card)]
 
-    def similarity(left: dict, right: dict) -> float:
+    def similarity(left: dict, right: dict) -> _Closeness:
         key = (id(left), id(right))
         if key not in known:
             known[key] = _similarity(left, right, embedding)
@@ -189,19 +195,13 @@ def _remembered_similarity() -> Callable[[dict, dict], float]:
     return similarity
 
 
-def _safety_caps(target: int, *, older: int | None = None) -> dict[str, int]:
-    """The most cards one author, venue or topic, and new papers together, may take.
-
-    ``older`` is how many candidates are not new: when they cannot fill the rest
-    of the deck, new papers take their places.
-    """
+def _safety_caps(target: int) -> dict[str, int]:
+    """The most cards one author, venue or topic, and new papers together, may take."""
     return {
         "author": max(3, int(math.ceil(target * 0.16))),
         "venue": max(4, int(math.ceil(target * 0.22))),
         "topic": max(5, int(math.ceil(target * 0.30))),
-        "new": max(
-            int(math.ceil(target * NEW_CARDS_SHARE)), target - (target if older is None else older)
-        ),
+        "new": int(math.ceil(target * NEW_CARDS_SHARE)),
     }
 
 
@@ -211,11 +211,8 @@ def _would_exceed_caps(
     authors: Counter[str],
     venues: Counter[str],
     topics: Counter[str],
-    new_cards: int,
     caps: dict[str, int],
 ) -> bool:
-    if new_cards >= caps["new"] and is_new_paper(candidate):
-        return True
     if any(authors[key] >= caps["author"] for key in _candidate_author_keys(candidate)):
         return True
     venue = _candidate_venue_key(candidate)
@@ -244,7 +241,7 @@ def _mmr(
     *,
     caps: dict[str, int],
     fixed: Sequence[dict] = (),
-    similarity: Callable[[dict, dict], float] = _similarity,
+    similarity: Callable[[dict, dict], _Closeness] = _similarity,
     diversity: float = 0.24,
 ) -> tuple[list[dict], Counter[str], Counter[str], Counter[str]]:
     """Greedy diversified pick. `fixed` cards are already in: they count against
@@ -254,8 +251,10 @@ def _mmr(
     score - diversity * nearest``, where ``nearest`` is its highest similarity to
     a card already in (0 before any); ties go to the higher score, then the
     higher ``candidate_key``, then the earlier card. ``nearest`` is kept per card
-    and raised by each new card, so every pair is compared once. A card the caps
-    shut out stays out: the counts only grow.
+    and raised by each new card, so every pair is compared once. A card the
+    author, venue or topic cap shuts out stays out: the counts only grow. New
+    papers over their cap wait: they come back when no older card is left to
+    pick, so a deck is never short while cards remain.
     """
     fixed_ids = {id(card) for card in fixed}
     remaining = [item for item in candidates if id(item) not in fixed_ids]
@@ -265,6 +264,7 @@ def _mmr(
     topics: Counter[str] = Counter()
     for card in fixed:
         _add_to_counts(card, authors=authors, venues=venues, topics=topics)
+    is_new = np.array([is_new_paper(item) for item in remaining], dtype=bool)
     new_cards = sum(is_new_paper(card) for card in fixed)
     score_list = [float(item.get("score") or 0.0) for item in remaining]
     max_score = max(score_list, default=1.0) or 1.0
@@ -277,10 +277,19 @@ def _mmr(
     open_ = np.ones(len(remaining), dtype=bool)
 
     def repel(card: dict) -> None:
-        """Raise each open card's `nearest` by its similarity to ``card``."""
+        """Raise each open card's `nearest` by its similarity to ``card``.
+
+        Word overlap runs near 0.1 where cosines run near 0.9, so a card without
+        a vector would pass for the most different one. Unknown is no bonus: it
+        counts as at least as close as the others are on average.
+        """
         nonlocal has_prior
         index = np.flatnonzero(open_)
-        values = np.array([similarity(remaining[i], card) for i in index], dtype=float)
+        pairs = [similarity(remaining[i], card) for i in index]
+        values = np.array([pair.value for pair in pairs], dtype=float)
+        by_vector = np.array([pair.by_vector for pair in pairs], dtype=bool)
+        if by_vector.any():
+            values[~by_vector] = np.maximum(values[~by_vector], values[by_vector].mean())
         nearest[index] = np.maximum(nearest[index], values) if has_prior else values
         has_prior = True
 
@@ -294,11 +303,11 @@ def _mmr(
                 authors=authors,
                 venues=venues,
                 topics=topics,
-                new_cards=new_cards,
                 caps=caps,
             ):
                 open_[i] = False
-        index = np.flatnonzero(open_)
+        within = open_ & ~is_new if new_cards >= caps["new"] else open_
+        index = np.flatnonzero(within if within.any() else open_)
         if not len(index):
             break
         # Best objective, then best score, then highest key; the first such card wins.
@@ -311,7 +320,7 @@ def _mmr(
         choice = remaining[pick]
         selected.append(choice)
         _add_to_counts(choice, authors=authors, venues=venues, topics=topics)
-        new_cards += is_new_paper(choice)
+        new_cards += int(is_new[pick])
         if len(selected) < count:
             repel(choice)
     return selected, authors, venues, topics
@@ -463,7 +472,7 @@ def build_slate(
         item.pop("_selection", None)
     showable = [item for item in pool if not below_relevance_floor(item)]
     target = min(max(0, int(limit)), len(showable))
-    caps = _safety_caps(target, older=sum(not is_new_paper(item) for item in showable))
+    caps = _safety_caps(target)
     ranked, floor, *_counts = _exploit_with_floor(
         showable,
         target,

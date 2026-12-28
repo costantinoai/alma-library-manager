@@ -223,6 +223,11 @@ candidates that reading moved a score by 1.1 of its 42 points, so the smaller
 families decided the order. Measured on 2026-12-28 on works cited in the owner's
 own papers, the forty best older candidates now hold 25 of 294 instead of 20.
 
+A lens on part of the Library, such as a collection, reads closeness on a scale
+of its own (`calibration.with_lens_scale`): the ten nearest papers of a small
+collection are farther away than the ten nearest of the whole Library, and read on
+the Library's scale its best candidates fell below the relevance floor.
+
 What a paper is held against is a set of at most eight papers you passed on,
 chosen to **cover** them (greedy facility location,
 `similarity.select_representatives`), and their average.

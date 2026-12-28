@@ -36,7 +36,7 @@ from alma.core.vector_blob import unit_vector
 from alma.discovery import similarity as sim_module
 
 from ..branch_attribution import branch_can_retrieve
-from ..frontier import load_frontier_candidates, load_frontier_vectors, new_lead_references
+from ..frontier import load_frontier_candidates, load_frontier_vectors
 from ..seed_profile import fetch_seed_embedding_vectors
 from ._common import FAMILY_SEMANTIC, attach_hits, new_paper_cutoff
 
@@ -84,12 +84,15 @@ class _VectorPool:
         ``rows``), then ``frontier:<key>`` for each frontier row.
     frontier : numpy.ndarray or None
         Float32 unit vectors of the frontier rows, or None without any.
+    is_new : numpy.ndarray
+        Per pool position, whether the paper was published since `new_paper_cutoff`.
     """
 
     buffer: Any
     rows: Any
     keys: tuple[str, ...]
     frontier: Any
+    is_new: Any
 
 
 def _retrieve_vector_channel(
@@ -130,25 +133,11 @@ def _retrieve_vector_channel(
         db, pool, scores, branch_ids, probing, retriever_id="vector:branch_centroid", limit=limit
     )
     # New papers among themselves, with their own budget (`NEW_PAPER_DAYS`).
-    new = _new_papers_only(db, pool, scores)
+    new_only = [np.where(pool.is_new, row, -np.inf) for row in scores]
     nearest_new = _nearest_to_branches(
-        db, pool, new, branch_ids, probing, retriever_id="vector:new_papers", limit=limit
+        db, pool, new_only, branch_ids, probing, retriever_id="vector:new_papers", limit=limit
     )
     return [*nearest, *nearest_new]
-
-
-def _new_papers_only(db: sqlite3.Connection, pool: _VectorPool, scores: list[Any]) -> list[Any]:
-    """The same scores with every paper that is not new out of reach (minus infinity)."""
-    since = new_paper_cutoff()
-    new = {
-        str(row[0])
-        for row in db.execute("SELECT id FROM papers WHERE publication_date >= ?", (since,))
-    }
-    new |= {
-        f"{_FRONTIER_KEY_PREFIX}{key}" for key in new_lead_references(db, published_since=since)
-    }
-    is_new = np.fromiter((key in new for key in pool.keys), dtype=bool, count=len(pool.keys))
-    return [np.where(is_new, row, -np.inf) for row in scores]
 
 
 def _nearest_to_branches(
@@ -354,12 +343,12 @@ def _load_search_pool(
     from alma.core.vector_blob import corpus_vector_buffer
 
     buffer = corpus_vector_buffer(db, active_model)
-    # The papers the deck may show today, by id only (no blob is read here).
+    # The papers the deck may show today, with their date (no blob is read here).
     admissible = {
-        str(row[0])
+        str(row[0]): str(row[1] or "")
         for row in db.execute(
             f"""
-            SELECT pe.paper_id
+            SELECT pe.paper_id, p.publication_date
             FROM publication_embeddings pe
             JOIN papers p ON p.id = pe.paper_id
             WHERE pe.model = ?
@@ -379,17 +368,20 @@ def _load_search_pool(
         dtype=np.int64,
     )
     keys = [buffer.keys[index] for index in rows]
+    published = [admissible[key] for key in keys]
 
     frontier_vectors: list[Any] = []
-    for frontier_key, vector in load_frontier_vectors(db, model=active_model):
+    for frontier_key, vector, date in load_frontier_vectors(db, model=active_model):
         unit = unit_vector(vector)
         if unit is None:
             continue
         keys.append(f"{_FRONTIER_KEY_PREFIX}{frontier_key}")
         frontier_vectors.append(unit)
+        published.append(date)
 
     if not keys:
         return None
+    since = new_paper_cutoff()
     return _VectorPool(
         buffer=buffer,
         rows=rows,
@@ -397,6 +389,7 @@ def _load_search_pool(
         frontier=(
             np.vstack(frontier_vectors).astype(np.float32, copy=False) if frontier_vectors else None
         ),
+        is_new=np.asarray([date >= since for date in published], dtype=bool),
     )
 
 

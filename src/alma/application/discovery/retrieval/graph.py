@@ -145,7 +145,6 @@ def _retrieve_graph_channel(
             for field in (
                 "ppr_library",
                 "ppr_loved",
-                "coupling_count",
                 "cocitation_count",
                 "seed_overlap",
                 "reference_support_count",
@@ -422,7 +421,6 @@ def _bibliographic_coupling_candidates(
         candidate.update(
             {
                 "score": round(overlap / max(1, top_overlap), 6),
-                "coupling_count": overlap,
                 "source_type": "graph_coupling",
                 "source_api": "local",
                 "source_key": "lens_seeds",
@@ -578,7 +576,7 @@ def _candidates_by_openalex_id(
         frontier_rows = db.execute(
             f"""
             SELECT frontier_key, title, authors, doi, openalex_id, s2_id, year,
-                   venue, cited_by_count, coupling_count, metadata
+                   venue, cited_by_count, metadata
             FROM discovery_frontier
             WHERE openalex_id IN ({placeholders})
               AND (expires_at IS NULL OR expires_at > ?)
@@ -606,7 +604,6 @@ def _candidates_by_openalex_id(
                     "year": row["year"],
                     "journal": row["venue"] or "",
                     "cited_by_count": row["cited_by_count"] or 0,
-                    "coupling_count": row["coupling_count"] or 0,
                 }
             )
             out[work_id] = candidate

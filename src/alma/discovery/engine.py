@@ -485,6 +485,7 @@ def _corpus_neighbour_candidates(
         rows=index,
         keys=tuple(buffer.keys[position] for position in index),
         frontier=None,
+        is_new=np.zeros(len(index), dtype=bool),  # every paper competes in one ranking here
     )
     # Cosine of every candidate with the seeds' centroid, the best `limit` first
     # (equal scores by paper id), as the vector lane scores its pool.

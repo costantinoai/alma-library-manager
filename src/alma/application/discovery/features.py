@@ -190,11 +190,6 @@ def build_feature_snapshot(
                 availability = bool(breakdown.get("lexical_negative_available"))
             else:
                 availability = bool(breakdown.get("lexical_available"))
-        elif (
-            name.startswith("coupling")
-            or name.startswith("cocitation")
-        ):
-            availability = bool(candidate.get("citation_fabric_available"))
         elif name == "ppr_library_raw":
             availability = candidate.get("ppr_library") is not None
         elif name == "ppr_loved_raw":

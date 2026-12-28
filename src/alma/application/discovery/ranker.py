@@ -214,13 +214,6 @@ FAMILY_SPECS: tuple[FamilySpec, ...] = (
                 "positive",
                 curve="similarity",
             ),
-            # `semantic_similarity_support_raw` used to sit in this group as a
-            # third competitor. It is defined as `min(centroid, exemplar)`
-            # (`similarity.py`), so in a group that pays the MAXIMUM it could
-            # never win — not on this corpus, but arithmetically, always. It
-            # won 0 of 138 measured papers and dropping it moved no score by
-            # any amount. It stays recorded as a diagnostic (the two views
-            # agreeing is worth seeing) and out of the arithmetic.
             Atom(
                 "semantic_similarity_negative_raw",
                 "Similarity to passed-on papers",

@@ -424,7 +424,6 @@ Registered in `setup_scheduler`. Network jobs also pass `scheduled_network_refus
 |---|---|---|---|---|---|---|---|
 | `_mmr(diversity)` | `src/alma/application/discovery/exploration.py` | 0.24 | `_exploit_with_floor` | Trade-off between score and similarity to cards already picked. Higher gives a more varied deck. | Refresh summary `final_mix`: `max_author_count`, `max_venue_count`, `max_topic_count`. | nowhere | live |
 | `_safety_caps` | `src/alma/application/discovery/exploration.py` | author 16%, venue 22%, topic 30% of the deck, at least 3, 4, 5 | `_would_exceed_caps` | Most cards one author, venue or topic may take. Floor cards ignore them. | Refresh summary `safety_caps`, `safety_filtered_count`. | nowhere | live |
-| `_refresh_lens_recommendations` staging limit | `src/alma/application/discovery/__init__.py` | `max(200, 4 * limit)` | `_refresh_lens_recommendations` | Candidates kept for the slate and the counterfactual record. | Refresh summary `staged_pool`. | nowhere | live |
 
 ### Retrieval and frontier
 
@@ -464,7 +463,7 @@ Registered in `setup_scheduler`. Network jobs also pass `scheduled_network_refus
 | `_merge_channel_candidates` hits per retriever | `src/alma/application/discovery/retrieval/merge.py` | 4 | `_merge_channel_candidates` | How many hits of one retriever count, so a fan-out cannot win by asking more. | no measure | nowhere | live |
 | `_retrieve_graph_channel` pools | `src/alma/application/discovery/retrieval/graph.py` | `max(limit * 2, 50)`, PPR `max(limit * 3, 100)` | `_retrieve_graph_channel` | Candidates per citation lane. | Refresh summary. | nowhere | live |
 | `build_discovery_frontier` request | `src/alma/application/discovery/frontier.py` | last 6 years, temperature 0.28, deadline 20 s | `build_discovery_frontier` | Age and shape of frontier searches. | Job result. | nowhere | live |
-| `_refresh_lens_recommendations` exemplars | `src/alma/application/discovery/__init__.py` | 12 positive, 8 negative | `_refresh_lens_recommendations` | Representative papers compared to each candidate. | no measure | nowhere | live |
+| `_refresh_lens_recommendations` exemplars | `src/alma/application/discovery/__init__.py` | 8 | `_refresh_lens_recommendations` | Papers you passed on that each candidate is compared with. | no measure | nowhere | live |
 | `search_across_sources` per-source limit | `src/alma/discovery/source_search.py` | `max(3, min(25, limit))` | `search_across_sources` | Results asked of each source. | Feed refresh result. | nowhere | live |
 
 ### Branches

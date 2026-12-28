@@ -41,14 +41,20 @@ import logging
 import math
 import random
 import sqlite3
-from dataclasses import dataclass, field
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
 from typing import Any
+
+import numpy as np
 
 from alma.ai.graph_versions import with_version
 from alma.application import materialized_views as mv
+from alma.core import make_way
 from alma.core.scoring_math import clamp, interpolate_calibration
 from alma.core.sql_helpers import standalone_paper_sql, taste_paper_sql
 from alma.core.time import utcnow
+from alma.core.utils import chunked
+from alma.core.vector_blob import corpus_vector_buffer, unit_vector
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +85,8 @@ CALIBRATION_VIEW_KEY = "scoring:calibration"
 # 2026.12-5: penalties are contrastive and an unmeasured one is read at the
 #            family prior (ranker v15c), so the Semantic and Lexical priors,
 #            measured through the same family reading, must be re-measured.
+# 2026.12-6: similarity is read against the ten nearest saved papers (ranker
+#            v19), which needs a table of its own and moves the Semantic prior.
 CALIBRATION_VERSION = "2026.12-6"
 
 #: The quantile grid every CDF table is sampled on. Dense at the top because a
@@ -102,7 +110,7 @@ CALIBRATED_INPUTS: tuple[str, ...] = (
 #: Inputs whose own corpus distribution cannot be measured (a negative centroid
 #: exists only once something was rated down) borrow another input's table.
 _TABLE_ALIASES = {
-    "semantic_similarity_negative_raw": "semantic_similarity_centroid_raw",
+    "semantic_similarity_negative_raw": "semantic_similarity_nearest_raw",
     "lexical_similarity_negative_penalty": "lexical_similarity_word_raw",
 }
 
@@ -203,11 +211,53 @@ def quantile_table(values: list[float]) -> tuple[tuple[float, float], ...]:
 # ── build ──────────────────────────────────────────────────────────────────
 
 
+def _over_corpus(
+    conn: sqlite3.Connection,
+    model: str,
+    paper_ids: list[str],
+    measure: Callable[[np.ndarray], np.ndarray],
+) -> list[float]:
+    """``measure`` of the unit vector of every given paper that has one."""
+    buffer = corpus_vector_buffer(conn, model)
+    rows = np.asarray([buffer.rows[pid] for pid in paper_ids if pid in buffer.rows], dtype=np.int64)
+    values: list[float] = []
+    for chunk in chunked(rows, 2000):
+        make_way.stop_point()
+        values += measure(buffer.unit_rows(chunk)).tolist()
+    return values
+
+
+def with_lens_scale(
+    conn: sqlite3.Connection,
+    calibration: ScoringCalibration,
+    saved_vectors: np.ndarray | None,
+    model: str,
+) -> ScoringCalibration:
+    """The calibration for a lens on part of the Library, such as a collection.
+
+    The stored table says how close a corpus paper comes to its ten nearest of
+    ALL saved papers. The ten nearest of a small collection are farther away, so
+    read on that table its best candidates fell below the relevance floor (four in
+    ten for a collection of three). The lens gets its own table, over the same
+    corpus.
+    """
+    from alma.discovery.similarity import nearest_saved_similarity
+
+    if not calibration.calibrated or saved_vectors is None or not len(saved_vectors):
+        return calibration
+    paper_ids = list(corpus_vector_buffer(conn, model).keys)
+    nearest = _over_corpus(
+        conn, model, paper_ids, lambda vectors: nearest_saved_similarity(vectors, saved_vectors)
+    )
+    return replace(
+        calibration,
+        cdf={**calibration.cdf, "semantic_similarity_nearest_raw": quantile_table(nearest)},
+    )
+
+
 def build_scoring_calibration(conn: sqlite3.Connection) -> dict[str, Any]:
     """Score a random corpus sample through the REAL measurement path and
     derive the tables. Runs inside the materialized-view job, never on a GET."""
-
-    import numpy as np
 
     from alma.application.discovery import load_library_preference_inputs
     from alma.application.discovery.offline_measure import (
@@ -215,8 +265,6 @@ def build_scoring_calibration(conn: sqlite3.Connection) -> dict[str, Any]:
         measure_corpus_papers,
     )
     from alma.application.discovery.ranker import FAMILY_SPECS, _family_reading
-    from alma.core.utils import chunked
-    from alma.core.vector_blob import corpus_vector_buffer, unit_vector
     from alma.discovery import similarity as sim
 
     model = sim.get_active_embedding_model(conn)
@@ -273,17 +321,16 @@ def build_scoring_calibration(conn: sqlite3.Connection) -> dict[str, Any]:
     # The two similarity tables come from EVERY corpus vector: the sample's
     # 99.9th percentile is one paper, the corpus's is dozens.
     if positive_centroid is not None:
-        buffer = corpus_vector_buffer(conn, model)
-        rows = np.asarray([buffer.rows[pid] for pid in ids if pid in buffer.rows], dtype=np.int64)
         centroid = unit_vector(np.asarray(positive_centroid, dtype=np.float32))
-        cosines: list[float] = []
-        nearest: list[float] = []
-        for chunk in chunked(rows, 2000):
-            vectors = buffer.unit_rows(chunk)
-            cosines += (vectors @ centroid).tolist()
-            nearest += sim.nearest_saved_similarity(vectors, inputs.saved_vectors).tolist()
-        raw_samples["semantic_similarity_centroid_raw"] = cosines
-        raw_samples["semantic_similarity_nearest_raw"] = nearest
+        raw_samples["semantic_similarity_centroid_raw"] = _over_corpus(
+            conn, model, ids, lambda vectors: vectors @ centroid
+        )
+        raw_samples["semantic_similarity_nearest_raw"] = _over_corpus(
+            conn,
+            model,
+            ids,
+            lambda vectors: sim.nearest_saved_similarity(vectors, inputs.saved_vectors),
+        )
 
     tables = ScoringCalibration.from_samples(
         {k: v for k, v in raw_samples.items() if v}, prior_mean={}, generation={}
@@ -418,8 +465,14 @@ def ensure_calibration(conn: sqlite3.Connection) -> ScoringCalibration:
     """For background jobs: the fresh calibration, built now if it has never
     been, refreshed in the background if its inputs moved (the previous one is
     served meanwhile).
+
+    One of another `CALIBRATION_VERSION` counts as never built: after an update
+    it lacks tables the ranker reads.
     """
     try:
+        stored = load_calibration(conn).generation
+        if stored and stored.get("version") != CALIBRATION_VERSION:
+            mv.rebuild(conn, CALIBRATION_VIEW_KEY)
         return _from_envelope(mv.get(conn, CALIBRATION_VIEW_KEY))
     except Exception as exc:  # scoring must not die on a calibration hiccup
         logger.warning("scoring calibration unavailable, scoring uncalibrated: %s", exc)

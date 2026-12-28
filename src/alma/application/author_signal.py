@@ -883,19 +883,38 @@ def warm_taste_caches(db: sqlite3.Connection, *, author_suggestion_limit: int | 
        begins cold and the TTL expires them; built cold inside a lens refresh
        they took 78.6 s on a Raspberry Pi (Pi run 3, 2026-11-08).
 
+    It makes way for a lens refresh (``core.make_way``): between two values it
+    may stop and start again after it, and a value is kept once built.
+
     Returns the periodic envelope's outcome: ``noop`` when nothing needed a
     rebuild, ``completed`` with how many values were rebuilt and the seconds.
     """
+
     import time
 
-    from alma.application.signal_projection import cached_projected_paper_signals
     from alma.core.derived_cache import DERIVED
 
     before = DERIVED.builds
     started = time.perf_counter()
+    make_way.run_making_way(lambda: _rebuild_taste_values(db, author_suggestion_limit))
+    rebuilt = DERIVED.builds - before
+    seconds = round(time.perf_counter() - started, 1)
+    if rebuilt <= 0:
+        return {"status": "noop", "message": "Taste caches are current"}
+    return {
+        "status": "completed",
+        "message": f"Taste caches rebuilt ({rebuilt}) in {seconds} s",
+        "result": {"rebuilt": rebuilt, "seconds": seconds},
+    }
+
+
+def _rebuild_taste_values(db: sqlite3.Connection, author_suggestion_limit: int | None) -> None:
+    """Rebuild every stale value of :func:`warm_taste_caches`, one after the other."""
+    from alma.application.signal_projection import cached_projected_paper_signals
+    from alma.core.derived_cache import DERIVED
+
     # Strict: this IS the background rebuild, so a value older than the corpus
     # is rebuilt here, never served back.
-    # Between two values the run may stop for a lens refresh; a value is kept once built.
     with DERIVED.strict():
         make_way.stop_point()
         build_discovery_author_affinity(db)
@@ -912,15 +931,6 @@ def warm_taste_caches(db: sqlite3.Connection, *, author_suggestion_limit: int | 
 
             list_author_suggestions(db, limit=author_suggestion_limit)
     DERIVED.rebuild_pending(db)
-    rebuilt = DERIVED.builds - before
-    seconds = round(time.perf_counter() - started, 1)
-    if rebuilt <= 0:
-        return {"status": "noop", "message": "Taste caches are current"}
-    return {
-        "status": "completed",
-        "message": f"Taste caches rebuilt ({rebuilt}) in {seconds} s",
-        "result": {"rebuilt": rebuilt, "seconds": seconds},
-    }
 
 
 def _affinity_from_context(ctx: AuthorSignalContext) -> dict[str, float]:
