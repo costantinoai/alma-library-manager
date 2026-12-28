@@ -119,12 +119,12 @@ def run_frontier_maintenance(
     *,
     job_id: str | None = None,
 ) -> dict[str, dict[str, int]]:
-    """THE frontier build sequence: coupling → discovery queries → vectors.
+    """THE frontier build sequence: coupling → discovery queries → vectors → clean-up.
 
     One owner, two triggers. The periodic citation-graph job and the Health
     task ``discovery_frontier`` (run on demand through
     ``POST /health/operations/discovery_frontier/run``) both call this, so the
-    order of the three phases and the commit discipline between them are
+    order of the phases and the commit discipline between them are
     stated once.
 
     Each phase gathers over HTTP with no transaction open, then writes its rows
@@ -138,7 +138,8 @@ def run_frontier_maintenance(
         job_id: Activity job to narrate into, when there is one.
 
     Returns:
-        ``{phase_name: FrontierBuildResult.as_dict()}`` for the three phases.
+        ``{phase_name: FrontierBuildResult.as_dict()}`` for the three gathering
+        phases, and ``expired`` with the number of old leads deleted.
         ``discovery_frontier`` also carries its ``rotation`` record, the pool and
         cursors that reproduce which Library papers and topics this run used.
     """
@@ -175,6 +176,11 @@ def run_frontier_maintenance(
         "vectors",
         phases["vectors"],
     )
+
+    # Last, so that a lead this run found again has its new expiry first.
+    deleted = delete_expired_leads(db)
+    phases["expired"] = {"rows_deleted": deleted}
+    logger.info("Discovery frontier: %d expired lead(s) deleted", deleted)
 
     return phases
 
@@ -706,7 +712,7 @@ def pending_vector_identifiers(
     *,
     limit: int = DEFAULT_BUILD_LIMIT,
 ) -> dict[str, list[str]]:
-    """Map each S2 lookup identifier of vector-less frontier rows to their keys.
+    """Map each S2 lookup identifier of the live leads S2 is asked about now to their keys.
 
     The identifier is the row's DOI (``DOI:<doi>``) or else its S2 id, in
     priority order; the keys let the vector write address rows by their primary
@@ -714,7 +720,14 @@ def pending_vector_identifiers(
 
     A lead S2 has answered without a vector is asked again by the rule of stored
     papers (`s2_dispatch.s2_answer_recheck_sql`); a lead with no answer yet, or
-    an answer this version does not know, is asked now.
+    an answer this version does not know, is asked now. Leads without an id S2
+    takes are left out in SQL: they would hold their places for good.
+
+    Two orders take turns, so each is sure of half the places and none stays
+    empty: the works most cited by the Library, and the newest papers, which
+    usually have a coupling count of 0 and would wait behind all the others.
+    Among the cited works a lead asked again comes after every lead never asked:
+    the answers of one run fall due together and would fill a later run.
     """
     # Lazy: s2_dispatch reaches this module through the corpus services.
     from alma.services.s2_dispatch import s2_answer_open_sql
@@ -726,14 +739,31 @@ def pending_vector_identifiers(
     )
     rows = db.execute(
         f"""
+        WITH due AS (
+            SELECT frontier_key, doi, s2_id,
+                   ROW_NUMBER() OVER (
+                       ORDER BY terminal_at IS NOT NULL, coupling_count DESC,
+                                first_seen_at ASC, frontier_key
+                   ) AS strongest,
+                   ROW_NUMBER() OVER (
+                       ORDER BY COALESCE(
+                                    NULLIF(json_extract(metadata, '$.publication_date'), ''),
+                                    CAST(year AS TEXT), ''
+                                ) DESC,
+                                first_seen_at DESC, frontier_key
+                   ) AS newest
+            FROM discovery_frontier
+            WHERE vector IS NULL
+              AND (expires_at IS NULL OR expires_at > ?)
+              AND (COALESCE(TRIM(doi), '') != '' OR COALESCE(TRIM(s2_id), '') != '')
+              AND {open_sql}
+        )
         SELECT frontier_key, doi, s2_id
-        FROM discovery_frontier
-        WHERE vector IS NULL
-          AND {open_sql}
-        ORDER BY coupling_count DESC, first_seen_at ASC
+        FROM due
+        ORDER BY MIN(strongest, newest), newest
         LIMIT ?
         """,
-        (max(1, int(limit)),),
+        (utcnow().isoformat(), max(1, int(limit))),
     ).fetchall()
     keys_by_identifier: dict[str, list[str]] = {}
     for row in rows:
@@ -762,9 +792,11 @@ def fill_frontier_vectors(
     )
     now = utcnow().isoformat()
     vector_updates: list[tuple[bytes, str, str, str, str]] = []
+    without_vector: list[str] = []  # S2 knows the paper but has no vector we can use
     for requested_id, paper in outcome.rows_by_requested_id.items():
         vector = semantic_scholar.extract_specter2_vector(paper)
         if not vector:
+            without_vector.append(requested_id)
             continue
         model = str(
             paper.get("specter2_model")
@@ -776,6 +808,7 @@ def fill_frontier_vectors(
         # A refused vector is not written: the lead stays without it (logged).
         blob = _frontier_vector_blob(bare, vector, model)
         if blob is None:
+            without_vector.append(requested_id)
             continue
         for frontier_key in keys_by_identifier.get(requested_id, []):
             vector_updates.append((blob, model, s2_id, now, frontier_key))
@@ -789,6 +822,7 @@ def fill_frontier_vectors(
     rejected = outcome.terminal_ids - outcome.not_found_ids
     writes += _vector_answer_writes(_keys(outcome.not_found_ids), status="unmatched", answered_at=now)
     writes += _vector_answer_writes(_keys(rejected), status="lookup_error", answered_at=now)
+    writes += _vector_answer_writes(_keys(without_vector), status="missing_vector", answered_at=now)
     writes += _vector_answer_writes(_keys(outcome.retryable_ids), status="retryable_vector_fetch", answered_at=None)
     write_in_timed_sections(db, writes, lambda write: db.execute(*write), label="discovery frontier vectors")
     return FrontierBuildResult(
@@ -797,6 +831,33 @@ def fill_frontier_vectors(
         vectors_written=len(vector_updates),
         terminal_ids=len(outcome.terminal_ids),
         retryable_ids=len(outcome.retryable_ids),
+    )
+
+
+def delete_expired_leads(db: sqlite3.Connection) -> int:
+    """Delete the leads that expired one more lead life ago; return how many.
+
+    Every reader skips an expired lead, so this only frees space. The wait keeps
+    what a lead found again would reuse: an expired work the Library cites goes
+    back to the coupling step, which names it again within days, and the upsert
+    then keeps its stored vector and S2's last answer. The keys are read without
+    the writer gate; each delete repeats the condition, so a lead renewed in
+    between stays. A lead without an expiry is never deleted.
+    """
+    cutoff = (utcnow() - timedelta(days=DEFAULT_EXPIRY_DAYS)).isoformat()
+    keys = [
+        str(row["frontier_key"])
+        for row in db.execute(
+            "SELECT frontier_key FROM discovery_frontier WHERE expires_at <= ?", (cutoff,)
+        ).fetchall()
+    ]
+    return write_in_timed_sections(
+        db,
+        keys,
+        lambda key: db.execute(
+            "DELETE FROM discovery_frontier WHERE frontier_key = ? AND expires_at <= ?", (key, cutoff)
+        ),
+        label="discovery frontier expired leads",
     )
 
 

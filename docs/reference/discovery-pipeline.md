@@ -354,6 +354,14 @@ its answer (`last_error`) and the time of it (`terminal_at`), and S2 is asked
 again by the rule for stored papers (`services/s2_dispatch.py`). Finding the
 lead again does not restart that wait.
 
+**The vector queue.** One run asks S2 about up to 1,500 leads: live ones without
+a vector, with an id S2 takes, that S2 has not answered or whose answer is due
+again. Two orders take turns, each sure of half the places: the works your
+Library cites most, and the newest papers by publication date, which usually
+have a coupling count of 0. A lead lives 30 days after a source last named it.
+It stays stored for 30 more, so that a lead found again keeps its vector, and is
+then deleted.
+
 **Searching it.** `search_frontier` orders by match, then newest year: a literal
 title phrase scores exactly 1.0, so without the second key the frontier's own
 coupling order, which favours old papers, picks among hundreds of ties. The
@@ -363,8 +371,8 @@ and the lens-wide lanes take turns. A probing branch stops at a quarter share. A
 cut by score alone gave the channel to the branch with the most literal matches.
 
 **Building it.** `frontier.run_frontier_maintenance` is the single owner of the
-three-phase sequence (bibliographic coupling → query/taste leads → S2 vector
-fill) and of the commit between phases — each phase gathers over HTTP with no
+sequence (bibliographic coupling → query/taste leads → S2 vector fill → delete
+long-expired leads) and of the commit between phases — each phase gathers over HTTP with no
 transaction open, writes, then commits before the next phase's network calls
 begin. Two callers, one implementation: the periodic citation-graph job, and
 the Health task **Rebuild the Discovery frontier** (`discovery_frontier`, run
