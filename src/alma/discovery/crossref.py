@@ -329,8 +329,13 @@ def search_works(
     *,
     limit: int = 20,
     from_year: int | None = None,
+    published_since: str | None = None,
 ) -> list[dict]:
-    """Search Crossref works by free-text bibliographic query.
+    """Search Crossref works by free-text bibliographic query, best match first.
+
+    Crossref has no AND: a work that holds one of the words is a match, so an
+    answer sorted by date would hold only weak ones. ``published_since`` (a
+    date) or ``from_year`` bounds the publication date.
 
     ``[]`` only when Crossref answered with no match (or the query was empty).
     A failed request (transport error, timeout, non-200, a body without a
@@ -344,13 +349,14 @@ def search_works(
 
     params: dict[str, object] = {
         "query.bibliographic": query,
-        "rows": min(max(limit, 1), 100),
+        "rows": min(max(limit, 1), 1000),
         "sort": "score",
         "order": "desc",
     }
     filters: list[str] = []
-    if from_year:
-        filters.append(f"from-pub-date:{int(from_year)}-01-01")
+    since = published_since or (f"{int(from_year)}-01-01" if from_year else None)
+    if since:
+        filters.append(f"from-pub-date:{since}")
     if filters:
         params["filter"] = ",".join(filters)
 

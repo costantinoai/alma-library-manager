@@ -390,7 +390,6 @@ def build_discovery_frontier(
                 settings=settings,
                 mode="core",
                 temperature=0.28,
-                semantic_scholar_mode="interactive",
                 lane_deadline_s=20.0,
             )
         )

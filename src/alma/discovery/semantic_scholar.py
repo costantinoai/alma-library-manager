@@ -16,7 +16,7 @@ from alma.core.fetch_outcome import (
 )
 from alma.core.http_sources import get_source_http_client
 from alma.core.network_policy import ExternalAccessError
-from alma.core.scoring_math import query_match_score, query_tokens, rank_score
+from alma.core.scoring_math import rank_score
 from alma.core.time import utcnow
 from alma.core.utils import chunked, normalize_doi
 from alma.core.vector_blob import VectorRefusedError, encode_vector, validate_vector
@@ -1041,7 +1041,7 @@ def search_papers(
 def _search_request(endpoint: str, *, params: dict[str, Any], query: str, **kwargs: Any) -> list[dict]:
     """One S2 search GET; returns the answer's ``data`` rows, or raises.
 
-    Shared by `search_papers` and `search_papers_bulk`. A transport error, a
+    Shared by `search_papers` and `search_new_papers`. A transport error, a
     timeout, a non-200 status (logged as a contract error) or a body without a
     ``data`` list raises `SemanticScholarBatchError` (``status_code`` 429 when
     rate-limited). A valid answer with no rows is ``[]``. Network-off and
@@ -1069,105 +1069,44 @@ def _search_request(endpoint: str, *, params: dict[str, Any], query: str, **kwar
     return [row for row in rows if isinstance(row, dict)]
 
 
-def search_papers_bulk(
+#: `/paper/search/bulk` answers with at most this many papers at a time.
+_BULK_ANSWER_ROWS = 1000
+
+
+def search_new_papers(
     query: str,
     *,
-    limit: int = 20,
-    from_year: int | None = None,
+    published_since: str,
+    on_cap: Callable[[], None] | None = None,
 ) -> list[dict]:
-    """Search Semantic Scholar using the bulk search endpoint.
+    """Every paper published since a date that matches ``query``, newest first, in one bulk search.
 
-    This path is intended for monitor refreshes and other non-interactive
-    workflows where we want fewer singleton search calls and broader result
-    slices than the interactive search API.
-
-    A failed search request raises `SemanticScholarBatchError` (see
-    `_search_request`); ``[]`` means S2 answered with no match. Network-off
-    and quota refusals propagate unchanged.
+    ``query`` is in the bulk syntax: ``+`` for AND, ``|`` for OR, "phrases",
+    parentheses. The rows carry no vector and no TLDR; the hydration sweep of
+    the papers that are kept adds them. Raises as `_search_request` does.
     """
-    if not (query or "").strip():
-        return []
-
-    params: dict[str, Any] = {
-        "query": query.strip(),
-        # NOTE: `/paper/search/bulk` has NO `limit` and NO `offset` parameter —
-        # verified live 2026-07-27 (`?limit=5` still returned 1,000 rows). It
-        # always returns up to 1,000 plus a continuation `token`. Sending
-        # `limit` was a no-op that made the call site believe it controlled the
-        # slice size. Do not reintroduce it.
-        #
-        # It also has no relevance ordering: `sort` accepts only paperId,
-        # publicationDate and citationCount, and DEFAULTS to `paperId:asc` —
-        # a sha hash. That default made this lane return the 1,000
-        # lowest-paperId matches out of millions, deterministically, so a
-        # keyword monitor surfaced the same papers forever.
-        #
-        # `publicationDate:desc` makes the pool mean "newest matching work",
-        # which is what a Feed/monitor lane is for (task 62 §4.3). Relevance is
-        # then reconstructed locally by `query_match_score`. Deliberate
-        # trade-off: the spec says records with an undefined sort value sort
-        # LAST, so date-less papers fall outside the 1,000-row window. That is
-        # accepted for THIS lane only — general Discovery uses `/paper/search`.
-        "sort": "publicationDate:desc",
-        # Bulk rejects tldr / embedding.specter_v2 (400). Request the supported
-        # subset; the `/paper/batch` pass below fills the rest.
-        "fields": project_fields("paper.search.bulk"),
-    }
-    # Push the year filter SERVER-side. This used to be applied in Python after
-    # downloading all 1,000 rows, so an old-corpus query could spend its entire
-    # pool on papers that were then discarded locally.
-    if from_year is not None:
-        try:
-            params["year"] = f"{int(from_year)}-"
-        except (TypeError, ValueError):
-            pass
-    papers = _search_request("/paper/search/bulk", params=params, query=query, timeout=20)
-    if not papers:
-        return []
-
-    # The pool arrives in publication-date order, which is NOT relevance.
-    # Reconstruct relevance locally from the text bulk already returned
-    # (title/abstract/authors are in BULK_FIELDS, so this is free) and keep
-    # the best matches — instead of taking the head of a date-sorted list.
-    query_norm, tokens = query_tokens(query)
-    ranked = sorted(
-        papers,
-        key=lambda row: query_match_score(query_norm, tokens, _match_view(row)),
-        reverse=True,
+    # The endpoint has no `limit`: it answers with up to 1,000 rows. Its default
+    # order is the paper id (a hash), so a cut answer would be a random one;
+    # by date, the rows cut are the oldest.
+    rows = _search_request(
+        "/paper/search/bulk",
+        params={
+            "query": query,
+            "sort": "publicationDate:desc",
+            "publicationDateOrYear": f"{published_since}:",
+            "fields": project_fields("paper.search.bulk"),
+        },
+        query=query,
+        timeout=30,
     )
-
-    # Hydrate ONLY the slice we intend to return, in one `/paper/batch`.
-    # That call is what carries `tldr` and the SPECTER2 vector, which bulk
-    # cannot return at all — and hydrating at retrieval is what keeps the
-    # scorer from seeing a vector-less candidate (task 61 F2). Hydration is
-    # enrichment: an id the batch could not serve keeps its bulk row (the
-    # search itself answered), and the hydration sweep fills it later.
-    keep = max(1, int(limit))
-    shortlist = ranked[: min(len(ranked), max(keep, keep * 2))]
-    hydrated_by_id = fetch_papers_batch(
-        [str(row.get("paperId") or "").strip() for row in shortlist],
-        fields=FIELDS,
-    )
-
-    out: list[dict] = []
-    total = max(len(shortlist), 1)
-    for i, paper in enumerate(shortlist):
-        paper_id = str(paper.get("paperId") or "").strip()
-        if paper_id and paper_id in hydrated_by_id:
-            paper = hydrated_by_id[paper_id]
-        # Server-side `year` already applied; this is a belt-and-braces
-        # guard for rows whose year disagrees with publicationDate.
-        if from_year is not None:
-            year = paper.get("year")
-            try:
-                if year is not None and int(year) < int(from_year):
-                    continue
-            except (TypeError, ValueError):
-                pass
-        candidate = s2_to_candidate(paper, score=rank_score(i, total))
-        if candidate:
-            out.append(candidate)
-    return out[:keep]
+    if len(rows) >= _BULK_ANSWER_ROWS:
+        logger.warning(
+            "Semantic Scholar new papers for %r: safety cap reached, %d read", query, len(rows)
+        )
+        if on_cap is not None:
+            on_cap()
+    mapped = (s2_to_candidate(row, score=rank_score(i, len(rows))) for i, row in enumerate(rows))
+    return [candidate for candidate in mapped if candidate]
 
 
 #: Pools accepted by `GET /recommendations/v1/papers/forpaper/{id}`, named for

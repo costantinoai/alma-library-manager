@@ -8,16 +8,19 @@ recommendations beyond local TF-IDF similarity.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable, Collection
 
 from alma.core.fetch_outcome import SourceRequestError, request_json
 from alma.core.scoring_math import rank_score
 from alma.core.utils import bare_openalex_work_id, normalize_doi
 from alma.openalex.client import (
     _WORKS_SELECT_FIELDS,
+    _decode_abstract,
     _normalize_work,
     batch_fetch_works_by_openalex_ids,
     complete_capped_authorships,
     fetch_citing_works_for_openalex_id,
+    list_works,
 )
 from alma.openalex.http import get_client
 from alma.openalex.work_types import is_ingested_work, keep_ingested_works, with_ingested_work_types
@@ -265,6 +268,7 @@ def search_works(
     query: str,
     limit: int = 20,
     from_year: int | None = None,
+    published_since: str | None = None,
 ) -> list[dict]:
     """Search OpenAlex works by free-text query.
 
@@ -272,6 +276,7 @@ def search_works(
         query: Free-text query string.
         limit: Maximum number of works to return.
         from_year: Optional lower publication-year bound (inclusive).
+        published_since: Optional lower publication date; used instead of the year.
 
     Returns:
         List of normalized candidate dicts. ``[]`` only when OpenAlex answered
@@ -295,9 +300,8 @@ def search_works(
         "select": _WORKS_SELECT_FIELDS,
     }
     # Only the work types ALMa ingests, with the year bound when there is one.
-    params["filter"] = with_ingested_work_types(
-        f"from_publication_date:{from_year}-01-01" if from_year else None
-    )
+    since = published_since or (f"{from_year}-01-01" if from_year else None)
+    params["filter"] = with_ingested_work_types(f"from_publication_date:{since}" if since else None)
 
     body = request_json(
         get_client(),
@@ -309,14 +313,36 @@ def search_works(
         miss_statuses=(),
     )
     works = _results_list(body, what="OpenAlex work search")
+    return _candidates(works)
+
+
+def search_new_works(
+    query: str,
+    *,
+    published_since: str,
+    limit: int = 1000,
+    on_cap: Callable[[], None] | None = None,
+) -> list[dict]:
+    """Every work since a date whose title or abstract matches ``query`` word for word.
+
+    ``query`` takes AND, OR, parentheses and "phrases". Words are not stemmed
+    ("universality" does not find "universal"), as the Feed's own filter reads
+    them, so nearly every work returned passes it. Raises as `list_works` does.
+    """
+    works = list_works(
+        f"title_and_abstract.search.exact:{query},from_publication_date:{published_since}",
+        what=f"OpenAlex new works for {query!r}",
+        limit=limit,
+        on_cap=on_cap,
+    )
+    return _candidates(works)
+
+
+def _candidates(works: list[dict]) -> list[dict]:
+    """Full OpenAlex works as candidates: ingested types only, author lists complete."""
     works = complete_capped_authorships(keep_ingested_works(works))
-    results: list[dict] = []
-    total = max(len(works), 1)
-    for i, w in enumerate(works):
-        mapped = _work_to_result(w, rank_score(i, total))
-        if mapped:
-            results.append(mapped)
-    return results
+    mapped = (_work_to_result(work, rank_score(i, len(works))) for i, work in enumerate(works))
+    return [candidate for candidate in mapped if candidate]
 
 
 def _results_list(body: object, *, what: str) -> list[dict]:
@@ -408,66 +434,64 @@ def fetch_citing_works(
     return results
 
 
-def fetch_recent_works_for_source(
+def new_works_of_source(
     source_id: str,
-    from_year: int | None = None,
-    limit: int = 25,
+    *,
+    published_since: str,
+    skip: Collection[str] = frozenset(),
+    matches: Callable[[str, str], bool] | None = None,
+    limit: int = 5000,
+    on_cap: Callable[[], None] | None = None,
 ) -> list[dict]:
-    """Fetch recent works published in a specific OpenAlex source (journal/venue).
+    """The works a journal (OpenAlex source) published since a date, as candidates.
 
-    Backs journal (venue) feed monitors: instead of a fragile free-text search
-    on the journal NAME (which matched any paper mentioning "Cortex" / "Brain"),
-    venue monitors fetch works whose ``primary_location.source.id`` equals the
-    resolved OpenAlex source id — an exact, rename-proof membership match.
+    Backs journal feed monitors: an exact, rename-proof membership match on
+    ``primary_location.source.id``, never a text search for the journal's name.
 
-    Uses the full ``_WORKS_SELECT_FIELDS`` projection (not the lean author
-    projection) because downstream the keyword filter matches on title OR
-    abstract, so ``abstract_inverted_index`` must be present in the response.
+    A busy journal publishes hundreds of works in the window, and a check reads
+    the whole window again. So the listing holds little more than the ids, and
+    the full metadata is fetched for the works that are left.
 
     Args:
         source_id: OpenAlex source id (bare ``S...`` or URL form).
-        from_year: Only include works published from this year onwards.
-        limit: Maximum number of works to return (newest first).
-
-    Returns:
-        List of normalized candidate dicts. ``[]`` only when OpenAlex answered
-        and the journal has nothing in the window (or the id was empty).
+        published_since: Lower publication date (ISO).
+        skip: OpenAlex work ids the caller already has.
+        matches: Optional test on ``(title, abstract)``; the others are left out.
+        limit: Safety cap on the listing; ``on_cap`` hears when it is reached.
 
     Raises:
-        SourceRequestError: the request failed (transport error, timeout, a
-            non-200 status, a malformed body), as in `search_works`.
+        SourceRequestError: the listing or every metadata request failed. An
+            outage is never "nothing new". Works a partial failure left out are
+            listed again at the next check.
         ExternalAccessError: network switched off or quota spent.
     """
-    sid = (source_id or "").strip()
+    sid = (source_id or "").strip().rstrip("/").split("/")[-1]
     if not sid:
         return []
-    if "openalex.org/" in sid:
-        sid = sid.rstrip("/").split("/")[-1]
-
-    filter_parts = [f"primary_location.source.id:{sid}"]
-    if from_year:
-        filter_parts.append(f"from_publication_date:{from_year}-01-01")
-
-    what = "OpenAlex journal works"
-    body = request_json(
-        get_client(),
-        "/works",
-        source="openalex",
-        what=what,
-        params={
-            "filter": with_ingested_work_types(",".join(filter_parts)),
-            # Newest-first: a journal monitor is a recency feed, not a
-            # top-cited digest (unlike the author-works fetch).
-            "sort": "publication_date:desc",
-            "per-page": min(limit, 100),
-            "select": _WORKS_SELECT_FIELDS,
-        },
-        timeout=30,
-        miss_statuses=(),
+    listed = list_works(
+        f"primary_location.source.id:{sid},from_publication_date:{published_since}",
+        what=f"OpenAlex new works of journal {sid}",
+        limit=limit,
+        select="id,display_name,abstract_inverted_index" if matches else "id",
+        on_cap=on_cap,
     )
-    works = complete_capped_authorships(keep_ingested_works(_results_list(body, what=what)))
-    mapped = (_work_to_result(w, rank_score(i, len(works))) for i, w in enumerate(works))
-    return [result for result in mapped if result]
+    wanted: list[str] = []
+    for work in listed:
+        work_id = bare_openalex_work_id(work.get("id") or "")
+        abstract = _decode_abstract(work.get("abstract_inverted_index")) or ""
+        if (
+            work_id
+            and work_id not in skip
+            and (matches is None or matches(work.get("display_name") or "", abstract))
+        ):
+            wanted.append(work_id)
+    found = batch_fetch_works_by_openalex_ids(wanted)
+    if wanted and not found:
+        raise SourceRequestError(
+            f"OpenAlex listed {len(wanted)} new works of journal {sid} but returned none of them",
+            source="openalex",
+        )
+    return _candidates([found[work_id] for work_id in wanted if work_id in found])
 
 
 def search_sources(query: str, limit: int = 10) -> list[dict]:

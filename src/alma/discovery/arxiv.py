@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import logging
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
+from datetime import timedelta
 
 from alma.core.fetch_outcome import TRANSPORT_FAILURES, SourceRequestError
 from alma.core.http_sources import get_source_http_client
 from alma.core.network_policy import ExternalAccessError
 from alma.core.scoring_math import rank_score
-from alma.core.time import year_from_date_text
+from alma.core.time import utcnow, year_from_date_text
 from alma.core.utils import normalize_doi
 
 logger = logging.getLogger(__name__)
@@ -138,6 +140,41 @@ def search_works(
             continue
         out.append(candidate)
     return out
+
+
+def search_new_works(
+    query: str,
+    *,
+    published_since: str,
+    limit: int = 1000,
+    on_cap: Callable[[], None] | None = None,
+) -> list[dict]:
+    """Every arXiv paper submitted since a date that matches ``query``, newest first.
+
+    ``query`` is in arXiv's own syntax (``all:word AND (all:x OR all:"a b")``).
+    Bare words side by side mean "any of them" there: "manifold brain" found
+    77,064 papers in two months, both words together 13. Raises as
+    `_fetch_entries` does.
+    """
+    since = published_since.replace("-", "")
+    until = (utcnow() + timedelta(days=1)).strftime("%Y%m%d")
+    entries = _fetch_entries(
+        {
+            "search_query": f"({query}) AND submittedDate:[{since}0000 TO {until}2359]",
+            "start": 0,
+            "max_results": limit,
+            "sortBy": "submittedDate",
+            "sortOrder": "descending",
+        }
+    )
+    if len(entries) >= limit:
+        logger.warning("arXiv new works for %r: safety cap reached, %d read", query, len(entries))
+        if on_cap is not None:
+            on_cap()
+    mapped = (
+        _entry_to_candidate(entry, rank_score(i, len(entries))) for i, entry in enumerate(entries)
+    )
+    return [candidate for candidate in mapped if candidate]
 
 
 def fetch_work_by_id(arxiv_id: str) -> dict | None:

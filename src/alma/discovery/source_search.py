@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable, Mapping
 from concurrent.futures import FIRST_COMPLETED, Future, wait
+from dataclasses import dataclass
 from time import perf_counter
 from typing import Any
 
@@ -65,6 +67,30 @@ PREPRINT_SOURCE_KEYS = frozenset({"arxiv", "biorxiv"})
 #: Always on, with no switch (D27 amendment rule 3). Only External network
 #: access stops them.
 CORE_SOURCE_KEYS = frozenset({"openalex", "semantic_scholar", "crossref"})
+#: Safety cap on what one source returns for "everything new since a date".
+NEW_PAPERS_CAP = 1000
+#: Crossref ranks loosely (one shared word is a match), so more rows add noise.
+_CROSSREF_NEW_ROWS = 200
+#: Papers a topic search adds by relevance, for works that carry the topic but not its words.
+_TOPIC_RANKED_ROWS = 100
+#: Such a search runs in the background and reads several pages of slow sources.
+NEW_PAPERS_DEADLINE_S = 120.0
+
+
+@dataclass(frozen=True)
+class NewPapersSearch:
+    """What a search for everything new since a date asks each source."""
+
+    since: str
+    """First publication date (ISO). It reaches back for papers that arrive late."""
+    posted_since: str
+    """The same for bioRxiv, which lists an entry on the day it is posted."""
+    queries: Mapping[str, str]
+    """The rule in each source's own syntax (`feed_query_language.new_paper_queries`)."""
+    with_topic_matches: bool = False
+    """Also take OpenAlex's most relevant works, which may match by their topics only."""
+
+
 def _merge_unique_list(existing: object, incoming: object) -> list:
     merged: list = []
     seen: set[str] = set()
@@ -179,14 +205,16 @@ def _build_source_calls(
     *,
     per_source_limit,
     from_year,
-    semantic_scholar_mode,
     enabled,
     s2_fail_fast=False,
     skipped: list[tuple[str, str]] | None = None,
+    new_papers: NewPapersSearch | None = None,
+    on_cap: Callable[[str], None] | None = None,
 ):
     """Assemble the ``(source_name, thunk)`` list for the enabled discovery
     sources. Shared by ``search_across_sources`` + ``stream_across_sources`` so
-    the call shape and the S2 bulk-filter pass-throughs live in one place.
+    the call shape lives in one place: a source's best matches
+    (`_ranked_searches`), or everything new since a date (`_new_paper_searches`).
 
     An enabled source left out on purpose (OpenAlex without quota for one
     search, Semantic Scholar in its 429 cooldown) is appended to ``skipped`` as
@@ -213,10 +241,17 @@ def _build_source_calls(
         )
         if skipped is not None:
             skipped.append(("openalex", "quota spent: OpenAlex's daily quota cannot cover one more search"))
-    if openalex_available:
-        source_calls.append(
-            ("openalex", lambda: openalex_related.search_works_hybrid(query, limit=per_source_limit, from_year=from_year))
+    if new_papers is not None:
+        search = _new_paper_searches(query, new_papers, on_cap=on_cap or (lambda _source: None))
+    else:
+        search = _ranked_searches(
+            query,
+            limit=per_source_limit,
+            from_year=from_year,
+            s2_fail_fast=s2_fail_fast,
         )
+    if openalex_available:
+        source_calls.append(("openalex", search["openalex"]))
     # S-10: if S2 just 429'd (its adaptive cooldown is armed process-wide), skip
     # it for the rest of this refresh pass instead of queuing every remaining
     # lane behind the 30 s floor + waiting out each lane deadline. Strictly
@@ -231,49 +266,88 @@ def _build_source_calls(
                 ("semantic_scholar", "rate-limited: Semantic Scholar answered 429 recently; skipped until its cooldown ends")
             )
     if enabled["semantic_scholar"] and not s2_cooling:
-        source_calls.append(
-            (
-                "semantic_scholar",
-                (
-                    lambda: semantic_scholar.search_papers_bulk(
-                        query,
-                        limit=per_source_limit,
-                        from_year=from_year,
-                    )
-                    if semantic_scholar_mode == "bulk"
-                    else semantic_scholar.search_papers(
-                        query,
-                        limit=per_source_limit,
-                        raise_on_rate_limit=s2_fail_fast,
-                        max_retries=1 if s2_fail_fast else None,
-                    )
-                ),
-            )
-        )
-    if enabled["crossref"]:
-        source_calls.append(
-            ("crossref", lambda: crossref.search_works(query, limit=per_source_limit, from_year=from_year))
-        )
-    if enabled["arxiv"]:
-        source_calls.append(
-            ("arxiv", lambda: arxiv.search_works(query, limit=per_source_limit, from_year=from_year))
-        )
-    if enabled["biorxiv"]:
-        source_calls.append(
-            ("biorxiv", lambda: biorxiv.search_works(query, limit=per_source_limit, from_year=from_year))
-        )
-    if enabled["europe_pmc"]:
-        source_calls.append(
-            (
-                "europe_pmc",
-                lambda: europe_pmc.search_works(
-                    query,
-                    limit=per_source_limit,
-                    from_year=from_year,
-                ),
-            )
-        )
+        source_calls.append(("semantic_scholar", search["semantic_scholar"]))
+    source_calls += [
+        (source, search[source])
+        for source in ("crossref", "arxiv", "biorxiv", "europe_pmc")
+        if enabled[source]
+    ]
     return source_calls
+
+
+def _ranked_searches(
+    query: str, *, limit: int, from_year: int | None, s2_fail_fast: bool
+) -> dict[str, Callable[[], list[dict]]]:
+    """Per source, the call that returns its best ``limit`` matches."""
+
+    return {
+        "openalex": lambda: openalex_related.search_works_hybrid(
+            query, limit=limit, from_year=from_year
+        ),
+        "semantic_scholar": lambda: semantic_scholar.search_papers(
+            query,
+            limit=limit,
+            raise_on_rate_limit=s2_fail_fast,
+            max_retries=1 if s2_fail_fast else None,
+        ),
+        "crossref": lambda: crossref.search_works(query, limit=limit, from_year=from_year),
+        "arxiv": lambda: arxiv.search_works(query, limit=limit, from_year=from_year),
+        "biorxiv": lambda: biorxiv.search_works(query, limit=limit, from_year=from_year),
+        "europe_pmc": lambda: europe_pmc.search_works(query, limit=limit, from_year=from_year),
+    }
+
+
+def _new_paper_searches(
+    query: str, new: NewPapersSearch, *, on_cap: Callable[[str], None]
+) -> dict[str, Callable[[], list[dict]]]:
+    """Per source, the call that returns every match since ``new.since``.
+
+    The date bounds the answer; it does not order it. Sorted by date, the
+    newest 100 of a loose search held 2 real matches where the best 100 held 36
+    (OpenAlex, 60 days), so each source is asked for the exact rule instead.
+    Crossref cannot: it gives its best matches of the window.
+    """
+
+    def search_openalex() -> list[dict]:
+        found = openalex_related.search_new_works(
+            new.queries["openalex"],
+            published_since=new.since,
+            limit=NEW_PAPERS_CAP,
+            on_cap=lambda: on_cap("openalex"),
+        )
+        if new.with_topic_matches:
+            found += openalex_related.search_works(
+                query, limit=_TOPIC_RANKED_ROWS, published_since=new.since
+            )
+        return found
+
+    def complete(source: str, adapter) -> Callable[[], list[dict]]:
+        return lambda: adapter.search_new_works(
+            new.queries[source],
+            published_since=new.since,
+            limit=NEW_PAPERS_CAP,
+            on_cap=lambda: on_cap(source),
+        )
+
+    return {
+        "openalex": search_openalex,
+        "semantic_scholar": lambda: semantic_scholar.search_new_papers(
+            new.queries["semantic_scholar"],
+            published_since=new.since,
+            on_cap=lambda: on_cap("semantic_scholar"),
+        ),
+        "crossref": lambda: crossref.search_works(
+            query, limit=_CROSSREF_NEW_ROWS, published_since=new.since
+        ),
+        "arxiv": complete("arxiv", arxiv),
+        "biorxiv": lambda: biorxiv.search_works(
+            query,
+            limit=NEW_PAPERS_CAP,
+            published_since=new.posted_since,
+            on_cap=lambda: on_cap("biorxiv"),
+        ),
+        "europe_pmc": complete("europe_pmc", europe_pmc),
+    }
 
 
 def _stamp_candidate_provenance(candidate: dict, source_name: str, query: str) -> None:
@@ -351,7 +425,7 @@ def _merge_candidates_from_sources(
             4,
         )
     ranked = sorted(merged.values(), key=lambda x: float(x.get("score", 0.0) or 0.0), reverse=True)
-    return ranked[: max(1, limit)]
+    return ranked if limit is None else ranked[: max(1, limit)]
 
 
 def rank_by_query_relevance(items_by_source, query, *, limit, enabled=None):
@@ -409,13 +483,13 @@ def rank_by_query_relevance(items_by_source, query, *, limit, enabled=None):
 def search_across_sources(
     query: str,
     *,
-    limit: int,
-    from_year: int | None,
+    limit: int | None = None,
+    from_year: int | None = None,
+    new_papers: NewPapersSearch | None = None,
     settings: dict[str, str] | None = None,
     only_sources: frozenset[str] | None = None,
     mode: str = "core",
     temperature: float = 0.28,
-    semantic_scholar_mode: str = "interactive",
     lane_deadline_s: float | None = None,
     diagnostics: dict[str, Any] | None = None,
 ) -> list[dict]:
@@ -423,6 +497,12 @@ def search_across_sources(
 
     Parameters
     ----------
+    limit, from_year:
+        The best ``limit`` candidates since a year. ``limit=None`` keeps all.
+    new_papers:
+        Ask each source for everything new since a date instead: every match of
+        the rule, not the best few. ``query`` then serves the sources without
+        AND and OR, and the ranking of the merged result.
     lane_deadline_s:
         Wall-clock cap on the fan-out.  Sources that have not returned by
         this deadline are dropped for this lane (their thread may keep
@@ -440,6 +520,8 @@ def search_across_sources(
                                 skipped (quota spent, 429 cooldown).
             ``slowest_source``: (source_name, ms) of the slowest returned
                                 source (excludes timeouts).
+            ``capped_sources``: [source_name, ...] whose answer to a
+                                ``new_papers`` search hit its safety cap.
 
     Failure contract (ledger 106 item 3c): a source that failed is never read
     as "no results". When some sources answered, their hits are returned and
@@ -461,15 +543,17 @@ def search_across_sources(
         return []
 
     # Per-source limit is intentionally bounded to avoid request explosions.
-    per_source_limit = max(3, min(25, limit))
+    per_source_limit = max(3, min(25, limit or 25))
+    capped: list[str] = []
     skipped: list[tuple[str, str]] = []
     source_calls = _build_source_calls(
         query,
         per_source_limit=per_source_limit,
         from_year=from_year,
-        semantic_scholar_mode=semantic_scholar_mode,
         enabled=enabled,
         skipped=skipped,
+        new_papers=new_papers,
+        on_cap=capped.append,
     )
     failed_sources: list[dict[str, str]] = [
         {"source": source_name, "kind": "skipped", "reason": reason} for source_name, reason in skipped
@@ -561,6 +645,7 @@ def search_across_sources(
         diagnostics["per_source_ms"] = dict(per_source_ms)
         diagnostics["timed_out_sources"] = list(timed_out_sources)
         diagnostics["failed_sources"] = list(failed_sources)
+        diagnostics["capped_sources"] = sorted(set(capped))
         if per_source_ms:
             slowest = max(per_source_ms.items(), key=lambda kv: kv[1])
             diagnostics["slowest_source"] = {"source": slowest[0], "duration_ms": slowest[1]}
@@ -588,7 +673,6 @@ def stream_across_sources(
     limit: int,
     from_year: int | None,
     settings: dict[str, str] | None = None,
-    semantic_scholar_mode: str = "interactive",
     lane_deadline_s: float | None = None,
     s2_fail_fast: bool = False,
 ):
@@ -635,7 +719,6 @@ def stream_across_sources(
         query,
         per_source_limit=per_source_limit,
         from_year=from_year,
-        semantic_scholar_mode=semantic_scholar_mode,
         enabled=enabled,
         s2_fail_fast=s2_fail_fast,
         skipped=skipped,
