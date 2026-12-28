@@ -69,6 +69,8 @@ RESERVED_ENV = frozenset(
         "ALMA_DISABLE_NETWORK",
     }
 )
+#: A kept paper counts as recent when it was published this long before the newest save.
+RECENT_DAYS = 365
 VARIANT_KEYS = frozenset({"name", "description", "env", "settings", "transforms"})
 # The Library origins that count as ground truth: papers the owner found without
 # ALMa (imports, onboarding, the browser extension, manual adds, phone adds via
@@ -112,7 +114,33 @@ def _drop_frontier(conn: sqlite3.Connection) -> dict[str, int]:
     return {"frontier_rows_removed": conn.execute("DELETE FROM discovery_frontier").rowcount}
 
 
+def _drop_preference_accumulator(conn: sqlite3.Connection) -> dict[str, int]:
+    """Empty the preference accumulator, whose rows do not say which paper moved them.
+
+    A hidden verdict may be in them, so the run refuses a copy that holds any
+    (:func:`check_consumed_state`).
+    """
+    return {"accumulator_rows_removed": conn.execute("DELETE FROM preference_profiles").rowcount}
+
+
+def _drop_calibration(conn: sqlite3.Connection) -> dict[str, int]:
+    """Forget the stored scoring calibration, so the run fits its own on the masked Library.
+
+    The stored one was fitted with the hidden papers in it, and the run refuses
+    it (:func:`check_consumed_state`).
+    """
+    from alma.application.discovery.calibration import CALIBRATION_VIEW_KEY
+
+    return {
+        "calibrations_removed": conn.execute(
+            "DELETE FROM materialized_views WHERE view_key = ?", (CALIBRATION_VIEW_KEY,)
+        ).rowcount
+    }
+
+
 TRANSFORMS: dict[str, Callable[[sqlite3.Connection], dict[str, int]]] = {
+    "drop_calibration": _drop_calibration,
+    "drop_preference_accumulator": _drop_preference_accumulator,
     "drop_local_vectors": _drop_local_vectors,
     "drop_frontier": _drop_frontier,
 }
@@ -502,6 +530,61 @@ def reference_fold(source: Path, owner_authors: list[str]) -> dict[str, Any]:
     }
 
 
+def recent_fold(source: Path) -> dict[str, Any]:
+    """The recent papers the owner kept, as one fold: would the deck find them as new leads?
+
+    The other two ground truths hold mostly old papers, which stay in the corpus
+    with their citations. A new paper reaches Discovery as a lead: no citer yet,
+    known only by its text, its authors and what it cites. So the replay hides
+    these papers and puts them back as leads (:func:`_put_back_as_leads`), among
+    the leads the database holds.
+
+    Parameters
+    ----------
+    source : Path
+        The source database, opened immutable.
+
+    Returns
+    -------
+    dict[str, Any]
+        A fold as :func:`holdout_folds` returns it, with ``as_leads`` true.
+        ``targets`` are the Library papers published in the `RECENT_DAYS` before
+        the newest save, not rated down and not found through Discovery itself
+        (its own ranking chose those); ``groups`` their import batches.
+
+    Raises
+    ------
+    SystemExit
+        When there is none.
+    """
+    conn = sqlite3.connect(f"file:{source}?immutable=1", uri=True)
+    try:
+        rows = conn.execute(
+            """
+            SELECT id, COALESCE(added_from, ''), date(added_at) FROM papers
+            WHERE status = 'library' AND NOT COALESCE(rating, 0) BETWEEN 1 AND 2
+              AND COALESCE(added_from, '') != 'discovery'
+              AND date(publication_date) >= (
+                  SELECT date(MAX(added_at), ?) FROM papers WHERE status = 'library')
+            ORDER BY id
+            """,
+            (f"-{RECENT_DAYS} days",),
+        ).fetchall()
+    finally:
+        conn.close()
+    if not rows:
+        raise SystemExit(f"no Library paper published in the last {RECENT_DAYS} days in {source}")
+    targets = [pid for pid, *_ in rows]
+    return {
+        "targets": targets,
+        "hide": targets,
+        "cut": None,
+        "edges_from": [],
+        "groups": {pid: [f"{origin}:{day}"] for pid, origin, day in rows},
+        "as_leads": True,
+    }
+
+
 # ── child: one variant, one fold, one copy ──────────────────────────────────
 
 
@@ -589,6 +672,75 @@ def _hide_held_out(
         else 0
     )
     return counts
+
+
+def _put_back_as_leads(conn: sqlite3.Connection, ids: list[str]) -> int:
+    """Turn hidden papers into leads, as if ALMa had just found them.
+
+    A lead keeps the text, authors, topics, reference list and vector of the
+    paper; the paper row goes, with everything that hangs on it, so no citation
+    edge or stored score of the paper is left.
+
+    Parameters
+    ----------
+    conn : sqlite3.Connection
+        The run's own copy, outside any write unit.
+    ids : list[str]
+        Paper ids, already hidden (:func:`_hide_held_out`).
+
+    Returns
+    -------
+    int
+        Leads written.
+    """
+    from alma.application.discovery.frontier import upsert_frontier_candidates
+    from alma.application.discovery.retrieval._common import (
+        LOCAL_PAPER_SELECT,
+        candidate_dedup_key,
+        local_paper_candidate,
+    )
+    from alma.core.db_write import run_write_unit
+    from alma.discovery.similarity import get_active_embedding_model
+
+    model = get_active_embedding_model(conn)
+    marks = ",".join("?" for _ in ids)
+    leads: dict[str, dict[str, Any]] = {}
+    for row in conn.execute(f"SELECT {LOCAL_PAPER_SELECT} FROM papers WHERE id IN ({marks})", ids):
+        lead = local_paper_candidate(row)
+        paper_id = lead.pop("paper_id")
+        lead["source_api"] = "openalex"
+        lead["referenced_works"] = [
+            f"W{work}"
+            for work, in conn.execute(
+                "SELECT referenced_work_id FROM publication_references WHERE paper_id = ?",
+                (paper_id,),
+            )
+        ]
+        lead["topics"] = [
+            dict(topic)
+            for topic in conn.execute(
+                "SELECT term, score, domain, field, subfield FROM publication_topics WHERE paper_id = ?",
+                (paper_id,),
+            )
+        ]
+        leads[paper_id] = lead
+    written = upsert_frontier_candidates(conn, list(leads.values()))
+
+    def _vectors_and_rows() -> None:
+        for paper_id, lead in leads.items():
+            conn.execute(
+                """
+                UPDATE discovery_frontier SET (vector, vector_model) = (
+                    SELECT embedding, model FROM publication_embeddings WHERE paper_id = ? AND model = ?)
+                WHERE frontier_key = ?
+                """,
+                (paper_id, model, candidate_dedup_key(lead)),
+            )
+        conn.execute(f"DELETE FROM papers WHERE canonical_paper_id IN ({marks})", ids)
+        conn.execute(f"DELETE FROM papers WHERE id IN ({marks})", ids)
+
+    run_write_unit(conn, _vectors_and_rows, label="eval_settings.put_back_as_leads")
+    return written
 
 
 def _restore_as_of_verdicts(conn: sqlite3.Connection, hidden: set[str], cut: str) -> int:
@@ -976,6 +1128,18 @@ def run_child(spec: dict[str, Any]) -> None:
 
     # 3. Discovery quality: hide the fold, refresh the Library lens, read what it shows
     held = list(spec["held_out"])
+    # The papers to look for (the fold's targets), read while they are still papers.
+    target_ids = list(spec["targets"])
+    target_rows = {
+        r["paper_id"]: r
+        for r in conn.execute(
+            f"SELECT id AS paper_id, openalex_id, doi, title, year FROM papers WHERE id IN ({','.join('?' * len(target_ids))})",
+            target_ids,
+        )
+    }
+    missing = sorted(set(target_ids) - set(target_rows))
+    if missing:
+        raise SystemExit(f"{len(missing)} targets are not in the copy, e.g. {missing[:5]}")
     result["hidden"] = (
         run_write_unit(
             conn,
@@ -985,6 +1149,8 @@ def run_child(spec: dict[str, Any]) -> None:
         if held
         else {}
     )
+    if spec["as_leads"]:
+        result["put_back_as_leads"] = _put_back_as_leads(conn, held)
     # What the as-of cut removed beyond the targets themselves, for the report.
     result["as_of"] = (
         {
@@ -1105,22 +1271,7 @@ def run_child(spec: dict[str, Any]) -> None:
             }
             for i, r in enumerate(rows)
         ]
-    # The papers to look for (the fold's targets), counted by work.
-    target_ids = list(spec["targets"])
-    target_rows = (
-        {
-            r["paper_id"]: r
-            for r in conn.execute(
-                f"SELECT id AS paper_id, openalex_id, doi, title, year FROM papers WHERE id IN ({','.join('?' * len(target_ids))})",
-                target_ids,
-            )
-        }
-        if target_ids
-        else {}
-    )
-    missing = sorted(set(target_ids) - set(target_rows))
-    if missing:
-        raise SystemExit(f"{len(missing)} targets are not in the copy, e.g. {missing[:5]}")
+    # Counted by work.
     result["held_out"] = held_out_hits(
         [target_rows[pid] for pid in target_ids], rows, staged, lane_candidates
     )
@@ -1290,6 +1441,7 @@ def _run_one(variant: Variant, fold: int, plan: dict[str, Any], args, work: Path
         "targets": plan["targets"],
         "cut": plan["cut"],
         "edges_from": plan["edges_from"],
+        "as_leads": plan.get("as_leads", False),
         "groups": plan["groups"],
         "k": args.k,
         "result": str(run_dir / "result.json"),
@@ -1532,6 +1684,15 @@ def render_report(meta: dict[str, Any], agg: dict[str, Any]) -> str:
         out += [
             "",
             f"## Discovery quality (held-out Library papers found again in the Library lens top {k})",
+            *(
+                [
+                    "",
+                    f"Ground truth: the papers kept from the {RECENT_DAYS} days before the newest save, removed from the "
+                    "database and put back as new leads.",
+                ]
+                if meta.get("ground_truth") == "recent"
+                else []
+            ),
             "",
             f"Folds used: {len(used)} of {agg.get('folds_total', len(used))} (a fold counts when its refresh worked for every variant).",
             "Shown before their save and not looked for (hidden all the same), per fold: "
@@ -1722,10 +1883,11 @@ def main() -> None:
     )
     parser.add_argument(
         "--ground-truth",
-        choices=("library", "references"),
+        choices=("library", "references", "recent"),
         default="library",
         help="library: hidden Library papers (folds); references: the works cited in the owner's own "
-        "papers, one fold (needs --owner-author)",
+        "papers, one fold (needs --owner-author); recent: the recent papers the owner kept, put back as "
+        "new leads, one fold",
     )
     parser.add_argument(
         "--owner-author",
@@ -1756,7 +1918,11 @@ def main() -> None:
     else:
         folds = [
             screen_prior_exposure(args.db, plan)
-            for plan in holdout_folds(args.db, args.folds, args.holdout, origin=args.holdout_origin)
+            for plan in (
+                [recent_fold(args.db)]
+                if args.ground_truth == "recent"
+                else holdout_folds(args.db, args.folds, args.holdout, origin=args.holdout_origin)
+            )
         ]
         for f, plan in enumerate(folds):
             print(
