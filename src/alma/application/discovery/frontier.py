@@ -49,6 +49,9 @@ _DISCOVERY_RESULTS_PER_QUERY = 40
 # Network budgets per maintenance pass. Each is a rotating window over the whole
 # pool, never a fixed top-N (`alma.core.rotation`).
 _S2_RELATED_SEEDS = 6
+#: Papers asked of S2's recommendations for the seeds: all that one call can give.
+#: Asking 500 instead of 50 gave 373 papers a real library did not know, not 9.
+_S2_RECOMMENDED_PAPERS = 500
 #: How far back a build looks for works that cite a saved paper. Of 400 new works
 #: 17% reached OpenAlex more than 30 days after their publication, 13% more than 60.
 _CITING_WINDOW_DAYS = 60
@@ -432,7 +435,7 @@ def build_discovery_frontier(
             lambda: semantic_scholar.recommend_from_seeds(
                 list(positive.picked),
                 list(negative.picked),
-                limit=max(50, int(per_query_limit)),
+                limit=_S2_RECOMMENDED_PAPERS,
             )
         )
         if answered:
