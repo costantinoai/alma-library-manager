@@ -25,11 +25,13 @@
   const GREEN = "#4FA45E";
   const TRANSPARENT = [0, 0, 0, 0]; // [r,g,b,a] — no badge pill, just the dot
 
+  // Does this address look like a paper (a DOI or an arXiv id in the URL)?
   function hasPaper(url) {
-    if (!url || !/^https?:/i.test(url) || !A) return false;
+    if (!url || !/^https?:/i.test(url)) return false;
     return !!(A.doiFromUrl(url) || A.arxivIdFromUrl(url));
   }
 
+  // Show or clear the green dot (and the matching tooltip) on one tab.
   function setBadge(tabId, on) {
     if (tabId == null) return;
     try {
@@ -46,6 +48,7 @@
     } catch (e) { /* action API unavailable for this tab */ }
   }
 
+  // Set the dot of a tab from its current address.
   function update(tab) {
     if (tab && tab.id != null) setBadge(tab.id, hasPaper(tab.url));
   }
@@ -74,12 +77,21 @@
   // alarm, so the queue drains even if the popup is never opened (the browser
   // just has to be running while the target ALMa is up).
   async function flushOutbox() {
-    if (!S || !OB) return;
     try {
       if ((await OB.count()) === 0) return;
       await OB.flushVia(S);
-    } catch (e) { /* best effort */ }
+    } catch (err) {
+      // No page to show it on: the browser console is this script's log. The
+      // captures stay queued and the next alarm tries again.
+      console.error("ALMa connector: the offline queue could not be drained", err);
+    }
   }
+
+  // --- Page announce on the saved servers ---------------------------------
+  // The saved servers outside the standard local addresses get the announce
+  // script registered (lib/settings.js). Doing it here as well covers a
+  // connector that was just updated or whose registrations were lost.
+  S.syncAnnounce().catch((err) => console.error("ALMa connector: page announce not registered", err));
 
   const FLUSH_ALARM = "alma-outbox-flush";
   try {

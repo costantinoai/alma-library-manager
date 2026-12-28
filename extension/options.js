@@ -6,7 +6,5 @@
  */
 (function () {
   "use strict";
-  const SUI = globalThis.almaServersUI;
-  const container = document.getElementById("server-manager");
-  if (SUI && container) SUI.mount(container, { onActiveChange: function () {} });
+  globalThis.almaServersUI.mount(document.getElementById("server-manager"));
 })();

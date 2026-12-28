@@ -1,14 +1,16 @@
 /* ALMa Connector — page announce (content script).
  *
- * Injected at document_start on the ALMa web-UI origins (localhost :8000
- * Docker / :8001 dev backend / :5173 Vite). It stamps two data-attributes on
+ * Injected at document_start on the ALMa web-UI origins: the standard local
+ * ones through the manifest (localhost :8000 Docker / :8001 dev backend /
+ * :5173 Vite), and every other saved server through a registration made by
+ * lib/settings.js. It stamps two data-attributes on
  * <html> so the ALMa web app can tell — with NO network round-trip to the
  * extension — that the connector is installed and whether it is still
  * compatible with this ALMa build:
  *
  *   data-alma-connector           the connector's own version (manifest)
  *   data-alma-connector-contract  the save-contract version this connector
- *                                 was built against (see CONTRACT below)
+ *                                 was built against (lib/contract.js)
  *
  * The web app compares `contract` against the backend's CURRENT contract
  * version (GET /api/v1/extension/ping -> connector_version). A mismatch means
@@ -25,10 +27,8 @@
 
   const api = globalThis.browser || globalThis.chrome;
 
-  // The save-contract version this connector speaks. MUST stay in lockstep
-  // with the backend's CONNECTOR_API_VERSION (src/alma/api/routes/extension.py):
-  // bump BOTH together whenever the /save request or response shape changes.
-  const CONTRACT = 2;
+  // The save contract this connector speaks (lib/contract.js, loaded first).
+  const CONTRACT = globalThis.almaContract;
 
   function version() {
     try { return api.runtime.getManifest().version; }

@@ -12,10 +12,10 @@ connector sends the identifier to your local ALMa, which resolves full
 metadata via OpenAlex and saves the paper.
 
 An optional **Collection** picker files the paper into one of your ALMa
-collections at save time (or creates a new one by name). The picker only
-appears when the connected ALMa exposes `/extension/collections`; options
-the paper is already filed in are marked. Undo reverses the filing too —
-but only memberships that save created.
+collections at save time (or creates a new one by name). Options the paper
+is already filed in are marked. When the connected ALMa is too old to expose
+`/extension/collections`, the popup says so in place of the picker. Undo
+reverses the filing too — but only memberships that save created.
 
 If the paper is **already in your Library / Reading list**, the card shows
 a clear ribbon with its current rating (plus an **Open** link straight to
@@ -23,10 +23,8 @@ the paper in ALMa) and the button becomes **Update**. Right after saving,
 an **Undo** button reverses it — on the server that performed the save,
 even if you switch the connection pill afterwards.
 
-Small conveniences: the DOI / arXiv badges are **click-to-copy**;
-**Enter** triggers Save; the popup **mirrors the ALMa app's theme**
-(the light/dark/system toggle at the bottom of ALMa's sidebar — synced
-whenever an ALMa tab is open; light by default).
+Small conveniences: the DOI / arXiv badges are **click-to-copy**, and
+**Enter** triggers Save.
 
 The toolbar icon shows a **green dot** when the current page looks like a
 savable paper (URL-level detection — arXiv, DOI-in-URL, `/doi/…`,
@@ -97,9 +95,10 @@ are not shipped and do not count as a change.
 that file when it signs a new connector; do not edit it by hand, and never move
 its address: installed connectors keep asking there.
 
-**Raising the save contract** (`CONNECTOR_API_VERSION` and `CONTRACT`): the new
-connector reaches every user by itself, also those who have not updated ALMa
-yet. Keep it able to save to the previous ALMa.
+**Raising the save contract** (`CONNECTOR_API_VERSION` in the backend and the
+number in `lib/contract.js` here, always together): the new connector reaches
+every user by itself, also those who have not updated ALMa yet. Keep it able to
+save to the previous ALMa.
 
 One-time setup (kept out of the repo):
 
@@ -136,29 +135,43 @@ The connection pill (top-right of the popup) shows the active instance
 with a live status dot. **Click it** to pick a server — no typing.
 
 The connector auto-probes the standard local ports (`:8000` Docker,
-`:8001` dev) and offers any that are running (tagged **DETECTED**). If
-the saved default is offline but another instance is up, the popup
-connects to the running one for that session.
+`:8001` dev) and offers any that are running (tagged **DETECTED**). The
+active server stays the one you selected, also when it is offline: a save
+made then is queued for that instance, never sent to another ALMa that
+happens to be up. When ALMa answers but refuses the API key, the popup says
+that, not "is ALMa running?". When ALMa and the connector do not speak the
+same save contract, only **Add** is offered and the popup says which of the
+two to update.
 
 The gear opens an in-popup **Servers** panel (also at `about:addons` →
 Preferences) to make a server active, **Add** a detected one, **Add a
 server** by URL (with an optional `API_KEY` sent as `X-API-Key`; non-local
 hosts prompt for permission once), **Remove**, or **Recheck**. Stored
-locally in your browser.
+locally in your browser. On a server you added, the connector also announces
+itself to the ALMa web app served there, as it does on the local ports, so
+ALMa can tell you when one of the two needs an update.
 
 The same panel shows the **Offline queue**: captures saved while their
 target ALMa was down, each bound to the intended instance. You can
-**Sync now**, discard individual captures, and see held conflicts
-("different DB") with the reason — queued work is never an invisible
-background state.
+**Sync now**, discard individual captures, and see held captures with the
+reason: "different DB" (the address now serves another database, or an
+ALMa too old to say which database it is) and
+"refused" (ALMa answered that the capture can never be saved as it is, so
+it is not sent again). Queued work is never an invisible background state.
 
 ## Tests
 
-- **Identification logic** (no browser needed):
-  `node test/extract.test.js`
-- **Offline UI render** (needs a browser engine): open
-  `test/popup-render.html` in any browser to see the popup with mocked
-  data and exercise the states — no extension APIs required.
+- **Identification, offline queue and settings** (no browser needed):
+  `npm test` here runs the three `test/*.test.js` files. The backend
+  suite runs them too (`tests/test_connector_release.py`), so a release
+  cannot ship a connector that fails them.
+- **The popup, driven in a browser engine**: `npm run e2e:connector` in
+  `frontend/` opens the real `popup.html` with a stand-in for the browser
+  API and for ALMa's answers (`test/mock-browser.js`), and checks what it
+  shows when ALMa is up, slow, down, older than the connector, refuses
+  the API key or refuses the save, and what the Servers panel does when a
+  server is added. It needs no running ALMa and writes screenshots to
+  `$SHOTS_DIR`: look at them.
 - **Backend endpoint**: `tests/test_extension_save.py` in the repo root
   (run with the project's test env).
 
@@ -176,16 +189,27 @@ background state.
 
 ```
 extension/
-  manifest.json      MV3 manifest (action popup, activeTab + scripting + storage)
+  manifest.json      MV3 manifest (action popup; activeTab, alarms, scripting,
+                       storage, tabs)
   popup.html/.css/.js  the toolbar popup (detect → choose → save + Servers panel)
   options.html/.css/.js  full-window server manager (about:addons → Preferences)
   background.js      toolbar green-dot badge (URL-level paper detection per tab)
+                       and the periodic drain of the offline queue
   content.js         announces the connector to the ALMa web app at startup
                        (stamps version + save-contract on the page for detection)
+  lib/contract.js    the save-contract number (read by popup.js and content.js)
+  lib/dom.js         DOM helpers shared by the popup and the server manager
   lib/extract.js     paper-identification logic (page + PDF) — shared, testable
-  lib/settings.js    persisted server list + /ping probing + permissions (shared)
+  lib/settings.js    saved servers, the handshake, permissions, and the one
+                       function that sends a request to ALMa (shared)
+  lib/outbox.js      the offline queue and its instance-checked delivery
   lib/servers-ui.js  server-manager component used by popup panel + options (shared)
   icons/alma.svg     toolbar / add-on icon
-  test/extract.test.js     Node unit tests for extract.js
-  test/popup-render.html   offline popup render harness (mocked APIs)
+  release.sh         the connector's part of a release (plan, sign, offer)
+  test/extract.test.js     Node tests for extract.js
+  test/outbox.test.js      Node tests for outbox.js
+  test/settings.test.js    Node tests for settings.js
+  test/mock-browser.js     stand-in for the browser API and ALMa, used by
+                             frontend/e2e/connector-popup.spec.mjs, which
+                             drives the real popup.html
 ```

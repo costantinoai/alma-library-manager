@@ -15745,7 +15745,7 @@
           "extension"
         ],
         "summary": "List collections for the connector's picker (read-only)",
-        "description": "Compact collection list (id / name / saved-paper count) so the popup can offer 'Add to collection' at save time. Pure read. Connectors detect an older ALMa without this endpoint by the 404 and simply hide the picker.",
+        "description": "Compact collection list (id / name / saved-paper count) so the popup can offer 'Add to collection' at save time. Pure read. Connectors detect an older ALMa without this endpoint by the 404 and say that this ALMa cannot file papers yet.",
         "operationId": "list_collections_for_extension_api_v1_extension_collections_get",
         "security": [
           {
@@ -22113,6 +22113,11 @@
           "paper_id": {
             "type": "string",
             "title": "Paper Id"
+          },
+          "action": {
+            "type": "string",
+            "title": "Action",
+            "default": "add"
           },
           "prior": {
             "anyOf": [
