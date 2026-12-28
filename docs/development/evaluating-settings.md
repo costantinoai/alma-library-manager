@@ -77,6 +77,25 @@ your own papers and the cited works already in your Library are hidden first, so
 neither a saved verdict nor a reference list points Discovery at the answer.
 `--owner-author` is repeatable, for an author with more than one OpenAlex id.
 
+Both of these hold mostly old papers, which stay in the corpus with their
+citations. The third asks whether the deck finds **recent** papers:
+
+```bash
+.venv/bin/python scripts/eval_settings.py \
+  --db <backup>/scholar.db --variants my_variants.toml --out <dir> \
+  --ground-truth recent
+```
+
+One fold: the papers you kept from the last year are removed from the copy and
+put back as new leads, known only by their text, authors, vector and reference
+list, among the leads the database holds. Use a backup with a well-filled
+frontier. Papers that Discovery showed you are left out, but some of the others
+you met in the Feed or in Find & add, so this measure depends partly on what ALMa
+showed. With some 50 papers it separates only large differences.
+
+A run refuses a copy whose stored state may carry a hidden verdict. The
+transforms `drop_preference_accumulator` and `drop_calibration` clear that state.
+
 The report is `<out>/report.md`; `<out>/results.json` holds every run, including
 the full outcome evaluation and each held-out paper's rank.
 
