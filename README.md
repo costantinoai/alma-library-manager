@@ -12,6 +12,8 @@ Follow the researchers, topics and journals that matter to you. Save interesting
 
 **[Quick start](#quick-start) · [See it in action](#see-alma-in-action) · [Documentation](https://costantinoai.github.io/alma-library-manager/) · [Latest release](https://github.com/costantinoai/alma-library-manager/releases/latest)**
 
+https://github.com/user-attachments/assets/d3f62a99-2281-4112-bd32-519cac70a42c
+
 > [!NOTE]
 > **ALMa is in early preview!** The main workflows work end to end, and a guided tour helps you get started. There are still some rough edges. Feedback and hands-on testing are very welcome.
 
