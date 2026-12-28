@@ -155,21 +155,16 @@ identifier to a `paperId` with an extra request.
   `from=recent` (empty for older seeds) and a hard **400** on `from=all-cs`.
   An endpoint can look field-compatible right up until it starts returning
   results.
-* **Bulk search is two-step (bulk → batch)**: bulk cannot return `tldr` or the
-  SPECTER2 vector, so ALMa requests the bulk-supported subset for breadth,
-  reranks locally, then issues a single `/paper/batch` to hydrate only the
-  slice it keeps.
+* **Bulk search serves the Feed's rule and topic monitors**
+  (`semantic_scholar.search_new_papers`): one request with the rule in S2's
+  syntax (`+` for AND, `|` for OR, "phrases") and `publicationDateOrYear=<date>:`
+  answers with up to 1 000 papers. The rows carry no `tldr` and no SPECTER2
+  vector; the hydration sweep adds them for the papers that are kept.
 * **Bulk has no relevance ordering.** Its `sort` accepts only `paperId`,
   `publicationDate` and `citationCount`, and **defaults to `paperId:asc`** — a
-  sha hash. Left at the default this lane returned the 1 000 lowest-paperId
-  matches out of millions, deterministically, so a keyword monitor surfaced the
-  same papers forever. ALMa now sends `sort=publicationDate:desc` (the pool
-  means "newest matching work") and reconstructs relevance locally with
-  `core.scoring_math.query_match_score`. Note the spec's caveat: records with an
-  undefined sort value sort **last**, so date-less papers fall outside the
-  1 000-row window — accepted for this recent-ingestion lane only.
-* **`year` is pushed server-side** (`year=2020-`). It used to be filtered in
-  Python after downloading all 1 000 rows.
+  sha hash, so an answer cut at 1 000 would be a random one. ALMa sends
+  `sort=publicationDate:desc`: the rows cut are the oldest, and the cut is
+  logged. Records without a date sort last.
 * **API key — strongly recommended**: set `SEMANTIC_SCHOLAR_API_KEY`
   (free at semanticscholar.org/product/api), in `.env` or via
   **Settings → Connections → Semantic Scholar**. Without one you share

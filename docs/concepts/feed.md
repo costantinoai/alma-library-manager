@@ -20,8 +20,8 @@ paper that's new to ALMa. The monitor types:
 | Monitor | Source |
 |---|---|
 | **Author monitor** | A followed author publishes a new work (OpenAlex). |
-| **Topic monitor** | OpenAlex returns a new work matching a topic / concept query. |
-| **Query monitor** | A free-text query against OpenAlex search returns a new work. |
+| **Topic monitor** | A new work whose title, abstract or OpenAlex topic matches the topic, in any enabled source. |
+| **Query monitor** | A new work whose title or abstract matches your rule (`AND`, `OR`, `NOT`, "phrases"), in any enabled source. |
 | **Journal monitor** | A new work is published in a followed journal — matched by exact OpenAlex **source id** (see below), not a name search. |
 
 A book chapter (OpenAlex type `book-chapter`) never becomes a Feed item: the
@@ -34,6 +34,13 @@ Journal monitors are noisy by nature (a busy venue publishes constantly),
 so they live on their **own Feed surface** — the **Journals** tab — instead
 of mixing into the author/topic/keyword **Inbox**. See
 [Journal (venue) monitors](#journal-venue-monitors).
+
+A topic or query monitor asks each source for **everything** published since 60
+days before its last successful check, in the source's own search syntax, and
+skips what the Feed already has. Words match exactly: `representation` does not
+find "representations". Crossref cannot combine words, so it gives its 200 best
+matches of that period. bioRxiv is searched through Europe PMC, which has a
+preprint about a week after it is posted.
 
 Monitors run on a schedule (default: every few hours) via the
 APScheduler background loop. You can also trigger them manually from
