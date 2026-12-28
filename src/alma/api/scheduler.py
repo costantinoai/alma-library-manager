@@ -51,6 +51,7 @@ from apscheduler.triggers.interval import IntervalTrigger
 
 from alma.core.concurrency import enter_job_fanout
 from alma.core.db_write import save_stray_write, write_section
+from alma.core.make_way import refresh_running
 from alma.core.operations.batch_outcome import settle_batch_fields
 from alma.core.redaction import redact_sensitive_data, redact_sensitive_text
 from alma.core.sql_helpers import is_missing_table
@@ -2564,6 +2565,8 @@ def refresh_author_suggestions_periodic() -> None:
 
 
 @scheduled_network_job("discovery.refresh_periodic")
+# One refresh for the background work that makes way: it waits for the last lens.
+@refresh_running()
 def refresh_recommendations_periodic() -> None:
     """Periodically refresh discovery recommendations via the lens system.
 

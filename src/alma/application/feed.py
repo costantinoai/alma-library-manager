@@ -1739,6 +1739,9 @@ def score_feed_items(
         else None
     )
 
+    # Every saved paper's vector: a paper is close when it is near some of them.
+    saved_vectors = sim_module.load_saved_vectors(positive_pubs, db)
+
     # ── Texts for lexical fallback, and their profile built once ──
     positive_texts = [sim_module.build_similarity_text(p, conn=db) for p in positive_pubs]
     positive_texts = [text for text in positive_texts if text] or None
@@ -1819,6 +1822,7 @@ def score_feed_items(
                     conn=db,
                     settings=settings,
                     candidate_embedding=candidate_embeddings.get(str(fr["id"])),
+                    saved_vectors=saved_vectors,
                     calibration=calibration,
                     lexical_profile=lexical_profile,
                 )

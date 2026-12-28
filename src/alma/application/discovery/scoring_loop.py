@@ -54,7 +54,7 @@ class ScoringContext:
     negative_centroid: Any
     positive_texts: Any
     negative_texts: Any
-    positive_example_embeddings: Any
+    saved_vectors: Any
     negative_example_embeddings: Any
     candidate_text_map: dict
     candidate_embedding_map: dict
@@ -72,7 +72,7 @@ class ScoringAggregates:
     signal_value_sums: dict
     text_mode_counts: dict
     raw_semantic_scores: list
-    raw_semantic_exemplar_scores: list
+    raw_semantic_nearest_scores: list
     raw_semantic_support_scores: list
     raw_lexical_scores: list
     raw_lexical_word_scores: list
@@ -103,7 +103,7 @@ def score_candidates(merged: dict, ctx: ScoringContext) -> ScoringAggregates:
     signal_value_sums = {name: 0.0 for name in signal_names}
     text_mode_counts: dict[str, int] = {}
     raw_semantic_scores: list[float] = []
-    raw_semantic_exemplar_scores: list[float] = []
+    raw_semantic_nearest_scores: list[float] = []
     raw_semantic_support_scores: list[float] = []
     raw_lexical_scores: list[float] = []
     raw_lexical_word_scores: list[float] = []
@@ -123,16 +123,8 @@ def score_candidates(merged: dict, ctx: ScoringContext) -> ScoringAggregates:
         raw_source_relevance = min(1.0, candidate["score"] / 100.0)
         candidate["source_relevance"] = raw_source_relevance
         citation_fabric = dict(citation_fabric_map.get(key) or {})
-        # Frontier/reference retrieval knows exact local overlap even before a
-        # lead is promoted into `papers`. Preserve that graph signal instead of
-        # zeroing it merely because citation_fabric's paper-id join cannot see
-        # frontier rows yet.
-        coupling_count = int(candidate.get("coupling_count") or 0)
-        if coupling_count > 0 and not citation_fabric.get("coupling_count"):
-            citation_fabric["coupling_count"] = coupling_count
-            citation_fabric["coupling_strength"] = 1.0 - math.exp(
-                -coupling_count / 3.0
-            )
+        # The graph lane counts co-citation over the lens's own seeds; it stands in
+        # where the fabric found none.
         cocitation_count = int(candidate.get("cocitation_count") or 0)
         if cocitation_count > 0 and not citation_fabric.get("cocitation_count"):
             citation_fabric["cocitation_count"] = cocitation_count
@@ -146,16 +138,19 @@ def score_candidates(merged: dict, ctx: ScoringContext) -> ScoringAggregates:
             and "seed_support_count" not in citation_fabric
         ):
             citation_fabric["seed_support_count"] = int(candidate.get("seed_overlap") or 0)
-        candidate["citation_fabric_available"] = bool(citation_fabric)
         breakdown = measure_candidate(
-            candidate, profile,
-            ctx.positive_centroid, ctx.negative_centroid,
-            ctx.positive_texts, ctx.negative_texts,
-            db, scoring_settings,
+            candidate,
+            profile,
+            ctx.positive_centroid,
+            ctx.negative_centroid,
+            ctx.positive_texts,
+            ctx.negative_texts,
+            db,
+            scoring_settings,
             candidate_text=candidate_text_map.get(key),
             candidate_embedding=candidate_embedding_map.get(key),
             lexical_profile=ctx.lexical_profile,
-            positive_example_embeddings=ctx.positive_example_embeddings,
+            saved_vectors=ctx.saved_vectors,
             negative_example_embeddings=ctx.negative_example_embeddings,
             precomputed_lexical_details=ctx.precomputed_lexical_map.get(key),
             preloaded_preference_profile=ctx.preloaded_preference_profile,
@@ -232,7 +227,9 @@ def score_candidates(merged: dict, ctx: ScoringContext) -> ScoringAggregates:
         except (TypeError, ValueError):
             pass
         try:
-            raw_semantic_exemplar_scores.append(float(breakdown.get("semantic_similarity_exemplar_raw") or 0.0))
+            raw_semantic_nearest_scores.append(
+                float(breakdown.get("semantic_similarity_nearest_raw") or 0.0)
+            )
         except (TypeError, ValueError):
             pass
         try:
@@ -273,7 +270,7 @@ def score_candidates(merged: dict, ctx: ScoringContext) -> ScoringAggregates:
         signal_value_sums=signal_value_sums,
         text_mode_counts=text_mode_counts,
         raw_semantic_scores=raw_semantic_scores,
-        raw_semantic_exemplar_scores=raw_semantic_exemplar_scores,
+        raw_semantic_nearest_scores=raw_semantic_nearest_scores,
         raw_semantic_support_scores=raw_semantic_support_scores,
         raw_lexical_scores=raw_lexical_scores,
         raw_lexical_word_scores=raw_lexical_word_scores,

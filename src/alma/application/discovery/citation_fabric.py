@@ -14,6 +14,12 @@ scoring context:
   *directly* (distinct first-class seeds with a stored reference to it). Only
   set when it can be observed: the candidate has an OpenAlex work id and at
   least one seed has a stored reference list; then 0 is a known zero.
+- **cites_count** — how many high-signal papers the candidate cites itself. The
+  one citation fact a new paper has on its first day. Only set when the
+  candidate's reference list is known.
+
+A lead that is no local paper yet brings its own work id and reference list, so
+it is measured the same way.
 
 Each raw count ``n`` is squashed to ``[0, 1)`` by ``n / (n + k)`` — a soft,
 run-size-independent saturation (0 → 0, k → 0.5, ∞ → 1) rather than an
@@ -30,10 +36,11 @@ from __future__ import annotations
 
 import sqlite3
 from collections import Counter, defaultdict
+from collections.abc import Iterable
 from typing import Any
 
 from alma.core.sql_helpers import is_missing_table, standalone_citer_sql
-from alma.core.utils import chunked
+from alma.core.utils import bare_openalex_work_id, chunked
 
 
 def _refs_by_paper(
@@ -95,6 +102,12 @@ def _work_ids(db: sqlite3.Connection, paper_ids: list[str]) -> dict[str, str]:
     return out
 
 
+def _numeric_works(works: Iterable[str | None]) -> set[str]:
+    """OpenAlex work ids (``W123`` or their URL) without the prefix, as the references table stores them."""
+    bare = (bare_openalex_work_id(work or "") for work in works)
+    return {work[1:] for work in bare if work[1:].isdigit()}
+
+
 def _citers_of(
     db: sqlite3.Connection, work_ids: list[str]
 ) -> dict[str, set[str]]:
@@ -145,6 +158,7 @@ def build_citation_fabric_maps(
     candidate_paper_ids: dict[str, str],
     positive_ids: list[str],
     *,
+    leads: dict[str, dict] | None = None,
     title_lookup: dict[str, str] | None = None,
     coupling_saturation: float = 3.0,
     cocitation_saturation: float = 2.0,
@@ -152,10 +166,13 @@ def build_citation_fabric_maps(
     """Return ``{scoring_key: {coupling_strength, cocitation_strength,
     coupling_count, cocitation_count, coupling_partner_id,
     cocitation_partner_id, coupling_partner_title, cocitation_partner_title}}``
-    for every candidate that resolves to a local paper, plus ``seed_support_count``
-    when seed support is observable for it (see the module docstring).
+    for every candidate that resolves to a local paper and every lead, plus
+    ``seed_support_count`` and ``cites_count`` when they are observable for it
+    (see the module docstring).
 
-    ``candidate_paper_ids`` maps a scoring key → local paper id; ``positive_ids``
+    ``candidate_paper_ids`` maps a scoring key → local paper id; ``leads`` maps
+    the scoring key of a candidate without one → the lead, whose ``openalex_id``
+    and ``referenced_works`` stand in for the stored rows; ``positive_ids``
     is the high-signal (loved / saved) paper-id set. ``title_lookup`` (paper id →
     title) resolves the best-matching partner's title for the evidence string —
     single-owner here, so the UI never has to look it up. Returns ``{}`` when
@@ -163,24 +180,30 @@ def build_citation_fabric_maps(
     read failure raises.
     """
     titles = title_lookup or {}
-    if not candidate_paper_ids or not positive_ids:
+    leads = leads or {}
+    if not (candidate_paper_ids or leads) or not positive_ids:
         return {}
 
     pos_ids = [p for p in dict.fromkeys(positive_ids) if p]
     cand_pids = list(dict.fromkeys(candidate_paper_ids.values()))
-    if not pos_ids or not cand_pids:
+    if not pos_ids:
         return {}
 
     try:
         # --- Coupling: shared referenced works (candidate ∩ each positive) ---
         pos_refs = _refs_by_paper(db, pos_ids)          # positive pid → refs
         cand_refs = _refs_by_paper(db, cand_pids)       # candidate pid → refs
+        cand_refs |= {
+            key: _numeric_works(lead.get("referenced_works") or []) for key, lead in leads.items()
+        }
         pos_refs_all: set[str] = set()
         for s in pos_refs.values():
             pos_refs_all |= s
 
         # --- Co-citation: shared citers (papers citing candidate + a positive) ---
         cand_work = _work_ids(db, cand_pids)            # candidate pid → work id
+        for key, lead in leads.items():
+            cand_work.update({key: work for work in _numeric_works([lead.get("openalex_id")])})
         pos_work = _work_ids(db, pos_ids)               # positive pid → work id
         work_to_pos: dict[str, str] = {w: p for p, w in pos_work.items()}
         pos_citers = _citers_of(db, list(pos_work.values()))  # pos work → citers
@@ -202,9 +225,10 @@ def build_citation_fabric_maps(
             return {}
         raise
 
-    # Per distinct candidate paper id → feature dict.
+    # Per distinct candidate (local paper id, or the scoring key of a lead) → feature dict.
+    pos_works = set(pos_work.values())
     per_pid: dict[str, dict[str, Any]] = {}
-    for pid in cand_pids:
+    for pid in [*cand_pids, *leads]:
         # Coupling count + best-matching positive paper.
         my_refs = cand_refs.get(pid, set())
         coupling_count = 0
@@ -240,29 +264,33 @@ def build_citation_fabric_maps(
         if work and seed_refs:
             seed_support["seed_support_count"] = _seed_support(seed_refs, work, own_id=pid)
 
-        per_pid[pid] = {
-            **seed_support,
-            "coupling_count": coupling_count,
-            "cocitation_count": cocite_count,
-            "coupling_strength": (
-                coupling_count / (coupling_count + coupling_saturation)
-                if coupling_count
-                else 0.0
-            ),
-            "cocitation_strength": (
-                cocite_count / (cocite_count + cocitation_saturation)
-                if cocite_count
-                else 0.0
-            ),
-            "coupling_partner_id": coupling_partner,
-            "cocitation_partner_id": cocite_partner,
-            "coupling_partner_title": titles.get(coupling_partner) if coupling_partner else None,
-            "cocitation_partner_title": titles.get(cocite_partner) if cocite_partner else None,
-        }
+        # What the candidate cites itself, observable only with its reference list.
+        cites = {"cites_count": len(my_refs & (pos_works - {work}))} if my_refs else {}
+
+        # Each count only where it can be observed: shared references with the
+        # reference list, co-citation with a work id. Absent is unknown, not zero.
+        features: dict[str, Any] = {**seed_support, **cites}
+        if my_refs:
+            features |= {
+                "coupling_count": coupling_count,
+                "coupling_strength": coupling_count / (coupling_count + coupling_saturation),
+                "coupling_partner_id": coupling_partner,
+                "coupling_partner_title": (
+                    titles.get(coupling_partner) if coupling_partner else None
+                ),
+            }
+        if work:
+            features |= {
+                "cocitation_count": cocite_count,
+                "cocitation_strength": cocite_count / (cocite_count + cocitation_saturation),
+                "cocitation_partner_id": cocite_partner,
+                "cocitation_partner_title": titles.get(cocite_partner) if cocite_partner else None,
+            }
+        per_pid[pid] = features
 
     # Fan out per-pid results to every scoring key that resolved to that pid.
     return {
         key: per_pid[pid]
-        for key, pid in candidate_paper_ids.items()
+        for key, pid in {**candidate_paper_ids, **{key: key for key in leads}}.items()
         if pid in per_pid
     }

@@ -87,7 +87,12 @@ from .features import build_feature_snapshot
 # Preference maps, citation fabric and graph walks; a v15-v17 score of a branch
 # candidate (measured against its branch's own seeds and verdicts) is not
 # comparable with a v18 one.
-RANKER_VERSION = "discovery-v18-lens-wide-taste"
+# v19: the Semantic family reads a paper's similarity to its ten nearest saved
+# papers, not to the Library average or to twelve sampled exemplars: in a deck's
+# range the old reading moved a score by one point of its 42. The citation graph
+# group gains "cites your library papers", and shared references are counted for
+# leads from their own reference list (a lead's citer count stood in for them).
+RANKER_VERSION = "discovery-v19-nearest-saved"
 
 # Bounded post-family penalty. Retraction is a verified lifecycle fact, not
 # missingness, so it sits outside the families where no signal can hide it.
@@ -201,16 +206,21 @@ FAMILY_SPECS: tuple[FamilySpec, ...] = (
         prior_mean=0.452,
         weight_share=TEXT_SIMILARITY_SEMANTIC_SHARE,
         atoms=(
-            Atom("semantic_similarity_centroid_raw", "Library centroid", 1.0, "max", "positive", curve="similarity"),
-            Atom("semantic_similarity_exemplar_raw", "Closest exemplar", 1.0, "max", "positive", curve="similarity"),
-            # `semantic_similarity_support_raw` used to sit in this group as a
-            # third competitor. It is defined as `min(centroid, exemplar)`
-            # (`similarity.py`), so in a group that pays the MAXIMUM it could
-            # never win — not on this corpus, but arithmetically, always. It
-            # won 0 of 138 measured papers and dropping it moved no score by
-            # any amount. It stays recorded as a diagnostic (the two views
-            # agreeing is worth seeing) and out of the arithmetic.
-            Atom("semantic_similarity_negative_raw", "Similarity to passed-on papers", 0.5, "penalty", curve="similarity"),
+            Atom(
+                "semantic_similarity_nearest_raw",
+                "Your nearest saved papers",
+                1.0,
+                "max",
+                "positive",
+                curve="similarity",
+            ),
+            Atom(
+                "semantic_similarity_negative_raw",
+                "Similarity to passed-on papers",
+                0.5,
+                "penalty",
+                curve="similarity",
+            ),
         ),
     ),
     FamilySpec(
@@ -242,7 +252,13 @@ FAMILY_SPECS: tuple[FamilySpec, ...] = (
             Atom("lexical_similarity_word_raw", "Word overlap", 0.45, curve="lexical"),
             Atom("lexical_similarity_char_raw", "Character n-grams", 0.35, curve="lexical"),
             Atom("lexical_similarity_term_raw", "Key terms", 0.20, curve="lexical"),
-            Atom("lexical_similarity_negative_penalty", "Overlap with passed-on papers", 0.5, "penalty", curve="lexical"),
+            Atom(
+                "lexical_similarity_negative_penalty",
+                "Overlap with passed-on papers",
+                0.5,
+                "penalty",
+                curve="lexical",
+            ),
         ),
     ),
     FamilySpec(
@@ -276,6 +292,7 @@ FAMILY_SPECS: tuple[FamilySpec, ...] = (
             Atom("coupling_strength", "Shared references with your library", 0.20, "max", "graph"),
             Atom("cocitation_strength", "Cited alongside your library", 0.20, "max", "graph"),
             Atom("seed_support", "Cited by your library papers", 0.20, "max", "graph"),
+            Atom("cites_library", "Cites your library papers", 0.20, "max", "graph"),
             Atom("ppr_library_raw", "Graph proximity to library", 0.20, "max", "ppr"),
             Atom("ppr_loved_raw", "Graph proximity to loved papers", 0.20, "max", "ppr"),
         ),

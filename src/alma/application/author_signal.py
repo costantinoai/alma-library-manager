@@ -48,6 +48,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 
 from alma.application.signal_projection import cached_projected_feedback_profile
+from alma.core import make_way
 from alma.core.scoring_math import clamp
 from alma.core.sql_helpers import (
     cached_taste_value,
@@ -882,30 +883,20 @@ def warm_taste_caches(db: sqlite3.Connection, *, author_suggestion_limit: int | 
        begins cold and the TTL expires them; built cold inside a lens refresh
        they took 78.6 s on a Raspberry Pi (Pi run 3, 2026-11-08).
 
+    It makes way for a lens refresh (``core.make_way``): between two values it
+    may stop and start again after it, and a value is kept once built.
+
     Returns the periodic envelope's outcome: ``noop`` when nothing needed a
     rebuild, ``completed`` with how many values were rebuilt and the seconds.
     """
+
     import time
 
-    from alma.application.signal_projection import cached_projected_paper_signals
     from alma.core.derived_cache import DERIVED
 
     before = DERIVED.builds
     started = time.perf_counter()
-    # Strict: this IS the background rebuild, so a value older than the corpus
-    # is rebuilt here, never served back.
-    with DERIVED.strict():
-        build_discovery_author_affinity(db)
-        cached_projected_paper_signals(db)
-        # The graph lane's PPR walks (one cached walk serves every lens).
-        from alma.application.discovery.ppr import compute_ppr_variants
-
-        compute_ppr_variants(db)
-        if author_suggestion_limit:
-            from alma.application.authors import list_author_suggestions
-
-            list_author_suggestions(db, limit=author_suggestion_limit)
-    DERIVED.rebuild_pending(db)
+    make_way.run_making_way(lambda: _rebuild_taste_values(db, author_suggestion_limit))
     rebuilt = DERIVED.builds - before
     seconds = round(time.perf_counter() - started, 1)
     if rebuilt <= 0:
@@ -915,6 +906,31 @@ def warm_taste_caches(db: sqlite3.Connection, *, author_suggestion_limit: int | 
         "message": f"Taste caches rebuilt ({rebuilt}) in {seconds} s",
         "result": {"rebuilt": rebuilt, "seconds": seconds},
     }
+
+
+def _rebuild_taste_values(db: sqlite3.Connection, author_suggestion_limit: int | None) -> None:
+    """Rebuild every stale value of :func:`warm_taste_caches`, one after the other."""
+    from alma.application.signal_projection import cached_projected_paper_signals
+    from alma.core.derived_cache import DERIVED
+
+    # Strict: this IS the background rebuild, so a value older than the corpus
+    # is rebuilt here, never served back.
+    with DERIVED.strict():
+        make_way.stop_point()
+        build_discovery_author_affinity(db)
+        make_way.stop_point()
+        cached_projected_paper_signals(db)
+        # The graph lane's PPR walks (one cached walk serves every lens).
+        from alma.application.discovery.ppr import compute_ppr_variants
+
+        make_way.stop_point()
+        compute_ppr_variants(db)
+        make_way.stop_point()
+        if author_suggestion_limit:
+            from alma.application.authors import list_author_suggestions
+
+            list_author_suggestions(db, limit=author_suggestion_limit)
+    DERIVED.rebuild_pending(db)
 
 
 def _affinity_from_context(ctx: AuthorSignalContext) -> dict[str, float]:

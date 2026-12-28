@@ -982,8 +982,8 @@ def _stored_frontier_vector(row: sqlite3.Row) -> Any | None:
         return None
 
 
-def load_frontier_vectors(db: sqlite3.Connection, *, model: str) -> list[tuple[str, Any]]:
-    """The key and vector of every live lead in exactly one embedding space.
+def load_frontier_vectors(db: sqlite3.Connection, *, model: str) -> list[tuple[str, Any, str]]:
+    """Key, vector and publication date of every live lead in exactly one embedding space.
 
     Only the vectors: a search compares them all and shows a few, whose full
     leads `load_frontier_candidates` reads back. Decoding every lead with its
@@ -992,7 +992,8 @@ def load_frontier_vectors(db: sqlite3.Connection, *, model: str) -> list[tuple[s
 
     rows = db.execute(
         """
-        SELECT frontier_key, vector
+        SELECT frontier_key, vector,
+               CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.publication_date') END AS published
         FROM discovery_frontier
         WHERE vector IS NOT NULL
           AND vector_model = ?
@@ -1000,8 +1001,35 @@ def load_frontier_vectors(db: sqlite3.Connection, *, model: str) -> list[tuple[s
         """,
         (model, utcnow().isoformat()),
     )
-    vectors = ((str(row["frontier_key"]), _stored_frontier_vector(row)) for row in rows)
-    return [(key, vector) for key, vector in vectors if vector is not None]
+    leads = (
+        (str(row["frontier_key"]), _stored_frontier_vector(row), str(row["published"] or ""))
+        for row in rows
+    )
+    return [lead for lead in leads if lead[1] is not None]
+
+
+def new_lead_references(db: sqlite3.Connection, *, published_since: str) -> dict[str, list[str]]:
+    """Key and reference list (OpenAlex work ids) of the live leads published since a date.
+
+    A lead without a stored list has an empty one. A lead without a publication
+    date is not known to be new and is left out.
+    """
+    rows = db.execute(
+        """
+        SELECT frontier_key, json_extract(metadata, '$.referenced_works') AS works
+        FROM discovery_frontier
+        WHERE (expires_at IS NULL OR expires_at > ?)
+          AND json_valid(metadata)
+          AND json_extract(metadata, '$.publication_date') >= ?
+        """,
+        (utcnow().isoformat(), published_since),
+    )
+    return {
+        str(row["frontier_key"]): [
+            bare_openalex_work_id(work) for work in json.loads(row["works"] or "[]")
+        ]
+        for row in rows
+    }
 
 
 def _live_lead_rows(
@@ -1042,7 +1070,7 @@ def iter_frontier_candidates(
         db,
         frontier_keys,
         columns="""frontier_key, title, authors, doi, openalex_id, s2_id, year,
-                   venue, cited_by_count, coupling_count, metadata,
+                   venue, cited_by_count, metadata,
                    field_provenance, vector, vector_model""",
     )
     for row in rows:
@@ -1066,7 +1094,6 @@ def iter_frontier_candidates(
                 "year": row["year"],
                 "journal": row["venue"] or "",
                 "cited_by_count": row["cited_by_count"] or 0,
-                "coupling_count": row["coupling_count"] or 0,
                 "frontier_key": row["frontier_key"],
                 "field_provenance": (
                     field_provenance if isinstance(field_provenance, dict) else {}

@@ -72,7 +72,7 @@ _MERGED_FIELDS = (
     "field_provenance",
     "taste_strength",
     "negative_pref_penalty",
-    # Personalised-PageRank proximity and the coupling/co-citation counts the
+    # Personalised-PageRank proximity and the co-citation and seed counts the
     # graph lane computes. They were absent until 2026-09-06, so the lane's
     # walks were run, attached to its candidates, and then dropped HERE — the
     # two `ppr_*` ranker atoms were unavailable on 100% of 2290 measured
@@ -80,7 +80,6 @@ _MERGED_FIELDS = (
     # `tests/test_ranking_inputs_fire.py` now fails if one does not.
     "ppr_library",
     "ppr_loved",
-    "coupling_count",
     "cocitation_count",
     "seed_overlap",
     "reference_support_count",
@@ -290,11 +289,10 @@ def _merge_channel_candidates(
                 sum(sorted(values, reverse=True)[:4])
                 for values in retrievers.values()
             ]
-            # Mean across retrievers prevents a family with more configured
-            # APIs from receiving a structural advantage.
-            family_evidence.setdefault(family, {})[key] = (
-                sum(retriever_scores) / max(1, len(retriever_scores))
-            )
+            # The best retriever speaks for the family: a sum would favour a
+            # family with more retrievers, and a mean would put a paper two of
+            # them found behind one that only the better of them found.
+            family_evidence.setdefault(family, {})[key] = max(retriever_scores)
 
     # Level 2: rank candidates inside each family, then fuse family ranks.
     # This makes lexical/vector/graph/external comparable despite incompatible

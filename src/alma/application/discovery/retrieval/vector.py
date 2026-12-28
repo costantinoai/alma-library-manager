@@ -38,7 +38,7 @@ from alma.discovery import similarity as sim_module
 from ..branch_attribution import branch_can_retrieve
 from ..frontier import load_frontier_candidates, load_frontier_vectors
 from ..seed_profile import fetch_seed_embedding_vectors
-from ._common import FAMILY_SEMANTIC, attach_hits
+from ._common import FAMILY_SEMANTIC, attach_hits, new_paper_cutoff
 
 try:
     import numpy as np
@@ -84,12 +84,15 @@ class _VectorPool:
         ``rows``), then ``frontier:<key>`` for each frontier row.
     frontier : numpy.ndarray or None
         Float32 unit vectors of the frontier rows, or None without any.
+    is_new : numpy.ndarray
+        Per pool position, whether the paper was published since `new_paper_cutoff`.
     """
 
     buffer: Any
     rows: Any
     keys: tuple[str, ...]
     frontier: Any
+    is_new: Any
 
 
 def _retrieve_vector_channel(
@@ -122,28 +125,55 @@ def _retrieve_vector_channel(
     if pool is None:
         return []
 
+    # Score every pool row against every centroid once; both rankings read it.
+    scores = _score_pool(pool, [centroid for _branch_id, centroid in centroids])
+    probing = {str(branch["id"]) for branch in resolved_branches or [] if branch.get("is_probing")}
+    branch_ids = [branch_id for branch_id, _centroid in centroids]
+    nearest = _nearest_to_branches(
+        db, pool, scores, branch_ids, probing, retriever_id="vector:branch_centroid", limit=limit
+    )
+    # New papers among themselves, with their own budget (`NEW_PAPER_DAYS`).
+    new_only = [np.where(pool.is_new, row, -np.inf) for row in scores]
+    nearest_new = _nearest_to_branches(
+        db, pool, new_only, branch_ids, probing, retriever_id="vector:new_papers", limit=limit
+    )
+    return [*nearest, *nearest_new]
+
+
+def _nearest_to_branches(
+    db: sqlite3.Connection,
+    pool: _VectorPool,
+    scores: list[Any],
+    branch_ids: list[str],
+    probing: set[str],
+    *,
+    retriever_id: str,
+    limit: int,
+) -> list[dict]:
+    """The candidates nearest to each branch, merged and cut to ``limit``, best first.
+
+    ``scores`` holds one array per branch, aligned with ``pool.keys``; a row at
+    minus infinity cannot be returned.
+    """
     # Each centroid runs its own kNN and contributes its own ranked list, so a
     # candidate near two branches accumulates two hits — genuine multi-region
     # evidence rather than a single averaged score.
-    per_centroid = max(1, int(round(limit / max(1, len(centroids)))) + 5)
-    probing = {str(branch["id"]) for branch in resolved_branches or [] if branch.get("is_probing")}
-    # Score every pool row against every centroid once, then keep each
-    # centroid's share with the exact top-k; only the winners get metadata.
-    scores = _score_pool(pool, [centroid for _branch_id, centroid in centroids])
-    # A probing branch searches at a quarter share: enough to earn verdicts.
+    per_centroid = max(1, int(round(limit / max(1, len(branch_ids)))) + 5)
+    # The exact top-k of each centroid; only the winners get metadata. A probing
+    # branch searches at a quarter share: enough to earn verdicts.
     shares = [
         max(2, per_centroid // _PROBE_SHARE_DIVISOR) if branch_id in probing else per_centroid
-        for branch_id, _centroid in centroids
+        for branch_id in branch_ids
     ]
     hits = [_top_hits(pool, row, share) for row, share in zip(scores, shares)]
     metadata = _hit_metadata(db, {key for centroid_hits in hits for key, _index in centroid_hits})
     merged: dict[str, dict] = {}
-    for (branch_id, _centroid), row, centroid_hits in zip(centroids, scores, hits):
+    for branch_id, row, centroid_hits in zip(branch_ids, scores, hits):
         ranked = _ranked_hits(row, centroid_hits, metadata)
         attach_hits(
             ranked,
             family=FAMILY_SEMANTIC,
-            retriever_id="vector:branch_centroid",
+            retriever_id=retriever_id,
             source_api="local",
             branch_id=branch_id,
             query_key=branch_id,
@@ -313,12 +343,12 @@ def _load_search_pool(
     from alma.core.vector_blob import corpus_vector_buffer
 
     buffer = corpus_vector_buffer(db, active_model)
-    # The papers the deck may show today, by id only (no blob is read here).
+    # The papers the deck may show today, with their date (no blob is read here).
     admissible = {
-        str(row[0])
+        str(row[0]): str(row[1] or "")
         for row in db.execute(
             f"""
-            SELECT pe.paper_id
+            SELECT pe.paper_id, p.publication_date
             FROM publication_embeddings pe
             JOIN papers p ON p.id = pe.paper_id
             WHERE pe.model = ?
@@ -338,17 +368,20 @@ def _load_search_pool(
         dtype=np.int64,
     )
     keys = [buffer.keys[index] for index in rows]
+    published = [admissible[key] for key in keys]
 
     frontier_vectors: list[Any] = []
-    for frontier_key, vector in load_frontier_vectors(db, model=active_model):
+    for frontier_key, vector, date in load_frontier_vectors(db, model=active_model):
         unit = unit_vector(vector)
         if unit is None:
             continue
         keys.append(f"{_FRONTIER_KEY_PREFIX}{frontier_key}")
         frontier_vectors.append(unit)
+        published.append(date)
 
     if not keys:
         return None
+    since = new_paper_cutoff()
     return _VectorPool(
         buffer=buffer,
         rows=rows,
@@ -356,6 +389,7 @@ def _load_search_pool(
         frontier=(
             np.vstack(frontier_vectors).astype(np.float32, copy=False) if frontier_vectors else None
         ),
+        is_new=np.asarray([date >= since for date in published], dtype=bool),
     )
 
 
@@ -416,12 +450,15 @@ def _top_hits(pool: _VectorPool, scores: Any, limit: int) -> list[tuple[str, int
     Returns
     -------
     list of tuple
-        ``(pool key, pool position)``; equal scores ordered by key.
+        ``(pool key, pool position)``; equal scores ordered by key. A row out of
+        reach (minus infinity) is never a hit.
     """
     from alma.core.vector_blob import top_k_desc
 
     return [
-        (pool.keys[index], int(index)) for index in top_k_desc(scores, max(1, limit), pool.keys)
+        (pool.keys[index], int(index))
+        for index in top_k_desc(scores, max(1, limit), pool.keys)
+        if np.isfinite(scores[index])
     ]
 
 

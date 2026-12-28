@@ -43,6 +43,7 @@ import numpy as np
 
 from alma.ai.graph_versions import with_version
 from alma.application import materialized_views as mv
+from alma.core import make_way
 from alma.core.sql_helpers import standalone_paper_sql, unjudged_candidate_sql
 from alma.services.feedback_substrate import verdict_event_sql
 
@@ -351,6 +352,7 @@ def evaluate_ranker_outcomes(conn: sqlite3.Connection) -> dict[str, Any]:
         for spec in FAMILY_SPECS:
             if spec.key in OFFLINE_UNAVAILABLE:
                 continue
+            make_way.stop_point()
             alone = auc_with_interval(family_values(pos_ids, spec), family_values(neg_ids, spec))
             without = {k: (0.0 if k == spec.key else v) for k, v in weights.items()}
             ablated = auc(scores(pos_ids, w=without), scores(neg_ids, w=without))
@@ -364,6 +366,7 @@ def evaluate_ranker_outcomes(conn: sqlite3.Connection) -> dict[str, Any]:
             }
         comparisons[against] = block
 
+    make_way.stop_point()
     fit = fit_family_weights(
         {
             name: [(rewards[p]) for p in ids if p in rewards]
@@ -377,6 +380,7 @@ def evaluate_ranker_outcomes(conn: sqlite3.Connection) -> dict[str, Any]:
     # What-if weightings: the same measurements re-ranked, to size a finding
     # before anyone touches a default. Evidence, not a recommendation engine.
     def what_if(w: dict[str, float]) -> dict[str, Any]:
+        make_way.stop_point()
         return {
             against: auc_with_interval(
                 scores(groups["positive"], w=w), scores(groups[against], w=w)
@@ -440,6 +444,7 @@ mv.register(
         fingerprint_sql=_FINGERPRINT_SQL,
         build_fn=evaluate_ranker_outcomes,
         operation_key="materialize.scoring.outcome_eval",
+        makes_way=True,
     )
 )
 

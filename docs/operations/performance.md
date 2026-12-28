@@ -47,10 +47,11 @@ compile code when they are imported, once per process. On an install whose
 compile cache is empty that is 23 s. The Docker image keeps the cache in the
 data directory (`NUMBA_CACHE_DIR`).
 
-A refresh also queues background work: the taste caches and the evaluation of
-past suggestions are rebuilt right after it, about 30 s of one core. A second
-refresh started in that time shares the processor with them and takes about
-twice as long.
+A refresh also asks for background work: the taste caches, the evaluation of
+past suggestions and sometimes the scoring calibration are rebuilt after it, 15
+to 30 s of one core. They make way for a refresh (`core/make_way.py`): when a
+second one starts meanwhile they stop at their next step, wait, and run once
+after it. Their Activity rows stay open and say what they wait for.
 
 ### Deferred one-sweep hydration
 

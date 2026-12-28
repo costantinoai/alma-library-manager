@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Iterable
+from datetime import timedelta
 
 from alma.core.sql_helpers import IN_ID_LIST, id_list
 from alma.core.time import utcnow
@@ -36,6 +37,25 @@ CHANNEL_BY_FAMILY: dict[str, str] = {
     FAMILY_TASTE: "external",
 }
 RETRIEVAL_FAMILIES = (FAMILY_LEXICAL, FAMILY_SEMANTIC, FAMILY_CITATION, FAMILY_TASTE)
+
+#: Days after its publication during which a paper counts as new.
+#:
+#: Nobody has cited a new paper yet, so in one ranking with older papers it
+#: loses to thousands that show the same similarity plus a citation record. The
+#: lanes that can judge it by its own content rank new papers among themselves
+#: as well, with a budget of their own; the ranker then compares everything.
+NEW_PAPER_DAYS = 365
+
+
+def new_paper_cutoff() -> str:
+    """The first publication date (ISO) of a paper that counts as new today."""
+    return (utcnow() - timedelta(days=NEW_PAPER_DAYS)).date().isoformat()
+
+
+def is_new_paper(candidate: dict, *, since: str | None = None) -> bool:
+    """Whether the candidate was published since `new_paper_cutoff` (or ``since``); no date: no."""
+    return str(candidate.get("publication_date") or "")[:10] >= (since or new_paper_cutoff())
+
 
 # ── The local `papers` → candidate projection. ONE owner. ──────────────────
 #

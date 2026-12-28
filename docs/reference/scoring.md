@@ -80,11 +80,11 @@ the UI cannot describe a formula the scorer is not running.
 
 | Family | Default weight | Built from |
 |---|---|---|
-| `semantic` | 0.444 | R = max(library centroid, closest exemplar); R − 0.5 · max(0, similarity to passed-on papers − R) |
+| `semantic` | 0.444 | R = closeness to your ten nearest saved papers; R − 0.5 · max(0, similarity to passed-on papers − R) |
 | `retrieval` | 0.14 | 0.75 · max(RRF over the four channels) + 0.25 · (channels that agreed / 4) |
 | `lexical` | 0.066 | R = 0.45 word + 0.35 char n-gram + 0.20 key term; R − 0.5 · max(0, overlap with passed-on papers − R) |
 | `recency` | 0.05 | `recency_boost` |
-| `citation` | 0.12 | 0.50 `citation_quality` + 0.10 log-ratio(`fwci`) + 0.20 noisy-OR(coupling, co-citation) + 0.20 max(PPR library, PPR loved) |
+| `citation` | 0.12 | 0.50 `citation_quality` + 0.10 log-ratio(`fwci`) + 0.20 noisy-OR(shared references, co-citation, cited by your papers, cites your papers) + 0.20 max(PPR library, PPR loved) |
 | `feedback` | 0.09 | `feedback_adj` |
 | `preference` | 0.09 | `preference_affinity` |
 | `venue` | 0.05 | `journal_affinity` |
@@ -180,8 +180,8 @@ artifact, `scoring:calibration` (`application/discovery/calibration.py`):
 - **How it is built.** A seeded random sample of corpus papers is scored through
   the real measurement path with the real preference profile — the code a lens
   refresh runs — in two passes: the first, uncalibrated, gives each input's raw
-  distribution (the similarity-to-centroid one over *every* corpus vector, so
-  the top tail keeps its order); the second, under the derived tables, gives
+  distribution (the two similarity ones over *every* corpus vector, so the top
+  tail keeps its order); the second, under the derived tables, gives
   each family's mean *as scoring will read it*. Never measured on a Discovery
   deck, which retrieval already selected for these very quantities.
 - **How it is used.** Loaded once per scoring pass and passed explicitly to
@@ -209,17 +209,28 @@ this, the two largest sliders in Settings bought almost no discrimination —
 `semantic` had the second-largest weight and the least influence of all ten,
 because raw cosines against one library sit in a band 0.018 wide.
 
-### Which seeds are the exemplars (2026-09-06)
+### Close to what? The ten nearest saved papers
 
-The `exemplar` atom is a candidate's best cosine to a small set of seed
-papers (12 positive, 8 negative). Those seeds are chosen to **cover** the seed
-set — greedy facility location in `similarity.select_representatives`: each
-pick maximises how similar every seed is to its nearest chosen exemplar, so a
-lens with several themes gets exemplars for all of them in proportion to their
-mass, and an isolated outlier comes last. Before this they were simply the
-first twelve in list order (the most recently added), which could leave a
-whole branch of a lens without an exemplar. One rule, used by lens scoring
-and by the calibration build.
+The Semantic family reads the mean cosine of a paper to its **ten nearest**
+saved papers with a vector, out of all of them
+(`similarity.nearest_saved_similarity`), as a percentile of the corpus. A
+library with several topics has an average that lies in none of them, and the
+single nearest paper is one coincidence.
+
+Until ranker v18 it read the larger of two values: closeness to the Library
+average and to the best of twelve sampled papers. Among the hundred best
+candidates that reading moved a score by 1.1 of its 42 points, so the smaller
+families decided the order. Measured on 2026-12-28 on works cited in the owner's
+own papers, the forty best older candidates now hold 25 of 294 instead of 20.
+
+A lens on part of the Library, such as a collection, reads closeness on a scale
+of its own (`calibration.with_lens_scale`): the ten nearest papers of a small
+collection are farther away than the ten nearest of the whole Library, and read on
+the Library's scale its best candidates fell below the relevance floor.
+
+What a paper is held against is a set of at most eight papers you passed on,
+chosen to **cover** them (greedy facility location,
+`similarity.select_representatives`), and their average.
 
 ### How grouped inputs combine (2026-09-06)
 
@@ -241,12 +252,8 @@ The explanation publishes a `counted` flag per atom, so the card shows which
 measured inputs actually reached the score instead of re-deriving a rule that
 now differs per group.
 
-**`semantic_similarity_support_raw` left the semantic group.** It is defined as
-`min(centroid, exemplar)` — the minimum of the two atoms it was competing
-against — so inside a group paying the maximum it could not win on any corpus,
-ever. Measured: it won 0 of 138 papers, and removing it changed no score by any
-amount. It is still recorded as a diagnostic; the two views agreeing is worth
-seeing, it just is not a third opinion.
+`semantic_similarity_centroid_raw` (the Library average) and
+`semantic_similarity_support_raw` are recorded as diagnostics and enter no score.
 
 **`fwci` is read on a log ratio, not divided by 3.** It is a ratio to the field
 average with a very long tail (measured over 6,108 papers: median 0.16, 95th
@@ -564,7 +571,7 @@ it verbatim:
         "points": 9.67,
         "available": true,
         "atoms": [
-          {"key": "semantic_similarity_centroid_raw", "label": "Library centroid",
+          {"key": "semantic_similarity_nearest_raw", "label": "Your nearest saved papers",
            "value": 0.81, "weight": 1.0, "role": "max", "group": "positive",
            "available": true}
         ]

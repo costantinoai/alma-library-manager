@@ -21,11 +21,13 @@ from .retrieval._common import (
     _candidate_author_keys,
     _candidate_topic_keys,
     _candidate_venue_key,
+    is_new_paper,
 )
 
 #: Bump when the composition or the relevance floor changes.
 #: v4: the deck is the ranked cards above the relevance floor, no reserved slots.
-POLICY_VERSION = "ranked-floor-v4"
+#: v5: papers in their first year take at most `NEW_CARDS_SHARE` of it.
+POLICY_VERSION = "ranked-floor-v5"
 #: What every ranked candidate's `_selection` records, shown or not, in this
 #: order (`observations.ranking_candidate_rows` logs exactly these).
 SELECTION_LOG_FIELDS = (
@@ -43,13 +45,15 @@ SELECTION_LOG_FIELDS = (
 #: percentile): a card measured below it is too far and never shown. Closer to
 #: the lens's seeds than the median corpus paper.
 SEMANTIC_FLOOR = 0.50
-#: The semantic atoms the floor reads, each calibrated through one corpus table.
-_SEMANTIC_ATOMS = ("semantic_similarity_centroid_raw", "semantic_similarity_exemplar_raw")
+#: The semantic atom the floor reads, calibrated through its corpus table.
+_SEMANTIC_ATOM = "semantic_similarity_nearest_raw"
 #: Cards every active branch keeps in a deck. Two, not one: a single card is one
 #: coin toss for a whole branch, and its verdict cannot start that branch's own
 #: learning (D26). More would hand the ranked deck to branches the ranker doubts:
 #: at ten branches two slots already reserve at most 20 of 46 ranked places.
 BRANCH_FLOOR_SLOTS = 2
+#: The most of a deck that papers in their first year may take.
+NEW_CARDS_SHARE = 0.34
 #: Cards the Discovery page shows before Show all: `DEFAULT_VISIBLE_RECS` in
 #: `DiscoveryPage.tsx`, and a contract test pins the two together.
 FIRST_SCREEN_CARDS = 20
@@ -58,24 +62,25 @@ FIRST_SCREEN_CARDS = 20
 def semantic_closeness(candidate: dict) -> float | None:
     """The card's calibrated closeness to the lens's seeds, or None when unknown.
 
-    The larger of the calibrated closeness to the lens seed centroid and to its
-    nearest exemplar, the readings the Semantic family already takes: the card's
-    percentile in this install's corpus, a fixed function of the cosine, so it
-    does not depend on the candidate pool. Centroid and exemplar are one axis
-    read twice, so they combine by ``max``. A reading that cannot be trusted is
-    unknown, never zero.
+    The reading the Semantic family already takes, closeness to the nearest
+    saved papers: the card's percentile in this install's corpus, a fixed
+    function of the cosine, so it does not depend on the candidate pool. A
+    reading that cannot be trusted is unknown, never zero.
     """
     explanation = (candidate.get("score_breakdown") or {}).get("explanation") or {}
     semantic = next(
         (family for family in explanation.get("families") or [] if family.get("key") == "semantic"),
         {},
     )
-    measured = {
-        atom["key"]: float(atom.get("value") or 0.0)
-        for atom in semantic.get("atoms") or []
-        if atom.get("key") in _SEMANTIC_ATOMS and atom.get("available")
-    }
-    if not measured:
+    closeness = next(
+        (
+            float(atom.get("value") or 0.0)
+            for atom in semantic.get("atoms") or []
+            if atom.get("key") == _SEMANTIC_ATOM and atom.get("available")
+        ),
+        None,
+    )
+    if closeness is None:
         return None
     # A paper with neither abstract nor TLDR can only have a title vector, and a
     # title does not carry what the paper is about (D23).
@@ -87,8 +92,7 @@ def semantic_closeness(candidate: dict) -> float | None:
         ((candidate.get("exposure_features") or {}).get("ranking_weights") or {}).get("calibration")
         or {}
     ).get("cdf") or {}
-    calibrated = [value for key, value in measured.items() if tables.get(key)]
-    return max(calibrated) if calibrated else None
+    return closeness if tables.get(_SEMANTIC_ATOM) else None
 
 
 def below_relevance_floor(candidate: dict) -> bool:
@@ -154,21 +158,27 @@ def _semantic_similarity(
     return clamp(_sum_in_order(a.vector * b.vector) / (a.norm * b.norm), 0.0, 1.0)
 
 
+class _Closeness(NamedTuple):
+    """How close two cards are, and whether their vectors said so."""
+
+    value: float
+    by_vector: bool
+
+
 def _similarity(
     left: dict, right: dict, embedding: Callable[[dict], _Embedding | None] = _embedding
-) -> float:
+) -> _Closeness:
+    """Cosine of the two vectors, else the overlap of the words of both titles and topics."""
     semantic = _semantic_similarity(left, right, embedding)
     if semantic is not None:
-        return semantic
+        return _Closeness(semantic, by_vector=True)
     a, b = _tokens(left), _tokens(right)
-    if not a or not b:
-        return 0.0
-    return len(a & b) / len(a | b)
+    return _Closeness(len(a & b) / len(a | b) if a and b else 0.0, by_vector=False)
 
 
-def _remembered_similarity() -> Callable[[dict, dict], float]:
+def _remembered_similarity() -> Callable[[dict, dict], _Closeness]:
     """`_similarity` that computes each pair, and each card's vector, once: MMR asks on every pick."""
-    known: dict[tuple[int, int], float] = {}
+    known: dict[tuple[int, int], _Closeness] = {}
     embeddings: dict[int, _Embedding | None] = {}
 
     def embedding(card: dict) -> _Embedding | None:
@@ -176,7 +186,7 @@ def _remembered_similarity() -> Callable[[dict, dict], float]:
             embeddings[id(card)] = _embedding(card)
         return embeddings[id(card)]
 
-    def similarity(left: dict, right: dict) -> float:
+    def similarity(left: dict, right: dict) -> _Closeness:
         key = (id(left), id(right))
         if key not in known:
             known[key] = _similarity(left, right, embedding)
@@ -186,10 +196,12 @@ def _remembered_similarity() -> Callable[[dict, dict], float]:
 
 
 def _safety_caps(target: int) -> dict[str, int]:
+    """The most cards one author, venue or topic, and new papers together, may take."""
     return {
         "author": max(3, int(math.ceil(target * 0.16))),
         "venue": max(4, int(math.ceil(target * 0.22))),
         "topic": max(5, int(math.ceil(target * 0.30))),
+        "new": int(math.ceil(target * NEW_CARDS_SHARE)),
     }
 
 
@@ -229,7 +241,7 @@ def _mmr(
     *,
     caps: dict[str, int],
     fixed: Sequence[dict] = (),
-    similarity: Callable[[dict, dict], float] = _similarity,
+    similarity: Callable[[dict, dict], _Closeness] = _similarity,
     diversity: float = 0.24,
 ) -> tuple[list[dict], Counter[str], Counter[str], Counter[str]]:
     """Greedy diversified pick. `fixed` cards are already in: they count against
@@ -239,8 +251,10 @@ def _mmr(
     score - diversity * nearest``, where ``nearest`` is its highest similarity to
     a card already in (0 before any); ties go to the higher score, then the
     higher ``candidate_key``, then the earlier card. ``nearest`` is kept per card
-    and raised by each new card, so every pair is compared once. A card the caps
-    shut out stays out: the counts only grow.
+    and raised by each new card, so every pair is compared once. A card the
+    author, venue or topic cap shuts out stays out: the counts only grow. New
+    papers over their cap wait: they come back when no older card is left to
+    pick, so a deck is never short while cards remain.
     """
     fixed_ids = {id(card) for card in fixed}
     remaining = [item for item in candidates if id(item) not in fixed_ids]
@@ -250,6 +264,8 @@ def _mmr(
     topics: Counter[str] = Counter()
     for card in fixed:
         _add_to_counts(card, authors=authors, venues=venues, topics=topics)
+    is_new = np.array([is_new_paper(item) for item in remaining], dtype=bool)
+    new_cards = sum(is_new_paper(card) for card in fixed)
     score_list = [float(item.get("score") or 0.0) for item in remaining]
     max_score = max(score_list, default=1.0) or 1.0
     scores = np.array(score_list, dtype=float)
@@ -261,10 +277,19 @@ def _mmr(
     open_ = np.ones(len(remaining), dtype=bool)
 
     def repel(card: dict) -> None:
-        """Raise each open card's `nearest` by its similarity to ``card``."""
+        """Raise each open card's `nearest` by its similarity to ``card``.
+
+        Word overlap runs near 0.1 where cosines run near 0.9, so a card without
+        a vector would pass for the most different one. Unknown is no bonus: it
+        counts as at least as close as the others are on average.
+        """
         nonlocal has_prior
         index = np.flatnonzero(open_)
-        values = np.array([similarity(remaining[i], card) for i in index], dtype=float)
+        pairs = [similarity(remaining[i], card) for i in index]
+        values = np.array([pair.value for pair in pairs], dtype=float)
+        by_vector = np.array([pair.by_vector for pair in pairs], dtype=bool)
+        if by_vector.any():
+            values[~by_vector] = np.maximum(values[~by_vector], values[by_vector].mean())
         nearest[index] = np.maximum(nearest[index], values) if has_prior else values
         has_prior = True
 
@@ -274,10 +299,15 @@ def _mmr(
         # The caps can only shut a card out: skip cards already shut.
         for i in np.flatnonzero(open_):
             if _would_exceed_caps(
-                remaining[i], authors=authors, venues=venues, topics=topics, caps=caps
+                remaining[i],
+                authors=authors,
+                venues=venues,
+                topics=topics,
+                caps=caps,
             ):
                 open_[i] = False
-        index = np.flatnonzero(open_)
+        within = open_ & ~is_new if new_cards >= caps["new"] else open_
+        index = np.flatnonzero(within if within.any() else open_)
         if not len(index):
             break
         # Best objective, then best score, then highest key; the first such card wins.
@@ -290,6 +320,7 @@ def _mmr(
         choice = remaining[pick]
         selected.append(choice)
         _add_to_counts(choice, authors=authors, venues=venues, topics=topics)
+        new_cards += int(is_new[pick])
         if len(selected) < count:
             repel(choice)
     return selected, authors, venues, topics

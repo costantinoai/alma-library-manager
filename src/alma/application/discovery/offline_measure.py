@@ -20,6 +20,7 @@ from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from alma.core import make_way
 from alma.core.sql_helpers import standalone_paper_sql
 
 
@@ -33,7 +34,7 @@ class ProfileInputs:
     negative_centroid: Any
     positive_texts: list[str]
     negative_texts: list[str]
-    exemplars: list
+    saved_vectors: Any
     negative_exemplars: list
     lexical_profile: Any
     model: str
@@ -80,11 +81,13 @@ def build_profile_inputs(
         profile=profile,
         settings=settings,
         positive_centroid=sim.compute_embedding_centroid(positive_pubs, conn),
-        negative_centroid=sim.compute_embedding_centroid(negative_pubs, conn) if negative_pubs else None,
+        negative_centroid=(
+            sim.compute_embedding_centroid(negative_pubs, conn) if negative_pubs else None
+        ),
         positive_texts=positive_texts,
         negative_texts=negative_texts,
-        # The same exemplar counts a lens refresh loads (12 positive, 8 negative).
-        exemplars=sim.load_publication_example_embeddings(positive_pubs, conn, limit=12),
+        saved_vectors=sim.load_saved_vectors(positive_pubs, conn),
+        # As many negative exemplars as a lens refresh loads.
         negative_exemplars=(
             sim.load_publication_example_embeddings(negative_pubs, conn, limit=8)
             if negative_pubs
@@ -163,6 +166,7 @@ def measure_corpus_papers(
             "authors_by_paper": preload_candidate_authors(conn, chunk),
         }
         for candidate in candidates:
+            make_way.stop_point()
             breakdown = measure_candidate(
                 candidate,
                 inputs.profile,
@@ -176,7 +180,7 @@ def measure_corpus_papers(
                 candidate_text=texts[candidate["paper_id"]],
                 precomputed_lexical_details=lexical.get(candidate["paper_id"]),
                 lexical_profile=inputs.lexical_profile,
-                positive_example_embeddings=inputs.exemplars,
+                saved_vectors=inputs.saved_vectors,
                 preloaded_preference_profile=preloaded,
                 calibration=calibration,
             )
