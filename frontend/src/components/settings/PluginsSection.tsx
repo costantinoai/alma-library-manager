@@ -3,7 +3,6 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ExternalLink,
   FileSearch,
-  LibraryBig,
   MessageSquare,
   PlugZap,
   TriangleAlert,
@@ -38,7 +37,6 @@ import { invalidateQueries } from '@/lib/queryHelpers'
 const ICONS = {
   slack: MessageSquare,
   open_access: FileSearch,
-  shadow_libraries: LibraryBig,
 } as const
 
 /** What each runtime seam means to a reader, instead of the raw capability id. */

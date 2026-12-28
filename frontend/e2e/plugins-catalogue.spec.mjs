@@ -57,8 +57,8 @@ await page.waitForTimeout(500)
 // One row per shipped plugin, each with its own switch.
 const switches = card.getByRole('switch')
 const rowCount = await switches.count()
-check(rowCount >= 3, `the catalogue lists every plugin as a row (${rowCount})`)
-for (const name of ['Slack', 'Open-access PDFs', 'Shadow libraries']) {
+check(rowCount >= 2, `the catalogue lists every plugin as a row (${rowCount})`)
+for (const name of ['Slack', 'Open-access PDFs']) {
   check((await card.getByLabel(`Switch on ${name}`).count()) === 1, `${name} has a row, switched off`)
 }
 check(

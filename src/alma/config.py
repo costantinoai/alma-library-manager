@@ -61,13 +61,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "plugins.slack.enabled": False,
     # Paper-PDF sources. Open-access finding is on for a new install (free,
     # legal sources; onboarding shows the choice). An upgrade keeps what a
-    # profile stored. The OpenAlex-content option spends credits and stays off;
-    # the shadow libraries are a separate, explicit opt-in.
+    # profile stored. The OpenAlex-content option spends credits and stays off.
     "plugins.open_access.enabled": True,
     "plugins.open_access.use_openalex_content": False,
-    "plugins.shadow_libraries.enabled": False,
-    "plugins.shadow_libraries.scihub_mirrors": "",
-    "plugins.shadow_libraries.annas_archive_domains": "",
     # One enforced switch for every outbound transport. Environment may force
     # this off with ALMA_DISABLE_NETWORK=1, but cannot force it on.
     "network_access_enabled": True,
@@ -566,7 +562,6 @@ def migrate_settings_schema() -> None:
             {
                 "settings_schema_version": 3,
                 "plugins.open_access.enabled": False,
-                "plugins.shadow_libraries.enabled": False,
             }
         )
         version = 3

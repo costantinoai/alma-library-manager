@@ -5,7 +5,9 @@ under ``src/alma/addons/<id>/`` that declares one :class:`AddOn` as ``ADDON`` in
 its ``__init__.py``. Deleting that folder must leave core working, so:
 
 * **One explicit list.** :data:`ADDON_MODULES` names every add-on by string. This
-  is the one place core touches an add-on's name, and there is no discovery.
+  is the one place core touches an add-on's name, and there is no discovery. An
+  add-on that lives outside this repository is named by whoever builds or starts
+  ALMa, in the environment variable :data:`EXTRA_ADDONS_ENV`.
 * **Core never imports ``alma.addons``.** It calls add-ons through the functions
   here. An add-on may import core. A static test enforces the direction.
 * **The switch is ``plugins.<id>.enabled`` in ``settings.json``.** It is read on
@@ -55,6 +57,9 @@ ADDON_MODULES: tuple[str, ...] = (
     "alma.addons.alerts",
     "alma.addons.auto_tagger",
 )
+
+#: Import paths of add-ons kept outside this repository, comma-separated.
+EXTRA_ADDONS_ENV = "ALMA_EXTRA_ADDONS"
 
 _PACKAGE = "alma.addons"
 _SQL_NAME = re.compile(r"^[a-z_][a-z0-9_]*$")
@@ -214,6 +219,23 @@ def _import_addon(module_name: str) -> AddOn | None:
     return module.ADDON
 
 
+def _extra_addons() -> list[AddOn]:
+    """The add-ons named in :data:`EXTRA_ADDONS_ENV`, in that order.
+
+    One that is not installed stops the start. A folder of this repository may be
+    left out of a build, but an add-on somebody named by hand was meant to be there.
+    """
+    found = []
+    for name in (part.strip() for part in os.getenv(EXTRA_ADDONS_ENV, "").split(",")):
+        if not name:
+            continue
+        addon = _import_addon(name)
+        if addon is None:
+            raise RuntimeError(f"{EXTRA_ADDONS_ENV} names {name}, which is not installed")
+        found.append(addon)
+    return found
+
+
 def present() -> tuple[AddOn, ...]:
     """Every add-on in this build, enabled or not."""
     global _loaded
@@ -221,6 +243,7 @@ def present() -> tuple[AddOn, ...]:
         with _load_lock:
             if _loaded is None:
                 found = [addon for name in ADDON_MODULES if (addon := _import_addon(name))]
+                found += _extra_addons()
                 ids = [addon.id for addon in found]
                 if len(ids) != len(set(ids)):
                     raise ValueError(f"Add-on ids must be unique: {ids}")

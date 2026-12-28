@@ -98,7 +98,7 @@ Supported UI extensions are:
 | `x-alma-order` | Stable field order |
 | `x-alma-advanced` | Put behind advanced disclosure |
 | `x-alma-step` | Numeric input step |
-| `x-alma-links` | Help links under the field, `[{"label", "url"}]`. A `url` starting with `/` is a path on the documentation site (e.g. `/plugins/shadow-libraries/#add-them`); anything else opens as given. Use it wherever a value has to be looked up elsewhere (addresses, keys) |
+| `x-alma-links` | Help links under the field, `[{"label", "url"}]`. A `url` starting with `/` is a path on the documentation site (e.g. `/plugins/slack/`); anything else opens as given. Use it wherever a value has to be looked up elsewhere (addresses, keys) |
 
 The manifest's `docs_path` becomes the card's **Guide** link, on the same
 documentation site. Every plugin points at its own page under
@@ -138,7 +138,7 @@ fetch runs only when the user asks for one paper's PDF.
 A source that knows how its site says "not here" declares it instead of
 parsing pages itself: `PdfCandidate.absent_titles` lists lower-case phrases
 that, in a landing page's `<title>`, turn "no PDF on the page" into "does not
-have this paper" (Sci-Hub: `"not available through sci-hub"`). A redirect to
+have this paper" (for example `"not available here"`). A redirect to
 the site's home page reads the same way without any declaration.
 
 A source that needs its own transport (a browser TLS fingerprint, for example)
@@ -211,6 +211,12 @@ One add-on is one folder, `src/alma/addons/<id>/`, whose `__init__.py` declares
 That string is the only place core names it. Core never imports `alma.addons`;
 an add-on may import core. The manifest file stays light, because core reaches it
 while still importing: routes, jobs and hooks sit behind lazy callables.
+
+An add-on may also live outside this repository, for a feature you keep to
+yourself. Install its package next to ALMa (in a Docker image built `FROM` the
+official one, for example) and name it in `ALMA_EXTRA_ADDONS`, a comma-separated
+list of import paths. It behaves like any other add-on. A name that is not
+installed stops the start.
 
 | You declare | What core does with it |
 |---|---|

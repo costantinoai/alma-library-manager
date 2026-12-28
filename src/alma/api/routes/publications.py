@@ -539,7 +539,7 @@ async def upload_paper_pdf(
     summary="Find this paper's PDF through the enabled sources (queued Activity job)",
     description=(
         "Queues a `pdf.fetch` job that tries every enabled PDF-source plugin in "
-        "run order (open-access first, shadow libraries last) and stores the "
+        "run order (open-access sources first) and stores the "
         "first file that verifies as this paper. 409 when no source is on."
     ),
     status_code=202,

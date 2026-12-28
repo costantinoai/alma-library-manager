@@ -10,11 +10,8 @@ device you use — your laptop, or your phone over [Tailscale](#on-your-phone).
 A PDF gets there one of three ways:
 
 * **ALMa finds it** when you tap the PDF icon on a paper, trying sources one by
-  one. Which sources exist is up to you:
-  [Open-access PDFs](../plugins/open-access-pdfs.md), the legal ones, are on
-  for a new install (onboarding asks), and
-  [Shadow libraries](../plugins/shadow-libraries.md), mirrors tried only after
-  those fail, are a separate opt-in. With neither on, ALMa searches nowhere.
+  one. [Open-access PDFs](../plugins/open-access-pdfs.md) is on for a new
+  install (onboarding asks). With it off, ALMa searches nowhere.
 * **You attach it** to a paper you already have.
 * **You import it**: drop PDFs you already own and ALMa works out which paper
   each one is, saves that paper to your Library, and keeps the file with it.
@@ -104,7 +101,5 @@ where you can read it, save it to Files or share it.
 
 ## Related
 
-* [Open-access PDFs](../plugins/open-access-pdfs.md) — the legal sources and
+* [Open-access PDFs](../plugins/open-access-pdfs.md) — the sources and
   how to switch them on
-* [Shadow libraries](../plugins/shadow-libraries.md) — the opt-in mirrors, and
-  what ALMa does with what they send back

@@ -54,7 +54,7 @@ _WALL_SIGNATURES: tuple[str, ...] = (
 )
 # What a wall calls itself in its <title>. Matched in the title only: a paper
 # about CAPTCHAs, or a page that merely mentions its CDN ("for DDOS-GUARD
-# caching" sits in every Anna's Archive page), is not a wall.
+# caching" in a footer), is not a wall.
 _WALL_TITLES: tuple[str, ...] = (
     "just a moment",
     "checking your browser",

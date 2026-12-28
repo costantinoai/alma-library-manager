@@ -17,9 +17,8 @@ Each plugin declares which of three capabilities it implements:
 | `receive` | [Inbox](inbox.md) resolves papers, lands corpus rows, deduplicates, and owns triage | Fetch external messages and acknowledge outcomes |
 | `pdf_source` | [Paper PDFs](../user-guide/reading-pdfs.md) runs the sources in order, verifies the file against the paper, and stores it | Contribute candidate sources and fetch a file from each |
 
-Three ship: [Slack](../plugins/slack.md) (`send` + `receive`) and two PDF
-sources, [Open-access PDFs](../plugins/open-access-pdfs.md) and
-[Shadow libraries](../plugins/shadow-libraries.md). Email (`send`) is not in this
+Two ship: [Slack](../plugins/slack.md) (`send` + `receive`) and one PDF source,
+[Open-access PDFs](../plugins/open-access-pdfs.md). Email (`send`) is not in this
 release: its code is kept on the git branch `feature/email-addon`, to return
 later as an add-on. One Slack activation
 controls both of its directions because they share one integration and one

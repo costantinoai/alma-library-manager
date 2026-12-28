@@ -4238,7 +4238,7 @@
           "papers"
         ],
         "summary": "Find this paper's PDF through the enabled sources (queued Activity job)",
-        "description": "Queues a `pdf.fetch` job that tries every enabled PDF-source plugin in run order (open-access first, shadow libraries last) and stores the first file that verifies as this paper. 409 when no source is on.",
+        "description": "Queues a `pdf.fetch` job that tries every enabled PDF-source plugin in run order (open-access sources first) and stores the first file that verifies as this paper. 409 when no source is on.",
         "operationId": "fetch_paper_pdf_api_v1_papers__paper_id__pdf_fetch_post",
         "security": [
           {

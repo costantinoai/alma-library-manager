@@ -9,13 +9,11 @@ from alma.application.pdf_schema import TIER_ORDER, PdfSource
 from alma.core import addons
 from alma.plugins.manifest import PDF_SOURCE, RECEIVE, SEND, Capability, PluginManifest
 from alma.plugins.open_access import OPEN_ACCESS_PLUGIN
-from alma.plugins.shadow_libraries import SHADOW_LIBRARIES_PLUGIN
 from alma.plugins.slack import SLACK_PLUGIN
 
 PLUGINS: tuple[PluginManifest, ...] = (
     SLACK_PLUGIN,
     OPEN_ACCESS_PLUGIN,
-    SHADOW_LIBRARIES_PLUGIN,
 )
 
 
@@ -90,11 +88,12 @@ class PluginRegistry:
     def pdf_sources(self) -> list[tuple[PluginManifest, PdfSource]]:
         """Every enabled plugin's PDF sources, in run order.
 
-        Open-tier sources come before any shadow-tier source whatever plugin
+        Open-tier sources come before any fallback-tier source whatever plugin
         contributes them; within a tier, plugin order then each plugin's own
         source order is kept (a stable sort). Built from current config on
         every call, like the other seams.
         """
+
         # No activation filter here on purpose: ``pdf_sources()`` is empty while
         # a plugin is off, so there is ONE gate, in the manifest — the same one
         # that keeps a disabled plugin out of the Inbox and out of alerts.

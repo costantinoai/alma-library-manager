@@ -30,8 +30,6 @@ const SOURCE_LABELS: Record<string, string> = {
   publisher: 'Publisher page',
   openalex_content: 'OpenAlex full text',
   semantic_scholar: 'Semantic Scholar',
-  scihub: 'Sci-Hub',
-  annas_archive: "Anna's Archive",
 }
 
 export function pdfSourceLabel(sourceId: string | null | undefined): string {
@@ -62,7 +60,7 @@ export function hasUnreachableAttempt(attempts: PaperPdfAttempt[]): boolean {
 
 /**
  * What each place said, for a source that tried several (one line per mirror
- * or listed location: "sci-hub.ru: Bot check page"). The backend joins them
+ * or listed location: "repo.example: Bot check page"). The backend joins them
  * as "host: words; host: words"; a single-place miss has none.
  */
 export function attemptPlaces(attempt: PaperPdfAttempt): string[] {

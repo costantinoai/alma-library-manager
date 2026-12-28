@@ -39,10 +39,6 @@ slack-sdk>=3.20.0
 pypdf>=6.21.4,<8
 # AES-encrypted PDFs (common in publisher files): read and clean them
 cryptography>=42
-# Shadow-libraries PDF plugin only (opt-in): browser-TLS transport for mirrors
-# behind DDoS-Guard. Wheels for x86_64 and aarch64; the plugin reports itself
-# unavailable where it cannot be installed (armv7).
-curl_cffi>=0.7; platform_machine == "x86_64" or platform_machine == "aarch64"
 
 # --- Library imports (BibTeX / Zotero) ---
 bibtexparser>=1.4.0,<2

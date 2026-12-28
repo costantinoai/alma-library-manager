@@ -12,9 +12,9 @@ _REDACTED = "[REDACTED]"
 #
 # ``_key`` is deliberately NOT a blanket suffix: `zotero_key`, `operation_key`,
 # `view_key` and `cache_key` are public handles that Activity and the UI must keep
-# showing. Only the kinds below are secrets. `member_key` is listed because in
-# ALMa it IS one (Anna's Archive). A new handle stays safe by staying off this
-# list; a new secret field must end in one of these names.
+# showing. Only the kinds below are secrets. `member_key` is listed because an
+# add-on may store one. A new handle stays safe by staying off this list; a new
+# secret field must end in one of these names.
 _SECRET_NAME = r"""(?:
     (?:api|member|access|secret|private)[_-]?key
   | (?:(?:access|refresh|bearer|api|auth|slack|github|gitlab|openai|openalex|anthropic)[_-]?)?token
