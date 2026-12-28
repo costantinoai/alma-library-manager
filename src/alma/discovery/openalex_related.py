@@ -430,7 +430,13 @@ def fetch_recent_works_for_source(
         limit: Maximum number of works to return (newest first).
 
     Returns:
-        List of normalized candidate dicts. Empty list on failure.
+        List of normalized candidate dicts. ``[]`` only when OpenAlex answered
+        and the journal has nothing in the window (or the id was empty).
+
+    Raises:
+        SourceRequestError: the request failed (transport error, timeout, a
+            non-200 status, a malformed body), as in `search_works`.
+        ExternalAccessError: network switched off or quota spent.
     """
     sid = (source_id or "").strip()
     if not sid:
@@ -438,45 +444,30 @@ def fetch_recent_works_for_source(
     if "openalex.org/" in sid:
         sid = sid.rstrip("/").split("/")[-1]
 
-    client = get_client()
-
     filter_parts = [f"primary_location.source.id:{sid}"]
     if from_year:
         filter_parts.append(f"from_publication_date:{from_year}-01-01")
-    filter_str = with_ingested_work_types(",".join(filter_parts))
 
-    try:
-        resp = client.get(
-            "/works",
-            params={
-                "filter": filter_str,
-                # Newest-first: a journal monitor is a recency feed, not a
-                # top-cited digest (unlike the author-works fetch).
-                "sort": "publication_date:desc",
-                "per-page": min(limit, 100),
-                "select": _WORKS_SELECT_FIELDS,
-            },
-            timeout=30,
-        )
-        if resp.status_code != 200:
-            logger.debug(
-                "OpenAlex source works fetch returned HTTP %d for '%s'",
-                resp.status_code,
-                sid,
-            )
-            return []
-
-        works = complete_capped_authorships(keep_ingested_works((resp.json() or {}).get("results")))
-        results: list[dict] = []
-        for i, w in enumerate(works):
-            mapped = _work_to_result(w, rank_score(i, len(works)))
-            if mapped:
-                results.append(mapped)
-    except Exception as exc:
-        logger.warning("OpenAlex source works fetch failed for '%s': %s", sid, exc)
-        return []
-
-    return results
+    what = "OpenAlex journal works"
+    body = request_json(
+        get_client(),
+        "/works",
+        source="openalex",
+        what=what,
+        params={
+            "filter": with_ingested_work_types(",".join(filter_parts)),
+            # Newest-first: a journal monitor is a recency feed, not a
+            # top-cited digest (unlike the author-works fetch).
+            "sort": "publication_date:desc",
+            "per-page": min(limit, 100),
+            "select": _WORKS_SELECT_FIELDS,
+        },
+        timeout=30,
+        miss_statuses=(),
+    )
+    works = complete_capped_authorships(keep_ingested_works(_results_list(body, what=what)))
+    mapped = (_work_to_result(w, rank_score(i, len(works))) for i, w in enumerate(works))
+    return [result for result in mapped if result]
 
 
 def search_sources(query: str, limit: int = 10) -> list[dict]:
