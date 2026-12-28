@@ -108,6 +108,12 @@ too).
     Like and Love with a message and changes nothing. Add still works.
     Update the connector.
 
+!!! note "An ALMa older than the connector"
+    An older ALMa would save a paper on Like or Love. When the connector
+    sees that ALMa and itself do not speak the same save format, it offers
+    only **Add**, switches Like and Love off, and says which of the two to
+    update.
+
 !!! note "Undo"
     Right after a save, the popup shows an **Undo** button that reverses
     it — removing a just-created paper from your Library (back to a
@@ -153,6 +159,8 @@ instances:
   `API_KEY` — sent as the `X-API-Key` header). A non-local address prompts
   Firefox once for permission to reach that host. A hostname must also be
   listed in [`ALMA_ALLOWED_ORIGINS`](../operations/deployment.md#browser-origins).
+  On a server you add, the connector also announces itself to the ALMa web
+  app served there, so ALMa can tell you when one of the two needs an update.
 * **Remove** — the × on a saved server.
 
 Everything is stored locally in your browser. The same panel is available
@@ -231,12 +239,16 @@ the address and sends **only if the identity still matches**:
   popup tells you when captures are being held for a database that isn't
   the one currently answering.
 
-!!! note "Older ALMa instances still work"
-    A reachable ALMa from **before this feature** (or any server that
-    reports **no** identity) still receives your queued captures, trusted
-    by URL — exactly as the connector behaved before identities existed.
-    The strong never-the-wrong-database guarantee kicks in whenever the
-    server **does** report an identity.
+!!! note "A server that reports no identity gets nothing from the queue"
+    An ALMa from **before version 0.16** (or any server that reports **no**
+    identity) cannot be checked, so queued captures for its address are
+    **held** like a conflict. Update that ALMa and they sync.
+
+A capture that ALMa **refuses for good** — the paper cannot be identified,
+or the collection it was filed under no longer exists — is not sent again.
+It stays in the queue marked **refused**, with ALMa's reason, until you
+discard it or save the paper again from its page. Failures that can pass
+(ALMa busy, a wrong API key, the network) are retried.
 
 The queue holds up to **200** captures.
 
@@ -281,6 +293,8 @@ anything. Setup and details are in `extension/README.md`.
       different instance that's up right now.
     * Confirm ALMa is running and that opening its address in a normal tab
       loads the app (the dev server is on `:8001`, Docker on `:8000`).
+    * If the popup says ALMa **refused the API key**, ALMa is running: set
+      or correct the key in the **Servers** panel. Saves queue until then.
     * For a custom port / LAN address, add it in the **Servers** panel
       (gear → Servers); if it uses an `API_KEY`, set the key there.
 
