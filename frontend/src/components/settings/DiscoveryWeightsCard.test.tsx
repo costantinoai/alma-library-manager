@@ -46,7 +46,6 @@ const SETTINGS = {
   },
   monitor_defaults: {
     author_per_refresh: 20,
-    search_limit: 15,
     recency_years: 2,
     include_preprints: true,
   },

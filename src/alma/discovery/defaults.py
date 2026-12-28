@@ -64,7 +64,6 @@ DISCOVERY_SETTINGS_DEFAULTS: dict[str, str] = {
     "limits.min_score": "0",
     "sources.europe_pmc.enabled": "true",
     "monitor_defaults.author_per_refresh": "20",
-    "monitor_defaults.search_limit": "15",
     "monitor_defaults.recency_years": "2",
     # The one preprint switch: whether arXiv and bioRxiv are asked, by Feed
     # monitor searches and by Discovery searches alike.
@@ -95,7 +94,6 @@ DISCOVERY_SETTING_BOUNDS: dict[str, tuple[float, float]] = {
     "schedule.refresh_interval_hours": (0, 168),
     "schedule.feed_refresh_interval_hours": (0, 168),
     "monitor_defaults.author_per_refresh": (1, 100),
-    "monitor_defaults.search_limit": (1, 50),
     "monitor_defaults.recency_years": (0, 10),
 }
 

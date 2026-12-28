@@ -91,7 +91,6 @@ Read on every refresh, so they apply to existing monitors as well as new ones.
 | Control | Defined in | Default | Read by | Controls | Calibrate | Exposed | Status |
 |---|---|---|---|---|---|---|---|
 | `monitor_defaults.author_per_refresh` | `src/alma/discovery/defaults.py` | `20` | `feed._read_monitor_refresh_settings` | Recent papers pulled per author monitor per refresh. | Feed refresh result: raise if a prolific author's new papers fall outside it. | Settings: Discovery Settings, Feed Refresh Limits (Advanced) | live |
-| `monitor_defaults.search_limit` | `src/alma/discovery/defaults.py` | `15` | `feed._read_monitor_refresh_settings` | Candidates per topic, keyword, venue, preprint or branch monitor. | Feed refresh result: `raw_candidates` against `accepted_candidates`. | Settings: Discovery Settings, Feed Refresh Limits (Advanced) | live |
 | `monitor_defaults.recency_years` | `src/alma/discovery/defaults.py` | `2` | `feed._resolve_feed_from_year` | The Feed's age window: a monitor keeps papers from the last N years. The one owner of that window; `from_year` does not narrow it. | Feed refresh result `rejected_recency`. | Feed page, Tune monitors, What the Feed shows | live |
 | `monitor_defaults.include_preprints` | `src/alma/discovery/defaults.py` | `true` | `source_search.resolve_source_policy` | The one preprint switch: arXiv and bioRxiv in Feed monitor and Discovery search. Preprint monitors force it on. | Feed refresh result by source. | Feed page, Tune monitors, What the Feed shows | live |
 
@@ -448,7 +447,13 @@ Registered in `setup_scheduler`. Network jobs also pass `scheduled_network_refus
 | `_VECTOR_LEADS_PER_BUILD` | `src/alma/application/discovery/frontier.py` | `3000` | `fill_frontier_vectors` | Leads whose vector a build asks Semantic Scholar for. | Job result `vectors`. | nowhere | live |
 | `LEADS_PER_DAY` | `src/alma/services/lead_embeddings.py` | `300` | `leads_left_today` | Leads that get a local vector in 24 hours. | Activity: the local lead fill. | nowhere | live |
 | `RECOMMEND_MAX_SEEDS` | `src/alma/discovery/semantic_scholar.py` | `100` | `recommend_from_seeds`, `_s2_seed_windows` | Provider limit on seeds per list. Sets rotation laps. | Job result rotation lap. | nowhere | live |
-| `DEFAULT_LANE_DEADLINE_S` | `src/alma/discovery/source_search.py` | `8.0` | `search_across_sources`, `stream_across_sources` | Seconds a multi-source search waits for its sources. Feed monitors use this. | no measure | nowhere | live |
+| `DEFAULT_LANE_DEADLINE_S` | `src/alma/discovery/source_search.py` | `8.0` | `search_across_sources`, `stream_across_sources` | Seconds a multi-source search waits for its sources, unless the caller says otherwise. | no measure | nowhere | live |
+| `NEW_PAPERS_DEADLINE_S` | `src/alma/discovery/source_search.py` | `120.0` | `feed._run_monitor_source_search` | The same for a Feed monitor's search, which reads every new match in the background. | Feed refresh result `failed_sources`. | nowhere | live |
+| `NEW_PAPERS_CAP` | `src/alma/discovery/source_search.py` | `1000` | `_new_paper_searches` | Safety cap on the new papers one source returns for a Feed monitor. | Activity: a note when it is reached; monitor result `capped_sources`. | nowhere | live |
+| `_CROSSREF_NEW_ROWS` | `src/alma/discovery/source_search.py` | `200` | `_new_paper_searches` | Crossref's best matches of the window for a Feed monitor; it cannot search for all words. | Feed refresh result `source_counts`. | nowhere | live |
+| `_TOPIC_RANKED_ROWS` | `src/alma/discovery/source_search.py` | `100` | `_new_paper_searches` | OpenAlex's best matches of the window added to a topic monitor's search. | Feed refresh result `source_counts`. | nowhere | live |
+| `_WINDOW_MAX_PAGES` | `src/alma/discovery/biorxiv.py` | `40` | `search_works` | Pages of 30 entries read of bioRxiv's window for a Feed monitor. | Server log: a warning when it is reached. | nowhere | live |
+| `_WINDOW_SHORT_PAGES` | `src/alma/discovery/biorxiv.py` | `10` | `search_works` | The same for Discovery and Find & Add. | no measure | nowhere | live |
 | `FINDADD_LANE_DEADLINE_S` | `src/alma/discovery/source_search.py` | `15.0` | `stream_online_sources` | The same for Find & Add. | Source chips showing timeout. | nowhere | live |
 
 <!-- inventory: inline -->
@@ -599,6 +604,7 @@ Registered in `setup_scheduler`. Network jobs also pass `scheduled_network_refus
 | Control | Defined in | Default | Read by | Controls | Calibrate | Exposed | Status |
 |---|---|---|---|---|---|---|---|
 | `MONITOR_SEARCH_TEMPERATURE` | `src/alma/application/feed.py` | `0.22` | `_monitor_search_plan`, then `source_search._merge_candidates_from_sources` | Higher trusts provider rank over title match when merging a query's results. Keyword monitors cap it at 0.12, preprint and branch monitors floor it at 0.32 and 0.34. Constant since the settings audit of 2026-12-13 (was a Discovery setting; migration 86 deletes stored values). | Feed refresh result `rejected_match`. | nowhere | live |
+| `_POSTED_OVERLAP_DAYS` | `src/alma/application/feed.py` | `3` | `_posted_since` | Days before the last successful check that a Feed monitor asks bioRxiv for again. | no measure | nowhere | live |
 | `ZERO_YIELD_WARNING_RUNS` | `src/alma/application/feed_monitors.py` | `3` | `_monitor_health`, `feed_refresh_outcome` | Empty runs before a monitor warns. | Feed refresh result. | nowhere | live |
 | `FEED_INBOX_DAYS` | `src/alma/application/feed_rows.py` | `60` | `home._window`, `GET /feed` default `since_days`, `count_new_feed_items`, `feed_view_cutoff` (stale-score rescore) | The Feed's view window, and the window of the Home counts. The Feed page still sends `since_days: 60` itself (`FeedPage.tsx`). | no measure | nowhere | live |
 | `RECENT_DAYS` | `src/alma/application/home.py` | `7` | `home._window` | Window of the Home recent counts. | no measure | nowhere | live |

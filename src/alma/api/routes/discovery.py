@@ -92,7 +92,6 @@ def _read_settings(db: sqlite3.Connection) -> DiscoverySettingsResponse:
         ),
         monitor_defaults=DiscoveryMonitorDefaults(
             author_per_refresh=int(kv["monitor_defaults.author_per_refresh"]),
-            search_limit=int(kv["monitor_defaults.search_limit"]),
             recency_years=int(kv["monitor_defaults.recency_years"]),
             include_preprints=kv["monitor_defaults.include_preprints"].lower() == "true",
         ),

@@ -2055,7 +2055,6 @@ interface DiscoverySources {
 
 export interface DiscoveryMonitorDefaults {
   author_per_refresh: number
-  search_limit: number
   recency_years: number
   include_preprints: boolean
 }
