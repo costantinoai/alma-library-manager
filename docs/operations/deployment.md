@@ -271,7 +271,7 @@ backup first if the release notes mention one:
 
 **Cutting a release** (maintainer): write `docs/releases/vX.Y.Z.md`,
 then run `scripts/release.sh X.Y.Z` — preflight, tests, bump, tag,
-locally-signed connector built from the tag, push, GitHub release.
+connector (signed locally only if it changed), push, GitHub release.
 Fully local; no CI secrets. Details in `extension/README.md` →
 "How releases work". Images are published only from the release tag, so
 build them locally first and embed one paper in each: `docker build .`

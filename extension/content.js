@@ -6,7 +6,7 @@
  * extension — that the connector is installed and whether it is still
  * compatible with this ALMa build:
  *
- *   data-alma-connector           the connector's release version (manifest)
+ *   data-alma-connector           the connector's own version (manifest)
  *   data-alma-connector-contract  the save-contract version this connector
  *                                 was built against (see CONTRACT below)
  *

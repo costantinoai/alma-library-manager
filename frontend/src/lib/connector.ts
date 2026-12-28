@@ -5,7 +5,7 @@
  * data-attributes on <html> at document_start when its content script runs on
  * an ALMa UI origin:
  *
- *   data-alma-connector           -> connector release version (e.g. "0.14.0")
+ *   data-alma-connector           -> connector's own version (e.g. "1.0.0")
  *   data-alma-connector-contract  -> the save-contract version it was built for
  *
  * The web app reads the marker, then pings the backend for ITS current
@@ -19,7 +19,7 @@
  */
 
 export interface ConnectorMarker {
-  /** Connector release version (manifest) — shown to the user, not compared. */
+  /** The connector's own version (manifest) — shown to the user, not compared. */
   version: string
   /** Save-contract version the installed connector was built against. */
   contract: number

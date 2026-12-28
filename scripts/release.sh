@@ -9,8 +9,13 @@
 # Replaces the extension/hooks/pre-push hook (per-clone, silent when
 # missing) with an explicit, resumable pipeline:
 #
-#   preflight -> bump -> commit -> tag -> sign connector (from the TAG,
-#   via git archive) -> push -> GitHub release (curated notes) -> upload
+#   preflight -> bump -> commit -> tag -> connector -> push ->
+#   GitHub release (curated notes) -> upload
+#
+# The Firefox connector has its own version (extension/manifest.json). When its
+# files did not change since the previous release, that release's signed .xpi is
+# attached again. When they changed, its version must be higher: it is signed
+# from the TAG and offered to installed connectors as an update.
 #
 # Trust model (deliberate):
 #   - The AMO signing key lives ONLY in ~/.config/alma/amo.env (0600).
@@ -46,7 +51,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --check) CHECK_ONLY=1 ;;
     --skip-tests) SKIP_TESTS=1 ;;
-    -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,37p' "$0"; exit 0 ;;
     *) echo "Unknown option: $1"; exit 2 ;;
   esac
   shift
@@ -55,7 +60,6 @@ done
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Usage: scripts/release.sh X.Y.Z [--check] [--skip-tests]"; exit 2; }
 TAG="v$VERSION"
 NOTES="docs/releases/$TAG.md"
-XPI="dist/alma-connector-$VERSION.xpi"
 
 say()  { printf '\033[1m[release]\033[0m %s\n' "$*"; }
 fail() { printf '\033[31m[release] FAIL:\033[0m %s\n' "$*" >&2; exit 1; }
@@ -87,7 +91,6 @@ fi
 [ -f "$NOTES" ] || fail "release notes missing: write $NOTES first (they become the GitHub release body)"
 command -v gh >/dev/null || fail "gh (GitHub CLI) not installed"
 gh auth status >/dev/null 2>&1 || fail "gh not authenticated"
-[ -f "$CREDS" ] || fail "AMO credentials missing: $CREDS"
 command -v npx >/dev/null || fail "npx (Node) not installed"
 command -v docker >/dev/null || say "note: docker not found — fine, GHCR build runs on GitHub"
 
@@ -95,6 +98,24 @@ command -v docker >/dev/null || say "note: docker not found — fine, GHCR build
 # fails them only after the whole backend suite has run.
 node_major="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
 [ "$SKIP_TESTS" -eq 1 ] || git rev-parse -q --verify "refs/tags/$TAG" >/dev/null || [ "$node_major" -ge 22 ] || fail "Node $node_major found; the frontend tests need Node 22 or newer (e.g. nvm use 22)"
+
+# The connector: compare it with the previous release (in resume mode, the one
+# before the tag) and check now that its signed file can be had.
+REF=HEAD
+BEFORE=HEAD
+if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then REF="$TAG"; BEFORE="$TAG^"; fi
+BASE="$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$BEFORE")" || fail "no previous release tag found"
+CONNECTOR="$(extension/release.sh plan "$BASE" "$REF")" || fail "connector not ready to release"
+CONNECTOR_VERSION="$(extension/release.sh version "$REF")"
+XPI="dist/alma-connector-$CONNECTOR_VERSION.xpi"
+if [ "$CONNECTOR" = sign ]; then
+  [ -f "$CREDS" ] || fail "AMO credentials missing: $CREDS"
+  say "connector $CONNECTOR_VERSION: changed since $BASE, will be signed"
+else
+  gh release view "$BASE" --repo "$REPO" --json assets --jq '.assets[].name' | grep -qxF "$(basename "$XPI")" \
+    || fail "release $BASE has no $(basename "$XPI") to attach again"
+  say "connector $CONNECTOR_VERSION: unchanged since $BASE, its signed file is attached again"
+fi
 
 say "preflight OK"
 [ "$CHECK_ONLY" -eq 1 ] && { say "--check: stopping before any writes"; exit 0; }
@@ -123,24 +144,31 @@ fi
 if ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
   say "bumping to $VERSION"
   sed -i -E "s/^version = \"[^\"]+\"/version = \"$VERSION\"/" pyproject.toml
-  node -e 'const fs=require("fs");for(const f of ["extension/manifest.json","extension/package.json"]){const m=JSON.parse(fs.readFileSync(f,"utf8"));m.version=process.argv[1];fs.writeFileSync(f,JSON.stringify(m,null,2)+"\n")}' "$VERSION"
-  git add pyproject.toml extension/manifest.json extension/package.json "$NOTES"
+  git add pyproject.toml "$NOTES"
+  # A new connector is offered to installed ones through the docs site, which
+  # the push of main publishes.
+  if [ "$CONNECTOR" = sign ]; then git add "$(extension/release.sh offer "$TAG")"; fi
   git commit -m "chore(release): $TAG"
   git tag "$TAG"
   say "committed + tagged $TAG"
 fi
 
 # ---------------------------------------------------------------------------
-# Connector — signed FROM THE TAG. Reuses an existing artifact on resume
-# (AMO refuses to re-sign a version).
+# Connector — signed FROM THE TAG when it changed, else the file users already
+# have. A signed file already in dist/ is reused on resume (AMO refuses to sign
+# a version twice).
 # ---------------------------------------------------------------------------
-if [ -f "$XPI" ]; then
+if [ "$CONNECTOR" = reuse ]; then
+  say "fetching connector $CONNECTOR_VERSION from $BASE"
+  gh release download "$BASE" --repo "$REPO" --pattern "$(basename "$XPI")" --dir dist --clobber \
+    || fail "could not download the signed connector from $BASE"
+elif [ -f "$XPI" ]; then
   say "signed connector already present: $XPI (resume)"
 else
-  say "building + signing connector from $TAG"
-  extension/release.sh --local --version "$VERSION" --from-tag "$TAG" || fail "connector build/sign failed"
-  [ -f "$XPI" ] || fail "expected artifact missing: $XPI"
+  say "building + signing connector $CONNECTOR_VERSION from $TAG"
+  extension/release.sh sign "$TAG" || fail "connector build/sign failed"
 fi
+[ -f "$XPI" ] || fail "expected artifact missing: $XPI"
 
 # ---------------------------------------------------------------------------
 # Publish — push, then release + artifact. Each step no-ops when done.
