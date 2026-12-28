@@ -481,7 +481,7 @@ def _candidates_by_openalex_id(
                    venue, cited_by_count, coupling_count, metadata
             FROM discovery_frontier
             WHERE openalex_id IN ({placeholders})
-              AND (expires_at IS NULL OR expires_at > datetime(?))
+              AND (expires_at IS NULL OR expires_at > ?)
             """,
             [*chunk, utcnow_iso()],
         ).fetchall()
