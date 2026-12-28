@@ -11,6 +11,10 @@ hide:
 **A**nother **L**ibrary **M**anager — a personal, self-hosted academic
 literature monitor.
 
+<video controls playsinline preload="metadata" poster="media/alma-teaser-poster.jpg" aria-label="ALMa in 49 seconds: thousands of new papers come out every day, and ALMa helps you find the few that matter to you" style="width: 100%; border-radius: 0.4rem;">
+  <source src="media/alma-teaser.mp4" type="video/mp4">
+</video>
+
 ALMa watches the publication record on your behalf, surfaces new work
 from the people and topics you care about, recommends adjacent papers
 you haven't seen, and maintains the curated library that anchors all
