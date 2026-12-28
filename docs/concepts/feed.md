@@ -20,8 +20,8 @@ paper that's new to ALMa. The monitor types:
 | Monitor | Source |
 |---|---|
 | **Author monitor** | A followed author publishes a new work (OpenAlex). |
-| **Topic monitor** | OpenAlex returns a new work matching a topic / concept query. |
-| **Query monitor** | A free-text query against OpenAlex search returns a new work. |
+| **Topic monitor** | A new work whose title, abstract or OpenAlex topic matches the topic, in any enabled source. |
+| **Query monitor** | A new work whose title or abstract matches your rule (`AND`, `OR`, `NOT`, "phrases"), in any enabled source. |
 | **Journal monitor** | A new work is published in a followed journal — matched by exact OpenAlex **source id** (see below), not a name search. |
 
 A book chapter (OpenAlex type `book-chapter`) never becomes a Feed item: the
@@ -34,6 +34,13 @@ Journal monitors are noisy by nature (a busy venue publishes constantly),
 so they live on their **own Feed surface** — the **Journals** tab — instead
 of mixing into the author/topic/keyword **Inbox**. See
 [Journal (venue) monitors](#journal-venue-monitors).
+
+A topic or query monitor asks each source for **everything** published since 60
+days before its last successful check, in the source's own search syntax, and
+skips what the Feed already has. Words match exactly: `representation` does not
+find "representations". Crossref cannot combine words, so it gives its 200 best
+matches of that period. bioRxiv is searched through Europe PMC, which has a
+preprint about a week after it is posted.
 
 Monitors run on a schedule (default: every few hours) via the
 APScheduler background loop. You can also trigger them manually from
@@ -181,19 +188,19 @@ abstract (case-insensitive). An empty list admits the whole venue.
 
 Two different bounds apply, and they are not the same:
 
-* **Download bound.** Each refresh pulls up to the monitor's
-  `search_limit` (default **15**, per-monitor override allowed) most-recent
-  works published on or after `current_year − monitor_defaults.recency_years`
-  (default **2** years). The global `from_year` setting governs author fetches
-  only and does not narrow this window. Because the sort is
-  `publication_date:desc`, successive refreshes keep pulling the newest works.
+* **Download bound.** Each refresh reads **every** work published since **60
+  days before the monitor's last successful check** and skips the works the
+  Feed already has. The overlap is there because a paper can reach OpenAlex
+  weeks after its publication date (of 400 new works, 17% took more than 30
+  days). A monitor that failed for a while asks from where it stopped. There is
+  no "newest N" cut; a safety cap of 5,000 works is logged and shown in
+  Activity when it is reached.
 * **Display bound.** The Feed view — Inbox *and* Journals — is bounded to the
   **last 60 days** by publication date (falling back to `fetched_at` when the
   date is unknown). The **New** view applies the latest-refresh-or-24-hours
   union within that display window.
 
-So a journal shows its **recent (≤60-day)** papers; the ~2-year download
-window only caps how far back the OpenAlex query reaches. Older fetched works
+So a journal shows its **recent (≤60-day)** papers. Older fetched works
 remain in the corpus (Library / Discovery / Corpus Explorer) but age out of
 the Feed like everything else.
 

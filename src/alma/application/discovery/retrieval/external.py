@@ -163,24 +163,14 @@ def _retrieve_external_channel(
         },
     }
 
-    # Lean: prepared text and a few fields per lead; the hits are read back
-    # in full before merging.
-    frontier_search = build_lean_frontier_index(db)
-    if not frontier_search:
-        return [], {
-            "external_lanes": {},
-            "lane_runs": [],
-            "network_calls": 0,
-            "frontier_size": 0,
-            **taste_summary,
-        }
-
     settings = read_discovery_settings(db)
     controls = _resolve_lens_branch_controls(lens)
     temperature = _resolve_branch_temperature(settings)
     resolution = _resolve_branch_resolution(controls.get("resolution"))
 
-    runs: list[tuple[str, str, list[dict], dict[str, Any]]] = []
+    # Every search first, as (lane, query, branch it is for): the index then
+    # keeps only the words they ask for.
+    searches: list[tuple[str, str, dict[str, Any]]] = []
     branches = (
         resolved_branches
         if resolved_branches is not None
@@ -211,44 +201,43 @@ def _retrieve_external_channel(
             ("branch_explore", plan.get("explore_queries") or []),
         ):
             for query in queries:
-                runs.append(
+                searches.append(
                     (
                         mode,
                         query,
-                        search_frontier(frontier_search, query, limit=max(8, limit // 2)),
                         {
                             "branch_id": str(branch.get("id") or ""),
                             "branch_mode": mode.removeprefix("branch_"),
                             "branch_label": str(branch.get("label") or ""),
-                            "branch_core_topics": list(
-                                branch.get("core_topics") or []
-                            ),
-                            "branch_explore_topics": list(
-                                branch.get("explore_topics") or []
-                            ),
+                            "branch_core_topics": list(branch.get("core_topics") or []),
+                            "branch_explore_topics": list(branch.get("explore_topics") or []),
                         },
                     )
                 )
+    searches += [("taste_topic", topic, {}) for topic, _weight in preferred_topics]
+    searches += [("recent_win", query, {}) for query, _strength in recent_wins]
 
-    for topic, _weight in preferred_topics:
-        runs.append(
-            (
-                "taste_topic",
-                topic,
-                search_frontier(frontier_search, topic, limit=max(8, limit // 2)),
-                {},
-            )
-        )
-    for query, _strength in recent_wins:
-        runs.append(
-            (
-                "recent_win",
-                query,
-                search_frontier(frontier_search, query, limit=max(8, limit // 2)),
-                {},
-            )
-        )
+    # Lean: prepared text and a few fields per lead; the hits are read back
+    # in full before merging.
+    frontier_search = build_lean_frontier_index(db, [query for _lane, query, _branch in searches])
+    if not frontier_search:
+        return [], {
+            "external_lanes": {},
+            "lane_runs": [],
+            "network_calls": 0,
+            "frontier_size": 0,
+            **taste_summary,
+        }
 
+    runs: list[tuple[str, str, list[dict], dict[str, Any]]] = [
+        (
+            lane_type,
+            query,
+            search_frontier(frontier_search, query, limit=max(8, limit // 2)),
+            metadata,
+        )
+        for lane_type, query, metadata in searches
+    ]
     for author, _weight in preferred_authors:
         author_key = lower_collapsed(author)
         matched = list(

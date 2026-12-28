@@ -11,7 +11,7 @@ import math
 import re
 from collections import Counter
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 
@@ -116,28 +116,48 @@ def _tokens(candidate: dict) -> set[str]:
     return {token for token in re.findall(r"[a-z0-9]{3,}", text)}
 
 
-def _semantic_similarity(left: dict, right: dict) -> float | None:
-    left_model = str(left.get("_ranking_embedding_model") or "").strip()
-    right_model = str(right.get("_ranking_embedding_model") or "").strip()
-    left_vector = left.get("_ranking_embedding")
-    right_vector = right.get("_ranking_embedding")
-    if not left_model or left_model != right_model:
-        return None
+class _Embedding(NamedTuple):
+    """A ranking vector and its length."""
+
+    vector: np.ndarray
+    norm: float
+
+
+def _sum_in_order(values: np.ndarray) -> float:
+    """The sum from left to right. numpy's own order changes the last bit, and that
+    bit decides between two cards that tie."""
+    return float(np.add.accumulate(values)[-1])
+
+
+def _embedding(card: dict) -> _Embedding | None:
+    """The card's ranking vector and its length; None without a usable one."""
     try:
-        if len(left_vector) != len(right_vector) or not len(left_vector):
-            return None
-        dot = sum(float(a) * float(b) for a, b in zip(left_vector, right_vector))
-        left_norm = math.sqrt(sum(float(value) ** 2 for value in left_vector))
-        right_norm = math.sqrt(sum(float(value) ** 2 for value in right_vector))
+        vector = np.asarray(card.get("_ranking_embedding"), dtype=float)
     except (TypeError, ValueError):
         return None
-    if left_norm <= 0.0 or right_norm <= 0.0:
+    if vector.ndim != 1 or not vector.size:
         return None
-    return clamp(dot / (left_norm * right_norm), 0.0, 1.0)
+    norm = math.sqrt(_sum_in_order(vector * vector))
+    return _Embedding(vector, norm) if norm > 0.0 else None
 
 
-def _similarity(left: dict, right: dict) -> float:
-    semantic = _semantic_similarity(left, right)
+def _semantic_similarity(
+    left: dict, right: dict, embedding: Callable[[dict], _Embedding | None] = _embedding
+) -> float | None:
+    left_model = str(left.get("_ranking_embedding_model") or "").strip()
+    right_model = str(right.get("_ranking_embedding_model") or "").strip()
+    if not left_model or left_model != right_model:
+        return None
+    a, b = embedding(left), embedding(right)
+    if a is None or b is None or a.vector.shape != b.vector.shape:
+        return None
+    return clamp(_sum_in_order(a.vector * b.vector) / (a.norm * b.norm), 0.0, 1.0)
+
+
+def _similarity(
+    left: dict, right: dict, embedding: Callable[[dict], _Embedding | None] = _embedding
+) -> float:
+    semantic = _semantic_similarity(left, right, embedding)
     if semantic is not None:
         return semantic
     a, b = _tokens(left), _tokens(right)
@@ -147,13 +167,19 @@ def _similarity(left: dict, right: dict) -> float:
 
 
 def _remembered_similarity() -> Callable[[dict, dict], float]:
-    """`_similarity` that computes each pair once: MMR asks for it on every pick."""
+    """`_similarity` that computes each pair, and each card's vector, once: MMR asks on every pick."""
     known: dict[tuple[int, int], float] = {}
+    embeddings: dict[int, _Embedding | None] = {}
+
+    def embedding(card: dict) -> _Embedding | None:
+        if id(card) not in embeddings:
+            embeddings[id(card)] = _embedding(card)
+        return embeddings[id(card)]
 
     def similarity(left: dict, right: dict) -> float:
         key = (id(left), id(right))
         if key not in known:
-            known[key] = _similarity(left, right)
+            known[key] = _similarity(left, right, embedding)
         return known[key]
 
     return similarity

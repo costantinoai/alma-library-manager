@@ -21599,13 +21599,6 @@
             "title": "Author Per Refresh",
             "default": 20
           },
-          "search_limit": {
-            "type": "integer",
-            "maximum": 50.0,
-            "minimum": 1.0,
-            "title": "Search Limit",
-            "default": 15
-          },
           "recency_years": {
             "type": "integer",
             "maximum": 10.0,

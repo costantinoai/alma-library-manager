@@ -344,9 +344,35 @@ reference edges we already hold. On the dev corpus, 395,560 stored edges yield
 5,178 works cited by a Library paper that we have no metadata for — the frontier
 is already implied by the database.
 
+Every build also lists the works published in the last 60 days that cite any
+saved paper: OpenAlex takes 100 ids in one request, and each listing is read to
+its end, so a highly cited paper does not crowd out the others. The metadata is
+fetched only for works that are not known yet, the newest 1,500 per build.
+
 A frontier row is a **lead, not a corpus citizen**. It carries no membership
 state, so it never enters Insights counts, dedup, or any preference
 query. It is promoted into `papers` only when actually staged as a suggestion.
+
+A lead is readable until it expires, with or without a vector: Semantic Scholar
+can index a paper weeks after OpenAlex. When S2 gives no vector, the row keeps
+its answer (`last_error`) and the time of it (`terminal_at`), and S2 is asked
+again by the rule for stored papers (`services/s2_dispatch.py`). Finding the
+lead again does not restart that wait.
+
+**The vector queue.** One run asks S2 about up to 3,000 leads: live ones without
+a vector, with an id S2 takes, that S2 has not answered or whose answer is due
+again. The ids follow the rule for stored papers: S2 id and DOI, else PubMed,
+PMC or MAG id. The second one is asked only when S2 does not find the first. Two orders take turns, each sure of half the places: the works your
+Library cites most, and the newest papers by publication date, which usually
+have a coupling count of 0. A lead lives 30 days after a source last named it.
+It stays stored for 30 more, so that a lead found again keeps its vector, and is
+then deleted.
+
+**Local vectors.** A lead S2 answered without a vector, or cannot be asked about,
+gets one here from its title and abstract when local SPECTER2 is on
+(`services/lead_embeddings.py`). It runs in the background once no paper waits
+for a vector, newest papers first, at most 300 leads in 24 hours: about 25
+minutes on a Raspberry Pi 4.
 
 **Searching it.** `search_frontier` orders by match, then newest year: a literal
 title phrase scores exactly 1.0, so without the second key the frontier's own
@@ -357,8 +383,8 @@ and the lens-wide lanes take turns. A probing branch stops at a quarter share. A
 cut by score alone gave the channel to the branch with the most literal matches.
 
 **Building it.** `frontier.run_frontier_maintenance` is the single owner of the
-three-phase sequence (bibliographic coupling → query/taste leads → S2 vector
-fill) and of the commit between phases — each phase gathers over HTTP with no
+sequence (bibliographic coupling → query/taste leads → S2 vector fill → delete
+long-expired leads) and of the commit between phases — each phase gathers over HTTP with no
 transaction open, writes, then commits before the next phase's network calls
 begin. Two callers, one implementation: the periodic citation-graph job, and
 the Health task **Rebuild the Discovery frontier** (`discovery_frontier`, run

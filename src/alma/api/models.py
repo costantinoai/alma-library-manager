@@ -627,7 +627,6 @@ class DiscoveryMonitorDefaults(BaseModel):
     """Default retrieval behavior for Feed monitors."""
 
     author_per_refresh: int = discovery_setting_field("monitor_defaults.author_per_refresh", int)
-    search_limit: int = discovery_setting_field("monitor_defaults.search_limit", int)
     recency_years: int = discovery_setting_field("monitor_defaults.recency_years", int)
     include_preprints: bool = _DEFAULTS["monitor_defaults.include_preprints"] == "true"
 

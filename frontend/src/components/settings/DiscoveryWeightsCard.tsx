@@ -90,7 +90,6 @@ const discoverySchema = z.object({
   }),
   monitor_defaults: z.object({
     author_per_refresh: bounded('monitor_defaults.author_per_refresh').int(),
-    search_limit: bounded('monitor_defaults.search_limit').int(),
   }),
   embedding_model: z.string(),
   recommendation_mode: z.string(),
@@ -339,16 +338,6 @@ function DiscoverySettingsForm({ saved }: { saved: DiscoverySettings }) {
                   max={BOUNDS['monitor_defaults.author_per_refresh'].max}
                   onChange={(v) =>
                     form.setValue('monitor_defaults.author_per_refresh', v, { shouldDirty: true })
-                  }
-                />
-                <SettingsNumberField
-                  label="Papers per topic or journal check"
-                  description="How many of the newest matches a Feed refresh fetches for each topic, keyword or journal monitor."
-                  value={values.monitor_defaults.search_limit}
-                  min={BOUNDS['monitor_defaults.search_limit'].min}
-                  max={BOUNDS['monitor_defaults.search_limit'].max}
-                  onChange={(v) =>
-                    form.setValue('monitor_defaults.search_limit', v, { shouldDirty: true })
                   }
                 />
               </div>

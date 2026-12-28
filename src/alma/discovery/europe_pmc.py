@@ -15,6 +15,7 @@ API reference: https://europepmc.org/RestfulWebService
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from typing import Any
 
 from alma.core.fetch_outcome import SourceRequestError, request_json
@@ -103,10 +104,11 @@ def search_works(
     limit: int = 20,
     from_year: int | None = None,
     open_access_only: bool = False,
+    publisher: str | None = None,
 ) -> list[dict]:
     """Search Europe PMC by free-text query, newest-relevant first.
 
-    ``from_year`` and ``open_access_only`` are pushed into the query string
+    ``from_year``, ``open_access_only`` and ``publisher`` are pushed into the query string
     server-side rather than filtered locally, so the page we pay for is already
     the page we want.
 
@@ -127,12 +129,47 @@ def search_works(
             pass
     if open_access_only:
         terms.append("(OPEN_ACCESS:y)")
+    if publisher:
+        terms.append(f'(PUBLISHER:"{publisher}")')
 
+    rows = _search_rows(" AND ".join(terms), page_size=min(max(int(limit), 1), _MAX_PAGE_SIZE))
+    return _candidates(rows)[: max(1, int(limit))]
+
+
+def search_new_works(
+    query: str,
+    *,
+    published_since: str,
+    limit: int = 1000,
+    on_cap: Callable[[], None] | None = None,
+    publisher: str | None = None,
+) -> list[dict]:
+    """Every record first published since a date whose title or abstract matches ``query``.
+
+    ``query`` takes AND, OR, parentheses and "phrases". Without ``TITLE_ABS``
+    Europe PMC searches the full text too. ``publisher`` keeps the records of
+    one, such as a preprint server. One request answers with up to 1,000
+    records. Raises as `search_works` does.
+    """
+    from_publisher = f' AND (PUBLISHER:"{publisher}")' if publisher else ""
+    rows = _search_rows(
+        f"TITLE_ABS:({query}) AND (FIRST_PDATE:[{published_since} TO 3000-12-31]){from_publisher}",
+        page_size=min(limit, 1000),
+    )
+    if len(rows) >= min(limit, 1000):
+        logger.warning("Europe PMC new works for %r: safety cap reached, %d read", query, len(rows))
+        if on_cap is not None:
+            on_cap()
+    return _candidates(rows)
+
+
+def _search_rows(query: str, *, page_size: int) -> list[dict]:
+    """The records one Europe PMC search answers with; raises `SourceRequestError` on a failure."""
     params: dict[str, Any] = {
-        "query": " AND ".join(terms),
+        "query": query,
         "format": "json",
         "resultType": _RESULT_TYPE,
-        "pageSize": min(max(int(limit), 1), _MAX_PAGE_SIZE),
+        "pageSize": page_size,
     }
 
     payload = request_json(
@@ -150,16 +187,13 @@ def search_works(
         rows = []  # a `resultList` is an answer; no `result` inside it is no rows
     if not isinstance(rows, list):
         raise SourceRequestError("Europe PMC search answer has no resultList", source="europe_pmc")
+    return [row for row in rows if isinstance(row, dict)]
 
-    out: list[dict] = []
-    total = max(len(rows), 1)
-    for idx, item in enumerate(rows):
-        if not isinstance(item, dict):
-            continue
-        candidate = _europe_pmc_to_candidate(item, rank_score(idx, total))
-        if candidate:
-            out.append(candidate)
-    return out[: max(1, int(limit))]
+
+def _candidates(rows: list[dict]) -> list[dict]:
+    """Search records as candidates, scored by their place in the answer."""
+    mapped = (_europe_pmc_to_candidate(row, rank_score(i, len(rows))) for i, row in enumerate(rows))
+    return [candidate for candidate in mapped if candidate]
 
 
 def lookup_by_doi(doi: str) -> dict | None:

@@ -13,9 +13,9 @@ from datetime import datetime, timedelta
 from typing import NamedTuple
 
 from alma.application.feed_query_language import (
-    FeedQuerySyntaxError,
     keyword_expression_matches,
     keyword_retrieval_query,
+    new_paper_queries,
 )
 from alma.application.ingest import job_id_of
 from alma.core.concurrency import bounded_thread_pool
@@ -33,7 +33,7 @@ from alma.core.redaction import redact_sensitive_data, redact_sensitive_text
 from alma.core.settings_helpers import upsert_discovery_setting
 from alma.core.sql_helpers import standalone_paper_sql, table_exists
 from alma.core.time import utcnow
-from alma.core.utils import json_loads
+from alma.core.utils import bare_openalex_work_id, json_loads, normalize_doi
 from alma.discovery.defaults import bounded_int, read_discovery_setting, read_discovery_settings
 from alma.openalex.work_types import proposed_work_type_sql
 
@@ -311,11 +311,56 @@ def _monitor_has_explicit_support(
     return False
 
 
-def _monitor_search_limit(monitor: dict, base_limit: int) -> int:
-    monitor_type = str(monitor.get("monitor_type") or "").strip().lower()
-    if monitor_type == "topic":
-        return min(50, max(base_limit, base_limit * 2))
-    return base_limit
+def new_papers_since(monitor: dict) -> str:
+    """The first publication date a check of this monitor asks for (ISO).
+
+    `FEED_INBOX_DAYS` before the last successful check, or before today for a
+    monitor that never had one: of 400 new works 17% reached OpenAlex more than
+    30 days after their publication date, so each check reads the past weeks
+    again and skips what the Feed already has. A monitor that failed for weeks
+    asks from where it stopped.
+    """
+    checked = str(monitor.get("last_success_at") or "") or utcnow().isoformat()
+    return (datetime.fromisoformat(checked) - timedelta(days=FEED_INBOX_DAYS)).date().isoformat()
+
+
+def _works_in_feed(db: sqlite3.Connection, monitor_id: str) -> frozenset[str]:
+    """The OpenAlex ids and DOIs of the papers this monitor already put in the Feed, in any state."""
+    rows = db.execute(
+        """
+        SELECT p.openalex_id, p.doi
+        FROM feed_items fi JOIN papers p ON p.id = fi.paper_id
+        WHERE fi.author_id = ?
+        """,
+        (monitor_id,),
+    ).fetchall()
+    ids = {bare_openalex_work_id(row["openalex_id"] or "") for row in rows}
+    dois = {normalize_doi(row["doi"] or "") or "" for row in rows}
+    return frozenset((ids | dois) - {""})
+
+
+def _is_in_feed(candidate: dict, in_feed: frozenset[str]) -> bool:
+    work_id = bare_openalex_work_id(candidate.get("openalex_id") or "")
+    return work_id in in_feed or (normalize_doi(candidate.get("doi") or "") or "-") in in_feed
+
+
+def _monitor_expression(monitor_type: str, query: str) -> str:
+    """The rule a monitor stands for: its own expression, or every word of its query."""
+    if monitor_type == "query":
+        return query
+    return " AND ".join(_query_terms(query) or re.findall(r"[a-z0-9]+", query.lower()))
+
+
+def _journal_keywords_match(monitor: dict, title: str, abstract: str) -> bool:
+    """Any of a journal monitor's keywords is in the title or abstract; no keywords: every work."""
+    config = monitor.get("config") if isinstance(monitor.get("config"), dict) else {}
+    keywords = [
+        str(k).strip().lower()
+        for k in ((config or {}).get("filter_keywords") or [])
+        if str(k).strip()
+    ]
+    text = f"{title} {abstract}".lower()
+    return not keywords or any(keyword in text for keyword in keywords)
 
 
 def _filter_monitor_candidates(
@@ -337,10 +382,13 @@ def _filter_monitor_candidates(
             rejected_recency += 1
             continue
 
-        if monitor_type == "query":
+        if monitor_type in {"query", "preprint", "branch"}:
             title = str(next_candidate.get("title") or "").strip()
             abstract = str(next_candidate.get("abstract") or "").strip()
-            matches = keyword_expression_matches(expression=query, title=title, abstract=abstract)
+            expression = _monitor_expression(monitor_type, query)
+            matches = keyword_expression_matches(
+                expression=expression, title=title, abstract=abstract
+            )
             next_candidate["monitor_match_score"] = 1.0 if matches else 0.0
             next_candidate["monitor_match_coverage"] = 1.0 if matches else 0.0
             next_candidate["monitor_title_matches"] = 0
@@ -364,20 +412,15 @@ def _filter_monitor_candidates(
             # optional keyword filter narrows a high-volume journal: admit a
             # paper iff ANY keyword matches (case-insensitive) in title OR
             # abstract. Empty list => whole venue admitted.
-            config = monitor.get("config") if isinstance(monitor.get("config"), dict) else {}
-            keywords = [str(k).strip().lower() for k in ((config or {}).get("filter_keywords") or []) if str(k).strip()]
             next_candidate["monitor_match_score"] = 1.0
             next_candidate["monitor_match_coverage"] = 1.0
             next_candidate["monitor_title_matches"] = 0
             next_candidate["monitor_journal_matches"] = 0
-            if keywords:
-                haystack = (
-                    f"{next_candidate.get('title') or ''} "
-                    f"{next_candidate.get('abstract') or ''}"
-                ).lower()
-                if not any(kw in haystack for kw in keywords):
-                    rejected_match += 1
-                    continue
+            if not _journal_keywords_match(
+                monitor, next_candidate.get("title") or "", next_candidate.get("abstract") or ""
+            ):
+                rejected_match += 1
+                continue
 
         filtered.append(next_candidate)
 
@@ -1908,34 +1951,63 @@ def _monitor_search_plan(
     return MonitorSearchPlan(monitor_query, search_query, settings, temperature, only_sources)
 
 
+def _search_new_papers(
+    monitor: dict,
+    *,
+    settings: dict[str, str],
+    from_year: int | None,
+    in_feed: frozenset[str],
+) -> dict:
+    """Everything new for one non-author monitor since its last successful check.
+
+    DB-FREE, so it may run on a pool thread. Both refresh routes (the whole Feed
+    and one monitor) use it. Returns ``{"error_reason": ...}`` when the monitor
+    must be marked failed: a malformed rule, no query, or no source that
+    answered (never "nothing new"). A partial outage keeps what did arrive and
+    names the sources in ``failed_sources``. ``capped_sources`` names a source
+    whose safety cap cut the answer.
+    """
+    try:
+        plan = _monitor_search_plan(monitor, base_settings=settings)
+        if not plan.monitor_query or not plan.search_query:
+            return {"error_reason": "missing_query"}
+        diagnostics: dict = {}
+        found = _run_monitor_source_search(monitor, plan, in_feed=in_feed, diagnostics=diagnostics)
+    except Exception as exc:
+        logger.warning(
+            "Monitor %s search failed: %s", monitor.get("id"), redact_sensitive_text(str(exc))
+        )
+        return {"error_reason": redact_sensitive_text(str(exc))}
+    fresh = [candidate for candidate in found if not _is_in_feed(candidate, in_feed)]
+    candidates, filter_stats = _filter_monitor_candidates(
+        monitor=monitor, query=plan.monitor_query, candidates=fresh, from_year=from_year
+    )
+    return {
+        "monitor_query": plan.monitor_query,
+        "search_query": plan.search_query,
+        "published_since": new_papers_since(monitor),
+        "candidates": candidates,
+        "filter_stats": {**filter_stats, "already_in_feed": len(found) - len(fresh)},
+        "failed_sources": _redacted_failed_sources(diagnostics),
+        "capped_sources": diagnostics.get("capped_sources") or [],
+    }
+
+
 def _run_monitor_source_search(
     monitor: dict,
-    search_query: str,
+    plan: MonitorSearchPlan,
     *,
-    from_year: int | None,
-    settings: dict[str, str],
-    temperature: float,
-    search_limit: int,
-    only_sources: frozenset[str] | None = None,
-    diagnostics: dict | None = None,
+    in_feed: frozenset[str] = frozenset(),
+    diagnostics: dict,
 ) -> list[dict]:
-    """Fetch raw candidates for one monitor.
+    """Ask the sources of one monitor for everything new; raise when none answered.
 
-    Venue (journal) monitors resolve by OpenAlex source id — an exact,
-    rename-proof membership match — instead of the free-text cross-source
-    fan-out every other monitor type uses. This is the single seam both feed
-    refresh call sites (full-inbox worker + single-monitor refresh) share, so
-    the venue special-case can never drift between them.
-
-    Failures (ledger 106 item 3c): when every search source failed, the
-    fan-out raises `SourceRequestError` and both call sites mark the monitor
-    ``failed`` with that reason, never "noop". A partial outage returns the
-    hits that did arrive and lists the failed sources in
-    ``diagnostics["failed_sources"]`` (when ``diagnostics`` is given), which
-    the call sites copy into the monitor's result.
+    A journal monitor resolves by OpenAlex source id: an exact, rename-proof
+    membership match. Every other type searches all enabled sources for its rule.
     """
     from alma.discovery import openalex_related, source_search
 
+    since = new_papers_since(monitor)
     monitor_type = str(monitor.get("monitor_type") or "").strip().lower()
     if monitor_type == "venue":
         config = monitor.get("config") if isinstance(monitor.get("config"), dict) else {}
@@ -1945,23 +2017,33 @@ def _run_monitor_source_search(
             # disables these); fetch nothing rather than fall back to a phrase
             # search that surfaces noise.
             return []
-        candidates = openalex_related.fetch_recent_works_for_source(
-            source_id, from_year=from_year, limit=search_limit
+        candidates = openalex_related.new_works_of_source(
+            source_id,
+            published_since=since,
+            skip=in_feed,
+            matches=(
+                (lambda title, abstract: _journal_keywords_match(monitor, title, abstract))
+                if (config or {}).get("filter_keywords")
+                else None
+            ),
+            on_cap=lambda: diagnostics.update(capped_sources=["openalex"]),
         )
         for candidate in candidates:
             candidate.setdefault("source_api", "openalex")
         return candidates
 
     return source_search.search_across_sources(
-        search_query,
-        limit=search_limit,
-        from_year=from_year,
-        settings=settings,
-        only_sources=only_sources,
+        plan.search_query,
+        new_papers=source_search.NewPapersSearch(
+            since=since,
+            queries=new_paper_queries(_monitor_expression(monitor_type, plan.monitor_query)),
+            with_topic_matches=monitor_type == "topic",
+        ),
+        settings=plan.settings,
+        only_sources=plan.only_sources,
         mode="core",
-        temperature=temperature,
-        # Bulk is the only Semantic Scholar mode with field filters.
-        semantic_scholar_mode="bulk",
+        temperature=plan.temperature,
+        lane_deadline_s=source_search.NEW_PAPERS_DEADLINE_S,
         diagnostics=diagnostics,
     )
 
@@ -1980,12 +2062,11 @@ def _redacted_failed_sources(search_diagnostics: dict) -> list[dict[str, str]]:
 
 def _read_monitor_refresh_settings(discovery_settings: dict):
     """Resolve the monitor-defaults config shared by the full-inbox and
-    single-monitor feed refresh paths: papers per author, papers per search,
-    and the search settings (the source policy reads "Include preprints" from
-    them, as Discovery does)."""
+    single-monitor feed refresh paths: papers per author and the search
+    settings (the source policy reads "Include preprints" from them, as
+    Discovery does)."""
     author_per_refresh = bounded_int(discovery_settings, "monitor_defaults.author_per_refresh")
-    search_limit = bounded_int(discovery_settings, "monitor_defaults.search_limit")
-    return author_per_refresh, search_limit, dict(discovery_settings)
+    return author_per_refresh, dict(discovery_settings)
 
 
 def _normalize_author_work_to_candidate(work: dict) -> dict:
@@ -2094,9 +2175,7 @@ def refresh_feed_inbox(db: sqlite3.Connection, *, ctx=None) -> dict:
     ready_monitors = [m for m in monitors if m.get("health") == "ready"]
     degraded_monitors = [m for m in monitors if m.get("health") != "ready"]
     discovery_settings = read_discovery_settings(db)
-    author_per_refresh, search_limit, monitor_search_settings = _read_monitor_refresh_settings(
-        discovery_settings
-    )
+    author_per_refresh, monitor_search_settings = _read_monitor_refresh_settings(discovery_settings)
     from_year = _resolve_feed_from_year(discovery_settings)
     now = utcnow().isoformat()
 
@@ -2225,50 +2304,8 @@ def refresh_feed_inbox(db: sqlite3.Connection, *, ctx=None) -> dict:
         # Phase B keeps every write on the single SQLite writer, original order.
         feed_monitor_concurrency = 3
 
-        def _plan_and_search(monitor: dict) -> dict:
-            """DB-FREE worker: resolve the search plan, run the remote
-            multi-source search, filter locally. Runs on a pool thread, so it
-            must touch neither ``db`` nor shared mutable state. Returns a result
-            dict (or ``{'error_reason': ...}``) drained sequentially below."""
-            try:
-                plan = _monitor_search_plan(monitor, base_settings=monitor_search_settings)
-                monitor_query, search_query = plan.monitor_query, plan.search_query
-            except FeedQuerySyntaxError as exc:
-                return {"error_reason": redact_sensitive_text(str(exc))}
-            if not monitor_query or not search_query:
-                return {"error_reason": "missing_query"}
-            search_diagnostics: dict = {}
-            try:
-                search_limit_for_monitor = _monitor_search_limit(monitor, search_limit)
-                candidates = _run_monitor_source_search(
-                    monitor,
-                    search_query,
-                    from_year=from_year,
-                    settings=plan.settings,
-                    temperature=plan.temperature,
-                    only_sources=plan.only_sources,
-                    search_limit=search_limit_for_monitor,
-                    diagnostics=search_diagnostics,
-                )
-            except Exception as exc:
-                # Every source failed (SourceRequestError), network off, or a
-                # bug: the monitor is marked failed with this reason below.
-                logger.debug("Non-author monitor refresh failed for %s: %s", monitor["label"], redact_sensitive_text(str(exc)))
-                return {"error_reason": redact_sensitive_text(str(exc))}
-            candidates, filter_stats = _filter_monitor_candidates(
-                monitor=monitor,
-                query=monitor_query,
-                candidates=candidates,
-                from_year=from_year,
-            )
-            return {
-                "monitor_query": monitor_query,
-                "search_query": search_query,
-                "search_limit": search_limit_for_monitor,
-                "candidates": candidates,
-                "filter_stats": filter_stats,
-                "failed_sources": _redacted_failed_sources(search_diagnostics),
-            }
+        # What each monitor has in the Feed already, read before the pool starts.
+        in_feed = {str(m["id"]): _works_in_feed(db, str(m["id"])) for m in non_author_monitors}
 
         # Phase A — concurrent network search. NB: the per-source HTTP
         # diagnostics (source_diag) are collected via a context that does not
@@ -2281,14 +2318,20 @@ def refresh_feed_inbox(db: sqlite3.Connection, *, ctx=None) -> dict:
                 thread_name_prefix="feed-monitor",
             ) as monitor_pool:
                 future_map = {
-                    monitor_pool.submit(_plan_and_search, monitor): str(monitor.get("id") or "")
+                    monitor_pool.submit(
+                        _search_new_papers,
+                        monitor,
+                        settings=monitor_search_settings,
+                        from_year=from_year,
+                        in_feed=in_feed[str(monitor["id"])],
+                    ): str(monitor.get("id") or "")
                     for monitor in non_author_monitors
                 }
                 for future in as_completed(future_map):
                     mid = future_map[future]
                     try:
                         plan_by_monitor[mid] = future.result()
-                    except Exception as exc:  # defensive; _plan_and_search already guards
+                    except Exception as exc:  # defensive; _search_new_papers already guards
                         # The monitor is marked failed with this reason in phase B.
                         logger.warning(
                             "Feed monitor %s planning failed: %s", mid, redact_sensitive_text(str(exc)), exc_info=True
@@ -2317,7 +2360,6 @@ def refresh_feed_inbox(db: sqlite3.Connection, *, ctx=None) -> dict:
 
             monitor_query = plan["monitor_query"]
             search_query = plan["search_query"]
-            search_limit_for_monitor = plan["search_limit"]
             candidates = plan["candidates"]
             filter_stats = plan["filter_stats"]
             _log(
@@ -2357,14 +2399,22 @@ def refresh_feed_inbox(db: sqlite3.Connection, *, ctx=None) -> dict:
                 "candidate_outcomes": candidate_outcomes,
                 "query": monitor_query,
                 "search_query": search_query,
-                "search_limit": search_limit_for_monitor,
+                "published_since": plan["published_since"],
                 "source_counts": source_counts,
                 "failed_sources": plan["failed_sources"],
+                "capped_sources": plan["capped_sources"],
                 **filter_stats,
             }
             monitor_diagnostics.append(diag)
             _record_monitor_result(db, str(monitor["id"]), status=status_value, result=diag, error=None)
             monitor_idx += 1
+            if plan["capped_sources"]:
+                _log(
+                    "monitor_capped",
+                    f"Feed refresh: monitor '{monitor['label']}' has more new papers than one check reads "
+                    f"({', '.join(plan['capped_sources'])}); the oldest were left out",
+                    data=diag,
+                )
             _log(
                 "monitor_done",
                 f"Feed refresh: monitor '{monitor['label']}' produced {monitor_items} new items",
@@ -2491,9 +2541,7 @@ def refresh_feed_monitor(
     # S-4: collect hydration targets for one post-refresh sweep (see refresh_feed_inbox).
     pending_hydration_ids: set[str] = set()
     discovery_settings = read_discovery_settings(db)
-    author_per_refresh, search_limit, monitor_search_settings = _read_monitor_refresh_settings(
-        discovery_settings
-    )
+    author_per_refresh, monitor_search_settings = _read_monitor_refresh_settings(discovery_settings)
 
     if not monitor.get("enabled", True):
         diag = {
@@ -2582,79 +2630,26 @@ def refresh_feed_monitor(
                 pending_hydration_ids=pending_hydration_ids,
             )
         else:
-            try:
-                plan = _monitor_search_plan(monitor, base_settings=monitor_search_settings)
-                monitor_query, search_query = plan.monitor_query, plan.search_query
-            except FeedQuerySyntaxError as exc:
-                error_text = redact_sensitive_text(str(exc))
-                diag = {
-                    "monitor_id": monitor["id"],
-                    "monitor_type": monitor["monitor_type"],
-                    "label": monitor["label"],
-                    "status": "failed",
-                    "reason": error_text,
-                    "papers_found": 0,
-                    "items_created": 0,
-                }
-                _record_monitor_result(
-                    db,
-                    str(monitor["id"]),
-                    status="failed",
-                    result=diag,
-                    error=error_text,
-                )
-                return diag
-
-            if not monitor_query or not search_query:
-                diag = {
-                    "monitor_id": monitor["id"],
-                    "monitor_type": monitor["monitor_type"],
-                    "label": monitor["label"],
-                    "status": "failed",
-                    "reason": "missing_query",
-                    "papers_found": 0,
-                    "items_created": 0,
-                }
-                _record_monitor_result(
-                    db,
-                    str(monitor["id"]),
-                    status="failed",
-                    result=diag,
-                    error="missing_query",
-                )
-                return diag
-
             log_job_step(
                 ctx,
                 "refresh_monitor",
                 f"Refreshing {monitor['monitor_type']} monitor '{monitor['label']}'",
-                data={"monitor_id": monitor["id"], "query": monitor_query, "search_query": search_query},
+                data={"monitor_id": monitor["id"], "published_since": new_papers_since(monitor)},
             )
-            search_limit_for_monitor = _monitor_search_limit(monitor, search_limit)
-            search_diagnostics: dict = {}
-            try:
-                candidates = _run_monitor_source_search(
-                    monitor,
-                    search_query,
-                    from_year=from_year,
-                    settings=plan.settings,
-                    temperature=plan.temperature,
-                    only_sources=plan.only_sources,
-                    search_limit=search_limit_for_monitor,
-                    diagnostics=search_diagnostics,
-                )
-            except Exception as exc:
-                # Same outcome as the full refresh: every source failed
-                # (SourceRequestError), network off, or a bug marks THIS
-                # monitor failed with the reason, never "noop" (ledger 106 3c).
-                error_text = redact_sensitive_text(str(exc))
-                logger.warning("Monitor %s search failed: %s", monitor["id"], error_text)
+            plan = _search_new_papers(
+                monitor,
+                settings=monitor_search_settings,
+                from_year=from_year,
+                in_feed=_works_in_feed(db, str(monitor["id"])),
+            )
+            error_reason = plan.get("error_reason")
+            if error_reason:
                 diag = {
                     "monitor_id": monitor["id"],
                     "monitor_type": monitor["monitor_type"],
                     "label": monitor["label"],
                     "status": "failed",
-                    "reason": error_text,
+                    "reason": error_reason,
                     "papers_found": 0,
                     "items_created": 0,
                 }
@@ -2663,15 +2658,10 @@ def refresh_feed_monitor(
                     str(monitor["id"]),
                     status="failed",
                     result=diag,
-                    error=error_text,
+                    error=error_reason,
                 )
                 return diag
-            candidates, filter_stats = _filter_monitor_candidates(
-                monitor=monitor,
-                query=monitor_query,
-                candidates=candidates,
-                from_year=from_year,
-            )
+            candidates = plan["candidates"]
             found = len(candidates)
             candidate_outcomes = {}
             source_counts = _source_counts(candidates)
@@ -2694,12 +2684,13 @@ def refresh_feed_monitor(
                 "papers_found": found,
                 "items_created": items_created,
                 "candidate_outcomes": candidate_outcomes,
-                "query": monitor_query,
-                "search_query": search_query,
-                "search_limit": search_limit_for_monitor,
+                "query": plan["monitor_query"],
+                "search_query": plan["search_query"],
+                "published_since": plan["published_since"],
                 "source_counts": source_counts,
-                "failed_sources": _redacted_failed_sources(search_diagnostics),
-                **filter_stats,
+                "failed_sources": plan["failed_sources"],
+                "capped_sources": plan["capped_sources"],
+                **plan["filter_stats"],
             }
 
         _record_monitor_result(

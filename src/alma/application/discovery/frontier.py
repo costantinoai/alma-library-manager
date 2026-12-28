@@ -10,39 +10,74 @@ import heapq
 import json
 import logging
 import sqlite3
+from collections import Counter
 from collections.abc import Iterable, Iterator
 from concurrent.futures import as_completed
 from dataclasses import dataclass, field
 from datetime import timedelta
+from itertools import chain
 from typing import Any
 
+from alma.ai.embedding_sources import EMBEDDING_SOURCE_LOCAL, EMBEDDING_SOURCE_SEMANTIC_SCHOLAR
 from alma.core.concurrency import bounded_thread_pool
 from alma.core.db_write import write_in_timed_sections, write_section
+from alma.core.fetch_outcome import SourceRequestError
 from alma.core.http_sources import provider_lookup
 from alma.core.rotation import RotationWindow, load_cursor, save_cursors, take_window
+from alma.core.scoring_math import (
+    MatchText,
+    prepare_query_match_candidate,
+    query_match_score_prepared,
+    query_tokens,
+)
 from alma.core.sql_helpers import standalone_paper_sql, taste_paper_sql, taste_papers_cte
 from alma.core.time import utcnow
-from alma.core.utils import bare_openalex_work_id, candidate_dedup_key
+from alma.core.utils import bare_openalex_work_id, candidate_dedup_key, chunked
 from alma.core.vector_blob import VectorRefusedError, decode_vector, encode_vector
 from alma.discovery import semantic_scholar
 from alma.discovery.defaults import read_discovery_settings
 from alma.openalex.client import (
     _normalize_work,
     batch_fetch_works_by_openalex_ids,
-    fetch_citing_works_for_openalex_id,
+    list_works,
 )
+from alma.openalex.work_types import keep_ingested_works
 
 DEFAULT_BUILD_LIMIT = 1500
 DEFAULT_EXPIRY_DAYS = 30
-_VECTOR_FETCH_BATCH = 400
+#: Leads whose vector one build asks S2 for. About 1,300 new leads a day arrived
+#: on a library of 730 papers, so half of this keeps up and the rest clears a backlog.
+_VECTOR_LEADS_PER_BUILD = 3000
+#: Leads per S2 request, and all the vector step needs of an answer: about 16 KB
+#: a lead instead of 19, so 450 stay under S2's 10 MB per response.
+_VECTOR_FETCH_BATCH = 450
+_VECTOR_FIELDS = "paperId,embedding.specter_v2"
 _DISCOVERY_QUERY_LIMIT = 6
 _DISCOVERY_RESULTS_PER_QUERY = 40
 # Network budgets per maintenance pass. Each is a rotating window over the whole
 # pool, never a fixed top-N (`alma.core.rotation`).
 _S2_RELATED_SEEDS = 6
-_OPENALEX_CITING_SEEDS = 4
+#: Papers asked of S2's recommendations for the seeds: all that one call can give.
+#: Asking 500 instead of 50 gave 373 papers a real library did not know, not 9.
+_S2_RECOMMENDED_PAPERS = 500
+#: How far back a build looks for works that cite a saved paper. Of 400 new works
+#: 17% reached OpenAlex more than 30 days after their publication, 13% more than 60.
+_CITING_WINDOW_DAYS = 60
+#: Works listed at most per 100 saved papers; a real library of 730 papers had
+#: about 2,000 in 60 days.
+_CITING_LIST_CAP = 10_000
 
 logger = logging.getLogger(__name__)
+
+#: A lead's publication date as text, newest sorting highest; its year when that is all there is.
+_PUBLISHED_SQL = (
+    "COALESCE(NULLIF(json_extract(metadata, '$.publication_date'), ''), CAST(year AS TEXT), '')"
+)
+#: The lead has an id S2 can be asked with, the ids `s2_vectors.lookup_ids_for_row` reads.
+_HAS_S2_ID_SQL = (
+    "TRIM(COALESCE(doi, '') || COALESCE(s2_id, '') || COALESCE(json_extract(metadata, '$.pmid'), '') "
+    "|| COALESCE(json_extract(metadata, '$.pmcid'), '') || COALESCE(json_extract(metadata, '$.mag_id'), '')) != ''"
+)
 
 
 @dataclass(frozen=True)
@@ -70,16 +105,14 @@ class FrontierSearchRow:
     """One frontier candidate with query-invariant text prepared once."""
 
     candidate: dict[str, Any]
-    title_norm: str
-    strong_tokens: frozenset[str]
-    abstract_norm: str
-    abstract_tokens: frozenset[str]
+    text: MatchText
 
 
 def build_frontier_search_index(
     candidates: Iterable[dict[str, Any]],
     *,
     keep: tuple[str, ...] | None = None,
+    vocabulary: frozenset[str] | None = None,
 ) -> list[FrontierSearchRow]:
     """Prepare frontier text once before a refresh's many branch queries.
 
@@ -90,28 +123,20 @@ def build_frontier_search_index(
 
     ``keep`` names the only fields a row keeps of its candidate (a lean index,
     see `build_lean_frontier_index`); ``None`` keeps the candidate itself.
+    ``vocabulary`` keeps only those words of its text
+    (`prepare_query_match_candidate`).
     """
-    from alma.core.scoring_math import prepare_query_match_candidate
-
-    indexed: list[FrontierSearchRow] = []
-    for candidate in candidates:
-        title, strong, abstract, abstract_tokens = prepare_query_match_candidate(
-            candidate
+    return [
+        FrontierSearchRow(
+            candidate=(
+                candidate
+                if keep is None
+                else {name: candidate[name] for name in keep if name in candidate}
+            ),
+            text=prepare_query_match_candidate(candidate, vocabulary=vocabulary),
         )
-        indexed.append(
-            FrontierSearchRow(
-                candidate=(
-                    candidate
-                    if keep is None
-                    else {name: candidate[name] for name in keep if name in candidate}
-                ),
-                title_norm=title,
-                strong_tokens=strong,
-                abstract_norm=abstract,
-                abstract_tokens=abstract_tokens,
-            )
-        )
-    return indexed
+        for candidate in candidates
+    ]
 
 
 def run_frontier_maintenance(
@@ -119,12 +144,12 @@ def run_frontier_maintenance(
     *,
     job_id: str | None = None,
 ) -> dict[str, dict[str, int]]:
-    """THE frontier build sequence: coupling → discovery queries → vectors.
+    """THE frontier build sequence: coupling → discovery queries → vectors → clean-up.
 
     One owner, two triggers. The periodic citation-graph job and the Health
     task ``discovery_frontier`` (run on demand through
     ``POST /health/operations/discovery_frontier/run``) both call this, so the
-    order of the three phases and the commit discipline between them are
+    order of the phases and the commit discipline between them are
     stated once.
 
     Each phase gathers over HTTP with no transaction open, then writes its rows
@@ -138,7 +163,8 @@ def run_frontier_maintenance(
         job_id: Activity job to narrate into, when there is one.
 
     Returns:
-        ``{phase_name: FrontierBuildResult.as_dict()}`` for the three phases.
+        ``{phase_name: FrontierBuildResult.as_dict()}`` for the three gathering
+        phases, and ``expired`` with the number of old leads deleted.
         ``discovery_frontier`` also carries its ``rotation`` record, the pool and
         cursors that reproduce which Library papers and topics this run used.
     """
@@ -176,6 +202,11 @@ def run_frontier_maintenance(
         phases["vectors"],
     )
 
+    # Last, so that a lead this run found again has its new expiry first.
+    deleted = delete_expired_leads(db)
+    phases["expired"] = {"rows_deleted": deleted}
+    _log(f"Expired leads: {deleted} deleted", "expired", phases["expired"])
+
     return phases
 
 
@@ -200,7 +231,6 @@ def coupling_candidates(
           AND NOT EXISTS (
               SELECT 1 FROM discovery_frontier f
               WHERE f.openalex_id = 'W' || pr.referenced_work_id
-                AND f.terminal_at IS NULL
                 AND (f.expires_at IS NULL OR f.expires_at > ?)
           )
         GROUP BY pr.referenced_work_id
@@ -357,7 +387,6 @@ def build_discovery_frontier(
                 settings=settings,
                 mode="core",
                 temperature=0.28,
-                semantic_scholar_mode="interactive",
                 lane_deadline_s=20.0,
             )
         )
@@ -403,7 +432,7 @@ def build_discovery_frontier(
             lambda: semantic_scholar.recommend_from_seeds(
                 list(positive.picked),
                 list(negative.picked),
-                limit=max(50, int(per_query_limit)),
+                limit=_S2_RECOMMENDED_PAPERS,
             )
         )
         if answered:
@@ -444,28 +473,7 @@ def build_discovery_frontier(
 
     # Reverse citation neighbourhood: foundational/reference candidates alone
     # miss newer work that builds on the user's papers.
-    citing = _openalex_seed_window(db, limit=_OPENALEX_CITING_SEEDS)
-    windows.append(citing)
-    answered_works: set[str] = set()
-    for seed_id in citing.picked:
-        citing_works, answered = provider_lookup(
-            lambda: fetch_citing_works_for_openalex_id(
-                seed_id,
-                limit=max(20, int(per_query_limit)),
-            )
-        )
-        if answered:
-            answered_works.add(seed_id)
-        for raw in citing_works:
-            candidate = _frontier_metadata(_normalize_work(raw))
-            candidate["source_api"] = "openalex"
-            gathered.append(
-                {
-                    **candidate,
-                }
-            )
-    if citing.served_by(answered_works):
-        served.append(citing)
+    gathered += new_citing_works(db)
 
     # Only a source that answered moves on: a failed call keeps its window, in
     # the same transaction as the leads it produced.
@@ -484,7 +492,9 @@ def build_discovery_frontier(
 
 
 #: One frontier row in, merged with the stored one: counts keep their maximum,
-#: a stored vector and S2 id survive a lead that has none.
+#: a stored vector and S2 id survive a lead that has none. S2's last answer
+#: (`last_error`, `terminal_at`) is not touched: a lead found again every day
+#: would otherwise be asked again every day.
 _FRONTIER_UPSERT_SQL = """
 INSERT INTO discovery_frontier (
     frontier_key, title, authors, doi, openalex_id, s2_id, year,
@@ -516,9 +526,7 @@ ON CONFLICT(frontier_key) DO UPDATE SET
     ),
     field_provenance = excluded.field_provenance,
     last_seen_at = excluded.last_seen_at,
-    expires_at = excluded.expires_at,
-    terminal_at = NULL,
-    last_error = NULL
+    expires_at = excluded.expires_at
 """
 
 
@@ -702,89 +710,221 @@ def upsert_frontier_candidates(
     )
 
 
-def pending_vector_identifiers(
+def pending_vector_leads(
     db: sqlite3.Connection,
     *,
-    limit: int = DEFAULT_BUILD_LIMIT,
-) -> dict[str, list[str]]:
-    """Map each S2 lookup identifier of vector-less frontier rows to their keys.
+    limit: int = _VECTOR_LEADS_PER_BUILD,
+) -> list[tuple[str, list[str]]]:
+    """The live leads S2 is asked about now, each with its lookup ids, best first.
 
-    The identifier is the row's DOI (``DOI:<doi>``) or else its S2 id, in
-    priority order; the keys let the vector write address rows by their primary
-    key instead of matching DOIs, which no index serves.
+    The ids follow the rule of stored papers (`s2_vectors.lookup_ids_for_row`):
+    the S2 id and the DOI, and in a place either leaves free the PubMed, PMC or
+    MAG id. A lead with none of them is left out in SQL: it would hold its place
+    for good. One whose only id is malformed comes with an empty list.
+
+    A lead S2 has answered without a vector is asked again by the rule of stored
+    papers (`s2_dispatch.s2_answer_recheck_sql`); a lead with no answer yet, or
+    an answer this version does not know, is asked now.
+
+    Two orders take turns, so each is sure of half the places and none stays
+    empty: the works most cited by the Library, and the newest papers, which
+    usually have a coupling count of 0 and would wait behind all the others.
+    Among the cited works a lead asked again comes after every lead never asked:
+    the answers of one run fall due together and would fill a later run.
     """
+    # Lazy: s2_dispatch reaches this module through the corpus services.
+    from alma.services.s2_dispatch import s2_answer_open_sql
+    from alma.services.s2_vectors import lookup_ids_for_row
 
+    open_sql = s2_answer_open_sql(
+        status="last_error",
+        answered_at="terminal_at",
+        published="json_extract(metadata, '$.publication_date')",
+    )
     rows = db.execute(
-        """
-        SELECT frontier_key, doi, s2_id
-        FROM discovery_frontier
-        WHERE vector IS NULL
-          AND terminal_at IS NULL
-        ORDER BY coupling_count DESC, first_seen_at ASC
+        f"""
+        WITH due AS (
+            SELECT frontier_key, s2_id AS semantic_scholar_id, doi,
+                   json_extract(metadata, '$.pmid') AS pmid,
+                   json_extract(metadata, '$.pmcid') AS pmcid,
+                   json_extract(metadata, '$.mag_id') AS mag_id,
+                   ROW_NUMBER() OVER (
+                       ORDER BY terminal_at IS NOT NULL, coupling_count DESC,
+                                first_seen_at ASC, frontier_key
+                   ) AS strongest,
+                   ROW_NUMBER() OVER (
+                       ORDER BY {_PUBLISHED_SQL} DESC, first_seen_at DESC, frontier_key
+                   ) AS newest
+            FROM discovery_frontier
+            WHERE vector IS NULL
+              AND (expires_at IS NULL OR expires_at > ?)
+              AND {_HAS_S2_ID_SQL}
+              AND {open_sql}
+        )
+        SELECT frontier_key, semantic_scholar_id, doi, pmid, pmcid, mag_id
+        FROM due
+        ORDER BY MIN(strongest, newest), newest
         LIMIT ?
         """,
-        (max(1, int(limit)),),
+        (utcnow().isoformat(), max(1, int(limit))),
     ).fetchall()
-    keys_by_identifier: dict[str, list[str]] = {}
-    for row in rows:
-        doi = str(row["doi"] or "").strip()
-        identifier = f"DOI:{doi}" if doi else str(row["s2_id"] or "").strip()
-        if identifier:
-            keys_by_identifier.setdefault(identifier, []).append(str(row["frontier_key"]))
-    return keys_by_identifier
+    return [(str(row["frontier_key"]), lookup_ids_for_row(row)) for row in rows]
 
 
 def fill_frontier_vectors(
     db: sqlite3.Connection,
     *,
-    limit: int = DEFAULT_BUILD_LIMIT,
+    limit: int = _VECTOR_LEADS_PER_BUILD,
 ) -> FrontierBuildResult:
-    """Fetch one bounded S2 vector slice, then write it in one gated unit by row key."""
+    """Ask S2 for the vectors of the leads that are due, one request at a time.
 
-    keys_by_identifier = pending_vector_identifiers(db, limit=limit)
-    if not keys_by_identifier:
-        return FrontierBuildResult(0, 0, 0, 0, 0, 0)
-
-    # Network phase: no transaction open.
-    outcome = semantic_scholar.fetch_vectors_for_identifiers(
-        list(keys_by_identifier),
-        batch_size=_VECTOR_FETCH_BATCH,
-    )
-    now = utcnow().isoformat()
-    vector_updates: list[tuple[bytes, str, str, str, str]] = []
-    for requested_id, paper in outcome.rows_by_requested_id.items():
-        vector = semantic_scholar.extract_specter2_vector(paper)
-        if not vector:
-            continue
-        model = str(
-            paper.get("specter2_model")
-            or ((paper.get("embedding") or {}).get("model"))
-            or semantic_scholar.S2_SPECTER2_MODEL
-        ).strip()
-        bare = semantic_scholar.strip_s2_lookup_prefix(requested_id)
-        s2_id = str(paper.get("paperId") or "").strip()
-        # A refused vector is not written: the lead stays without it (logged).
-        blob = _frontier_vector_blob(bare, vector, model)
-        if blob is None:
-            continue
-        for frontier_key in keys_by_identifier.get(requested_id, []):
-            vector_updates.append((blob, model, s2_id, now, frontier_key))
-
-    def _keys(identifiers: Iterable[str]) -> list[str]:
-        return [key for identifier in identifiers for key in keys_by_identifier.get(identifier, [])]
-
-    # Write phase: the central writer, rows addressed by their primary key, in
-    # short sections, so no single unit holds the writer gate for the whole set.
-    writes = [(_FRONTIER_VECTOR_SQL, row) for row in vector_updates]
-    writes += _vector_failure_writes(_keys(outcome.terminal_ids), terminal=True, observed_at=now)
-    writes += _vector_failure_writes(_keys(outcome.retryable_ids), terminal=False, observed_at=now)
+    Every request's answers are written, in short gated sections, before the next
+    request is sent, so memory holds one request's vectors whatever the limit. No
+    section is open during a request. The first id of every lead goes first;
+    a lead S2 does not find by it is asked by its second id afterwards, and only
+    then counts as not found.
+    """
+    leads = pending_vector_leads(db, limit=limit)
+    # A malformed DOI would only cost a sure 400: final until the row leaves.
+    malformed = [key for key, ids in leads if not ids]
+    writes = _vector_answer_writes(malformed, status="bad_local_doi", answered_at=utcnow().isoformat())
     write_in_timed_sections(db, writes, lambda write: db.execute(*write), label="discovery frontier vectors")
+
+    counts: Counter[str] = Counter()
+    not_found: set[str] = set()  # leads S2 did not find by an earlier id
+    waiting = [(key, ids) for key, ids in leads if ids]
+    while waiting:
+        next_id: list[tuple[str, list[str]]] = []
+        for chunk in chunked(waiting, _VECTOR_FETCH_BATCH):
+            outcome = semantic_scholar.fetch_vectors_for_identifiers(
+                [ids[0] for _, ids in chunk],
+                batch_size=_VECTOR_FETCH_BATCH,
+                fields=_VECTOR_FIELDS,
+            )
+            now = utcnow().isoformat()
+            writes = []
+            for key, ids in chunk:
+                paper = outcome.rows_by_requested_id.get(ids[0])
+                if paper is not None:
+                    write = _vector_write(key, paper, observed_at=now)
+                    counts["vector"] += write is not None
+                    writes += [write] if write else _vector_answer_writes([key], status="missing_vector", answered_at=now)
+                elif ids[0] not in outcome.terminal_ids:
+                    counts["retryable"] += 1
+                    writes += _vector_answer_writes([key], status="retryable_vector_fetch", answered_at=None)
+                else:
+                    if ids[0] in outcome.not_found_ids:
+                        not_found.add(key)
+                    if len(ids) > 1:
+                        next_id.append((key, ids[1:]))
+                        continue
+                    counts["terminal"] += 1
+                    status = "unmatched" if key in not_found else "lookup_error"
+                    writes += _vector_answer_writes([key], status=status, answered_at=now)
+            write_in_timed_sections(db, writes, lambda write: db.execute(*write), label="discovery frontier vectors")
+            if outcome.stopped:  # the key or the request itself is refused: nothing more can succeed
+                next_id = []
+                break
+        waiting = next_id
     return FrontierBuildResult(
-        candidates_considered=len(keys_by_identifier),
+        candidates_considered=len(leads),
         rows_written=0,
-        vectors_written=len(vector_updates),
-        terminal_ids=len(outcome.terminal_ids),
-        retryable_ids=len(outcome.retryable_ids),
+        vectors_written=counts["vector"],
+        terminal_ids=counts["terminal"],
+        retryable_ids=counts["retryable"],
+    )
+
+
+def _vector_write(
+    frontier_key: str, paper: dict[str, Any], *, observed_at: str
+) -> tuple[str, tuple] | None:
+    """The write that stores S2's vector of one lead, or None when S2 has none we can use."""
+    vector = semantic_scholar.extract_specter2_vector(paper)
+    if not vector:
+        return None
+    model = str(
+        paper.get("specter2_model")
+        or ((paper.get("embedding") or {}).get("model"))
+        or semantic_scholar.S2_SPECTER2_MODEL
+    ).strip()
+    # A refused vector is not written: the lead stays without it (logged).
+    blob = _frontier_vector_blob(frontier_key, vector, model)
+    if blob is None:
+        return None
+    s2_id = str(paper.get("paperId") or "").strip()
+    return _FRONTIER_VECTOR_SQL, (blob, model, s2_id, observed_at, frontier_key)
+
+
+def leads_without_s2_vector(db: sqlite3.Connection, *, limit: int) -> list[sqlite3.Row]:
+    """Live leads S2 has nothing for, with a title and an abstract to embed, newest papers first.
+
+    S2 has nothing when it answered without a vector, or when the lead has no id
+    it can be asked with. A lead that still waits to be asked is not returned.
+    """
+    from alma.services.s2_vectors import TERMINAL_FETCH_STATUSES
+
+    answers = sorted(TERMINAL_FETCH_STATUSES)
+    return db.execute(
+        f"""
+        SELECT frontier_key, title, json_extract(metadata, '$.abstract') AS abstract
+        FROM discovery_frontier
+        WHERE vector IS NULL
+          AND (expires_at IS NULL OR expires_at > ?)
+          AND TRIM(COALESCE(json_extract(metadata, '$.abstract'), '')) != ''
+          AND (last_error IN ({",".join("?" for _ in answers)}) OR NOT ({_HAS_S2_ID_SQL}))
+        ORDER BY {_PUBLISHED_SQL} DESC, first_seen_at DESC, frontier_key
+        LIMIT ?
+        """,
+        (utcnow().isoformat(), *answers, max(1, int(limit))),
+    ).fetchall()
+
+
+def store_local_lead_vector(
+    db: sqlite3.Connection, frontier_key: str, vector: list[float], *, model: str
+) -> bool:
+    """Store a locally computed vector of one lead; the caller holds the write section.
+
+    A vector that arrived from S2 meanwhile stays. Returns whether it was stored.
+    """
+    blob = _frontier_vector_blob(frontier_key, vector, model)
+    if blob is None:
+        return False
+    cursor = db.execute(
+        """
+        UPDATE discovery_frontier
+           SET vector = ?, vector_model = ?,
+               field_provenance = json_set(field_provenance, '$.vector', json_array(?))
+         WHERE frontier_key = ? AND vector IS NULL
+        """,
+        (blob, model, EMBEDDING_SOURCE_LOCAL, frontier_key),
+    )
+    return cursor.rowcount > 0
+
+
+def delete_expired_leads(db: sqlite3.Connection) -> int:
+    """Delete the leads that expired one more lead life ago; return how many.
+
+    Every reader skips an expired lead, so this only frees space. The wait keeps
+    what a lead found again would reuse: an expired work the Library cites goes
+    back to the coupling step, which names it again within days, and the upsert
+    then keeps its stored vector and S2's last answer. The keys are read without
+    the writer gate; each delete repeats the condition, so a lead renewed in
+    between stays. A lead without an expiry is never deleted.
+    """
+    cutoff = (utcnow() - timedelta(days=DEFAULT_EXPIRY_DAYS)).isoformat()
+    keys = [
+        str(row["frontier_key"])
+        for row in db.execute(
+            "SELECT frontier_key FROM discovery_frontier WHERE expires_at <= ?", (cutoff,)
+        ).fetchall()
+    ]
+    return write_in_timed_sections(
+        db,
+        keys,
+        lambda key: db.execute(
+            "DELETE FROM discovery_frontier WHERE frontier_key = ? AND expires_at <= ?", (key, cutoff)
+        ),
+        label="discovery frontier expired leads",
     )
 
 
@@ -842,51 +982,44 @@ def _stored_frontier_vector(row: sqlite3.Row) -> Any | None:
         return None
 
 
-def load_frontier_vectors(
-    db: sqlite3.Connection,
-    *,
-    model: str,
-) -> list[tuple[str, Any, dict[str, Any]]]:
-    """Load non-expired frontier vectors in exactly one embedding space."""
+def load_frontier_vectors(db: sqlite3.Connection, *, model: str) -> list[tuple[str, Any]]:
+    """The key and vector of every live lead in exactly one embedding space.
+
+    Only the vectors: a search compares them all and shows a few, whose full
+    leads `load_frontier_candidates` reads back. Decoding every lead with its
+    vector as a Python list took ~500 MB for 11,000 leads.
+    """
 
     rows = db.execute(
         """
-        SELECT frontier_key, title, authors, doi, openalex_id, s2_id, year,
-               venue, cited_by_count, coupling_count, metadata, vector
+        SELECT frontier_key, vector
         FROM discovery_frontier
         WHERE vector IS NOT NULL
           AND vector_model = ?
-          AND terminal_at IS NULL
           AND (expires_at IS NULL OR expires_at > ?)
         """,
         (model, utcnow().isoformat()),
-    ).fetchall()
-    out: list[tuple[str, Any, dict[str, Any]]] = []
-    for row in rows:
-        vector = _stored_frontier_vector(row)
-        if vector is None:
-            continue
-        try:
-            metadata = json.loads(row["metadata"] or "{}")
-        except (TypeError, ValueError):
-            metadata = {}
-        if not isinstance(metadata, dict):
-            metadata = {}
-        metadata.update(
-            {
-                "title": row["title"] or "",
-                "authors": row["authors"] or "",
-                "doi": row["doi"] or "",
-                "openalex_id": row["openalex_id"] or "",
-                "semantic_scholar_id": row["s2_id"] or "",
-                "year": row["year"],
-                "journal": row["venue"] or "",
-                "cited_by_count": row["cited_by_count"] or 0,
-                "coupling_count": row["coupling_count"] or 0,
-            }
-        )
-        out.append((str(row["frontier_key"]), vector, metadata))
-    return out
+    )
+    vectors = ((str(row["frontier_key"]), _stored_frontier_vector(row)) for row in rows)
+    return [(key, vector) for key, vector in vectors if vector is not None]
+
+
+def _live_lead_rows(
+    db: sqlite3.Connection, frontier_keys: Iterable[str], *, columns: str
+) -> Iterator[sqlite3.Row]:
+    """``columns`` of the live leads among ``frontier_keys``, in bounded SQL chunks."""
+    keys = list(dict.fromkeys(str(key) for key in frontier_keys if str(key)))
+    for chunk in chunked(keys, 400):
+        marks = ",".join("?" for _ in chunk)
+        yield from db.execute(
+            f"""
+            SELECT {columns}
+            FROM discovery_frontier
+            WHERE frontier_key IN ({marks})
+              AND (expires_at IS NULL OR expires_at > ?)
+            """,
+            [*chunk, utcnow().isoformat()],
+        ).fetchall()
 
 
 def iter_frontier_candidates(
@@ -905,62 +1038,55 @@ def iter_frontier_candidates(
     finding 7b).
     """
 
-    keys = list(dict.fromkeys(str(key) for key in frontier_keys if str(key)))
-    for offset in range(0, len(keys), 400):
-        chunk = keys[offset : offset + 400]
-        placeholders = ",".join("?" for _ in chunk)
-        rows = db.execute(
-            f"""
-            SELECT frontier_key, title, authors, doi, openalex_id, s2_id, year,
+    rows = _live_lead_rows(
+        db,
+        frontier_keys,
+        columns="""frontier_key, title, authors, doi, openalex_id, s2_id, year,
                    venue, cited_by_count, coupling_count, metadata,
-                   field_provenance, vector, vector_model
-            FROM discovery_frontier
-            WHERE frontier_key IN ({placeholders})
-              AND terminal_at IS NULL
-              AND (expires_at IS NULL OR expires_at > ?)
-            """,
-            [*chunk, utcnow().isoformat()],
-        ).fetchall()
-        for row in rows:
-            try:
-                candidate = json.loads(row["metadata"] or "{}")
-            except (TypeError, ValueError):
-                candidate = {}
-            if not isinstance(candidate, dict):
-                candidate = {}
-            try:
-                field_provenance = json.loads(
-                    row["field_provenance"] or "{}"
-                )
-            except (TypeError, ValueError):
-                field_provenance = {}
-            candidate.update(
-                {
-                    "title": row["title"] or "",
-                    "authors": row["authors"] or "",
-                    "doi": row["doi"] or "",
-                    "openalex_id": row["openalex_id"] or "",
-                    "semantic_scholar_id": row["s2_id"] or "",
-                    "year": row["year"],
-                    "journal": row["venue"] or "",
-                    "cited_by_count": row["cited_by_count"] or 0,
-                    "coupling_count": row["coupling_count"] or 0,
-                    "frontier_key": row["frontier_key"],
-                    "field_provenance": (
-                        field_provenance
-                        if isinstance(field_provenance, dict)
-                        else {}
-                    ),
-                }
-            )
-            # The vector lives in its own column, not in the metadata JSON.
-            vector = (
-                _stored_frontier_vector(row) if row["vector"] is not None and row["vector_model"] else None
-            )
-            if vector is not None:
-                candidate["specter2_embedding"] = vector.tolist()
-                candidate["specter2_model"] = row["vector_model"]
-            yield candidate
+                   field_provenance, vector, vector_model""",
+    )
+    for row in rows:
+        try:
+            candidate = json.loads(row["metadata"] or "{}")
+        except (TypeError, ValueError):
+            candidate = {}
+        if not isinstance(candidate, dict):
+            candidate = {}
+        try:
+            field_provenance = json.loads(row["field_provenance"] or "{}")
+        except (TypeError, ValueError):
+            field_provenance = {}
+        candidate.update(
+            {
+                "title": row["title"] or "",
+                "authors": row["authors"] or "",
+                "doi": row["doi"] or "",
+                "openalex_id": row["openalex_id"] or "",
+                "semantic_scholar_id": row["s2_id"] or "",
+                "year": row["year"],
+                "journal": row["venue"] or "",
+                "cited_by_count": row["cited_by_count"] or 0,
+                "coupling_count": row["coupling_count"] or 0,
+                "frontier_key": row["frontier_key"],
+                "field_provenance": (
+                    field_provenance if isinstance(field_provenance, dict) else {}
+                ),
+            }
+        )
+        # The vector lives in its own column, not in the metadata JSON.
+        vector = (
+            _stored_frontier_vector(row)
+            if row["vector"] is not None and row["vector_model"]
+            else None
+        )
+        if vector is not None:
+            candidate["specter2_embedding"] = vector.tolist()
+            candidate["specter2_model"] = row["vector_model"]
+            source = candidate["field_provenance"].get("vector") or [
+                EMBEDDING_SOURCE_SEMANTIC_SCHOLAR
+            ]
+            candidate["specter2_source"] = source[0]
+        yield candidate
 
 
 def load_frontier_candidates(
@@ -984,8 +1110,7 @@ def live_frontier_keys(db: sqlite3.Connection) -> list[str]:
             """
             SELECT frontier_key
             FROM discovery_frontier
-            WHERE terminal_at IS NULL
-              AND (expires_at IS NULL OR expires_at > ?)
+            WHERE expires_at IS NULL OR expires_at > ?
             ORDER BY coupling_count DESC, last_seen_at DESC
             """,
             (utcnow().isoformat(),),
@@ -998,19 +1123,37 @@ def live_frontier_keys(db: sqlite3.Connection) -> list[str]:
 LEAN_LEAD_FIELDS = ("frontier_key", "authors", "journal", "year")
 
 
-def build_lean_frontier_index(db: sqlite3.Connection) -> list[FrontierSearchRow]:
+def build_lean_frontier_index(
+    db: sqlite3.Connection, queries: Iterable[str] | None = None
+) -> list[FrontierSearchRow]:
     """Every live lead's prepared text and `LEAN_LEAD_FIELDS`, never the decoded lead.
 
-    Leads are decoded one at a time; `read_back_frontier_hits` turns the few
-    that a search returns into full leads again. Holding every decoded lead
-    plus its index cost the external lane +366 MB on a 9k-lead frontier
-    (task 111).
+    With ``queries``, a lead keeps only the words those queries ask for, so the
+    index answers these queries and no others.
+
+    Only the text and those fields are read, one lead at a time: SQLite takes
+    the abstract out of the metadata, so neither the rest of it nor the vector
+    is decoded. `read_back_frontier_hits` turns the few leads a search returns
+    into full leads again. Holding every decoded lead plus its index cost the
+    external lane +366 MB on a 9k-lead frontier (task 111).
     """
 
-    return build_frontier_search_index(
-        iter_frontier_candidates(db, live_frontier_keys(db)),
-        keep=LEAN_LEAD_FIELDS,
+    rows = _live_lead_rows(
+        db,
+        live_frontier_keys(db),
+        columns="""frontier_key, title, authors, venue AS journal, year,
+                   CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.abstract') END AS abstract""",
     )
+    leads = (
+        {**dict(row), "authors": row["authors"] or "", "journal": row["journal"] or ""}
+        for row in rows
+    )
+    vocabulary = (
+        None
+        if queries is None
+        else frozenset(chain.from_iterable(query_tokens(q)[1] for q in queries))
+    )
+    return build_frontier_search_index(leads, keep=LEAN_LEAD_FIELDS, vocabulary=vocabulary)
 
 
 def read_back_frontier_hits(
@@ -1019,7 +1162,7 @@ def read_back_frontier_hits(
     """Each lean hit as its full lead, with what the search set on top of it.
 
     One read for every hit in every list. A lead that left the frontier since
-    the index was built (expired, made terminal) drops out of its list.
+    the index was built (it expired) drops out of its list.
     """
 
     keys = sorted({str(hit["frontier_key"]) for hits in hit_lists for hit in hits})
@@ -1052,28 +1195,15 @@ def search_frontier(
 ) -> list[dict[str, Any]]:
     """Pure local query over a preloaded frontier candidate list."""
 
-    from alma.core.scoring_math import (
-        prepare_query_match_candidate,
-        query_match_score_prepared,
-        query_tokens,
-    )
-
     normalized, tokens = query_tokens(query)
     matches: list[tuple[float, FrontierSearchRow]] = []
     for item in candidates:
-        if isinstance(item, FrontierSearchRow):
-            row = item
-        else:
-            title, strong, abstract, abstract_tokens = prepare_query_match_candidate(item)
-            row = FrontierSearchRow(item, title, strong, abstract, abstract_tokens)
-        score = query_match_score_prepared(
-            normalized,
-            tokens,
-            title_norm=row.title_norm,
-            strong_tokens=row.strong_tokens,
-            abstract_norm=row.abstract_norm,
-            abstract_tokens=row.abstract_tokens,
+        row = (
+            item
+            if isinstance(item, FrontierSearchRow)
+            else FrontierSearchRow(item, prepare_query_match_candidate(item))
         )
+        score = query_match_score_prepared(normalized, tokens, row.text)
         if score <= 0.0:
             continue
         matches.append((score, row))
@@ -1164,25 +1294,79 @@ def _s2_seed_windows(
     )
 
 
-def _openalex_seed_window(db: sqlite3.Connection, *, limit: int) -> RotationWindow:
-    """OpenAlex works whose citers this pass fetches."""
-    rows = db.execute(
-        f"""
-        SELECT openalex_id
-        FROM papers
-        WHERE {taste_paper_sql('papers')}
-          AND NOT COALESCE(rating, 0) BETWEEN 1 AND 2
-          AND openalex_id GLOB 'W[0-9]*'
-          AND {standalone_paper_sql('papers')}
-        ORDER BY COALESCE(rating, 0) DESC, added_at DESC, id
-        """
-    ).fetchall()
-    return take_window(
-        [str(row["openalex_id"]) for row in rows],
-        name="openalex_citing",
-        budget=limit,
-        cursor=load_cursor(db, "openalex_citing"),
+def new_citing_works(db: sqlite3.Connection) -> list[dict[str, Any]]:
+    """The recent works that cite any saved paper and are not known yet, newest first.
+
+    Every saved paper is checked in every build. OpenAlex takes 100 ids in one
+    ``cites:`` filter, and each listing is read to its end, so a highly cited
+    paper crowds out no other. Only ids and dates are listed; the metadata is
+    fetched for the works that are neither in the corpus nor live leads.
+
+    The window is `_CITING_WINDOW_DAYS` of publication dates: a work can reach
+    OpenAlex weeks after its publication, and a free key cannot ask for the date
+    it was added. A listing that fails is logged and left for the next build.
+    """
+    saved = [
+        str(row["openalex_id"])
+        for row in db.execute(
+            f"""
+            SELECT openalex_id
+            FROM papers
+            WHERE {taste_paper_sql('papers')}
+              AND NOT COALESCE(rating, 0) BETWEEN 1 AND 2
+              AND openalex_id GLOB 'W[0-9]*'
+              AND {standalone_paper_sql('papers')}
+            ORDER BY id
+            """
+        ).fetchall()
+    ]
+    since = (utcnow() - timedelta(days=_CITING_WINDOW_DAYS)).date().isoformat()
+
+    def _list(chunk: list[str]) -> list[dict]:
+        return list_works(
+            f"cites:{'|'.join(chunk)},from_publication_date:{since}",
+            what=f"OpenAlex works citing {len(chunk)} saved papers",
+            limit=_CITING_LIST_CAP,
+            select="id,publication_date",
+        )
+
+    published: dict[str, str] = {}
+    pool = bounded_thread_pool(4, thread_name_prefix="frontier-citing")
+    try:
+        for future in as_completed([pool.submit(_list, list(chunk)) for chunk in chunked(saved, 100)]):
+            try:
+                rows = future.result()
+            except SourceRequestError as exc:
+                logger.warning("Frontier: one listing of citing works failed: %s", exc)
+                continue
+            published |= {bare_openalex_work_id(row["id"]): str(row.get("publication_date") or "") for row in rows}
+    finally:
+        pool.shutdown(wait=True)
+
+    # What the corpus or a live lead already holds costs no metadata request.
+    now = utcnow().isoformat()
+    for chunk in chunked(list(published), 400):
+        marks = ",".join("?" for _ in chunk)
+        known = db.execute(
+            f"""
+            SELECT openalex_id FROM papers WHERE openalex_id IN ({marks})
+            UNION
+            SELECT openalex_id FROM discovery_frontier
+            WHERE openalex_id IN ({marks}) AND (expires_at IS NULL OR expires_at > ?)
+            """,
+            [*chunk, *chunk, now],
+        ).fetchall()
+        for row in known:
+            published.pop(str(row["openalex_id"]), None)
+
+    newest = sorted(published, key=lambda work_id: published[work_id], reverse=True)[:DEFAULT_BUILD_LIMIT]
+    logger.info(
+        "Frontier: %d new works cite %d saved papers; %d fetched now", len(published), len(saved), len(newest)
     )
+    raw_by_id = batch_fetch_works_by_openalex_ids(newest, batch_size=50, max_workers=4)
+    # The check of every listing: OSF project folders and uploaded files are no papers.
+    works = keep_ingested_works(raw_by_id[work_id] for work_id in newest if work_id in raw_by_id)
+    return [{**_frontier_metadata(_normalize_work(work)), "source_api": "openalex"} for work in works]
 
 
 def _merge_frontier_metadata(
@@ -1294,27 +1478,27 @@ UPDATE discovery_frontier
  WHERE frontier_key = ?
 """
 
-#: One frontier lead whose vector lookup failed is stamped (by primary key).
-_FRONTIER_VECTOR_FAILURE_SQL = """
+#: S2's last answer about one lead that got no vector (by primary key).
+_FRONTIER_VECTOR_ANSWER_SQL = """
 UPDATE discovery_frontier
-   SET terminal_at = ?, last_error = ?, last_seen_at = ?
+   SET last_error = ?, terminal_at = ?
  WHERE frontier_key = ?
 """
 
 
-def _vector_failure_writes(
+def _vector_answer_writes(
     frontier_keys: Iterable[str],
     *,
-    terminal: bool,
-    observed_at: str,
+    status: str,
+    answered_at: str | None,
 ) -> list[tuple[str, tuple]]:
-    """The writes that stamp frontier rows whose vector lookup failed.
+    """The writes that record why these leads got no vector, and when S2 said so.
 
-    A terminal failure (S2 does not know the paper) stops the row being asked
-    again; a retryable one (rate limit, outage) only records the reason.
+    ``last_error`` holds the answer in the words of the stored papers' ledger
+    (`s2_vectors.TERMINAL_FETCH_STATUSES`) and ``terminal_at`` its time. They
+    only decide when S2 is asked again: no reader of the frontier looks at them,
+    so a lead stays readable without a vector (a new paper can reach S2 weeks
+    after OpenAlex). A failed request (rate limit, outage) is no answer: its
+    time stays empty and the next run asks again.
     """
-    reason = "terminal_no_vector" if terminal else "retryable_vector_fetch"
-    return [
-        (_FRONTIER_VECTOR_FAILURE_SQL, (observed_at if terminal else None, reason, observed_at, key))
-        for key in frontier_keys
-    ]
+    return [(_FRONTIER_VECTOR_ANSWER_SQL, (status, answered_at, key)) for key in frontier_keys]

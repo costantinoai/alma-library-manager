@@ -12,8 +12,9 @@ default) takes effect everywhere by construction.
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Set
+from collections.abc import Mapping
 from datetime import UTC, datetime
+from typing import NamedTuple
 
 from alma.core.utils import normalize_text
 
@@ -146,51 +147,51 @@ def query_match_score(query_norm: str, tokens: list[str], candidate: Mapping) ->
     ordering has to be reconstructed locally from text. Importing it from
     `source_search` would be circular — that module imports the adapter.
     """
-    title_norm, strong_tokens, abstract_norm, abstract_tokens = prepare_query_match_candidate(
-        candidate
-    )
-    return query_match_score_prepared(
-        query_norm,
-        tokens,
-        title_norm=title_norm,
-        strong_tokens=strong_tokens,
-        abstract_norm=abstract_norm,
-        abstract_tokens=abstract_tokens,
-    )
+    return query_match_score_prepared(query_norm, tokens, prepare_query_match_candidate(candidate))
+
+
+class MatchText(NamedTuple):
+    """A candidate's text, normalised once for one or many query comparisons."""
+
+    title: str
+    strong_words: frozenset[str]  # of the title and the authors
+    abstract: str
+    abstract_words: frozenset[str]
 
 
 def prepare_query_match_candidate(
-    candidate: Mapping,
-) -> tuple[str, frozenset[str], str, frozenset[str]]:
-    """Normalise one candidate once for one or many query comparisons."""
-    title_norm = normalize_text(str(candidate.get("title") or ""))
-    authors_norm = normalize_text(str(candidate.get("authors") or ""))
-    abstract_norm = normalize_text(str(candidate.get("abstract") or ""))
-    strong_tokens = frozenset(title_norm.split()) | frozenset(authors_norm.split())
-    abstract_tokens = frozenset(abstract_norm.split())
-    return title_norm, strong_tokens, abstract_norm, abstract_tokens
+    candidate: Mapping, *, vocabulary: frozenset[str] | None = None
+) -> MatchText:
+    """Normalise one candidate once for one or many query comparisons.
+
+    ``vocabulary`` keeps only the words a known list of queries asks for. The
+    scores of those queries are the same, and a frontier of 25,000 leads takes
+    50 MB instead of 300 MB.
+    """
+    title = normalize_text(str(candidate.get("title") or ""))
+    authors = normalize_text(str(candidate.get("authors") or ""))
+    abstract = normalize_text(str(candidate.get("abstract") or ""))
+    words = frozenset if vocabulary is None else vocabulary.intersection
+    return MatchText(
+        title, words([*title.split(), *authors.split()]), abstract, words(abstract.split())
+    )
 
 
-def query_match_score_prepared(
-    query_norm: str,
-    tokens: list[str],
-    *,
-    title_norm: str,
-    strong_tokens: Set[str],
-    abstract_norm: str,
-    abstract_tokens: Set[str],
-) -> float:
+def query_match_score_prepared(query_norm: str, tokens: list[str], text: MatchText) -> float:
     """Score against pre-normalised text, preserving `query_match_score`."""
     if not tokens:
         return 0.0
 
-    covered = sum(
-        1.0 if token in strong_tokens else (0.5 if token in abstract_tokens else 0.0)
-        for token in tokens
-    )
-    coverage = covered / len(tokens)
-    phrase = 1.0 if query_norm in title_norm else (0.5 if query_norm in abstract_norm else 0.0)
-    return clamp((0.8 * coverage) + (0.2 * phrase), 0.0, 1.0)
+    # A plain loop: a refresh scores 25,000 leads against some 25 queries, and a
+    # generator costs twice the time. Both parts lie in 0..1, so the sum does.
+    covered = 0.0
+    for token in tokens:
+        if token in text.strong_words:
+            covered += 1.0
+        elif token in text.abstract_words:
+            covered += 0.5
+    phrase = 1.0 if query_norm in text.title else (0.5 if query_norm in text.abstract else 0.0)
+    return (0.8 * (covered / len(tokens))) + (0.2 * phrase)
 
 
 def rank_score(index: int, total: int, *, ndigits: int = 4) -> float:

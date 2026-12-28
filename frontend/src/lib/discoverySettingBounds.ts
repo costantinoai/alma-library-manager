@@ -17,7 +17,6 @@ export const DISCOVERY_SETTING_BOUNDS = {
   'schedule.refresh_interval_hours': { min: 0, max: 168 },
   'schedule.feed_refresh_interval_hours': { min: 0, max: 168 },
   'monitor_defaults.author_per_refresh': { min: 1, max: 100 },
-  'monitor_defaults.search_limit': { min: 1, max: 50 },
   'monitor_defaults.recency_years': { min: 0, max: 10 },
 } as const
 

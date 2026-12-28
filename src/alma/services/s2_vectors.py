@@ -25,7 +25,7 @@ import logging
 import sqlite3
 import time
 
-from alma.ai.embedding_sources import EMBEDDING_SOURCE_SEMANTIC_SCHOLAR
+from alma.ai.embedding_sources import EMBEDDING_SOURCE_LOCAL, EMBEDDING_SOURCE_SEMANTIC_SCHOLAR
 from alma.core.sql_helpers import paper_row
 from alma.core.time import utcnow
 from alma.core.utils import (
@@ -404,8 +404,9 @@ def store_candidate_s2_vector(conn: sqlite3.Connection, *, paper_id: str, candid
     the slate stores it and clears the fetch-status row exactly as the S2
     dispatcher does. A candidate without a vector says nothing final: the bulk and
     recommendation lanes never ask S2 for the vector, so no ``missing_vector``
-    is stamped and the S2 dispatcher asks later. A vector of another model (a
-    local one, from the frontier) is not an S2 vector and is not stored here.
+    is stamped and the S2 dispatcher asks later. A vector of another model is
+    not stored here. One computed here for the lead (``specter2_source`` local)
+    is stored as local, so S2 is still asked for its own.
 
     Writes only; the caller holds the write unit and refreshes centroids after
     it through the vector owner's hook when this returns ``"stored"``.
@@ -415,6 +416,13 @@ def store_candidate_s2_vector(conn: sqlite3.Connection, *, paper_id: str, candid
         return None
     vector = candidate.get("specter2_embedding")
     if not isinstance(vector, list) or not vector:
+        return None
+    if candidate.get("specter2_source") == EMBEDDING_SOURCE_LOCAL:
+        from alma.services.embeddings import prepare_publication_embedding_text, store_local_vectors
+
+        text = prepare_publication_embedding_text(candidate.get("title") or "", candidate.get("abstract") or "")
+        model = semantic_scholar.S2_SPECTER2_MODEL
+        store_local_vectors(conn, [(paper_id, vector, text)], model=model, source=EMBEDDING_SOURCE_LOCAL)
         return None
     found = conn.execute(
         "SELECT id, doi, semantic_scholar_id FROM papers WHERE id = ?", (paper_id,)

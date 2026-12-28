@@ -259,6 +259,63 @@ def keyword_retrieval_query(expression: str) -> str:
     return " ".join(parts)
 
 
+@dataclass(frozen=True)
+class _SourceSyntax:
+    """How one source writes AND, OR and a single term."""
+
+    all_of: str
+    any_of: str
+    term_prefix: str = ""
+
+
+_SOURCE_SYNTAX = {
+    "openalex": _SourceSyntax(" AND ", " OR "),
+    "arxiv": _SourceSyntax(" AND ", " OR ", term_prefix="all:"),
+    "semantic_scholar": _SourceSyntax(" + ", " | "),
+    "europe_pmc": _SourceSyntax(" AND ", " OR "),
+    "biorxiv": _SourceSyntax(" AND ", " OR "),  # searched through Europe PMC
+}
+
+
+def _source_text(node: _Expr, syntax: _SourceSyntax, *, nested: bool = False) -> str:
+    """The node in one source's syntax; empty when the source cannot narrow by it.
+
+    That is a NOT, which the local filter applies, and an inner OR that holds
+    one: "brain or not mouse" rules out almost nothing, so asking for "brain"
+    alone would lose papers.
+    """
+    if isinstance(node, _Literal):
+        words = " ".join(node.terms)
+        return syntax.term_prefix + (f'"{words}"' if len(node.terms) > 1 else words)
+    if isinstance(node, _Not):
+        return ""
+    parts = [text for child in node.children if (text := _source_text(child, syntax, nested=True))]
+    if isinstance(node, _Or) and nested and len(parts) < len(node.children):
+        return ""
+    text = (syntax.all_of if isinstance(node, _And) else syntax.any_of).join(parts)
+    return f"({text})" if nested and len(parts) > 1 else text
+
+
+def new_paper_queries(expression: str) -> dict[str, str]:
+    """The expression as each source with AND, OR and phrases takes it, by source.
+
+    A source then returns every match, not the best few of a looser search. NOT
+    is left out: it only makes the answer larger, and `keyword_expression_matches`
+    decides on every paper anyway. A word with punctuation in it becomes a
+    phrase, as that function reads it.
+
+    Raises:
+        FeedQuerySyntaxError: the rule names nothing a source could look for.
+    """
+    _, ast, _ = _compile_cached(str(expression or ""))
+    queries = {source: _source_text(ast, syntax) for source, syntax in _SOURCE_SYNTAX.items()}
+    if not all(queries.values()):
+        raise FeedQuerySyntaxError(
+            "The expression needs at least one term that papers must contain"
+        )
+    return queries
+
+
 def keyword_expression_matches(*, expression: str, title: str | None, abstract: str | None) -> bool:
     """Evaluate a boolean keyword expression against title + abstract text."""
     _, ast, _ = _compile_cached(str(expression or ""))

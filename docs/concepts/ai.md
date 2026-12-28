@@ -88,7 +88,9 @@ This fills the residual S2 can't. The **AI compute missing** action
 runs SPECTER2 locally over papers that have no S2 vector. Slower
 than the S2 fetch (seconds per paper instead of milliseconds), but
 it covers the long tail. When the local provider is active it also runs
-**automatically in the background** — see convergence below.
+**automatically in the background** — see convergence below. Discovery leads,
+the candidate papers not in your database yet, get a local vector the same way
+once no paper waits, up to 300 a day.
 
 Both paths write to the same column (`publication_embeddings.vector`)
 with `source ∈ {'s2', 'local'}` so the provenance is preserved. Every local

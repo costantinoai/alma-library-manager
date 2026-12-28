@@ -13,7 +13,7 @@ range that doesn't make the UI feel sluggish.
 
 | Operation | Budget | Notes |
 |---|---|---|
-| **Discovery lens refresh** (canonical lens, ~330 saved papers) | external retrieval lane (parallel, 12 workers) is the dominant floor (~30 s) | Multi-source retrieval, ranking, branch clustering. After the perf wave (wider lane pool, batched seed/author fetches, deferred hydration) the in-process work is small; the irreducible cost is the rate-limited external network lane. |
+| **Discovery lens refresh** (Library lens, 730 saved papers, 24,900 leads) | 16 s for the first after a start, 9 s after that | Reads only local data: no provider is asked. Leads are collected by the daily citation-graph job. A Raspberry Pi 4 takes several times longer. |
 | **Page-mount reads** (`/library/saved`, `/feed`, `/authors`) | < 1 s P95 | Stays responsive even during a concurrent refresh. |
 | **Author suggestions** (30 rows, warm network snapshot) | < 2.5 s HTTP | Pure local ranking read; opening Authors never refreshes the network. Current corpus: 1.87 s HTTP / 0.59 s ranking core. |
 | **Detail-panel reads** (`/papers/{id}`, prior / derivative works) | < 500 ms P95 | Mostly cached. |
@@ -27,19 +27,30 @@ larger / smaller corpora.
 
 ## Where time goes in a lens refresh
 
-A typical cold lens refresh breaks down roughly as:
+A refresh asks no provider. New papers reach the frontier (the local store of
+leads) through the daily citation-graph job, and the refresh ranks what is
+there. Measured on 2026-12-28 on a laptop (i7-11800H, four cores, one maths
+thread), on a library of 730 saved papers, 13,000 known papers and 24,900 leads:
 
-| Phase | Time | What's happening |
-|---|---|---|
-| Setup + seed projection (citation/topic/author neighbours) | < 1 s | Reads your Library and prepares projected signals. Cold cost was ~58 s pre-2026-05-06; expression-index fixes brought it to sub-second. Seed reference / DOI resolution is now batched up front (one OpenAlex OR-filter call per batch) before the related / citation strategies fan out. |
-| External retrieval (OpenAlex + S2 + Crossref) | dominant cost (~30 s) | The remaining floor. Lanes fan out in parallel across a **12-worker** pool (was 6) with per-lane deadlines, and the followed-author OpenAlex fetch is now one batched OR-filter call (was one request per author). Most of the wall-clock is the rate-limited sources: S2 is gated to ~1 rps process-wide and arXiv to 1 req/3 s, so more workers only overlap the fast sources (OpenAlex, Crossref) — they can't speed the slow ones. If S2 returns a 429, the lane is dropped process-wide for the rest of the pass (see below), which trims this further. |
-| SPECTER2 cosine over candidates | 5–10 s | Vector-cache hits where possible. |
-| Scoring | 1–3 s | Per-candidate signal computation. |
-| Branch clustering + representative labels | 5–15 s | Label extraction and projection add the upper end. |
-| Writes (recommendations + suggestion_set) | 1–3 s | Single transaction. |
+| Phase | First refresh | Next refresh | What's happening |
+|---|---|---|---|
+| Seeds and branches | 1.0 s | 0.4 s | Reads the lens's papers and keeps or extends the stored branches. |
+| Taste profile | 5.0 s | 0.2 s | Built once and kept in memory until your library or feedback changes. |
+| Retrieval, four lanes side by side | 5.1 s | 4.1 s | The taste lane searches every lead for some 25 queries (4 to 5 s); graph 3 to 4 s, vectors under 1 s, words 0.5 s. |
+| Word statistics for scoring | 2.0 s | 1.7 s | TF-IDF over the papers you like and dislike. |
+| Scoring, deck and writes | 3 s | 2.5 s | Per-candidate signals, the diversity pick, one write. |
+| **Total** | **16 s** | **9 s** | |
 
-Subsequent refreshes against the same lens use cached candidates
-where possible and run much faster — typically under 10 seconds.
+A **first build or a rebuild of the branches** adds about 10 s, of which
+clustering itself is under 2 s: the rest is loading UMAP, whose dependencies
+compile code when they are imported, once per process. On an install whose
+compile cache is empty that is 23 s. The Docker image keeps the cache in the
+data directory (`NUMBA_CACHE_DIR`).
+
+A refresh also queues background work: the taste caches and the evaluation of
+past suggestions are rebuilt right after it, about 30 s of one core. A second
+refresh started in that time shares the processor with them and takes about
+twice as long.
 
 ### Deferred one-sweep hydration
 
@@ -59,8 +70,8 @@ defer.) Source: `src/alma/application/discovery/__init__.py`
 
 The Semantic Scholar lane is the rate-limit-prone source. Once S2
 returns a 429, an adaptive cooldown is armed **process-wide**, and for
-the rest of that refresh discovery and feed **drop the S2 lane
-entirely** instead of queuing every remaining lane behind the 30 s
+the rest of that run the Feed refresh and the frontier build **drop the
+S2 search entirely** instead of queuing every remaining lane behind the 30 s
 adaptive floor and waiting out each lane deadline. The cooldown self-
 clears after 60 s. This both speeds the affected refresh and is the
 usual explanation for incomplete or slow S2 coverage in a given run.
@@ -69,16 +80,10 @@ Source: `src/alma/discovery/source_search.py` (`is_in_adaptive_cooldown`),
 
 ## Profiling your own refresh
 
-**Activity → Operations** shows per-source timing for each refresh.
-Open the most recent lens refresh; the **Per-source timing** sub-
-panel breaks down the external retrieval phase per channel. Slow
-channels are the place to start.
-
-For deeper profiling, run the slow operation again with the browser
-DevTools Network panel open and read both the per-source timing in
-**Activity → Operations** and the overall request waterfall. Most
-slow refreshes resolve to a single misbehaving channel; the per-
-source breakdown points at it directly.
+Open the most recent lens refresh in **Activity → Operations**: its
+steps and its result (`timings_ms`) give the time of every phase and
+lane. Another job running at the same time is the usual reason for one
+slow refresh.
 
 ### Profiling the backend with py-spy
 
@@ -126,15 +131,14 @@ operation:
 ## When something is slow
 
 Step 1: **read the Activity logs.** A slow operation almost always
-has an obvious culprit in the per-source timing.
+has an obvious culprit in its steps.
 
 Common patterns:
 
 | Pattern | Cause | Fix |
 |---|---|---|
-| Lens refresh > 5 minutes | External retrieval lane is slow or timing out | Check per-source timings and tighten refresh limits. |
-| Lens refresh stuck at "retrieving" | One source is timing out without raising | Per-lane deadline should kill it; if not, check `discovery.limits.*`. |
-| Feed refresh slow | A single monitor is pulling thousands of works | Tighten the monitor's filters or cap `feed.monitor_defaults.daily_max`. Non-author monitor search is now parallelized (a 3-way `ThreadPoolExecutor`: a db-free network phase A, then a sequential db-write phase B), hydration is deferred to one sweep with one commit per monitor, and a single non-author monitor refresh skips the author-mirror sync + the corpus-wide orphan prune — so a slow run almost always traces to one fat monitor, not the loop. |
+| Lens refresh much slower than usual | Other background jobs share the processor | Wait for them to end, or lower `ALMA_SCHEDULER_WORKERS`. A lane that runs longer than five minutes is left out of the deck. |
+| Feed refresh slow | A monitor has many new papers, or a source is slow (a search waits at most 60 s for it) | Tighten the monitor's rule or keywords. Non-author monitor search is now parallelized (a 3-way `ThreadPoolExecutor`: a db-free network phase A, then a sequential db-write phase B), hydration is deferred to one sweep with one commit per monitor, and a single non-author monitor refresh skips the author-mirror sync + the corpus-wide orphan prune — so a slow run almost always traces to one fat monitor, not the loop. |
 | Page mount reads slow | Embedding fetch running synchronously, or write contention from a burst of background jobs | Move embedding work to the AI compute background job (the default). If reads stall during a heavy refresh, it's SQLite write contention: lower the worker cap (`ALMA_SCHEDULER_WORKERS`, default 5) so fewer background jobs compete for the single writer. |
 | S2 coverage thin / S2 lane skipped this run | Semantic Scholar returned a 429; the adaptive cooldown is armed process-wide | Expected, self-healing. The lane self-clears after 60 s and rejoins the next refresh. Set `SEMANTIC_SCHOLAR_API_KEY` for higher quotas if it recurs. |
 | Backfill S2 vectors crawling | Public S2 rate limits | Set `SEMANTIC_SCHOLAR_API_KEY` for higher quotas. |
@@ -201,7 +205,9 @@ collapse them if you want to reclaim space.
 
 ## Memory
 
-The backend itself uses ~150–300 MB resident.
+The backend uses about 250 MB after start. On the library above, a lens
+refresh peaks near 550 MB the first time and 700 MB later, when the taste
+caches and the evaluation have run too.
 
 If you've enabled local SPECTER2, expect about another 1 GB once the
 model has been loaded for an embedding job (`docker-compose.yml` sizes its
