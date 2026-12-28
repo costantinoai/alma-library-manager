@@ -377,6 +377,7 @@ mv.register(
         fingerprint_sql=_FINGERPRINT_SQL,
         build_fn=build_scoring_calibration,
         operation_key="materialize.scoring.calibration",
+        makes_way=True,
         fingerprint_extra=_fit_inputs_fingerprint,
     )
 )

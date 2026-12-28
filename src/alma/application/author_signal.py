@@ -48,6 +48,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 
 from alma.application.signal_projection import cached_projected_feedback_profile
+from alma.core import make_way
 from alma.core.scoring_math import clamp
 from alma.core.sql_helpers import (
     cached_taste_value,
@@ -894,13 +895,18 @@ def warm_taste_caches(db: sqlite3.Connection, *, author_suggestion_limit: int | 
     started = time.perf_counter()
     # Strict: this IS the background rebuild, so a value older than the corpus
     # is rebuilt here, never served back.
+    # Between two values the run may stop for a lens refresh; a value is kept once built.
     with DERIVED.strict():
+        make_way.stop_point()
         build_discovery_author_affinity(db)
+        make_way.stop_point()
         cached_projected_paper_signals(db)
         # The graph lane's PPR walks (one cached walk serves every lens).
         from alma.application.discovery.ppr import compute_ppr_variants
 
+        make_way.stop_point()
         compute_ppr_variants(db)
+        make_way.stop_point()
         if author_suggestion_limit:
             from alma.application.authors import list_author_suggestions
 

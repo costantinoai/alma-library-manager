@@ -51,6 +51,7 @@ from apscheduler.triggers.interval import IntervalTrigger
 
 from alma.core.concurrency import enter_job_fanout
 from alma.core.db_write import save_stray_write, write_section
+from alma.core.make_way import run_making_way
 from alma.core.operations.batch_outcome import settle_batch_fields
 from alma.core.redaction import redact_sensitive_data, redact_sensitive_text
 from alma.core.sql_helpers import is_missing_table
@@ -2858,7 +2859,9 @@ def warm_taste_caches_periodic() -> dict:
 
     conn = open_db_connection()
     try:
-        return warm_taste_caches(conn, author_suggestion_limit=AUTHOR_SUGGESTION_PAGE_LIMIT)
+        return run_making_way(
+            lambda: warm_taste_caches(conn, author_suggestion_limit=AUTHOR_SUGGESTION_PAGE_LIMIT)
+        )
     finally:
         conn.close()
 

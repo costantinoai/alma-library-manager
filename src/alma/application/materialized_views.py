@@ -39,6 +39,7 @@ from time import perf_counter
 from typing import Any
 
 from alma.core.db_write import commit_unless_gated, gate_held_by_current_thread, run_write_unit
+from alma.core.make_way import run_making_way
 from alma.core.redaction import redact_sensitive_text
 from alma.core.sql_helpers import is_missing_table
 from alma.core.time import utcnow
@@ -105,6 +106,10 @@ class View:
         a derived cache the fingerprint reads (and the build reads) up to
         date. Without it a build that fills such a cache stores a fingerprint
         from before the fill, so the view is stale as soon as it is stored.
+    makes_way:
+        True for a heavy build a lens refresh asks for: the background job pauses
+        while a refresh runs and builds once after the last one
+        (`core.make_way`).
     """
 
     key: str
@@ -115,6 +120,7 @@ class View:
     settle_inputs: Callable[[sqlite3.Connection], None] | None = None
     # Refreshed in dependency order by the background worker before this view.
     dependencies: tuple[str, ...] = ()
+    makes_way: bool = False
 
 
 _REGISTRY: dict[str, View] = {}
@@ -932,7 +938,10 @@ def _enqueue_rebuild_internal(
 
         runner_conn = open_db_connection()
         try:
-            payload = rebuild(runner_conn, view.key)
+            if view.makes_way:
+                payload = run_making_way(lambda: rebuild(runner_conn, view.key))
+            else:
+                payload = rebuild(runner_conn, view.key)
             # Clear the in-flight job id once the new row is persisted.
             _set_rebuild_job_id(runner_conn, view.key, None)
             size_hint = ""

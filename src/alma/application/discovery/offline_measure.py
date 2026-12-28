@@ -20,6 +20,7 @@ from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from alma.core import make_way
 from alma.core.sql_helpers import standalone_paper_sql
 
 
@@ -165,6 +166,7 @@ def measure_corpus_papers(
             "authors_by_paper": preload_candidate_authors(conn, chunk),
         }
         for candidate in candidates:
+            make_way.stop_point()
             breakdown = measure_candidate(
                 candidate,
                 inputs.profile,

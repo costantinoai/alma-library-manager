@@ -440,6 +440,7 @@ mv.register(
         fingerprint_sql=_FINGERPRINT_SQL,
         build_fn=evaluate_ranker_outcomes,
         operation_key="materialize.scoring.outcome_eval",
+        makes_way=True,
     )
 )
 

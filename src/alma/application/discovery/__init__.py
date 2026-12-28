@@ -14,6 +14,7 @@ from typing import Any
 
 import numpy as np
 
+from alma.core import make_way
 from alma.core.components import classify_component
 from alma.core.concurrency import bounded_thread_pool
 from alma.core.db_write import write_in_timed_sections, write_section
@@ -268,7 +269,8 @@ def refresh_lens_recommendations(
 ) -> dict | None:
     """Queue concurrent lens refreshes behind one local-retrieval work slot."""
     waiting_since = perf_counter()
-    with _LENS_REFRESH_GATE:
+    # Heavy background work makes way from here on, also while this refresh waits.
+    with make_way.refresh_running(), _LENS_REFRESH_GATE:
         waited_ms = int(round((perf_counter() - waiting_since) * 1000))
         if waited_ms >= 250:
             logger.info(

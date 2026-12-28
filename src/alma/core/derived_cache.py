@@ -53,6 +53,8 @@ from collections.abc import Callable, Hashable, Iterator
 from dataclasses import dataclass
 from typing import Any, Generic, TypeVar
 
+from alma.core import make_way
+
 logger = logging.getLogger(__name__)
 
 #: A build slower than this logs who waited for it and why it ran (117: the
@@ -231,18 +233,21 @@ class DerivedCache:
         before = self.builds
         failed: dict[Hashable, BaseException] = {}
         for _ in range(max(1, int(passes))):
-            # Take ownership of this database's records: a read served stale
-            # from now on records its key again, for the next pass or run.
             with self._guard:
-                todo = [
-                    (key, self._pending.pop(key))
-                    for key in list(self._pending)
-                    if self._pending[key].database == database and key not in failed
-                ]
+                todo = [key for key, r in self._pending.items() if r.database == database and key not in failed]
             if not todo:
                 break
             with self.strict():
-                for key, revalidation in todo:
+                for key in todo:
+                    # The job may stop here for a lens refresh: what is not rebuilt
+                    # yet is still recorded.
+                    make_way.stop_point()
+                    # Take ownership of the record: a read served stale from now on
+                    # records its key again, for the next pass or run.
+                    with self._guard:
+                        revalidation = self._pending.pop(key, None)
+                    if revalidation is None:  # a read rebuilt it meanwhile
+                        continue
                     try:
                         revalidation.rebuild(conn)
                     except Exception as exc:  # re-raised below, after the others ran
