@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import logging
 import re
+from collections import defaultdict
+from collections.abc import Callable
+from datetime import timedelta
+from threading import Lock
 from time import monotonic
 
 from alma.core.fetch_outcome import SourceRequestError, request_json
@@ -13,14 +17,20 @@ from alma.core.utils import normalize_doi
 
 logger = logging.getLogger(__name__)
 
-# S-NEW-B: bioRxiv has NO keyword-search endpoint (date-range/DOI/category only),
-# so every keyword monitor/lane must pull the SAME recent date window and filter
-# locally. Without a cache, N callers in one refresh re-fetch identical pages
-# (~2-3s latency each). Cache the raw window per (server, interval) briefly so
-# all callers in a refresh share one pull, then re-rank locally per query.
-_WINDOW_CACHE: dict[tuple[str, str], tuple[float, list[dict]]] = {}
+# bioRxiv has NO keyword search (date range, DOI and category only), so every
+# keyword monitor and lane pulls the SAME recent dates and filters locally. The
+# raw window is cached per (server, first day, pages) for a short time, so all
+# callers of one refresh share one pull.
+_WINDOW_CACHE: dict[tuple[str, str, int], tuple[float, list[dict], bool]] = {}
 _WINDOW_CACHE_TTL_S = 300.0
-_WINDOW_PAGE_CURSORS = (0, 100)
+#: One pull per window at a time: monitors run in parallel, and each would
+#: otherwise read the same pages.
+_WINDOW_LOCKS: defaultdict[tuple[str, str, int], Lock] = defaultdict(Lock)
+#: Pages of one pull, 30 entries each. About 160 entries arrive a day, so the
+#: long pull holds a week and takes about a minute; the short one holds the
+#: newest two days, for callers that wait for the answer.
+_WINDOW_MAX_PAGES = 40
+_WINDOW_SHORT_PAGES = 10
 
 _STOPWORDS = {
     "the",
@@ -230,53 +240,79 @@ def reconcile_published_versions(
     return out
 
 
-def _fetch_recent_window(server: str, interval: str) -> list[dict]:
-    """Pull (and briefly cache) the recent bioRxiv window for (server, interval).
+def _fetch_recent_window(
+    server: str, since: str, *, max_pages: int, on_cap: Callable[[], None] | None = None
+) -> list[dict]:
+    """The entries posted since a day, newest first, at most ``max_pages`` pages of them.
 
-    Returns the ~200 most-recent raw entries for the window. Cached per
-    (server, interval) for a short TTL so every keyword monitor/lane in a single
-    refresh shares ONE network pull instead of re-fetching identical pages —
-    bioRxiv has no keyword endpoint, so all callers necessarily request the same
-    window. The cache is query-independent (raw entries); callers re-rank locally.
+    bioRxiv lists a window from its oldest day to its newest, so the pages are
+    read from the end. When the window is longer than ``max_pages``, the oldest
+    entries are left out, which is logged and told to ``on_cap``.
 
-    Only a COMPLETE window is cached. A failed page (transport error, timeout,
+    Only a COMPLETE pull is cached. A failed page (transport error, timeout,
     non-200, a body without a ``collection`` list) raises `SourceRequestError`
     and caches nothing, so the next caller asks again instead of reading an
-    outage as "no entries" for the TTL (ledger 106 item 3c). Network-off and
-    quota refusals propagate unchanged.
+    outage as "no entries" (ledger 106 item 3c). Network-off and quota refusals
+    propagate unchanged.
     """
-    key = (server, interval)
-    cached = _WINDOW_CACHE.get(key)
-    now = monotonic()
-    if cached is not None and (now - cached[0]) < _WINDOW_CACHE_TTL_S:
-        return cached[1]
-
-    entries: list[dict] = []
-    client = get_source_http_client("biorxiv")
-    for cursor in _WINDOW_PAGE_CURSORS:
-        body = request_json(
-            client,
-            f"/details/{server}/{interval}/{cursor}/json",
-            source="biorxiv",
-            what=f"bioRxiv {server} window {interval} page {cursor}",
-            timeout=20,
-            miss_statuses=(),
-        )
-        page = body.get("collection") if isinstance(body, dict) else None
-        if page is None and isinstance(body, dict):
-            page = []  # an answer without `collection` holds no entries
-        if not isinstance(page, list):
-            raise SourceRequestError(
-                f"bioRxiv {server} window {interval} page {cursor} has no collection list", source="biorxiv"
-            )
-        if not page:
-            break
-        entries.extend(e for e in page if isinstance(e, dict))
-        if len(page) < 100:
-            break
-
-    _WINDOW_CACHE[key] = (now, entries)
+    key = (server, since, max_pages)
+    with _WINDOW_LOCKS[key]:
+        cached = _WINDOW_CACHE.get(key)
+        if cached is None or monotonic() - cached[0] >= _WINDOW_CACHE_TTL_S:
+            cached = (monotonic(), *_pull_window(server, since, max_pages=max_pages))
+            _WINDOW_CACHE[key] = cached
+    _, entries, capped = cached
+    if capped and on_cap is not None:
+        on_cap()
     return entries
+
+
+def _pull_window(server: str, since: str, *, max_pages: int) -> tuple[list[dict], bool]:
+    """Read the window's pages: the entries, newest first, and whether the cap cut it."""
+    # The first page says how many entries the window holds and how many a page has.
+    page, total = _window_page(server, since, 0)
+    size = len(page)
+    first = max(0, total - max_pages * size)
+    # That page is part of the answer only when the window is read from its start.
+    entries = [] if first else page
+    for start in range(first or size, total, size or 1):
+        entries += _window_page(server, since, start)[0]
+    if first:
+        logger.warning(
+            "bioRxiv window since %s: safety cap reached, %d of %d entries read",
+            since,
+            len(entries),
+            total,
+        )
+    return entries[::-1], first > 0
+
+
+def _window_page(server: str, since: str, start: int) -> tuple[list[dict], int]:
+    """One page of the window since a day, from entry ``start``, and the window's length."""
+    what = f"bioRxiv {server} window since {since} from entry {start}"
+    body = request_json(
+        get_source_http_client("biorxiv"),
+        f"/details/{server}/{since}/{utcnow().date().isoformat()}/{start}/json",
+        source="biorxiv",
+        what=what,
+        timeout=20,
+        miss_statuses=(),
+    )
+    messages = body.get("messages") if isinstance(body, dict) else None
+    message = (
+        messages[0]
+        if isinstance(messages, list) and messages and isinstance(messages[0], dict)
+        else {}
+    )
+    page = body.get("collection") if isinstance(body, dict) else None
+    status = str(message.get("status") or "")
+    # A refused request answers 200 with the reason in the message and no entries.
+    if not page and status and status != "ok" and not status.lower().startswith("no posts"):
+        raise SourceRequestError(f"{what}: {status}", source="biorxiv")
+    if not isinstance(page, list) and not status:
+        raise SourceRequestError(f"{what} has no collection list", source="biorxiv")
+    entries = [entry for entry in page or [] if isinstance(entry, dict)]
+    return entries, int(message.get("total") or len(entries))
 
 
 def search_works(
@@ -284,13 +320,16 @@ def search_works(
     *,
     limit: int = 20,
     from_year: int | None = None,
+    published_since: str | None = None,
     server: str = "biorxiv",
+    on_cap: Callable[[], None] | None = None,
 ) -> list[dict]:
     """Search recent bioRxiv entries by local lexical reranking.
 
-    The recent window is fetched once per (server, interval) and shared across
-    callers via `_fetch_recent_window`; this function only re-ranks it locally
-    for `query`, so N monitors hitting bioRxiv in one refresh cost one pull.
+    With ``published_since`` (a day) the whole window from that day is read, up
+    to a safety cap. Without it, a caller waits for the answer: the newest two
+    days or so. The window is shared across callers (`_fetch_recent_window`);
+    this function only re-ranks it for `query`, so N monitors cost one pull.
 
     ``[]`` only when the window answered and nothing in it matches. A failed
     window fetch raises `SourceRequestError` (see `_fetch_recent_window`).
@@ -299,15 +338,13 @@ def search_works(
     if not query:
         return []
 
-    now = utcnow()
-    if from_year and from_year >= now.year:
-        interval = "30d"
-    elif from_year and from_year >= (now.year - 1):
-        interval = "90d"
+    if published_since:
+        entries = _fetch_recent_window(
+            server, published_since, max_pages=_WINDOW_MAX_PAGES, on_cap=on_cap
+        )
     else:
-        interval = "180d"
-
-    entries = _fetch_recent_window(server, interval)
+        month_ago = (utcnow() - timedelta(days=30)).date().isoformat()
+        entries = _fetch_recent_window(server, month_ago, max_pages=_WINDOW_SHORT_PAGES)
     out: list[tuple[float, dict]] = []
     seen_keys: set[str] = set()
     for entry in entries:
