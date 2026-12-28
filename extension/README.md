@@ -56,19 +56,19 @@ The connector talks to ALMa's `/api/v1/extension/*` endpoints (ALMa
 
 ## Install (for users)
 
-1. On the ALMa [release](https://github.com/costantinoai/alma-library-manager/releases)
-   you're running, download **`alma-connector-<version>.xpi`** (its version
-   matches your ALMa version).
+1. From the [latest ALMa release](https://github.com/costantinoai/alma-library-manager/releases/latest),
+   download **`alma-connector-<version>.xpi`**. The connector has its own
+   version number, so it differs from ALMa's.
 2. Open it in Firefox — drag onto `about:addons`, or `about:addons` → ⚙ →
    **Install Add-on From File…**. It's signed by Mozilla, so it installs
    **permanently**.
 3. Start ALMa, open a paper page, click the **ALMa** toolbar button.
 
-To update later, download the newer `.xpi` from a later release and install
-it the same way. (When you open ALMa it shows a toast **only if the connector
-and ALMa no longer speak the same save format** — i.e. one of them needs
-updating; an installed, compatible connector stays silent.) That's all most
-people need — there's nothing to build.
+From version 1.0.0 on, Firefox updates the connector by itself. An older one
+needs the current `.xpi` installed once by hand. (When you open ALMa it shows a
+toast **only if the connector and ALMa no longer speak the same save format** —
+i.e. one of them needs updating; an installed, compatible connector stays
+silent.) That's all most people need — there's nothing to build.
 
 ## Develop it (contributors)
 
@@ -78,9 +78,28 @@ It's removed on restart; use the signed release for a permanent install.
 
 ## How releases work (maintainer)
 
-The connector ships **with each ALMa release** at the **same version**,
-signed **locally** and attached to the GitHub Release as a plain `.xpi`
-(no auto-update — users download the new `.xpi` to update).
+The connector has its **own version**, in `manifest.json`, separate from
+ALMa's. Every ALMa release carries a signed `.xpi`, but a new one is signed
+only when the connector changed:
+
+| Since the previous release | What `scripts/release.sh` does |
+|---|---|
+| No shipped file changed | attaches the previous release's signed `.xpi` again |
+| Changed, version raised | signs it, attaches it, and offers it to installed connectors |
+| Changed, version not raised | stops before writing anything |
+
+So **when you change the connector, raise `version` in `manifest.json`** once
+before the next release. `test/`, `README.md`, `package.json` and `release.sh`
+are not shipped and do not count as a change.
+
+**Automatic updates.** `update_url` in the manifest points Firefox at
+`docs/connector/updates.json`, which GitHub Pages serves. The release writes
+that file when it signs a new connector; do not edit it by hand, and never move
+its address: installed connectors keep asking there.
+
+**Raising the save contract** (`CONNECTOR_API_VERSION` and `CONTRACT`): the new
+connector reaches every user by itself, also those who have not updated ALMa
+yet. Keep it able to save to the previous ALMa.
 
 One-time setup (kept out of the repo):
 
@@ -98,25 +117,18 @@ per-clone pre-push hook, which failed silent-open when not installed):
 ```bash
 # 1. write the notes first — they become the GitHub release body
 $EDITOR docs/releases/v0.22.0.md
-# 2. cut the release (preflight → tests → bump → tag → sign → push → publish)
+# 2. cut the release (preflight → tests → bump → tag → connector → push → publish)
 scripts/release.sh 0.22.0
 ```
 
-The script signs the connector **from `git archive` of the tag** (never
+The script signs a changed connector **from `git archive` of the tag** (never
 the working tree), is resumable after a partial failure (AMO signs each
 version exactly once, so re-runs reuse the signed artifact), and pins the
 `web-ext` toolchain version. The AMO key is only ever read from
 `~/.config/alma/amo.env` — no CI or repository secrets exist. Deploy the
 published image afterwards with `scripts/deploy-prod.sh <version>`.
 
-For a **connector-only** rebuild between ALMa releases (e.g. a fix in the
-add-on itself), AMO still needs a *new* version, so sign with a fourth
-component off the current ALMa version — it stays anchored to that release
-and doesn't imply a product bump:
-
-```bash
-extension/release.sh --local --version 0.14.0.1   # connector patch on 0.14.0
-```
+A fix in the connector alone ships with the next ALMa patch release.
 
 ## Choosing a server
 

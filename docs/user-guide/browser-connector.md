@@ -26,21 +26,27 @@ It talks **only** to your own running ALMa (by default a local install at
 
 ## Install
 
-The connector ships **with each ALMa release** as a signed add-on — there's
-nothing to build.
+A signed connector is attached to every ALMa release — there's nothing to
+build.
 
 1. Make sure **ALMa is running** (open `http://localhost:8000` — or your
    address — and confirm the app loads).
-2. On the [ALMa release](https://github.com/costantinoai/alma-library-manager/releases)
-   you're running, download **`alma-connector-<version>.xpi`** (its version
-   matches your ALMa version).
+2. From the [latest ALMa release](https://github.com/costantinoai/alma-library-manager/releases/latest),
+   download **`alma-connector-<version>.xpi`**. The connector has its own
+   version number, so it differs from ALMa's.
 3. Open it in Firefox — drag it onto `about:addons`, or `about:addons` →
    ⚙ → **Install Add-on From File…**. It's signed by Mozilla, so it
-   installs **permanently** and survives restarts. To update later,
-   download the newer `.xpi` from a later release and install it the same
-   way — ALMa shows a toast only when the connector and ALMa no longer speak
-   the same save format (one of them needs updating); a compatible connector
-   stays silent.
+   installs **permanently** and survives restarts.
+
+**Updates.** From version 1.0.0 on, Firefox updates the connector by itself:
+it regularly reads a small file on ALMa's documentation site
+(`costantinoai.github.io`) and downloads a newer connector from GitHub. To
+turn this off, open the connector in `about:addons` and set **Allow automatic
+updates** to **Off**. A connector older than 1.0.0 does not update by itself:
+install the current `.xpi` once, the same way as above.
+
+ALMa shows a toast only when the connector and ALMa no longer speak the same
+save format (one of them needs updating); a compatible connector stays silent.
 
 Once installed, the **ALMa** icon (an open book) appears in your
 toolbar. If you don't see it, click the **puzzle-piece** / extensions
@@ -254,16 +260,12 @@ order:
 
 ## How releases work (maintainer)
 
-The connector ships **with each ALMa release** at the same version, signed
-**locally** and attached to the GitHub Release as a plain `.xpi`. With the
-pre-push hook installed (`ln -sf ../../extension/hooks/pre-push
-.git/hooks/pre-push`), pushing a `v<version>` tag builds + signs the
-connector locally and — after a `y/N` confirm — uploads
-**`alma-connector-<version>.xpi`** to that release. Setup (a free AMO API
-key + `gh`) and the manual `extension/release.sh` path are documented in
-`extension/README.md`. There's no auto-update; ALMa nudges users with a
-toast only when the installed connector's save-contract no longer matches
-the running ALMa (a compatible connector stays silent).
+The connector has its own version, in `extension/manifest.json`. Every ALMa
+release carries a signed connector, but `scripts/release.sh` signs a new one
+only when the connector's files changed; otherwise it attaches the signed file
+of the previous release again. A change to the connector therefore needs a
+higher version in the manifest, or the release stops before it writes
+anything. Setup and details are in `extension/README.md`.
 
 ## Troubleshooting
 

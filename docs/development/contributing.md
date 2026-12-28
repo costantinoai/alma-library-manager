@@ -144,10 +144,13 @@ Releases are versioned tags (`vX.Y.Z`). A tag push publishes the
 Docker flavors to GHCR (`.github/workflows/docker-publish.yml`),
 and `scripts/release.sh X.Y.Z` is the one command that cuts the
 whole thing: preflight gates → full test suite → version bump
-(`pyproject.toml` + connector manifests) → commit + tag → Firefox
-connector signed locally **from the tag** → push → GitHub release
-whose body is the committed `docs/releases/vX.Y.Z.md` → `.xpi`
-upload. The script is resumable after a partial failure and keeps
+(`pyproject.toml`) → commit + tag → Firefox connector → push →
+GitHub release whose body is the committed
+`docs/releases/vX.Y.Z.md` → `.xpi` upload. The connector has its own
+version: it is signed locally **from the tag** only when its files
+changed, else the previous release's signed file is attached again.
+If you change `extension/`, raise `version` in
+`extension/manifest.json`. The script is resumable after a partial failure and keeps
 the AMO signing key strictly local (no CI/repo secrets). Deploy the
 published image with `scripts/deploy-prod.sh X.Y.Z`.
 

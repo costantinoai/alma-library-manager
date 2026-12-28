@@ -188,7 +188,7 @@ Found a paper while browsing? Save it directly to ALMa with the Firefox connecto
 
 1. Download the signed `.xpi` from the [latest release](https://github.com/costantinoai/alma-library-manager/releases/latest).
 2. Open `about:addons` in Firefox.
-3. Select **Install Add-on From File…** and choose the downloaded file.
+3. Select **Install Add-on From File…** and choose the downloaded file. Later versions install by themselves.
 
 [Browser connector guide →](docs/user-guide/browser-connector.md)
 

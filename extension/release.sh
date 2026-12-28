@@ -1,134 +1,116 @@
 #!/usr/bin/env bash
 #
-# Build (and optionally publish) the ALMa Firefox connector — always LOCAL
-# signing, distributed as a plain GitHub Release artifact.
+# The connector's part of a release. scripts/release.sh calls these steps;
+# nothing here pushes or publishes.
 #
-#   extension/release.sh                 build + sign locally, then (after a
-#                                        y/N confirm) upload the .xpi to the
-#                                        v<version> GitHub Release.
-#   extension/release.sh --local         build + sign only — no upload, no
-#                                        git/GitHub writes. Artifact in dist/.
-#   extension/release.sh --version X     use version X (the pre-push hook
-#                                        passes the tag's version).
-#   extension/release.sh --target REF    commit-ish for a release/tag created
-#                                        by `gh` when it doesn't exist yet.
+#   extension/release.sh plan BASE REF   compare the connector at REF with the
+#                                        one in release BASE. Prints "reuse"
+#                                        (same files: attach BASE's signed
+#                                        .xpi again) or "sign" (changed, and
+#                                        its version was raised). Changed
+#                                        without a higher version: fails.
+#   extension/release.sh sign REF        build from REF and have Mozilla sign
+#                                        it, into dist/.
+#   extension/release.sh offer TAG       write the update file installed
+#                                        connectors read, pointing at the .xpi
+#                                        attached to release TAG.
+#   extension/release.sh version REF     print the connector version at REF.
 #
-# Signing is local; the only WRITE (uploading / creating the release+tag) is
-# gated behind a confirmation read from the terminal. No auto-update: each
-# release just carries the signed .xpi, which users download to update.
+# The connector has its own version, in extension/manifest.json, separate from
+# ALMa's: Mozilla signs a version once, and most ALMa releases do not touch the
+# connector. Whether the two can talk is decided by the save contract
+# (CONNECTOR_API_VERSION), never by comparing versions.
 #
-# Requirements: npx (Node); for upload also gh (GitHub CLI, authenticated);
-# a free AMO API key in ~/.config/alma/amo.env (chmod 600) as
+# `sign` needs npx (Node) and a free AMO API key in ~/.config/alma/amo.env
+# (chmod 600) as
 #   export AMO_JWT_ISSUER=...   export AMO_JWT_SECRET=...
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-EXT="$ROOT/extension"
-OUT="$ROOT/dist"
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
 REPO="costantinoai/alma-library-manager"
 CREDS="$HOME/.config/alma/amo.env"
+UPDATES="docs/connector/updates.json"
 
 # Pinned signing toolchain. A floating `npx web-ext` would run whatever npm
 # published last night with the AMO key in its environment; pinning bounds
 # the local supply-chain exposure to a version we've actually used.
 WEB_EXT="web-ext@10.5.0"
 
-LOCAL_ONLY=0
-VERSION=""
-TARGET=""
-FROM_TAG=""
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --local) LOCAL_ONLY=1 ;;
-    --version) VERSION="${2:?--version needs a value}"; shift ;;
-    --target) TARGET="${2:?--target needs a value}"; shift ;;
-    --from-tag) FROM_TAG="${2:?--from-tag needs a tag}"; shift ;;
-    -h|--help) sed -n '2,27p' "$0"; exit 0 ;;
-    *) echo "Unknown option: $1 (try --local / --version X / --from-tag vX / --help)"; exit 2 ;;
-  esac
-  shift
-done
+# What goes into the add-on: the folder without its development files. `plan`
+# and `sign` share this list, so a file that ships can never change unnoticed.
+SHIPPED=(extension ':(exclude)extension/test' ':(exclude)extension/README.md'
+         ':(exclude)extension/package.json' ':(exclude)extension/release.sh')
 
-cd "$ROOT"
+fail() { echo "connector: $*" >&2; exit 1; }
 
-# Credentials (kept outside the repo).
-[ -f "$CREDS" ] && . "$CREDS"
-: "${AMO_JWT_ISSUER:?set AMO_JWT_ISSUER (in $CREDS or your shell)}"
-: "${AMO_JWT_SECRET:?set AMO_JWT_SECRET (in $CREDS or your shell)}"
+version_at() {
+  git show "$1:extension/manifest.json" \
+    | node -p 'JSON.parse(require("fs").readFileSync(0, "utf8")).version'
+}
 
-# Version: explicit (--version), else the ALMa version (pyproject) so the
-# connector version always matches the release.
-if [ -z "$VERSION" ]; then
-  VERSION="$(grep -m1 -E '^version *= *"' "$ROOT/pyproject.toml" | sed -E 's/^version *= *"([^"]+)".*/\1/')"
-fi
-[ -n "$VERSION" ] || { echo "Could not determine version"; exit 1; }
-TAG="v$VERSION"
-XPI="$OUT/alma-connector-$VERSION.xpi"
-echo "ALMa connector $VERSION"
-
-# --- Build the signed artifact ---------------------------------------------
-# Stage a clean copy so we set the version WITHOUT touching the working tree,
-# and never ship dev/test/tooling files. Keys go to web-ext via WEB_EXT_* env
-# (never on the command line).
-#
-# With --from-tag the stage comes from `git archive <tag>` instead of the
-# working tree, so the signed artifact provably matches the tagged source
-# even when the tree is dirty. scripts/release.sh always uses this form.
-mkdir -p "$OUT"
-STAGE="$(mktemp -d)"
-trap 'rm -rf "$STAGE"' EXIT
-if [ -n "$FROM_TAG" ]; then
-  git rev-parse -q --verify "refs/tags/$FROM_TAG" >/dev/null \
-    || { echo "Tag not found: $FROM_TAG"; exit 1; }
-  git archive "$FROM_TAG" extension | tar -x -C "$STAGE" --strip-components=1
-else
-  cp -r "$EXT/." "$STAGE/"
-fi
-rm -rf "$STAGE/test" "$STAGE/hooks" "$STAGE/node_modules" \
-       "$STAGE/release.sh" "$STAGE/README.md" "$STAGE/package.json" "$STAGE/package-lock.json"
-node -e 'const fs=require("fs");const m=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));m.version=process.argv[2];fs.writeFileSync(process.argv[1],JSON.stringify(m,null,2)+"\n")' "$STAGE/manifest.json" "$VERSION"
-
-npx --yes "$WEB_EXT" lint --source-dir "$STAGE"
-WEB_EXT_API_KEY="$AMO_JWT_ISSUER" WEB_EXT_API_SECRET="$AMO_JWT_SECRET" \
-  npx --yes "$WEB_EXT" sign --source-dir "$STAGE" --channel=unlisted --artifacts-dir "$OUT"
-cp "$(ls -t "$OUT"/*.xpi | head -1)" "$XPI"
-echo "Signed -> $XPI"
-
-if [ "$LOCAL_ONLY" -eq 1 ]; then
-  echo
-  echo "Local build only — nothing uploaded. Install via:"
-  echo "  about:addons -> gear -> Install Add-on From File -> $XPI"
-  exit 0
-fi
-
-# --- Publish (the one write, behind a confirmation) ------------------------
-command -v gh >/dev/null || { echo "gh (GitHub CLI) is required to upload: https://cli.github.com"; exit 1; }
-[ -e /dev/tty ] || { echo "No terminal for confirmation; artifact kept at $XPI."; exit 1; }
-
-if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-  ACTION="upload the .xpi to the existing release $TAG"
-  EXISTS=1
-else
-  ACTION="create release + tag $TAG (writes a new tag to origin) and upload the .xpi"
-  EXISTS=0
-fi
-echo
-echo "Ready to PUBLISH:"
-echo "  • $ACTION"
-printf "Proceed? [y/N] "
-read -r ans </dev/tty
-case "$ans" in
-  y|Y|yes|YES) ;;
-  *) echo "Aborted — signed artifact kept at $XPI (nothing was pushed)."; exit 0 ;;
-esac
-
-if [ "$EXISTS" -eq 1 ]; then
-  gh release upload "$TAG" "$XPI" --repo "$REPO" --clobber
-else
-  if [ -n "$TARGET" ]; then
-    gh release create "$TAG" "$XPI" --repo "$REPO" --title "$TAG" --notes "ALMa $TAG" --target "$TARGET"
+plan() {
+  local base="$1" ref="$2" old new
+  old="$(version_at "$base")"
+  new="$(version_at "$ref")"
+  if git diff --quiet "$base" "$ref" -- "${SHIPPED[@]}"; then
+    echo reuse
+  elif [ "$old" != "$new" ] && [ "$(printf '%s\n' "$old" "$new" | sort -V | tail -1)" = "$new" ]; then
+    echo sign
   else
-    gh release create "$TAG" "$XPI" --repo "$REPO" --title "$TAG" --notes "ALMa $TAG"
+    fail "its files changed since $base, but its version went from $old to $new.
+Raise \"version\" in extension/manifest.json above $old. Changed files:
+$(git diff --name-only "$base" "$ref" -- "${SHIPPED[@]}")"
   fi
-fi
-echo "Done — alma-connector-$VERSION.xpi is attached to release $TAG."
+}
+
+sign() {
+  local ref="$1" xpi work
+  xpi="dist/alma-connector-$(version_at "$ref").xpi"
+  # shellcheck disable=SC1090
+  [ -f "$CREDS" ] && . "$CREDS"
+  : "${AMO_JWT_ISSUER:?set AMO_JWT_ISSUER (in $CREDS or your shell)}"
+  : "${AMO_JWT_SECRET:?set AMO_JWT_SECRET (in $CREDS or your shell)}"
+
+  # Built from `git archive`, never from the working tree, so the signed file
+  # matches the tagged source. Keys go to web-ext through its environment,
+  # never on the command line.
+  work="$(mktemp -d)"
+  # shellcheck disable=SC2064
+  trap "rm -rf '$work'" EXIT
+  mkdir -p "$work/src" "$work/signed" dist
+  git archive "$ref" -- "${SHIPPED[@]}" | tar -x -C "$work/src" --strip-components=1
+
+  # --self-hosted: the linter otherwise rejects `update_url`, which is only for
+  # add-ons that are not listed on addons.mozilla.org.
+  npx --yes "$WEB_EXT" lint --self-hosted --source-dir "$work/src"
+  WEB_EXT_API_KEY="$AMO_JWT_ISSUER" WEB_EXT_API_SECRET="$AMO_JWT_SECRET" \
+    npx --yes "$WEB_EXT" sign --source-dir "$work/src" --channel=unlisted --artifacts-dir "$work/signed"
+  mv "$work"/signed/*.xpi "$xpi"
+  echo "Signed -> $xpi"
+}
+
+offer() {
+  mkdir -p "$(dirname "$UPDATES")"
+  node -e '
+    const fs = require("fs");
+    const [tag, repo, out] = process.argv.slice(1);
+    const m = JSON.parse(fs.readFileSync("extension/manifest.json", "utf8"));
+    const gecko = m.browser_specific_settings.gecko;
+    const update = {
+      version: m.version,
+      update_link: `https://github.com/${repo}/releases/download/${tag}/alma-connector-${m.version}.xpi`,
+      applications: { gecko: { strict_min_version: gecko.strict_min_version } },
+    };
+    fs.writeFileSync(out, JSON.stringify({ addons: { [gecko.id]: { updates: [update] } } }, null, 2) + "\n");
+  ' "$1" "$REPO" "$UPDATES"
+  echo "$UPDATES"
+}
+
+case "${1:-}:$#" in
+  plan:3) plan "$2" "$3" ;;
+  sign:2) sign "$2" ;;
+  offer:2) offer "$2" ;;
+  version:2) version_at "$2" ;;
+  *) sed -n '3,26p' "$0"; exit 2 ;;
+esac
