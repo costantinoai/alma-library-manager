@@ -1,6 +1,6 @@
 ---
 title: Scoring formulas
-description: The ten ranking families, in numbers.
+description: The eight ranking families, in numbers.
 ---
 
 # Scoring formulas

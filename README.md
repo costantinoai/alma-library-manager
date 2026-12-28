@@ -203,18 +203,17 @@ ALMa uses local SPECTER2 embeddings alongside other signals to rank papers. The 
 Curious why something was recommended? Click **Why** on a paper to inspect how its score was built, right down to the underlying measurements. You can also adjust the weighting in **Settings → Discovery weights**.
 
 <details>
-<summary><strong>Under the hood: the ten ranking signal families</strong></summary>
+<summary><strong>Under the hood: the eight ranking signal families</strong></summary>
 
-The ranker combines ten independent signal families:
+The ranker combines eight independent signal families:
 
 | | | |
 | --- | --- | --- |
-| Semantic similarity | Topic overlap | Retrieval agreement |
-| Authors | Terminology | Recency |
-| Citation structure | Explicit feedback | Learned preferences |
-| Venue | | |
+| Semantic similarity | Retrieval agreement | Terminology |
+| Recency | Citation structure | Explicit feedback |
+| Learned preferences | Venue | |
 
-If a family has no usable data for a paper, it is excluded rather than assigned a zero. This avoids treating missing metadata as evidence of irrelevance.
+If a family has no usable data for a paper, it counts at its typical value instead of zero. This avoids treating missing metadata as evidence of irrelevance.
 
 The contributions shown in the **Why** panel add up to the displayed score. Each contribution can be expanded to inspect its measurements.
 

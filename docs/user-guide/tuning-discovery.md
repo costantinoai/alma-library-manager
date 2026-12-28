@@ -70,7 +70,7 @@ Discovery counters both:
 
 Every signal that feeds the ranker is weighted, normalized to sum to
 1.0, and configurable. **Settings → Discovery weights** exposes the
-ten signals documented in [Scoring formulas](../reference/scoring.md).
+eight signals documented in [Scoring formulas](../reference/scoring.md).
 The defaults (Balanced mode) give roughly:
 
 | Signal | Default share |
@@ -137,7 +137,7 @@ sources** chip (in brand-blue) when at least 2 lanes independently
 agreed — the chip is the *first* in the chip row because it's the
 strongest "why" signal we have. The chip is informational — the
 bonus is already in the score. It exists so you know *why* a card
-outranked another that looked similar in the ten signals.
+outranked another that looked similar in the eight signals.
 
 The provenance chips are now **plain-language bands** rather than raw
 signal numbers — e.g. "close topic", "related wording", "Matches what
