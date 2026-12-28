@@ -34,6 +34,7 @@ from alma.openalex.client import (
     batch_fetch_works_by_openalex_ids,
     list_works,
 )
+from alma.openalex.work_types import keep_ingested_works
 
 DEFAULT_BUILD_LIMIT = 1500
 DEFAULT_EXPIRY_DAYS = 30
@@ -1378,11 +1379,9 @@ def new_citing_works(db: sqlite3.Connection) -> list[dict[str, Any]]:
         "Frontier: %d new works cite %d saved papers; %d fetched now", len(published), len(saved), len(newest)
     )
     raw_by_id = batch_fetch_works_by_openalex_ids(newest, batch_size=50, max_workers=4)
-    return [
-        {**_frontier_metadata(_normalize_work(raw_by_id[work_id])), "source_api": "openalex"}
-        for work_id in newest
-        if work_id in raw_by_id
-    ]
+    # The check of every listing: OSF project folders and uploaded files are no papers.
+    works = keep_ingested_works(raw_by_id[work_id] for work_id in newest if work_id in raw_by_id)
+    return [{**_frontier_metadata(_normalize_work(work)), "source_api": "openalex"} for work in works]
 
 
 def _merge_frontier_metadata(
