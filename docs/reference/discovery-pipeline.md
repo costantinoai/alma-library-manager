@@ -363,6 +363,12 @@ have a coupling count of 0. A lead lives 30 days after a source last named it.
 It stays stored for 30 more, so that a lead found again keeps its vector, and is
 then deleted.
 
+**Local vectors.** A lead S2 answered without a vector, or cannot be asked about,
+gets one here from its title and abstract when local SPECTER2 is on
+(`services/lead_embeddings.py`). It runs in the background once no paper waits
+for a vector, newest papers first, at most 300 leads in 24 hours: about 25
+minutes on a Raspberry Pi 4.
+
 **Searching it.** `search_frontier` orders by match, then newest year: a literal
 title phrase scores exactly 1.0, so without the second key the frontier's own
 coupling order, which favours old papers, picks among hundreds of ties. The

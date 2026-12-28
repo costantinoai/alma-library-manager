@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any
 
+from alma.ai.embedding_sources import EMBEDDING_SOURCE_LOCAL, EMBEDDING_SOURCE_SEMANTIC_SCHOLAR
 from alma.core.concurrency import bounded_thread_pool
 from alma.core.db_write import write_in_timed_sections, write_section
 from alma.core.http_sources import provider_lookup
@@ -50,6 +51,16 @@ _S2_RELATED_SEEDS = 6
 _OPENALEX_CITING_SEEDS = 4
 
 logger = logging.getLogger(__name__)
+
+#: A lead's publication date as text, newest sorting highest; its year when that is all there is.
+_PUBLISHED_SQL = (
+    "COALESCE(NULLIF(json_extract(metadata, '$.publication_date'), ''), CAST(year AS TEXT), '')"
+)
+#: The lead has an id S2 can be asked with, the ids `s2_vectors.lookup_ids_for_row` reads.
+_HAS_S2_ID_SQL = (
+    "TRIM(COALESCE(doi, '') || COALESCE(s2_id, '') || COALESCE(json_extract(metadata, '$.pmid'), '') "
+    "|| COALESCE(json_extract(metadata, '$.pmcid'), '') || COALESCE(json_extract(metadata, '$.mag_id'), '')) != ''"
+)
 
 
 @dataclass(frozen=True)
@@ -747,32 +758,23 @@ def pending_vector_leads(
     )
     rows = db.execute(
         f"""
-        WITH lead AS (
-            SELECT *,
+        WITH due AS (
+            SELECT frontier_key, s2_id AS semantic_scholar_id, doi,
                    json_extract(metadata, '$.pmid') AS pmid,
                    json_extract(metadata, '$.pmcid') AS pmcid,
-                   json_extract(metadata, '$.mag_id') AS mag_id
-            FROM discovery_frontier
-            WHERE vector IS NULL
-              AND (expires_at IS NULL OR expires_at > ?)
-              AND {open_sql}
-        ),
-        due AS (
-            SELECT frontier_key, s2_id AS semantic_scholar_id, doi, pmid, pmcid, mag_id,
+                   json_extract(metadata, '$.mag_id') AS mag_id,
                    ROW_NUMBER() OVER (
                        ORDER BY terminal_at IS NOT NULL, coupling_count DESC,
                                 first_seen_at ASC, frontier_key
                    ) AS strongest,
                    ROW_NUMBER() OVER (
-                       ORDER BY COALESCE(
-                                    NULLIF(json_extract(metadata, '$.publication_date'), ''),
-                                    CAST(year AS TEXT), ''
-                                ) DESC,
-                                first_seen_at DESC, frontier_key
+                       ORDER BY {_PUBLISHED_SQL} DESC, first_seen_at DESC, frontier_key
                    ) AS newest
-            FROM lead
-            WHERE TRIM(COALESCE(doi, '') || COALESCE(s2_id, '') || COALESCE(pmid, '')
-                       || COALESCE(pmcid, '') || COALESCE(mag_id, '')) != ''
+            FROM discovery_frontier
+            WHERE vector IS NULL
+              AND (expires_at IS NULL OR expires_at > ?)
+              AND {_HAS_S2_ID_SQL}
+              AND {open_sql}
         )
         SELECT frontier_key, semantic_scholar_id, doi, pmid, pmcid, mag_id
         FROM due
@@ -868,6 +870,52 @@ def _vector_write(
     return _FRONTIER_VECTOR_SQL, (blob, model, s2_id, observed_at, frontier_key)
 
 
+def leads_without_s2_vector(db: sqlite3.Connection, *, limit: int) -> list[sqlite3.Row]:
+    """Live leads S2 has nothing for, with a title and an abstract to embed, newest papers first.
+
+    S2 has nothing when it answered without a vector, or when the lead has no id
+    it can be asked with. A lead that still waits to be asked is not returned.
+    """
+    from alma.services.s2_vectors import TERMINAL_FETCH_STATUSES
+
+    answers = sorted(TERMINAL_FETCH_STATUSES)
+    return db.execute(
+        f"""
+        SELECT frontier_key, title, json_extract(metadata, '$.abstract') AS abstract
+        FROM discovery_frontier
+        WHERE vector IS NULL
+          AND (expires_at IS NULL OR expires_at > ?)
+          AND TRIM(COALESCE(json_extract(metadata, '$.abstract'), '')) != ''
+          AND (last_error IN ({",".join("?" for _ in answers)}) OR NOT ({_HAS_S2_ID_SQL}))
+        ORDER BY {_PUBLISHED_SQL} DESC, first_seen_at DESC, frontier_key
+        LIMIT ?
+        """,
+        (utcnow().isoformat(), *answers, max(1, int(limit))),
+    ).fetchall()
+
+
+def store_local_lead_vector(
+    db: sqlite3.Connection, frontier_key: str, vector: list[float], *, model: str
+) -> bool:
+    """Store a locally computed vector of one lead; the caller holds the write section.
+
+    A vector that arrived from S2 meanwhile stays. Returns whether it was stored.
+    """
+    blob = _frontier_vector_blob(frontier_key, vector, model)
+    if blob is None:
+        return False
+    cursor = db.execute(
+        """
+        UPDATE discovery_frontier
+           SET vector = ?, vector_model = ?,
+               field_provenance = json_set(field_provenance, '$.vector', json_array(?))
+         WHERE frontier_key = ? AND vector IS NULL
+        """,
+        (blob, model, EMBEDDING_SOURCE_LOCAL, frontier_key),
+    )
+    return cursor.rowcount > 0
+
+
 def delete_expired_leads(db: sqlite3.Connection) -> int:
     """Delete the leads that expired one more lead life ago; return how many.
 
@@ -959,7 +1007,8 @@ def load_frontier_vectors(
     rows = db.execute(
         """
         SELECT frontier_key, title, authors, doi, openalex_id, s2_id, year,
-               venue, cited_by_count, coupling_count, metadata, vector
+               venue, cited_by_count, coupling_count, metadata, vector,
+               json_extract(field_provenance, '$.vector[0]') AS vector_source
         FROM discovery_frontier
         WHERE vector IS NOT NULL
           AND vector_model = ?
@@ -989,6 +1038,7 @@ def load_frontier_vectors(
                 "journal": row["venue"] or "",
                 "cited_by_count": row["cited_by_count"] or 0,
                 "coupling_count": row["coupling_count"] or 0,
+                "specter2_source": row["vector_source"] or EMBEDDING_SOURCE_SEMANTIC_SCHOLAR,
             }
         )
         out.append((str(row["frontier_key"]), vector, metadata))
@@ -1065,6 +1115,8 @@ def iter_frontier_candidates(
             if vector is not None:
                 candidate["specter2_embedding"] = vector.tolist()
                 candidate["specter2_model"] = row["vector_model"]
+                source = candidate["field_provenance"].get("vector") or [EMBEDDING_SOURCE_SEMANTIC_SCHOLAR]
+                candidate["specter2_source"] = source[0]
             yield candidate
 
 

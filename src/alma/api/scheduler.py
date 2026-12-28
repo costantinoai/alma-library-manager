@@ -3363,12 +3363,14 @@ def local_fill_check_periodic() -> dict | None:
     missing an active-model vector, whatever the S2 stage did with them.
     `schedule_post_s2_chain` is the canonical local-fill scheduler: it skips when
     the provider is not local SPECTER2 or there are no candidates, and joins a
-    running fill (one operation key). When the fill has no candidate left, the
-    re-embedding of vectors an older encoder made starts
+    running fill (one operation key). When no paper is left, Discovery leads
+    Semantic Scholar has nothing for get theirs (`lead_embeddings`, a daily
+    number); then the vectors an older encoder made are computed again
     (`schedule_local_reencode`, ledger 129). Waits while the background gate refuses.
     """
     from alma.api.deps import open_db_connection
     from alma.services import embedding_chain
+    from alma.services.lead_embeddings import schedule_lead_fill
 
     conn = open_db_connection()
     try:
@@ -3377,9 +3379,11 @@ def local_fill_check_periodic() -> dict | None:
             note_periodic_skip(f"local fill check deferred: {reason}")
             return None
         fill = embedding_chain.schedule_post_s2_chain(conn, trigger_reason="coverage_sweep")
-        # Missing vectors first; once none is left, the vectors an older encoder made.
+        # Papers without a vector first, then today's share of Discovery leads,
+        # then the vectors an older encoder made.
         if fill.get("skipped") == "no_candidates":
-            embedding_chain.schedule_local_reencode(conn, trigger_reason="coverage_sweep")
+            if schedule_lead_fill(conn, trigger_reason="coverage_sweep") is None:
+                embedding_chain.schedule_local_reencode(conn, trigger_reason="coverage_sweep")
     except Exception as exc:
         logger.exception("local fill check failed")
         return {"status": "failed", "message": f"Local fill check failed: {type(exc).__name__}: {exc}"}

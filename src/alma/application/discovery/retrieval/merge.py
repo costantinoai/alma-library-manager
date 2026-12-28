@@ -41,6 +41,7 @@ _MERGED_FIELDS = (
     "semantic_scholar_corpus_id",
     "specter2_embedding",
     "specter2_model",
+    "specter2_source",
     "year",
     "publication_date",
     "journal",
