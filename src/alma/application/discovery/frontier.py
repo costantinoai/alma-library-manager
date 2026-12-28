@@ -10,6 +10,7 @@ import heapq
 import json
 import logging
 import sqlite3
+from collections import Counter
 from collections.abc import Iterable, Iterator
 from concurrent.futures import as_completed
 from dataclasses import dataclass, field
@@ -22,7 +23,7 @@ from alma.core.http_sources import provider_lookup
 from alma.core.rotation import RotationWindow, load_cursor, save_cursors, take_window
 from alma.core.sql_helpers import standalone_paper_sql, taste_paper_sql, taste_papers_cte
 from alma.core.time import utcnow
-from alma.core.utils import bare_openalex_work_id, candidate_dedup_key
+from alma.core.utils import bare_openalex_work_id, candidate_dedup_key, chunked
 from alma.core.vector_blob import VectorRefusedError, decode_vector, encode_vector
 from alma.discovery import semantic_scholar
 from alma.discovery.defaults import read_discovery_settings
@@ -34,7 +35,10 @@ from alma.openalex.client import (
 
 DEFAULT_BUILD_LIMIT = 1500
 DEFAULT_EXPIRY_DAYS = 30
-_VECTOR_FETCH_BATCH = 400
+#: Leads per S2 request, and all the vector step needs of an answer: about 16 KB
+#: a lead instead of 19, so 450 stay under S2's 10 MB per response.
+_VECTOR_FETCH_BATCH = 450
+_VECTOR_FIELDS = "paperId,embedding.specter_v2"
 _DISCOVERY_QUERY_LIMIT = 6
 _DISCOVERY_RESULTS_PER_QUERY = 40
 # Network budgets per maintenance pass. Each is a rotating window over the whole
@@ -707,21 +711,21 @@ def upsert_frontier_candidates(
     )
 
 
-def pending_vector_identifiers(
+def pending_vector_leads(
     db: sqlite3.Connection,
     *,
     limit: int = DEFAULT_BUILD_LIMIT,
-) -> dict[str, list[str]]:
-    """Map each S2 lookup identifier of the live leads S2 is asked about now to their keys.
+) -> list[tuple[str, list[str]]]:
+    """The live leads S2 is asked about now, each with its lookup ids, best first.
 
-    The identifier is the row's DOI (``DOI:<doi>``) or else its S2 id, in
-    priority order; the keys let the vector write address rows by their primary
-    key instead of matching DOIs, which no index serves.
+    The ids follow the rule of stored papers (`s2_vectors.lookup_ids_for_row`):
+    the S2 id and the DOI, and in a place either leaves free the PubMed, PMC or
+    MAG id. A lead with none of them is left out in SQL: it would hold its place
+    for good. One whose only id is malformed comes with an empty list.
 
     A lead S2 has answered without a vector is asked again by the rule of stored
     papers (`s2_dispatch.s2_answer_recheck_sql`); a lead with no answer yet, or
-    an answer this version does not know, is asked now. Leads without an id S2
-    takes are left out in SQL: they would hold their places for good.
+    an answer this version does not know, is asked now.
 
     Two orders take turns, so each is sure of half the places and none stays
     empty: the works most cited by the Library, and the newest papers, which
@@ -731,6 +735,7 @@ def pending_vector_identifiers(
     """
     # Lazy: s2_dispatch reaches this module through the corpus services.
     from alma.services.s2_dispatch import s2_answer_open_sql
+    from alma.services.s2_vectors import lookup_ids_for_row
 
     open_sql = s2_answer_open_sql(
         status="last_error",
@@ -739,8 +744,18 @@ def pending_vector_identifiers(
     )
     rows = db.execute(
         f"""
-        WITH due AS (
-            SELECT frontier_key, doi, s2_id,
+        WITH lead AS (
+            SELECT *,
+                   json_extract(metadata, '$.pmid') AS pmid,
+                   json_extract(metadata, '$.pmcid') AS pmcid,
+                   json_extract(metadata, '$.mag_id') AS mag_id
+            FROM discovery_frontier
+            WHERE vector IS NULL
+              AND (expires_at IS NULL OR expires_at > ?)
+              AND {open_sql}
+        ),
+        due AS (
+            SELECT frontier_key, s2_id AS semantic_scholar_id, doi, pmid, pmcid, mag_id,
                    ROW_NUMBER() OVER (
                        ORDER BY terminal_at IS NOT NULL, coupling_count DESC,
                                 first_seen_at ASC, frontier_key
@@ -752,26 +767,18 @@ def pending_vector_identifiers(
                                 ) DESC,
                                 first_seen_at DESC, frontier_key
                    ) AS newest
-            FROM discovery_frontier
-            WHERE vector IS NULL
-              AND (expires_at IS NULL OR expires_at > ?)
-              AND (COALESCE(TRIM(doi), '') != '' OR COALESCE(TRIM(s2_id), '') != '')
-              AND {open_sql}
+            FROM lead
+            WHERE TRIM(COALESCE(doi, '') || COALESCE(s2_id, '') || COALESCE(pmid, '')
+                       || COALESCE(pmcid, '') || COALESCE(mag_id, '')) != ''
         )
-        SELECT frontier_key, doi, s2_id
+        SELECT frontier_key, semantic_scholar_id, doi, pmid, pmcid, mag_id
         FROM due
         ORDER BY MIN(strongest, newest), newest
         LIMIT ?
         """,
         (utcnow().isoformat(), max(1, int(limit))),
     ).fetchall()
-    keys_by_identifier: dict[str, list[str]] = {}
-    for row in rows:
-        doi = str(row["doi"] or "").strip()
-        identifier = f"DOI:{doi}" if doi else str(row["s2_id"] or "").strip()
-        if identifier:
-            keys_by_identifier.setdefault(identifier, []).append(str(row["frontier_key"]))
-    return keys_by_identifier
+    return [(str(row["frontier_key"]), lookup_ids_for_row(row)) for row in rows]
 
 
 def fill_frontier_vectors(
@@ -779,59 +786,83 @@ def fill_frontier_vectors(
     *,
     limit: int = DEFAULT_BUILD_LIMIT,
 ) -> FrontierBuildResult:
-    """Fetch one bounded S2 vector slice, then write it in one gated unit by row key."""
+    """Ask S2 for the vectors of the leads that are due, one request at a time.
 
-    keys_by_identifier = pending_vector_identifiers(db, limit=limit)
-    if not keys_by_identifier:
-        return FrontierBuildResult(0, 0, 0, 0, 0, 0)
-
-    # Network phase: no transaction open.
-    outcome = semantic_scholar.fetch_vectors_for_identifiers(
-        list(keys_by_identifier),
-        batch_size=_VECTOR_FETCH_BATCH,
-    )
-    now = utcnow().isoformat()
-    vector_updates: list[tuple[bytes, str, str, str, str]] = []
-    without_vector: list[str] = []  # S2 knows the paper but has no vector we can use
-    for requested_id, paper in outcome.rows_by_requested_id.items():
-        vector = semantic_scholar.extract_specter2_vector(paper)
-        if not vector:
-            without_vector.append(requested_id)
-            continue
-        model = str(
-            paper.get("specter2_model")
-            or ((paper.get("embedding") or {}).get("model"))
-            or semantic_scholar.S2_SPECTER2_MODEL
-        ).strip()
-        bare = semantic_scholar.strip_s2_lookup_prefix(requested_id)
-        s2_id = str(paper.get("paperId") or "").strip()
-        # A refused vector is not written: the lead stays without it (logged).
-        blob = _frontier_vector_blob(bare, vector, model)
-        if blob is None:
-            without_vector.append(requested_id)
-            continue
-        for frontier_key in keys_by_identifier.get(requested_id, []):
-            vector_updates.append((blob, model, s2_id, now, frontier_key))
-
-    def _keys(identifiers: Iterable[str]) -> list[str]:
-        return [key for identifier in identifiers for key in keys_by_identifier.get(identifier, [])]
-
-    # Write phase: the central writer, rows addressed by their primary key, in
-    # short sections, so no single unit holds the writer gate for the whole set.
-    writes = [(_FRONTIER_VECTOR_SQL, row) for row in vector_updates]
-    rejected = outcome.terminal_ids - outcome.not_found_ids
-    writes += _vector_answer_writes(_keys(outcome.not_found_ids), status="unmatched", answered_at=now)
-    writes += _vector_answer_writes(_keys(rejected), status="lookup_error", answered_at=now)
-    writes += _vector_answer_writes(_keys(without_vector), status="missing_vector", answered_at=now)
-    writes += _vector_answer_writes(_keys(outcome.retryable_ids), status="retryable_vector_fetch", answered_at=None)
+    Every request's answers are written, in short gated sections, before the next
+    request is sent, so memory holds one request's vectors whatever the limit. No
+    section is open during a request. The first id of every lead goes first;
+    a lead S2 does not find by it is asked by its second id afterwards, and only
+    then counts as not found.
+    """
+    leads = pending_vector_leads(db, limit=limit)
+    # A malformed DOI would only cost a sure 400: final until the row leaves.
+    malformed = [key for key, ids in leads if not ids]
+    writes = _vector_answer_writes(malformed, status="bad_local_doi", answered_at=utcnow().isoformat())
     write_in_timed_sections(db, writes, lambda write: db.execute(*write), label="discovery frontier vectors")
+
+    counts: Counter[str] = Counter()
+    not_found: set[str] = set()  # leads S2 did not find by an earlier id
+    waiting = [(key, ids) for key, ids in leads if ids]
+    while waiting:
+        next_id: list[tuple[str, list[str]]] = []
+        for chunk in chunked(waiting, _VECTOR_FETCH_BATCH):
+            outcome = semantic_scholar.fetch_vectors_for_identifiers(
+                [ids[0] for _, ids in chunk],
+                batch_size=_VECTOR_FETCH_BATCH,
+                fields=_VECTOR_FIELDS,
+            )
+            now = utcnow().isoformat()
+            writes = []
+            for key, ids in chunk:
+                paper = outcome.rows_by_requested_id.get(ids[0])
+                if paper is not None:
+                    write = _vector_write(key, paper, observed_at=now)
+                    counts["vector"] += write is not None
+                    writes += [write] if write else _vector_answer_writes([key], status="missing_vector", answered_at=now)
+                elif ids[0] not in outcome.terminal_ids:
+                    counts["retryable"] += 1
+                    writes += _vector_answer_writes([key], status="retryable_vector_fetch", answered_at=None)
+                else:
+                    if ids[0] in outcome.not_found_ids:
+                        not_found.add(key)
+                    if len(ids) > 1:
+                        next_id.append((key, ids[1:]))
+                        continue
+                    counts["terminal"] += 1
+                    status = "unmatched" if key in not_found else "lookup_error"
+                    writes += _vector_answer_writes([key], status=status, answered_at=now)
+            write_in_timed_sections(db, writes, lambda write: db.execute(*write), label="discovery frontier vectors")
+            if outcome.stopped:  # the key or the request itself is refused: nothing more can succeed
+                next_id = []
+                break
+        waiting = next_id
     return FrontierBuildResult(
-        candidates_considered=len(keys_by_identifier),
+        candidates_considered=len(leads),
         rows_written=0,
-        vectors_written=len(vector_updates),
-        terminal_ids=len(outcome.terminal_ids),
-        retryable_ids=len(outcome.retryable_ids),
+        vectors_written=counts["vector"],
+        terminal_ids=counts["terminal"],
+        retryable_ids=counts["retryable"],
     )
+
+
+def _vector_write(
+    frontier_key: str, paper: dict[str, Any], *, observed_at: str
+) -> tuple[str, tuple] | None:
+    """The write that stores S2's vector of one lead, or None when S2 has none we can use."""
+    vector = semantic_scholar.extract_specter2_vector(paper)
+    if not vector:
+        return None
+    model = str(
+        paper.get("specter2_model")
+        or ((paper.get("embedding") or {}).get("model"))
+        or semantic_scholar.S2_SPECTER2_MODEL
+    ).strip()
+    # A refused vector is not written: the lead stays without it (logged).
+    blob = _frontier_vector_blob(frontier_key, vector, model)
+    if blob is None:
+        return None
+    s2_id = str(paper.get("paperId") or "").strip()
+    return _FRONTIER_VECTOR_SQL, (blob, model, s2_id, observed_at, frontier_key)
 
 
 def delete_expired_leads(db: sqlite3.Connection) -> int:

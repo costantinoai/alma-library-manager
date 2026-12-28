@@ -356,7 +356,8 @@ lead again does not restart that wait.
 
 **The vector queue.** One run asks S2 about up to 1,500 leads: live ones without
 a vector, with an id S2 takes, that S2 has not answered or whose answer is due
-again. Two orders take turns, each sure of half the places: the works your
+again. The ids follow the rule for stored papers: S2 id and DOI, else PubMed,
+PMC or MAG id. The second one is asked only when S2 does not find the first. Two orders take turns, each sure of half the places: the works your
 Library cites most, and the newest papers by publication date, which usually
 have a coupling count of 0. A lead lives 30 days after a source last named it.
 It stays stored for 30 more, so that a lead found again keeps its vector, and is
