@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 from collections import defaultdict
+from functools import lru_cache
 from typing import Any, NamedTuple
 
 from alma.application.signal_projection import (
@@ -291,15 +292,20 @@ _KEYWORD_STOP_WORDS: frozenset[str] = frozenset(
 )
 
 
-def _tokenize_for_keywords(text: str) -> list[str]:
-    """Split a title+abstract blob into lowercase alnum tokens worth ≥4 chars."""
+@lru_cache(maxsize=8192)
+def _tokenize_for_keywords(text: str) -> tuple[str, ...]:
+    """Split a title+abstract blob into lowercase alnum tokens worth ≥4 chars.
+
+    Remembered: a refresh reads every seed's text once per branch, and the seeds
+    hardly change between refreshes.
+    """
     out: list[str] = []
     for token in text.lower().replace("/", " ").replace("-", " ").split():
         t = "".join(ch for ch in token if ch.isalnum())
         if len(t) < 4 or t in _KEYWORD_STOP_WORDS:
             continue
         out.append(t)
-    return out
+    return tuple(out)
 
 
 def _seed_text(seed: dict) -> str:
@@ -361,11 +367,10 @@ def _extract_keywords(
             smooth_idf=True,
             norm=None,
         ).fit(_seed_text(bg_seed) for bg_seed in background)
-        weights = vectorizer.transform([" ".join(_seed_text(seed) for seed in seeds)]).toarray()[0]
         seed_total = sum(counts.values()) or 1
         scored = [
-            (float(weight) / seed_total, token)
-            for token, weight in zip(vectorizer.get_feature_names_out(), weights)
+            (counts[token] * float(idf) / seed_total, token)
+            for token, idf in zip(vectorizer.get_feature_names_out(), vectorizer.idf_)
         ]
         scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
         words = [token for _, token in scored]
