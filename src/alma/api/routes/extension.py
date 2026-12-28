@@ -26,17 +26,22 @@ are:
   (``reading_status='reading'`` — note D2 has no separate ``queued``
   step); ``library`` leaves it untriaged in the library.
 
-Both endpoints are pure with respect to GET semantics: ``/ping`` only
-reads, ``/save`` is the single mutation.
+The routes: ``GET /ping`` and ``GET /collections`` only read; ``POST
+/lookup`` reads the local corpus and may ask OpenAlex for a title;
+``POST /save`` and ``POST /undo`` are the two that write.
 """
 
+import hashlib
 import logging
+import os
 import sqlite3
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from alma.api.deps import get_current_user, get_db
+from alma.api.helpers import raise_internal
+from alma.config import get_db_path, get_env_profile
 from alma.core.db_write import run_write_unit
 from alma.core.fetch_outcome import SourceRequestError
 from alma.core.network_policy import ExternalAccessError
@@ -128,7 +133,7 @@ def ping(_user: dict = Depends(get_current_user)):
         # an offline-queued capture is delivered to the database it was meant
         # for (dev / bare-metal / docker may each be reachable at different
         # times on the same localhost port). Deterministic + read-only — no
-        # write on this GET. See tasks/28_EXTENSION_OFFLINE_CAPTURE.md.
+        # write on this GET.
         "instance": _instance_identity(),
     }
 
@@ -142,11 +147,6 @@ def _instance_identity() -> dict:
     (different container path) with no persisted state and no DB write — so
     it's safe to compute on a pure-read ``/ping``.
     """
-    import hashlib
-    import os
-
-    from alma.config import get_db_path, get_env_profile
-
     profile = get_env_profile()
     real = os.path.realpath(str(get_db_path()))
     fingerprint = hashlib.sha256(real.encode("utf-8")).hexdigest()[:12]
@@ -160,7 +160,7 @@ def _instance_identity() -> dict:
         "Compact collection list (id / name / saved-paper count) so the "
         "popup can offer 'Add to collection' at save time. Pure read. "
         "Connectors detect an older ALMa without this endpoint by the 404 "
-        "and simply hide the picker."
+        "and say that this ALMa cannot file papers yet."
     ),
 )
 def list_collections_for_extension(
@@ -179,6 +179,135 @@ def list_collections_for_extension(
             }
             for r in rows
         ]
+    }
+
+
+def _requested_action(req: ExtensionSaveRequest) -> str:
+    """Return the request's action, or refuse one this ALMa cannot honour.
+
+    Refused with 400: an action other than add, like or love, and a Like or
+    Love from a connector built before the current save contract. Such a
+    connector can only report "Saved to Library", so its Like is refused with
+    the truth rather than done and misreported.
+    """
+    action = (req.action or "add").strip().lower()
+    if action not in _VALID_ACTIONS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid action {action!r}. Must be one of: {sorted(_VALID_ACTIONS)}",
+        )
+    if action != "add" and req.contract < CONNECTOR_API_VERSION:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Nothing was changed. This connector is out of date: in ALMa, Like and Love "
+                "no longer save. Choose Add to save, or update the connector."
+            ),
+        )
+    return action
+
+
+def _requested_destination(req: ExtensionSaveRequest) -> str:
+    """Return the request's destination (library or reading_list), or refuse it with 400."""
+    destination = (req.destination or "library").strip().lower()
+    if destination not in _VALID_DESTINATIONS:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Invalid destination {destination!r}. "
+                f"Must be one of: {sorted(_VALID_DESTINATIONS)}"
+            ),
+        )
+    return destination
+
+
+def _requested_collection(db: sqlite3.Connection, req: ExtensionSaveRequest) -> tuple[str, str]:
+    """Return ``(collection_id, collection_name)`` of the optional filing.
+
+    At most one of the two is set; each is ``""`` when not given. An id must
+    point at an existing collection: a stale picker fails loudly with 400
+    instead of saving the paper while silently dropping the filing. A name is
+    found or created by the save itself.
+    """
+    collection_id = (req.collection_id or "").strip()
+    collection_name = (req.collection_name or "").strip()
+    if collection_id and collection_name:
+        raise HTTPException(
+            status_code=400,
+            detail="Pass collection_id OR collection_name, not both",
+        )
+    if (
+        collection_id
+        and not db.execute("SELECT id FROM collections WHERE id = ?", (collection_id,)).fetchone()
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Collection not found — refresh the popup and pick again",
+        )
+    return collection_id, collection_name
+
+
+def _collection_id_named(db: sqlite3.Connection, name: str) -> str | None:
+    """Return the id of the collection with this exact name, or None (names are unique)."""
+    row = db.execute("SELECT id FROM collections WHERE name = ?", (name,)).fetchone()
+    return str(row["id"]) if row else None
+
+
+def _state_before_save(
+    db: sqlite3.Connection, req: ExtensionSaveRequest
+) -> tuple[str | None, dict | None]:
+    """Return ``(paper_id, prior)`` for the paper a save is about to touch.
+
+    ``paper_id`` is the paper ALMa already holds for the request's identifiers
+    (a merged preprint answers for the paper it became), or None for a paper
+    it has never seen. ``prior`` is that paper's status, rating, reading status
+    and provenance as they are now: Undo writes them back. Reads only. A
+    failed read raises: read as "new paper", Undo would strip an existing
+    paper of its place in the Library.
+    """
+    existing_id = resolve_existing_paper_id(
+        db,
+        openalex_id=req.openalex_id,
+        doi=req.doi,
+        title=req.title,
+        year=req.year,
+    )
+    if not existing_id:
+        return None, None
+    existing_id = resolve_paper_root_id(db, existing_id, strict=False)
+    row = db.execute(
+        "SELECT status, rating, reading_status, added_from, added_at FROM papers WHERE id = ?",
+        (existing_id,),
+    ).fetchone()
+    return existing_id, (dict(row) if row else None)
+
+
+def _is_filed_in(db: sqlite3.Connection, paper_id: str, collection_id: str) -> bool:
+    """Return whether the paper is a member of the collection."""
+    return bool(
+        db.execute(
+            "SELECT 1 FROM collection_items WHERE collection_id = ? AND paper_id = ?",
+            (collection_id, paper_id),
+        ).fetchone()
+    )
+
+
+def _page_candidate(req: ExtensionSaveRequest) -> dict:
+    """Return what the page said about the paper, in the feed-candidate shape.
+
+    The save helper falls back on it (title, authors, year, journal, abstract,
+    url, doi) only when OpenAlex cannot resolve the paper.
+    """
+    return {
+        "title": req.title,
+        "authors": req.authors,
+        "year": req.year,
+        "journal": req.journal,
+        "abstract": req.abstract,
+        "url": req.url,
+        "doi": req.doi,
+        "openalex_id": req.openalex_id,
+        "source_api": "browser_extension",
     }
 
 
@@ -201,118 +330,30 @@ def save_from_extension(
 ):
     from alma.application.openalex_manual import save_online_search_result
 
-    action = (req.action or "add").strip().lower()
-    if action not in _VALID_ACTIONS:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Invalid action {action!r}. Must be one of: {sorted(_VALID_ACTIONS)}",
-        )
-
-    # A connector from before rate only can only report "Saved to Library", so
-    # its Like is refused with the truth rather than done and misreported.
-    if action != "add" and req.contract < CONNECTOR_API_VERSION:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "Nothing was changed. This connector is out of date: in ALMa, Like and Love "
-                "no longer save. Choose Add to save, or update the connector."
-            ),
-        )
-
-    destination = (req.destination or "library").strip().lower()
-    if destination not in _VALID_DESTINATIONS:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                f"Invalid destination {destination!r}. "
-                f"Must be one of: {sorted(_VALID_DESTINATIONS)}"
-            ),
-        )
-
+    # Refuse what cannot be honoured before anything is read or written. The
+    # order decides which problem a request with several of them is told.
+    action = _requested_action(req)
+    destination = _requested_destination(req)
     # Require at least one resolvable identifier so we don't create an
     # empty row from a non-article page.
-    if not any(
-        str(v or "").strip() for v in (req.doi, req.openalex_id, req.title)
-    ):
+    if not any(str(v or "").strip() for v in (req.doi, req.openalex_id, req.title)):
         raise HTTPException(
             status_code=400,
             detail="One of doi / openalex_id / title is required",
         )
+    collection_id, collection_name = _requested_collection(db, req)
 
-    # Optional collection filing. An id must point at an existing collection
-    # (400 otherwise — a stale picker should fail loudly, not save the paper
-    # while silently dropping the filing); a name is find-or-create.
-    collection_id = (req.collection_id or "").strip()
-    collection_name = (req.collection_name or "").strip()
-    if collection_id and collection_name:
-        raise HTTPException(
-            status_code=400,
-            detail="Pass collection_id OR collection_name, not both",
-        )
-    if collection_id:
-        if not db.execute(
-            "SELECT id FROM collections WHERE id = ?", (collection_id,)
-        ).fetchone():
-            raise HTTPException(
-                status_code=400,
-                detail="Collection not found — refresh the popup and pick again",
-            )
-
-    # The candidate fallback mirrors the feed-candidate shape that
-    # `_upsert_candidate_paper` reads (title/authors/year/journal/
-    # abstract/url/doi). Used only when OpenAlex can't resolve the DOI.
-    candidate = {
-        "title": req.title,
-        "authors": req.authors,
-        "year": req.year,
-        "journal": req.journal,
-        "abstract": req.abstract,
-        "url": req.url,
-        "doi": req.doi,
-        "openalex_id": req.openalex_id,
-        "source_api": "browser_extension",
-    }
-
-    # Capture the paper's prior state for Undo (no writes). A failed read
-    # raises: read as "new paper", Undo would strip an existing paper.
-    # If the paper doesn't exist yet, prior stays None and Undo reverts the
-    # newly-created row to a bare tracked row (out of the Library).
-    prior = None
-    existing_id = None
-    existing_id = resolve_existing_paper_id(
-        db,
-        openalex_id=req.openalex_id,
-        doi=req.doi,
-        title=req.title,
-        year=req.year,
+    # What Undo needs, read before the save changes it: the paper's state, and
+    # whether it was already in the target collection (Undo removes only the
+    # membership THIS save creates). A collection that a name will create
+    # does not exist yet, so the paper cannot be in it.
+    existing_id, prior = _state_before_save(db, req)
+    target_collection = collection_id or (
+        _collection_id_named(db, collection_name) if collection_name else None
     )
-    if existing_id:
-        existing_id = resolve_paper_root_id(db, existing_id, strict=False)
-        prow = db.execute(
-            "SELECT status, rating, reading_status, added_from, added_at "
-            "FROM papers WHERE id = ?",
-            (existing_id,),
-        ).fetchone()
-        if prow:
-            prior = dict(prow)
-
-    # Was the paper already in the target collection before this save? Needed
-    # so Undo only removes memberships THIS save created. For a name that
-    # doesn't resolve to a collection yet, membership is trivially new.
-    prior_member = False
-    prior_collection_id = collection_id or None
-    if not prior_collection_id and collection_name:
-        crow = db.execute(
-            "SELECT id FROM collections WHERE name = ?", (collection_name,)
-        ).fetchone()
-        prior_collection_id = str(crow["id"]) if crow else None
-    if existing_id and prior_collection_id:
-        prior_member = bool(
-            db.execute(
-                "SELECT 1 FROM collection_items WHERE collection_id = ? AND paper_id = ?",
-                (prior_collection_id, existing_id),
-            ).fetchone()
-        )
+    was_filed = bool(
+        existing_id and target_collection and _is_filed_in(db, existing_id, target_collection)
+    )
 
     try:
         row = save_online_search_result(
@@ -321,7 +362,7 @@ def save_from_extension(
             doi=req.doi,
             link=req.url,
             title=req.title,
-            candidate=candidate,
+            candidate=_page_candidate(req),
             action=action,
             added_from="browser_extension",
             default_reading_status=_DESTINATION_READING_STATUS[destination],
@@ -336,33 +377,27 @@ def save_from_extension(
     except ValueError as exc:
         # Could not resolve the paper from any input.
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    except HTTPException:
-        raise
     except Exception as exc:
-        logger.warning("Browser-extension save failed: %s", exc)
-        raise HTTPException(
-            status_code=502,
-            detail="Could not resolve the paper upstream. Try again.",
-        ) from exc
+        # A provider that failed, the network switch, a busy database and a
+        # refusal the helper already chose each keep their own answer; only a
+        # real fault becomes a logged 500.
+        raise_internal("The browser save failed inside ALMa", exc)
 
-    # Which collection membership did THIS save create? (For the undo token —
-    # a membership that existed before the save must survive an Undo.)
+    # The membership this save created, for the undo token. Only Add files a
+    # paper, and a membership that existed before must survive an Undo.
     collections_added: list[str] = []
-    if action == "add" and (collection_id or collection_name) and not prior_member:
-        final_cid = collection_id
-        if not final_cid and collection_name:
-            crow = db.execute(
-                "SELECT id FROM collections WHERE name = ?", (collection_name,)
-            ).fetchone()
-            final_cid = str(crow["id"]) if crow else None
-        if final_cid:
-            collections_added = [final_cid]
+    if action == "add" and (collection_id or collection_name) and not was_filed:
+        filed_in = collection_id or _collection_id_named(db, collection_name)
+        if filed_in:
+            collections_added = [filed_in]
 
-    # One Activity row records the save, written after the save's own units.
+    # One Activity row records the action, written after the save's own units.
+    # Add saves; Like and Love only rate, so the row does not call them a save.
+    verb = "Saved" if action == "add" else "Rated"
     record_foreground_action(
         db,
         operation_key="library.extension.save",
-        message=f"Saved “{row.get('title') or row.get('id')}” from the browser ({action})",
+        message=f"{verb} “{row.get('title') or row.get('id')}” from the browser ({action})",
         result={
             "paper_id": row.get("id"),
             "action": action,
@@ -386,6 +421,7 @@ def save_from_extension(
         # Token the connector echoes back to /undo to reverse this save.
         "undo": {
             "paper_id": row.get("id"),
+            "action": action,
             "prior": prior,
             "collections_added": collections_added,
         },
@@ -406,7 +442,7 @@ class ExtensionLookupRequest(BaseModel):
     resolve: bool = False
 
 
-def _resolve_preview(req: "ExtensionLookupRequest") -> dict | None:
+def _resolve_preview(req: ExtensionLookupRequest) -> dict | None:
     """Upstream metadata resolve for the popup preview (None = no such work).
 
     Interactive exception: it stays in the
@@ -420,6 +456,47 @@ def _resolve_preview(req: "ExtensionLookupRequest") -> dict | None:
     from alma.application.openalex_manual import resolve_work_metadata
 
     return resolve_work_metadata(openalex_id=req.openalex_id, doi=req.doi, title=req.title)
+
+
+def _collections_holding(db: sqlite3.Connection, paper_id: str) -> list[dict]:
+    """Return the collections a paper is filed in, as ``{id, name}`` sorted by name."""
+    rows = db.execute(
+        "SELECT c.id AS id, c.name AS name FROM collection_items ci "
+        "JOIN collections c ON c.id = ci.collection_id "
+        "WHERE ci.paper_id = ? ORDER BY c.name",
+        (paper_id,),
+    ).fetchall()
+    return [{"id": str(c["id"]), "name": c["name"]} for c in rows]
+
+
+def _local_answer(db: sqlite3.Connection, paper_id: str) -> dict | None:
+    """Return what ALMa holds about a paper, in the shape the popup reads.
+
+    Membership (``in_library``, ``reading_status``), the rating, the display
+    metadata and the collections the paper is already filed in, which the
+    popup marks in its picker. None when the row no longer exists.
+    """
+    row = db.execute(
+        "SELECT status, rating, reading_status, title, authors, year, journal "
+        "FROM papers WHERE id = ?",
+        (paper_id,),
+    ).fetchone()
+    if not row:
+        return None
+    status = str(row["status"] or "").strip().lower()
+    return {
+        "found": True,
+        "paper_id": paper_id,
+        "status": status,
+        "in_library": status == "library",
+        "reading_status": row["reading_status"],
+        "rating": row["rating"],
+        "title": row["title"] or "",
+        "authors": row["authors"] or "",
+        "year": row["year"],
+        "journal": row["journal"] or "",
+        "collections": _collections_holding(db, paper_id),
+    }
 
 
 @router.post(
@@ -449,40 +526,11 @@ def lookup_from_extension(
         title=req.title,
         year=req.year,
     )
-
     if paper_id:
         # A merged preprint answers for the paper it became.
         paper_id = resolve_paper_root_id(db, paper_id, strict=False)
-        row = db.execute(
-            "SELECT status, rating, reading_status, title, authors, year, journal "
-            "FROM papers WHERE id = ?",
-            (paper_id,),
-        ).fetchone()
-        if row:
-            status = str(row["status"] or "").strip().lower()
-            out = {
-                "found": True,
-                "paper_id": paper_id,
-                "status": status,
-                "in_library": status == "library",
-                "reading_status": row["reading_status"],
-                "rating": row["rating"],
-                "title": row["title"] or "",
-                "authors": row["authors"] or "",
-                "year": row["year"],
-                "journal": row["journal"] or "",
-                # Collections this paper is already filed in, so the popup
-                # can mark them in its picker ("already in").
-                "collections": [
-                    {"id": str(c["id"]), "name": c["name"]}
-                    for c in db.execute(
-                        "SELECT c.id AS id, c.name AS name FROM collection_items ci "
-                        "JOIN collections c ON c.id = ci.collection_id "
-                        "WHERE ci.paper_id = ? ORDER BY c.name",
-                        (paper_id,),
-                    ).fetchall()
-                ],
-            }
+        out = _local_answer(db, paper_id)
+        if out:
             # Local row exists but has no title yet — try upstream if asked.
             # The local answer (membership, rating, collections) stands on its
             # own: a provider failure only costs the title preview, so it is
@@ -526,12 +574,94 @@ class ExtensionUndoRequest(BaseModel):
     """Reverse a connector save using the token returned by /save."""
 
     paper_id: str
+    # What is being undone: add saved the paper, like and love only rated it.
+    action: str = "add"
     # The paper's column values before the save, or null if the save created
     # the row (then Undo reverts it to a bare tracked row, out of Library).
     prior: dict | None = None
     # Collection memberships the save created (and only those) — Undo removes
     # them; memberships that predate the save are left alone.
     collections_added: list[str] | None = None
+
+
+def _remove_memberships(db: sqlite3.Connection, paper_id: str, collection_ids: list[str]) -> int:
+    """Take the paper out of the given collections; return how many it was in.
+
+    These are the memberships the undone save created, and only those:
+    memberships that predate the save are not in the list, and the collection
+    rows themselves are never deleted.
+    """
+    removed = 0
+    for collection_id in collection_ids:
+        collection_id = str(collection_id or "").strip()
+        if collection_id:
+            removed += db.execute(
+                "DELETE FROM collection_items WHERE collection_id = ? AND paper_id = ?",
+                (collection_id, paper_id),
+            ).rowcount
+    return removed
+
+
+def _forget_browser_signal(db: sqlite3.Connection, paper_id: str) -> None:
+    """Delete the feedback event the undone save wrote for this paper.
+
+    It is the most recent ``paper_action`` event from the browser extension
+    (the surface is stored in ``context_json``). Without this an undone save
+    would keep teaching the recommender.
+    """
+    db.execute(
+        """
+        DELETE FROM feedback_events
+        WHERE id = (
+            SELECT id FROM feedback_events
+            WHERE entity_type = 'publication' AND entity_id = ?
+              AND event_type = 'paper_action'
+              AND context_json LIKE '%browser_extension%'
+            ORDER BY created_at DESC, rowid DESC
+            LIMIT 1
+        )
+        """,
+        (paper_id,),
+    )
+
+
+def _restore_paper_state(
+    db: sqlite3.Connection, paper_id: str, prior: dict | None, now: str
+) -> None:
+    """Put the paper's lifecycle columns back to what they were before the save.
+
+    ``prior`` is the state the save captured. None means the save created the
+    row: it becomes a bare tracked row, out of the Library, and is never
+    hard-deleted (D3).
+    """
+    if prior:
+        db.execute(
+            """
+            UPDATE papers
+            SET status = ?, rating = ?, reading_status = ?,
+                added_from = ?, added_at = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                prior.get("status"),
+                prior.get("rating"),
+                prior.get("reading_status"),
+                prior.get("added_from"),
+                prior.get("added_at"),
+                now,
+                paper_id,
+            ),
+        )
+    else:
+        db.execute(
+            """
+            UPDATE papers
+            SET status = 'tracked', rating = 0, reading_status = NULL,
+                added_from = NULL, added_at = NULL, updated_at = ?
+            WHERE id = ?
+            """,
+            (now, paper_id),
+        )
 
 
 @router.post(
@@ -557,71 +687,28 @@ def undo_from_extension(
 
     now = utcnow().isoformat()
     prior = req.prior or None
-    result = "restored" if prior else "removed_from_library"
+    # What the undo amounts to, for the answer and the Activity row. A paper
+    # that existed goes back to its earlier state. A row the action created
+    # becomes a bare tracked row: it leaves the Library after an Add, and only
+    # loses its stars after a Like or Love, which never put it there.
+    rated_only = req.action in ("like", "love")
+    if prior:
+        result = "restored"
+        outcome = "restored the paper's earlier state"
+    elif rated_only:
+        result = "rating_removed"
+        outcome = "the paper is unrated again"
+    else:
+        result = "removed_from_library"
+        outcome = "the paper left the Library"
 
     def _persist() -> int:
-        # Remove the collection memberships this save created (and only
-        # those — pre-existing memberships survive; the collection row itself
-        # is never deleted). Counted for the Activity row.
-        removed = 0
-        for cid in req.collections_added or []:
-            cid = str(cid or "").strip()
-            if cid:
-                removed += db.execute(
-                    "DELETE FROM collection_items WHERE collection_id = ? AND paper_id = ?",
-                    (cid, paper_id),
-                ).rowcount
-
-        # Drop the positive feedback signal this save wrote (the most recent
-        # browser_extension paper_action for this paper) so an undone save
-        # doesn't keep teaching the recommender. The surface lives in
-        # context_json, so match on it.
-        try:
-            db.execute(
-                """
-                DELETE FROM feedback_events
-                WHERE id = (
-                    SELECT id FROM feedback_events
-                    WHERE entity_type = 'publication' AND entity_id = ?
-                      AND event_type = 'paper_action'
-                      AND context_json LIKE '%browser_extension%'
-                    ORDER BY created_at DESC, rowid DESC
-                    LIMIT 1
-                )
-                """,
-                (paper_id,),
-            )
-        except Exception as exc:  # pragma: no cover - defensive
-            logger.warning("Undo: could not remove feedback event for %s: %s", paper_id, exc)
-
-        if prior:
-            db.execute(
-                """
-                UPDATE papers
-                SET status = ?, rating = ?, reading_status = ?,
-                    added_from = ?, added_at = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (
-                    prior.get("status"),
-                    prior.get("rating"),
-                    prior.get("reading_status"),
-                    prior.get("added_from"),
-                    prior.get("added_at"),
-                    now,
-                    paper_id,
-                ),
-            )
-        else:
-            db.execute(
-                """
-                UPDATE papers
-                SET status = 'tracked', rating = 0, reading_status = NULL,
-                    added_from = NULL, added_at = NULL, updated_at = ?
-                WHERE id = ?
-                """,
-                (now, paper_id),
-            )
+        # The three effects of the save are reversed in one write unit: its
+        # collection memberships, its feedback signal and the paper's state.
+        # Returns the number of memberships removed, for the Activity row.
+        removed = _remove_memberships(db, paper_id, req.collections_added or [])
+        _forget_browser_signal(db, paper_id)
+        _restore_paper_state(db, paper_id, prior, now)
         return removed
 
     collections_removed = run_write_unit(db, _persist, label="extension_undo_save")
@@ -629,11 +716,7 @@ def undo_from_extension(
     record_foreground_action(
         db,
         operation_key="library.extension.undo",
-        message=(
-            "Undid a browser save: restored the paper's earlier state"
-            if prior
-            else "Undid a browser save: the paper left the Library"
-        ),
+        message=f"Undid a browser {'rating' if rated_only else 'save'}: {outcome}",
         result={"paper_id": paper_id, "result": result, "collections_removed": collections_removed},
     )
     return {"ok": True, "paper_id": paper_id, "result": result}
