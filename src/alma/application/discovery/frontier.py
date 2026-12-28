@@ -200,7 +200,6 @@ def coupling_candidates(
           AND NOT EXISTS (
               SELECT 1 FROM discovery_frontier f
               WHERE f.openalex_id = 'W' || pr.referenced_work_id
-                AND f.terminal_at IS NULL
                 AND (f.expires_at IS NULL OR f.expires_at > ?)
           )
         GROUP BY pr.referenced_work_id
@@ -484,7 +483,9 @@ def build_discovery_frontier(
 
 
 #: One frontier row in, merged with the stored one: counts keep their maximum,
-#: a stored vector and S2 id survive a lead that has none.
+#: a stored vector and S2 id survive a lead that has none. S2's last answer
+#: (`last_error`, `terminal_at`) is not touched: a lead found again every day
+#: would otherwise be asked again every day.
 _FRONTIER_UPSERT_SQL = """
 INSERT INTO discovery_frontier (
     frontier_key, title, authors, doi, openalex_id, s2_id, year,
@@ -516,9 +517,7 @@ ON CONFLICT(frontier_key) DO UPDATE SET
     ),
     field_provenance = excluded.field_provenance,
     last_seen_at = excluded.last_seen_at,
-    expires_at = excluded.expires_at,
-    terminal_at = NULL,
-    last_error = NULL
+    expires_at = excluded.expires_at
 """
 
 
@@ -712,14 +711,25 @@ def pending_vector_identifiers(
     The identifier is the row's DOI (``DOI:<doi>``) or else its S2 id, in
     priority order; the keys let the vector write address rows by their primary
     key instead of matching DOIs, which no index serves.
-    """
 
+    A lead S2 has answered without a vector is asked again by the rule of stored
+    papers (`s2_dispatch.s2_answer_recheck_sql`); a lead with no answer yet, or
+    an answer this version does not know, is asked now.
+    """
+    # Lazy: s2_dispatch reaches this module through the corpus services.
+    from alma.services.s2_dispatch import s2_answer_open_sql
+
+    open_sql = s2_answer_open_sql(
+        status="last_error",
+        answered_at="terminal_at",
+        published="json_extract(metadata, '$.publication_date')",
+    )
     rows = db.execute(
-        """
+        f"""
         SELECT frontier_key, doi, s2_id
         FROM discovery_frontier
         WHERE vector IS NULL
-          AND terminal_at IS NULL
+          AND {open_sql}
         ORDER BY coupling_count DESC, first_seen_at ASC
         LIMIT ?
         """,
@@ -776,8 +786,10 @@ def fill_frontier_vectors(
     # Write phase: the central writer, rows addressed by their primary key, in
     # short sections, so no single unit holds the writer gate for the whole set.
     writes = [(_FRONTIER_VECTOR_SQL, row) for row in vector_updates]
-    writes += _vector_failure_writes(_keys(outcome.terminal_ids), terminal=True, observed_at=now)
-    writes += _vector_failure_writes(_keys(outcome.retryable_ids), terminal=False, observed_at=now)
+    rejected = outcome.terminal_ids - outcome.not_found_ids
+    writes += _vector_answer_writes(_keys(outcome.not_found_ids), status="unmatched", answered_at=now)
+    writes += _vector_answer_writes(_keys(rejected), status="lookup_error", answered_at=now)
+    writes += _vector_answer_writes(_keys(outcome.retryable_ids), status="retryable_vector_fetch", answered_at=None)
     write_in_timed_sections(db, writes, lambda write: db.execute(*write), label="discovery frontier vectors")
     return FrontierBuildResult(
         candidates_considered=len(keys_by_identifier),
@@ -856,7 +868,6 @@ def load_frontier_vectors(
         FROM discovery_frontier
         WHERE vector IS NOT NULL
           AND vector_model = ?
-          AND terminal_at IS NULL
           AND (expires_at IS NULL OR expires_at > ?)
         """,
         (model, utcnow().isoformat()),
@@ -916,7 +927,6 @@ def iter_frontier_candidates(
                    field_provenance, vector, vector_model
             FROM discovery_frontier
             WHERE frontier_key IN ({placeholders})
-              AND terminal_at IS NULL
               AND (expires_at IS NULL OR expires_at > ?)
             """,
             [*chunk, utcnow().isoformat()],
@@ -984,8 +994,7 @@ def live_frontier_keys(db: sqlite3.Connection) -> list[str]:
             """
             SELECT frontier_key
             FROM discovery_frontier
-            WHERE terminal_at IS NULL
-              AND (expires_at IS NULL OR expires_at > ?)
+            WHERE expires_at IS NULL OR expires_at > ?
             ORDER BY coupling_count DESC, last_seen_at DESC
             """,
             (utcnow().isoformat(),),
@@ -1019,7 +1028,7 @@ def read_back_frontier_hits(
     """Each lean hit as its full lead, with what the search set on top of it.
 
     One read for every hit in every list. A lead that left the frontier since
-    the index was built (expired, made terminal) drops out of its list.
+    the index was built (it expired) drops out of its list.
     """
 
     keys = sorted({str(hit["frontier_key"]) for hits in hit_lists for hit in hits})
@@ -1294,27 +1303,27 @@ UPDATE discovery_frontier
  WHERE frontier_key = ?
 """
 
-#: One frontier lead whose vector lookup failed is stamped (by primary key).
-_FRONTIER_VECTOR_FAILURE_SQL = """
+#: S2's last answer about one lead that got no vector (by primary key).
+_FRONTIER_VECTOR_ANSWER_SQL = """
 UPDATE discovery_frontier
-   SET terminal_at = ?, last_error = ?, last_seen_at = ?
+   SET last_error = ?, terminal_at = ?
  WHERE frontier_key = ?
 """
 
 
-def _vector_failure_writes(
+def _vector_answer_writes(
     frontier_keys: Iterable[str],
     *,
-    terminal: bool,
-    observed_at: str,
+    status: str,
+    answered_at: str | None,
 ) -> list[tuple[str, tuple]]:
-    """The writes that stamp frontier rows whose vector lookup failed.
+    """The writes that record why these leads got no vector, and when S2 said so.
 
-    A terminal failure (S2 does not know the paper) stops the row being asked
-    again; a retryable one (rate limit, outage) only records the reason.
+    ``last_error`` holds the answer in the words of the stored papers' ledger
+    (`s2_vectors.TERMINAL_FETCH_STATUSES`) and ``terminal_at`` its time. They
+    only decide when S2 is asked again: no reader of the frontier looks at them,
+    so a lead stays readable without a vector (a new paper can reach S2 weeks
+    after OpenAlex). A failed request (rate limit, outage) is no answer: its
+    time stays empty and the next run asks again.
     """
-    reason = "terminal_no_vector" if terminal else "retryable_vector_fetch"
-    return [
-        (_FRONTIER_VECTOR_FAILURE_SQL, (observed_at if terminal else None, reason, observed_at, key))
-        for key in frontier_keys
-    ]
+    return [(_FRONTIER_VECTOR_ANSWER_SQL, (status, answered_at, key)) for key in frontier_keys]

@@ -348,6 +348,12 @@ A frontier row is a **lead, not a corpus citizen**. It carries no membership
 state, so it never enters Insights counts, dedup, or any preference
 query. It is promoted into `papers` only when actually staged as a suggestion.
 
+A lead is readable until it expires, with or without a vector: Semantic Scholar
+can index a paper weeks after OpenAlex. When S2 gives no vector, the row keeps
+its answer (`last_error`) and the time of it (`terminal_at`), and S2 is asked
+again by the rule for stored papers (`services/s2_dispatch.py`). Finding the
+lead again does not restart that wait.
+
 **Searching it.** `search_frontier` orders by match, then newest year: a literal
 title phrase scores exactly 1.0, so without the second key the frontier's own
 coupling order, which favours old papers, picks among hundreds of ties. The

@@ -125,57 +125,70 @@ def s2_vector_stored_sql(alias: str = "p") -> str:
     )"""
 
 
-def _answer_row_sql(alias: str, statuses: tuple[str, ...], *, older_than_days: int | None = None) -> str:
-    """EXISTS: an S2 answer without a vector for the paper's current ids."""
-    age = ""
-    if older_than_days is not None:
-        age = (
-            "AND s2fs.updated_at <= "
-            f"strftime('%Y-%m-%dT%H:%M:%f', {utcnow_sql()}, '-{int(older_than_days)} days')"
-        )
+def s2_answer_recheck_sql(*, status: str, answered_at: str, published: str, due: bool) -> str:
+    """An S2 answer without a vector that is asked again, over the caller's own columns.
+
+    THE recheck rule, for stored papers and for Discovery leads
+    (`discovery/frontier.py`): "not found" is asked again at any age of the
+    paper, "no vector" only while the paper is recent (no publication date: not
+    recent). Any other status is not asked again.
+
+    ``status``, ``answered_at`` and ``published`` are SQL expressions: the
+    status of the answer, when it came, and the paper's publication date.
+    ``due`` = only answers whose interval has passed: `S2_NOT_FOUND_RECHECK_DAYS`
+    for "not found", `S2_RECHECK_INTERVAL_DAYS` for "no vector".
+    """
+
+    def asked_again(statuses: tuple[str, ...], interval_days: int) -> str:
+        known = f"COALESCE({status}, '') IN ({_sql_list(statuses)})"
+        if not due:
+            return known
+        passed = f"strftime('%Y-%m-%dT%H:%M:%f', {utcnow_sql()}, '-{interval_days} days')"
+        return f"{known} AND {answered_at} <= {passed}"
+
+    recent = f"COALESCE({published}, '') >= date({utcnow_sql()}, '-{S2_RECHECK_HORIZON_DAYS} days')"
+    return (
+        f"(({asked_again(S2_RECHECK_ANY_AGE_STATUSES, S2_NOT_FOUND_RECHECK_DAYS)}) "
+        f"OR ({asked_again(S2_RECHECK_RECENT_STATUSES, S2_RECHECK_INTERVAL_DAYS)} AND {recent}))"
+    )
+
+
+def s2_answer_open_sql(*, status: str, answered_at: str, published: str) -> str:
+    """S2 can be asked now: it gave no final answer, or its answer is due again."""
+    recheck_due = s2_answer_recheck_sql(status=status, answered_at=answered_at, published=published, due=True)
+    return f"(COALESCE({status}, '') NOT IN ({_sql_list(S2_VECTOR_FINAL_STATUSES)}) OR {recheck_due})"
+
+
+def _answer_row_sql(alias: str, condition: str) -> str:
+    """EXISTS: an S2 answer (``s2fs``) for the paper's current ids that meets ``condition``."""
     return f"""EXISTS (
         SELECT 1 FROM publication_embedding_fetch_status s2fs
         WHERE s2fs.paper_id = {alias}.id
           AND s2fs.model = '{S2_SPECTER2_MODEL}'
           AND s2fs.source = '{EMBEDDING_SOURCE_SEMANTIC_SCHOLAR}'
           AND s2fs.lookup_key = {s2_lookup_key_sql(alias)}
-          AND COALESCE(s2fs.status, '') IN ({_sql_list(statuses)})
-          {age}
+          AND {condition}
     )"""
 
 
-def _recent_paper_sql(alias: str = "p") -> str:
-    """Published inside the recheck horizon. No publication date: not recent."""
-    return (
-        f"COALESCE({alias}.publication_date, '') >= "
-        f"date({utcnow_sql()}, '-{S2_RECHECK_HORIZON_DAYS} days')"
+def _recheck_answer_sql(alias: str, *, due: bool) -> str:
+    """The paper's stored answer is asked again (`s2_answer_recheck_sql`)."""
+    return _answer_row_sql(
+        alias,
+        s2_answer_recheck_sql(
+            status="s2fs.status", answered_at="s2fs.updated_at", published=f"{alias}.publication_date", due=due
+        ),
     )
-
-
-def _recheck_answer_sql(alias: str, *, older_than_days: int | None = None) -> str:
-    """An answer that is asked again: "not found" at any age, "no vector" while recent.
-
-    ``older_than_days`` set (any value) = only those whose own interval has passed:
-    `S2_NOT_FOUND_RECHECK_DAYS` for "not found", `S2_RECHECK_INTERVAL_DAYS` for "no vector".
-    """
-    due = older_than_days is not None
-    any_age = _answer_row_sql(
-        alias, S2_RECHECK_ANY_AGE_STATUSES, older_than_days=S2_NOT_FOUND_RECHECK_DAYS if due else None
-    )
-    recent = _answer_row_sql(
-        alias, S2_RECHECK_RECENT_STATUSES, older_than_days=S2_RECHECK_INTERVAL_DAYS if due else None
-    )
-    return f"({any_age} OR ({_recent_paper_sql(alias)} AND {recent}))"
 
 
 def s2_vector_recheck_sql(alias: str = "p") -> str:
     """S2 answered without a vector, and the answer can change: asked again later, not final."""
-    return _recheck_answer_sql(alias)
+    return _recheck_answer_sql(alias, due=False)
 
 
 def s2_vector_recheck_due_sql(alias: str = "p") -> str:
     """A recheck whose interval has passed since the last answer."""
-    return _recheck_answer_sql(alias, older_than_days=S2_NOT_FOUND_RECHECK_DAYS)
+    return _recheck_answer_sql(alias, due=True)
 
 
 def s2_vector_recheck_waiting_sql(alias: str = "p") -> str:
@@ -185,7 +198,8 @@ def s2_vector_recheck_waiting_sql(alias: str = "p") -> str:
 
 def s2_vector_final_sql(alias: str = "p") -> str:
     """S2 gave a final answer without a vector for the paper's current ids."""
-    return f"({_answer_row_sql(alias, S2_VECTOR_FINAL_STATUSES)} AND NOT {s2_vector_recheck_sql(alias)})"
+    final = f"COALESCE(s2fs.status, '') IN ({_sql_list(S2_VECTOR_FINAL_STATUSES)})"
+    return f"({_answer_row_sql(alias, final)} AND NOT {s2_vector_recheck_sql(alias)})"
 
 
 def s2_vector_gap_sql(alias: str = "p") -> str:
