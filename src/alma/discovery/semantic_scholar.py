@@ -899,20 +899,6 @@ def match_paper_by_title(title: str, *, fields: str | None = None) -> dict | Non
     return row if isinstance(row, dict) else None
 
 
-def _match_view(paper: dict) -> dict[str, str]:
-    """Flatten a raw S2 row to the text fields `query_match_score` reads."""
-    authors = ", ".join(
-        (a.get("name") or "").strip()
-        for a in (paper.get("authors") or [])
-        if isinstance(a, dict) and (a.get("name") or "").strip()
-    )
-    return {
-        "title": str(paper.get("title") or ""),
-        "authors": authors,
-        "abstract": str(paper.get("abstract") or ""),
-    }
-
-
 def s2_to_candidate(paper: dict, score: float = 0.5) -> dict | None:
     """Convert a Semantic Scholar paper dict to the ALMa candidate format.
 
