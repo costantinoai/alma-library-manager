@@ -79,7 +79,7 @@ CALIBRATION_VIEW_KEY = "scoring:calibration"
 # 2026.12-5: penalties are contrastive and an unmeasured one is read at the
 #            family prior (ranker v15c), so the Semantic and Lexical priors,
 #            measured through the same family reading, must be re-measured.
-CALIBRATION_VERSION = "2026.12-5"
+CALIBRATION_VERSION = "2026.12-6"
 
 #: The quantile grid every CDF table is sampled on. Dense at the top because a
 #: Discovery deck is drawn from the top percent of the corpus.
@@ -89,7 +89,7 @@ _QUANTILES = (0.5, 1, 5, 10, 25, 50, 75, 90, 95, 99, 99.5, 99.9)
 #: from. Anything not listed here is read raw.
 CALIBRATED_INPUTS: tuple[str, ...] = (
     "semantic_similarity_centroid_raw",
-    "semantic_similarity_exemplar_raw",
+    "semantic_similarity_nearest_raw",
     "semantic_similarity_negative_raw",
     "semantic_similarity_raw",
     "lexical_similarity_word_raw",
@@ -215,7 +215,8 @@ def build_scoring_calibration(conn: sqlite3.Connection) -> dict[str, Any]:
         measure_corpus_papers,
     )
     from alma.application.discovery.ranker import FAMILY_SPECS, _family_reading
-    from alma.core.vector_blob import decode_vector
+    from alma.core.utils import chunked
+    from alma.core.vector_blob import corpus_vector_buffer, unit_vector
     from alma.discovery import similarity as sim
 
     model = sim.get_active_embedding_model(conn)
@@ -269,25 +270,20 @@ def build_scoring_calibration(conn: sqlite3.Connection) -> dict[str, Any]:
     # Pass 1, uncalibrated: the RAW distributions the tables are built from.
     raw_samples, _ = measure_all(UNCALIBRATED)
 
-    # The similarity-to-centroid table from EVERY corpus vector: the sample's
+    # The two similarity tables come from EVERY corpus vector: the sample's
     # 99.9th percentile is one paper, the corpus's is dozens.
     if positive_centroid is not None:
-        centroid = np.asarray(positive_centroid, dtype=np.float32)
-        centroid = centroid / (np.linalg.norm(centroid) or 1.0)
+        buffer = corpus_vector_buffer(conn, model)
+        rows = np.asarray([buffer.rows[pid] for pid in ids if pid in buffer.rows], dtype=np.int64)
+        centroid = unit_vector(np.asarray(positive_centroid, dtype=np.float32))
         cosines: list[float] = []
-        for start in range(0, len(ids), 2000):
-            chunk = ids[start : start + 2000]
-            placeholders = ",".join("?" for _ in chunk)
-            for r in conn.execute(
-                f"SELECT embedding FROM publication_embeddings WHERE model = ? AND paper_id IN ({placeholders})",
-                (model, *chunk),
-            ):
-                v = decode_vector(r["embedding"]).astype(np.float32)
-                norm = float(np.linalg.norm(v))
-                if norm > 0:
-                    cosines.append(float(v @ centroid / norm))
-        if cosines:
-            raw_samples["semantic_similarity_centroid_raw"] = cosines
+        nearest: list[float] = []
+        for chunk in chunked(rows, 2000):
+            vectors = buffer.unit_rows(chunk)
+            cosines += (vectors @ centroid).tolist()
+            nearest += sim.nearest_saved_similarity(vectors, inputs.saved_vectors).tolist()
+        raw_samples["semantic_similarity_centroid_raw"] = cosines
+        raw_samples["semantic_similarity_nearest_raw"] = nearest
 
     tables = ScoringCalibration.from_samples(
         {k: v for k, v in raw_samples.items() if v}, prior_mean={}, generation={}

@@ -97,6 +97,17 @@ def seed_support_strength(count: int) -> float:
     return 1.0 - 2.0 ** (-max(0, int(count)))
 
 
+def cites_library_strength(count: int, *, half: float = 4.0) -> float:
+    """Bounded strength of "it cites your papers": ``count / (count + half)``.
+
+    ``half`` citations give 0.5. A paper that cites one saved work is common
+    (any work that cites a well-known method); a recent paper its reader kept
+    cites nine at the median.
+    """
+    count = max(0, int(count))
+    return count / (count + half)
+
+
 def rrf_weight(rank: int, *, k: int = RRF_K) -> float:
     """Contribution of ONE appearance at 1-based ``rank`` to an RRF score.
 

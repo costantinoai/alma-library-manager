@@ -413,6 +413,9 @@ Registered in `setup_scheduler`. Network jobs also pass `scheduled_network_refus
 |---|---|---|---|---|---|---|---|
 | `MODE_POLICIES` | `src/alma/application/discovery/mode_policy.py` | see source | `resolve_mode_policy` | The branch temperature each Recommendation Mode sets: exploit 0.12, balanced 0.28, explore 0.55. | Refresh summary `temperature`. | Settings, through `recommendation_mode` | live |
 | `SEMANTIC_FLOOR` | `src/alma/application/discovery/exploration.py` | `0.5` | `below_relevance_floor` | Absolute relevance floor: a card whose calibrated closeness to the lens's seeds is below it is never shown. | Refresh summary `below_floor_dropped`. | nowhere | live |
+| `NEW_CARDS_SHARE` | `src/alma/application/discovery/exploration.py` | `0.34` | `_safety_caps` | The most of a deck that papers in their first year may take: 17 of 50. More only when older candidates cannot fill the deck. | `scripts/eval_settings.py --ground-truth recent` and `references`. | nowhere | live |
+| `NEW_PAPER_DAYS` | `src/alma/application/discovery/retrieval/_common.py` | `365` | `new_paper_cutoff` (vector and graph lane, deck cap) | Days after its publication during which a paper counts as new and competes with other new papers. | The same. | nowhere | live |
+| `NEAREST_SAVED` | `src/alma/discovery/similarity.py` | `10` | `nearest_saved_similarity` | How many of your nearest saved papers a paper's similarity averages. | The same. | nowhere | live |
 | `BRANCH_FLOOR_SLOTS` | `src/alma/application/discovery/exploration.py` | `2` | `_floor_deficit` | Cards each active branch keeps in a deck. | Refresh summary `branch_floor_count`; Branch panel coverage. | nowhere | live |
 | `FIRST_SCREEN_CARDS` | `src/alma/application/discovery/exploration.py` | `20` | `build_slate` | Each branch keeps a card within this many. Pinned to `DEFAULT_VISIBLE_RECS`. | Refresh summary `first_screen_short`. | nowhere | live |
 

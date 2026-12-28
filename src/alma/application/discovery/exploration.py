@@ -21,11 +21,13 @@ from .retrieval._common import (
     _candidate_author_keys,
     _candidate_topic_keys,
     _candidate_venue_key,
+    is_new_paper,
 )
 
 #: Bump when the composition or the relevance floor changes.
 #: v4: the deck is the ranked cards above the relevance floor, no reserved slots.
-POLICY_VERSION = "ranked-floor-v4"
+#: v5: papers in their first year take at most `NEW_CARDS_SHARE` of it.
+POLICY_VERSION = "ranked-floor-v5"
 #: What every ranked candidate's `_selection` records, shown or not, in this
 #: order (`observations.ranking_candidate_rows` logs exactly these).
 SELECTION_LOG_FIELDS = (
@@ -43,13 +45,15 @@ SELECTION_LOG_FIELDS = (
 #: percentile): a card measured below it is too far and never shown. Closer to
 #: the lens's seeds than the median corpus paper.
 SEMANTIC_FLOOR = 0.50
-#: The semantic atoms the floor reads, each calibrated through one corpus table.
-_SEMANTIC_ATOMS = ("semantic_similarity_centroid_raw", "semantic_similarity_exemplar_raw")
+#: The semantic atom the floor reads, calibrated through its corpus table.
+_SEMANTIC_ATOM = "semantic_similarity_nearest_raw"
 #: Cards every active branch keeps in a deck. Two, not one: a single card is one
 #: coin toss for a whole branch, and its verdict cannot start that branch's own
 #: learning (D26). More would hand the ranked deck to branches the ranker doubts:
 #: at ten branches two slots already reserve at most 20 of 46 ranked places.
 BRANCH_FLOOR_SLOTS = 2
+#: The most of a deck that papers in their first year may take.
+NEW_CARDS_SHARE = 0.34
 #: Cards the Discovery page shows before Show all: `DEFAULT_VISIBLE_RECS` in
 #: `DiscoveryPage.tsx`, and a contract test pins the two together.
 FIRST_SCREEN_CARDS = 20
@@ -58,24 +62,25 @@ FIRST_SCREEN_CARDS = 20
 def semantic_closeness(candidate: dict) -> float | None:
     """The card's calibrated closeness to the lens's seeds, or None when unknown.
 
-    The larger of the calibrated closeness to the lens seed centroid and to its
-    nearest exemplar, the readings the Semantic family already takes: the card's
-    percentile in this install's corpus, a fixed function of the cosine, so it
-    does not depend on the candidate pool. Centroid and exemplar are one axis
-    read twice, so they combine by ``max``. A reading that cannot be trusted is
-    unknown, never zero.
+    The reading the Semantic family already takes, closeness to the nearest
+    saved papers: the card's percentile in this install's corpus, a fixed
+    function of the cosine, so it does not depend on the candidate pool. A
+    reading that cannot be trusted is unknown, never zero.
     """
     explanation = (candidate.get("score_breakdown") or {}).get("explanation") or {}
     semantic = next(
         (family for family in explanation.get("families") or [] if family.get("key") == "semantic"),
         {},
     )
-    measured = {
-        atom["key"]: float(atom.get("value") or 0.0)
-        for atom in semantic.get("atoms") or []
-        if atom.get("key") in _SEMANTIC_ATOMS and atom.get("available")
-    }
-    if not measured:
+    closeness = next(
+        (
+            float(atom.get("value") or 0.0)
+            for atom in semantic.get("atoms") or []
+            if atom.get("key") == _SEMANTIC_ATOM and atom.get("available")
+        ),
+        None,
+    )
+    if closeness is None:
         return None
     # A paper with neither abstract nor TLDR can only have a title vector, and a
     # title does not carry what the paper is about (D23).
@@ -87,8 +92,7 @@ def semantic_closeness(candidate: dict) -> float | None:
         ((candidate.get("exposure_features") or {}).get("ranking_weights") or {}).get("calibration")
         or {}
     ).get("cdf") or {}
-    calibrated = [value for key, value in measured.items() if tables.get(key)]
-    return max(calibrated) if calibrated else None
+    return closeness if tables.get(_SEMANTIC_ATOM) else None
 
 
 def below_relevance_floor(candidate: dict) -> bool:
@@ -185,11 +189,19 @@ def _remembered_similarity() -> Callable[[dict, dict], float]:
     return similarity
 
 
-def _safety_caps(target: int) -> dict[str, int]:
+def _safety_caps(target: int, *, older: int | None = None) -> dict[str, int]:
+    """The most cards one author, venue or topic, and new papers together, may take.
+
+    ``older`` is how many candidates are not new: when they cannot fill the rest
+    of the deck, new papers take their places.
+    """
     return {
         "author": max(3, int(math.ceil(target * 0.16))),
         "venue": max(4, int(math.ceil(target * 0.22))),
         "topic": max(5, int(math.ceil(target * 0.30))),
+        "new": max(
+            int(math.ceil(target * NEW_CARDS_SHARE)), target - (target if older is None else older)
+        ),
     }
 
 
@@ -199,8 +211,11 @@ def _would_exceed_caps(
     authors: Counter[str],
     venues: Counter[str],
     topics: Counter[str],
+    new_cards: int,
     caps: dict[str, int],
 ) -> bool:
+    if new_cards >= caps["new"] and is_new_paper(candidate):
+        return True
     if any(authors[key] >= caps["author"] for key in _candidate_author_keys(candidate)):
         return True
     venue = _candidate_venue_key(candidate)
@@ -250,6 +265,7 @@ def _mmr(
     topics: Counter[str] = Counter()
     for card in fixed:
         _add_to_counts(card, authors=authors, venues=venues, topics=topics)
+    new_cards = sum(is_new_paper(card) for card in fixed)
     score_list = [float(item.get("score") or 0.0) for item in remaining]
     max_score = max(score_list, default=1.0) or 1.0
     scores = np.array(score_list, dtype=float)
@@ -274,7 +290,12 @@ def _mmr(
         # The caps can only shut a card out: skip cards already shut.
         for i in np.flatnonzero(open_):
             if _would_exceed_caps(
-                remaining[i], authors=authors, venues=venues, topics=topics, caps=caps
+                remaining[i],
+                authors=authors,
+                venues=venues,
+                topics=topics,
+                new_cards=new_cards,
+                caps=caps,
             ):
                 open_[i] = False
         index = np.flatnonzero(open_)
@@ -290,6 +311,7 @@ def _mmr(
         choice = remaining[pick]
         selected.append(choice)
         _add_to_counts(choice, authors=authors, venues=venues, topics=topics)
+        new_cards += is_new_paper(choice)
         if len(selected) < count:
             repel(choice)
     return selected, authors, venues, topics
@@ -441,7 +463,7 @@ def build_slate(
         item.pop("_selection", None)
     showable = [item for item in pool if not below_relevance_floor(item)]
     target = min(max(0, int(limit)), len(showable))
-    caps = _safety_caps(target)
+    caps = _safety_caps(target, older=sum(not is_new_paper(item) for item in showable))
     ranked, floor, *_counts = _exploit_with_floor(
         showable,
         target,

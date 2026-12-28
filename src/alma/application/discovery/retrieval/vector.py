@@ -36,9 +36,9 @@ from alma.core.vector_blob import unit_vector
 from alma.discovery import similarity as sim_module
 
 from ..branch_attribution import branch_can_retrieve
-from ..frontier import load_frontier_candidates, load_frontier_vectors
+from ..frontier import load_frontier_candidates, load_frontier_vectors, new_lead_references
 from ..seed_profile import fetch_seed_embedding_vectors
-from ._common import FAMILY_SEMANTIC, attach_hits
+from ._common import FAMILY_SEMANTIC, attach_hits, new_paper_cutoff
 
 try:
     import numpy as np
@@ -122,28 +122,69 @@ def _retrieve_vector_channel(
     if pool is None:
         return []
 
+    # Score every pool row against every centroid once; both rankings read it.
+    scores = _score_pool(pool, [centroid for _branch_id, centroid in centroids])
+    probing = {str(branch["id"]) for branch in resolved_branches or [] if branch.get("is_probing")}
+    branch_ids = [branch_id for branch_id, _centroid in centroids]
+    nearest = _nearest_to_branches(
+        db, pool, scores, branch_ids, probing, retriever_id="vector:branch_centroid", limit=limit
+    )
+    # New papers among themselves, with their own budget (`NEW_PAPER_DAYS`).
+    new = _new_papers_only(db, pool, scores)
+    nearest_new = _nearest_to_branches(
+        db, pool, new, branch_ids, probing, retriever_id="vector:new_papers", limit=limit
+    )
+    return [*nearest, *nearest_new]
+
+
+def _new_papers_only(db: sqlite3.Connection, pool: _VectorPool, scores: list[Any]) -> list[Any]:
+    """The same scores with every paper that is not new out of reach (minus infinity)."""
+    since = new_paper_cutoff()
+    new = {
+        str(row[0])
+        for row in db.execute("SELECT id FROM papers WHERE publication_date >= ?", (since,))
+    }
+    new |= {
+        f"{_FRONTIER_KEY_PREFIX}{key}" for key in new_lead_references(db, published_since=since)
+    }
+    is_new = np.fromiter((key in new for key in pool.keys), dtype=bool, count=len(pool.keys))
+    return [np.where(is_new, row, -np.inf) for row in scores]
+
+
+def _nearest_to_branches(
+    db: sqlite3.Connection,
+    pool: _VectorPool,
+    scores: list[Any],
+    branch_ids: list[str],
+    probing: set[str],
+    *,
+    retriever_id: str,
+    limit: int,
+) -> list[dict]:
+    """The candidates nearest to each branch, merged and cut to ``limit``, best first.
+
+    ``scores`` holds one array per branch, aligned with ``pool.keys``; a row at
+    minus infinity cannot be returned.
+    """
     # Each centroid runs its own kNN and contributes its own ranked list, so a
     # candidate near two branches accumulates two hits — genuine multi-region
     # evidence rather than a single averaged score.
-    per_centroid = max(1, int(round(limit / max(1, len(centroids)))) + 5)
-    probing = {str(branch["id"]) for branch in resolved_branches or [] if branch.get("is_probing")}
-    # Score every pool row against every centroid once, then keep each
-    # centroid's share with the exact top-k; only the winners get metadata.
-    scores = _score_pool(pool, [centroid for _branch_id, centroid in centroids])
-    # A probing branch searches at a quarter share: enough to earn verdicts.
+    per_centroid = max(1, int(round(limit / max(1, len(branch_ids)))) + 5)
+    # The exact top-k of each centroid; only the winners get metadata. A probing
+    # branch searches at a quarter share: enough to earn verdicts.
     shares = [
         max(2, per_centroid // _PROBE_SHARE_DIVISOR) if branch_id in probing else per_centroid
-        for branch_id, _centroid in centroids
+        for branch_id in branch_ids
     ]
     hits = [_top_hits(pool, row, share) for row, share in zip(scores, shares)]
     metadata = _hit_metadata(db, {key for centroid_hits in hits for key, _index in centroid_hits})
     merged: dict[str, dict] = {}
-    for (branch_id, _centroid), row, centroid_hits in zip(centroids, scores, hits):
+    for branch_id, row, centroid_hits in zip(branch_ids, scores, hits):
         ranked = _ranked_hits(row, centroid_hits, metadata)
         attach_hits(
             ranked,
             family=FAMILY_SEMANTIC,
-            retriever_id="vector:branch_centroid",
+            retriever_id=retriever_id,
             source_api="local",
             branch_id=branch_id,
             query_key=branch_id,
@@ -416,12 +457,15 @@ def _top_hits(pool: _VectorPool, scores: Any, limit: int) -> list[tuple[str, int
     Returns
     -------
     list of tuple
-        ``(pool key, pool position)``; equal scores ordered by key.
+        ``(pool key, pool position)``; equal scores ordered by key. A row out of
+        reach (minus infinity) is never a hit.
     """
     from alma.core.vector_blob import top_k_desc
 
     return [
-        (pool.keys[index], int(index)) for index in top_k_desc(scores, max(1, limit), pool.keys)
+        (pool.keys[index], int(index))
+        for index in top_k_desc(scores, max(1, limit), pool.keys)
+        if np.isfinite(scores[index])
     ]
 
 

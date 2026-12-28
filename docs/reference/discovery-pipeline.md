@@ -35,12 +35,26 @@ first is what stops sixteen topic queries from outvoting one vector run.
 | family | retrievers | what it knows | how it fails |
 |---|---|---|---|
 | `lexical` | per-topic query over local corpus + frontier | surface wording | misses paraphrase, rewards common words |
-| `semantic` | SPECTER2 kNN per branch centroid, over corpus ∪ frontier | meaning | confidently wrong on jargon collisions; blind without a vector |
-| `citation` | local references, coupling, co-citation, OpenAlex `cites:`, S2 related, Personalized PageRank | who builds on whom | silent on brand-new work with no citations yet |
+| `semantic` | SPECTER2 kNN per branch centroid, over corpus ∪ frontier; the same among new papers only | meaning | confidently wrong on jargon collisions; blind without a vector |
+| `citation` | local references, coupling, co-citation, OpenAlex `cites:`, S2 related, Personalized PageRank; new papers by how many of yours they cite | who builds on whom | for a brand-new work it knows only what the work itself cites |
 | `taste` | author-id lane, venue lane, followed authors, S2 recommendations, branch queries | your declared interests | echoes what you already know |
 
 They are deliberately **not** merged into one score before fusion. Each is a
 different view of "relevant", and their disagreement is information.
+
+**New papers compete with new papers.** Nobody has cited a new paper yet, so in
+one ranking with older papers it loses to thousands that show the same
+similarity plus a citation record. The semantic and the citation lane therefore
+rank papers published in the last year (`NEW_PAPER_DAYS`) among themselves as
+well, each with a budget of its own. The citation lane orders them by how many of
+the lens's papers they cite, over the square root of the length of their
+reference list, so that a review does not win by its length; a lead brings its
+list with it. The ranker then compares every candidate, and the deck gives new
+papers at most 17 of 50 cards (`NEW_CARDS_SHARE`). Measured on 2026-12-28: 47
+recent papers the owner had kept, hidden and put back among 7,271 recent leads;
+the deck found 3 of them before and 8 after, and of 294 works cited in the
+owner's own papers 25 before and 23 after. Letting every lane pass on 100 to 400
+candidates instead of 50 found no more.
 
 All four lanes run on every machine; the semantic lane reads the stored
 SPECTER2 vectors, whether Semantic Scholar served them or ALMa computed them.
@@ -283,7 +297,7 @@ it already surfaces — the central problem in
 The deck is built in these steps (`exploration.build_slate`):
 
 - **Relevance floor and ranked deck.** A card whose calibrated closeness to the
-  lens's seeds (the larger of its centroid and exemplar percentiles) is below
+  lens's seeds (its percentile for the ten nearest saved papers) is below
   `exploration.SEMANTIC_FLOOR` is never shown; a card with no trusted reading
   (no vector, title-only vector, no calibration table) is not dropped. The rest
   is picked by MMR under the safety caps. No step is random. Allocation, draw

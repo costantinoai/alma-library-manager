@@ -41,6 +41,7 @@ from alma.core import topics
 from alma.core.author_names import parse_author_names
 from alma.core.keywords import parse_keywords
 from alma.core.scoring_math import (
+    cites_library_strength,
     clamp,
     impact_for_age,
     log_prevalence_weights,
@@ -534,7 +535,7 @@ def measure_candidate(
     candidate_text: str | None = None,
     candidate_embedding=None,
     lexical_profile=None,
-    positive_example_embeddings=None,
+    saved_vectors=None,
     negative_example_embeddings=None,
     precomputed_lexical_details: dict[str, float] | None = None,
     preloaded_preference_profile: dict[str, Any] | None = None,
@@ -591,7 +592,7 @@ def measure_candidate(
                 candidate_embedding=candidate_embedding,
                 positive_centroid=positive_centroid,
                 negative_centroid=negative_centroid,
-                positive_examples=positive_example_embeddings,
+                saved_vectors=saved_vectors,
                 negative_examples=negative_example_embeddings,
             )
             semantic_similarity_raw = float(semantic_details.get("raw_score") or 0.0)
@@ -608,7 +609,7 @@ def measure_candidate(
             semantic_similarity_raw = 0.0
             semantic_details = {
                 "positive_centroid_raw": 0.0,
-                "positive_exemplar_raw": 0.0,
+                "positive_nearest_raw": 0.0,
                 "negative_centroid_raw": 0.0,
                 "negative_exemplar_raw": 0.0,
                 "candidate_embedding_ready": False,
@@ -616,7 +617,7 @@ def measure_candidate(
     else:
         semantic_details = {
             "positive_centroid_raw": 0.0,
-            "positive_exemplar_raw": 0.0,
+            "positive_nearest_raw": 0.0,
             "negative_centroid_raw": 0.0,
             "negative_exemplar_raw": 0.0,
             "candidate_embedding_ready": False,
@@ -871,7 +872,9 @@ def measure_candidate(
     breakdown["semantic_similarity_raw"] = round(float(semantic_similarity_raw or 0.0), 4)
     breakdown["lexical_similarity_raw"] = round(float(lexical_similarity_raw or 0.0), 4)
     breakdown["semantic_similarity_centroid_raw"] = float(semantic_details.get("positive_centroid_raw") or 0.0)
-    breakdown["semantic_similarity_exemplar_raw"] = float(semantic_details.get("positive_exemplar_raw") or 0.0)
+    breakdown["semantic_similarity_nearest_raw"] = float(
+        semantic_details.get("positive_nearest_raw") or 0.0
+    )
     breakdown["semantic_similarity_support_raw"] = float(semantic_details.get("positive_support_raw") or 0.0)
     breakdown["semantic_similarity_signal_raw"] = float(semantic_details.get("positive_signal_raw") or 0.0)
     breakdown["semantic_similarity_negative_raw"] = round(
@@ -893,9 +896,7 @@ def measure_candidate(
     # or a text compared with nothing is unknown, not a measured zero.
     vector_ready = breakdown["candidate_embedding_ready"]
     breakdown["semantic_centroid_available"] = vector_ready and positive_centroid is not None
-    breakdown["semantic_exemplar_available"] = vector_ready and _has_rows(
-        positive_example_embeddings
-    )
+    breakdown["semantic_nearest_available"] = vector_ready and _has_rows(saved_vectors)
     breakdown["semantic_negative_available"] = vector_ready and (
         negative_centroid is not None or _has_rows(negative_example_embeddings)
     )
@@ -918,6 +919,9 @@ def measure_candidate(
     if "seed_support_count" in cf:
         breakdown["seed_support_count"] = int(cf["seed_support_count"] or 0)
         breakdown["seed_support"] = round(seed_support_strength(breakdown["seed_support_count"]), 6)
+    if "cites_count" in cf:
+        breakdown["cites_count"] = int(cf["cites_count"] or 0)
+        breakdown["cites_library"] = round(cites_library_strength(breakdown["cites_count"]), 6)
     if cf.get("coupling_count"):
         breakdown["coupling_count"] = int(cf.get("coupling_count") or 0)
         if cf.get("coupling_partner_id"):

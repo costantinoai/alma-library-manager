@@ -31,11 +31,13 @@ from .value_keys import candidate_value_keys
 # v7 row measure different things under the same names.
 # v8 (ranker v17): the Topic and Author families are gone, and with them the
 # `topic_score`, `author_affinity` and `author_affinity_*` reward keys.
-FEATURE_SCHEMA_VERSION = "discovery-features-v8"
+# v9 (ranker v19): `semantic_similarity_nearest_raw` replaces the exemplar
+# reading, and `cites_library` is new.
+FEATURE_SCHEMA_VERSION = "discovery-features-v9"
 
 _SCALAR_DIAGNOSTICS = (
     "semantic_similarity_centroid_raw",
-    "semantic_similarity_exemplar_raw",
+    "semantic_similarity_nearest_raw",
     "semantic_similarity_support_raw",
     "semantic_similarity_negative_raw",
     "semantic_similarity_signal_raw",
@@ -49,6 +51,7 @@ _SCALAR_DIAGNOSTICS = (
     "coupling_count",
     "cocitation_count",
     "seed_support",
+    "cites_library",
     "ppr_library_raw",
     "ppr_loved_raw",
 )
@@ -174,12 +177,12 @@ def build_feature_snapshot(
                 availability = bool(breakdown.get("semantic_negative_available"))
             elif "centroid" in name:
                 availability = bool(breakdown.get("semantic_centroid_available"))
-            elif "exemplar" in name:
-                availability = bool(breakdown.get("semantic_exemplar_available"))
+            elif "nearest" in name:
+                availability = bool(breakdown.get("semantic_nearest_available"))
             else:
                 availability = bool(
                     breakdown.get("semantic_centroid_available")
-                    or breakdown.get("semantic_exemplar_available")
+                    or breakdown.get("semantic_nearest_available")
                 )
         elif name.startswith("lexical_similarity"):
             # Needs a fitted lexical profile; the penalty needs negative texts.

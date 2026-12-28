@@ -852,7 +852,7 @@ def _refresh_lens_recommendations(
     timings_ms["lexical_profile"] = int(round((perf_counter() - phase_started) * 1000))
 
     phase_started = perf_counter()
-    positive_example_embeddings = []
+    saved_vectors = None
     negative_example_embeddings = []
     centroid_cache_hit = False
     if cached_embeddings_available and positive_pubs:
@@ -892,26 +892,8 @@ def _refresh_lens_recommendations(
             except Exception as exc:
                 logger.debug("Failed to compute negative centroid: %s", exc)
 
-        # Exemplar embeddings (cached)
-        cached_pos_ex = _cache_get(db, "positive_exemplars", lib_fp)
-        if cached_pos_ex and cached_pos_ex["blob"]:
-            try:
-                raw = np.frombuffer(cached_pos_ex["blob"], dtype=np.float32)
-                dim = positive_centroid.shape[0] if positive_centroid is not None else 384
-                positive_example_embeddings = [row.copy() for row in raw.reshape(-1, dim)]
-            except ValueError as exc:
-                # Exemplars cached at another dimension are reloaded below.
-                logger.warning("Cached positive exemplars unreadable, reloading: %s", exc)
-                positive_example_embeddings = []
-        if not positive_example_embeddings:
-            try:
-                positive_example_embeddings = sim_module.load_publication_example_embeddings(positive_pubs, db, limit=12)
-                if positive_example_embeddings:
-                    blob = np.stack(positive_example_embeddings).astype(np.float32).tobytes()
-                    _cache_put(db, "positive_exemplars", "exemplars", lib_fp, value_blob=blob)
-            except Exception as exc:
-                logger.debug("Failed to load positive exemplar embeddings: %s", exc)
-
+        # Every saved vector (one read of the shared buffer) and the negative exemplars (cached).
+        saved_vectors = sim_module.load_saved_vectors(positive_pubs, db)
         if negative_pubs:
             cached_neg_ex = _cache_get(db, "negative_exemplars", lib_fp)
             if cached_neg_ex and cached_neg_ex["blob"]:
@@ -1070,17 +1052,23 @@ def _refresh_lens_recommendations(
                     candidate_embedding_map[matched_key] = decoded
                     reused_embedding_count += 1
 
-    # Batched, local-only citation-fabric strengths for every candidate that
-    # resolved to a local paper — coupling (shared references) + co-citation
+    # Batched, local-only citation-fabric strengths for every candidate, a local
+    # paper or a lead with its own reference list — coupling (shared references) + co-citation
     # (shared citers) against the loved/saved set. One precompute; no
     # per-candidate DB access in the scoring loop. Outside the vector block:
     # the fabric reads references, not vectors.
-    if candidate_paper_ids and positive_ids:
+    if positive_ids:
         pos_titles = {
             str(p.get("id")): str(p.get("title") or "") for p in positive_pubs if p.get("id")
         }
         citation_fabric_map = build_citation_fabric_maps(
-            db, candidate_paper_ids, positive_ids, title_lookup=pos_titles
+            db,
+            candidate_paper_ids,
+            positive_ids,
+            leads={
+                key: merged[key] for key in candidate_text_map if key not in candidate_paper_ids
+            },
+            title_lookup=pos_titles,
         )
     timings_ms["candidate_embedding_batch"] = int(round((perf_counter() - phase_started) * 1000))
     log_job_step(
@@ -1092,7 +1080,7 @@ def _refresh_lens_recommendations(
             "negative_texts": len(negative_texts),
             "positive_centroid_ready": positive_centroid is not None,
             "negative_centroid_ready": negative_centroid is not None,
-            "positive_examples_ready": len(positive_example_embeddings),
+            "positive_examples_ready": 0 if saved_vectors is None else len(saved_vectors),
             "negative_examples_ready": len(negative_example_embeddings),
             "lexical_profile_ready": lexical_profile is not None,
             "candidate_texts": len(candidate_text_map),
@@ -1165,7 +1153,7 @@ def _refresh_lens_recommendations(
         negative_centroid=negative_centroid,
         positive_texts=positive_texts,
         negative_texts=negative_texts,
-        positive_example_embeddings=positive_example_embeddings,
+        saved_vectors=saved_vectors,
         negative_example_embeddings=negative_example_embeddings,
         candidate_text_map=candidate_text_map,
         candidate_embedding_map=candidate_embedding_map,
@@ -1195,7 +1183,7 @@ def _refresh_lens_recommendations(
     signal_value_sums = _scoring_aggregates.signal_value_sums
     text_mode_counts = _scoring_aggregates.text_mode_counts
     raw_semantic_scores = _scoring_aggregates.raw_semantic_scores
-    raw_semantic_exemplar_scores = _scoring_aggregates.raw_semantic_exemplar_scores
+    raw_semantic_nearest_scores = _scoring_aggregates.raw_semantic_nearest_scores
     raw_semantic_support_scores = _scoring_aggregates.raw_semantic_support_scores
     raw_lexical_scores = _scoring_aggregates.raw_lexical_scores
     raw_lexical_word_scores = _scoring_aggregates.raw_lexical_word_scores
@@ -1242,7 +1230,9 @@ def _refresh_lens_recommendations(
             "scoring_ms": timings_ms["scoring"],
             "score_range": {
                 "min": round(min(final_scores), 3) if final_scores else 0.0,
-                "avg": round(sum(final_scores) / max(1, len(final_scores)), 3) if final_scores else 0.0,
+                "avg": (
+                    round(sum(final_scores) / max(1, len(final_scores)), 3) if final_scores else 0.0
+                ),
                 "max": round(max(final_scores), 3) if final_scores else 0.0,
             },
             "avg_signal_values": avg_signal_values,
@@ -1250,29 +1240,63 @@ def _refresh_lens_recommendations(
             "text_similarity_modes": text_mode_counts,
             "candidate_embeddings_used": embedding_ready_count,
             "raw_similarity": {
-                "semantic_avg": round(sum(raw_semantic_scores) / max(1, len(raw_semantic_scores)), 4) if raw_semantic_scores else 0.0,
-                "semantic_exemplar_avg": round(sum(raw_semantic_exemplar_scores) / max(1, len(raw_semantic_exemplar_scores)), 4) if raw_semantic_exemplar_scores else 0.0,
-                "semantic_support_avg": round(sum(raw_semantic_support_scores) / max(1, len(raw_semantic_support_scores)), 4) if raw_semantic_support_scores else 0.0,
-                "lexical_avg": round(sum(raw_lexical_scores) / max(1, len(raw_lexical_scores)), 4) if raw_lexical_scores else 0.0,
-                "lexical_word_avg": round(sum(raw_lexical_word_scores) / max(1, len(raw_lexical_word_scores)), 4) if raw_lexical_word_scores else 0.0,
-                "lexical_char_avg": round(sum(raw_lexical_char_scores) / max(1, len(raw_lexical_char_scores)), 4) if raw_lexical_char_scores else 0.0,
-                "lexical_term_avg": round(sum(raw_lexical_term_scores) / max(1, len(raw_lexical_term_scores)), 4) if raw_lexical_term_scores else 0.0,
-                "compressed_rate": round(compressed_similarity_count / max(1, len(merged)), 3) if merged else 0.0,
-                "low_text_similarity_rate": round(low_similarity_count / max(1, len(merged)), 3) if merged else 0.0,
+                "semantic_avg": (
+                    round(sum(raw_semantic_scores) / max(1, len(raw_semantic_scores)), 4)
+                    if raw_semantic_scores
+                    else 0.0
+                ),
+                "semantic_nearest_avg": (
+                    round(
+                        sum(raw_semantic_nearest_scores) / max(1, len(raw_semantic_nearest_scores)),
+                        4,
+                    )
+                    if raw_semantic_nearest_scores
+                    else 0.0
+                ),
+                "semantic_support_avg": (
+                    round(
+                        sum(raw_semantic_support_scores) / max(1, len(raw_semantic_support_scores)),
+                        4,
+                    )
+                    if raw_semantic_support_scores
+                    else 0.0
+                ),
+                "lexical_avg": (
+                    round(sum(raw_lexical_scores) / max(1, len(raw_lexical_scores)), 4)
+                    if raw_lexical_scores
+                    else 0.0
+                ),
+                "lexical_word_avg": (
+                    round(sum(raw_lexical_word_scores) / max(1, len(raw_lexical_word_scores)), 4)
+                    if raw_lexical_word_scores
+                    else 0.0
+                ),
+                "lexical_char_avg": (
+                    round(sum(raw_lexical_char_scores) / max(1, len(raw_lexical_char_scores)), 4)
+                    if raw_lexical_char_scores
+                    else 0.0
+                ),
+                "lexical_term_avg": (
+                    round(sum(raw_lexical_term_scores) / max(1, len(raw_lexical_term_scores)), 4)
+                    if raw_lexical_term_scores
+                    else 0.0
+                ),
+                "compressed_rate": (
+                    round(compressed_similarity_count / max(1, len(merged)), 3) if merged else 0.0
+                ),
+                "low_text_similarity_rate": (
+                    round(low_similarity_count / max(1, len(merged)), 3) if merged else 0.0
+                ),
             },
         },
     )
 
-    full_ranked = sorted(merged.values(), key=lambda x: x["score"], reverse=True)
-    # Freeze the complete counterfactual pool before lifecycle filtering.
-    # Two hundred candidates is large enough for exploration/evaluation while
-    # keeping the single batch write and paper staging bounded. A larger deck
-    # stages all four channels: a cut by score here would empty a low-scoring
-    # branch before the slate could keep its floor.
-    staging_limit = min(len(full_ranked), max(200, 4 * limit))
-    ranked = full_ranked[:staging_limit]
+    # Every scored candidate goes on to the deck's rules: the lanes' budgets
+    # bound the pool, and a cut by score here would empty a low-scoring branch
+    # before the slate could keep its floor.
+    ranked = sorted(merged.values(), key=lambda x: x["score"], reverse=True)
     diversity_summary: dict[str, Any] = {
-        "candidate_pool": len(full_ranked),
+        "candidate_pool": len(ranked),
         "staged_pool": len(ranked),
         "policy": "mmr-explore-v1",
     }
@@ -1282,7 +1306,7 @@ def _refresh_lens_recommendations(
         f"Lens '{lens_name}': froze top {len(ranked)} candidates after scoring",
         data={
             "ranked": len(ranked),
-            "candidate_pool": len(full_ranked),
+            "candidate_pool": len(ranked),
             "diversity": diversity_summary,
             "top_candidates": [
                 {

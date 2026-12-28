@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from typing import Any
 
@@ -18,6 +19,7 @@ from alma.core.sql_helpers import (
 )
 from alma.core.time import utcnow_iso
 
+from ..frontier import load_frontier_candidates, new_lead_references
 from ..ppr import PPR_CACHED_TOP_K, SEED_LIBRARY, SEED_LOVED, compute_ppr_variants
 from ..seed_profile import split_preference_pubs
 from ._common import (
@@ -26,6 +28,7 @@ from ._common import (
     attach_hits,
     candidate_dedup_key,
     local_paper_candidate,
+    new_paper_cutoff,
 )
 
 
@@ -167,15 +170,112 @@ def _retrieve_graph_channel(
     }
     order = sorted(merged, key=lambda key: (-fused[key], key))
     ranked = [merged[key] for key in order[: max(1, int(limit))]]
-    return ranked, {
+
+    # New papers by what they cite, with their own budget: every run above needs
+    # a paper that others cite or whose references are in the corpus.
+    citing = _new_citing_candidates(db, positive_ids, limit=limit, collection_lens=collection_lens)
+    attach_hits(
+        citing,
+        family=FAMILY_CITATION,
+        retriever_id="graph:new_citing",
+        source_api="local",
+        relation="cites",
+        query_key="lens_seeds",
+    )
+    return [*ranked, *citing], {
         "seed_total": len(seed_ids),
         "direct_reference_candidates": len(direct),
         "bibliographic_coupling_candidates": len(coupling),
         "cocitation_candidates": len(cocitation),
         "ppr_library_candidates": len(ppr_library),
         "ppr_loved_candidates": len(ppr_loved),
+        "new_citing_candidates": len(citing),
         "network_calls": 0,
     }
+
+
+def _new_citing_candidates(
+    db: sqlite3.Connection,
+    seed_ids: list[str],
+    *,
+    limit: int,
+    collection_lens: bool = False,
+) -> list[dict]:
+    """New papers that cite the lens seeds, the most devoted to them first.
+
+    A new paper has no citer yet, but its own reference list says what it is
+    about. The score is the number of seeds it cites over the square root of its
+    list length (Salton's cosine up to a constant), so a review with 300
+    references does not win by its length; it is normalised by the lane's top.
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        Open connection.
+    seed_ids : list[str]
+        The lens's positive seed paper ids.
+    limit : int
+        The lane's budget of new papers.
+    collection_lens : bool
+        True for a collection lens (deck admission rule).
+
+    Returns
+    -------
+    list[dict]
+        Candidates in rank order, local papers and frontier leads.
+    """
+    since = new_paper_cutoff()
+    seed_works = {
+        int(row[0])
+        for row in db.execute(
+            f"""
+            SELECT SUBSTR(openalex_id, 2) FROM papers
+            WHERE id {IN_ID_LIST} AND openalex_id GLOB 'W[0-9]*'
+            """,
+            [id_list(seed_ids)],
+        )
+    }
+    # (seeds cited, references) per new paper: corpus papers from the citation
+    # table, leads from their stored reference list.
+    cited: dict[tuple[str, str], tuple[int, int]] = {}
+    for paper_id, references, seeds_cited in db.execute(
+        f"""
+        SELECT pr.paper_id, COUNT(*), SUM(pr.referenced_work_id {IN_ID_LIST})
+        FROM publication_references pr
+        WHERE pr.paper_id IN (SELECT id FROM papers WHERE publication_date >= ?)
+          AND pr.paper_id NOT IN ({inadmissible_paper_ids_sql(collection_lens=collection_lens)})
+        GROUP BY pr.paper_id
+        """,
+        [id_list(seed_works), since],
+    ):
+        cited["paper", str(paper_id)] = (int(seeds_cited or 0), int(references))
+    for frontier_key, works in new_lead_references(db, published_since=since).items():
+        numbers = {int(work[1:]) for work in works if work[1:].isdigit()}
+        cited["lead", frontier_key] = (len(numbers & seed_works), len(numbers))
+
+    scores = {key: n / math.sqrt(references) for key, (n, references) in cited.items() if n}
+    order = sorted(scores, key=lambda key: (-scores[key], key))[: max(1, int(limit))]
+    papers = _candidates_by_paper_id(
+        db,
+        [paper_id for kind, paper_id in order if kind == "paper"],
+        collection_lens=collection_lens,
+    )
+    leads = load_frontier_candidates(db, [key for kind, key in order if kind == "lead"])
+    out: list[dict] = []
+    for kind, identity in order:
+        candidate = (papers if kind == "paper" else leads).get(identity)
+        if candidate is None:
+            continue
+        candidate.update(
+            {
+                "score": round(scores[kind, identity] / scores[order[0]], 6),
+                "source_type": "graph_citing",
+                "source_api": "local",
+                "source_key": "lens_seeds",
+            }
+        )
+        out.append(candidate)
+    return out
 
 
 def _direct_reference_candidates(
@@ -582,5 +682,6 @@ def _summary() -> dict[str, Any]:
         "cocitation_candidates": 0,
         "ppr_library_candidates": 0,
         "ppr_loved_candidates": 0,
+        "new_citing_candidates": 0,
         "network_calls": 0,
     }

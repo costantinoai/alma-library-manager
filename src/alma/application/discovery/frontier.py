@@ -1004,6 +1004,30 @@ def load_frontier_vectors(db: sqlite3.Connection, *, model: str) -> list[tuple[s
     return [(key, vector) for key, vector in vectors if vector is not None]
 
 
+def new_lead_references(db: sqlite3.Connection, *, published_since: str) -> dict[str, list[str]]:
+    """Key and reference list (OpenAlex work ids) of the live leads published since a date.
+
+    A lead without a stored list has an empty one. A lead without a publication
+    date is not known to be new and is left out.
+    """
+    rows = db.execute(
+        """
+        SELECT frontier_key, json_extract(metadata, '$.referenced_works') AS works
+        FROM discovery_frontier
+        WHERE (expires_at IS NULL OR expires_at > ?)
+          AND json_valid(metadata)
+          AND json_extract(metadata, '$.publication_date') >= ?
+        """,
+        (utcnow().isoformat(), published_since),
+    )
+    return {
+        str(row["frontier_key"]): [
+            bare_openalex_work_id(work) for work in json.loads(row["works"] or "[]")
+        ]
+        for row in rows
+    }
+
+
 def _live_lead_rows(
     db: sqlite3.Connection, frontier_keys: Iterable[str], *, columns: str
 ) -> Iterator[sqlite3.Row]:

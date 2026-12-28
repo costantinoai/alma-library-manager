@@ -607,23 +607,18 @@ def load_publication_example_embeddings(
     pubs: list[dict],
     conn: sqlite3.Connection,
     *,
-    limit: int = 12,
+    limit: int,
 ) -> list[numpy.ndarray]:
-    """The exemplars a candidate's ``exemplar`` similarity is measured against.
+    """The papers you passed on that a candidate's negative similarity is measured against.
 
-    Until 2026-09-06 these were simply the first ``limit`` publications in
-    list order — the most recently added — so a lens whose branches differ in
-    age could carry a whole theme with no exemplar at all, and candidates near
-    it earned semantic credit only from the lens-wide centroid, which sits
-    between the themes. Now the exemplars are chosen to cover the seed set
-    (:func:`select_representatives`), from every publication in the list.
-    One rule, used by lens scoring and by the calibration build alike.
+    Chosen to cover the set (:func:`select_representatives`), from every
+    publication in the list. One rule, used by lens scoring and by the offline
+    measurements alike.
 
-    Each exemplar is its unit vector times its document's weight
+    Each is its unit vector times its document's weight
     (:func:`document_weight`): a weighted negative covers, and later counts, in
-    proportion to its weight (:func:`compute_semantic_similarity_details`
-    reads a negative exemplar's length as its weight). Unweighted documents
-    give unit vectors.
+    proportion to its weight (:func:`compute_semantic_similarity_details` reads
+    its length as its weight).
     """
     if not _NUMPY_AVAILABLE:
         return []
@@ -638,7 +633,7 @@ def load_publication_example_embeddings(
         normalized = _normalize_embedding_vector(get_cached_embedding(paper_id, conn))
         if normalized is not None:
             pool.append((normalized * document_weight(pub)).astype(np.float32))
-    return select_representatives(pool, max(1, int(limit or 12)))
+    return select_representatives(pool, max(1, int(limit)))
 
 
 # ---------------------------------------------------------------------------
@@ -685,12 +680,45 @@ def feedback_semantic_signal(
     return max(-1.0, min(1.0, positive - negative))
 
 
+#: How many saved papers a candidate's nearest-papers similarity averages.
+#:
+#: The library average says little for a library with several topics: it lies
+#: between them, and every candidate of any topic is about as close to it. The
+#: single nearest paper is one coincidence. Ten is a topic's worth.
+NEAREST_SAVED = 10
+
+
+def load_saved_vectors(pubs: list[dict], conn: sqlite3.Connection) -> numpy.ndarray:
+    """The unit vector of every publication in ``pubs`` that has one, one row each.
+
+    Read from the shared buffer of the active model's stored vectors.
+    """
+    from alma.core.vector_blob import corpus_vector_buffer
+
+    buffer = corpus_vector_buffer(conn, get_active_embedding_model(conn))
+    ids = dict.fromkeys(str(pub.get("id") or "") for pub in pubs)
+    return buffer.unit_rows(
+        np.asarray([buffer.rows[pid] for pid in ids if pid in buffer.rows], dtype=np.int64)
+    )
+
+
+def nearest_saved_similarity(vectors: numpy.ndarray, saved: numpy.ndarray) -> numpy.ndarray:
+    """Per row of ``vectors``, the mean cosine to its `NEAREST_SAVED` nearest rows of ``saved``.
+
+    Both hold unit vectors. With fewer saved papers than that, all of them count.
+    """
+    cosines = vectors @ saved.T
+    if len(saved) > NEAREST_SAVED:
+        cosines = np.partition(cosines, -NEAREST_SAVED, axis=1)[:, -NEAREST_SAVED:]
+    return cosines.mean(axis=1)
+
+
 def compute_semantic_similarity_details(
     *,
     candidate_embedding: numpy.ndarray | None = None,
     positive_centroid: numpy.ndarray | None,
     negative_centroid: numpy.ndarray | None = None,
-    positive_examples: list[numpy.ndarray] | None = None,
+    saved_vectors: numpy.ndarray | None = None,
     negative_examples: list[numpy.ndarray] | None = None,
 ) -> dict[str, float | bool]:
     """Return richer semantic-similarity diagnostics for one candidate.
@@ -704,7 +732,7 @@ def compute_semantic_similarity_details(
         return {
             "raw_score": 0.0,
             "positive_centroid_raw": 0.0,
-            "positive_exemplar_raw": 0.0,
+            "positive_nearest_raw": 0.0,
             "negative_centroid_raw": 0.0,
             "negative_exemplar_raw": 0.0,
             "candidate_embedding_ready": False,
@@ -716,7 +744,7 @@ def compute_semantic_similarity_details(
         return {
             "raw_score": 0.0,
             "positive_centroid_raw": 0.0,
-            "positive_exemplar_raw": 0.0,
+            "positive_nearest_raw": 0.0,
             "negative_centroid_raw": 0.0,
             "negative_exemplar_raw": 0.0,
             "candidate_embedding_ready": False,
@@ -724,11 +752,6 @@ def compute_semantic_similarity_details(
 
     pos_centroid = _normalize_embedding_vector(positive_centroid)
     neg_centroid = _normalize_embedding_vector(negative_centroid)
-    positive_exemplars = [
-        normalized
-        for normalized in (_normalize_embedding_vector(vec) for vec in (positive_examples or []))
-        if normalized is not None
-    ]
     # A negative exemplar's length is its weight (`load_publication_example_embeddings`).
     negative_exemplars = [
         (normalized, float(np.linalg.norm(vec)))
@@ -737,15 +760,19 @@ def compute_semantic_similarity_details(
     ]
 
     centroid_raw = _cosine_similarity_np(normalized_candidate, pos_centroid) if pos_centroid is not None else 0.0
-    exemplar_raw = max((_cosine_similarity_np(normalized_candidate, vec) for vec in positive_exemplars), default=0.0)
+    nearest_raw = (
+        float(nearest_saved_similarity(normalized_candidate[None, :], saved_vectors)[0])
+        if saved_vectors is not None and len(saved_vectors)
+        else 0.0
+    )
     neg_centroid_raw = _cosine_similarity_np(normalized_candidate, neg_centroid) if neg_centroid is not None else 0.0
     neg_exemplar_raw = max(
         (_cosine_similarity_np(normalized_candidate, vec) * weight for vec, weight in negative_exemplars),
         default=0.0,
     )
 
-    positive_signal = max(exemplar_raw, (centroid_raw * 0.35) + (exemplar_raw * 0.65))
-    positive_support = min(centroid_raw, exemplar_raw)
+    positive_signal = max(nearest_raw, (centroid_raw * 0.35) + (nearest_raw * 0.65))
+    positive_support = min(centroid_raw, nearest_raw)
     negative_signal = max(neg_exemplar_raw, (neg_centroid_raw * 0.55) + (neg_exemplar_raw * 0.45))
     raw_score = max(
         0.0,
@@ -755,7 +782,7 @@ def compute_semantic_similarity_details(
     return {
         "raw_score": float(raw_score),
         "positive_centroid_raw": round(float(centroid_raw), 4),
-        "positive_exemplar_raw": round(float(exemplar_raw), 4),
+        "positive_nearest_raw": round(float(nearest_raw), 4),
         "positive_support_raw": round(float(positive_support), 4),
         "positive_signal_raw": round(float(positive_signal), 4),
         "negative_centroid_raw": round(float(neg_centroid_raw), 4),
