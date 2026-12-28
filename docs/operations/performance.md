@@ -206,7 +206,7 @@ collapse them if you want to reclaim space.
 ## Memory
 
 The backend uses about 250 MB after start. On the library above, a lens
-refresh peaks near 600 MB the first time and 850 MB later, when the taste
+refresh peaks near 550 MB the first time and 700 MB later, when the taste
 caches and the evaluation have run too.
 
 If you've enabled local SPECTER2, expect about another 1 GB once the

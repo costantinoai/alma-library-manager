@@ -124,8 +124,8 @@ class _Embedding(NamedTuple):
 
 
 def _sum_in_order(values: np.ndarray) -> float:
-    """The sum from left to right, as plain Python adds: numpy's own order changes the last bit,
-    and that bit decides between two cards that tie."""
+    """The sum from left to right. numpy's own order changes the last bit, and that
+    bit decides between two cards that tie."""
     return float(np.add.accumulate(values)[-1])
 
 
