@@ -487,9 +487,9 @@ haven't imported, they show a stub with citation intent metadata.
 
 ## Performance
 
-A canonical lens refresh against ~330 saved papers completes in
-about **60 seconds** end-to-end. Subsequent refreshes against the
-same lens use cached candidates and are dramatically faster. See
+A lens refresh reads only local data. With 730 saved papers and 24,900
+leads it takes about **16 seconds** on a laptop the first time and 9 seconds
+after that; a Raspberry Pi 4 needs several times longer. See
 [Performance](../operations/performance.md) for the full budget
 table and how to profile your own refresh.
 
