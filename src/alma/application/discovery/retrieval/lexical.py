@@ -150,17 +150,9 @@ def _scorer(queries: list[tuple[str, list[str]]]) -> Callable[[dict], list[float
     """Normalise a candidate once and score it for every query (the lane's own rule)."""
 
     def score(candidate: dict) -> list[float]:
-        title_norm, strong, abstract_norm, abstract_tokens = prepare_query_match_candidate(candidate)
+        text = prepare_query_match_candidate(candidate)
         return [
-            query_match_score_prepared(
-                query_norm,
-                tokens,
-                title_norm=title_norm,
-                strong_tokens=strong,
-                abstract_norm=abstract_norm,
-                abstract_tokens=abstract_tokens,
-            )
-            for query_norm, tokens in queries
+            query_match_score_prepared(query_norm, tokens, text) for query_norm, tokens in queries
         ]
 
     return score

@@ -36,7 +36,7 @@ from alma.core.vector_blob import unit_vector
 from alma.discovery import similarity as sim_module
 
 from ..branch_attribution import branch_can_retrieve
-from ..frontier import load_frontier_vectors
+from ..frontier import load_frontier_candidates, load_frontier_vectors
 from ..seed_profile import fetch_seed_embedding_vectors
 from ._common import FAMILY_SEMANTIC, attach_hits
 
@@ -61,6 +61,9 @@ _PROBE_SHARE_DIVISOR = 4
 # topic by definition and a single centroid is the honest summary.
 _MIN_SEEDS_FOR_BRANCHING = 8
 
+#: Marks a pool key as a lead, not a corpus paper id.
+_FRONTIER_KEY_PREFIX = "frontier:"
+
 # Pool rows scored at a time: bounds the float32 upcast of the float16 buffer
 # (2,048 x 768 x 4 bytes, about 6 MiB) whatever the corpus size.
 _SCORE_BLOCK_ROWS = 2048
@@ -81,15 +84,12 @@ class _VectorPool:
         ``rows``), then ``frontier:<key>`` for each frontier row.
     frontier : numpy.ndarray or None
         Float32 unit vectors of the frontier rows, or None without any.
-    frontier_metadata : tuple of dict
-        Candidate fields of each frontier row.
     """
 
     buffer: Any
     rows: Any
     keys: tuple[str, ...]
     frontier: Any
-    frontier_metadata: tuple[dict, ...]
 
 
 def _retrieve_vector_channel(
@@ -136,9 +136,7 @@ def _retrieve_vector_channel(
         for branch_id, _centroid in centroids
     ]
     hits = [_top_hits(pool, row, share) for row, share in zip(scores, shares)]
-    metadata = _hit_metadata(
-        db, pool, {key for centroid_hits in hits for key, _index in centroid_hits}
-    )
+    metadata = _hit_metadata(db, {key for centroid_hits in hits for key, _index in centroid_hits})
     merged: dict[str, dict] = {}
     for (branch_id, _centroid), row, centroid_hits in zip(centroids, scores, hits):
         ranked = _ranked_hits(row, centroid_hits, metadata)
@@ -342,25 +340,12 @@ def _load_search_pool(
     keys = [buffer.keys[index] for index in rows]
 
     frontier_vectors: list[Any] = []
-    frontier_metadata: list[dict] = []
-    for frontier_key, vector, meta in load_frontier_vectors(db, model=active_model):
+    for frontier_key, vector in load_frontier_vectors(db, model=active_model):
         unit = unit_vector(vector)
         if unit is None:
             continue
-        keys.append(f"frontier:{frontier_key}")
+        keys.append(f"{_FRONTIER_KEY_PREFIX}{frontier_key}")
         frontier_vectors.append(unit)
-        frontier_metadata.append(
-            {
-                **meta,
-                "frontier_key": frontier_key,
-                # Reuse the already-loaded exact-model vector during
-                # scoring and semantic MMR. Dropping it here forced a
-                # frontier hit back to lexical-only scoring even though
-                # dense retrieval had just used the vector.
-                "specter2_embedding": vector.tolist(),
-                "specter2_model": active_model,
-            }
-        )
 
     if not keys:
         return None
@@ -371,7 +356,6 @@ def _load_search_pool(
         frontier=(
             np.vstack(frontier_vectors).astype(np.float32, copy=False) if frontier_vectors else None
         ),
-        frontier_metadata=tuple(frontier_metadata),
     )
 
 
@@ -441,15 +425,17 @@ def _top_hits(pool: _VectorPool, scores: Any, limit: int) -> list[tuple[str, int
     ]
 
 
-def _hit_metadata(db: sqlite3.Connection, pool: _VectorPool, keys: set[str]) -> dict[str, dict]:
-    """Candidate fields of the hit pool keys: corpus rows read now, frontier rows kept.
+def _hit_metadata(db: sqlite3.Connection, keys: set[str]) -> dict[str, dict]:
+    """Candidate fields of the hit pool keys, read for the hits only.
+
+    A frontier hit is its full lead, with the vector the search used: scoring
+    and the deck's diversity need it. A lead that left the frontier since the
+    pool was loaded has no entry.
 
     Parameters
     ----------
     db : sqlite3.Connection
         Open connection.
-    pool : _VectorPool
-        The searchable vectors.
     keys : set of str
         Pool keys of every hit.
 
@@ -459,7 +445,7 @@ def _hit_metadata(db: sqlite3.Connection, pool: _VectorPool, keys: set[str]) -> 
         Pool key to candidate fields.
     """
     out: dict[str, dict] = {}
-    paper_ids = [key for key in keys if not key.startswith("frontier:")]
+    paper_ids = [key for key in keys if not key.startswith(_FRONTIER_KEY_PREFIX)]
     if paper_ids:
         for row in db.execute(
             f"""
@@ -479,10 +465,13 @@ def _hit_metadata(db: sqlite3.Connection, pool: _VectorPool, keys: set[str]) -> 
                 "journal": row["journal"] or "",
                 "cited_by_count": row["cited_by_count"] or 0,
             }
-    corpus_count = len(pool.rows)
-    for position, key in enumerate(pool.keys[corpus_count:]):
-        if key in keys:
-            out[key] = pool.frontier_metadata[position]
+    leads = [
+        key.removeprefix(_FRONTIER_KEY_PREFIX)
+        for key in keys
+        if key.startswith(_FRONTIER_KEY_PREFIX)
+    ]
+    for frontier_key, lead in load_frontier_candidates(db, sorted(leads)).items():
+        out[f"{_FRONTIER_KEY_PREFIX}{frontier_key}"] = lead
     return out
 
 
@@ -506,7 +495,7 @@ def _ranked_hits(scores: Any, hits: list[tuple[str, int]], metadata: dict[str, d
     out: list[dict] = []
     for key, index in hits:
         score = float((scores[index] + 1.0) / 2.0)
-        if score <= 0.0:
+        if score <= 0.0 or key not in metadata:
             continue
         out.append(
             {

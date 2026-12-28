@@ -15,6 +15,7 @@ from collections.abc import Iterable, Iterator
 from concurrent.futures import as_completed
 from dataclasses import dataclass, field
 from datetime import timedelta
+from itertools import chain
 from typing import Any
 
 from alma.ai.embedding_sources import EMBEDDING_SOURCE_LOCAL, EMBEDDING_SOURCE_SEMANTIC_SCHOLAR
@@ -23,6 +24,12 @@ from alma.core.db_write import write_in_timed_sections, write_section
 from alma.core.fetch_outcome import SourceRequestError
 from alma.core.http_sources import provider_lookup
 from alma.core.rotation import RotationWindow, load_cursor, save_cursors, take_window
+from alma.core.scoring_math import (
+    MatchText,
+    prepare_query_match_candidate,
+    query_match_score_prepared,
+    query_tokens,
+)
 from alma.core.sql_helpers import standalone_paper_sql, taste_paper_sql, taste_papers_cte
 from alma.core.time import utcnow
 from alma.core.utils import bare_openalex_work_id, candidate_dedup_key, chunked
@@ -98,16 +105,14 @@ class FrontierSearchRow:
     """One frontier candidate with query-invariant text prepared once."""
 
     candidate: dict[str, Any]
-    title_norm: str
-    strong_tokens: frozenset[str]
-    abstract_norm: str
-    abstract_tokens: frozenset[str]
+    text: MatchText
 
 
 def build_frontier_search_index(
     candidates: Iterable[dict[str, Any]],
     *,
     keep: tuple[str, ...] | None = None,
+    vocabulary: frozenset[str] | None = None,
 ) -> list[FrontierSearchRow]:
     """Prepare frontier text once before a refresh's many branch queries.
 
@@ -118,28 +123,20 @@ def build_frontier_search_index(
 
     ``keep`` names the only fields a row keeps of its candidate (a lean index,
     see `build_lean_frontier_index`); ``None`` keeps the candidate itself.
+    ``vocabulary`` keeps only those words of its text
+    (`prepare_query_match_candidate`).
     """
-    from alma.core.scoring_math import prepare_query_match_candidate
-
-    indexed: list[FrontierSearchRow] = []
-    for candidate in candidates:
-        title, strong, abstract, abstract_tokens = prepare_query_match_candidate(
-            candidate
+    return [
+        FrontierSearchRow(
+            candidate=(
+                candidate
+                if keep is None
+                else {name: candidate[name] for name in keep if name in candidate}
+            ),
+            text=prepare_query_match_candidate(candidate, vocabulary=vocabulary),
         )
-        indexed.append(
-            FrontierSearchRow(
-                candidate=(
-                    candidate
-                    if keep is None
-                    else {name: candidate[name] for name in keep if name in candidate}
-                ),
-                title_norm=title,
-                strong_tokens=strong,
-                abstract_norm=abstract,
-                abstract_tokens=abstract_tokens,
-            )
-        )
-    return indexed
+        for candidate in candidates
+    ]
 
 
 def run_frontier_maintenance(
@@ -985,52 +982,44 @@ def _stored_frontier_vector(row: sqlite3.Row) -> Any | None:
         return None
 
 
-def load_frontier_vectors(
-    db: sqlite3.Connection,
-    *,
-    model: str,
-) -> list[tuple[str, Any, dict[str, Any]]]:
-    """Load non-expired frontier vectors in exactly one embedding space."""
+def load_frontier_vectors(db: sqlite3.Connection, *, model: str) -> list[tuple[str, Any]]:
+    """The key and vector of every live lead in exactly one embedding space.
+
+    Only the vectors: a search compares them all and shows a few, whose full
+    leads `load_frontier_candidates` reads back. Decoding every lead with its
+    vector as a Python list took ~500 MB for 11,000 leads.
+    """
 
     rows = db.execute(
         """
-        SELECT frontier_key, title, authors, doi, openalex_id, s2_id, year,
-               venue, cited_by_count, coupling_count, metadata, vector,
-               json_extract(field_provenance, '$.vector[0]') AS vector_source
+        SELECT frontier_key, vector
         FROM discovery_frontier
         WHERE vector IS NOT NULL
           AND vector_model = ?
           AND (expires_at IS NULL OR expires_at > ?)
         """,
         (model, utcnow().isoformat()),
-    ).fetchall()
-    out: list[tuple[str, Any, dict[str, Any]]] = []
-    for row in rows:
-        vector = _stored_frontier_vector(row)
-        if vector is None:
-            continue
-        try:
-            metadata = json.loads(row["metadata"] or "{}")
-        except (TypeError, ValueError):
-            metadata = {}
-        if not isinstance(metadata, dict):
-            metadata = {}
-        metadata.update(
-            {
-                "title": row["title"] or "",
-                "authors": row["authors"] or "",
-                "doi": row["doi"] or "",
-                "openalex_id": row["openalex_id"] or "",
-                "semantic_scholar_id": row["s2_id"] or "",
-                "year": row["year"],
-                "journal": row["venue"] or "",
-                "cited_by_count": row["cited_by_count"] or 0,
-                "coupling_count": row["coupling_count"] or 0,
-                "specter2_source": row["vector_source"] or EMBEDDING_SOURCE_SEMANTIC_SCHOLAR,
-            }
-        )
-        out.append((str(row["frontier_key"]), vector, metadata))
-    return out
+    )
+    vectors = ((str(row["frontier_key"]), _stored_frontier_vector(row)) for row in rows)
+    return [(key, vector) for key, vector in vectors if vector is not None]
+
+
+def _live_lead_rows(
+    db: sqlite3.Connection, frontier_keys: Iterable[str], *, columns: str
+) -> Iterator[sqlite3.Row]:
+    """``columns`` of the live leads among ``frontier_keys``, in bounded SQL chunks."""
+    keys = list(dict.fromkeys(str(key) for key in frontier_keys if str(key)))
+    for chunk in chunked(keys, 400):
+        marks = ",".join("?" for _ in chunk)
+        yield from db.execute(
+            f"""
+            SELECT {columns}
+            FROM discovery_frontier
+            WHERE frontier_key IN ({marks})
+              AND (expires_at IS NULL OR expires_at > ?)
+            """,
+            [*chunk, utcnow().isoformat()],
+        ).fetchall()
 
 
 def iter_frontier_candidates(
@@ -1049,63 +1038,55 @@ def iter_frontier_candidates(
     finding 7b).
     """
 
-    keys = list(dict.fromkeys(str(key) for key in frontier_keys if str(key)))
-    for offset in range(0, len(keys), 400):
-        chunk = keys[offset : offset + 400]
-        placeholders = ",".join("?" for _ in chunk)
-        rows = db.execute(
-            f"""
-            SELECT frontier_key, title, authors, doi, openalex_id, s2_id, year,
+    rows = _live_lead_rows(
+        db,
+        frontier_keys,
+        columns="""frontier_key, title, authors, doi, openalex_id, s2_id, year,
                    venue, cited_by_count, coupling_count, metadata,
-                   field_provenance, vector, vector_model
-            FROM discovery_frontier
-            WHERE frontier_key IN ({placeholders})
-              AND (expires_at IS NULL OR expires_at > ?)
-            """,
-            [*chunk, utcnow().isoformat()],
-        ).fetchall()
-        for row in rows:
-            try:
-                candidate = json.loads(row["metadata"] or "{}")
-            except (TypeError, ValueError):
-                candidate = {}
-            if not isinstance(candidate, dict):
-                candidate = {}
-            try:
-                field_provenance = json.loads(
-                    row["field_provenance"] or "{}"
-                )
-            except (TypeError, ValueError):
-                field_provenance = {}
-            candidate.update(
-                {
-                    "title": row["title"] or "",
-                    "authors": row["authors"] or "",
-                    "doi": row["doi"] or "",
-                    "openalex_id": row["openalex_id"] or "",
-                    "semantic_scholar_id": row["s2_id"] or "",
-                    "year": row["year"],
-                    "journal": row["venue"] or "",
-                    "cited_by_count": row["cited_by_count"] or 0,
-                    "coupling_count": row["coupling_count"] or 0,
-                    "frontier_key": row["frontier_key"],
-                    "field_provenance": (
-                        field_provenance
-                        if isinstance(field_provenance, dict)
-                        else {}
-                    ),
-                }
-            )
-            # The vector lives in its own column, not in the metadata JSON.
-            vector = (
-                _stored_frontier_vector(row) if row["vector"] is not None and row["vector_model"] else None
-            )
-            if vector is not None:
-                candidate["specter2_embedding"] = vector.tolist()
-                candidate["specter2_model"] = row["vector_model"]
-                source = candidate["field_provenance"].get("vector") or [EMBEDDING_SOURCE_SEMANTIC_SCHOLAR]
-                candidate["specter2_source"] = source[0]
-            yield candidate
+                   field_provenance, vector, vector_model""",
+    )
+    for row in rows:
+        try:
+            candidate = json.loads(row["metadata"] or "{}")
+        except (TypeError, ValueError):
+            candidate = {}
+        if not isinstance(candidate, dict):
+            candidate = {}
+        try:
+            field_provenance = json.loads(row["field_provenance"] or "{}")
+        except (TypeError, ValueError):
+            field_provenance = {}
+        candidate.update(
+            {
+                "title": row["title"] or "",
+                "authors": row["authors"] or "",
+                "doi": row["doi"] or "",
+                "openalex_id": row["openalex_id"] or "",
+                "semantic_scholar_id": row["s2_id"] or "",
+                "year": row["year"],
+                "journal": row["venue"] or "",
+                "cited_by_count": row["cited_by_count"] or 0,
+                "coupling_count": row["coupling_count"] or 0,
+                "frontier_key": row["frontier_key"],
+                "field_provenance": (
+                    field_provenance if isinstance(field_provenance, dict) else {}
+                ),
+            }
+        )
+        # The vector lives in its own column, not in the metadata JSON.
+        vector = (
+            _stored_frontier_vector(row)
+            if row["vector"] is not None and row["vector_model"]
+            else None
+        )
+        if vector is not None:
+            candidate["specter2_embedding"] = vector.tolist()
+            candidate["specter2_model"] = row["vector_model"]
+            source = candidate["field_provenance"].get("vector") or [
+                EMBEDDING_SOURCE_SEMANTIC_SCHOLAR
+            ]
+            candidate["specter2_source"] = source[0]
+        yield candidate
 
 
 def load_frontier_candidates(
@@ -1142,19 +1123,37 @@ def live_frontier_keys(db: sqlite3.Connection) -> list[str]:
 LEAN_LEAD_FIELDS = ("frontier_key", "authors", "journal", "year")
 
 
-def build_lean_frontier_index(db: sqlite3.Connection) -> list[FrontierSearchRow]:
+def build_lean_frontier_index(
+    db: sqlite3.Connection, queries: Iterable[str] | None = None
+) -> list[FrontierSearchRow]:
     """Every live lead's prepared text and `LEAN_LEAD_FIELDS`, never the decoded lead.
 
-    Leads are decoded one at a time; `read_back_frontier_hits` turns the few
-    that a search returns into full leads again. Holding every decoded lead
-    plus its index cost the external lane +366 MB on a 9k-lead frontier
-    (task 111).
+    With ``queries``, a lead keeps only the words those queries ask for, so the
+    index answers these queries and no others.
+
+    Only the text and those fields are read, one lead at a time: SQLite takes
+    the abstract out of the metadata, so neither the rest of it nor the vector
+    is decoded. `read_back_frontier_hits` turns the few leads a search returns
+    into full leads again. Holding every decoded lead plus its index cost the
+    external lane +366 MB on a 9k-lead frontier (task 111).
     """
 
-    return build_frontier_search_index(
-        iter_frontier_candidates(db, live_frontier_keys(db)),
-        keep=LEAN_LEAD_FIELDS,
+    rows = _live_lead_rows(
+        db,
+        live_frontier_keys(db),
+        columns="""frontier_key, title, authors, venue AS journal, year,
+                   CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.abstract') END AS abstract""",
     )
+    leads = (
+        {**dict(row), "authors": row["authors"] or "", "journal": row["journal"] or ""}
+        for row in rows
+    )
+    vocabulary = (
+        None
+        if queries is None
+        else frozenset(chain.from_iterable(query_tokens(q)[1] for q in queries))
+    )
+    return build_frontier_search_index(leads, keep=LEAN_LEAD_FIELDS, vocabulary=vocabulary)
 
 
 def read_back_frontier_hits(
@@ -1196,28 +1195,15 @@ def search_frontier(
 ) -> list[dict[str, Any]]:
     """Pure local query over a preloaded frontier candidate list."""
 
-    from alma.core.scoring_math import (
-        prepare_query_match_candidate,
-        query_match_score_prepared,
-        query_tokens,
-    )
-
     normalized, tokens = query_tokens(query)
     matches: list[tuple[float, FrontierSearchRow]] = []
     for item in candidates:
-        if isinstance(item, FrontierSearchRow):
-            row = item
-        else:
-            title, strong, abstract, abstract_tokens = prepare_query_match_candidate(item)
-            row = FrontierSearchRow(item, title, strong, abstract, abstract_tokens)
-        score = query_match_score_prepared(
-            normalized,
-            tokens,
-            title_norm=row.title_norm,
-            strong_tokens=row.strong_tokens,
-            abstract_norm=row.abstract_norm,
-            abstract_tokens=row.abstract_tokens,
+        row = (
+            item
+            if isinstance(item, FrontierSearchRow)
+            else FrontierSearchRow(item, prepare_query_match_candidate(item))
         )
+        score = query_match_score_prepared(normalized, tokens, row.text)
         if score <= 0.0:
             continue
         matches.append((score, row))
