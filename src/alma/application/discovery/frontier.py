@@ -35,6 +35,9 @@ from alma.openalex.client import (
 
 DEFAULT_BUILD_LIMIT = 1500
 DEFAULT_EXPIRY_DAYS = 30
+#: Leads whose vector one build asks S2 for. About 1,300 new leads a day arrived
+#: on a library of 730 papers, so half of this keeps up and the rest clears a backlog.
+_VECTOR_LEADS_PER_BUILD = 3000
 #: Leads per S2 request, and all the vector step needs of an answer: about 16 KB
 #: a lead instead of 19, so 450 stay under S2's 10 MB per response.
 _VECTOR_FETCH_BATCH = 450
@@ -714,7 +717,7 @@ def upsert_frontier_candidates(
 def pending_vector_leads(
     db: sqlite3.Connection,
     *,
-    limit: int = DEFAULT_BUILD_LIMIT,
+    limit: int = _VECTOR_LEADS_PER_BUILD,
 ) -> list[tuple[str, list[str]]]:
     """The live leads S2 is asked about now, each with its lookup ids, best first.
 
@@ -784,7 +787,7 @@ def pending_vector_leads(
 def fill_frontier_vectors(
     db: sqlite3.Connection,
     *,
-    limit: int = DEFAULT_BUILD_LIMIT,
+    limit: int = _VECTOR_LEADS_PER_BUILD,
 ) -> FrontierBuildResult:
     """Ask S2 for the vectors of the leads that are due, one request at a time.
 

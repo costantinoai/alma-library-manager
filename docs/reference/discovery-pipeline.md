@@ -354,7 +354,7 @@ its answer (`last_error`) and the time of it (`terminal_at`), and S2 is asked
 again by the rule for stored papers (`services/s2_dispatch.py`). Finding the
 lead again does not restart that wait.
 
-**The vector queue.** One run asks S2 about up to 1,500 leads: live ones without
+**The vector queue.** One run asks S2 about up to 3,000 leads: live ones without
 a vector, with an id S2 takes, that S2 has not answered or whose answer is due
 again. The ids follow the rule for stored papers: S2 id and DOI, else PubMed,
 PMC or MAG id. The second one is asked only when S2 does not find the first. Two orders take turns, each sure of half the places: the works your
