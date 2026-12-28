@@ -21,7 +21,7 @@
   const S = globalThis.almaSettings;
   const SUI = globalThis.almaServersUI;
   const OB = globalThis.almaOutbox;
-  const NS = "http://www.w3.org/2000/svg";
+  const { clear, svg } = globalThis.almaDom;
   const STAR_PATH = "M12 2l3 6.5 7 .8-5.2 4.8L18.4 22 12 18.3 5.6 22l1.6-7.9L2 9.3l7-.8z";
 
   const RESTRICTED = /^(about:|moz-extension:|chrome:|chrome-extension:|view-source:|resource:|edge:|data:)/i;
@@ -42,8 +42,8 @@
   const $collLabel = el("coll-label"), $collRow = el("coll-row"), $collNew = el("coll-new");
   const $collChips = el("coll-chips");
 
-  // The save contract this popup speaks, the same number as content.js.
-  const CONTRACT = 2;
+  // The save contract this popup speaks (lib/contract.js).
+  const CONTRACT = globalThis.almaContract;
 
   let candidates = [], active = null, detected = null;
   let destination = "library", selectedRating = "add";
@@ -54,7 +54,8 @@
                            // save — Undo must go there, not to whatever server
                            // is active when the button is clicked (the same
                            // paper id can exist in another instance's DB)
-  let committed = false;
+  let committed = false;   // a save went through: the receipt and Undo are shown
+  let saving = false;      // a save is on its way to ALMa
   let resolving = false;   // fetching the title from the identifier for preview
   let collections = null;  // [{id,name,item_count}] from the server; null = unsupported/unknown → picker hidden
   let collectionSel = "";  // "" = none · a collection id · "__new__"
@@ -63,108 +64,84 @@
 
   const connected = () => !!(active && active.online);
 
-  // ---- DOM/SVG helpers (no innerHTML) ----
-  function clear(n) { while (n.firstChild) n.removeChild(n.firstChild); }
-  function svg(opts) {
-    const s = document.createElementNS(NS, "svg");
-    s.setAttribute("viewBox", opts.viewBox || "0 0 24 24");
-    s.setAttribute("fill", opts.fill || "none");
-    s.setAttribute("stroke", opts.stroke || "currentColor");
-    s.setAttribute("stroke-width", opts.sw || "2");
-    s.setAttribute("stroke-linecap", "round");
-    s.setAttribute("stroke-linejoin", "round");
-    if (opts.cls) s.setAttribute("class", opts.cls);
-    (opts.circles || []).forEach((c) => {
-      const e = document.createElementNS(NS, "circle");
-      e.setAttribute("cx", c[0]); e.setAttribute("cy", c[1]); e.setAttribute("r", c[2]);
-      s.appendChild(e);
-    });
-    (opts.paths || []).forEach((d) => {
-      const p = document.createElementNS(NS, "path");
-      p.setAttribute("d", d);
-      if (opts.pathFill) p.setAttribute("fill", opts.pathFill);
-      s.appendChild(p);
-    });
-    return s;
-  }
+  // Draw `n` filled stars out of five into `box`.
   function fillStars(box, n) {
     clear(box);
     for (let i = 1; i <= 5; i++) {
       const filled = i <= n;
       box.appendChild(svg({
         paths: [STAR_PATH], sw: "1.6", cls: filled ? "star-on" : "star-off",
-        fill: filled ? "currentColor" : "none", pathFill: filled ? "currentColor" : "none",
+        fill: filled ? "currentColor" : "none",
       }));
     }
-  }
-
-  function authHeaders(extra) {
-    const h = Object.assign({ "Content-Type": "application/json" }, extra || {});
-    if (active && active.apiKey) h["X-API-Key"] = active.apiKey;
-    return h;
   }
 
   // -------------------------------------------------------------------
   // Server probing + selection
   // -------------------------------------------------------------------
-  async function probeServers(autoFallback) {
-    const { servers, activeUrl } = await S.load();
-    const configured = servers.map((s) => ({ ...s, configured: true }));
-    const extras = S.WELL_KNOWN
-      .filter((u) => !servers.some((s) => s.url === u))
-      .map((u) => ({ url: u, apiKey: "", configured: false }));
-    candidates = configured.concat(extras);
+  // Find out which ALMa the popup talks to and whether it answers. The target
+  // stays the server the user selected, also when it is down: a save made then
+  // is queued for THAT instance and never lands in another running ALMa.
+  async function probeServers() {
+    let loaded;
+    try {
+      loaded = await S.loadCandidates();
+    } catch (err) {
+      // Without the saved servers there is no target to offer: say so.
+      setConnLabel("off", "no settings");
+      result("error", "Couldn't read the connector's settings: " + (err && err.message));
+      return;
+    }
+    candidates = loaded.candidates;
 
     const probes = candidates.map(async (c) => {
-      const r = await S.pingUrl(c.url, c.apiKey);
-      c.online = r.ok;
-      c.version = r.info && r.info.alma_version;
-      c.instance = (r.info && r.info.instance) || null;
+      await S.probe(c);
       // Remember which DB lives at this URL so an offline capture can be
-      // bound to the intended instance and verified at delivery time.
-      if (c.online && c.instance && OB) OB.recordIdentity(c.url, c.instance);
+      // bound to the intended instance and verified at delivery time. A
+      // failure to store it is logged; the popup works without it.
+      if (c.online && c.instance) {
+        await OB.recordIdentity(c.url, c.instance)
+          .catch((err) => console.error("ALMa connector: server identity not stored", err));
+      }
     });
 
     // Activate on the ACTIVE server's probe alone — don't hold the popup
     // hostage to another configured-but-down server's 1.5s ping timeout.
-    // autoFallback is the exception: picking a substitute needs the full
-    // online picture, so it waits for every probe.
-    const activeIdx = candidates.findIndex((c) => c.url === activeUrl);
-    if (autoFallback || activeIdx < 0) await Promise.all(probes);
-    else await probes[activeIdx];
-
-    let chosen = candidates.find((c) => c.url === activeUrl) || null;
-    if (autoFallback && (!chosen || !chosen.online)) {
-      chosen = candidates.find((c) => c.configured && c.online)
-        || candidates.find((c) => c.online) || chosen || candidates[0] || null;
-    } else if (!chosen) {
-      chosen = candidates[0] || null;
-    }
-    active = chosen;
+    // The active server is always one of the candidates (settings.load).
+    const target = candidates.find((c) => c.url === loaded.activeUrl);
+    await probes[candidates.indexOf(target)];
+    active = target;
     renderConn();
     refreshActionState();
     loadCollections();
 
-    // Late-landing probes refresh the dropdown dots when they complete (and
-    // may flip the active server online → the picker gets its list then).
+    // Late-landing probes refresh the dropdown dots when they complete.
     Promise.all(probes).then(() => {
       renderConn(); refreshActionState();
       if (collections === null && connected()) loadCollections();
-    }).catch(() => {});
+    });
   }
 
+  // The servers the dropdown lists: the saved ones, and a standard port only
+  // when an ALMa answers there.
   function visibleCandidates() {
     return candidates.filter((c) => c.configured || c.online);
   }
+  // Draw the connection pill (dot, short name, tooltip) and its dropdown.
   function renderConn() {
-    if (!active) { setConnLabel("off", "no server"); return; }
     setConnLabel(active.online ? "on" : "off", S.shortHost(active.url));
-    $conn.title = active.online
-      ? "Connected to " + active.url + (active.version ? " (ALMa " + active.version + ")" : "")
-      : "Not reachable at " + active.url + " — is ALMa running?";
+    if (active.online) {
+      $conn.title = "Connected to " + active.url + (active.version ? " (ALMa " + active.version + ")" : "");
+    } else if (active.keyRefused) {
+      // ALMa is up but does not accept us: the fix is the key, not starting it.
+      $conn.title = "ALMa at " + active.url + " refused the API key — set it in Servers";
+    } else {
+      $conn.title = "Not reachable at " + active.url + " — is ALMa running?";
+    }
     renderMenu();
   }
   function setConnLabel(state, label) { $conn.className = "conn is-" + state; $connLabel.textContent = label; }
+  // Draw the dropdown: one row per server, then the link to the Servers panel.
   function renderMenu() {
     clear($menu);
     visibleCandidates().forEach((c) => {
@@ -193,39 +170,50 @@
     manage.addEventListener("click", showSettings);
     $menu.appendChild(manage);
   }
+  // Open or close the dropdown (no argument: flip it).
   function toggleMenu(open) {
     menuOpen = open === undefined ? !menuOpen : open;
     $menu.hidden = !menuOpen;
     $conn.setAttribute("aria-expanded", String(menuOpen));
   }
+  // The user picked a server in the dropdown: it becomes the target at once,
+  // and the choice is saved so the next popup opens on it.
   async function selectServer(url) {
     const chosen = candidates.find((c) => c.url === url);
     if (!chosen) return;
     active = chosen;
-    if (!chosen.configured) chosen.configured = true;
+    chosen.configured = true; // a detected server is saved by picking it
     toggleMenu(false);
     renderConn();
     refreshActionState();
     loadCollections();
     refreshMembership();
-    try { await S.setActive(url); } catch (e) { /* best effort */ }
+    try {
+      await S.setActive(url);
+    } catch (err) {
+      result("error", "Couldn't remember this choice: " + (err && err.message));
+    }
   }
 
   // -------------------------------------------------------------------
   // Settings panel
   // -------------------------------------------------------------------
+  // Show the Servers panel over the paper. The server manager is built the
+  // first time and redrawn after that.
   function showSettings() {
     toggleMenu(false);
     $empty.classList.remove("show");
     $main.classList.add("hide");
     $settings.classList.remove("hide");
-    if (!managerCtl) managerCtl = SUI.mount($serverManager, { onActiveChange: () => { probeServers(false).then(refreshMembership); } });
+    if (!managerCtl) managerCtl = SUI.mount($serverManager, { onActiveChange: () => { probeServers().then(refreshMembership); } });
     else managerCtl.refresh();
   }
+  // Back to the paper (or the empty state), with the servers probed again
+  // because the panel may have changed them.
   function hideSettings() {
     $settings.classList.add("hide");
     if (mainView === "empty") $empty.classList.add("show"); else $main.classList.remove("hide");
-    probeServers(false).then(refreshMembership);
+    probeServers().then(refreshMembership);
   }
 
   // -------------------------------------------------------------------
@@ -383,7 +371,7 @@
     if (!connected()) { collections = null; collectionsState = "loading"; renderCollections(); return; }
     let next = null, state = "error";
     try {
-      const res = await fetch(active.url + "/api/v1/extension/collections", { headers: authHeaders() });
+      const res = await S.request(active, "/collections");
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data.collections)) { next = data.collections; state = "ready"; }
@@ -488,9 +476,8 @@
     if (needResolve) { resolving = true; renderPaper(detected); }
     let next = null;
     try {
-      const res = await fetch(active.url + "/api/v1/extension/lookup", {
-        method: "POST", headers: authHeaders(),
-        body: JSON.stringify({ doi: detected.doi || null, openalex_id: detected.openalexId || null, title: detected.title || null, year: detected.year || null, resolve: needResolve }),
+      const res = await S.request(active, "/lookup", {
+        body: { doi: detected.doi || null, openalex_id: detected.openalexId || null, title: detected.title || null, year: detected.year || null, resolve: needResolve },
       });
       next = res.ok ? await res.json() : null;
     } catch (e) { next = null; }
@@ -552,7 +539,7 @@
   function verbLabel() { return selectedRating === "love" ? "Love" : "Like"; }
   function updatePrimaryAction() {
     const isMember = !!(membership && membership.found && membership.in_library);
-    const later = !connected() && saveable() && !!OB && !!active;
+    const later = queueable();
     if (rateOnly()) $saveBtn.textContent = later ? verbLabel() + " for later" : verbLabel() + " in ALMa";
     else if (later) $saveBtn.textContent = "Save for later";
     else $saveBtn.textContent = isMember ? "Update" : "Save to ALMa";
@@ -564,36 +551,75 @@
   // -------------------------------------------------------------------
   // Selectors (no commit)
   // -------------------------------------------------------------------
+  // Like and Love rate a paper without saving it. That holds only when ALMa
+  // and the connector speak the same save contract: an older ALMa would save
+  // the paper, and a newer one refuses the request. On a mismatch only Add is
+  // offered. With ALMa down the contract cannot be read, so nothing is held back.
+  function rateOnlyOffered() {
+    return !connected() || active.contract === CONTRACT;
+  }
+  // Choose Add, Like or Love (a rating that is not offered becomes Add).
   function selectRating(r) {
+    if (r !== "add" && !rateOnlyOffered()) r = "add";
     selectedRating = r;
     $rating.querySelectorAll("button").forEach((b) => b.setAttribute("aria-pressed", String(b.getAttribute("data-rating") === r)));
     updatePrimaryAction();
   }
+  // Choose where Add puts the paper: the Library or the Reading list.
   function setDestination(d) {
     destination = d;
     $dest.querySelectorAll("button").forEach((b) => b.setAttribute("aria-pressed", String(b.getAttribute("data-dest") === d)));
   }
 
+  // The page gave something ALMa can find the paper by.
   function saveable() {
     return !!(detected && (detected.doi || detected.openalexId || (detected.title && detected.title.trim())));
   }
+  // There is a paper and a target, but the target does not accept a save now
+  // (down, or it refuses the API key): Save stores the capture for later.
+  function queueable() {
+    return !!active && !connected() && saveable();
+  }
+  // Work out, from the current state, whether Save can be pressed, what it
+  // reads, and the standing message under it. Called after every change of
+  // server, paper or membership.
   function refreshActionState() {
-    if (committed) return;
-    // When the target server is down we still let the user Save — it goes to
-    // the offline queue (bound to that server's instance) rather than failing.
-    const offlineQueueable = !connected() && saveable() && !!OB && !!active;
-    $saveBtn.disabled = !((connected() && saveable()) || offlineQueueable);
+    // A receipt is shown, or a save is on its way: leave both alone.
+    if (committed || saving) return;
+    // Still asking which ALMa answers: nothing to offer or report yet.
+    if (!active) { $saveBtn.disabled = true; return; }
+    $saveBtn.disabled = !saveable();
+    // Like and Love are switched off when the two sides do not speak the same
+    // contract, and a choice made before that was known falls back to Add.
+    const likeAndLove = rateOnlyOffered();
+    $rating.querySelectorAll('button:not([data-rating="add"])').forEach((b) => { b.disabled = !likeAndLove; });
+    if (!likeAndLove && rateOnly()) selectRating("add");
     updatePrimaryAction();
-    if (offlineQueueable) {
-      result("info", "ALMa at " + S.shortHost(active.url) + " is down — Save will queue this and sync when it's back.",
-        { link: { text: "Servers", action: showSettings } });
+
+    const host = S.shortHost(active.url);
+    const toServers = { standing: true, link: { text: "Servers", action: showSettings } };
+    if (queueable()) {
+      // The save cannot go through now, so it will be queued for this server.
+      result("info", active.keyRefused
+        ? "ALMa at " + host + " refused the API key. Save will queue this until the key is fixed in "
+        : "ALMa at " + host + " is down — Save will queue this and sync when it's back.", toServers);
     } else if (!connected()) {
-      if (detected) result("error",
-        active ? "Can't reach ALMa at " + S.shortHost(active.url) + ". Pick a running server in " : "No ALMa server reachable. Open ",
-        { link: { text: "Servers", action: showSettings } });
+      // No target that answers and nothing to queue.
+      if (detected) {
+        result("error", active.keyRefused
+          ? "ALMa at " + host + " refused the API key. Fix it in "
+          : "Can't reach ALMa at " + host + ". Pick a running server in ", toServers);
+      }
     } else if (detected && !saveable()) {
-      result("info", "No DOI, identifier, or title found — open the paper's article page and try again.");
-    } else {
+      result("info", "No DOI, identifier, or title found — open the paper's article page and try again.", { standing: true });
+    } else if (!likeAndLove) {
+      // Say which side to update. Anything but a newer ALMa is an older one.
+      result("info", active.contract > CONTRACT
+        ? "This connector is older than ALMa at " + host + ", so Like and Love are off until Firefox updates it. Add works."
+        : "ALMa at " + host + " is older than this connector, so Like and Love are off: there they would save the paper. Add works; update ALMa to rate without saving.",
+        { standing: true });
+    } else if (resultIsStanding) {
+      // Nothing to report any more; a receipt or a notice stays.
       hideResult();
     }
   }
@@ -602,16 +628,24 @@
   // queued for, verified by /ping identity (see lib/outbox.js). Best-effort;
   // surfaces a brief result only when something actually changed.
   async function flushOutbox() {
-    if (!OB) return;
-    if ((await OB.count()) === 0) return;
     let summary;
     try {
+      if ((await OB.count()) === 0) return;
       summary = await OB.flushVia(S);
-    } catch (e) { return; }
+    } catch (err) {
+      if (!committed) result("error", "Couldn't sync the offline queue: " + (err && err.message));
+      return;
+    }
     if (committed) return;
+    const papers = (n) => n + (n === 1 ? " queued paper" : " queued papers");
     if (summary.delivered > 0) {
-      result("success", "Synced " + summary.delivered + " queued " + (summary.delivered === 1 ? "paper" : "papers") +
+      result("success", "Synced " + papers(summary.delivered) +
         (summary.remaining ? " · " + summary.remaining + " still waiting" : ""));
+    } else if (summary.rejected > 0) {
+      // ALMa answered that these can never be saved as they are: they are
+      // held, and the Servers panel shows the reason for each.
+      result("error", "ALMa refused " + papers(summary.rejected) + " — see why in ",
+        { link: { text: "Servers", action: showSettings } });
     } else if (summary.conflicts > 0) {
       result("info", summary.conflicts + (summary.conflicts === 1 ? " queued capture is" : " queued captures are") +
         " for a different database than the one now at this address — held until the right one is back.");
@@ -621,15 +655,18 @@
   // -------------------------------------------------------------------
   // Commit / Undo
   // -------------------------------------------------------------------
+  // Lock or unlock the rating, destination and collection choices.
   function setSelectorsDisabled(d) {
     document.querySelectorAll("#rating button, #dest button, #coll-chips button").forEach((b) => (b.disabled = d));
     $collNew.disabled = d;
   }
+  // A save went through: lock the choices and offer Undo and Done.
   function enterCommitted() {
     committed = true; setSelectorsDisabled(true);
     $commitPre.classList.add("hide"); $commitPost.classList.remove("hide");
     $undoBtn.disabled = false;
   }
+  // The save was undone: back to the choices and the Save button.
   function exitCommitted() {
     committed = false; setSelectorsDisabled(false);
     $commitPost.classList.add("hide"); $commitPre.classList.remove("hide");
@@ -639,6 +676,7 @@
     refreshActionState();
   }
 
+  // The save request: the choices, the contract, and what the page gave.
   function buildBody() {
     const coll = collectionChoice();
     return {
@@ -657,12 +695,19 @@
   // to the active server URL + its last-known identity, so it can only ever be
   // delivered to the database it was meant for — never another instance.
   async function queueForLater(body, afterDrop) {
-    const targetUrl = active ? active.url : "";
-    if (!OB || !targetUrl) { result("error", "No target server selected to queue for."); $saveBtn.disabled = false; return; }
-    const r = await OB.enqueue(targetUrl, body);
-    if (r.full) { result("error", "Offline queue is full (" + OB.MAX_ITEMS + "). Open ALMa to sync first."); $saveBtn.disabled = false; return; }
+    const targetUrl = active.url;
+    let queued;
+    try {
+      queued = await OB.enqueue(targetUrl, body);
+    } catch (err) {
+      // Not stored: say so, never "Queued".
+      result("error", "Couldn't store this capture for later: " + (err && err.message));
+      $saveBtn.disabled = false;
+      return;
+    }
+    if (queued.full) { result("error", "Offline queue is full (" + OB.MAX_ITEMS + "). Open ALMa to sync first."); $saveBtn.disabled = false; return; }
     const n = await OB.count();
-    undoToken = { __queued: { id: r.item.id, url: targetUrl } };
+    undoToken = { __queued: { id: queued.item.id, url: targetUrl } };
     result("info",
       (afterDrop ? "Connection lost — queued for " : "Queued for ") + S.shortHost(targetUrl) +
       " · syncs when that ALMa is back" + (n > 1 ? " · " + n + " waiting" : ""),
@@ -670,12 +715,36 @@
     enterCommitted();
   }
 
+  // What ALMa did with a save, as one line: where it went (or that it only
+  // rated), the stars, the collection it was filed in, and on which server.
+  function receiptText(body, data) {
+    const stars = data.rating ? " · " + data.rating + "★" : "";
+    // Name the filing in the receipt so the save's full effect is visible.
+    let filed = "";
+    if (body.collection_name) filed = " · in “" + body.collection_name + "”";
+    else if (body.collection_id && Array.isArray(collections)) {
+      const c = collections.find((x) => x.id === body.collection_id);
+      if (c) filed = " · in “" + c.name + "”";
+    }
+    const where = data.status === "library" ? "Saved to " + destLabel(data.destination || destination) : verbLabel() + "d, not saved";
+    return where + stars + filed + " on " + S.shortHost(active.url);
+  }
+
+  // What to say when ALMa refuses a save and gives no reason of its own.
+  const REFUSAL_FALLBACK = {
+    400: "Invalid request.",
+    422: "Couldn't identify this paper. Try its article page.",
+  };
+
+  // The Save button. With ALMa down the capture is queued; otherwise it is
+  // sent, and the answer becomes a receipt with Undo, or an error that leaves
+  // the button usable.
   async function save() {
-    if (!saveable() || committed) return;
+    if (!saveable() || committed || saving) return;
     // "New collection…" chosen but unnamed → block loudly rather than
     // silently saving without the filing the user asked for.
     if (!$collRow.hidden && collectionSel === "__new__" && !$collNew.value.trim()) {
-      result("error", "Name the new collection (or pick “No collection”) before saving.");
+      result("error", "Name the new collection, or unselect it, before saving.");
       $collNew.focus();
       return;
     }
@@ -683,43 +752,54 @@
     // Server down → queue it (bound to the intended instance) instead of
     // failing. The user clicked "Save for later".
     if (!connected()) { return queueForLater(body, false); }
+
+    saving = true;
     $saveBtn.disabled = true;
     result("loading", (rateOnly() ? "Rating" : "Saving to " + destLabel(destination)) + " on " + S.shortHost(active.url) + "…");
+    let res;
     try {
-      const res = await fetch(active.url + "/api/v1/extension/save", { method: "POST", headers: authHeaders(), body: JSON.stringify(body) });
-      let data = {}; try { data = await res.json(); } catch (e) { /* ignore */ }
-      if (res.ok) {
-        undoToken = data.undo || null;
-        undoTarget = { url: active.url, apiKey: active.apiKey || "" };
-        const rating = data.rating ? data.rating + "★" : "";
-        // Name the filing in the receipt so the save's full effect is visible.
-        let collNote = "";
-        if (body.collection_name) collNote = " · in “" + body.collection_name + "”";
-        else if (body.collection_id && Array.isArray(collections)) {
-          const c = collections.find((x) => x.id === body.collection_id);
-          if (c) collNote = " · in “" + c.name + "”";
-        }
-        const receipt = data.status === "library" ? "Saved to " + destLabel(data.destination || destination) : verbLabel() + "d, not saved";
-        result("success", receipt + (rating ? " · " + rating : "") + collNote + " on " + S.shortHost(active.url),
-          { title: data.title || detected.title || "", link: { text: "Open ALMa", href: active.url + "/" } });
-        enterCommitted();
-        loadCollections(); // a just-created collection should be in the list on Undo/next render
-      } else if (res.status === 422) { result("error", (data && data.detail) || "Couldn't identify this paper. Try its article page."); $saveBtn.disabled = false; }
-      else if (res.status === 400) { result("error", (data && data.detail) || "Invalid request."); $saveBtn.disabled = false; }
-      else { result("error", "ALMa returned an error (" + res.status + "). Try again."); $saveBtn.disabled = false; }
+      res = await S.request(active, "/save", { body });
     } catch (e) {
       // Network dropped mid-save → don't lose it: queue, bound to this server.
+      saving = false;
       active.online = false; renderConn();
       await queueForLater(body, true);
+      return;
     }
+    saving = false;
+
+    if (!res.ok) {
+      // Refused: show ALMa's own reason when it gives one.
+      const reason = await S.refusalReason(res);
+      result("error", reason || REFUSAL_FALLBACK[res.status] || "ALMa returned an error (" + res.status + "). Try again.");
+      $saveBtn.disabled = false;
+      return;
+    }
+
+    let data = {};
+    try { data = await res.json(); } catch (e) { /* saved; the receipt has fewer details */ }
+    undoToken = data.undo || null;
+    undoTarget = { url: active.url, apiKey: active.apiKey || "" };
+    result("success", receiptText(body, data),
+      { title: data.title || detected.title || "", link: { text: "Open ALMa", href: active.url + "/" } });
+    enterCommitted();
+    loadCollections(); // a just-created collection should be in the list on Undo/next render
   }
 
+  // The Undo button: take a queued capture back out of the queue, or ask the
+  // server that performed the save to reverse it.
   async function undo() {
     if (!undoToken) return;
+    $undoBtn.disabled = true;
     // A just-queued (offline) capture — "Undo" pulls it back out of the queue.
     if (undoToken.__queued) {
-      $undoBtn.disabled = true;
-      try { if (OB) await OB.remove(undoToken.__queued.id, undoToken.__queued.url); } catch (e) { /* ignore */ }
+      try {
+        await OB.remove(undoToken.__queued.id, undoToken.__queued.url);
+      } catch (err) {
+        result("error", "Couldn't remove it from the offline queue: " + (err && err.message));
+        $undoBtn.disabled = false;
+        return;
+      }
       undoToken = null; exitCommitted();
       result("info", "Removed from the offline queue.");
       return;
@@ -727,14 +807,10 @@
     // Undo goes to the server that performed the save (pinned at save time),
     // NOT the currently active one — switching the pill must never point an
     // Undo at a different instance's database.
-    const target = undoTarget || active;
-    if (!target) { result("error", "Couldn't undo — no server."); return; }
-    $undoBtn.disabled = true;
+    const target = undoTarget;
     result("loading", "Undoing…");
-    const headers = { "Content-Type": "application/json" };
-    if (target.apiKey) headers["X-API-Key"] = target.apiKey;
     try {
-      const res = await fetch(target.url + "/api/v1/extension/undo", { method: "POST", headers, body: JSON.stringify(undoToken) });
+      const res = await S.request(target, "/undo", { body: undoToken });
       if (res.ok) {
         undoToken = null; undoTarget = null;
         exitCommitted();
@@ -747,14 +823,25 @@
   // -------------------------------------------------------------------
   // Result strip
   // -------------------------------------------------------------------
+  // The icon of a message: spinner, tick, "i" or "!".
   function resultIcon(kind) {
     if (kind === "loading") return svg({ cls: "spin", paths: ["M21 12a9 9 0 1 1-6.2-8.5"] });
     if (kind === "success") return svg({ sw: "2.2", paths: ["M20 6 9 17l-5-5"] });
     if (kind === "info") return svg({ circles: [[12, 12, 9]], paths: ["M12 16v-4", "M12 8h.01"] });
     return svg({ circles: [[12, 12, 9]], paths: ["M12 8v5", "M12 16h.01"] });
   }
+  // The strip under the buttons shows one message at a time, of two kinds.
+  // A STANDING message describes the current state (ALMa is down, the page
+  // has no identifier): `refreshActionState` sets it and removes it when the
+  // state changes. Any other message reports something that just happened
+  // (Saved, Undone, Synced, an error) and stays until the next message, so a
+  // later state check cannot wipe it.
+  //   kind  "loading" | "success" | "info" | "error"
+  //   opts  { standing, title, link: { text, href | action } }
+  let resultIsStanding = false;
   function result(kind, text, opts) {
     opts = opts || {};
+    resultIsStanding = !!opts.standing;
     $result.className = "result show is-" + kind;
     clear($result);
     $result.appendChild(resultIcon(kind));
@@ -772,7 +859,7 @@
     box.appendChild(sub);
     $result.appendChild(box);
   }
-  function hideResult() { $result.className = "result"; clear($result); }
+  function hideResult() { resultIsStanding = false; $result.className = "result"; clear($result); }
 
   // -------------------------------------------------------------------
   // Helpers
@@ -818,11 +905,9 @@
   async function init() {
     renderRatingStars();
     wire();
-    // probe WITHOUT auto-fallback: the active target stays the server the user
-    // selected, even if it's down (so an offline Save queues for THAT instance
-    // instead of silently retargeting to another running ALMa). Then drain any
-    // queued captures for whatever's reachable.
-    probeServers(false).then(() => { refreshMembership(); flushOutbox(); });
+    // Ask which ALMa answers while the page is being read, then look the
+    // paper up there and drain any queued captures for whatever's reachable.
+    probeServers().then(() => { refreshMembership(); flushOutbox(); });
 
     let tab;
     try { const tabs = await api.tabs.query({ active: true, currentWindow: true }); tab = tabs && tabs[0]; }
@@ -841,8 +926,6 @@
     renderPaper(detected);
     refreshMembership();
   }
-
-  globalThis.__alma = { renderPaper, renderRatingStars, applyMembership, result, toggleMenu };
 
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
   else init();

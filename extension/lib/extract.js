@@ -173,167 +173,141 @@
   }
 
   // ---- Main page extractor -------------------------------------------
-  // `doc` is a Document (or test stub), `url` the page URL.
+  // Which meta tags give which field, in order of preference: the first tag
+  // of a list that the page carries wins. Highwire (`citation_*`) comes first
+  // because publishers write it for exactly this purpose; Dublin Core, PRISM,
+  // EPrints and bepress follow; Open Graph and plain `description` are the
+  // last resort (written for link previews, not for citations).
+  const META_KEYS = {
+    doi: ["citation_doi", "bepress_citation_doi", "dc.identifier.doi", "prism.doi", "prism:doi", "doi"],
+    // dc.identifier sometimes carries "doi:10.x" among other ids.
+    looseDoi: ["dc.identifier", "dc.identifier.doi"],
+    arxivId: ["citation_arxiv_id"],
+    openalexId: ["citation_openalex_id"], // rare
+    title: [
+      "citation_title", "dc.title", "prism.title", "eprints.title",
+      "bepress_citation_title", "og:title", "twitter:title",
+    ],
+    // One tag per author (citation_author and dc.creator repeat) ...
+    authorEach: ["citation_author", "bepress_citation_author", "dc.creator", "dc.contributor"],
+    // ... or all authors in one tag, separated by ';' or ','.
+    authorsJoined: ["citation_authors", "authors"],
+    date: [
+      "citation_publication_date", "citation_date", "citation_cover_date",
+      "citation_online_date", "prism.publicationdate", "prism.coverdate",
+      "dc.date", "dc.date.issued", "citation_year", "article:published_time",
+    ],
+    journal: [
+      "citation_journal_title", "prism.publicationname", "citation_conference_title",
+      "citation_inbook_title", "dc.source", "og:site_name",
+    ],
+    abstract: [
+      "citation_abstract", "dc.description", "prism.teaser",
+      "eprints.abstract", "og:description", "description",
+    ],
+    pdfUrl: ["citation_pdf_url"],
+  };
+  // How much of the visible page text is searched for a DOI when nothing else
+  // gave one: the start of the page, where an article states its own DOI; a
+  // DOI further down is more likely one of its references.
+  const BODY_SCAN_CHARS = 20000;
+
+  // The DOI the page declares in its citation meta tags, with the label of
+  // the kind of tag that gave it ({ doi: "", via: "" } when none does).
+  function doiFromMeta(meta) {
+    const declared = cleanDoi(firstMeta(meta, META_KEYS.doi));
+    if (declared) return { doi: declared, via: "citation meta" };
+    for (const value of allMeta(meta, META_KEYS.looseDoi)) {
+      const found = firstDoiInText(value);
+      if (found) return { doi: found, via: "dc.identifier" };
+    }
+    return { doi: "", via: "" };
+  }
+
+  // The DOI read from the page body, tried last: a doi.org link first, then
+  // the start of the visible text. Same return shape as doiFromMeta.
+  function doiFromBody(doc) {
+    try {
+      for (const a of doc.querySelectorAll('a[href*="doi.org/10."]')) {
+        const linked = doiFromUrl(a.getAttribute("href") || "");
+        if (linked) return { doi: linked, via: "doi.org link" };
+      }
+    } catch (e) {
+      /* no DOM links */
+    }
+    let bodyText = "";
+    try {
+      bodyText = (doc.body && doc.body.innerText) || "";
+    } catch (e) {
+      /* ignore */
+    }
+    const written = firstDoiInText(bodyText.slice(0, BODY_SCAN_CHARS));
+    return written ? { doi: written, via: "page text" } : { doi: "", via: "" };
+  }
+
+  // The page title, used when no citation tag gives the paper's title.
+  function pageTitle(doc) {
+    try {
+      return (doc.title || "").trim();
+    } catch (e) {
+      return "";
+    }
+  }
+
+  // Read one page: `doc` is a Document (or a test stub), `url` its address.
+  // Returns the identifiers and the citation fields found, each "" (or null
+  // for the year) when the page does not give it, and `detectedVia`, the
+  // labels of what identified the paper, for the popup's "Detected via …".
   function extractFromDocument(doc, url) {
     const meta = harvestMeta(doc);
     const detectedVia = [];
 
-    // -- DOI (highest value) --
-    let doi = cleanDoi(
-      firstMeta(meta, [
-        "citation_doi",
-        "bepress_citation_doi",
-        "dc.identifier.doi",
-        "prism.doi",
-        "prism:doi",
-        "doi",
-      ])
-    );
-    if (doi) detectedVia.push("citation meta");
-
-    // dc.identifier sometimes carries "doi:10.x" among other ids.
-    if (!doi) {
-      for (const v of allMeta(meta, ["dc.identifier", "dc.identifier.doi"])) {
-        const d = firstDoiInText(v);
-        if (d) {
-          doi = d;
-          detectedVia.push("dc.identifier");
-          break;
-        }
-      }
-    }
+    // The DOI is the high-value output. Sources in order of trust: the
+    // citation meta tags, the page URL, the arXiv id, then the page body.
+    const fromMeta = doiFromMeta(meta);
+    let doi = fromMeta.doi;
+    if (fromMeta.via) detectedVia.push(fromMeta.via);
 
     // arXiv id (also gives us a DOI if we don't have one).
-    let arxivId = firstMeta(meta, ["citation_arxiv_id"]) || arxivIdFromUrl(url);
+    const arxivId = firstMeta(meta, META_KEYS.arxivId) || arxivIdFromUrl(url);
     if (arxivId) detectedVia.push("arXiv id");
 
     if (!doi) {
-      const urlDoi = doiFromUrl(url);
-      if (urlDoi) {
-        doi = urlDoi;
-        detectedVia.push("page URL");
-      }
+      doi = doiFromUrl(url);
+      if (doi) detectedVia.push("page URL");
     }
-
     if (!doi && arxivId) {
       doi = arxivToDoi(arxivId);
     }
-
-    // doi.org links, then a bounded scan of body text.
     if (!doi) {
-      try {
-        const links = doc.querySelectorAll('a[href*="doi.org/10."]');
-        for (const a of links) {
-          const d = doiFromUrl(a.getAttribute("href") || "");
-          if (d) {
-            doi = d;
-            detectedVia.push("doi.org link");
-            break;
-          }
-        }
-      } catch (e) {
-        /* no DOM links */
-      }
-    }
-    if (!doi) {
-      let bodyText = "";
-      try {
-        bodyText = (doc.body && doc.body.innerText) || "";
-      } catch (e) {
-        /* ignore */
-      }
-      const d = firstDoiInText(bodyText.slice(0, 20000));
-      if (d) {
-        doi = d;
-        detectedVia.push("page text");
-      }
+      const fromBody = doiFromBody(doc);
+      doi = fromBody.doi;
+      if (fromBody.via) detectedVia.push(fromBody.via);
     }
 
-    // -- Title --
-    let title = firstMeta(meta, [
-      "citation_title",
-      "dc.title",
-      "prism.title",
-      "eprints.title",
-      "bepress_citation_title",
-      "og:title",
-      "twitter:title",
-    ]);
-    if (!title) {
-      try {
-        title = (doc.title || "").trim();
-      } catch (e) {
-        title = "";
-      }
-    }
+    // The citation fields: the fallback for a page without a usable DOI.
+    const title = firstMeta(meta, META_KEYS.title) || pageTitle(doc);
+    const authorList = allMeta(meta, META_KEYS.authorEach);
+    const authors = authorList.length
+      ? authorList.join(", ")
+      : firstMeta(meta, META_KEYS.authorsJoined);
 
-    // -- Authors (citation_author repeats; dc.creator repeats) --
-    let authorList = allMeta(meta, [
-      "citation_author",
-      "bepress_citation_author",
-      "dc.creator",
-      "dc.contributor",
-    ]);
-    let authors = "";
-    if (authorList.length) {
-      authors = authorList.join(", ");
-    } else {
-      // Single-field variants use ';' or ',' separators.
-      authors = firstMeta(meta, ["citation_authors", "authors"]);
-    }
-
-    // -- Year --
-    const year = yearFromString(
-      firstMeta(meta, [
-        "citation_publication_date",
-        "citation_date",
-        "citation_cover_date",
-        "citation_online_date",
-        "prism.publicationdate",
-        "prism.coverdate",
-        "dc.date",
-        "dc.date.issued",
-        "citation_year",
-        "article:published_time",
-      ])
-    );
-
-    // -- Journal / venue --
-    const journal = firstMeta(meta, [
-      "citation_journal_title",
-      "prism.publicationname",
-      "citation_conference_title",
-      "citation_inbook_title",
-      "dc.source",
-      "og:site_name",
-    ]);
-
-    // -- Abstract --
-    const abstract = firstMeta(meta, [
-      "citation_abstract",
-      "dc.description",
-      "prism.teaser",
-      "eprints.abstract",
-      "og:description",
-      "description",
-    ]);
-
-    const openalexId = firstMeta(meta, ["citation_openalex_id"]); // rare
-
+    // The tab shows a PDF: by its address, because the page names this very
+    // address as its PDF, or because the PDF viewer is what is open.
     const isPdf =
       looksLikePdfUrl(url) ||
-      (firstMeta(meta, ["citation_pdf_url"]) === url) ||
+      firstMeta(meta, META_KEYS.pdfUrl) === url ||
       isPdfViewer(doc);
 
     return {
-      doi: doi || "",
-      arxivId: arxivId || "",
-      openalexId: openalexId || "",
-      title: title || "",
-      authors: authors || "",
-      year: year,
-      journal: journal || "",
-      abstract: abstract || "",
+      doi: doi,
+      arxivId: arxivId,
+      openalexId: firstMeta(meta, META_KEYS.openalexId),
+      title: title,
+      authors: authors,
+      year: yearFromString(firstMeta(meta, META_KEYS.date)),
+      journal: firstMeta(meta, META_KEYS.journal),
+      abstract: firstMeta(meta, META_KEYS.abstract),
       url: url || "",
       isPdf: !!isPdf,
       // What we managed to read; useful for the popup's "Detected via …".

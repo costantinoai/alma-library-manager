@@ -12,6 +12,7 @@
     "preview": "vite preview",
     "test": "vitest run",
     "test:watch": "vitest",
+    "e2e:connector": "node e2e/connector-popup.spec.mjs",
     "e2e:home": "node e2e/home-desk.spec.mjs",
     "e2e:pdf": "node e2e/pdf-reader.spec.mjs",
     "e2e:pdf-local": "node e2e/pdf-local-and-imports.spec.mjs",
