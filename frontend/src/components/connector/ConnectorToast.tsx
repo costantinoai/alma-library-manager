@@ -8,8 +8,8 @@ import type { ConnectorNotice } from '@/lib/connector'
  * longer speak the same save-contract. A healthy connector is silent, so this
  * card always means "something needs updating".
  *
- * It mirrors the app's standard toast chrome (warm `alma-chrome` surface, gold
- * left-edge ribbon, `shadow-paper-lg`). The mark is a small gold chip with a
+ * It mirrors the app's standard toast chrome (`surface-1` card, a strong
+ * left edge, `shadow-paper-lg`). The mark is a small gold chip with a
  * single entrance pulse — emphasis without dropping a saturated alarm colour
  * into a warm card (per the surface-contrast discipline). Built via
  * `sonner.custom` so we own the layout while reusing the Toaster's stacking,

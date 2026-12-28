@@ -50,8 +50,8 @@ export function readConnectorMarker(doc: Document = document): ConnectorMarker |
   const el = doc.documentElement
   const version = el?.dataset?.almaConnector
   if (!version) return null
-  const contract = Number.parseInt(el.dataset.almaConnectorContract ?? '', 10)
-  return { version, contract: Number.isFinite(contract) ? contract : NaN }
+  // NaN when the attribute is missing or not a number: decideConnectorNotice reads it as unknown.
+  return { version, contract: Number.parseInt(el.dataset.almaConnectorContract ?? '', 10) }
 }
 
 /**

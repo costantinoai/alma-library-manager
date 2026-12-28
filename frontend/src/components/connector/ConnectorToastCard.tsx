@@ -54,15 +54,14 @@ export function ConnectorToastCard({
           </span>
         </div>
         <p className="mt-1 text-xs leading-relaxed text-slate-500">{copy.body}</p>
-        <Button variant="outline" size="xs"
-          onClick={onClose}
-          className="mt-2.5"
-        >
+        <Button variant="outline" size="xs" onClick={onClose} className="mt-2.5">
           Got it
         </Button>
       </div>
 
-      <Button variant="ghost" size="icon-xs" 
+      <Button
+        variant="ghost"
+        size="icon-xs"
         aria-label="Dismiss"
         onClick={onClose}
         className="absolute right-2 top-2"
