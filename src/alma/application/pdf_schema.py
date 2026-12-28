@@ -9,8 +9,8 @@ the file store, verification and serving; it knows no provider.
 Sources are contributed by plugins that declare the ``pdf_source`` capability
 (``alma.plugins``). A source does network work only — it never touches the
 database — and returns ``PdfCandidate`` rows the core then downloads,
-validates and verifies. Open sources (``tier="open"``) always run before
-shadow-library sources (``tier="shadow"``).
+validates and verifies. Open sources (``tier="open"``) always run before the
+ones that are only a last resort (``tier="fallback"``).
 
 Everything here is plain data + one Protocol: no transport, no DB.
 """
@@ -27,10 +27,10 @@ if TYPE_CHECKING:
 
     from alma.core.http_sources import SourceHttpClient
 
-SourceTier = Literal["open", "shadow"]
+SourceTier = Literal["open", "fallback"]
 
-#: Run order across tiers: every open source is tried before any shadow one.
-TIER_ORDER: dict[str, int] = {"open": 0, "shadow": 1}
+#: Run order across tiers: every open source is tried before any fallback.
+TIER_ORDER: dict[str, int] = {"open": 0, "fallback": 1}
 
 
 class Origin(StrEnum):
@@ -117,8 +117,8 @@ class PdfCandidate:
     transport: SourceHttpClient | None = None
     opener: Callable[[], requests.Response] | None = None
     #: Lower-case phrases that, in a landing page's <title>, mean this source
-    #: does not have the paper (Sci-Hub: "not available through sci-hub"), so
-    #: the attempt reads "does not have it" rather than "no PDF on the page".
+    #: does not have the paper ("not available here"), so the attempt reads
+    #: "does not have it" rather than "no PDF on the page".
     absent_titles: tuple[str, ...] = ()
     #: Whether the landing-page hop may follow plain ``<a href="….pdf">``
     #: anchors. A mirror page's anchors are its advertising; its PDF is in the

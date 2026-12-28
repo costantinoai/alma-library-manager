@@ -9,8 +9,7 @@ plugins/
 ├── configs.py        # strict shared config base
 ├── registry.py       # explicit catalogue
 ├── slack/            # send + receive; one Slack transport
-├── open_access/      # PDF sources
-└── shadow_libraries/ # PDF sources
+└── open_access/      # PDF sources
 ```
 
 Each integration package owns its Pydantic config model, masked read/write

@@ -142,9 +142,10 @@ def absolute_url(raw: str, base_url: str) -> str:
 def _viewer_target(url: str) -> str:
     """The PDF a pdf.js viewer URL displays (``…/viewer.html?file=<url>``), else ``""``.
 
-    Repositories and Anna's Archive wrap their PDF in Mozilla's pdf.js viewer;
+    Some repositories wrap their PDF in Mozilla's pdf.js viewer;
     the viewer page itself is HTML, the file it opens is the PDF.
     """
+
     if not url:
         return ""
     parts = urlsplit(url)

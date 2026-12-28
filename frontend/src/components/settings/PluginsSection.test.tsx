@@ -138,12 +138,12 @@ describe('PluginsSection', () => {
   it('shows what a plugin sends, and to whom, under its switch while it is still off', async () => {
     const notice = 'ALMa sends the paper\'s DOI to each mirror; every site sees your IP address.'
     listPlugins.mockResolvedValue([
-      plugin({ id: 'shadow_libraries', display_name: 'Shadow libraries', notice }),
+      plugin({ id: 'example_source', display_name: 'Example source', notice }),
     ])
     renderCatalogue()
 
     const warning = await screen.findByText(notice)
-    const toggle = screen.getByLabelText('Switch on Shadow libraries')
+    const toggle = screen.getByLabelText('Switch on Example source')
     // Always visible (not a tooltip), and placed after the switch in reading order.
     expect(warning).toBeVisible()
     expect(toggle.compareDocumentPosition(warning) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()

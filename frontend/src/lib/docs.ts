@@ -3,7 +3,7 @@ export const DOCS_BASE_URL = 'https://costantinoai.github.io/alma-library-manage
 
 /**
  * A link target for help copy: absolute URLs pass through, a docs-relative
- * path (`/user-guide/reading-pdfs/#shadow-libraries`, as the backend's
+ * path (`/user-guide/reading-pdfs/#on-your-phone`, as the backend's
  * plugin manifests write them) resolves against the documentation site.
  */
 export function docsUrl(pathOrUrl: string): string {

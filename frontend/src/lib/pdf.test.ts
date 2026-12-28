@@ -61,17 +61,17 @@ describe('PDF vocabulary', () => {
       'Unpaywall: needs a contact email',
     )
     expect(describeAttempt(attempt('skipped'))).toBe('Unpaywall: not set up')
-    expect(pdfSourceLabel('scihub')).toBe('Sci-Hub')
+    expect(pdfSourceLabel('pmc')).toBe('PubMed Central')
     expect(pdfSourceLabel(null)).toBe('your upload')
 
     // A source that tried several mirrors lists what each said; one place does not.
     const mirrors = attempt(
       'blocked',
-      "sci-net.xyz: Sent to the site's home page — it does not have this paper; sci-hub.ru: Bot check page",
+      "repo-a.example: Sent to the site's home page — it does not have this paper; repo-b.example: Bot check page",
     )
     expect(attemptPlaces(mirrors)).toEqual([
-      "sci-net.xyz: Sent to the site's home page — it does not have this paper",
-      'sci-hub.ru: Bot check page',
+      "repo-a.example: Sent to the site's home page — it does not have this paper",
+      'repo-b.example: Bot check page',
     ])
     expect(attemptPlaces(attempt('not_pdf', 'Page advertises no PDF'))).toEqual([])
     expect(attemptPlaces(attempt('skipped', 'a; b'))).toEqual([])

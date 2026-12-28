@@ -673,7 +673,7 @@ def job_call_summary(conn: sqlite3.Connection, job_id: str) -> list[dict[str, An
 #: to a built-in provider (``http_sources.BUILT_IN_SOURCES``) all failed to
 #: connect (no answer at all) and were all sent in the last
 #: ``EGRESS_DOWN_WINDOW``. Calls of plugins and SDK clients are left out: a
-#: plugin may try hosts that are often blocked (Sci-Hub mirrors), and their
+#: plugin may try hosts that are often blocked, and their
 #: failures say nothing about whether ALMa reaches its providers. Five calls
 #: keep one dropped connection from turning it red; fifteen minutes keep an
 #: outage that has ended from reading as current when ALMa makes no call for a

@@ -332,10 +332,9 @@ ALMA_TRUSTED_EGRESS_PROXY=http://proxy:3128
 ```
 
 This one variable decides how every source leaves ALMa (OpenAlex, Semantic
-Scholar, Crossref, arXiv and the others, the PDF and publisher fetches, the
-shadow-library mirrors). Set, every source goes through the proxy. The guarded
-fetches (PDF, publisher and shadow-library sources) then skip the local DNS
-lookup, IP pin and peer check, because the proxy does those; literal private IP
+Scholar, Crossref, arXiv and the others, the PDF and publisher fetches). Set,
+every source goes through the proxy. The guarded fetches (PDF and publisher
+sources) then skip the local DNS lookup, IP pin and peer check, because the proxy does those; literal private IP
 addresses are still refused, and a guarded request that would not go through
 the proxy is refused, never sent directly. Unset, every source connects
 directly and every guard runs. A malformed value stops startup.

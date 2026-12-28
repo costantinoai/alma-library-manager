@@ -46,9 +46,6 @@ API key, so it is off unless you ask for it.
 The tab tells you what each source answered and offers **Try again** or
 **Attach a PDF…**. It never searches again on its own.
 
-If you also switch on [Shadow libraries](shadow-libraries.md), those addresses
-are tried after every source on this page has failed — never before.
-
 ## Related
 
 * [Reading PDFs](../user-guide/reading-pdfs.md) — opening, attaching and
