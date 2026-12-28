@@ -343,14 +343,13 @@ CS-leaning corpus. Free, no key, abstracts inline.
 
 * **arXiv**: ALMa uses arXiv's metadata API to resolve preprints
   not yet indexed by OpenAlex.
-* **bioRxiv** (also covers medRxiv): same fall-through pattern, but
-  bioRxiv has **no keyword-search endpoint** (date-range / DOI /
-  category only). ALMa pulls a shared recent date window, 30 entries a
-  page and newest pages first, and caches it for 300s so every keyword
-  monitor/lane in one refresh shares a single network pull, then filters
-  and re-ranks locally per query (`discovery/biorxiv.py`). A refused
-  request answers HTTP 200 with the reason in `messages[0].status`: ALMa
-  treats that as a failure.
+* **bioRxiv**: it has **no keyword search**, and its listing by date
+  answers with 30 entries in 15 to 28 s while some 200 arrive a day
+  (measured 2026-12-28). ALMa therefore searches bioRxiv through
+  Europe PMC, which indexes every bioRxiv preprint about a week after
+  it is posted (`discovery/biorxiv.py`, `PUBLISHER:"bioRxiv"`). The
+  bioRxiv API itself is used for one known preprint at a time (also
+  medRxiv): its abstract and its published version.
 * **Abstract recovery** (task 05): both servers' **structured APIs**
   also back-fill a *missing* abstract on a paywalled paper that has an
   arXiv/bioRxiv preprint twin — arXiv's Atom `summary` (by id, or a

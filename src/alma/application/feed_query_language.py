@@ -273,6 +273,7 @@ _SOURCE_SYNTAX = {
     "arxiv": _SourceSyntax(" AND ", " OR ", term_prefix="all:"),
     "semantic_scholar": _SourceSyntax(" + ", " | "),
     "europe_pmc": _SourceSyntax(" AND ", " OR "),
+    "biorxiv": _SourceSyntax(" AND ", " OR "),  # searched through Europe PMC
 }
 
 

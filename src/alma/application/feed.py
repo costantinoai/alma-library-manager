@@ -55,9 +55,6 @@ from .feed_rows import (
 
 logger = logging.getLogger(__name__)
 
-#: Days asked again of a source that lists a paper on the day it is posted (bioRxiv).
-_POSTED_OVERLAP_DAYS = 3
-
 _MONITOR_QUERY_STOPWORDS = {
     "the",
     "and",
@@ -325,16 +322,6 @@ def new_papers_since(monitor: dict) -> str:
     """
     checked = str(monitor.get("last_success_at") or "") or utcnow().isoformat()
     return (datetime.fromisoformat(checked) - timedelta(days=FEED_INBOX_DAYS)).date().isoformat()
-
-
-def _posted_since(monitor: dict) -> str:
-    """The first posting day asked of a source that lists a paper on the day it is posted."""
-    checked = str(monitor.get("last_success_at") or "")
-    if not checked:
-        return new_papers_since(monitor)
-    return (
-        (datetime.fromisoformat(checked) - timedelta(days=_POSTED_OVERLAP_DAYS)).date().isoformat()
-    )
 
 
 def _works_in_feed(db: sqlite3.Connection, monitor_id: str) -> frozenset[str]:
@@ -2049,7 +2036,6 @@ def _run_monitor_source_search(
         plan.search_query,
         new_papers=source_search.NewPapersSearch(
             since=since,
-            posted_since=_posted_since(monitor),
             queries=new_paper_queries(_monitor_expression(monitor_type, plan.monitor_query)),
             with_topic_matches=monitor_type == "topic",
         ),

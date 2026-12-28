@@ -104,10 +104,11 @@ def search_works(
     limit: int = 20,
     from_year: int | None = None,
     open_access_only: bool = False,
+    publisher: str | None = None,
 ) -> list[dict]:
     """Search Europe PMC by free-text query, newest-relevant first.
 
-    ``from_year`` and ``open_access_only`` are pushed into the query string
+    ``from_year``, ``open_access_only`` and ``publisher`` are pushed into the query string
     server-side rather than filtered locally, so the page we pay for is already
     the page we want.
 
@@ -128,6 +129,8 @@ def search_works(
             pass
     if open_access_only:
         terms.append("(OPEN_ACCESS:y)")
+    if publisher:
+        terms.append(f'(PUBLISHER:"{publisher}")')
 
     rows = _search_rows(" AND ".join(terms), page_size=min(max(int(limit), 1), _MAX_PAGE_SIZE))
     return _candidates(rows)[: max(1, int(limit))]
@@ -139,15 +142,18 @@ def search_new_works(
     published_since: str,
     limit: int = 1000,
     on_cap: Callable[[], None] | None = None,
+    publisher: str | None = None,
 ) -> list[dict]:
     """Every record first published since a date whose title or abstract matches ``query``.
 
     ``query`` takes AND, OR, parentheses and "phrases". Without ``TITLE_ABS``
-    Europe PMC searches the full text too. One request answers with up to 1,000
+    Europe PMC searches the full text too. ``publisher`` keeps the records of
+    one, such as a preprint server. One request answers with up to 1,000
     records. Raises as `search_works` does.
     """
+    from_publisher = f' AND (PUBLISHER:"{publisher}")' if publisher else ""
     rows = _search_rows(
-        f"TITLE_ABS:({query}) AND (FIRST_PDATE:[{published_since} TO 3000-12-31])",
+        f"TITLE_ABS:({query}) AND (FIRST_PDATE:[{published_since} TO 3000-12-31]){from_publisher}",
         page_size=min(limit, 1000),
     )
     if len(rows) >= min(limit, 1000):

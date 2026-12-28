@@ -74,7 +74,7 @@ _CROSSREF_NEW_ROWS = 200
 #: Papers a topic search adds by relevance, for works that carry the topic but not its words.
 _TOPIC_RANKED_ROWS = 100
 #: Such a search runs in the background and reads several pages of slow sources.
-NEW_PAPERS_DEADLINE_S = 120.0
+NEW_PAPERS_DEADLINE_S = 60.0
 
 
 @dataclass(frozen=True)
@@ -83,8 +83,6 @@ class NewPapersSearch:
 
     since: str
     """First publication date (ISO). It reaches back for papers that arrive late."""
-    posted_since: str
-    """The same for bioRxiv, which lists an entry on the day it is posted."""
     queries: Mapping[str, str]
     """The rule in each source's own syntax (`feed_query_language.new_paper_queries`)."""
     with_topic_matches: bool = False
@@ -340,12 +338,7 @@ def _new_paper_searches(
             query, limit=_CROSSREF_NEW_ROWS, published_since=new.since
         ),
         "arxiv": complete("arxiv", arxiv),
-        "biorxiv": lambda: biorxiv.search_works(
-            query,
-            limit=NEW_PAPERS_CAP,
-            published_since=new.posted_since,
-            on_cap=lambda: on_cap("biorxiv"),
-        ),
+        "biorxiv": complete("biorxiv", biorxiv),
         "europe_pmc": complete("europe_pmc", europe_pmc),
     }
 
