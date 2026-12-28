@@ -180,7 +180,7 @@ def run_frontier_maintenance(
     # Last, so that a lead this run found again has its new expiry first.
     deleted = delete_expired_leads(db)
     phases["expired"] = {"rows_deleted": deleted}
-    logger.info("Discovery frontier: %d expired lead(s) deleted", deleted)
+    _log(f"Expired leads: {deleted} deleted", "expired", phases["expired"])
 
     return phases
 
