@@ -674,7 +674,7 @@ def _newest_first_preview(
     rows = db.execute(
         f"""
         SELECT p.id, p.title, p.authors, p.year, p.journal, p.abstract, p.tldr,
-               p.url, p.doi, p.status,
+               p.url, p.doi, p.status, p.rating, p.reading_status,
                COALESCE(p.added_at, p.created_at) AS added_at
         FROM papers p
         WHERE {where}
