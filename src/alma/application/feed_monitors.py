@@ -8,14 +8,14 @@ import uuid
 from typing import Any
 
 from alma.application.feed_query_language import normalize_keyword_expression
-from alma.application.feed_rows import clear_feed_items_for_monitor
+from alma.application.feed_rows import FEED_SOURCES, clear_feed_items_for_monitor
 from alma.core.db_write import commit_unless_gated, run_write_unit
 from alma.core.redaction import redact_sensitive_data, redact_sensitive_text
 from alma.core.sql_helpers import table_exists
 from alma.core.time import utcnow
 from alma.core.utils import json_loads
 
-NON_AUTHOR_MONITOR_TYPES = {"query", "topic", "venue", "preprint", "branch"}
+NON_AUTHOR_MONITOR_TYPES = {*FEED_SOURCES["keywords"], *FEED_SOURCES["journals"]}
 AUTHOR_MONITOR_PREFIX = "author:"
 ZERO_YIELD_WARNING_RUNS = 3
 #: `candidate_outcomes` keys for a candidate the run accounted for: it became a

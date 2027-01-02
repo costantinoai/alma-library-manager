@@ -4017,6 +4017,9 @@ export function onlineImportSave(body: {
 
 
 
+/** What brought a paper to the Feed: followed authors, keyword and topic rules, followed journals. */
+export type FeedSource = 'authors' | 'keywords' | 'journals'
+
 export function listFeedInbox(params?: {
   status?: FeedItemStatus
   sort?: 'chronological' | 'relevance'
@@ -4024,8 +4027,8 @@ export function listFeedInbox(params?: {
   offset?: number
   /** Restrict to items within the last N days. Defaults to 60 server-side. */
   since_days?: number
-  /** Split by monitor type: 'inbox' hides journals, 'journals' shows only them. */
-  monitor_scope?: 'inbox' | 'journals' | 'all'
+  /** Only papers these sources brought. Omit for all. */
+  sources?: readonly FeedSource[]
   /** Hide papers already saved to the Library or on the reading list. */
   hide_library?: boolean
 }): Promise<{ items: FeedInboxItem[]; total: number }> {
@@ -4035,9 +4038,7 @@ export function listFeedInbox(params?: {
   if (params?.limit != null) qs.set('limit', String(params.limit))
   if (params?.offset != null) qs.set('offset', String(params.offset))
   if (params?.since_days != null) qs.set('since_days', String(params.since_days))
-  if (params?.monitor_scope && params.monitor_scope !== 'all') {
-    qs.set('monitor_scope', params.monitor_scope)
-  }
+  params?.sources?.forEach((source) => qs.append('sources', source))
   // Only sent when on — an absent param keeps the default (show everything).
   if (params?.hide_library) qs.set('hide_library', 'true')
   const q = qs.toString()

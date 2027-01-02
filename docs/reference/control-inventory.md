@@ -33,7 +33,7 @@ The list is checked against the code. `tests/test_core_control_inventory_contrac
 | Refresh summary | `retrieval_summary` in `suggestion_sets`, and `last_retrieval_summary` on a lens | Per-channel counts, `lane_runs`, timings, `candidate_pool`, and `diversity`: `exploit_count`, `branch_floor_count`, `first_screen_lifted`, `first_screen_short`, `safety_caps`, `safety_filtered_count`. |
 | Ranking snapshot | Table `discovery_ranking_candidates` | Every candidate of a refresh with its reward and exposure features, and why it was or was not shown. `scripts/discovery_evidence_audit.py` aggregates it from an offline copy without exposing records. |
 | Branch panel | Discovery page, branch panel, `GET /api/v1/lenses/{id}/branches` | Per-branch outcomes, `auto_weight`, `auto_weight_reason`, coverage, and the drift numbers `turnover` and `misfit_share`. |
-| Feed refresh result | Activity entry of a Feed refresh; `last_result_json` on a monitor | `raw_candidates`, `accepted_candidates`, `rejected_recency`, `rejected_match`, `drop_runs`. |
+| Feed refresh result | Activity entry of a Feed refresh; `last_result_json` on a monitor | `raw_candidates`, `accepted_candidates`, `rejected_recency`, `rejected_match`, `rejected_self_upload` (Zenodo and figshare files a keyword rule found), `drop_runs`. |
 | Suggestion rows | `GET /api/v1/authors/suggestions` | Bucket, score and `bucket_calibration_multiplier` per suggested author. |
 | Quota readout | `GET /api/v1/settings/openalex/usage`; `openalex_credits_remaining` in the Health operations payload | OpenAlex credits used, remaining, limit, retries and rate-limited events. |
 | Job result | Activity, `GET /api/v1/activity` | Duration, counts and logged skip reasons of a background job. |

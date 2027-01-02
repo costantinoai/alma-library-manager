@@ -39,7 +39,7 @@ export const FEED_TOUR: TourStep[] = [
   {
     target: '[data-tour="feed-scope"]',
     title: 'Inbox and Journals are separate',
-    body: 'A followed journal publishes far more than any one author, so its papers get their own subpage instead of flooding the inbox. Switch between them here.',
+    body: 'A followed journal publishes far more than any one author, so its papers get their own subpage instead of flooding the inbox. Switch between them here. The Authors, Keywords and Journals toggles below choose what the inbox itself shows.',
   },
   {
     target: '[data-tour="feed-card"]',

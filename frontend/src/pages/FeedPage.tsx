@@ -32,6 +32,7 @@ import {
   type FeedAction,
   type FeedInboxItem,
   type FeedItemStatus,
+  type FeedSource,
   type Publication,
   type ScoreBreakdown,
 } from '@/api/client'
@@ -74,6 +75,24 @@ const FeedMonitorTermsCard = lazy(() => import('@/components/settings/FeedMonito
 
 type FeedFilter = 'all' | 'new'
 type FeedSort = 'chronological' | 'relevance'
+
+/** What can bring a paper to the Inbox, each with its show/hide toggle. The
+ *  Journals tab shows journal papers whatever these say. */
+const FEED_SOURCES: ReadonlyArray<{ source: FeedSource; label: string; what: string; Icon: typeof Search }> = [
+  { source: 'authors', label: 'Authors', what: 'papers by authors you follow', Icon: UserRound },
+  { source: 'keywords', label: 'Keywords', what: 'papers your keyword and topic rules found', Icon: Search },
+  { source: 'journals', label: 'Journals', what: 'papers from journals you follow', Icon: BookOpen },
+]
+/** Journals are busy, so they stay on their own tab until asked for here. */
+const DEFAULT_SOURCES: readonly FeedSource[] = ['authors', 'keywords']
+const SOURCES_KEY = 'alma.feed.sources'
+
+function storedSources(): FeedSource[] {
+  const stored = window.localStorage.getItem(SOURCES_KEY)
+  if (stored === null) return [...DEFAULT_SOURCES]
+  const chosen = stored.split(',')
+  return FEED_SOURCES.map(({ source }) => source).filter((source) => chosen.includes(source))
+}
 
 /**
  * Feed is chronological and truthful: `feed_items.status` holds whichever
@@ -291,6 +310,15 @@ export function FeedPage() {
   useEffect(() => {
     window.localStorage.setItem('alma.feed.hideLibrary', hideLibrary ? '1' : '0')
   }, [hideLibrary])
+  // Which sources the Inbox shows: a lasting choice too.
+  const [sources, setSources] = useState<FeedSource[]>(storedSources)
+  useEffect(() => {
+    window.localStorage.setItem(SOURCES_KEY, sources.join(','))
+  }, [sources])
+  // A link to one author's or one rule's papers shows them whatever is hidden.
+  const sourceLinked = Boolean(authorFilter || monitorFilter)
+  const shownSources: readonly FeedSource[] =
+    feedScope === 'journals' ? ['journals'] : sourceLinked ? DEFAULT_SOURCES : sources
 
   useEffect(() => {
     if (routeScope === 'journals' || routeScope === 'inbox') {
@@ -324,7 +352,7 @@ export function FeedPage() {
   }, [deepLinkPaperQuery.data, deepLinkPaperQuery.isError, routePaperId])
 
   const feedQuery = useQuery({
-    queryKey: ['feed-inbox', feedScope, filter, sort, feedLimit, hideLibrary],
+    queryKey: ['feed-inbox', shownSources, filter, sort, feedLimit, hideLibrary],
     queryFn: () =>
       listFeedInbox({
         status: filter === 'all' ? undefined : filter,
@@ -333,9 +361,10 @@ export function FeedPage() {
         limit: feedLimit,
         offset: 0,
         since_days: 60,
-        monitor_scope: feedScope,
+        sources: shownSources,
         hide_library: hideLibrary,
       }),
+    enabled: shownSources.length > 0,
     retry: 1,
     placeholderData: (previous) => previous,
     // The inbox only gains rows on an explicit refresh (which invalidates this
@@ -518,7 +547,8 @@ export function FeedPage() {
   })
 
   const items = useMemo(() => {
-    const baseItems = feedQuery.data?.items ?? []
+    // With every source off nothing is asked, and the last answer is not shown.
+    const baseItems = shownSources.length > 0 ? (feedQuery.data?.items ?? []) : []
     if (!authorFilter && !monitorFilter) return baseItems
     return baseItems.filter((item) => {
       const matchedAuthorIds = item.matched_author_ids ?? []
@@ -530,9 +560,10 @@ export function FeedPage() {
         (item.matched_monitors ?? []).some((monitor) => monitor.monitor_id === monitorFilter)
       return authorMatches && monitorMatches
     })
-  }, [authorFilter, feedQuery.data, monitorFilter])
+  }, [authorFilter, feedQuery.data, monitorFilter, shownSources.length])
 
-  const total = authorFilter || monitorFilter ? items.length : (feedQuery.data?.total ?? 0)
+  const total =
+    authorFilter || monitorFilter || shownSources.length === 0 ? items.length : (feedQuery.data?.total ?? 0)
   const filteredAuthorLabel = items[0]?.author_name || authorFilter
   const monitors = useMemo(
     () => monitorQueryState.data ?? [],
@@ -770,7 +801,7 @@ export function FeedPage() {
       {/* ── Scope tabs ─────────────────────────────────────────────────────
           Journal (venue) monitors are high-volume and can be noisy, so they
           get their own surface instead of drowning the author/topic/keyword
-          inbox. The active tab drives the `monitor_scope` query param.
+          inbox. The active tab and the source toggles drive the `sources` query param.
       ──────────────────────────────────────────────────────────────────── */}
       <Tabs
         value={feedScope}
@@ -884,6 +915,38 @@ export function FeedPage() {
               Not saved or queued
             </Toggle>
             <div className="h-5 w-px bg-control-edge" aria-hidden />
+            {/* Show or hide what each kind of source brought. A paper that two
+                of them found stays while either one is on. */}
+            {feedScope === 'inbox' && !sourceLinked && (
+              <>
+                <div role="group" aria-label="Show papers from" className="flex items-center gap-1" data-tour="feed-sources">
+                  {FEED_SOURCES.map(({ source, label, what, Icon }) => {
+                    const on = sources.includes(source)
+                    return (
+                      <Toggle
+                        key={source}
+                        size="chip"
+                        pressed={on}
+                        onPressedChange={(next) => {
+                          setSources(
+                            FEED_SOURCES.map((entry) => entry.source).filter((entry) =>
+                              entry === source ? next : sources.includes(entry),
+                            ),
+                          )
+                          setSelectedIds(new Set())
+                        }}
+                        title={`${on ? 'Hide' : 'Show'} ${what}`}
+                        className="text-slate-600"
+                      >
+                        <Icon className="h-3.5 w-3.5" aria-hidden />
+                        {label}
+                      </Toggle>
+                    )
+                  })}
+                </div>
+                <div className="h-5 w-px bg-control-edge" aria-hidden />
+              </>
+            )}
           </>
         }
         sort={{
@@ -947,6 +1010,12 @@ export function FeedPage() {
         <SkeletonList count={5} />
       ) : feedQuery.isError ? (
         <ErrorState message="Failed to load feed inbox." />
+      ) : shownSources.length === 0 ? (
+        <EmptyState
+          icon={EyeOff}
+          title="Every source is hidden"
+          description="Turn on Authors, Keywords or Journals above to see their papers."
+        />
       ) : items.length === 0 ? (
         feedScope === 'journals' ? (
           <EmptyState
@@ -1196,7 +1265,7 @@ export function FeedPage() {
 
       {/* U-12: page beyond the first 60 (within the 60-day window). Hidden when
           an author filter is active (that view is already the full filtered set). */}
-      {(feedQuery.data?.items.length ?? 0) < (feedQuery.data?.total ?? 0) && (
+      {shownSources.length > 0 && (feedQuery.data?.items.length ?? 0) < (feedQuery.data?.total ?? 0) && (
         <div className="mt-4 flex justify-center">
           <Button
             variant="outline"
