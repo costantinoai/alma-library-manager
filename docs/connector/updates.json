@@ -3,8 +3,8 @@
     "alma-connector@costantinoai.github.io": {
       "updates": [
         {
-          "version": "1.0.1",
-          "update_link": "https://github.com/costantinoai/alma-library-manager/releases/download/v0.26.3/alma-connector-1.0.1.xpi",
+          "version": "1.0.2",
+          "update_link": "https://github.com/costantinoai/alma-library-manager/releases/download/v0.26.5/alma-connector-1.0.2.xpi",
           "applications": {
             "gecko": {
               "strict_min_version": "128.0"
