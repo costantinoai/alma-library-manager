@@ -497,7 +497,7 @@ html, body {
 .sm-list { display: flex; flex-direction: column; gap: 6px; }
 .sm-row {
   display: grid;
-  grid-template-columns: auto auto 1fr auto auto;
+  grid-template-columns: auto auto 1fr auto auto auto;
   align-items: center;
   gap: 8px;
   padding: 9px 10px;
@@ -516,18 +516,28 @@ html, body {
 .sm-detected { color: var(--folio-ink); background: var(--folio-soft); border: 1px solid #d2e1ef; }
 .sm-spacer { border: none; background: transparent; }
 .sm-add-btn {
+  grid-column: span 2;
   appearance: none; cursor: pointer;
   font-family: var(--sans); font-size: 11px; font-weight: 600; color: var(--folio-ink);
   background: var(--content-elev); border: 1px solid var(--folio); border-radius: 7px; padding: 4px 9px;
 }
 .sm-add-btn:hover { background: var(--folio-soft); }
-.sm-remove {
+.sm-url.sm-blocked { color: var(--amber); font-weight: 600; }
+.sm-edit, .sm-remove {
   appearance: none; cursor: pointer;
   width: 24px; height: 24px; display: inline-flex; align-items: center; justify-content: center;
   border-radius: 6px; border: 1px solid transparent; background: transparent; color: var(--ink-faint);
 }
 .sm-remove:hover { color: var(--brick); background: var(--brick-soft); border-color: #e9cfca; }
-.sm-remove svg { width: 13px; height: 13px; }
+.sm-edit:hover { color: var(--folio-ink); background: var(--folio-soft); border-color: #caddee; }
+.sm-edit svg, .sm-remove svg { width: 13px; height: 13px; }
+.sm-edit + .sm-remove { margin-left: -6px; }
+.sm-cancel {
+  appearance: none; cursor: pointer;
+  font-family: var(--sans); font-size: 12px; color: var(--ink-soft);
+  background: transparent; border: 1px solid var(--line); border-radius: 8px; padding: 0 10px;
+}
+.sm-cancel:hover { border-color: var(--folio); color: var(--folio-ink); }
 
 .sm-form { margin-top: 14px; padding-top: 13px; border-top: 1px dashed var(--line); }
 .sm-form-label { font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.7px; color: var(--ink-faint); font-weight: 600; margin-bottom: 7px; }

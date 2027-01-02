@@ -637,13 +637,13 @@ def _decorate_candidates(db: sqlite3.Connection, candidates: list[dict]) -> list
     )
 
     found = sorted({paper_id for paper_id in paper_ids if paper_id})
-    status_by_id: dict[str, str] = {}
+    state_by_id: dict[str, sqlite3.Row] = {}
     if found:
         rows = db.execute(
-            f"SELECT id, status FROM papers WHERE id IN ({','.join('?' * len(found))})",
+            f"SELECT id, status, rating, reading_status FROM papers WHERE id IN ({','.join('?' * len(found))})",
             found,
         ).fetchall()
-        status_by_id = {str(row[0]): str(row[1] or "") for row in rows}
+        state_by_id = {str(row["id"]): row for row in rows}
 
     decorated: list[dict] = []
     for candidate, probe, paper_id in zip(candidates, probes, paper_ids):
@@ -655,7 +655,8 @@ def _decorate_candidates(db: sqlite3.Connection, candidates: list[dict]) -> list
         if not isinstance(sources, list) or not sources:
             primary = str(candidate.get("source_api") or "").strip()
             sources = [primary] if primary else []
-        paper_status = status_by_id.get(paper_id or "") or None
+        state = state_by_id.get(paper_id or "")
+        paper_status = (str(state["status"] or "") or None) if state else None
         decorated.append(
             {
                 "openalex_id": probe["openalex_id"],
@@ -670,9 +671,11 @@ def _decorate_candidates(db: sqlite3.Connection, candidates: list[dict]) -> list
                 "cited_by_count": int(cited or 0),
                 "topics": candidate.get("topics") or [],
                 "sources": sources,
-                "paper_id": paper_id if paper_id in status_by_id else None,
+                "paper_id": paper_id if state else None,
                 "paper_status": paper_status,
                 "in_library": paper_status == "library",
+                "rating": int(state["rating"] or 0) if state else 0,
+                "reading_status": state["reading_status"] if state else None,
             }
         )
     return decorated

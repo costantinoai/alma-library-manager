@@ -135,7 +135,8 @@ Alerts).
 
 * `window.confirm` / `window.alert` — use `AlertDialog`.
 * Per-surface badge implementations — use `StatusBadge`.
-* Per-surface paper row markup — use `PaperCard`.
+* Per-surface paper row markup — use `ActionablePaperCard`, a `PaperCard` with
+  every paper button working. `usePaperActions` owns what each button does.
 * Inline `useState` forms for anything stateful — use
   `react-hook-form`.
 * Redundant query helpers — use `invalidateQueries(qc, ...)` from

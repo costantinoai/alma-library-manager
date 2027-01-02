@@ -2929,7 +2929,7 @@ def list_author_openalex_works(
             params.extend(dois)
         if clauses:
             rows = db.execute(
-                f"SELECT id, openalex_id, doi, status, rating FROM papers WHERE {' OR '.join(clauses)}",
+                f"SELECT id, openalex_id, doi, status, rating, reading_status FROM papers WHERE {' OR '.join(clauses)}",
                 params,
             ).fetchall()
             for row in rows:
@@ -2939,6 +2939,7 @@ def list_author_openalex_works(
                     "local_paper_id": row["id"],
                     "local_status": row["status"],
                     "local_rating": int(row["rating"] or 0),
+                    "local_reading_status": row["reading_status"],
                 }
                 if row_oaid:
                     already[row_oaid] = payload
@@ -2959,6 +2960,7 @@ def list_author_openalex_works(
             r["local_paper_id"] = hit["local_paper_id"]
             r["local_status"] = hit["local_status"]
             r["local_rating"] = hit["local_rating"]
+            r["local_reading_status"] = hit["local_reading_status"]
         else:
             r["already_in_db"] = False
         annotated.append(r)

@@ -43,7 +43,6 @@ import {
   type DiscoveryImpression,
   type LensRecommendation,
   type Publication,
-  type SimilarityResultItem,
 } from '@/api/client'
 import { JargonHint, MetricTile, SignalChip, type SignalKind } from '@/components/shared'
 import { DiscoverIcon } from '@/components/ui/brand-icons'
@@ -62,6 +61,7 @@ import { provenanceRarityKeys, type ProvenanceSignals } from '@/components/disco
 import { AutoRefreshControl } from '@/components/shared/AutoRefreshControl'
 import { countChipKeys } from '@/components/shared/signalKinds'
 import type { PaperReaction } from '@/components/discovery/PaperActionBar'
+import { SimilarPaperCard } from '@/components/discovery/SimilarPaperCard'
 import { ListControlBar, PaperCard, RefreshRunningBanner, SkeletonList } from '@/components/shared'
 import { SubPanel } from '@/components/ui/sub-panel'
 import { EmptyState } from '@/components/ui/empty-state'
@@ -892,43 +892,6 @@ export function DiscoveryPage() {
     />
   )
 
-  const renderSeededSimilarityCard = (item: SimilarityResultItem) => {
-    // `paper_id` is populated for corpus-neighbour matches (real papers.id)
-    // and mirrored in network-sourced rows when the T2 response pipeline
-    // sees a merge key. Falls back to `source_key` (the lane's
-    // correlation key) and finally the title so legacy cached rows still
-    // render without crashing.
-    const cardId = item.paper_id ?? item.source_key ?? item.title
-    const sourceType = item.source_type ?? 'similar'
-    return (
-      <PaperCard
-        key={`${cardId}:${item.title}`}
-        paper={{
-          id: cardId,
-          title: item.title,
-          authors: item.authors ?? '',
-          year: item.year ?? null,
-          journal: undefined,
-          url: item.url ?? undefined,
-          doi: item.doi ?? undefined,
-        }}
-        score={item.score}
-        scoreBreakdown={item.score_breakdown}
-        compact
-        onPivot={item.paper_id ? () => navigateTo('discovery', {
-          seed: item.paper_id!,
-          seedTitle: item.title,
-        }) : undefined}
-      >
-        <div className="mt-2 flex flex-wrap gap-1.5">
-          <StatusBadge tone="outline" size="sm">
-            {sourceType.replace(/_/g, ' ')}
-          </StatusBadge>
-        </div>
-      </PaperCard>
-    )
-  }
-
   return (
     <div className="space-y-6">
       <PageIntro
@@ -1034,7 +997,9 @@ export function DiscoveryPage() {
               />
             ) : (
               <div className="space-y-3">
-                {(seededSimilarityQuery.data?.results ?? []).map(renderSeededSimilarityCard)}
+                {(seededSimilarityQuery.data?.results ?? []).map((item) => (
+                  <SimilarPaperCard key={item.paper_id ?? `${item.source_key}:${item.title}`} item={item} />
+                ))}
               </div>
             )}
           </CardContent>

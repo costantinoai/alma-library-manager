@@ -15,6 +15,9 @@
  *   __ONLINE_PORTS   the localhost ports where an ALMa answers (default: both)
  *   __PING_DELAY_MS  how long the handshake takes (default: 0)
  *   __PING_STATUS    the status of the handshake on an online port (default: 200)
+ *   __PING_BY_HOST   {host: "alma" | "signin" | "gone"}: what answers at other hosts:
+ *                    an ALMa, a sign-in page (200, no handshake), a site without ALMa (404)
+ *   __SAVED          what the connector's storage holds before the popup opens
  *   __SERVER_CONTRACT the save contract the server speaks (default: 2)
  *   __PERMISSION     what asking for a host permission does: "grant" (default),
  *                    "deny" (the user says no) or "refuse" (Firefox rejects it)
@@ -45,7 +48,7 @@
   const TAB = { id: 1, url: window.__TAB_URL || "https://www.nature.com/articles/s41586-021-03819-2" };
 
   // storage.local kept in memory, so a queued capture can be read back.
-  const store = (window.__STORE = {});
+  const store = (window.__STORE = JSON.parse(JSON.stringify(window.__SAVED || {})));
   const asList = (keys) => (Array.isArray(keys) ? keys : [keys]);
   globalThis.browser = {
     storage: {
@@ -100,12 +103,15 @@
   const routes = {
     "/ping": async (url) => {
       await pause(window.__PING_DELAY_MS || 0);
-      const up = (window.__ONLINE_PORTS || ["8000", "8001"]).some((p) => url.includes(":" + p + "/"));
+      const other = (window.__PING_BY_HOST || {})[new URL(url).hostname];
+      if (other === "gone") return answer(404, null);
+      if (other === "signin") return { ok: true, status: 200, json: async () => { throw new SyntaxError("a page, not JSON"); } };
+      const up = other === "alma" || (window.__ONLINE_PORTS || ["8000", "8001"]).some((p) => url.includes(":" + p + "/"));
       // A server that is down does not answer at all: fetch rejects.
       if (!up) throw new TypeError("NetworkError when attempting to fetch resource.");
       const status = window.__PING_STATUS || 200;
       return answer(status, status === 200
-        ? { ok: true, connector_version: window.__SERVER_CONTRACT || 2, alma_version: "1.0.0", instance: { profile: "prod", db_fingerprint: "c227f1e4ba38" } }
+        ? { ok: true, service: "alma", connector_version: window.__SERVER_CONTRACT || 2, alma_version: "1.0.0", instance: { profile: "prod", db_fingerprint: "c227f1e4ba38" } }
         : { detail: "Invalid API key" });
     },
     "/collections": async () => answer(200, { collections: [
@@ -135,6 +141,8 @@
     const u = String(url);
     const path = u.replace(/^.*\/api\/v1\/extension/, "");
     calls.push(((init && init.method) || "GET") + " " + path);
+    // Which server each request went to, and whether it carried the key.
+    (window.__SENT = window.__SENT || []).push({ host: new URL(u).host, path, key: ((init && init.headers) || {})["X-API-Key"] || "" });
     return routes[path] ? routes[path](u) : answer(404, {});
   };
 })();

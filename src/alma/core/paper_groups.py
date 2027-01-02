@@ -27,6 +27,7 @@ from alma.core.utils import (
     bare_openalex_work_id,
     doi_version,
     doi_work_stem,
+    normalize_doi,
     normalize_title_key,
     ordered_pair,
 )
@@ -75,6 +76,11 @@ _REPOSITORY_DOI_PREFIXES = (
 # Institutional figshare: one short token, then the deposit number, as in
 # `10.21942/uva.32090389` and `10.82444/warw.33599713`. New prefixes appear yearly.
 _INSTITUTIONAL_DEPOSIT_DOI_RE = re.compile(r"^10\.\d{4,9}/[a-z]{2,10}\.\d{8,9}(?:\.v\d+)?$")
+# Sites where anyone publishes a file under a DOI, checked by no journal and no
+# preprint server. Narrower than the repositories above, which also hold copies
+# of published papers.
+_SELF_UPLOAD_VENUES = ("zenodo", "figshare")
+_SELF_UPLOAD_DOI_PREFIXES = ("10.5281/", "10.6084/")
 # Meeting abstracts: Journal of Vision (VSS) and Cognitive Computational Neuroscience.
 _ABSTRACT_DOI_PREFIXES = ("10.1167/", "10.32470/")
 
@@ -211,6 +217,30 @@ def is_repository_row(row: Mapping[str, Any] | sqlite3.Row) -> bool:
         or bool(_INSTITUTIONAL_DEPOSIT_DOI_RE.match(doi))
         or bool(_REPOSITORY_VENUE_RE.search(venue))
     )
+
+
+def is_self_upload(row: Mapping[str, Any] | sqlite3.Row) -> bool:
+    """A file its author put on Zenodo or figshare, with no journal behind it.
+
+    The venue decides when there is one: a small journal that registers its
+    articles through Zenodo is a journal. Without a venue the DOI prefix decides.
+    """
+    venue = str(row_value(row, "journal") or "").strip().lower()
+    if venue:
+        return any(name in venue for name in _SELF_UPLOAD_VENUES)
+    return (normalize_doi(str(row_value(row, "doi") or "")) or "").lower().startswith(
+        _SELF_UPLOAD_DOI_PREFIXES
+    )
+
+
+def self_upload_sql(alias: str = "p") -> str:
+    """SQL twin of :func:`is_self_upload` for a ``papers`` alias."""
+    venue = f"LOWER(TRIM(COALESCE({alias}.journal, '')))"
+    by_venue = " OR ".join(f"{venue} LIKE '%{name}%'" for name in _SELF_UPLOAD_VENUES)
+    by_doi = " OR ".join(
+        f"LOWER(COALESCE({alias}.doi, '')) LIKE '{prefix}%'" for prefix in _SELF_UPLOAD_DOI_PREFIXES
+    )
+    return f"({by_venue} OR ({venue} = '' AND ({by_doi})))"
 
 
 def is_meeting_abstract_row(row: Mapping[str, Any] | sqlite3.Row) -> bool:

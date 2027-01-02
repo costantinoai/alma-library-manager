@@ -2,7 +2,7 @@
  * contract. Requires a running dev stack.
  *
  * The bug this pins (2026-09-19): the Author panel's Add/Like/Love and the
- * Reading list's "Save to Library" posted to `POST /library/saved` with a
+ * Reading list's Save posted to `POST /library/saved` with a
  * hand-picked star value — Save at 0★, Like/Love at 4/5★ with NO feedback
  * signal, so those likes never reached Discovery. Both now go through
  * `POST /papers/{id}/action`, which applies the backend's rating map
@@ -60,7 +60,7 @@ try {
     assert.equal(response.status(), 200)
   }
 
-  // ── 1. Reading list → "Save to Library" is the `add` action (3★) ─────────
+  // ── 1. Reading list → Save is the `add` action (3★) ─────────
   const lenses = await json('GET', '/lenses')
   const recs = await json('GET', `/lenses/${lenses[0].id}/recommendations?limit=200`)
   const candidate = recs.find((r) => r.paper && r.paper.status !== 'library' && !r.paper.reading_status && !r.paper.rating)
@@ -77,12 +77,12 @@ try {
   const titleNode = page.getByText(readTitle.slice(0, 60)).first()
   await titleNode.waitFor({ timeout: 30_000 })
   const saveButton = (await titleNode.evaluateHandle((node) => {
-    const isSave = (b) => b.textContent?.trim() === 'Save to Library'
+    const isSave = (b) => b.getAttribute('aria-label') === 'Save to library'
     let element = node
     while (element && ![...element.querySelectorAll('button')].some(isSave)) element = element.parentElement
     return element ? [...element.querySelectorAll('button')].find(isSave) : null
   })).asElement()
-  assert.ok(saveButton, 'no "Save to Library" on the Reading-list card')
+  assert.ok(saveButton, 'no Save on the Reading-list card')
   await clickExpectingAction(saveButton, readId, 'add')
   const saved = await details(readId)
   assert.equal(saved.status, 'library')
@@ -110,7 +110,7 @@ try {
     }
     await dialog.getByRole('tab', { name: 'Publications' }).click()
     await page.waitForTimeout(1500)
-    const likeButtons = dialog.getByTitle('Like — save to library with a positive signal')
+    const likeButtons = dialog.getByTitle('Like — a positive signal; Save keeps the paper')
     const count = await likeButtons.count()
     for (let i = 0; i < count && likeId === null; i += 1) {
       const button = likeButtons.nth(i)

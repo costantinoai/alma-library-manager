@@ -691,6 +691,11 @@ class SimilarityResultItem(BaseModel):
     score: float = 0.0
     score_breakdown: dict | None = None
     year: int | None = None
+    # The paper's state in ALMa when it is a corpus paper, read on every answer
+    # and never cached: the card's buttons show it.
+    status: str | None = None
+    rating: int | None = None
+    reading_status: str | None = None
     # T2 response: which retrieval lane surfaced this candidate
     # (openalex_related / citation_chain / semantic_scholar_recommend
     # / corpus_neighbour). Defaults to empty so legacy cached rows that

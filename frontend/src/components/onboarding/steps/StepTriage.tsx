@@ -5,6 +5,7 @@ import { PaperCard } from '@/components/shared'
 import { ConceptCallout } from '@/components/ui/concept-callout'
 import { RevealItem, RevealList } from '@/components/ui/reveal'
 import { invalidateAfterPaperMutation } from '@/lib/queryHelpers'
+import { useReadingListToggle } from '@/hooks/usePaperUndo'
 import { errorToast } from '@/hooks/useToast'
 import {
   applyPaperAction,
@@ -28,6 +29,7 @@ export function StepTriage({ state, next, back }: StepContext) {
     staleTime: 5_000,
   })
 
+  const readingList = useReadingListToggle({ lensId: state.lensId })
   const [savedIds, setSavedIds] = useState<Set<string>>(new Set())
   const [reactions, setReactions] = useState<Record<string, Reaction>>({})
   const [dismissed, setDismissed] = useState<Set<string>>(new Set())
@@ -152,6 +154,13 @@ export function StepTriage({ state, next, back }: StepContext) {
                   onLove={() => react(rec, 'love')}
                   onDislike={() => react(rec, 'dislike')}
                   onDismiss={() => react(rec, 'dismiss')}
+                  isQueued={rec.paper!.reading_status === 'reading'}
+                  onQueue={() =>
+                    readingList.mutate({
+                      paperId: rec.paper!.id,
+                      nextQueued: rec.paper!.reading_status !== 'reading',
+                    })
+                  }
                 />
               </RevealItem>
             ))}

@@ -150,7 +150,9 @@ The gear opens an in-popup **Servers** panel (no separate tab) to manage
 instances:
 
 * **Status** — a sage dot for online, brick for offline; **Recheck**
-  re-probes.
+  re-probes. A server that answers but cannot be used says why: **API key
+  refused**, or **not ALMa** (something else answers at that address, such as
+  a sign-in page).
 * **Make active** — click a row; the active one is marked **Active**.
 * **Add detected** — a running instance found on a standard port shows
   **Add** to save it to your list.
@@ -161,6 +163,9 @@ instances:
   listed in [`ALMA_ALLOWED_ORIGINS`](../operations/deployment.md#browser-origins).
   On a server you add, the connector also announces itself to the ALMa web
   app served there, so ALMa can tell you when one of the two needs an update.
+* **Change the address** — the pencil on a saved server, for an ALMa that
+  moved. The API key is kept unless you type a new one, and papers queued for
+  the old address go to the new one.
 * **Remove** — the × on a saved server.
 
 Everything is stored locally in your browser. The same panel is available
@@ -297,6 +302,16 @@ anything. Setup and details are in `extension/README.md`.
       or correct the key in the **Servers** panel. Saves queue until then.
     * For a custom port / LAN address, add it in the **Servers** panel
       (gear → Servers); if it uses an `API_KEY`, set the key there.
+
+??? failure "\"… answers, but not as ALMa\""
+    The address works, but ALMa's connector is not what answers.
+
+    * ALMa **moved** to another address (a new name, no longer under
+      `/alma`): open **Servers**, click the pencil and type the new one.
+    * ALMa sits behind a **sign-in page** of your own proxy. The connector
+      cannot sign in there. Let the proxy pass requests to
+      `/api/v1/extension/*` that carry a secret `X-API-Key`, and set that key
+      on the server in the connector.
 
 ??? failure "\"No paper detected here\""
     The page has no citation metadata, DOI, or recognizable identifier.

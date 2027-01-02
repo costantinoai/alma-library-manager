@@ -11,12 +11,10 @@
  * `relevance`, and a personal `like_score` (chip data + optional
  * client-side sort, never the default order).
  *
- * Each result can be triaged with the shared Add / Like / Love /
- * Dislike contract (3/4/5/1). Save lands the paper in Library with
- * added_from='online_search'; Dislike writes a negative feedback
- * signal and dismisses the paper (unless it's already saved, in which
- * case only the signal is recorded). When OpenAlex can't resolve the
- * paper the full candidate is passed to the backend so Semantic
+ * Each result carries every paper button (`usePaperActions`): Save, Like,
+ * Love, Dislike (3/4/5/1), collections and the reading list. A paper ALMa
+ * does not hold is brought in by the first of them. When OpenAlex can't
+ * resolve the paper the full candidate is passed to the backend so Semantic
  * Scholar / Crossref / arXiv / bioRxiv-only results still land.
  *
  * Design notes:
@@ -24,9 +22,8 @@
  *   affordance, not a generic text field.
  * - Filters are hidden behind a ghost toggle so the idle state stays
  *   typographically quiet; opening them reveals two small year inputs.
- * - Results reuse PaperCard (size="default" — same as Feed normal mode), keeping reaction state
- *   and saved state driven by the backend response — no optimistic
- *   divergence.
+ * - Results reuse the shared card (size="default", as in the Feed); saved,
+ *   queued and reaction state follow the backend's answer.
  * - Empty / loading / error states all flow through the shared
  *   primitives so the dialog stays cohesive with the rest of ALMa.
  */
@@ -54,21 +51,15 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { byWeightedDesc } from '@/lib/sort'
-import { PaperCard, type PaperCardPaper, SkeletonPaperCard } from '@/components/shared'
-import type { PaperReaction } from '@/components/discovery/PaperActionBar'
-import { toast, errorToast, stillRunningToast } from '@/hooks/useToast'
-import { useOfferUndo, usePaperUndo } from '@/hooks/usePaperUndo'
+import { ActionablePaperCard, type PaperCardPaper, SkeletonPaperCard } from '@/components/shared'
+import { toast, errorToast } from '@/hooks/useToast'
 import { usePaperVenueFollow } from '@/hooks/usePaperVenueFollow'
-import {
-  invalidateAfterPaperMutation,
-  invalidateQueries,
-} from '@/lib/queryHelpers'
+import { navigateTo } from '@/lib/hashRoute'
+import { invalidateQueries } from '@/lib/queryHelpers'
 import {
   fetchAuthorTopCitedWorks,
   followAuthor,
   onlineAuthorSearch,
-  isStillRunning,
-  onlineImportSave,
   onlineImportSearchStream,
   rejectAuthorSuggestion,
   venueSearch,
@@ -121,46 +112,6 @@ function failureLabel(progress: SourceProgress): string {
   if (/429|rate.?limit/i.test(detail)) return 'rate-limited'
   if (/quota/i.test(detail)) return 'quota spent'
   return progress.kind ? FAILURE_KIND_LABEL[progress.kind] ?? 'error' : 'error'
-}
-
-// ---------------------------------------------------------------------------
-// Per-row UI state derived from the backend's authoritative response.
-// ---------------------------------------------------------------------------
-
-interface RowState {
-  reaction: PaperReaction
-  isSaved: boolean
-  pending: boolean
-  /** Resolved local paper id after a save — needed to undo. */
-  paperId?: string
-}
-
-const IDLE: RowState = { reaction: null, isSaved: false, pending: false }
-
-/**
- * Translate the backend save response into the card's visible state. We
- * read ``status`` + ``action`` together so dislike-on-saved papers
- * correctly stay as ``isSaved`` while still showing the dislike reaction.
- */
-function rowStateFromResponse(
-  status: string,
-  action: 'add' | 'like' | 'love' | 'dislike',
-  paperId?: string,
-): RowState {
-  const isSaved = status === 'library'
-  const base = { isSaved, pending: false, paperId }
-  if (action === 'add') return { reaction: null, ...base }
-  if (action === 'like') return { reaction: 'like', ...base }
-  if (action === 'love') return { reaction: 'love', ...base }
-  return { reaction: 'dislike', ...base }
-}
-
-function initialRowState(item: OnlineSearchItem): RowState {
-  return {
-    reaction: null,
-    isSaved: !!item.in_library,
-    pending: false,
-  }
 }
 
 function rowKey(item: OnlineSearchItem): string {
@@ -250,7 +201,6 @@ export function OnlineSearchTab({
   // Sticky within the session: switching sort shouldn't reset per query.
   const [resultSort, setResultSort] = useState<ResultSort>('relevance')
   const [resolvedQuery, setResolvedQuery] = useState<string | null>(null)
-  const [rowStates, setRowStates] = useState<Record<string, RowState>>({})
   const [sourceProgress, setSourceProgress] = useState<Record<string, SourceProgress>>({})
   const [streamFinalised, setStreamFinalised] = useState(false)
   // Personal-fit chips arrive after the ranked list (`personal_fit`); when
@@ -299,7 +249,6 @@ export function OnlineSearchTab({
     setAuthorRejectPending({})
     setAuthorTitlesLoading(false)
     setVisibleCount(initialVisible)
-    setRowStates({})
     setSourceProgress({})
     setStreamFinalised(false)
     setFitFailed(false)
@@ -385,14 +334,6 @@ export function OnlineSearchTab({
         })
       })
       setItems(merged)
-      setRowStates((prev) => {
-        const next = { ...prev }
-        merged.forEach((it) => {
-          const k = rowKey(it)
-          if (k && !(k in next)) next[k] = initialRowState(it)
-        })
-        return next
-      })
     }
 
     try {
@@ -451,15 +392,10 @@ export function OnlineSearchTab({
             ),
           )
           setItems(event.items || [])
-          setRowStates(
-            Object.fromEntries(
-              (event.items || []).map((it) => [rowKey(it), initialRowState(it)]),
-            ),
-          )
           setStreamFinalised(true)
         } else if (event.type === 'personal_fit') {
           // Same items, same order, now with `like_score` / `score_breakdown`.
-          // Row states stay: the user may already have acted on a row.
+          // Each card keeps its own state: the user may already have acted on it.
           setItems(event.items || [])
         } else if (event.type === 'personal_fit_error') {
           console.warn('Personal fit unavailable:', event.error)
@@ -496,107 +432,6 @@ export function OnlineSearchTab({
     setQuery(seed)
     void handleSearch(seed)
   }, [autoRun, initialQuery, handleSearch])
-
-  const { offerUndo } = useOfferUndo()
-  const handleAction = useCallback(
-    async (
-      item: OnlineSearchItem,
-      action: 'add' | 'like' | 'love' | 'dislike',
-      collectionIds?: string[],
-    ) => {
-      const key = rowKey(item)
-      if (!key) return
-      setRowStates((prev) => ({
-        ...prev,
-        [key]: { ...(prev[key] ?? IDLE), pending: true },
-      }))
-      try {
-        const resp = await onlineImportSave({
-          openalex_id: item.openalex_id || undefined,
-          doi: item.doi || undefined,
-          title: item.title || undefined,
-          // Pass the full candidate so non-OpenAlex results (Semantic
-          // Scholar / Crossref / arXiv / bioRxiv only) can still land
-          // when OpenAlex has no match for the paper.
-          candidate: item,
-          action,
-          // Group each saved paper into the optional target collection.
-          // Backend ignores it for dislike (nothing lands in Library).
-          collection_name: collectionName.trim() || undefined,
-          collection_ids: collectionIds,
-        })
-        if (isStillRunning(resp)) {
-          // The job keeps going: the row stops spinning without claiming a
-          // state, and the result lands in Activity (and the lists, once it ends).
-          setRowStates((prev) => ({ ...prev, [key]: { ...(prev[key] ?? IDLE), pending: false } }))
-          stillRunningToast('Save still running')
-          return
-        }
-        const before = rowStates[key] ?? IDLE
-        setRowStates((prev) => ({
-          ...prev,
-          [key]: rowStateFromResponse(resp.status, action, resp.paper_id),
-        }))
-        toast({
-          title:
-            action === 'dislike'
-              ? resp.status === 'library'
-                ? 'Signal recorded'
-                : 'Dismissed'
-              : action === 'like'
-                ? 'Liked'
-                : action === 'love'
-                  ? 'Loved'
-                  : 'Saved to Library',
-          description: resp.title || item.title,
-          action: resp.paper_id
-            ? {
-                label: 'Undo',
-                onClick: () => {
-                  offerUndo(resp.paper_id!).onClick()
-                  setRowStates((prev) => ({ ...prev, [key]: before }))
-                },
-              }
-            : undefined,
-        })
-        await Promise.all([
-          invalidateAfterPaperMutation(queryClient),
-          invalidateQueries(queryClient, ['library-papers']),
-        ])
-        onImportComplete?.()
-      } catch {
-        setRowStates((prev) => ({
-          ...prev,
-          [key]: { ...(prev[key] ?? IDLE), pending: false },
-        }))
-        errorToast('Action failed')
-      }
-    },
-    [onImportComplete, offerUndo, queryClient, collectionName, rowStates],
-  )
-
-  const undoMutation = usePaperUndo()
-
-  const handleUndo = useCallback(
-    (item: OnlineSearchItem, aspect: 'membership' | 'rating' | 'reading') => {
-      const key = rowKey(item)
-      if (!key) return
-      const paperId = rowStates[key]?.paperId || item.paper_id
-      if (!paperId) return
-      undoMutation.mutate({ paperId, aspect })
-      setRowStates((prev) => {
-        const cur = prev[key] ?? IDLE
-        const next =
-          aspect === 'membership'
-            ? { ...cur, isSaved: false, reaction: null }
-            : aspect === 'rating'
-              ? { ...cur, reaction: null }
-              : cur
-        return { ...prev, [key]: next }
-      })
-    },
-    [rowStates, undoMutation],
-  )
 
   const handleFollowAuthor = useCallback(
     async (author: OnlineAuthorSearchResult) => {
@@ -1052,7 +887,6 @@ export function OnlineSearchTab({
           <div className="space-y-2.5">
             {sortedItems.slice(0, visibleCount).map((item) => {
               const key = rowKey(item)
-              const state = rowStates[key] ?? initialRowState(item)
               const paper: PaperCardPaper = {
                 id: item.paper_id || item.openalex_id || key || item.title,
                 title: item.title,
@@ -1067,19 +901,28 @@ export function OnlineSearchTab({
               }
               return (
                 <div key={key} className="space-y-1">
-                  <PaperCard
+                  <ActionablePaperCard
                     paper={paper}
+                    target={{
+                      paperId: item.paper_id,
+                      title: item.title,
+                      openalexId: item.openalex_id,
+                      doi: item.doi,
+                      url: item.url,
+                      candidate: item,
+                      status: item.paper_status,
+                      rating: item.rating,
+                      readingStatus: item.reading_status,
+                    }}
                     size="default"
                     sources={item.sources}
-                    reaction={state.reaction}
-                    isSaved={state.isSaved}
-                    actionDisabled={state.pending}
-                    onAdd={() => void handleAction(item, 'add')}
-                    onLike={() => void handleAction(item, 'like')}
-                    onLove={() => void handleAction(item, 'love')}
-                    onDislike={() => void handleAction(item, 'dislike')}
-                    onAddToCollections={(collectionIds) => handleAction(item, 'add', collectionIds)}
-                    onUndo={(aspect) => handleUndo(item, aspect)}
+                    collectionName={collectionName}
+                    onChanged={onImportComplete}
+                    onPivot={
+                      item.paper_id
+                        ? () => navigateTo('discovery', { seed: item.paper_id!, seedTitle: item.title })
+                        : undefined
+                    }
                   />
                   <WhyChips score={item.like_score} breakdown={item.score_breakdown} />
                 </div>

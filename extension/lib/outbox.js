@@ -149,6 +149,19 @@
   }
   function clear() { return _oneAtATime(() => _write([])); }
 
+  // A server moved to a new address: what is queued for the old one goes there.
+  // Each capture stays bound to the database it was queued for, so it is still
+  // sent only to that one. One already queued at the new address wins.
+  function retarget(from, to) {
+    return _oneAtATime(async () => {
+      const items = await list();
+      const there = new Set(items.filter((x) => x.url === to).map((x) => x.id));
+      await _write(items
+        .filter((x) => x.url !== from || !there.has(x.id))
+        .map((x) => (x.url === from ? { ...x, url: to } : x)));
+    });
+  }
+
   // Write the outcome of one capture back into the queue: `change` is the
   // fields to set on it, or null to take it out (delivered). The queue is read
   // again right here, because a delivery takes seconds and the user may have
@@ -254,7 +267,7 @@
   root.almaOutbox = {
     OUTBOX_KEY, IDENTITY_KEY, MAX_ITEMS,
     clientId, identityEquals, decideDelivery,
-    list, count, getIdentity, recordIdentity, enqueue, remove, clear, flush, flushVia,
+    list, count, getIdentity, recordIdentity, enqueue, remove, clear, retarget, flush, flushVia,
   };
   if (typeof module !== "undefined" && module.exports) module.exports = root.almaOutbox;
 })(typeof globalThis !== "undefined" ? globalThis : this);

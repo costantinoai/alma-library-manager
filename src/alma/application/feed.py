@@ -7,7 +7,7 @@ import re
 import sqlite3
 import uuid
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import as_completed
 from datetime import datetime, timedelta
 from typing import NamedTuple
@@ -16,6 +16,8 @@ from alma.application.feed_query_language import (
     keyword_expression_matches,
     keyword_retrieval_query,
     new_paper_queries,
+    phrase_with_plural,
+    with_plural,
 )
 from alma.application.ingest import job_id_of
 from alma.core.concurrency import bounded_thread_pool
@@ -28,6 +30,7 @@ from alma.core.http_sources import (
 )
 from alma.core.operations.activity import last_completed_result, latest_completed_window
 from alma.core.operations.models import log_job_step
+from alma.core.paper_groups import is_self_upload
 from alma.core.paper_tiers import promote_to_full
 from alma.core.redaction import redact_sensitive_data, redact_sensitive_text
 from alma.core.settings_helpers import upsert_discovery_setting
@@ -44,13 +47,17 @@ from .feed_rows import (
     _SCORED_CALIBRATION_SQL,
     _SCORED_RANKER_SQL,
     FEED_INBOX_DAYS,
+    FEED_SOURCES,
     _in_view_sql,
     _stale_score_params,
     _stale_score_sql,
     _vector_arrived_sql,
     feed_score_versions,
+    feed_sources_sql,
     feed_view_cutoff,
+    keyword_self_upload_sql,
     unscore_stale_feed_rows,
+    weak_keyword_match_sql,
 )
 
 logger = logging.getLogger(__name__)
@@ -151,9 +158,7 @@ def _text_tokens(value: object) -> list[str]:
 
 
 def _term_matches_tokens(term: str, tokens: list[str]) -> bool:
-    if not term or not tokens:
-        return False
-    return term in set(tokens)
+    return bool(term) and any(form in tokens for form in with_plural(term))
 
 
 def _terms_within_window(terms: list[str], tokens: list[str], *, window: int) -> bool:
@@ -164,7 +169,7 @@ def _terms_within_window(terms: list[str], tokens: list[str], *, window: int) ->
     span = max(window, len(terms))
     for start in range(0, max(0, len(tokens) - span + 1)):
         segment = tokens[start:start + span]
-        if all(term in segment for term in terms):
+        if all(_term_matches_tokens(term, segment) for term in terms):
             return True
     return False
 
@@ -173,8 +178,9 @@ def _phrase_matches_tokens(terms: list[str], tokens: list[str]) -> bool:
     if not terms or not tokens:
         return False
     phrase_len = len(terms)
+    forms = phrase_with_plural(terms)
     for start in range(0, max(0, len(tokens) - phrase_len + 1)):
-        if tokens[start:start + phrase_len] == terms:
+        if tuple(tokens[start:start + phrase_len]) in forms:
             return True
     return False
 
@@ -374,12 +380,16 @@ def _filter_monitor_candidates(
     filtered: list[dict] = []
     rejected_recency = 0
     rejected_match = 0
+    rejected_self_upload = 0
 
     for candidate in candidates:
         next_candidate = dict(candidate)
         candidate_year = _candidate_year(next_candidate)
         if from_year is not None and candidate_year is not None and candidate_year < from_year:
             rejected_recency += 1
+            continue
+        if monitor_type in FEED_SOURCES["keywords"] and is_self_upload(next_candidate):
+            rejected_self_upload += 1
             continue
 
         if monitor_type in {"query", "preprint", "branch"}:
@@ -429,6 +439,7 @@ def _filter_monitor_candidates(
         "accepted_candidates": len(filtered),
         "rejected_recency": rejected_recency,
         "rejected_match": rejected_match,
+        "rejected_self_upload": rejected_self_upload,
     }
 
 
@@ -819,9 +830,11 @@ def count_new_feed_items(
                 MIN(fi.fetched_at) AS earliest,
                 MAX(
                     CASE WHEN COALESCE(fi.status, 'new') <> 'dismissed'
+                    AND NOT {keyword_self_upload_sql("fi", "fp")}
                     THEN 1 ELSE 0 END
                 ) AS is_visible
             FROM feed_items fi
+            LEFT JOIN papers fp ON fp.id = fi.paper_id
             GROUP BY fi.paper_id
         )
         SELECT COUNT(*) AS c
@@ -878,7 +891,9 @@ def home_feed_snapshot(
                 MAX(CASE WHEN COALESCE(fi.monitor_type, fm.monitor_type) = 'author' THEN 1 ELSE 0 END) AS via_author,
                 MAX(CASE WHEN COALESCE(fi.monitor_type, fm.monitor_type) = 'venue' THEN 1 ELSE 0 END) AS via_venue
             FROM feed_items fi
+            JOIN papers fp ON fp.id = fi.paper_id
             LEFT JOIN feed_monitors fm ON fm.id = fi.monitor_id
+            WHERE NOT {keyword_self_upload_sql("fi", "fp")}
             GROUP BY fi.paper_id
         )
         SELECT
@@ -925,7 +940,8 @@ def list_feed_items(
     limit: int = 50,
     offset: int = 0,
     since_days: int | None = None,
-    monitor_scope: str | None = None,
+    sources: Sequence[str] | None = None,
+    hide_weak: bool = False,
     hide_library: bool = False,
 ) -> tuple[list[dict], int]:
     """List feed inbox items with joined paper/author data.
@@ -940,13 +956,12 @@ def list_feed_items(
             default — you asked for them, and hiding what you kept would make
             the record dishonest. This is the opt-in "only what I haven't dealt
             with" view.
-        monitor_scope: split the inbox by monitor type so noisy journal
-            (venue) monitors get their own surface. ``"inbox"`` excludes venue
-            items; ``"journals"`` returns ONLY venue items; ``None`` / ``"all"``
-            applies no filter. Filtering is row-level (before per-paper
-            aggregation), so a paper matched by BOTH an author AND a journal
-            still shows in the inbox via its author row and in Journals via its
-            venue row.
+        sources: only papers that one of these `feed_rows.FEED_SOURCES`
+            brought (authors, keywords, journals); ``None`` applies no filter.
+            Filtering is row-level (before per-paper aggregation), so a paper
+            matched by BOTH an author AND a journal shows under either one.
+        hide_weak: leave out what a keyword rule brought and ALMa scores below
+            `feed_rows.WEAK_KEYWORD_SCORE` (an opt-in view, like hide_library).
     """
     # NOTE: pure read. Writes previously done here (sync_author_monitors /
     # prune_feed_items_for_missing_monitors) were the source of SQLite lock
@@ -966,14 +981,15 @@ def list_feed_items(
     where.append(standalone_paper_sql("p"))
     # Book chapters are never proposed: this hides feed items written before the rule.
     where.append(proposed_work_type_sql("p"))
-    # Journal (venue) monitors are high-volume; they live on a dedicated Feed
-    # surface so they never drown the author/topic/keyword inbox. Filter on the
-    # row's effective monitor type BEFORE aggregation.
-    scope = str(monitor_scope or "").strip().lower()
-    if scope == "journals":
-        where.append("COALESCE(fm.monitor_type, fi.monitor_type, '') = 'venue'")
-    elif scope == "inbox":
-        where.append("COALESCE(fm.monitor_type, fi.monitor_type, '') <> 'venue'")
+    # Self-uploads that a keyword rule brought before the rule refused them.
+    where.append(f"NOT {keyword_self_upload_sql()}")
+    if hide_weak:
+        where.append(f"NOT {weak_keyword_match_sql()}")
+    if sources is not None:
+        unknown = [source for source in sources if source not in FEED_SOURCES]
+        if unknown or not sources:
+            raise ValueError(f"Feed sources must be some of {sorted(FEED_SOURCES)}, not {unknown}")
+        where.append(feed_sources_sql(sources))
     if hide_library:
         # "Only what I haven't dealt with." Reading-list papers count as dealt
         # with too — you've committed to them, so they're not awaiting a

@@ -8,6 +8,7 @@ import {
   invalidateAfterPaperMutation,
   invalidateQueries,
 } from '@/lib/queryHelpers'
+import { useReadingListToggle } from '@/hooks/usePaperUndo'
 import { errorToast } from '@/hooks/useToast'
 import {
   listPapers,
@@ -34,6 +35,9 @@ export function StepReact({ next, back }: StepContext) {
     staleTime: 8_000,
   })
 
+  const readingList = useReadingListToggle({
+    onChanged: () => invalidateQueries(qc, ['onboarding-followed-papers']),
+  })
   const [savedIds, setSavedIds] = useState<Set<string>>(new Set())
   const [reactions, setReactions] = useState<Record<string, Reaction>>({})
   const [dismissed, setDismissed] = useState<Set<string>>(new Set())
@@ -184,6 +188,10 @@ export function StepReact({ next, back }: StepContext) {
                   onLove={() => react(p.id, 'love')}
                   onDislike={() => react(p.id, 'dislike')}
                   onDismiss={() => react(p.id, 'dismiss')}
+                  isQueued={p.reading_status === 'reading'}
+                  onQueue={() =>
+                    readingList.mutate({ paperId: p.id, nextQueued: p.reading_status !== 'reading' })
+                  }
                 />
               </RevealItem>
             ))}

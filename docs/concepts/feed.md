@@ -30,15 +30,24 @@ list of ingested work types in `openalex/work_types.py`, shared with
 Discovery. A chapter still enters the corpus through an import, a save or a
 reference.
 
+A topic or query monitor never brings a **file people uploaded themselves** to
+Zenodo or figshare, where no journal and no preprint server looked at it. A rule
+matches any text and those sites take any file: in one Feed, 66 of 167 keyword
+papers were such uploads. Uploads that a rule had brought before this are hidden,
+not deleted. An upload by an author you follow is shown, and so is an article of
+a journal that only registers its DOIs through Zenodo.
+
 Journal monitors are noisy by nature (a busy venue publishes constantly),
-so they live on their **own Feed surface** — the **Journals** tab — instead
-of mixing into the author/topic/keyword **Inbox**. See
+so they live on their **own Feed surface** — the **Journals** tab — and stay
+out of the **Inbox** until you
+[turn them on there](#showing-and-hiding-sources). See
 [Journal (venue) monitors](#journal-venue-monitors).
 
 A topic or query monitor asks each source for **everything** published since 60
 days before its last successful check, in the source's own search syntax, and
-skips what the Feed already has. Words match exactly: `representation` does not
-find "representations". Crossref cannot combine words, so it gives its 200 best
+skips what the Feed already has. A word also finds its plural (`manifold` finds
+"manifolds", `"neural representation"` finds "neural representations"), but no
+other form: `universal` does not find "universality". Crossref cannot combine words, so it gives its 200 best
 matches of that period. bioRxiv is searched through Europe PMC, which has a
 preprint about a week after it is posted.
 
@@ -115,6 +124,22 @@ only what still needs a decision. The choice persists.
 
 Reading-list papers count as dealt-with — you've committed to them, so they
 aren't awaiting a decision either.
+
+## Showing and hiding sources
+
+Three toggles in the control bar say whose papers the Inbox shows: **Authors**
+(people you follow), **Keywords** (your keyword and topic rules) and **Journals**
+(journals you follow). Authors and Keywords start on, Journals off, because the
+Journals tab has them. The choice is remembered in your browser. It changes only
+what you see: monitors go on collecting, and the New badge counts every source.
+
+A rule finds a word, not a subject, so some of its papers are about something
+else. **Hide weak matches**, next to Keywords, leaves out keyword papers that ALMa
+scores below 40 of 100. It starts off and deletes nothing. The score follows what
+you have saved and liked, so it can also hide a subject that is new to you.
+
+A paper that two sources found stays while either one is on. Opening one
+monitor's or one author's papers from a link shows them whatever is hidden.
 
 ## Landing view and New markers
 
@@ -207,7 +232,7 @@ the Feed like everything else.
 ### Independence — the Journals tab shares state with the rest of ALMa
 
 The Journals tab and the Inbox are **two filtered views of the same
-`feed_items` table** (`monitor_scope=journals` vs `inbox`), not separate
+`feed_items` table** (the `sources` parameter of `GET /feed`), not separate
 inboxes. A paper is one canonical `papers` row, so its **rating, membership
 status, and reading status are shared everywhere** — the Feed, Library, and
 Discovery all read the same paper.
@@ -301,7 +326,7 @@ Both endpoints below are pure reads. They do not write to mirror
 tables or sync state.
 
 ```
-GET /api/v1/feed?limit=&since_days=
+GET /api/v1/feed?limit=&since_days=&sources=authors&sources=keywords
 GET /api/v1/feed/monitors
 ```
 

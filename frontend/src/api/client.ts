@@ -1165,6 +1165,7 @@ export interface RelatedWork {
   semantic_scholar_id?: string | null
   status?: string | null
   rating?: number | null
+  reading_status?: string | null
   is_influential?: boolean
   source?: 'local' | 's2_remote'
 }
@@ -1417,6 +1418,7 @@ export interface OpenAlexWork {
   local_paper_id?: string
   local_status?: string
   local_rating?: number
+  local_reading_status?: string | null
 }
 
 export interface AuthorOpenAlexWorksPage {
@@ -3548,6 +3550,10 @@ export interface SimilarityResultItem {
   score: number
   score_breakdown?: ScoreBreakdown | null
   year?: number
+  /** A corpus paper's state; absent for a paper ALMa does not hold. */
+  status?: string | null
+  rating?: number | null
+  reading_status?: string | null
 }
 
 interface SimilarityChannelStat {
@@ -3819,6 +3825,9 @@ export interface OnlineSearchItem {
   paper_id: string | null
   paper_status: string | null
   in_library: boolean
+  /** The corpus paper's stars and reading state; 0 and null when ALMa does not hold it. */
+  rating: number
+  reading_status: string | null
   /** Query-relevance score (0–1): cross-source RRF + query-text match.
    *  This is what orders the default ("Best match") result list —
    *  search-engine semantics. */
@@ -3840,7 +3849,7 @@ export interface OnlineSearchItem {
 
 export interface OnlineSearchSaveResponse {
   paper_id: string
-  action: 'add' | 'like' | 'love' | 'dislike'
+  action: 'add' | 'like' | 'love' | 'dislike' | 'track'
   rating: number
   status: string
   match_source: string
@@ -3986,7 +3995,10 @@ export async function* onlineImportSearchStream(
 }
 
 export function onlineImportSave(body: {
-  action: 'add' | 'like' | 'love' | 'dislike'
+  /** `track` brings the paper in with no verdict and without saving it. */
+  action: 'add' | 'like' | 'love' | 'dislike' | 'track'
+  /** Also put it on the reading list, when it has no reading state yet. */
+  reading_status?: 'reading'
   openalex_id?: string
   doi?: string
   link?: string
@@ -4017,6 +4029,9 @@ export function onlineImportSave(body: {
 
 
 
+/** What brought a paper to the Feed: followed authors, keyword and topic rules, followed journals. */
+export type FeedSource = 'authors' | 'keywords' | 'journals'
+
 export function listFeedInbox(params?: {
   status?: FeedItemStatus
   sort?: 'chronological' | 'relevance'
@@ -4024,8 +4039,10 @@ export function listFeedInbox(params?: {
   offset?: number
   /** Restrict to items within the last N days. Defaults to 60 server-side. */
   since_days?: number
-  /** Split by monitor type: 'inbox' hides journals, 'journals' shows only them. */
-  monitor_scope?: 'inbox' | 'journals' | 'all'
+  /** Only papers these sources brought. Omit for all. */
+  sources?: readonly FeedSource[]
+  /** Leave out papers that only a keyword rule brought and that score low. */
+  hide_weak?: boolean
   /** Hide papers already saved to the Library or on the reading list. */
   hide_library?: boolean
 }): Promise<{ items: FeedInboxItem[]; total: number }> {
@@ -4035,9 +4052,8 @@ export function listFeedInbox(params?: {
   if (params?.limit != null) qs.set('limit', String(params.limit))
   if (params?.offset != null) qs.set('offset', String(params.offset))
   if (params?.since_days != null) qs.set('since_days', String(params.since_days))
-  if (params?.monitor_scope && params.monitor_scope !== 'all') {
-    qs.set('monitor_scope', params.monitor_scope)
-  }
+  params?.sources?.forEach((source) => qs.append('sources', source))
+  if (params?.hide_weak) qs.set('hide_weak', 'true')
   // Only sent when on — an absent param keeps the default (show everything).
   if (params?.hide_library) qs.set('hide_library', 'true')
   const q = qs.toString()

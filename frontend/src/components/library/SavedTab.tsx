@@ -13,6 +13,7 @@ import {
   HeartOff,
   ChevronDown,
   ExternalLink,
+  ThumbsDown,
   ThumbsUp,
 } from 'lucide-react'
 import {
@@ -25,10 +26,7 @@ import {
   getApiErrorMessage,
   listCollections,
   listSavedPapers,
-  isStillRunning,
-  onlineImportSave,
   type Publication,
-  type SimilarityResultItem,
   type SimilarityResponse,
   removeFromLibrary,
   updateSavedPaper,
@@ -56,7 +54,7 @@ import { StarRating } from '@/components/StarRating'
 import { DataTable } from '@/components/ui/data-table'
 import type { ColumnDef, SortingState } from '@tanstack/react-table'
 import { useDebounce } from '@/hooks/useDebounce'
-import { useToast, errorToast, stillRunningToast } from '@/hooks/useToast'
+import { useToast, errorToast } from '@/hooks/useToast'
 import { useOfferUndo, usePaperUndo } from '@/hooks/usePaperUndo'
 import { formatAuthorNames } from '@/lib/authorNames'
 import { reactionFromRating } from '@/lib/reactions'
@@ -294,17 +292,17 @@ export function SavedTab({ onOpenDetails }: SavedTabProps = {}) {
 
   const undoMutation = usePaperUndo()
 
-  // Like and Love are the `like` / `love` actions, as on every other surface:
+  // Like, Love and Dislike are the actions of those names, as on every other surface:
   // the one action route owns the rating and records the verb. The star widget
   // and the edit dialog stay on `updateLikeMutation`, because an explicit star
   // value is a `rate`, not a reaction.
   const reactMutation = useMutation({
-    mutationFn: ({ paperId, action }: { paperId: string; action: 'like' | 'love' }) =>
+    mutationFn: ({ paperId, action }: { paperId: string; action: Reaction }) =>
       applyPaperAction(paperId, action, { surface: 'library' }),
     onSuccess: (_data, { paperId, action }) => {
       void invalidateAfterPaperMutation(queryClient)
       toast({
-        title: action === 'love' ? 'Loved' : 'Liked',
+        title: { like: 'Liked', love: 'Loved', dislike: 'Disliked' }[action],
         description: 'Rating updated.',
         action: offerUndo(paperId),
       })
@@ -396,31 +394,6 @@ export function SavedTab({ onOpenDetails }: SavedTabProps = {}) {
       setSimilarLoading(false)
     }
   }, [selectedKeys])
-
-  // "Save to library" on a similar paper is the `add` action, as everywhere
-  // else. A local candidate goes through the one paper-action route; a
-  // network-only candidate through the Find & Add save route, which resolves it
-  // and applies the same contract.
-  const handleSaveSimilar = useCallback((item: SimilarityResultItem) => {
-    const save = item.paper_id
-      ? applyPaperAction(item.paper_id, 'add', { surface: 'library' })
-      : onlineImportSave({ action: 'add', doi: item.doi, link: item.url, title: item.title })
-    save.then((result) => {
-      if (isStillRunning(result)) {
-        stillRunningToast('Save still running')
-        return
-      }
-      void invalidateAfterPaperMutation(queryClient)
-      const paperId = item.paper_id ?? result.paper_id
-      toast({
-        title: 'Saved to Library',
-        description: `"${item.title}" added to the library.`,
-        action: paperId ? offerUndo(paperId) : undefined,
-      })
-    }).catch((err: unknown) => {
-      errorToast('Could not save the paper', getApiErrorMessage(err))
-    })
-  }, [offerUndo, queryClient, toast])
 
   useEffect(() => {
     setSelectedKeys((prev) => {
@@ -570,7 +543,6 @@ export function SavedTab({ onOpenDetails }: SavedTabProps = {}) {
         data={similarData}
         isLoading={similarLoading}
         onRefresh={() => handleDiscoverSimilar(true)}
-        onSave={handleSaveSimilar}
       />
 
       {/* Edit Dialog */}
@@ -739,6 +711,8 @@ export function SavedTab({ onOpenDetails }: SavedTabProps = {}) {
  * selection all come for free. The parent keeps owning selection, sort,
  * and mutation state — this component only renders and forwards events.
  */
+type Reaction = 'like' | 'love' | 'dislike'
+
 interface SavedCompactTableProps {
   visibleLikes: Publication[]
   hasMore: boolean
@@ -749,7 +723,7 @@ interface SavedCompactTableProps {
   onSortChange: (key: CompactSortKey, dir: SortDir) => void
   onRate: (paperId: string, rating: number) => void
   onReadingStatus: (paperId: string, readingStatus: ReadingStatus) => void
-  onReact: (paperId: string, action: 'like' | 'love') => void
+  onReact: (paperId: string, action: Reaction) => void
   onUndoRating: (paperId: string) => void
   onEdit: (paper: Publication) => void
   onAddToCollection: (paperId: string) => void
@@ -933,7 +907,7 @@ function SavedCompactTable({
     {
       id: 'reading',
       header: 'Read',
-      size: 184,
+      size: 152,
       enableSorting: false,
       meta: { cellOverflow: 'none' },
       cell: ({ row }) => (
@@ -957,7 +931,7 @@ function SavedCompactTable({
     {
       id: 'actions',
       header: () => <span className="sr-only">Actions</span>,
-      size: 176,
+      size: 208,
       enableSorting: false,
       enableHiding: false,
       enableResizing: false,
@@ -966,6 +940,16 @@ function SavedCompactTable({
         const reaction = reactionFromRating(row.original.rating)
         return (
         <div className="flex items-center justify-end gap-0.5" onClick={(e) => e.stopPropagation()}>
+          <Button
+            size="icon-sm"
+            variant="ghost"
+            onClick={() => (reaction === 'dislike' ? onUndoRating(row.original.id) : onReact(row.original.id, 'dislike'))}
+            title={reaction === 'dislike' ? 'Remove Dislike' : 'Dislike: a negative signal, the paper stays in your Library'}
+            aria-label="Dislike"
+            aria-pressed={reaction === 'dislike'}
+          >
+            <ThumbsDown className={cn('size-3.5 text-slate-500', reaction === 'dislike' && 'fill-current text-critical-700')} />
+          </Button>
           <Button
             size="icon-sm"
             variant="ghost"

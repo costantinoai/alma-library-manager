@@ -160,6 +160,55 @@ try {
     await page.context().close()
   }
 
+  // ALMa moved (the Pi, 2026-12-31): its old address answers 404. The popup says so, and a new
+  // address keeps the API key and takes along what was queued.
+  {
+    const OLD = 'https://pi.example/alma'
+    const page = await openPopup('moved', {
+      __PING_BY_HOST: { 'pi.example': 'gone', 'alma.example': 'alma' },
+      __SAVED: {
+        servers: [{ url: OLD, apiKey: 'secret' }], activeUrl: OLD,
+        almaOutbox: [{ id: 'ob_1', url: OLD, identity: { profile: 'prod', db_fingerprint: 'c227f1e4ba38' }, body: { doi: '10.1/x', title: 'Queued while it was away' }, createdAt: 1, attempts: 0, lastError: '', status: 'queued' }],
+      },
+    })
+    await page.locator('#save-btn:enabled').waitFor()
+    check((await text(page, '#result')).includes('answers, but not as ALMa'), 'moved: the popup says it is not ALMa that answers')
+    check(!(await text(page, '#result')).includes('is down'), 'moved: it does not say ALMa is down')
+    await shot(page, 'moved')
+    await page.click('#result a')
+    await page.locator('.sm-row .sm-blocked').waitFor()
+    await shot(page, 'moved-servers')
+    await page.click('.sm-row:has-text("pi.example") .sm-edit')
+    check((await page.locator('.sm-form .sm-input:not(.sm-input-key)').inputValue()) === OLD, 'moved: the pencil puts the address in the form')
+    await shot(page, 'moved-change')
+    await page.fill('.sm-form .sm-input:not(.sm-input-key)', 'https://alma.example')
+    await page.click('.sm-submit')
+    await page.locator('.sm-row.is-active:has-text("alma.example") .dot.is-on').waitFor()
+    const state = await page.evaluate(() => window.__STORE)
+    check(state.servers.length === 1 && state.servers[0].apiKey === 'secret', 'moved: the server kept its API key')
+    check(state.almaOutbox[0].url === 'https://alma.example', 'moved: the queued paper goes to the new address')
+    check((await text(page, '.ob-row')).includes('Queued while it was away'), 'moved: the queue lists what waits')
+    check(!(await page.locator('#main').isVisible()), 'moved: the Servers panel stays alone on screen')
+    await shot(page, 'moved-done')
+    await page.click('.ob-sync')
+    await page.locator('.ob-row').waitFor({ state: 'detached' })
+    const sent = await page.evaluate(() => window.__SENT.filter((r) => r.path === '/save'))
+    check(sent.length === 1 && sent[0].host === 'alma.example' && sent[0].key === 'secret', `moved: it was delivered there once, with the key (${JSON.stringify(sent)})`)
+    await page.context().close()
+  }
+
+  // A sign-in page answers in front of ALMa: that is not an ALMa that is up.
+  {
+    const page = await openPopup('signin', {
+      __PING_BY_HOST: { 'alma.example': 'signin' },
+      __SAVED: { servers: [{ url: 'https://alma.example', apiKey: '' }], activeUrl: 'https://alma.example' },
+    })
+    await page.locator('#save-btn:enabled').waitFor()
+    check((await text(page, '#result')).includes('API key may have changed'), 'signin: the popup points at the address and the key')
+    check((await text(page, '#save-btn')) === 'Save for later', 'signin: a save is queued, not sent to the sign-in page')
+    await page.context().close()
+  }
+
   // The permission is not given: the server is not added, and the panel says why.
   for (const [mode, words] of [['deny', 'denied'], ['refuse', "Couldn't save the server"]]) {
     const page = await openPopup(mode, { __PERMISSION: mode })

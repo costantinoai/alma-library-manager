@@ -105,5 +105,59 @@ function reset() {
     assert.deepStrictEqual(registered, []);
   });
 
+  // What a fetch to each kind of address gives back.
+  const answers = {
+    alma: async () => ({ ok: true, status: 200, json: async () => ({ ok: true, service: "alma", connector_version: 2, alma_version: "0.26.4" }) }),
+    signin: async () => ({ ok: true, status: 200, json: async () => { throw new SyntaxError("a page"); } }),
+    otherJson: async () => ({ ok: true, status: 200, json: async () => ({ hello: "world" }) }),
+    gone: async () => ({ ok: false, status: 404 }),
+    badKey: async () => ({ ok: false, status: 401 }),
+    broken: async () => ({ ok: false, status: 502 }),
+    silent: async () => { throw new TypeError("NetworkError"); },
+  };
+  const probed = async (kind) => {
+    globalThis.fetch = answers[kind];
+    return S.probe({ url: "https://alma.example", apiKey: "k" });
+  };
+
+  await test("only ALMa's own handshake counts as online", async () => {
+    const seen = {};
+    for (const kind of Object.keys(answers)) { const c = await probed(kind); seen[kind] = c.online ? "online" : c.problem; }
+    assert.deepStrictEqual(seen, {
+      alma: "online", signin: "other", otherJson: "other", gone: "other", badKey: "key", broken: "down", silent: "down",
+    });
+  });
+
+  await test("the reason names the address, and says when it is not ALMa that answers", async () => {
+    assert.match(S.offlineReason(await probed("gone")), /alma\.example answers, but not as ALMa/);
+    assert.match(S.offlineReason(await probed("silent")), /alma\.example is down/);
+    assert.match(S.offlineReason({ url: "https://alma.example" }), /has not answered yet/);
+  });
+
+  await test("a busy server gets more than the second and a half a Pi can need", async () => {
+    globalThis.fetch = (url, init) => new Promise((done, fail) => {
+      const timer = setTimeout(() => done(answers.alma()), 1700);
+      init.signal.addEventListener("abort", () => { clearTimeout(timer); fail(new Error("aborted")); });
+    });
+    assert.strictEqual((await S.probe({ url: "https://alma.example", apiKey: "" })).online, true);
+  });
+
+  await test("a changed address keeps the key, the place and the active role", async () => {
+    reset();
+    await S.save({ servers: [{ url: "https://old.example/alma", apiKey: "secret" }, { url: "http://localhost:8000" }], activeUrl: "https://old.example/alma" });
+    await S.changeAddress("https://old.example/alma", "https://new.example/", "");
+    assert.deepStrictEqual(await S.load(), {
+      servers: [{ url: "https://new.example", apiKey: "secret" }, { url: "http://localhost:8000", apiKey: "" }],
+      activeUrl: "https://new.example",
+    });
+  });
+
+  await test("changing to an address already saved leaves one server; a new key replaces the old one", async () => {
+    reset();
+    await S.save({ servers: [{ url: "https://old.example", apiKey: "a" }, { url: "https://new.example", apiKey: "b" }], activeUrl: "https://new.example" });
+    await S.changeAddress("https://old.example", "https://new.example", "c");
+    assert.deepStrictEqual(await S.load(), { servers: [{ url: "https://new.example", apiKey: "c" }], activeUrl: "https://new.example" });
+  });
+
   console.log("\n" + passed + " passed, " + failed + " failed");
 })();

@@ -9,8 +9,10 @@ imports both of them. This module imports none of the three.
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Iterable
 from datetime import timedelta
 
+from alma.core.paper_groups import self_upload_sql
 from alma.core.sql_helpers import table_exists
 from alma.core.time import utcnow
 
@@ -18,6 +20,51 @@ from alma.core.time import utcnow
 #: by when a monitor first fetched it. The list route, Home and the stale-score
 #: rescore read this one number.
 FEED_INBOX_DAYS = 60
+
+#: The Feed's sources as its page names them, each with the monitor types behind
+#: it. The empty type is a followed author's row from before monitors had types.
+FEED_SOURCES: dict[str, tuple[str, ...]] = {
+    "authors": ("author", ""),
+    "keywords": ("query", "topic", "preprint", "branch"),
+    "journals": ("venue",),
+}
+
+
+_KEYWORD_TYPES_SQL = ", ".join(f"'{name}'" for name in FEED_SOURCES["keywords"])
+
+#: Below this score (0-100) a paper that only a keyword rule brought is a weak
+#: match: the word is there, the subject usually is not. In 24 such papers of one
+#: Feed, all ten at 40 or more were on the rule's subject and one of the
+#: fourteen below was (2027-01-02).
+WEAK_KEYWORD_SCORE = 40
+
+
+def feed_sources_sql(sources: Iterable[str]) -> str:
+    """A Feed row (``fi``, its monitor ``fm``) that one of these `FEED_SOURCES` brought."""
+    types = ", ".join(f"'{name}'" for source in sources for name in FEED_SOURCES[source])
+    return f"COALESCE(fm.monitor_type, fi.monitor_type, '') IN ({types})"
+
+
+def keyword_self_upload_sql(item_alias: str = "fi", paper_alias: str = "p") -> str:
+    """A self-uploaded file that a keyword rule brought: the Feed does not show it.
+
+    A rule matches any text, and sites like Zenodo take any file: of 167 papers
+    that two rules had brought, 66 were such uploads (Pi, 2027-01-02). The same
+    file from a followed author is shown: the author is why it is there.
+    """
+    return (
+        f"(COALESCE({item_alias}.monitor_type, '') IN ({_KEYWORD_TYPES_SQL}) "
+        f"AND {self_upload_sql(paper_alias)})"
+    )
+
+
+def weak_keyword_match_sql(item_alias: str = "fi") -> str:
+    """A keyword rule's row that scores below `WEAK_KEYWORD_SCORE`; 0 is not scored yet."""
+    return (
+        f"(COALESCE({item_alias}.monitor_type, '') IN ({_KEYWORD_TYPES_SQL}) "
+        f"AND {item_alias}.signal_value > 0 AND {item_alias}.signal_value < {WEAK_KEYWORD_SCORE})"
+    )
+
 
 # What a stored Feed score was computed with, read from its own breakdown
 # (`ranker.apply_repaired_prior` stamps both). NULL for an unscored row or one

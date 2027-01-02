@@ -13,9 +13,8 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
+import { ActionablePaperCard } from '@/components/shared'
 import { Button } from '@/components/ui/button'
-import { StatusBadge } from '@/components/ui/status-badge'
-import { truncate } from '@/lib/utils'
 
 const PAGE = 30
 
@@ -38,10 +37,9 @@ interface InsightsPaperDrilldownProps {
 
 /**
  * I-19: the ONE reusable paper-list drilldown for Insights — a graph cluster, or
- * a topic / journal / institution / year bar all open this same read-only
- * dialog. It mirrors the Health page's `HealthDimensionDrilldown` pattern
- * (Dialog + `useInfiniteQuery` paging) minus the repair/remove actions, since
- * Insights is descriptive (D7). Rendered open whenever `target` is non-null.
+ * a topic / journal / institution / year bar all open this same dialog. It mirrors the Health page's `HealthDimensionDrilldown` pattern
+ * (Dialog + `useInfiniteQuery` paging) minus the repair/remove actions. Each
+ * paper has the same buttons as everywhere else. Rendered open whenever `target` is non-null.
  */
 export function InsightsPaperDrilldown({ target, onClose }: InsightsPaperDrilldownProps) {
   const open = target !== null
@@ -88,7 +86,9 @@ export function InsightsPaperDrilldown({ target, onClose }: InsightsPaperDrilldo
           ) : items.length === 0 ? (
             <p className="py-8 text-center text-sm text-slate-400">No papers found.</p>
           ) : (
-            items.map((paper) => <PaperRow key={paper.id} paper={paper} />)
+            items.map((paper) => (
+              <ActionablePaperCard key={paper.id} paper={paper} surface="library" savedReadOnly size="compact" />
+            ))
           )}
           {query.hasNextPage && (
             <div className="pt-2 text-center">
@@ -109,26 +109,5 @@ export function InsightsPaperDrilldown({ target, onClose }: InsightsPaperDrilldo
         </div>
       </DialogContent>
     </Dialog>
-  )
-}
-
-function PaperRow({ paper }: { paper: Publication }) {
-  return (
-    <div className="">
-      <p className="text-sm font-medium text-alma-800">{paper.title}</p>
-      <p className="mt-1 text-xs text-slate-500">
-        {paper.authors ? truncate(paper.authors, 90) : 'Unknown authors'}
-      </p>
-      <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-400">
-        {paper.year != null && <span className="tabular-nums">{paper.year}</span>}
-        {paper.journal ? <span className="truncate">· {paper.journal}</span> : null}
-        <span className="tabular-nums">· {paper.cited_by_count} cites</span>
-        {typeof paper.rating === 'number' && paper.rating > 0 ? (
-          <StatusBadge tone="neutral" size="sm">
-            ★ {paper.rating}
-          </StatusBadge>
-        ) : null}
-      </div>
-    </div>
   )
 }

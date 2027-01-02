@@ -10392,22 +10392,42 @@
             "description": "Hide papers already saved to the Library or on the reading list."
           },
           {
-            "name": "monitor_scope",
+            "name": "sources",
             "in": "query",
             "required": false,
             "schema": {
               "anyOf": [
                 {
-                  "type": "string"
+                  "type": "array",
+                  "items": {
+                    "enum": [
+                      "authors",
+                      "keywords",
+                      "journals"
+                    ],
+                    "type": "string"
+                  }
                 },
                 {
                   "type": "null"
                 }
               ],
-              "description": "Split by monitor type: 'inbox' (exclude journals) | 'journals' (venue only) | omit for all",
-              "title": "Monitor Scope"
+              "description": "Only papers brought by these sources; repeat the parameter for more than one. authors: followed authors. keywords: keyword, topic, preprint and branch monitors. journals: followed journals. Omit for all.",
+              "title": "Sources"
             },
-            "description": "Split by monitor type: 'inbox' (exclude journals) | 'journals' (venue only) | omit for all"
+            "description": "Only papers brought by these sources; repeat the parameter for more than one. authors: followed authors. keywords: keyword, topic, preprint and branch monitors. journals: followed journals. Omit for all."
+          },
+          {
+            "name": "hide_weak",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Leave out papers that only a keyword rule brought and that score below 40.",
+              "default": false,
+              "title": "Hide Weak"
+            },
+            "description": "Leave out papers that only a keyword rule brought and that score below 40."
           },
           {
             "name": "x-api-key",

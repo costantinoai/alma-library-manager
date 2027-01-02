@@ -351,6 +351,22 @@ def _write_similarity_cache(
         logger.debug("Cache store failed: %s", redact_sensitive_text(str(exc)))
 
 
+def _with_paper_state(
+    db: sqlite3.Connection, items: list[SimilarityResultItem]
+) -> list[SimilarityResultItem]:
+    """The results with each corpus paper's membership, rating and reading state as of now."""
+    ids = [item.paper_id for item in items if item.paper_id]
+    rows = db.execute(
+        f"SELECT id, status, rating, reading_status FROM papers WHERE id IN ({','.join('?' * len(ids))})",
+        ids,
+    ).fetchall()
+    state = {str(row["id"]): dict(row) for row in rows}
+    return [
+        item.model_copy(update={k: v for k, v in state.get(item.paper_id or "", {}).items() if k != "id"})
+        for item in items
+    ]
+
+
 @router.post(
     "/similar",
     summary="Discover papers similar to selected publications",
@@ -387,7 +403,7 @@ def discover_similar(
                 if utcnow() < expires_at:
                     cached_results = json.loads(row["results"])
                     return SimilarityResponse(
-                        results=[SimilarityResultItem(**r) for r in cached_results],
+                        results=_with_paper_state(db, [SimilarityResultItem(**r) for r in cached_results]),
                         cached=True,
                         cache_key=cache_key,
                         seed_count=len(req.paper_ids),
@@ -430,12 +446,13 @@ def discover_similar(
 
             # A search a source did not answer is not cached: the next request
             # asks again instead of serving the outage for the cache's lifetime.
-            if not unanswered:
-                cache_conn = open_db_connection()
-                try:
-                    _write_similarity_cache(cache_conn, cache_key, sorted_ids, items)
-                finally:
-                    cache_conn.close()
+            conn = open_db_connection()
+            try:
+                if not unanswered:
+                    _write_similarity_cache(conn, cache_key, sorted_ids, items)
+                items = _with_paper_state(conn, items)
+            finally:
+                conn.close()
 
             payload = SimilarityResponse(
                 results=items,
