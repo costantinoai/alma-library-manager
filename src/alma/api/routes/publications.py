@@ -850,6 +850,7 @@ def _openalex_work_to_related_work(
         "semantic_scholar_id": None,
         "status": (local["status"] if (local is not None and "status" in local.keys()) else None),
         "rating": (local["rating"] if (local is not None and "rating" in local.keys()) else None),
+        "reading_status": local["reading_status"] if local is not None else None,
         "is_influential": False,
         "in_library": in_library,
         "source": "openalex",

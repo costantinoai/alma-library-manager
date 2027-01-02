@@ -1,10 +1,9 @@
 import { useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useOfferUndo } from '@/hooks/usePaperUndo'
-import { BookOpen, Search, XCircle } from 'lucide-react'
+import { BookOpen, Search } from 'lucide-react'
 
 import {
-  applyPaperAction,
   getReadingQueue,
   type Publication,
   updateReadingStatus,
@@ -12,10 +11,9 @@ import {
 import { ErrorState } from '@/components/ui/ErrorState'
 import { LoadingState } from '@/components/ui/LoadingState'
 import { StatusBadge } from '@/components/ui/status-badge'
-import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
-import { MetricTile, PaperCard, type PaperCardPaper } from '@/components/shared'
+import { ActionablePaperCard, MetricTile } from '@/components/shared'
 import { useToast, errorToast} from '@/hooks/useToast'
 import { navigateTo } from '@/lib/hashRoute'
 import { invalidateAfterPaperMutation } from '@/lib/queryHelpers'
@@ -84,7 +82,7 @@ export function ReadingListTab() {
     retry: 1,
   })
 
-  const { offerUndo, offerReadingUndo } = useOfferUndo()
+  const { offerReadingUndo } = useOfferUndo()
 
   const updateReadingMutation = useMutation({
     mutationFn: ({ paperId, nextStatus }: {
@@ -98,23 +96,6 @@ export function ReadingListTab() {
     },
     onError: () => {
       errorToast('Error', 'Failed to update reading status.')
-    },
-  })
-
-  const saveToLibraryMutation = useMutation({
-    // "Save" is the `add` action on the one paper-action route: 3★ and a save
-    // event, as everywhere else. It used `POST /library/saved` at 0★.
-    mutationFn: (paperId: string) => applyPaperAction(paperId, 'add', { surface: 'library' }),
-    onSuccess: async (_data, paperId) => {
-      await invalidateAfterPaperMutation(queryClient)
-      toast({
-        title: 'Saved',
-        description: 'Paper added to the saved library.',
-        action: offerUndo(paperId),
-      })
-    },
-    onError: () => {
-      errorToast('Error', 'Failed to save this paper to the library.')
     },
   })
 
@@ -220,23 +201,6 @@ export function ReadingListTab() {
               ) : (
                 <div className="space-y-3">
                   {section.items.map((paper) => {
-                    const cardPaper: PaperCardPaper = {
-                      id: paper.id,
-                      title: paper.title,
-                      authors: paper.authors,
-                      year: paper.year ?? null,
-                      journal: paper.journal ?? undefined,
-                      url: paper.url ?? undefined,
-                      doi: paper.doi ?? undefined,
-                      publication_date: paper.publication_date ?? undefined,
-                      cited_by_count: paper.cited_by_count ?? 0,
-                      abstract: paper.abstract ?? undefined,
-                      rating: paper.rating ?? undefined,
-                      status: paper.status ?? undefined,
-                      tldr: paper.tldr ?? null,
-                      influential_citation_count: paper.influential_citation_count ?? 0,
-                      global_signal_score: paper.global_signal_score ?? 0,
-                    }
                     const readingStatusSlot = (
                       <div className="flex flex-wrap items-center gap-2">
                         <StatusBadge tone="neutral">
@@ -262,35 +226,18 @@ export function ReadingListTab() {
                             ))}
                           </SelectContent>
                         </Select>
-                        {paper.status !== 'library' && (
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            onClick={() => saveToLibraryMutation.mutate(paper.id)}
-                            disabled={saveToLibraryMutation.isPending}
-                          >
-                            Save to Library
-                          </Button>
-                        )}
-                        <Button
-                          size="sm"
-                          variant="muted"
-                          onClick={() => updateReadingMutation.mutate({ paperId: paper.id, nextStatus: null, previous: paper.reading_status ?? null })}
-                          disabled={updateReadingMutation.isPending}
-                        >
-                          <XCircle className="mr-1 h-4 w-4" />
-                          Remove from List
-                        </Button>
                       </div>
                     )
                     return (
-                      <PaperCard
+                      <ActionablePaperCard
                         key={paper.id}
-                        paper={cardPaper}
+                        paper={paper}
+                        surface="library"
+                        savedReadOnly={paper.status === 'library'}
                         readingStatusSlot={readingStatusSlot}
                         onPivot={() => navigateTo('discovery', {
-                          seed: cardPaper.id,
-                          seedTitle: cardPaper.title,
+                          seed: paper.id,
+                          seedTitle: paper.title,
                         })}
                       />
                     )

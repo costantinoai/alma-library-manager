@@ -54,13 +54,10 @@ import {
   removeKeptSeparate,
   getApiErrorMessage,
   getPriorWorks,
-  isStillRunning,
-  onlineImportSave,
   refreshPaperNetwork,
   removeFromLibrary,
   resolveImportedPublicationsOpenAlex,
   trackInteraction,
-  updateReadingStatus,
   updateSavedPaper,
   type KeptSeparatePaper,
   type PaperActionSurface,
@@ -69,28 +66,21 @@ import {
   type Publication,
   type RelatedWork,
 } from '@/api/client'
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
-import type { PaperReaction } from '@/components/discovery/PaperActionBar'
-import { PaperCard, SignalChip, type PaperCardPaper } from '@/components/shared'
+import { ActionablePaperCard, PaperActions, SignalChip } from '@/components/shared'
+import { ReadingStatusSelect } from '@/components/shared/ReadingStatusSelect'
 import { AuthorHoverCard } from '@/components/authors/AuthorHoverCard'
 import { PaperPdfSection } from '@/components/pdf/PaperPdfSection'
 import type { PaperPdfState } from '@/api/client'
 import { useAsyncRefresh } from '@/hooks/useAsyncRefresh'
-import { errorToast, stillRunningToast, useToast } from '@/hooks/useToast'
-import { useOfferUndo, usePaperUndo } from '@/hooks/usePaperUndo'
+import { errorToast, useToast } from '@/hooks/useToast'
+import { useOfferUndo } from '@/hooks/usePaperUndo'
 import { parseAuthorNames } from '@/lib/authorNames'
 import { buildHashRoute, navigateTo } from '@/lib/hashRoute'
-import { reactionFromRating } from '@/lib/reactions'
 import {
   invalidateAfterPaperMutation,
   invalidateQueries,
 } from '@/lib/queryHelpers'
 import { cn, formatPublicationDate } from '@/lib/utils'
-
-/** The reading select's "none" option is `__none__`, the API's is null. */
-function readingFromSelect(value: string): 'reading' | 'done' | 'excluded' | null {
-  return value === '__none__' ? null : (value as 'reading' | 'done' | 'excluded')
-}
 
 interface PaperTopic {
   term: string
@@ -234,6 +224,15 @@ export function PaperDetailPanel({ paper, open, onOpenChange, surface }: PaperDe
   const isLibraryPaper = p?.status === 'library'
   const hasUnsavedNotes = (p?.notes ?? '') !== notesDraft
 
+  /** Read this paper again after a change to it. */
+  const reloadDetails = () => {
+    if (!p?.id) return
+    api
+      .get<PaperDetails>(`/papers/${encodeURIComponent(p.id)}/details`)
+      .then((data) => setDetails(data))
+      .catch((err: unknown) => console.warn('[PaperDetailPanel] details reload failed', p.id, err))
+  }
+
   const notesMutation = useMutation({
     mutationFn: ({ paperId, notes }: { paperId: string; notes: string }) =>
       updateSavedPaper(paperId, { notes }),
@@ -311,12 +310,7 @@ export function PaperDetailPanel({ paper, open, onOpenChange, surface }: PaperDe
   const detachMutation = useMutation({
     mutationFn: (childId: string) => detachPaper(childId),
     onSuccess: (result) => {
-      if (p?.id) {
-        api
-          .get<PaperDetails>(`/papers/${encodeURIComponent(p.id)}/details`)
-          .then((data) => setDetails(data))
-          .catch(() => {})
-      }
+      reloadDetails()
       void invalidateAfterPaperMutation(queryClient)
       void invalidateQueries(queryClient, ['library-info'])
       toast({
@@ -330,12 +324,7 @@ export function PaperDetailPanel({ paper, open, onOpenChange, surface }: PaperDe
   })
 
   const refreshGroup = () => {
-    if (p?.id) {
-      api
-        .get<PaperDetails>(`/papers/${encodeURIComponent(p.id)}/details`)
-        .then((data) => setDetails(data))
-        .catch(() => {})
-    }
+    reloadDetails()
     void invalidateAfterPaperMutation(queryClient)
     void invalidateQueries(queryClient, ['library-info'])
   }
@@ -512,6 +501,23 @@ export function PaperDetailPanel({ paper, open, onOpenChange, surface }: PaperDe
                 <SignalChip kind="meta" size="default" className="capitalize">{p.status}</SignalChip>
               )}
             </div>
+
+            {/* Every paper button. Removing from the Library stays in the
+                menu above, where it is confirmed. */}
+            <PaperActions
+              compact
+              showLabels
+              savedReadOnly
+              surface={surface === 'feed' || surface === 'discovery' ? 'papers' : surface}
+              target={{
+                paperId: p.id,
+                title: p.title,
+                status: p.status,
+                rating: p.rating,
+                readingStatus: p.reading_status,
+              }}
+              onChanged={reloadDetails}
+            />
 
             {/* External links */}
             <div className="flex flex-wrap items-center gap-3 text-xs">
@@ -1146,23 +1152,10 @@ function RelatedWorksSection({
 
 
 /**
- * Single row in a related-works section. Renders the canonical
- * `<PaperCard size="compact">` so Builds-on / Extended-by reads in
- * the exact same shape and tone as Library / Feed / Discovery rows.
- * Click-to-open opens the parent dialog on this paper; the brand
- * Discover-similar Compass icon (PaperCard's `onPivot` slot) takes
- * over what this surface used to call "Pivot" — the word is gone.
- *
- * Action contract is the canonical Add / Like / Love / Dislike
- * (3/4/5/1) wired through `onlineImportSave` — same path Find &
- * Add uses, which means non-local rows (only an OpenAlex ID +
- * title) get auto-resolved + saved on first action without a
- * separate "import then save" step. Local rows route through the
- * same endpoint; the backend dedupes by openalex_id / paper_id.
- *
- * Local rows additionally get the reading-status select via
- * PaperCard's `quickActions` slot (parity with Library landing /
- * AuthorDetailPanel publications tab).
+ * Single row in a related-works section: the shared compact card with every
+ * paper button. A row ALMa does not hold (only an OpenAlex id and a title) is
+ * brought in by the first button pressed. Click-to-open and the
+ * Discover-similar icon both open the dialog on this paper.
  */
 function RelatedWorkRow({
   work,
@@ -1173,159 +1166,45 @@ function RelatedWorkRow({
   direction: 'prior' | 'derivative'
   onPivotClick: (paperId: string, title: string) => void
 }) {
-  const queryClient = useQueryClient()
-  const { toast } = useToast()
-  // Per-row reaction + saved state. The backend response from
-  // onlineImportSave is authoritative — we mirror its `status`
-  // (library vs other) and the reaction from the action that fired.
-  const [reaction, setReaction] = useState<PaperReaction>(reactionFromRating(work.rating))
-  const [isSaved, setIsSaved] = useState<boolean>(!!work.paper_id && work.rating != null)
-  const [readingStatus, setReadingStatus] = useState<string>('__none__')
-  const hasLocal = !!work.paper_id
-  // Project the trimmed RelatedWork shape onto the canonical
-  // PaperCardPaper shape. Use the RelatedWork's openalex_id as the
-  // card id when there's no local row, so the key stays stable.
-  const cardPaper: PaperCardPaper = {
-    id: work.paper_id || `related-${work.title}`,
-    title: work.title,
-    authors: work.authors ?? '',
-    year: work.year ?? null,
-    journal: work.journal ?? undefined,
-    doi: work.doi ?? undefined,
-    url: work.url ?? undefined,
-    cited_by_count: work.cited_by_count ?? 0,
-    influential_citation_count: work.influential_citation_count ?? 0,
-    rating: work.rating ?? undefined,
-    tldr: work.tldr ?? null,
-    status: isSaved ? 'library' : undefined,
-  }
-
-  const { offerUndo, offerReadingUndo } = useOfferUndo()
-
-  const actionMutation = useMutation({
-    mutationFn: (action: 'add' | 'like' | 'love' | 'dislike') =>
-      onlineImportSave({
-        action,
-        openalex_id: (work as { openalex_id?: string }).openalex_id ?? undefined,
-        doi: work.doi ?? undefined,
-        title: work.title,
-      }),
-    onSuccess: (resp, action) => {
-      if (isStillRunning(resp)) {
-        stillRunningToast('Save still running')
-        return
-      }
-      const wasSaved = isSaved
-      const wasReaction = reaction
-      setIsSaved(resp.status === 'library')
-      setReaction(action === 'add' ? null : action)
-      void invalidateAfterPaperMutation(queryClient)
-      void invalidateQueries(queryClient, ['paper-prior-works'], ['paper-derivative-works'])
-      toast({
-        title:
-          action === 'dislike'
-            ? resp.status === 'library'
-              ? 'Signal recorded'
-              : 'Dismissed'
-            : action === 'like'
-              ? 'Liked'
-              : action === 'love'
-                ? 'Loved'
-                : 'Saved to Library',
-        description: resp.title || work.title,
-        action: resp.paper_id
-          ? {
-              label: 'Undo',
-              onClick: () => {
-                offerUndo(resp.paper_id!).onClick()
-                setIsSaved(wasSaved)
-                setReaction(wasReaction)
-              },
-            }
-          : undefined,
-      })
-    },
-    onError: () => errorToast('Error', 'Action failed'),
-  })
-
-  const undoMutation = usePaperUndo()
-
-  const readingMutation = useMutation({
-    mutationFn: ({ status }: { status: string; previous: string }) =>
-      updateReadingStatus(work.paper_id!, readingFromSelect(status)),
-    onSuccess: (_data, { previous }) => {
-      void invalidateAfterPaperMutation(queryClient)
-      toast({
-        title: 'Reading status updated',
-        action: {
-          label: 'Undo',
-          onClick: () => {
-            offerReadingUndo(work.paper_id!, readingFromSelect(previous)).onClick()
-            setReadingStatus(previous)
-          },
-        },
-      })
-    },
-    onError: () => errorToast('Error', 'Could not update reading status'),
-  })
-
-  const readingStatusSlot = hasLocal ? (
-    <Select
-      value={readingStatus}
-      onValueChange={(v) => {
-        readingMutation.mutate({ status: v, previous: readingStatus })
-        setReadingStatus(v)
-      }}
-    >
-      <SelectTrigger className="h-7 w-[120px] text-xs">
-        <SelectValue placeholder="Reading" />
-      </SelectTrigger>
-      <SelectContent>
-        <SelectItem value="__none__">Not on list</SelectItem>
-        <SelectItem value="reading">Reading</SelectItem>
-        <SelectItem value="done">Done</SelectItem>
-        <SelectItem value="excluded">Excluded</SelectItem>
-      </SelectContent>
-    </Select>
-  ) : undefined
-
+  const openThis = work.paper_id ? () => onPivotClick(work.paper_id!, work.title) : undefined
   return (
-    <PaperCard
-      paper={cardPaper}
+    <ActionablePaperCard
+      paper={{
+        id: work.paper_id || `related-${work.title}`,
+        title: work.title,
+        authors: work.authors ?? '',
+        year: work.year ?? null,
+        journal: work.journal ?? undefined,
+        doi: work.doi ?? undefined,
+        url: work.url ?? undefined,
+        cited_by_count: work.cited_by_count ?? 0,
+        influential_citation_count: work.influential_citation_count ?? 0,
+        rating: work.rating ?? undefined,
+        tldr: work.tldr ?? null,
+        status: work.status ?? undefined,
+      }}
+      target={{
+        paperId: work.paper_id,
+        title: work.title,
+        openalexId: work.openalex_id,
+        doi: work.doi,
+        url: work.url,
+        status: work.status,
+        rating: work.rating,
+        readingStatus: work.reading_status,
+      }}
       size="compact"
       // Lighter shade than the dialog body — matches the "more
       // forefront = lighter" rule (the dialog body now sits on warm
       // parchment, the cards inside lift to off-white).
       className="bg-surface-2"
-      isSaved={isSaved}
-      reaction={reaction}
-      actionDisabled={actionMutation.isPending}
-      onAdd={() => actionMutation.mutate('add')}
-      onLike={() => actionMutation.mutate('like')}
-      onLove={() => actionMutation.mutate('love')}
-      onDislike={() => actionMutation.mutate('dislike')}
-      onUndo={(aspect) => {
-        if (!work.paper_id) return
-        undoMutation.mutate({ paperId: work.paper_id, aspect })
-        if (aspect === 'membership') {
-          setIsSaved(false)
-          setReaction(null)
-        } else if (aspect === 'rating') {
-          setReaction(null)
-        }
-      }}
-      readingStatusSlot={readingStatusSlot}
-      // Click-to-open re-seeds the parent dialog with this paper
-      // (only when the row is in the local corpus — non-local
-      // rows have no detail page to open, so the click is no-op).
-      onDetails={hasLocal ? () => onPivotClick(work.paper_id!, work.title) : undefined}
-      // Discover-similar Compass action — same primitive PaperCard
-      // exposes everywhere (Feed / Discovery / Library). No
-      // "Pivot" word in the UI; the icon + tooltip carries the
-      // affordance.
-      onPivot={
-        hasLocal ? () => onPivotClick(work.paper_id!, work.title) : undefined
+      readingStatusSlot={
+        work.paper_id ? (
+          <ReadingStatusSelect paperId={work.paper_id} value={work.reading_status} />
+        ) : undefined
       }
+      onDetails={openThis}
+      onPivot={openThis}
       // Influential-citation gold star is a derivative-only signal;
       // surface it via PaperCard's trailingHeader slot so it sits at
       // the top-right of the card instead of inline with the title.

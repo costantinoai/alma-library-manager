@@ -131,12 +131,12 @@ try {
   const titleNode = page.getByText(title.slice(0, 60)).first()
   await titleNode.waitFor({ timeout: 30_000 })
   const removeButton = (await titleNode.evaluateHandle((node) => {
-    const isRemove = (button) => button.textContent?.trim() === 'Remove from List'
+    const isRemove = (button) => button.getAttribute('aria-label') === 'Remove from reading list'
     let element = node
     while (element && ![...element.querySelectorAll('button')].some(isRemove)) element = element.parentElement
     return element ? [...element.querySelectorAll('button')].find(isRemove) : null
   })).asElement()
-  assert.ok(removeButton, 'no "Remove from List" button on the Reading list card')
+  assert.ok(removeButton, 'no reading-list button on the Reading list card')
   await Promise.all([
     page.waitForResponse((r) => r.request().method() === 'PATCH' && r.url().includes(`/library/papers/${paperId}/reading-status`)),
     removeButton.click(),

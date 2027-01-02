@@ -88,6 +88,28 @@ export function invalidateAfterPaperMutation(
 }
 
 /**
+ * After a button on a paper's card: `invalidateAfterPaperMutation`, plus the
+ * lists that show single papers outside Feed, Discovery and the Library.
+ */
+export function invalidatePaperLists(qc: QueryClient, lensId?: string | null): Promise<unknown> {
+  return Promise.all([
+    invalidateAfterPaperMutation(qc, lensId),
+    invalidateQueryRoots(
+      qc,
+      'library-papers',
+      'library-collection-items',
+      'library-import-unresolved',
+      'bootstrap',
+      'author-publications',
+      'author-detail',
+      'insights-papers',
+      'paper-prior-works',
+      'paper-derivative-works',
+    ),
+  ])
+}
+
+/**
  * After anything that changes an author's identity, membership or attention
  * state. Every screen that counts or lists authors refreshes here: the page,
  * the Needs attention list, Health and Home, so none of them can keep showing a

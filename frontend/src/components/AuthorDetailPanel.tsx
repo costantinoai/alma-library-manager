@@ -17,32 +17,21 @@ import {
 
 import {
   api,
-  applyPaperAction,
   followAuthor,
   getApiErrorMessage,
   getAuthorDetail,
   listAuthorOpenAlexWorks,
   rejectAuthorSuggestion,
-  isStillRunning,
-  onlineImportSave,
   softRemoveAuthor,
   unfollowAuthor,
-  updateReadingStatus,
   type Author,
   type AuthorDetail,
   type AuthorSuggestion,
   type OpenAlexWork,
   type Publication,
 } from '@/api/client'
-import { PaperActionBar, type PaperReaction } from '@/components/discovery/PaperActionBar'
-import { PaperCard, type PaperCardPaper } from '@/components/shared'
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select'
+import { ActionablePaperCard, PaperActions } from '@/components/shared'
+import { ReadingStatusSelect } from '@/components/shared/ReadingStatusSelect'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
@@ -62,14 +51,11 @@ import { AuthorMergeHistory } from '@/components/authors/AuthorMergeHistory'
 import { ConfirmDialog } from '@/components/library'
 import { AuthorSignalBar } from '@/components/authors/AuthorSignalBar'
 import { AuthorIdentifierResolution } from '@/components/authors/AuthorIdentifierResolution'
-import { useToast, errorToast, stillRunningToast } from '@/hooks/useToast'
-import { useOfferUndo, usePaperUndo } from '@/hooks/usePaperUndo'
+import { useToast, errorToast } from '@/hooks/useToast'
 import { navigateTo } from '@/lib/hashRoute'
 import { describeJobLaunch } from '@/lib/activity'
-import { reactionFromRating } from '@/lib/reactions'
 import {
   invalidateAfterAuthorChange,
-  invalidateAfterPaperMutation,
   invalidateQueries,
 } from '@/lib/queryHelpers'
 import { formatDate, formatNumber, truncate } from '@/lib/utils'
@@ -120,13 +106,6 @@ function MetricCard({
   )
 }
 
-/** Toast title after an Add / Like / Love lands — local-row and OpenAlex saves alike. */
-const SAVED_ACTION_LABELS: Record<'add' | 'like' | 'love', string> = {
-  add: 'Saved to Library',
-  like: 'Liked',
-  love: 'Loved',
-}
-
 function scopeDescription(scope: Scope): string {
   if (scope === 'library') return 'Curated library papers only.'
   if (scope === 'background') return 'Tracked background corpus outside the curated library.'
@@ -135,85 +114,35 @@ function scopeDescription(scope: Scope): string {
   return 'All papers in your local DB for this author.'
 }
 
-function PublicationRow({
-  publication,
-  onAction,
-  onReading,
-  onUndo,
-}: {
-  publication: Publication
-  onAction: (paperId: string, action: 'add' | 'like' | 'love') => void
-  onReading: (paperId: string, status: 'reading' | 'done' | 'excluded' | null) => void
-  onUndo: (paperId: string, aspect: 'membership' | 'rating' | 'reading') => void
-}) {
-  const isSaved = publication.status === 'library'
-  const reaction = reactionFromRating(publication.rating)
-  const cardPaper: PaperCardPaper = {
-    id: publication.id,
-    title: publication.title,
-    authors: publication.authors,
-    year: publication.year ?? null,
-    journal: publication.journal ?? undefined,
-    url: publication.url ?? undefined,
-    doi: publication.doi ?? undefined,
-    publication_date: publication.publication_date ?? undefined,
-    cited_by_count: publication.cited_by_count ?? 0,
-    rating: publication.rating ?? undefined,
-    tldr: publication.tldr ?? null,
-    influential_citation_count: publication.influential_citation_count ?? 0,
-    global_signal_score: publication.global_signal_score ?? 0,
-    status: publication.status ?? undefined,
-  }
-  const readingStatusSlot = (
-    <Select
-      value={publication.reading_status ?? '__none__'}
-      onValueChange={(v) =>
-        onReading(
-          publication.id,
-          v === '__none__' ? null : (v as 'reading' | 'done' | 'excluded'),
-        )
-      }
-    >
-      <SelectTrigger className="h-7 w-[130px] text-xs">
-        <SelectValue placeholder="Reading" />
-      </SelectTrigger>
-      <SelectContent>
-        <SelectItem value="__none__">Not on list</SelectItem>
-        <SelectItem value="reading">Reading</SelectItem>
-        <SelectItem value="done">Done</SelectItem>
-        <SelectItem value="excluded">Excluded</SelectItem>
-      </SelectContent>
-    </Select>
-  )
+function PublicationRow({ publication }: { publication: Publication }) {
   return (
-    <PaperCard
-      paper={cardPaper}
+    <ActionablePaperCard
+      paper={{
+        id: publication.id,
+        title: publication.title,
+        authors: publication.authors,
+        year: publication.year ?? null,
+        journal: publication.journal ?? undefined,
+        url: publication.url ?? undefined,
+        doi: publication.doi ?? undefined,
+        publication_date: publication.publication_date ?? undefined,
+        cited_by_count: publication.cited_by_count ?? 0,
+        rating: publication.rating ?? undefined,
+        tldr: publication.tldr ?? null,
+        influential_citation_count: publication.influential_citation_count ?? 0,
+        global_signal_score: publication.global_signal_score ?? 0,
+        status: publication.status ?? undefined,
+        reading_status: publication.reading_status,
+      }}
       size="compact"
-      isSaved={isSaved}
-      reaction={reaction}
-      readingStatusSlot={readingStatusSlot}
-      onAdd={() => onAction(publication.id, 'add')}
-      onLike={() => onAction(publication.id, 'like')}
-      onLove={() => onAction(publication.id, 'love')}
-      onUndo={(aspect) => onUndo(publication.id, aspect)}
+      readingStatusSlot={
+        <ReadingStatusSelect paperId={publication.id} value={publication.reading_status} />
+      }
     />
   )
 }
 
-function OpenAlexWorkRow({
-  work,
-  onSave,
-  pending,
-}: {
-  work: OpenAlexWork
-  onSave: (action: 'add' | 'like' | 'love') => void
-  pending: boolean
-}) {
-  const savedReaction: PaperReaction = work.already_in_db
-    ? reactionFromRating(work.local_rating)
-    : null
-  const savedInLibrary = work.already_in_db && work.local_status === 'library'
-
+function OpenAlexWorkRow({ work }: { work: OpenAlexWork }) {
   return (
     <SubPanel variant="flat" padded={false}  className="space-y-2 p-3 shadow-paper-sm">
       <div className="flex items-start justify-between gap-3">
@@ -272,14 +201,18 @@ function OpenAlexWorkRow({
         ) : null}
       </div>
       <div className="flex items-center justify-between gap-2 pt-1">
-        <PaperActionBar
+        <PaperActions
           compact
-          isSaved={savedInLibrary}
-          reaction={savedReaction}
-          onAdd={() => onSave('add')}
-          onLike={() => onSave('like')}
-          onLove={() => onSave('love')}
-          disabled={pending}
+          target={{
+            paperId: work.local_paper_id,
+            title: work.title ?? 'Untitled',
+            openalexId: work.openalex_id ?? work.id,
+            doi: work.doi,
+            url: work.url,
+            status: work.local_status,
+            rating: work.local_rating,
+            readingStatus: work.local_reading_status,
+          }}
         />
       </div>
     </SubPanel>
@@ -308,8 +241,6 @@ export function AuthorDetailPanel({
   isOwner,
 }: AuthorDetailPanelProps) {
   const queryClient = useQueryClient()
-  const undoMutation = usePaperUndo()
-  const { offerUndo, offerReadingUndo } = useOfferUndo()
   const { toast } = useToast()
   const [confirmingDelete, setConfirmingDelete] = useState(false)
 
@@ -445,72 +376,6 @@ export function AuthorDetailPanel({
       onOpenChange(false)
     },
     onError: (err) => errorToast('Could not remove the author', getApiErrorMessage(err)),
-  })
-
-  // Add / Like / Love on an author's paper: the ONE paper-action route, so it
-  // means what it means everywhere — rating per the backend contract AND the
-  // feedback signal. It used `POST /library/saved` with a hand-picked star
-  // value, which set a rating but recorded no signal: a Like here never reached
-  // Discovery.
-  const paperActionMutation = useMutation({
-    mutationFn: ({ paperId, action }: { paperId: string; action: 'add' | 'like' | 'love' }) =>
-      applyPaperAction(paperId, action, { surface: 'papers' }),
-    onSuccess: (_data, { paperId, action }) => {
-      void invalidateAfterPaperMutation(queryClient)
-      void invalidateQueries(queryClient, ['author-publications', resolved?.id], ['likes'])
-      toast({ title: SAVED_ACTION_LABELS[action], action: offerUndo(paperId) })
-    },
-    onError: (err) => errorToast('Could not apply that', getApiErrorMessage(err)),
-  })
-
-  const saveOpenAlexMutation = useMutation({
-    mutationFn: ({
-      work,
-      action,
-    }: {
-      work: OpenAlexWork
-      action: 'add' | 'like' | 'love'
-    }) =>
-      onlineImportSave({
-        action,
-        openalex_id: work.openalex_id ?? work.id ?? undefined,
-        doi: work.doi ?? undefined,
-      }),
-    onSuccess: (data, { action }) => {
-      if (isStillRunning(data)) {
-        stillRunningToast('Save still running')
-        return
-      }
-      void invalidateAfterPaperMutation(queryClient)
-      void invalidateQueries(
-        queryClient,
-        ['author-openalex-works', resolved?.id],
-        ['author-publications', resolved?.id],
-        ['likes'],
-      )
-      toast({
-        title: SAVED_ACTION_LABELS[action],
-        action: data.paper_id ? offerUndo(data.paper_id) : undefined,
-      })
-    },
-    onError: () => errorToast('Error', 'Failed to save from OpenAlex.'),
-  })
-
-  const readingMutation = useMutation({
-    mutationFn: ({
-      paperId,
-      status,
-    }: {
-      paperId: string
-      status: 'reading' | 'done' | 'excluded' | null
-      previous: string | null
-    }) => updateReadingStatus(paperId, status),
-    onSuccess: (_data, { paperId, previous }) => {
-      void invalidateAfterPaperMutation(queryClient)
-      void invalidateQueries(queryClient, ['author-publications', resolved?.id])
-      toast({ title: 'Reading status updated', action: offerReadingUndo(paperId, previous) })
-    },
-    onError: () => errorToast('Error', 'Failed to update reading status.'),
   })
 
   if (!author) return null
@@ -798,12 +663,6 @@ export function AuthorDetailPanel({
                     <OpenAlexWorkRow
                       key={work.openalex_id ?? work.id ?? work.doi ?? idx}
                       work={work}
-                      pending={
-                        saveOpenAlexMutation.isPending &&
-                        saveOpenAlexMutation.variables?.work.openalex_id ===
-                          (work.openalex_id ?? work.id)
-                      }
-                      onSave={(action) => saveOpenAlexMutation.mutate({ work, action })}
                     />
                   ))}
                 </div>
@@ -831,11 +690,6 @@ export function AuthorDetailPanel({
                   <PublicationRow
                     key={pub.id}
                     publication={pub}
-                    onAction={(paperId, action) => paperActionMutation.mutate({ paperId, action })}
-                    onReading={(paperId, status) =>
-                      readingMutation.mutate({ paperId, status, previous: pub.reading_status ?? null })
-                    }
-                    onUndo={(paperId, aspect) => undoMutation.mutate({ paperId, aspect })}
                   />
                 ))}
               </div>

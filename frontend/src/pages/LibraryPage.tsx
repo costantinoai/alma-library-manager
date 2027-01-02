@@ -17,7 +17,7 @@ import { errorToast } from '@/hooks/useToast'
 import { Button } from '@/components/ui/button'
 import { ErrorState } from '@/components/ui/ErrorState'
 import { ImportDialog } from '@/components/ImportDialog'
-import { PaperCard, RefreshRunningBanner } from '@/components/shared'
+import { ActionablePaperCard, RefreshRunningBanner } from '@/components/shared'
 import { PageTour, LIBRARY_TOUR } from '@/components/onboarding'
 import { DisclosurePanel } from '@/components/ui/disclosure-panel'
 import { MetaLine, PageIntro } from '@/components/ui/page-intro'
@@ -82,9 +82,11 @@ function LandingPaperRow({
 }) {
   return (
     <div className="relative space-y-1.5">
-      <PaperCard
+      <ActionablePaperCard
         paper={paper}
-        compact
+        surface="library"
+        savedReadOnly={paper.status === 'library'}
+        size="compact"
         onDetails={() => onOpenDetails(paper)}
         onPivot={() => navigateTo('discovery', { seed: paper.id, seedTitle: paper.title })}
         quickActions={

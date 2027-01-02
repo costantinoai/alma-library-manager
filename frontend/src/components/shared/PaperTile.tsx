@@ -38,8 +38,7 @@ export interface PaperTileProps {
   /** Long-form "why am I seeing this", behind an info popover in the footer. */
   explanation?: ReactNode
   /**
-   * Triage controls for a tile whose surface OWNS the decision — today, only
-   * Home's Inbox (D13), which has no other page to hand a paper off to.
+   * The paper's buttons: Home's Inbox triage (D13) and the reading-list tiles.
    *
    * Rendered as its own strip below the reason footer, above the stretched
    * title link, so a click lands on the button rather than navigating. Pass a
@@ -70,9 +69,7 @@ export interface PaperTileProps {
  * above it on `z-10`.
  *
  * Navigation by default — a tile hands the paper to the surface that owns it.
- * The one exception is the `actions` slot, for a surface that owns the decision
- * itself and has nowhere to hand it off to (Home's Inbox). For a full row with
- * ratings, collections and a score breakdown, use `PaperCard` instead.
+ * The `actions` slot carries the paper's buttons. For a full row with ratings, collections and a score breakdown, use `PaperCard` instead.
  */
 export function PaperTile({
   paperId,

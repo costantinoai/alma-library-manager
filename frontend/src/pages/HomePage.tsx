@@ -37,9 +37,10 @@ import { AttentionChips } from '@/components/home/AttentionChips'
 import { CaptureReviewDialog } from '@/components/home/CaptureReviewDialog'
 import { HomeStatusRail } from '@/components/home/HomeStatusRail'
 import { InflowStrip } from '@/components/home/InflowStrip'
+import { AddToCollectionMenu } from '@/components/discovery/AddToCollectionMenu'
 import { PaperActionBar } from '@/components/discovery/PaperActionBar'
 import { PageTour, HOME_TOUR } from '@/components/onboarding'
-import { IdentityChip, MetricTile, PaperTile, PaperTileGrid } from '@/components/shared'
+import { IdentityChip, MetricTile, PaperActions, PaperTile, PaperTileGrid } from '@/components/shared'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { DisclosurePanel } from '@/components/ui/disclosure-panel'
@@ -212,6 +213,20 @@ function PaperSection({
           excerpt={excerpt(paper)}
           reason={reasonFor?.(paper)}
           noteTheme={noteTheme}
+          actions={
+            <PaperActions
+              compact
+              showLabels={false}
+              savedReadOnly={paper.status === 'library'}
+              target={{
+                paperId: paper.id,
+                title: paper.title,
+                status: paper.status,
+                rating: paper.rating,
+                readingStatus: paper.reading_status,
+              }}
+            />
+          }
         />
       )}
     />
@@ -359,8 +374,15 @@ export function HomePage() {
   // `status='inbox'`. A verdict rates it where it stands.
   const { offerUndo } = useOfferUndo()
   const triage = useMutation({
-    mutationFn: ({ paperId, action }: { paperId: string; action: OnboardingPaperAction }) =>
-      applyPaperAction(paperId, action, { surface: 'inbox' }),
+    mutationFn: ({
+      paperId,
+      action,
+      collectionIds,
+    }: {
+      paperId: string
+      action: OnboardingPaperAction
+      collectionIds?: string[]
+    }) => applyPaperAction(paperId, action, { surface: 'inbox', collectionIds }),
     onSuccess: (_result, { paperId, action }) => {
       // Clear writes no event (D6), so its Undo is a move back, valence-free.
       toast({
@@ -686,6 +708,15 @@ export function HomePage() {
                   onDismiss={act(paper.id, 'defer')}
                   dismissLabel="Not now"
                   dismissTitle="Clear from Inbox — stays in your corpus, records no opinion"
+                  collectionAction={
+                    <AddToCollectionMenu
+                      compact
+                      disabled={triage.isPending}
+                      onConfirm={async (collectionIds) => {
+                        await triage.mutateAsync({ paperId: paper.id, action: 'add', collectionIds })
+                      }}
+                    />
+                  }
                 />
               }
             />

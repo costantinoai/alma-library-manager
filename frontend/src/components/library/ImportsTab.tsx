@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { AlertCircle, CheckCircle, Info, Loader2, RefreshCw, Wand2 } from 'lucide-react'
+import { AlertCircle, Info, Loader2, RefreshCw, Wand2 } from 'lucide-react'
 
 import {
   confirmStagedImport,
@@ -14,7 +14,7 @@ import { DisclosurePanel } from '@/components/ui/disclosure-panel'
 import { Card, CardContent } from '@/components/ui/card'
 import { ErrorState } from '@/components/ui/ErrorState'
 import { LoadingState } from '@/components/ui/LoadingState'
-import { PaperCard, type PaperCardPaper } from '@/components/shared'
+import { ActionablePaperCard, type PaperCardPaper } from '@/components/shared'
 import { StatusBadge, type StatusBadgeTone } from '@/components/ui/status-badge'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 
@@ -205,6 +205,7 @@ export function ImportsTab({ initiallyOpen = false }: { initiallyOpen?: boolean 
                   // skeleton. Once resolved against OpenAlex, the canonical
                   // paper row gets the journal.
                   doi: paper.doi ?? undefined,
+                  status: isStagedImport ? paper.status : 'library',
                 }
                 const { label: statusLabel, tone: statusTone } =
                   resolveStatusBadgeProps(paper.openalex_resolution_status)
@@ -240,38 +241,17 @@ export function ImportsTab({ initiallyOpen = false }: { initiallyOpen?: boolean 
                   </div>
                 )
                 return (
-                  <PaperCard
+                  <ActionablePaperCard
                     key={paper.id}
                     paper={cardPaper}
+                    surface="library"
                     size="compact"
                     readingStatusSlot={readingStatusSlot}
-                  >
-                    {isStagedImport && (() => {
-                      // Scope the pending state to THIS row (44.4): react-query's
-                      // `variables` holds the id passed to the last mutate() call,
-                      // so only the row being confirmed spins/disables — not every
-                      // staged row sharing the single mutation.
-                      const isConfirmingThis =
-                        confirmMutation.isPending && confirmMutation.variables === paper.id
-                      return (
-                        <div className="mt-3 flex justify-end" onClick={(event) => event.stopPropagation()}>
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            onClick={() => confirmMutation.mutate(paper.id)}
-                            disabled={isConfirmingThis}
-                          >
-                            {isConfirmingThis ? (
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            ) : (
-                              <CheckCircle className="h-3.5 w-3.5" />
-                            )}
-                            Save to Library
-                          </Button>
-                        </div>
-                      )
-                    })()}
-                  </PaperCard>
+                    savedReadOnly={!isStagedImport}
+                    // A staged import is saved by confirming it, which also
+                    // files it in the collection chosen at import.
+                    onAdd={isStagedImport ? () => confirmMutation.mutate(paper.id) : undefined}
+                  />
                 )
               })}
               {unresolvedItems.length > 80 && (

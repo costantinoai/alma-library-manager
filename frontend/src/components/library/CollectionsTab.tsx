@@ -12,7 +12,7 @@ import {
   AlertCircle,
   Compass,
 } from 'lucide-react'
-import { api, createLens, type Collection } from '@/api/client'
+import { api, createLens, type Collection, type Publication } from '@/api/client'
 import { DisclosurePanel } from '@/components/ui/disclosure-panel'
 import { Card, CardContent } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
@@ -20,7 +20,7 @@ import { ErrorState } from '@/components/ui/ErrorState'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { LoadingState } from '@/components/ui/LoadingState'
-import { PaperCard, SignalChip, type PaperCardPaper } from '@/components/shared'
+import { ActionablePaperCard, SignalChip } from '@/components/shared'
 import { StatusBadge } from '@/components/ui/status-badge'
 import {
   Dialog,
@@ -34,7 +34,7 @@ import { useToast, errorToast} from '@/hooks/useToast'
 import { navigateTo } from '@/lib/hashRoute'
 import { invalidateQueries } from '@/lib/queryHelpers'
 import { formatDate, formatRelativeTime } from '@/lib/utils'
-import { type CollectionItemData, PRESET_COLORS } from './types'
+import { PRESET_COLORS } from './types'
 import { ConfirmDialog } from './ConfirmDialog'
 import { CollectionIntelligenceCard } from './CollectionIntelligenceCard'
 import { ColorPicker } from './ColorPicker'
@@ -78,7 +78,7 @@ export function CollectionsTab({ initialCollectionId = null }: CollectionsTabPro
     queryKey: ['library-collection-items', expandedId],
     queryFn: () =>
       expandedId
-        ? api.get<CollectionItemData[]>(`/library/collections/${expandedId}/items`)
+        ? api.get<Publication[]>(`/library/collections/${expandedId}/items`)
         : Promise.resolve([]),
     enabled: !!expandedId,
     retry: 1,
@@ -385,12 +385,6 @@ export function CollectionsTab({ initialCollectionId = null }: CollectionsTabPro
                       ) : (
                         <div className="space-y-2">
                           {collectionItems.map((item) => {
-                            const cardPaper: PaperCardPaper = {
-                              id: item.id,
-                              title: item.title ?? item.id,
-                              authors: item.authors ?? undefined,
-                              year: item.year ?? null,
-                            }
                             const trailingHeader = (
                               <Button
                                 variant="ghost"
@@ -409,14 +403,16 @@ export function CollectionsTab({ initialCollectionId = null }: CollectionsTabPro
                               </Button>
                             )
                             return (
-                              <PaperCard
+                              <ActionablePaperCard
                                 key={item.id}
-                                paper={cardPaper}
+                                paper={item}
+                                surface="library"
+                                savedReadOnly
                                 size="compact"
                                 trailingHeader={trailingHeader}
                                 onPivot={() => navigateTo('discovery', {
-                                  seed: cardPaper.id,
-                                  seedTitle: cardPaper.title,
+                                  seed: item.id,
+                                  seedTitle: item.title,
                                 })}
                               />
                             )

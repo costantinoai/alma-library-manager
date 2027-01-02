@@ -17,7 +17,6 @@ describe('SimilarResultsDialog', () => {
         data={{ results: [], cached: false, seed_count: 1, channels: DOWN }}
         isLoading={false}
         onRefresh={vi.fn()}
-        onSave={vi.fn()}
       />,
     )
 

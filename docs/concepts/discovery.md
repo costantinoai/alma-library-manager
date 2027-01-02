@@ -511,6 +511,11 @@ sort uses it. If that step fails, the query-ranked list stays and the header
 says "personal fit unavailable". Results you already have are recognised in one
 batch, by OpenAlex id, DOI, or year and title.
 
+Every result has the same buttons as a paper anywhere else in ALMa: reading
+list, Save, collections, Dislike, Like and Love. A paper ALMa does not hold yet
+is brought in by the first one you press. Putting it on the reading list does
+not save or rate it.
+
 ## Find & add — in-page author search
 
 The **Find & add** panel at the top of the Discovery page also
