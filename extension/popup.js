@@ -63,6 +63,8 @@
   let collectionsSeq = 0;  // must not let the old server's response win
 
   const connected = () => !!(active && active.online);
+  // The target answers, but its address or API key is wrong: waiting does not help.
+  const setWrong = () => active.problem === "key" || active.problem === "other";
 
   // Draw `n` filled stars out of five into `box`.
   function fillStars(box, n) {
@@ -132,11 +134,8 @@
     setConnLabel(active.online ? "on" : "off", S.shortHost(active.url));
     if (active.online) {
       $conn.title = "Connected to " + active.url + (active.version ? " (ALMa " + active.version + ")" : "");
-    } else if (active.keyRefused) {
-      // ALMa is up but does not accept us: the fix is the key, not starting it.
-      $conn.title = "ALMa at " + active.url + " refused the API key — set it in Servers";
     } else {
-      $conn.title = "Not reachable at " + active.url + " — is ALMa running?";
+      $conn.title = S.offlineReason(active) + (setWrong() ? " Set it right in Servers." : " Is it running?");
     }
     renderMenu();
   }
@@ -327,8 +326,11 @@
   }
   function renderPaper(p) {
     mainView = "main";
-    $empty.classList.remove("show");
-    $main.classList.remove("hide");
+    // With the Servers panel open the paper is drawn behind it; Back shows it.
+    if ($settings.classList.contains("hide")) {
+      $empty.classList.remove("show");
+      $main.classList.remove("hide");
+    }
     if (p.title) { $title.textContent = p.title; $title.classList.remove("is-untitled"); }
     else if (resolving) { $title.textContent = "Resolving title…"; $title.classList.add("is-untitled"); }
     else if (p.doi || p.arxivId) { $title.textContent = "Title couldn't be fetched — it'll fill in on save"; $title.classList.add("is-untitled"); }
@@ -600,15 +602,14 @@
     const toServers = { standing: true, link: { text: "Servers", action: showSettings } };
     if (queueable()) {
       // The save cannot go through now, so it will be queued for this server.
-      result("info", active.keyRefused
-        ? "ALMa at " + host + " refused the API key. Save will queue this until the key is fixed in "
-        : "ALMa at " + host + " is down — Save will queue this and sync when it's back.", toServers);
+      result("info", S.offlineReason(active) + (setWrong()
+        ? " Save will queue this until it is set right in "
+        : " Save will queue this and sync when it's back. To check the address, open "), toServers);
     } else if (!connected()) {
       // No target that answers and nothing to queue.
       if (detected) {
-        result("error", active.keyRefused
-          ? "ALMa at " + host + " refused the API key. Fix it in "
-          : "Can't reach ALMa at " + host + ". Pick a running server in ", toServers);
+        result("error", S.offlineReason(active) + (setWrong()
+          ? " Set it right in " : " Pick a running server in "), toServers);
       }
     } else if (detected && !saveable()) {
       result("info", "No DOI, identifier, or title found — open the paper's article page and try again.", { standing: true });

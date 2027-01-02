@@ -49,6 +49,7 @@ from alma.core.operations.activity import record_foreground_action
 from alma.core.paper_groups import resolve_paper_root_id
 from alma.core.time import utcnow
 from alma.core.utils import resolve_existing_paper_id
+from alma.version import get_app_version
 
 logger = logging.getLogger(__name__)
 
@@ -119,15 +120,10 @@ class ExtensionSaveRequest(BaseModel):
     ),
 )
 def ping(_user: dict = Depends(get_current_user)):
-    # Lazy import to avoid a circular import at module load (app.py
-    # imports this router while it is still initializing).
-    from alma.api import app as app_module
-
-    api_version = app_module.API_VERSION
     return {
         "ok": True,
         "service": "alma",
-        "alma_version": api_version,
+        "alma_version": get_app_version(),
         "connector_version": CONNECTOR_API_VERSION,
         # Stable identity of THIS ALMa instance so the connector can be sure
         # an offline-queued capture is delivered to the database it was meant

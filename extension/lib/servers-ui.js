@@ -6,9 +6,10 @@
  *     standard ports (DETECTED tag),
  *   - a live status dot per row (probed via /ping),
  *   - click a row to make it the active target,
- *   - remove (×) saved servers, Add detected ones,
- *   - an "Add a server" form (url + optional API key) with a host
- *     permission request for non-default origins.
+ *   - change the address of a saved server (pencil) or remove it (×),
+ *     Add detected ones,
+ *   - one form (url + optional API key) that adds a server or changes one's
+ *     address, with a host permission request for non-default origins.
  *
  * Used by the popup's in-panel Settings view and by the standalone
  * options page, so the two never drift. All DOM is built with nodes +
@@ -26,6 +27,7 @@
   const ICON_RECHECK = ["M23 4v6h-6", "M1 20v-6h6",
     "M3.5 9a9 9 0 0 1 14.9-3.4L23 10", "M1 14l4.6 4.4A9 9 0 0 0 20.5 15"];
   const ICON_CROSS = ["M18 6 6 18", "M6 6l12 12"];
+  const ICON_PENCIL = ["M12 20h9", "M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"];
 
   function mount(container, opts) {
     opts = opts || {};
@@ -168,6 +170,7 @@
         rm.appendChild(svg({ paths: ICON_CROSS, sw: "2.2" }));
         rm.addEventListener("click", async () => { await OB.remove(it.id, it.url); await refresh(); });
         r.appendChild(rm);
+        list.appendChild(r);
       });
       sec.appendChild(list);
       return sec;
@@ -194,8 +197,11 @@
       const host = elem("span", "sm-host", S.shortHost(c.url));
       r.appendChild(host);
 
-      const url = elem("span", "sm-url", c.url.replace(/^https?:\/\//, ""));
-      url.title = c.url + (c.version ? "  (ALMa " + c.version + ")" : "");
+      // Under the name: the address, or why a server that answers cannot be used.
+      const blocked = !c.probing && !c.online && c.problem !== "down";
+      const url = elem("span", "sm-url" + (blocked ? " sm-blocked" : ""),
+        blocked ? (c.problem === "key" ? "API key refused" : "not ALMa") : c.url.replace(/^https?:\/\//, ""));
+      url.title = blocked ? c.url + ": " + S.offlineReason(c) : c.url + (c.version ? "  (ALMa " + c.version + ")" : "");
       r.appendChild(url);
 
       // right side: status/role + action
@@ -213,6 +219,12 @@
         add.addEventListener("click", (e) => { e.stopPropagation(); setActive(c.url); });
         r.appendChild(add);
       } else {
+        const edit = elem("button", "sm-edit");
+        edit.title = "Change the address; the API key is kept";
+        edit.setAttribute("aria-label", "Change the address of " + c.url);
+        edit.appendChild(svg({ paths: ICON_PENCIL, sw: "2" }));
+        edit.addEventListener("click", (e) => { e.stopPropagation(); form.change(c.url); });
+        r.appendChild(edit);
         const rm = elem("button", "sm-remove");
         rm.title = "Remove server";
         rm.setAttribute("aria-label", "Remove " + c.url);
@@ -223,11 +235,14 @@
       return r;
     }
 
-    // The form that adds a server by address, with an optional API key. The
-    // new server becomes the active one.
-    function addForm() {
+    // The form that adds a server by address, with an optional API key; the new
+    // server becomes the active one. Its `change(url)` turns it into the form
+    // that gives a saved server a new address, until that is done or cancelled.
+    function serverForm() {
       const form = elem("form", "sm-form");
-      form.appendChild(elem("div", "sm-form-label", "Add a server"));
+      const label = elem("div", "sm-form-label");
+      form.appendChild(label);
+      let changing = ""; // the address being changed, or "" to add a server
 
       const urlIn = elem("input", "sm-input");
       urlIn.type = "text"; urlIn.spellcheck = false; urlIn.autocomplete = "off";
@@ -235,17 +250,31 @@
 
       const keyIn = elem("input", "sm-input sm-input-key");
       keyIn.type = "password"; keyIn.spellcheck = false; keyIn.autocomplete = "off";
-      keyIn.placeholder = "API key (optional)";
 
       const errorEl = elem("div", "sm-error");
       errorEl.hidden = true;
 
-      const addBtn = elem("button", "sm-submit", "Add");
+      const addBtn = elem("button", "sm-submit");
       addBtn.type = "submit";
+      const cancelBtn = elem("button", "sm-cancel", "Cancel");
+      cancelBtn.type = "button";
+      cancelBtn.addEventListener("click", () => change(""));
+
+      // Switch between adding ("") and changing the address of `url`.
+      function change(url) {
+        changing = url;
+        label.textContent = url ? "Change the address of " + S.shortHost(url) : "Add a server";
+        addBtn.textContent = url ? "Change" : "Add";
+        cancelBtn.hidden = !url;
+        keyIn.placeholder = url ? "New API key (empty: keep the saved one)" : "API key (optional)";
+        urlIn.value = url; keyIn.value = ""; errorEl.hidden = true;
+        if (url) { urlIn.focus(); urlIn.select(); }
+      }
 
       const rowWrap = elem("div", "sm-form-row");
       rowWrap.appendChild(urlIn);
       rowWrap.appendChild(addBtn);
+      rowWrap.appendChild(cancelBtn);
       form.appendChild(rowWrap);
       form.appendChild(keyIn);
       form.appendChild(errorEl);
@@ -265,17 +294,23 @@
           const granted = await S.ensureOrigin(url);
           if (!granted) { showErr("Permission to reach that host was denied."); return; }
 
-          // Add it, or give an already saved server its new key.
-          const st = await S.load();
           const key = String(keyIn.value || "");
-          if (st.servers.some((s) => s.url === url)) {
-            st.servers = st.servers.map((s) => (s.url === url ? { url, apiKey: key || s.apiKey } : s));
+          if (changing) {
+            // What was queued for the old address moves along with the server.
+            await S.changeAddress(changing, url, key);
+            if (changing !== url) await OB.retarget(changing, url);
           } else {
-            st.servers.push({ url, apiKey: key });
+            // Add it, or give an already saved server its new key.
+            const st = await S.load();
+            if (st.servers.some((s) => s.url === url)) {
+              st.servers = st.servers.map((s) => (s.url === url ? { url, apiKey: key || s.apiKey } : s));
+            } else {
+              st.servers.push({ url, apiKey: key });
+            }
+            st.activeUrl = url; // a freshly added server becomes the target
+            await S.save(st);
           }
-          st.activeUrl = url; // a freshly added server becomes the target
-          await S.save(st);
-          urlIn.value = ""; keyIn.value = "";
+          change("");
         } catch (err) {
           showErr("Couldn't save the server: " + (err && err.message));
           return;
@@ -287,7 +322,8 @@
       });
 
       function showErr(msg) { errorEl.textContent = msg; errorEl.hidden = false; }
-      return form;
+      change("");
+      return { element: form, change };
     }
 
     // The panel has three parts. The servers and the offline queue are drawn
@@ -298,7 +334,8 @@
     const queueBox = elem("div");
     clear(container);
     container.appendChild(serversBox);
-    container.appendChild(addForm());
+    const form = serverForm();
+    container.appendChild(form.element);
     container.appendChild(queueBox);
 
     refresh();

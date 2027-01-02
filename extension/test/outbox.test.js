@@ -227,6 +227,21 @@ const body = (doi) => ({ action: "add", destination: "library", doi, title: "T "
     assert.deepStrictEqual(await OB.getIdentity("http://localhost:8001"), DEV);
   });
 
+  await test("a server that moved takes its queue along, still bound to the same database", async () => {
+    reset();
+    await OB.recordIdentity("http://old.example", PROD);
+    await OB.enqueue("http://old.example", body("10.1/a"));
+    await OB.enqueue("http://old.example", body("10.1/b"));
+    await OB.enqueue("http://new.example", body("10.1/b")); // saved again at the new address
+    await OB.enqueue("http://localhost:8001", body("10.1/c"));
+    await OB.retarget("http://old.example", "http://new.example");
+    const items = await OB.list();
+    assert.deepStrictEqual(items.map((x) => [x.url, x.body.doi]).sort(), [
+      ["http://localhost:8001", "10.1/c"], ["http://new.example", "10.1/a"], ["http://new.example", "10.1/b"],
+    ]);
+    assert.deepStrictEqual(items.find((x) => x.body.doi === "10.1/a").identity, PROD);
+  });
+
   await test("a storage failure is not reported as queued", async () => {
     reset();
     const realSet = globalThis.browser.storage.local.set;

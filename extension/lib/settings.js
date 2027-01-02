@@ -27,9 +27,9 @@
   // Where ALMa serves the connector routes.
   const API_BASE = "/api/v1/extension";
   // How long a handshake may take before the server counts as not answering.
-  // A local ALMa answers in milliseconds; 1.5 s also covers a server reached
-  // over a LAN or a tunnel without holding the popup for long.
-  const PING_TIMEOUT_MS = 1500;
+  // A local ALMa answers in milliseconds and a stopped one refuses at once. A
+  // small server behind a tunnel needs a second or two when it is busy.
+  const PING_TIMEOUT_MS = 6000;
 
   // A server address without spaces around it or slashes at its end.
   function normUrl(u) {
@@ -99,6 +99,20 @@
     const st = await load();
     if (url && !st.servers.some((x) => x.url === url)) st.servers.push({ url, apiKey: "" });
     st.activeUrl = url;
+    return save(st);
+  }
+
+  // Give a saved server a new address. It keeps its place, its API key (unless
+  // a new one is given) and its role as the active one.
+  async function changeAddress(from, to, apiKey) {
+    const st = await load();
+    const old = st.servers.find((x) => x.url === from);
+    if (!old) return st;
+    const moved = { url: normUrl(to), apiKey: apiKey || old.apiKey };
+    st.servers = st.servers
+      .filter((x) => x === old || x.url !== moved.url)
+      .map((x) => (x === old ? moved : x));
+    if (st.activeUrl === from) st.activeUrl = moved.url;
     return save(st);
   }
 
@@ -203,7 +217,9 @@
 
   // The handshake: does an ALMa answer at this address, and what does it say?
   // Returns { ok, status, info }: `status` is the HTTP status (0 when nothing
-  // answered in time), `info` the handshake body of a server that accepted us.
+  // answered in time), `info` the handshake body of an ALMa that accepted us.
+  // Only ALMa's own handshake counts: a sign-in page in front of it answers
+  // 200 too, and taking that for ALMa sends saves that are then refused.
   async function pingUrl(url, apiKey) {
     url = normUrl(url);
     if (!url) return { ok: false, status: 0 };
@@ -212,9 +228,11 @@
     try {
       const res = await request({ url, apiKey }, "/ping", { signal: ctrl.signal });
       if (!res.ok) return { ok: false, status: res.status };
-      let info = {};
-      try { info = await res.json(); } catch (e) { /* an answer without a body still counts as up */ }
-      return { ok: true, status: res.status, info };
+      let info = null;
+      try { info = await res.json(); } catch (e) { /* a page, not a handshake */ }
+      return info && info.service === "alma"
+        ? { ok: true, status: res.status, info }
+        : { ok: false, status: res.status };
     } catch (e) {
       // Nothing answered (connection refused, timeout, no permission).
       return { ok: false, status: 0 };
@@ -236,24 +254,39 @@
 
   // Ping one candidate and write the answer onto it:
   //   online     an ALMa accepted the handshake
-  //   keyRefused an ALMa answered but refused the API key (401/403): it is up,
-  //              and the fix is the key, not starting ALMa
+  //   problem    why not, when it did not:
+  //                "down"  nothing answered
+  //                "key"   the API key was refused (401/403): the fix is the key
+  //                "other" something else answers there, such as a sign-in page
+  //                        or a site ALMa has moved away from
   //   version    the ALMa version, for the tooltip
   //   contract   the save contract that ALMa speaks (lib/contract.js has ours)
   //   instance   which database is behind the address ({profile, db_fingerprint})
   async function probe(candidate) {
     const r = await pingUrl(candidate.url, candidate.apiKey);
     candidate.online = r.ok;
-    candidate.keyRefused = r.status === 401 || r.status === 403;
+    candidate.problem = r.ok ? null
+      : r.status === 401 || r.status === 403 ? "key"
+      : r.status === 0 || r.status >= 500 ? "down" : "other";
     candidate.version = r.info && r.info.alma_version;
     candidate.contract = r.info && r.info.connector_version;
     candidate.instance = (r.info && r.info.instance) || null;
     return candidate;
   }
 
+  // Why a server that is not online cannot be used, as one sentence.
+  function offlineReason(candidate) {
+    const host = shortHost(candidate.url);
+    return {
+      key: "ALMa at " + host + " refused the API key.",
+      other: host + " answers, but not as ALMa: its address or API key may have changed.",
+      down: "ALMa at " + host + " is down.",
+    }[candidate.problem] || "ALMa at " + host + " has not answered yet.";
+  }
+
   root.almaSettings = {
-    WELL_KNOWN, normUrl, shortHost, cleanServers,
-    load, save, setActive, apiKeyFor, originPattern, ensureOrigin,
+    WELL_KNOWN, normUrl, shortHost, cleanServers, offlineReason,
+    load, save, setActive, changeAddress, apiKeyFor, originPattern, ensureOrigin,
     announcePatterns, syncAnnounce,
     request, refusalReason, pingUrl, loadCandidates, probe,
   };
