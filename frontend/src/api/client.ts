@@ -4041,6 +4041,8 @@ export function listFeedInbox(params?: {
   since_days?: number
   /** Only papers these sources brought. Omit for all. */
   sources?: readonly FeedSource[]
+  /** Leave out papers that only a keyword rule brought and that score low. */
+  hide_weak?: boolean
   /** Hide papers already saved to the Library or on the reading list. */
   hide_library?: boolean
 }): Promise<{ items: FeedInboxItem[]; total: number }> {
@@ -4051,6 +4053,7 @@ export function listFeedInbox(params?: {
   if (params?.offset != null) qs.set('offset', String(params.offset))
   if (params?.since_days != null) qs.set('since_days', String(params.since_days))
   params?.sources?.forEach((source) => qs.append('sources', source))
+  if (params?.hide_weak) qs.set('hide_weak', 'true')
   // Only sent when on — an absent param keeps the default (show everything).
   if (params?.hide_library) qs.set('hide_library', 'true')
   const q = qs.toString()

@@ -45,8 +45,9 @@ out of the **Inbox** until you
 
 A topic or query monitor asks each source for **everything** published since 60
 days before its last successful check, in the source's own search syntax, and
-skips what the Feed already has. Words match exactly: `representation` does not
-find "representations". Crossref cannot combine words, so it gives its 200 best
+skips what the Feed already has. A word also finds its plural (`manifold` finds
+"manifolds", `"neural representation"` finds "neural representations"), but no
+other form: `universal` does not find "universality". Crossref cannot combine words, so it gives its 200 best
 matches of that period. bioRxiv is searched through Europe PMC, which has a
 preprint about a week after it is posted.
 
@@ -131,6 +132,11 @@ Three toggles in the control bar say whose papers the Inbox shows: **Authors**
 (journals you follow). Authors and Keywords start on, Journals off, because the
 Journals tab has them. The choice is remembered in your browser. It changes only
 what you see: monitors go on collecting, and the New badge counts every source.
+
+A rule finds a word, not a subject, so some of its papers are about something
+else. **Hide weak matches**, next to Keywords, leaves out keyword papers that ALMa
+scores below 40 of 100. It starts off and deletes nothing. The score follows what
+you have saved and liked, so it can also hide a subject that is new to you.
 
 A paper that two sources found stays while either one is on. Opening one
 monitor's or one author's papers from a link shows them whatever is hidden.

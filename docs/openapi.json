@@ -10418,6 +10418,18 @@
             "description": "Only papers brought by these sources; repeat the parameter for more than one. authors: followed authors. keywords: keyword, topic, preprint and branch monitors. journals: followed journals. Omit for all."
           },
           {
+            "name": "hide_weak",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Leave out papers that only a keyword rule brought and that score below 40.",
+              "default": false,
+              "title": "Hide Weak"
+            },
+            "description": "Leave out papers that only a keyword rule brought and that score below 40."
+          },
+          {
             "name": "x-api-key",
             "in": "header",
             "required": false,

@@ -16,6 +16,8 @@ from alma.application.feed_query_language import (
     keyword_expression_matches,
     keyword_retrieval_query,
     new_paper_queries,
+    phrase_with_plural,
+    with_plural,
 )
 from alma.application.ingest import job_id_of
 from alma.core.concurrency import bounded_thread_pool
@@ -55,6 +57,7 @@ from .feed_rows import (
     feed_view_cutoff,
     keyword_self_upload_sql,
     unscore_stale_feed_rows,
+    weak_keyword_match_sql,
 )
 
 logger = logging.getLogger(__name__)
@@ -155,9 +158,7 @@ def _text_tokens(value: object) -> list[str]:
 
 
 def _term_matches_tokens(term: str, tokens: list[str]) -> bool:
-    if not term or not tokens:
-        return False
-    return term in set(tokens)
+    return bool(term) and any(form in tokens for form in with_plural(term))
 
 
 def _terms_within_window(terms: list[str], tokens: list[str], *, window: int) -> bool:
@@ -168,7 +169,7 @@ def _terms_within_window(terms: list[str], tokens: list[str], *, window: int) ->
     span = max(window, len(terms))
     for start in range(0, max(0, len(tokens) - span + 1)):
         segment = tokens[start:start + span]
-        if all(term in segment for term in terms):
+        if all(_term_matches_tokens(term, segment) for term in terms):
             return True
     return False
 
@@ -177,8 +178,9 @@ def _phrase_matches_tokens(terms: list[str], tokens: list[str]) -> bool:
     if not terms or not tokens:
         return False
     phrase_len = len(terms)
+    forms = phrase_with_plural(terms)
     for start in range(0, max(0, len(tokens) - phrase_len + 1)):
-        if tokens[start:start + phrase_len] == terms:
+        if tuple(tokens[start:start + phrase_len]) in forms:
             return True
     return False
 
@@ -939,6 +941,7 @@ def list_feed_items(
     offset: int = 0,
     since_days: int | None = None,
     sources: Sequence[str] | None = None,
+    hide_weak: bool = False,
     hide_library: bool = False,
 ) -> tuple[list[dict], int]:
     """List feed inbox items with joined paper/author data.
@@ -957,6 +960,8 @@ def list_feed_items(
             brought (authors, keywords, journals); ``None`` applies no filter.
             Filtering is row-level (before per-paper aggregation), so a paper
             matched by BOTH an author AND a journal shows under either one.
+        hide_weak: leave out what a keyword rule brought and ALMa scores below
+            `feed_rows.WEAK_KEYWORD_SCORE` (an opt-in view, like hide_library).
     """
     # NOTE: pure read. Writes previously done here (sync_author_monitors /
     # prune_feed_items_for_missing_monitors) were the source of SQLite lock
@@ -978,6 +983,8 @@ def list_feed_items(
     where.append(proposed_work_type_sql("p"))
     # Self-uploads that a keyword rule brought before the rule refused them.
     where.append(f"NOT {keyword_self_upload_sql()}")
+    if hide_weak:
+        where.append(f"NOT {weak_keyword_match_sql()}")
     if sources is not None:
         unknown = [source for source in sources if source not in FEED_SOURCES]
         if unknown or not sources:

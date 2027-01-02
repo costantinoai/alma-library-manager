@@ -315,10 +315,17 @@ export function FeedPage() {
   useEffect(() => {
     window.localStorage.setItem(SOURCES_KEY, sources.join(','))
   }, [sources])
+  const [hideWeak, setHideWeak] = useState(
+    () => window.localStorage.getItem('alma.feed.hideWeak') === '1',
+  )
+  useEffect(() => {
+    window.localStorage.setItem('alma.feed.hideWeak', hideWeak ? '1' : '0')
+  }, [hideWeak])
   // A link to one author's or one rule's papers shows them whatever is hidden.
   const sourceLinked = Boolean(authorFilter || monitorFilter)
   const shownSources: readonly FeedSource[] =
     feedScope === 'journals' ? ['journals'] : sourceLinked ? DEFAULT_SOURCES : sources
+  const weakHidden = hideWeak && !sourceLinked && shownSources.includes('keywords')
 
   useEffect(() => {
     if (routeScope === 'journals' || routeScope === 'inbox') {
@@ -352,7 +359,7 @@ export function FeedPage() {
   }, [deepLinkPaperQuery.data, deepLinkPaperQuery.isError, routePaperId])
 
   const feedQuery = useQuery({
-    queryKey: ['feed-inbox', shownSources, filter, sort, feedLimit, hideLibrary],
+    queryKey: ['feed-inbox', shownSources, weakHidden, filter, sort, feedLimit, hideLibrary],
     queryFn: () =>
       listFeedInbox({
         status: filter === 'all' ? undefined : filter,
@@ -362,6 +369,7 @@ export function FeedPage() {
         offset: 0,
         since_days: 60,
         sources: shownSources,
+        hide_weak: weakHidden,
         hide_library: hideLibrary,
       }),
     enabled: shownSources.length > 0,
@@ -943,6 +951,22 @@ export function FeedPage() {
                       </Toggle>
                     )
                   })}
+                  {sources.includes('keywords') && (
+                    <Toggle
+                      size="chip"
+                      pressed={hideWeak}
+                      onPressedChange={setHideWeak}
+                      title={
+                        hideWeak
+                          ? 'Show keyword papers that score low for you'
+                          : 'Hide keyword papers that score low for you: the word is there, but the subject is probably another'
+                      }
+                      className="text-slate-600"
+                    >
+                      {hideWeak ? <EyeOff className="h-3.5 w-3.5" aria-hidden /> : <Eye className="h-3.5 w-3.5" aria-hidden />}
+                      Hide weak matches
+                    </Toggle>
+                  )}
                 </div>
                 <div className="h-5 w-px bg-control-edge" aria-hidden />
               </>

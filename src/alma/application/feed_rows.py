@@ -30,6 +30,15 @@ FEED_SOURCES: dict[str, tuple[str, ...]] = {
 }
 
 
+_KEYWORD_TYPES_SQL = ", ".join(f"'{name}'" for name in FEED_SOURCES["keywords"])
+
+#: Below this score (0-100) a paper that only a keyword rule brought is a weak
+#: match: the word is there, the subject usually is not. In 24 such papers of one
+#: Feed, all ten at 40 or more were on the rule's subject and one of the
+#: fourteen below was (2027-01-02).
+WEAK_KEYWORD_SCORE = 40
+
+
 def feed_sources_sql(sources: Iterable[str]) -> str:
     """A Feed row (``fi``, its monitor ``fm``) that one of these `FEED_SOURCES` brought."""
     types = ", ".join(f"'{name}'" for source in sources for name in FEED_SOURCES[source])
@@ -43,8 +52,18 @@ def keyword_self_upload_sql(item_alias: str = "fi", paper_alias: str = "p") -> s
     that two rules had brought, 66 were such uploads (Pi, 2027-01-02). The same
     file from a followed author is shown: the author is why it is there.
     """
-    types = ", ".join(f"'{name}'" for name in FEED_SOURCES["keywords"])
-    return f"(COALESCE({item_alias}.monitor_type, '') IN ({types}) AND {self_upload_sql(paper_alias)})"
+    return (
+        f"(COALESCE({item_alias}.monitor_type, '') IN ({_KEYWORD_TYPES_SQL}) "
+        f"AND {self_upload_sql(paper_alias)})"
+    )
+
+
+def weak_keyword_match_sql(item_alias: str = "fi") -> str:
+    """A keyword rule's row that scores below `WEAK_KEYWORD_SCORE`; 0 is not scored yet."""
+    return (
+        f"(COALESCE({item_alias}.monitor_type, '') IN ({_KEYWORD_TYPES_SQL}) "
+        f"AND {item_alias}.signal_value > 0 AND {item_alias}.signal_value < {WEAK_KEYWORD_SCORE})"
+    )
 
 
 # What a stored Feed score was computed with, read from its own breakdown

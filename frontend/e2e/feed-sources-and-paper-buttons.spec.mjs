@@ -81,6 +81,12 @@ async function feedToggles() {
   check(true, 'feed: with every source off the page says so')
   await toggle('Keywords').click()
   await shows(totals.keywords, 'only keywords')
+  const strong = (await get('/feed?sources=keywords&hide_weak=true')).total
+  await toggle('Hide weak matches').click()
+  await shows(strong, 'weak keyword matches can be hidden')
+  await page.screenshot({ path: `${shots}/feed-hide-weak.png` })
+  await toggle('Hide weak matches').click()
+  await shows(totals.keywords, 'and shown again')
   await toggle('Authors').click()
   await toggle('Journals').click()
   await shows(totals.all, 'Journals joins the inbox')

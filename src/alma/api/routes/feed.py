@@ -24,7 +24,7 @@ from alma.api.models import (
 from alma.application import feed as feed_app
 from alma.application import feed_monitors as monitor_app
 from alma.application.discovery.observations import record_impressions
-from alma.application.feed_rows import FEED_INBOX_DAYS, FEED_SOURCES
+from alma.application.feed_rows import FEED_INBOX_DAYS, FEED_SOURCES, WEAK_KEYWORD_SCORE
 from alma.core.db_write import run_write_unit
 from alma.core.operations.activity import record_foreground_action
 from alma.core.operations.models import ActivityJobContext
@@ -231,6 +231,13 @@ def list_feed_items(
             "journals: followed journals. Omit for all."
         ),
     ),
+    hide_weak: bool = Query(
+        False,
+        description=(
+            "Leave out papers that only a keyword rule brought and that score below "
+            f"{WEAK_KEYWORD_SCORE}."
+        ),
+    ),
     db: sqlite3.Connection = Depends(get_db),
 ):
     """Return feed inbox items from feed_items table."""
@@ -243,6 +250,7 @@ def list_feed_items(
             offset=offset,
             since_days=since_days,
             sources=sources,
+            hide_weak=hide_weak,
             hide_library=hide_library,
         )
         return {"items": [FeedItemResponse(**item).model_dump() for item in items], "total": total}

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -27,6 +28,43 @@ def _literal_terms(value: str) -> tuple[str, ...]:
     if not terms:
         raise FeedQuerySyntaxError("Keyword expressions cannot contain empty terms")
     return terms
+
+
+def with_plural(word: str) -> tuple[str, ...]:
+    """The word and its English plurals, as rules and topics match it.
+
+    "manifold" also finds "manifolds"; before, a paper on "neural manifolds" was
+    refused. One way only: a rule that says "manifolds" means the plural.
+    Irregular plurals (mouse, mice) are left to the rule.
+
+    Parameters
+    ----------
+    word : str
+        One lower-case word of a rule.
+
+    Returns
+    -------
+    tuple of str
+        The word first. Alone when it has no plural worth asking for: very
+        short, not plain letters, or a participle ("supervised").
+    """
+    participle = len(word) > 4 and word.endswith("ed") and not word.endswith("eed")
+    if len(word) < 3 or not word.isalpha() or participle:
+        return (word,)
+    if word.endswith(("ix", "ex")):  # matrix, cortex: matrices, cortexes
+        return (word, f"{word}es", f"{word[:-2]}ices")
+    if word.endswith("is"):  # hypothesis
+        return (word, f"{word[:-2]}es")
+    if word.endswith(("s", "x", "z", "ch", "sh")):
+        return (word, f"{word}es")
+    if word.endswith("y") and word[-2] not in "aeiou":
+        return (word, f"{word[:-1]}ies")
+    return (word, f"{word}s")
+
+
+def phrase_with_plural(words: Sequence[str]) -> tuple[tuple[str, ...], ...]:
+    """The phrase, and the phrase with its last word in the plural."""
+    return tuple((*words[:-1], last) for last in with_plural(words[-1]))
 
 
 @dataclass(frozen=True)
@@ -285,8 +323,12 @@ def _source_text(node: _Expr, syntax: _SourceSyntax, *, nested: bool = False) ->
     alone would lose papers.
     """
     if isinstance(node, _Literal):
-        words = " ".join(node.terms)
-        return syntax.term_prefix + (f'"{words}"' if len(node.terms) > 1 else words)
+        quote = '"' if len(node.terms) > 1 else ""
+        forms = [
+            f"{syntax.term_prefix}{quote}{' '.join(form)}{quote}"
+            for form in phrase_with_plural(node.terms)
+        ]
+        return f"({syntax.any_of.join(forms)})" if len(forms) > 1 else forms[0]
     if isinstance(node, _Not):
         return ""
     parts = [text for child in node.children if (text := _source_text(child, syntax, nested=True))]
@@ -302,7 +344,8 @@ def new_paper_queries(expression: str) -> dict[str, str]:
     A source then returns every match, not the best few of a looser search. NOT
     is left out: it only makes the answer larger, and `keyword_expression_matches`
     decides on every paper anyway. A word with punctuation in it becomes a
-    phrase, as that function reads it.
+    phrase, as that function reads it. The plural is asked for by name: not
+    every source looks for word forms by itself.
 
     Raises:
         FeedQuerySyntaxError: the rule names nothing a source could look for.
@@ -328,10 +371,11 @@ def keyword_expression_matches(*, expression: str, title: str | None, abstract: 
 
     def matches_literal(node: _Literal) -> bool:
         if len(node.terms) == 1:
-            return node.terms[0] in token_set
+            return any(form in token_set for form in with_plural(node.terms[0]))
+        forms = phrase_with_plural(node.terms)
         literal_len = len(node.terms)
         for start in range(0, max(0, len(tokens) - literal_len + 1)):
-            if tokens[start:start + literal_len] == node.terms:
+            if tokens[start:start + literal_len] in forms:
                 return True
         return False
 
